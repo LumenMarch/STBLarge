@@ -1,7 +1,10 @@
 """Greedy generation with the STBLarge engine (libstbl.so), saved like ref/run_ref.py for comparison.
 
-usage: run.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N]
-The official tokenizer and chat encoding come from the checkpoint directory (STBL_OFFICIAL).
+usage: run.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N] [--spec]
+The official tokenizer and chat encoding come from the checkpoint directory (STBL_OFFICIAL). The
+prompt is fed 8 positions per forward. --spec decodes with the DSpark draft head (STBL_DSPARK,
+default: the -dspark.gguf beside the model): each pass verifies the token and its 5 drafts in one
+forward and keeps the agreeing prefix; the greedy output is the same as without it.
 """
 
 import argparse
@@ -25,7 +28,10 @@ def main():
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--experts", type=int, default=0)  # 0: sized from free memory
+    ap.add_argument("--spec", action="store_true")
     a = ap.parse_args()
+    if a.spec:
+        os.environ.setdefault("STBL_DSPARK", GGUF.removesuffix(".gguf") + "-dspark.gguf")
 
     sys.path.insert(0, os.path.join(CKPT, "encoding"))
     from encoding import encode_messages
@@ -45,6 +51,16 @@ def main():
     lib.stbl_timing.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     lib.stbl_lookahead.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_prefetch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.stbl_step_n.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    lib.stbl_rollback.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+
+    def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
+        arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
+        buf = torch.empty(len(toks), vocab, dtype=torch.float32)
+        if lib.stbl_step_n(m, arr, len(toks), ctypes.c_void_p(buf.data_ptr()), nx) < 0:
+            sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+        return buf, list(nx)
 
     def snapshot():
         sec = (ctypes.c_double * 16)()
@@ -62,16 +78,39 @@ def main():
 
     logits = torch.empty(vocab, dtype=torch.float32)
     t0 = time.time()
-    nxt = -1
-    for t in ids:
-        nxt = lib.stbl_step(m, t, ctypes.c_void_p(logits.data_ptr()))
-        if nxt < 0:
-            sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+    for p in range(0, len(ids), 8):
+        buf, nx = step_n(ids[p:p + 8])
+    logits.copy_(buf[-1])
+    nxt = nx[-1]
     print(f"stbl: prefill {len(ids) / (time.time() - t0):.2f} tok/s", flush=True)
     before = snapshot()
     out_ids, all_logits = [], []
     t0 = time.time()
-    for step in range(a.tokens):
+    passes = 0
+    while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
+        if not out_ids:
+            out_ids.append(nxt), all_logits.append(logits.clone())
+        if out_ids[-1] == tok.eos_token_id:
+            break
+        d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
+        if lib.stbl_draft(m, out_ids[-1], d, conf) < 0:
+            sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+        buf, g = step_n([out_ids[-1]] + list(d))
+        k = 0
+        while k < 5 and d[k] == g[k]:
+            k += 1
+        if lib.stbl_rollback(m, k + 1) < 0:
+            sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+        passes += 1
+        for q in range(k + 1):
+            out_ids.append(g[q]), all_logits.append(buf[q].clone())
+            print(f"stbl: step {len(out_ids) - 1} token {g[q]} {tok.decode([g[q]])!r}", flush=True)
+            if g[q] == tok.eos_token_id:
+                break
+    if a.spec:
+        del out_ids[a.tokens:], all_logits[a.tokens:]
+        print(f"stbl: spec {passes} passes, {(len(out_ids) - 1) / max(passes, 1):.2f} tokens per pass", flush=True)
+    for step in range(0 if a.spec else a.tokens):
         out_ids.append(nxt)
         all_logits.append(logits.clone())
         print(f"stbl: step {step} token {nxt} {tok.decode([nxt])!r}", flush=True)
