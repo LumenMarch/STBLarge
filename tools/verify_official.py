@@ -72,6 +72,7 @@ def main():
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--experts", type=int, default=4)
     ap.add_argument("--engram-rows", type=int, default=20000)
+    ap.add_argument("--dspark", action="store_true", help="the GGUF is the DSpark draft head (convert_official.py --dspark)")
     a = ap.parse_args()
     random.seed(0)
     db = G.SourceDB(a.hf, index_validator=lambda _: None, scale_validator=lambda _: None)
@@ -81,7 +82,7 @@ def main():
     src_of = {}
     sys.path.insert(0, HERE)
     import convert_official as C
-    for item in C.build_plan(db, json.load(open(os.path.join(a.hf, "config.json")))):
+    for item in C.build_plan(db, json.load(open(os.path.join(a.hf, "config.json"))), a.dspark):
         src_of[item.name] = item
     assert names == set(src_of), "GGUF tensor names differ from the conversion plan"
     checked = bad = 0
