@@ -53,4 +53,24 @@ for n in (2, 6):
     for c in range(n): lib.stbl_gemv_f32(p(yb[c]), p(w), p(x[c]), I(384), I(5120), I(0), None)
     torch.cuda.synchronize(); d = (ya != yb).sum().item(); bad += d
     print(f"f32 384x5120 n={n}: diff {d}")
-print("bitwise identical" if bad == 0 else f"{bad} differences")
+
+# MXFP4 with column lists (experts shared by several positions)
+for rows, k in ((2304, 5120), (5120, 2304)):
+    nm, cols = 6, [1, 3, 6, 2, 8, 4]
+    ws = [torch.randint(0, 256, (rows, k // 32 * 17), device=dev, dtype=torch.uint8) for _ in range(nm)]
+    for w in ws: w[:, ::17] = torch.randint(110, 130, (rows, k // 32), device=dev, dtype=torch.uint8)
+    xs = [[torch.randn(k, device=dev) for _ in range(8)] for _ in range(nm)]
+    ya = [[torch.empty(rows, device=dev) for _ in range(8)] for _ in range(nm)]
+    yb = [[torch.empty(rows, device=dev) for _ in range(8)] for _ in range(nm)]
+    W = (P * nm)(*[w.data_ptr() for w in ws]); NC = (I * nm)(*cols)
+    X = (P * (nm * 8))(*[xs[j][c].data_ptr() for j in range(nm) for c in range(8)])
+    Y = (P * (nm * 8))(*[ya[j][c].data_ptr() for j in range(nm) for c in range(8)])
+    lib.stbl_gemv_mxfp4_cols(W, NC, X, Y, I(nm), I(rows), I(k), None)
+    for j in range(nm):
+        for c in range(cols[j]):
+            lib.stbl_gemv_mxfp4(p(yb[j][c]), p(ws[j]), p(xs[j][c]), I(rows), I(k), None)
+    torch.cuda.synchronize()
+    d = sum((ya[j][c] != yb[j][c]).sum().item() for j in range(nm) for c in range(cols[j])); bad += d
+    t = timed(lambda: lib.stbl_gemv_mxfp4_cols(W, NC, X, Y, I(nm), I(rows), I(k), None))
+    print(f"mxfp4 cols {rows}x{k} ({sum(cols)} columns over {nm} matrices): diff {d}, {t:.1f} us")
+print("bitwise identical (all)" if bad == 0 else f"{bad} differences (all)")

@@ -18,6 +18,10 @@ void stbl_gemv_mxfp4(float *y, const void *w, const float *x, int rows, int k, c
 enum { kMxBatch = 16 };
 void stbl_gemv_mxfp4_batch(float *const *y, const void *const *w, const float *const *x, int n, int rows, int k,
                            cudaStream_t st);
+// n <= kMxBatch matrices w[j], matrix j with ncol[j] <= 8 columns x[j * 8 + c] -> y[j * 8 + c]; each
+// column bit for bit as stbl_gemv_mxfp4.
+void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *const *x, float *const *y, int n,
+                          int rows, int k, cudaStream_t st);
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
                     cudaStream_t st);
 void stbl_gemv_f32(float *y, const float *w, const float *x, int rows, int k, int round_out, cudaStream_t st);

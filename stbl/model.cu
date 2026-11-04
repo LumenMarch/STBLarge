@@ -574,42 +574,53 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     std::vector<char> missing(U);
     std::vector<std::shared_ptr<PfJob>> pending(U);
     for (int u = 0; u < U; u++) missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u]) != 0;
-    auto uidx = [&](int e) { return (int)(std::find(routed_all.begin(), routed_all.end(), e) - routed_all.begin()); };
     CK(cudaMemsetAsync(m->moe_y, 0, (size_t)n * c.dim * 4, m->st));
     CK(cudaMemcpyAsync(m->moe_xq, x, (size_t)n * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
     stbl_act_quant_fp8(m->moe_xq, n * c.dim, m->st);
     const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
-    // (position j, rank i) pairs whose expert has missing == want, kMxBatch / 2 at a time: gate and up in
-    // one launch, then SwiGLU, quantization and down, each in one launch; pair (j, i) lands in
-    // moe_eo[j][i], and the outputs are added in top-k order at the end, so the order the pairs run in
-    // does not change the sums
+    // the experts with missing == want, each taking its (position j, rank i) pairs as columns: gate and up
+    // of up to kMxBatch / 2 experts per launch, then SwiGLU and quantization of their pairs, then down;
+    // pair (j, i) lands in moe_eo[j][i] and the outputs are added in top-k order at the end, so the
+    // grouping does not change the sums (each column is computed as a one-position call would)
     auto run_experts = [&](bool want) {
-        std::vector<std::pair<int, int>> pairs;
-        for (int j = 0; j < n; j++)
-            for (int i = 0; i < K; i++)
-                if ((bool)missing[uidx(order[j][i])] == want) pairs.emplace_back(j, i);
-        for (size_t p0 = 0; p0 < pairs.size(); p0 += kMxBatch / 2) {
-            const int b = (int)std::min<size_t>(kMxBatch / 2, pairs.size() - p0);
-            std::vector<float *> y(2 * b), yd(b);
-            std::vector<const void *> w(2 * b), wd(b);
-            std::vector<const float *> xs(2 * b), xd(b);
-            std::vector<float> ws(b);
-            for (int q = 0; q < b; q++) {
-                const int j = pairs[p0 + q].first, i = pairs[p0 + q].second;
-                const uint8_t *we = ew[uidx(order[j][i])];
-                float wt = sc[(size_t)j * E + order[j][i]];
-                wt /= sum[j] + 1e-20f;
-                wt *= c.route_scale;
-                ws[q] = wt;
-                xs[q] = xs[b + q] = m->moe_xq + (size_t)j * c.dim;
-                y[q] = m->moe_g + (size_t)q * c.inter, w[q] = we;
-                y[b + q] = m->moe_u + (size_t)q * c.inter, w[b + q] = we + up;
-                yd[q] = m->moe_eo + ((size_t)j * K + i) * c.dim, wd[q] = we + down, xd[q] = m->moe_mid + (size_t)q * c.inter;
+        std::vector<int> us;
+        for (int u = 0; u < U; u++)
+            if ((bool)missing[u] == want) us.push_back(u);
+        for (size_t u0 = 0; u0 < us.size(); u0 += kMxBatch / 2) {
+            const int ne = (int)std::min<size_t>(kMxBatch / 2, us.size() - u0);
+            std::vector<const void *> w(2 * ne), wd(ne);
+            std::vector<int> nc(2 * ne);
+            std::vector<const float *> x(2 * ne * 8), xd(ne * 8);
+            std::vector<float *> y(2 * ne * 8), yd(ne * 8);
+            std::vector<float> ws;
+            int q = 0;
+            for (int g = 0; g < ne; g++) {
+                const int u = us[u0 + g];
+                const uint8_t *we = ew[u];
+                w[g] = we, w[ne + g] = we + up, wd[g] = we + down;
+                int col = 0;
+                for (int j = 0; j < n; j++)
+                    for (int i = 0; i < K; i++) {
+                        if (order[j][i] != routed_all[u]) continue;
+                        float wt = sc[(size_t)j * E + order[j][i]];
+                        wt /= sum[j] + 1e-20f;
+                        wt *= c.route_scale;
+                        ws.push_back(wt);
+                        x[g * 8 + col] = x[(ne + g) * 8 + col] = m->moe_xq + (size_t)j * c.dim;
+                        y[g * 8 + col] = m->moe_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->moe_u + (size_t)q * c.inter;
+                        xd[g * 8 + col] = m->moe_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->moe_eo + ((size_t)j * K + i) * c.dim;
+                        col++, q++;
+                    }
+                nc[g] = nc[ne + g] = col;
             }
-            stbl_gemv_mxfp4_batch(y.data(), w.data(), xs.data(), 2 * b, c.inter, c.dim, m->st);
-            stbl_swiglu_batch(m->moe_mid, m->moe_g, m->moe_u, ws.data(), b, c.swiglu_limit, c.inter, m->st);
-            stbl_act_quant_fp8(m->moe_mid, b * c.inter, m->st);
-            stbl_gemv_mxfp4_batch(yd.data(), wd.data(), xd.data(), b, c.dim, c.inter, m->st);
+            stbl_gemv_mxfp4_cols(w.data(), nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim, m->st);
+            for (int q0 = 0; q0 < q; q0 += kMxBatch) {
+                const int cnt = std::min<int>(kMxBatch, q - q0);
+                stbl_swiglu_batch(m->moe_mid + (size_t)q0 * c.inter, m->moe_g + (size_t)q0 * c.inter,
+                                  m->moe_u + (size_t)q0 * c.inter, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+            }
+            stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
+            stbl_gemv_mxfp4_cols(wd.data(), nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter, m->st);
         }
     };
     mark(m, T_EXPERT);
@@ -1390,8 +1401,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->low = dalloc(NP * c.o_groups * c.o_rank);
     m->idx_q = dalloc(NP * c.ih * c.idim); m->idx_w = dalloc(NP * c.ih); m->idx_score = dalloc(ctx);
     m->router = dalloc(NP * c.experts); m->moe_xq = dalloc(NP * c.dim);
-    m->moe_g = dalloc((size_t)kMxBatch / 2 * c.inter);  // also the shared expert's, NP <= kMxBatch / 2
-    m->moe_u = dalloc((size_t)kMxBatch / 2 * c.inter); m->moe_mid = dalloc((size_t)kMxBatch / 2 * c.inter);
+    m->moe_g = dalloc(NP * c.topk * c.inter);  // one row per (position, rank) pair; also the shared expert's
+    m->moe_u = dalloc(NP * c.topk * c.inter); m->moe_mid = dalloc(NP * c.topk * c.inter);
     m->moe_out = dalloc(NP * c.dim); m->moe_y = dalloc(NP * c.dim);
     m->moe_eo = dalloc(NP * c.topk * c.dim);
     if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");

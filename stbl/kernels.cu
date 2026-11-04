@@ -196,6 +196,79 @@ __global__ void k_gemv_mxfp4(MxBatch b, int rows, int k) {
 // once for all n <= kCols columns, and every column gets exactly the arithmetic of the one-column kernel.
 constexpr int kCols = 8;
 
+// Matrix blockIdx.y with its n[] columns (positions routed to the same expert): the weights are staged
+// and decoded once, each column computed exactly as k_gemv_mxfp4 computes one.
+struct MxCols {
+    const uint8_t *w[kMxBatch];
+    int n[kMxBatch];
+    const float *x[kMxBatch][kCols];
+    float *y[kMxBatch][kCols];
+};
+
+__global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
+    __shared__ uint2 stage[8][68];
+    __shared__ float fp4[16];
+    __shared__ __align__(16) float xs[kCols][32 * 36];  // the columns' current chunk, 32-value blocks padded to 36
+    if (threadIdx.x < 16) fp4[threadIdx.x] = kFp4[threadIdx.x];
+    const int e = blockIdx.y, ncol = b.n[e];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, r = blockIdx.x * 8 + warp;
+    const bool live = r < rows;
+    const int nblk = k / 32;
+    const uint8_t *wr = b.w[e] + (size_t)min(r, rows - 1) * nblk * 17;
+    const uint8_t *sb = (const uint8_t *)stage[warp];
+    float acc[kCols] = {};
+    for (int kb0 = 0; kb0 < nblk; kb0 += 32) {
+        const int nb = min(32, nblk - kb0), words = nb * 17 / 8;
+        __syncthreads();
+        for (int i = threadIdx.x; i < ncol * nb * 8; i += blockDim.x) {  // float4 units
+            const int c = i / (nb * 8), j = i % (nb * 8), blk = j / 8, q = j % 8;
+            *(float4 *)&xs[c][blk * 36 + q * 4] = *(const float4 *)(b.x[e][c] + (size_t)(kb0 + blk) * 32 + q * 4);
+        }
+        const uint2 *src = (const uint2 *)(wr + (size_t)kb0 * 17);
+        for (int i = lane; i < words; i += 32) stage[warp][i] = __ldcs(src + i);
+        __syncthreads();
+        float bs[kCols] = {};
+        if (live && lane < nb) {
+            const uint8_t *blk = sb + lane * 17;
+            float wf[32];
+#pragma unroll
+            for (int q = 0; q < 16; q++) {
+                const uint8_t v = blk[1 + q];
+                wf[q] = fp4[v & 15], wf[16 + q] = fp4[v >> 4];
+            }
+            const float s = e8m0(blk[0]);
+#pragma unroll
+            for (int c = 0; c < kCols; c++) {
+                if (c >= ncol) break;
+                const float *xb = &xs[c][lane * 36];
+                float p[32];
+#pragma unroll
+                for (int q = 0; q < 8; q++) {
+                    const float4 xq = *(const float4 *)(xb + q * 4);
+                    p[q * 4] = __fmul_rn(xq.x, wf[q * 4]), p[q * 4 + 1] = __fmul_rn(xq.y, wf[q * 4 + 1]);
+                    p[q * 4 + 2] = __fmul_rn(xq.z, wf[q * 4 + 2]), p[q * 4 + 3] = __fmul_rn(xq.w, wf[q * 4 + 3]);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                    for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
+                bs[c] = p[0] * s;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < kCols; c++) {
+            if (c >= ncol) break;
+            for (int bb = 0; bb < nb; bb++) acc[c] = __fadd_rn(acc[c], __shfl_sync(0xffffffffu, bs[c], bb));
+        }
+    }
+    if (live && lane == 0)
+#pragma unroll
+        for (int c = 0; c < kCols; c++) {
+            if (c >= ncol) break;
+            b.y[e][c][r] = bf16r(acc[c]);
+        }
+}
+
 // The block's 8 rows share each 32-block chunk of the n inputs, staged in shared memory (each 32-value
 // block padded to 36 floats so the lanes' 16-byte reads do not collide in a bank); the weights stream
 // past the L1.
@@ -684,6 +757,15 @@ void stbl_gemv_mxfp4_batch(float *const *y, const void *const *w, const float *c
     MxBatch b;
     for (int j = 0; j < n; j++) b.y[j] = y[j], b.w[j] = (const uint8_t *)w[j], b.x[j] = x[j];
     k_gemv_mxfp4<<<dim3(GRID(rows, 8), n), 256, 0, st>>>(b, rows, k);
+}
+void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *const *x, float *const *y, int n,
+                          int rows, int k, cudaStream_t st) {
+    MxCols b;
+    for (int j = 0; j < n; j++) {
+        b.w[j] = (const uint8_t *)w[j], b.n[j] = ncol[j];
+        for (int c = 0; c < ncol[j]; c++) b.x[j][c] = x[j * kCols + c], b.y[j][c] = y[j * kCols + c];
+    }
+    k_gemv_mxfp4_c<<<dim3(GRID(rows, 8), n), 256, 0, st>>>(b, rows, k);
 }
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
                     cudaStream_t st) {
