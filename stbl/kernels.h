@@ -45,6 +45,7 @@ void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *
                        cudaStream_t st);
 void stbl_axpy(float *y, const float *x, float a, int n, cudaStream_t st);
 void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st);
+void stbl_hc_mean(float *out, const float *h, int hc, int dim, cudaStream_t st);
 void stbl_engram_rows(float *out, const void *rows, int n_rows, cudaStream_t st);
 void stbl_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,
                       cudaStream_t st);

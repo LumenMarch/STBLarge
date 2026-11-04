@@ -172,6 +172,17 @@ struct stbl_model {
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;
     size_t undo_cap = 0, undo_used = 0;
+    // DSpark draft head (STBL_DSPARK): layers, resident experts [3][128][slot], main_x inputs mh
+    // [kMaxPos][3 targets][dim] of the last forward, draft windows filled through ds_pos
+    bool ds = false;
+    GgufFile df;
+    std::vector<Layer> D;
+    uint8_t *ds_exp = nullptr;
+    Linear ds_proj;
+    float *ds_main_norm = nullptr, *ds_norm = nullptr, *mh = nullptr, *ds_mx = nullptr, *ds_emb = nullptr, *ds_bias = nullptr;
+    void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
+    std::vector<float> ds_conf;
+    int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr;
     // STBL_TIMING
     bool timing = false;
@@ -871,6 +882,254 @@ void engram(stbl_model *m, int il, int n) {
     mark(m, T_HC);
 }
 
+// ---- DSpark draft head ------------------------------------------------------------------------------
+// The official forward_spec (model.py DSparkBlock / DSparkAttention / forward_head). The draft only
+// steers which tokens get verified, so it follows the official arithmetic without the bit-for-bit care
+// of the main forward. Every main position p leaves main_x_p = main_norm(main_proj(mean-of-hc attention
+// inputs of the target layers)); each draft layer keeps a 128-slot window of kv_norm(wkv(main_x_p)).
+// The window is filled lazily (ds_flush) so that positions a rollback drops never enter it.
+
+constexpr int kDsBlock = 5, kDsNoise = 128799, kDsExperts = 128, kDsTopk = 3;
+constexpr int kDsTargets[3] = {37, 38, 39};
+
+// Writes the draft windows for positions ds_pos .. pos - 1, which belong to the last forward.
+void ds_flush(stbl_model *m) {
+    if (!m->ds || m->ds_pos >= m->pos) return;
+    const Cfg &c = m->c;
+    const int j0 = m->ds_pos - m->batch_pos0, cnt = m->pos - m->ds_pos;
+    if (j0 < 0) throw std::runtime_error("draft window has a gap");
+    gemv_n(m, m->ds_proj, m->t0, m->mh + (size_t)j0 * 3 * c.dim, cnt, true);
+    stbl_rms_norm(m->ds_mx, m->t0, m->ds_main_norm, cnt, c.dim, c.eps, m->st);
+    for (Layer &l : m->D) {
+        gemv_n(m, l.wkv, m->t0, m->ds_mx, cnt, true);
+        stbl_rms_norm(m->kvs, m->t0, l.kv_norm, cnt, c.head_dim, c.eps, m->st);
+        for (int j = 0; j < cnt; j++)
+            stbl_rope(m->kvs + (size_t)j * c.head_dim, m->rope_plain + (size_t)(m->ds_pos + j) * c.rope, 1, c.head_dim,
+                      c.rope, 0, m->st);
+        stbl_act_quant_fp8(m->kvs, cnt * c.head_dim, m->st);
+        for (int j = 0; j < cnt; j++)
+            CK(cudaMemcpyAsync(l.win_kv + (size_t)((m->ds_pos + j) % c.window) * c.head_dim, m->kvs + (size_t)j * c.head_dim,
+                               (size_t)c.head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+    }
+    m->ds_pos = m->pos;
+}
+
+// Draft attention for the block at positions i + 1 .. i + kDsBlock: each query sees the window slots of
+// positions <= i and the whole block.
+void ds_attention(stbl_model *m, Layer &l, int i, const float *x, float *out) {
+    const Cfg &c = m->c;
+    const int n = kDsBlock;
+    const size_t qd = (size_t)c.heads * c.head_dim;
+    auto cs = [&](int j) { return m->rope_plain + (size_t)(i + 1 + j) * c.rope; };
+    gemv_n(m, l.wq_a, m->t0, x, n, true);
+    stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
+    gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);
+    stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
+    for (int j = 0; j < n; j++) stbl_rope(m->kvs + (size_t)j * c.head_dim, cs(j), 1, c.head_dim, c.rope, 0, m->st);
+    stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
+    gemv_n(m, l.wq_b, m->q, m->qr, n, true);
+    for (int j = 0; j < n; j++) stbl_rope(m->q + (size_t)j * qd, cs(j), c.heads, c.head_dim, c.rope, 0, m->st);
+    std::vector<int> idx;
+    for (int s = 0; s < std::min(c.window, i + 1); s++) idx.push_back(s);
+    for (int j = 0; j < n; j++) idx.push_back(c.window + j);
+    CK(cudaMemcpyAsync(m->attn_idx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice, m->st));
+    for (int j = 0; j < n; j++)
+        stbl_sparse_attn(m->o + (size_t)j * qd, m->q + (size_t)j * qd, l.win_kv, c.window, m->kvs, m->attn_idx,
+                         (int)idx.size(), l.sinks, c.heads, c.head_dim, (float)(1.0 / sqrt((double)c.head_dim)), m->st);
+    CK(cudaStreamSynchronize(m->st));  // idx is a host vector
+    for (int j = 0; j < n; j++) stbl_rope(m->o + (size_t)j * qd, cs(j), c.heads, c.head_dim, c.rope, 1, m->st);
+    stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
+    stbl_gemv_bf16_n(m->low, l.wo_a.w, m->o, qd, c.o_groups * c.o_rank, (int)qd / c.o_groups, 1, c.o_rank, n, m->st);
+    gemv_n(m, l.wo_b, out, m->low, n, true);
+}
+
+// Draft MoE: 128 resident experts, top 3, plus the shared expert.
+void ds_moe(stbl_model *m, int L, const float *x, float *out) {
+    const Cfg &c = m->c;
+    Layer &l = m->D[L];
+    const int n = kDsBlock, E = kDsExperts, K = kDsTopk;
+    stbl_gemv_f32_n(m->router, l.gate_w, x, E, c.dim, 0, n, m->st);
+    stbl_sqrt_softplus(m->router, n * E, m->st);
+    const std::vector<float> sc = to_host(m, m->router, n * E);
+    CK(cudaMemsetAsync(m->moe_y, 0, (size_t)n * c.dim * 4, m->st));
+    CK(cudaMemcpyAsync(m->moe_xq, x, (size_t)n * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_act_quant_fp8(m->moe_xq, n * c.dim, m->st);
+    const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
+    std::vector<std::pair<int, int>> pairs;
+    std::vector<std::vector<int>> order(n);
+    std::vector<float> sum(n, 0.f);
+    for (int j = 0; j < n; j++) {
+        order[j] = top_k(sc.data() + (size_t)j * E, l.bias_h, E, K);
+        for (int i = 0; i < K; i++) sum[j] += sc[(size_t)j * E + order[j][i]], pairs.emplace_back(j, i);
+    }
+    for (size_t p0 = 0; p0 < pairs.size(); p0 += kMxBatch / 2) {
+        const int b = (int)std::min<size_t>(kMxBatch / 2, pairs.size() - p0);
+        std::vector<float *> y(2 * b), yd(b);
+        std::vector<const void *> w(2 * b), wd(b);
+        std::vector<const float *> xs(2 * b), xd(b);
+        std::vector<float> ws(b);
+        for (int q = 0; q < b; q++) {
+            const int j = pairs[p0 + q].first, i = pairs[p0 + q].second;
+            const uint8_t *we = m->ds_exp + ((size_t)L * E + order[j][i]) * m->ec.slot_bytes;
+            float wt = sc[(size_t)j * E + order[j][i]];
+            wt /= sum[j] + 1e-20f;
+            wt *= c.route_scale;
+            ws[q] = wt;
+            xs[q] = xs[b + q] = m->moe_xq + (size_t)j * c.dim;
+            y[q] = m->moe_g + (size_t)q * c.inter, w[q] = we;
+            y[b + q] = m->moe_u + (size_t)q * c.inter, w[b + q] = we + up;
+            yd[q] = m->moe_eo + ((size_t)j * K + i) * c.dim, wd[q] = we + down, xd[q] = m->moe_mid + (size_t)q * c.inter;
+        }
+        stbl_gemv_mxfp4_batch(y.data(), w.data(), xs.data(), 2 * b, c.inter, c.dim, m->st);
+        stbl_swiglu_batch(m->moe_mid, m->moe_g, m->moe_u, ws.data(), b, c.swiglu_limit, c.inter, m->st);
+        stbl_act_quant_fp8(m->moe_mid, b * c.inter, m->st);
+        stbl_gemv_mxfp4_batch(yd.data(), wd.data(), xd.data(), b, c.dim, c.inter, m->st);
+    }
+    gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
+    gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
+    stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
+    gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < K; i++)
+            stbl_axpy(m->moe_y + (size_t)j * c.dim, m->moe_eo + ((size_t)j * K + i) * c.dim, 1.f, c.dim, m->st);
+        stbl_axpy(m->moe_y + (size_t)j * c.dim, m->moe_out + (size_t)j * c.dim, 1.f, c.dim, m->st);
+    }
+    CK(cudaMemcpyAsync(out, m->moe_y, (size_t)n * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_round_bf16(out, n * c.dim, m->st);
+}
+
+void ds_block(stbl_model *m, int L, int i) {
+    const Cfg &c = m->c;
+    Layer &l = m->D[L];
+    const int n = kDsBlock;
+    const size_t H = (size_t)c.hc * c.dim, hc = c.hc;
+    CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
+    for (int j = 0; j < n; j++) {
+        stbl_hc_mixes(m->pre_attn + j * hc, m->post + j * hc, m->comb + j * hc * hc, m->h + j * H, l.hc_fn[0],
+                      l.hc_scale[0], l.hc_base[0], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, m->st);
+        stbl_hc_pre(m->t0 + j * c.dim, m->h + j * H, m->pre_mix + j * hc, c.hc, c.dim, m->st);
+    }
+    stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
+    ds_attention(m, l, i, m->xn, m->sub);
+    for (int j = 0; j < n; j++)
+        stbl_hc_post(m->h + j * H, m->sub + (size_t)j * c.dim, m->res + j * H, m->post + j * hc, m->comb + j * hc * hc,
+                     c.hc, c.dim, m->st);
+    CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
+    for (int j = 0; j < n; j++) {
+        stbl_hc_mixes(m->pre_ffn + j * hc, m->post + j * hc, m->comb + j * hc * hc, m->h + j * H, l.hc_fn[1],
+                      l.hc_scale[1], l.hc_base[1], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, m->st);
+        stbl_hc_pre(m->t0 + j * c.dim, m->h + j * H, m->pre_attn + j * hc, c.hc, c.dim, m->st);
+    }
+    stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
+    ds_moe(m, L, m->xn, m->sub);
+    for (int j = 0; j < n; j++)
+        stbl_hc_post(m->h + j * H, m->sub + (size_t)j * c.dim, m->res + j * H, m->post + j * hc, m->comb + j * hc * hc,
+                     c.hc, c.dim, m->st);
+    CK(cudaMemcpyAsync(m->pre_mix, m->pre_ffn, n * hc * 4, cudaMemcpyDeviceToDevice, m->st));
+}
+
+// Drafts the kDsBlock tokens after `token`, the greedy token following the last position. ids[k] is
+// the guess for the position k + 1 after `token`; conf[k] its confidence logit.
+void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
+    const Cfg &c = m->c;
+    if (!m->ds) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
+    if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
+    if (token < 0 || token >= c.vocab) throw std::runtime_error("token out of range");
+    ds_flush(m);
+    const int i = m->pos - 1, n = kDsBlock;
+    const size_t H = (size_t)c.hc * c.dim;
+    const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
+    for (int j = 0; j < n; j++) {
+        stbl_embed(m->h + j * H, m->embed, j == 0 ? token : kDsNoise, c.dim, c.hc, m->st);
+        CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
+    }
+    for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i);
+    for (int j = 0; j < n; j++) stbl_hc_pre(m->t0 + (size_t)j * c.dim, m->h + j * H, m->pre_mix + (size_t)j * c.hc, c.hc, c.dim, m->st);
+    stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
+    stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+    std::vector<float> lg = to_host(m, m->logits, n * c.vocab);
+    const std::vector<float> xk = to_host(m, m->t0, n * c.dim);
+    const int R = 256;
+    int prev = token;
+    for (int k = 0; k < n; k++) {
+        stbl_embed(m->ds_emb, m->ds_mk_embd, prev, R, 1, m->st);
+        stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
+        const std::vector<float> bias = to_host(m, m->ds_bias, c.vocab);
+        const std::vector<float> emb = to_host(m, m->ds_emb, R);
+        float *row = lg.data() + (size_t)k * c.vocab;
+        for (int v = 0; v < c.vocab; v++) row[v] += bias[v];
+        ids[k] = (int)(std::max_element(row, row + c.vocab) - row);
+        double s = 0;
+        for (int d = 0; d < c.dim; d++) s += (double)m->ds_conf[d] * xk[(size_t)k * c.dim + d];
+        for (int d = 0; d < R; d++) s += (double)m->ds_conf[c.dim + d] * emb[d];
+        conf[k] = (float)s;
+        prev = ids[k];
+    }
+}
+
+void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
+    std::string e;
+    if (!m->df.open(path, e)) throw std::runtime_error(e);
+    GgufFile &f = m->df;
+    const Cfg &c = m->c;
+    m->D.resize(3);
+    CK(cudaMalloc(&m->ds_exp, (size_t)3 * kDsExperts * slot));
+    for (int s = 0; s < 3; s++) {
+        Layer &l = m->D[s];
+        const std::string b = "blk." + std::to_string(c.layers + s) + ".";
+        const char *site[2] = {"attn", "ffn"};
+        for (int k = 0; k < 2; k++) {
+            l.hc_fn[k] = upload_f32(f, b + "hc_" + site[k] + "_fn.weight");
+            l.hc_scale[k] = upload_f32(f, b + "hc_" + site[k] + "_scale.weight");
+            l.hc_base[k] = upload_f32(f, b + "hc_" + site[k] + "_base.weight");
+            l.norm[k] = upload_f32(f, b + site[k] + "_norm.weight");
+        }
+        l.sinks = upload_f32(f, b + "attn_sinks.weight");
+        l.q_norm = upload_f32(f, b + "attn_q_a_norm.weight");
+        l.kv_norm = upload_f32(f, b + "attn_kv_a_norm.weight");
+        l.wq_a = load_linear(f, b + "attn_q_a");
+        l.wq_b = load_linear(f, b + "attn_q_b");
+        l.wkv = load_linear(f, b + "attn_kv");
+        l.wo_a = load_linear(f, b + "attn_output_a");
+        l.wo_b = load_linear(f, b + "attn_output_b");
+        l.gate_w = upload_f32(f, b + "ffn_gate_inp.weight");
+        const GgufTensor &gb = need(f, b + "exp_probs_b.bias");
+        if ((int)gb.dims[0] != kDsExperts) throw std::runtime_error("unexpected draft expert count");
+        const float *bh = (const float *)f.data(gb);
+        l.bias_h.assign(bh, bh + kDsExperts);
+        l.sh_w1 = load_linear(f, b + "ffn_gate_shexp");
+        l.sh_w3 = load_linear(f, b + "ffn_up_shexp");
+        l.sh_w2 = load_linear(f, b + "ffn_down_shexp");
+        const char *part[3] = {"gate", "up", "down"};
+        uint64_t at = 0;
+        for (int p = 0; p < 3; p++) {
+            const GgufTensor &t = need(f, b + "ffn_" + part[p] + "_exps.weight");
+            if (t.type != QT_MXFP4 || (int)t.dims[2] != kDsExperts) throw std::runtime_error("unexpected draft expert tensor");
+            l.exp_w[p] = f.data(t);
+            l.exp_bytes[p] = t.nbytes / kDsExperts;
+            if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
+            for (int x = 0; x < kDsExperts; x++)
+                CK(cudaMemcpy(m->ds_exp + ((size_t)s * kDsExperts + x) * slot + at, l.exp_w[p] + (size_t)x * l.exp_bytes[p],
+                              l.exp_bytes[p], cudaMemcpyHostToDevice));
+            at += l.exp_bytes[p];
+        }
+        l.win_kv = dalloc((size_t)c.window * c.head_dim);
+    }
+    m->ds_proj = load_linear(f, "dspark.main_proj");
+    m->ds_main_norm = upload_f32(f, "dspark.main_norm.weight");
+    m->ds_norm = upload_f32(f, "dspark.norm.weight");
+    m->ds_mk_embd = upload(f, need(f, "dspark.markov_embd.weight"));
+    m->ds_mk_head = upload(f, need(f, "dspark.markov_head.weight"));
+    const GgufTensor &cw = need(f, "dspark.confidence.weight");
+    const float *cwp = (const float *)f.data(cw);
+    m->ds_conf.assign(cwp, cwp + c.dim + 256);
+    m->mh = dalloc((size_t)kMaxPos * 3 * c.dim);
+    m->ds_mx = dalloc((size_t)kMaxPos * c.dim);
+    m->ds_emb = dalloc(256);
+    m->ds_bias = dalloc(c.vocab);
+    m->ds = true;
+}
+
 // ---- block / forward ---------------------------------------------------------------------------------
 
 void block(stbl_model *m, int il, int n) {
@@ -912,6 +1171,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
     for (int j = 0; j < n; j++)
         if (tokens[j] < 0 || tokens[j] >= c.vocab) throw std::runtime_error("token out of range");
+    ds_flush(m);  // the previous forward's kept positions, before mh is overwritten
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
     for (int j = 0; j < n; j++) m->history.push_back((int64_t)m->token_map[tokens[j]]);
@@ -924,6 +1184,9 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     }
     for (int il = 0; il < c.layers; il++) {
         if (m->L[il].engram >= 0) engram(m, il, n);
+        for (int t = 0; m->ds && t < 3; t++)  // the draft head reads the attention input of its target layers
+            if (il == kDsTargets[t])
+                for (int j = 0; j < n; j++) stbl_hc_mean(m->mh + ((size_t)j * 3 + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
         block(m, il, n);
         if (m->dump && n == 1) {
             std::vector<float> h = to_host(m, m->h, (int)H);
@@ -1081,6 +1344,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
         l.win_kv = dalloc((size_t)c.window * c.head_dim);
     }
+    const char *dsp = getenv("STBL_DSPARK");
+    if (dsp && dsp[0]) load_dspark(m, dsp, expert_bytes);  // before the cache is sized from free memory
     if (slots <= 0) {
         // MemAvailable less 12 GiB of headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves
         // out the page cache Linux can give back
@@ -1207,6 +1472,17 @@ void stbl_reset(stbl_model *m) {
     m->pos = 0;
     m->history.clear();
     m->batch_n = 0;
+    m->ds_pos = 0;
+}
+
+int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
+    try {
+        ds_draft(m, token, ids, conf);
+        return kDsBlock;
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
 }
 
 int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in,

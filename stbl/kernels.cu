@@ -622,6 +622,15 @@ __global__ void k_compress_pool(float *out, const float *kv, const float *score,
     out[c] = bf16r(acc);
 }
 
+// bf16(mean of the hc copies), the official h.mean(dim=2) of the bf16 residual stream.
+__global__ void k_hc_mean(float *out, const float *h, int hc, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float s = 0.f;
+    for (int j = 0; j < hc; j++) s += h[(size_t)j * dim + i];
+    out[i] = bf16r(s / hc);
+}
+
 __global__ void k_embed(float *h, const __nv_bfloat16 *table, int token, int dim, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) return;
@@ -739,6 +748,9 @@ void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *
 }
 void stbl_axpy(float *y, const float *x, float a, int n, cudaStream_t st) {
     k_axpy<<<GRID(n, 256), 256, 0, st>>>(y, x, a, n);
+}
+void stbl_hc_mean(float *out, const float *h, int hc, int dim, cudaStream_t st) {
+    k_hc_mean<<<GRID(dim, 256), 256, 0, st>>>(out, h, hc, dim);
 }
 void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st) {
     k_embed<<<GRID(dim, 256), 256, 0, st>>>(h, (const __nv_bfloat16 *)table, token, dim, hc);

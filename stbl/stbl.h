@@ -22,6 +22,9 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 int stbl_rollback(stbl_model *m, int keep);
 // Start over at position 0 (the caches are rewritten as positions are fed again).
 void stbl_reset(stbl_model *m);
+// DSpark (STBL_DSPARK=draft GGUF at open): the 5 tokens drafted after `token`, the greedy token that
+// follows the last position; conf[k] is the draft head's confidence logit. Returns 5, or -1.
+int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
 int stbl_vocab(const stbl_model *m);
 const char *stbl_error(const stbl_model *m);
 void stbl_stats(const stbl_model *m, uint64_t *expert_hits, uint64_t *expert_misses);
