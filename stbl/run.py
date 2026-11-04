@@ -86,16 +86,19 @@ def main():
     before = snapshot()
     out_ids, all_logits = [], []
     t0 = time.time()
-    passes = 0
+    passes, t_draft, t_verify = 0, 0.0, 0.0
     while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
         if not out_ids:
             out_ids.append(nxt), all_logits.append(logits.clone())
         if out_ids[-1] == tok.eos_token_id:
             break
         d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
+        t1 = time.time()
         if lib.stbl_draft(m, out_ids[-1], d, conf) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+        t2 = time.time()
         buf, g = step_n([out_ids[-1]] + list(d))
+        t_draft, t_verify = t_draft + t2 - t1, t_verify + time.time() - t2
         k = 0
         while k < 5 and d[k] == g[k]:
             k += 1
@@ -109,7 +112,8 @@ def main():
                 break
     if a.spec:
         del out_ids[a.tokens:], all_logits[a.tokens:]
-        print(f"stbl: spec {passes} passes, {(len(out_ids) - 1) / max(passes, 1):.2f} tokens per pass", flush=True)
+        print(f"stbl: spec {passes} passes, {(len(out_ids) - 1) / max(passes, 1):.2f} tokens per pass; per pass "
+              f"draft {t_draft / max(passes, 1) * 1000:.0f} ms, verify {t_verify / max(passes, 1) * 1000:.0f} ms", flush=True)
     for step in range(0 if a.spec else a.tokens):
         out_ids.append(nxt)
         all_logits.append(logits.clone())
