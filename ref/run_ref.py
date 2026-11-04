@@ -3,9 +3,12 @@
 The official inference/model.py runs unmodified; kernel.py in this directory replaces its tilelang
 kernels. Weights come straight from the official safetensors: dense ones are loaded once (with the
 same conversions as the official convert.py), routed experts are read on first use and kept in an
-LRU, and Engram table rows are read from the files on lookup. Text only (vision off), no DSpark.
+LRU, and Engram table rows are read from the files on lookup. Text only (vision off).
 
-usage: run_ref.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] | --ids 1,2,3
+--dspark also runs the official DSpark draft head (forward_spec) after every step and saves its
+draft tokens; the generated tokens stay those of plain greedy decoding.
+
+usage: run_ref.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--dspark] | --ids 1,2,3
 Writes prompt ids, generated ids and per-step fp32 logits (greedy decoding).
 STBL_REF_EMULATE=ds4 swaps in the ds4 GGUF engine's numerics (emulate_ds4.py) for comparison.
 STBL_REF_DUMP=FILE saves the residual stream after every block, [tokens, layers, hc*dim] bf16.
@@ -175,6 +178,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--thinking-mode", default="chat", choices=["chat", "thinking"])
     ap.add_argument("--stepwise", action="store_true", help="prefill one token at a time")
+    ap.add_argument("--dspark", action="store_true", help="also record the DSpark drafts of every step")
     a = ap.parse_args()
 
     torch.set_default_dtype(torch.bfloat16)
@@ -183,7 +187,9 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(CKPT)
     with open(os.path.join(CKPT, "inference", "config.json")) as f:
         cfg = json.load(f)
-    cfg.update(vision_n_layers=0, dspark_block_size=0, max_batch_size=1, max_seq_len=a.ctx, temperature=0)
+    cfg.update(vision_n_layers=0, max_batch_size=1, max_seq_len=a.ctx, temperature=0)
+    if not a.dspark:
+        cfg.update(dspark_block_size=0)
     args = M.ModelArgs(**{k: v for k, v in cfg.items() if k in M.ModelArgs.__dataclass_fields__})
 
     if a.ids:
@@ -212,7 +218,7 @@ def main():
             layer.ffn.gate.register_forward_hook(lambda mod, inp, out: routes.append(out[1].cpu()))
 
     tokens = torch.tensor([ids], dtype=torch.long)
-    out_ids, logits_all = [], []
+    out_ids, logits_all, drafts = [], [], []
     pos, cur = 0, tokens
     if a.stepwise:
         for t in ids[:-1]:
@@ -221,7 +227,11 @@ def main():
         cur = tokens[:, -1:]
     for step in range(a.tokens):
         t1 = time.time()
-        next_id, logits, _ = model.forward(cur, pos)
+        next_id, logits, main_hidden = model.forward(cur, pos)
+        if a.dspark:  # at the prompt only seeds the draft head's window; afterwards drafts the next tokens
+            spec = model.forward_spec(next_id, main_hidden, pos)
+            if spec is not None:
+                drafts.append(spec[0][0, 1:].tolist())
         pos += cur.size(1)
         tok = int(next_id[0])
         out_ids.append(tok)
@@ -232,7 +242,18 @@ def main():
         if tok == tokenizer.eos_token_id:
             break
     torch.save({"prompt_ids": ids, "ids": out_ids, "logits": torch.stack(logits_all),
-                "text": tokenizer.decode(out_ids)}, a.out)
+                "text": tokenizer.decode(out_ids), "drafts": drafts}, a.out)
+    if a.dspark:  # drafts[s] follows out_ids[s + 1]; accepted = matching prefix with the greedy tokens
+        acc = []
+        for s, d in enumerate(drafts):
+            k = 0
+            while k < len(d) and s + 2 + k <= len(out_ids) - 1 and d[k] == out_ids[s + 2 + k]:
+                k += 1
+            if s + 2 + len(d) <= len(out_ids) - 1:
+                acc.append(k)
+        if acc:
+            print(f"ref: dspark accepted per step mean {sum(acc) / len(acc):.2f} of {len(drafts[0])}, "
+                  f"histogram {[acc.count(i) for i in range(len(drafts[0]) + 1)]}", flush=True)
     if dump_path:
         n_layers = len(model.layers)
         calls = [torch.stack(dumped[i:i + n_layers], dim=1) for i in range(0, len(dumped), n_layers)]
