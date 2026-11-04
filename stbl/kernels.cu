@@ -30,6 +30,8 @@ __device__ __forceinline__ float pow2_ceil(float t) {
 }
 
 __device__ __forceinline__ float e8m0(uint8_t s) { return __uint_as_float((uint32_t)s << 23); }
+__device__ __forceinline__ float to_f32(float v) { return v; }
+__device__ __forceinline__ float to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
 
 __device__ __forceinline__ float e4m3_value(uint8_t c) {
     __nv_fp8_e4m3 v;
@@ -188,6 +190,92 @@ __global__ void k_gemv_mxfp4(MxBatch b, int rows, int k) {
         __syncwarp();
     }
     if (lane == 0) y[r] = bf16r(acc);
+}
+
+// Several positions at once: column c reads x + c * xs and writes y + c * rows; the weights are loaded
+// once for all n <= kCols columns, and every column gets exactly the arithmetic of the one-column kernel.
+constexpr int kCols = 8;
+
+// The block's 8 rows share each 32-block chunk of the n inputs, staged in shared memory (each 32-value
+// block padded to 36 floats so the lanes' 16-byte reads do not collide in a bank); the weights stream
+// past the L1.
+template <int NC>
+__global__ void k_gemv_fp8_n(float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k,
+                             int round_out) {
+    __shared__ __align__(16) float xs[NC][32 * 36];
+    const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    const bool live = r < rows;
+    const uint8_t *wr = w + (size_t)min(r, rows - 1) * k;
+    const uint8_t *sr = scale + (size_t)(min(r, rows - 1) / 32) * (k / 32);
+    const int nblk = k / 32;
+    float acc[NC] = {};
+    for (int kb0 = 0; kb0 < nblk; kb0 += 32) {
+        const int nb = min(32, nblk - kb0);
+        __syncthreads();
+        for (int i = threadIdx.x; i < NC * nb * 8; i += blockDim.x) {  // float4 units
+            const int c = i / (nb * 8), j = i % (nb * 8), blk = j / 8, q = j % 8;
+            *(float4 *)&xs[c][blk * 36 + q * 4] = *(const float4 *)(x + (size_t)c * k + (size_t)(kb0 + blk) * 32 + q * 4);
+        }
+        __syncthreads();
+        float bs[NC] = {};
+        if (live && lane < nb) {
+            const int kb = kb0 + lane;
+            const uint4 *wp = (const uint4 *)(wr + (size_t)kb * 32);
+            const uint4 w0 = __ldcs(wp), w1 = __ldcs(wp + 1);
+            const uint32_t wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            float wf[32];
+#pragma unroll
+            for (int q = 0; q < 8; q++)
+#pragma unroll
+                for (int b = 0; b < 4; b++) wf[q * 4 + b] = e4m3_value((wv[q] >> (8 * b)) & 0xff);
+            const float s = e8m0(sr[kb]);
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+                const float *xb = &xs[c][lane * 36];
+                float p[32];
+#pragma unroll
+                for (int q = 0; q < 8; q++) {
+                    const float4 xq = *(const float4 *)(xb + q * 4);
+                    p[q * 4] = __fmul_rn(xq.x, wf[q * 4]), p[q * 4 + 1] = __fmul_rn(xq.y, wf[q * 4 + 1]);
+                    p[q * 4 + 2] = __fmul_rn(xq.z, wf[q * 4 + 2]), p[q * 4 + 3] = __fmul_rn(xq.w, wf[q * 4 + 3]);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                    for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
+                bs[c] = p[0] * s;
+            }
+        }
+        for (int b = 0; b < nb; b++)
+#pragma unroll
+            for (int c = 0; c < NC; c++) acc[c] = __fadd_rn(acc[c], __shfl_sync(0xffffffffu, bs[c], b));
+    }
+    if (live && lane == 0)
+#pragma unroll
+        for (int c = 0; c < NC; c++) y[(size_t)c * rows + r] = round_out ? bf16r(acc[c]) : acc[c];
+}
+
+// bf16 (group_rows as in k_gemv_bf16; column c reads x + c * xs) and f32 weights, several columns.
+template <typename W>
+__global__ void k_gemv_wide_n(float *y, const W *w, const float *x, size_t xs, int rows, int k, int round_out,
+                              int group_rows, int n) {
+    const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    const W *wr = w + (size_t)r * k;
+    if (group_rows > 0) x += (size_t)(r / group_rows) * k;
+    float acc[kCols] = {};
+    for (int i = lane; i < k; i += 32) {
+        const float wv = to_f32(wr[i]);
+#pragma unroll
+        for (int c = 0; c < kCols; c++)
+            if (c < n) acc[c] += x[(size_t)c * xs + i] * wv;
+    }
+#pragma unroll
+    for (int c = 0; c < kCols; c++) {
+        if (c >= n) break;
+        const float a = warp_sum(acc[c]);
+        if (lane == 0) y[(size_t)c * rows + r] = round_out ? bf16r(a) : a;
+    }
 }
 
 // group_rows > 0: row r reads x + (r / group_rows) * k (the block-diagonal wo_a einsum).
@@ -559,6 +647,25 @@ void stbl_round_bf16(float *x, int n, cudaStream_t st) { k_round_bf16<<<GRID(n, 
 void stbl_gemv_fp8(float *y, const void *w, const void *scale, const float *x, int rows, int k, int round_out,
                    cudaStream_t st) {
     k_gemv_fp8<<<GRID(rows, 8), 256, 0, st>>>(y, (const uint8_t *)w, (const uint8_t *)scale, x, rows, k, round_out);
+}
+void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x, int rows, int k, int round_out, int n,
+                     cudaStream_t st) {
+    if (n == 1) return stbl_gemv_fp8(y, w, scale, x, rows, k, round_out, st);
+    const uint8_t *wb = (const uint8_t *)w, *sb = (const uint8_t *)scale;
+    switch (n) {
+#define FP8N(c) case c: k_gemv_fp8_n<c><<<GRID(rows, 8), 256, 0, st>>>(y, wb, sb, x, rows, k, round_out); break;
+        FP8N(2) FP8N(3) FP8N(4) FP8N(5) FP8N(6) FP8N(7) FP8N(8)
+#undef FP8N
+    }
+}
+void stbl_gemv_bf16_n(float *y, const void *w, const float *x, size_t xs, int rows, int k, int round_out, int group_rows,
+                      int n, cudaStream_t st) {
+    if (n == 1) return stbl_gemv_bf16(y, w, x, rows, k, round_out, group_rows, st);
+    k_gemv_wide_n<<<GRID(rows, 8), 256, 0, st>>>(y, (const __nv_bfloat16 *)w, x, xs, rows, k, round_out, group_rows, n);
+}
+void stbl_gemv_f32_n(float *y, const float *w, const float *x, int rows, int k, int round_out, int n, cudaStream_t st) {
+    if (n == 1) return stbl_gemv_f32(y, w, x, rows, k, round_out, st);
+    k_gemv_wide_n<<<GRID(rows, 8), 256, 0, st>>>(y, w, x, (size_t)k, rows, k, round_out, 0, n);
 }
 void stbl_gemv_mxfp4(float *y, const void *w, const float *x, int rows, int k, cudaStream_t st) {
     stbl_gemv_mxfp4_batch(&y, &w, &x, 1, rows, k, st);
