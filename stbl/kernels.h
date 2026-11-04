@@ -40,6 +40,11 @@ void stbl_hc_mixes(float *pre, float *post, float *comb, const float *x, const f
 void stbl_hc_pre(float *out, const float *x, const float *pre, int hc, int dim, cudaStream_t st);
 void stbl_hc_post(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
                   int dim, cudaStream_t st);
+void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
+                     const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st);
+void stbl_hc_pre_n(float *out, const float *x, const float *pre, int hc, int dim, int n_pos, cudaStream_t st);
+void stbl_hc_post_n(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
+                    int dim, int n_pos, cudaStream_t st);
 void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, const float *kv2, const int *idx,
                       int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st);
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st);

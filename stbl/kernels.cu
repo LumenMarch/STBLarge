@@ -415,9 +415,11 @@ __global__ void k_rope(float *x, const float *cos_sin, int heads, int width, int
 // The mix dot products, one block per row (its first warp: lane-strided sums, then the warp tree), and
 // as row `mix` the sum of squares (256 threads, warp sums added in order): the order of the validated
 // single-block kernel, spread over mix + 1 blocks. One result buffer: the engine runs one stream.
-__device__ float g_hc_part[65];
+__device__ float g_hc_part[8 * 65];  // [position][row]; blockIdx.y / blockIdx.x of the kernels below
 
 __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
+    x += (size_t)blockIdx.y * n;
+    float *part_out = g_hc_part + blockIdx.y * 65;
     __shared__ float part[8];
     const int m = blockIdx.x, lane = threadIdx.x & 31;
     if (m < mix) {
@@ -425,7 +427,7 @@ __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
         float a = 0.f;
         for (int i = lane; i < n; i += 32) a += fn[(size_t)m * n + i] * x[i];
         a = warp_sum(a);
-        if (lane == 0) g_hc_part[m] = a;
+        if (lane == 0) part_out[m] = a;
         return;
     }
     float s = 0.f;
@@ -436,15 +438,16 @@ __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
     if (threadIdx.x == 0) {
         float t = 0.f;
         for (int w = 0; w < (int)blockDim.x / 32; w++) t += part[w];
-        g_hc_part[mix] = t;
+        part_out[mix] = t;
     }
 }
 
 __global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *scale, const float *base, int hc,
                            int dim, int iters, float norm_eps, float hc_eps) {
+    pre += blockIdx.x * hc, post += blockIdx.x * hc, comb += blockIdx.x * hc * hc;
     const int n = hc * dim, mix = (2 + hc) * hc;
     __shared__ float mixes[65];
-    if ((int)threadIdx.x <= mix) mixes[threadIdx.x] = g_hc_part[threadIdx.x];
+    if ((int)threadIdx.x <= mix) mixes[threadIdx.x] = g_hc_part[blockIdx.x * 65 + threadIdx.x];
     __syncthreads();
     // One warp from here: lane j * hc + k holds comb[j][k] and gathers its row or column by shuffles,
     // adding in index order like the serial loops of the reference.
@@ -479,6 +482,7 @@ __global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *sc
 // hc_pre: out[d] = bf16(sum_j pre[j] * x[j][d]). Like torch: each product rounded, summed in j order
 // (no FMA contraction), so the result matches the reference bit for bit.
 __global__ void k_hc_pre(float *out, const float *x, const float *pre, int hc, int dim) {
+    out += (size_t)blockIdx.y * dim, x += (size_t)blockIdx.y * hc * dim, pre += blockIdx.y * hc;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= dim) return;
     float s = 0.f;
@@ -490,6 +494,8 @@ __global__ void k_hc_pre(float *out, const float *x, const float *pre, int hc, i
 // torch (see hc_pre).
 __global__ void k_hc_post(float *out, const float *x, const float *res, const float *post, const float *comb,
                           int hc, int dim) {
+    const size_t p = blockIdx.y;
+    out += p * hc * dim, x += p * dim, res += p * hc * dim, post += p * hc, comb += p * hc * hc;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= hc * dim) return;
     const int j = i / dim, d = i % dim;
@@ -795,18 +801,30 @@ void stbl_rms_norm(float *out, const float *x, const float *weight, int rows, in
 void stbl_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, cudaStream_t st) {
     k_rope<<<GRID(heads * rope / 2, 256), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse);
 }
+// n_pos <= 8 positions, each [hc][dim] in x, [hc] / [hc][hc] in pre, post, comb (bit for bit as one at a time).
+void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
+                     const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st) {
+    const int n = hc * dim, mix = (2 + hc) * hc;  // mix <= 64
+    k_hc_dot<<<dim3(mix + 1, n_pos), 256, 0, st>>>(x, fn, n, mix);
+    k_hc_mixes<<<n_pos, 96, 0, st>>>(pre, post, comb, scale, base, hc, dim, iters, norm_eps, hc_eps);
+}
 void stbl_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                    const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, cudaStream_t st) {
-    const int n = hc * dim, mix = (2 + hc) * hc;  // mix <= 64
-    k_hc_dot<<<mix + 1, 256, 0, st>>>(x, fn, n, mix);
-    k_hc_mixes<<<1, 96, 0, st>>>(pre, post, comb, scale, base, hc, dim, iters, norm_eps, hc_eps);
+    stbl_hc_mixes_n(pre, post, comb, x, fn, scale, base, hc, dim, iters, norm_eps, hc_eps, 1, st);
+}
+void stbl_hc_pre_n(float *out, const float *x, const float *pre, int hc, int dim, int n_pos, cudaStream_t st) {
+    k_hc_pre<<<dim3(GRID(dim, 256), n_pos), 256, 0, st>>>(out, x, pre, hc, dim);
 }
 void stbl_hc_pre(float *out, const float *x, const float *pre, int hc, int dim, cudaStream_t st) {
-    k_hc_pre<<<GRID(dim, 256), 256, 0, st>>>(out, x, pre, hc, dim);
+    stbl_hc_pre_n(out, x, pre, hc, dim, 1, st);
+}
+void stbl_hc_post_n(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
+                    int dim, int n_pos, cudaStream_t st) {
+    k_hc_post<<<dim3(GRID(hc * dim, 256), n_pos), 256, 0, st>>>(out, x, res, post, comb, hc, dim);
 }
 void stbl_hc_post(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
                   int dim, cudaStream_t st) {
-    k_hc_post<<<GRID(hc * dim, 256), 256, 0, st>>>(out, x, res, post, comb, hc, dim);
+    stbl_hc_post_n(out, x, res, post, comb, hc, dim, 1, st);
 }
 void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, const float *kv2, const int *idx,
                       int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st) {

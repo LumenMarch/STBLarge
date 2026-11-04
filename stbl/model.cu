@@ -1015,27 +1015,19 @@ void ds_block(stbl_model *m, int L, int i) {
     const int n = kDsBlock;
     const size_t H = (size_t)c.hc * c.dim, hc = c.hc;
     CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
-    for (int j = 0; j < n; j++) {
-        stbl_hc_mixes(m->pre_attn + j * hc, m->post + j * hc, m->comb + j * hc * hc, m->h + j * H, l.hc_fn[0],
-                      l.hc_scale[0], l.hc_base[0], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, m->st);
-        stbl_hc_pre(m->t0 + j * c.dim, m->h + j * H, m->pre_mix + j * hc, c.hc, c.dim, m->st);
-    }
+    stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
+                    c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
     ds_attention(m, l, i, m->xn, m->sub);
-    for (int j = 0; j < n; j++)
-        stbl_hc_post(m->h + j * H, m->sub + (size_t)j * c.dim, m->res + j * H, m->post + j * hc, m->comb + j * hc * hc,
-                     c.hc, c.dim, m->st);
+    stbl_hc_post_n(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, n, m->st);
     CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
-    for (int j = 0; j < n; j++) {
-        stbl_hc_mixes(m->pre_ffn + j * hc, m->post + j * hc, m->comb + j * hc * hc, m->h + j * H, l.hc_fn[1],
-                      l.hc_scale[1], l.hc_base[1], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, m->st);
-        stbl_hc_pre(m->t0 + j * c.dim, m->h + j * H, m->pre_attn + j * hc, c.hc, c.dim, m->st);
-    }
+    stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->h, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
+                    c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
     ds_moe(m, L, m->xn, m->sub);
-    for (int j = 0; j < n; j++)
-        stbl_hc_post(m->h + j * H, m->sub + (size_t)j * c.dim, m->res + j * H, m->post + j * hc, m->comb + j * hc * hc,
-                     c.hc, c.dim, m->st);
+    stbl_hc_post_n(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, n, m->st);
     CK(cudaMemcpyAsync(m->pre_mix, m->pre_ffn, n * hc * 4, cudaMemcpyDeviceToDevice, m->st));
 }
 
@@ -1055,7 +1047,7 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
     for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i);
-    for (int j = 0; j < n; j++) stbl_hc_pre(m->t0 + (size_t)j * c.dim, m->h + j * H, m->pre_mix + (size_t)j * c.hc, c.hc, c.dim, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
     stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
     std::vector<float> lg = to_host(m, m->logits, n * c.vocab);
@@ -1148,29 +1140,21 @@ void block(stbl_model *m, int il, int n) {
     Layer &l = m->L[il];
     const size_t H = (size_t)c.hc * c.dim, hc = c.hc;
     CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
-    for (int j = 0; j < n; j++) {
-        stbl_hc_mixes(m->pre_attn + j * hc, m->post + j * hc, m->comb + j * hc * hc, m->h + j * H, l.hc_fn[0],
-                      l.hc_scale[0], l.hc_base[0], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, m->st);
-        stbl_hc_pre(m->t0 + j * c.dim, m->h + j * H, m->pre_mix + j * hc, c.hc, c.dim, m->st);
-    }
+    stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
+                    c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
     mark(m, T_ATTN);
     attention(m, il, m->xn, m->sub, n);
     mark(m, T_HC);
-    for (int j = 0; j < n; j++)
-        stbl_hc_post(m->h + j * H, m->sub + (size_t)j * c.dim, m->res + j * H, m->post + j * hc, m->comb + j * hc * hc,
-                     c.hc, c.dim, m->st);
+    stbl_hc_post_n(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, n, m->st);
     CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
-    for (int j = 0; j < n; j++) {
-        stbl_hc_mixes(m->pre_ffn + j * hc, m->post + j * hc, m->comb + j * hc * hc, m->h + j * H, l.hc_fn[1],
-                      l.hc_scale[1], l.hc_base[1], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, m->st);
-        stbl_hc_pre(m->t0 + j * c.dim, m->h + j * H, m->pre_attn + j * hc, c.hc, c.dim, m->st);
-    }
+    stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->h, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
+                    c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
     moe(m, il, m->xn, m->sub, n);
-    for (int j = 0; j < n; j++)
-        stbl_hc_post(m->h + j * H, m->sub + (size_t)j * c.dim, m->res + j * H, m->post + j * hc, m->comb + j * hc * hc,
-                     c.hc, c.dim, m->st);
+    stbl_hc_post_n(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, n, m->st);
     CK(cudaMemcpyAsync(m->pre_mix, m->pre_ffn, n * hc * 4, cudaMemcpyDeviceToDevice, m->st));
 }
 
@@ -1205,7 +1189,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         }
     }
     mark(m, T_HEAD);
-    for (int j = 0; j < n; j++) stbl_hc_pre(m->t0 + (size_t)j * c.dim, m->h + j * H, m->pre_mix + (size_t)j * c.hc, c.hc, c.dim, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
     stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
     std::vector<float> lg = to_host(m, m->logits, n * c.vocab);  // also completes the stream (one_hot)
