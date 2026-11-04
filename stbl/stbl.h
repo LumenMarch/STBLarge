@@ -15,6 +15,13 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
 // Run one token at the next position. Writes fp32 logits when logits != NULL; returns the argmax
 // token, or -1 on error (see stbl_error).
 int stbl_step(stbl_model *m, int token, float *logits);
+// Run n <= 8 tokens at the next n positions in one pass, bit for bit as n stbl_step calls. Writes
+// [n][vocab] logits when logits != NULL and next[j] = the argmax after position j; returns 0, or -1.
+int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next);
+// Keep only the first `keep` positions of the last stbl_step_n (undoes the cache writes of the rest).
+int stbl_rollback(stbl_model *m, int keep);
+// Start over at position 0 (the caches are rewritten as positions are fed again).
+void stbl_reset(stbl_model *m);
 int stbl_vocab(const stbl_model *m);
 const char *stbl_error(const stbl_model *m);
 void stbl_stats(const stbl_model *m, uint64_t *expert_hits, uint64_t *expert_misses);

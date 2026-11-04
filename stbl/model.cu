@@ -1,5 +1,5 @@
-// STBLarge DeepSeek-V4.1 decode engine: the official inference/model.py forward for one token at a
-// time, on the lossless STBLarge GGUF. Routed experts stay on SSD and are read into a GPU LRU cache;
+// STBLarge DeepSeek-V4.1 decode engine: the official inference/model.py forward, for one position or a
+// few consecutive positions at a time (bit for bit the same), on the lossless STBLarge GGUF. Routed experts stay on SSD and are read into a GPU LRU cache;
 // Engram rows are read from the file on lookup; everything else is resident on the GPU.
 // STBL_DUMP=FILE appends the residual stream (hc x dim fp32) after every layer of every token;
 // STBL_DUMP_ROUTES=FILE appends the routed expert ids (int32, top-k order) of every layer.
@@ -80,6 +80,8 @@ struct Layer {
     float *comp_state_kv = nullptr, *comp_state_sc = nullptr;  // ratio > 1: [ratio][head_dim]
 };
 
+constexpr int kMaxPos = 8;  // positions per forward
+
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_N };
 
 struct Piece {
@@ -127,7 +129,9 @@ struct stbl_model {
     float *rope_plain = nullptr, *rope_comp = nullptr;
     // activations
     float *h, *h2, *res, *xn, *sub, *xq, *pre_mix, *pre_attn, *pre_ffn, *post, *comb;
-    float *t0, *qr, *q, *latent, *kbuf, *o, *low, *idx_q, *idx_w, *idx_score;
+    // activations: [kMaxPos][...] per position, except latent / kbuf / idx_score (used one position at a time)
+    float *t0, *qr, *q, *latent, *kbuf, *o, *low, *idx_q, *idx_w, *idx_score, *kvs, *compk, *compg;
+    uint8_t *eng_raw = nullptr;  // [kMaxPos][64 rows][264 bytes] on the device
     float *router, *moe_xq, *moe_g, *moe_u, *moe_mid, *moe_out, *moe_eo, *moe_y, *eng_vals, *eng_kv, *logits;
     int *attn_idx;
     ExpertCache ec;
@@ -135,7 +139,8 @@ struct stbl_model {
     int dfd = -1;
     std::vector<uint8_t *> rstage;
     std::vector<cudaStream_t> rstream;
-    std::vector<int> topk_shared, last_route;
+    std::vector<std::vector<int>> topk_shared = std::vector<std::vector<int>>(kMaxPos);  // per position
+    std::vector<int> last_route;
     // STBL_LOOKAHEAD: guessed experts of layer pred_layer, and whether each was uncached when guessed;
     // la = {uncached guesses, of them routed, misses at guessed layers, of them guessed}
     int ahead = 0, pred_layer = -1;
@@ -156,7 +161,17 @@ struct stbl_model {
     std::vector<std::thread> pf_threads;
     std::atomic<int> demand{0};  // demand reads in flight; prefetch readers wait while it is non-zero
     uint64_t pf[4] = {};         // issued, routed and landed, routed and still reading, cancelled
-    std::vector<char> candidates;
+    std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
+    // the last forward's positions, and the log of the slots it overwrote (position j, saved copy)
+    struct UndoRec {
+        float *dst, *saved;
+        size_t n;
+        int j;
+    };
+    int batch_pos0 = 0, batch_n = 0;
+    std::vector<UndoRec> undo;
+    float *undo_mem = nullptr;
+    size_t undo_cap = 0, undo_used = 0;
     FILE *dump = nullptr, *dump_routes = nullptr;
     // STBL_TIMING
     bool timing = false;
@@ -421,62 +436,104 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
     return 1;
 }
 
-// ---- MoE ------------------------------------------------------------------------------------------
+// ---- several positions --------------------------------------------------------------------------
+// A forward of n <= kMaxPos consecutive positions (pos .. pos + n - 1) runs layer by layer: the weight
+// products of a layer take all positions at once (each column computed as a one-position call would),
+// the rest runs position by position in order. So the n positions give bit for bit the results of n
+// one-position forwards. With n > 1 every overwrite of a position's window KV slot or compressor state
+// slot is logged first, so that stbl_rollback can drop the later positions of the batch.
 
-void moe(stbl_model *m, int il, const float *x, float *out) {
-    const Cfg &c = m->c;
-    Layer &l = m->L[il];
-    mark(m, T_ROUTER);
-    stbl_gemv_f32(m->router, l.gate_w, x, c.experts, c.dim, 0, m->st);
-    stbl_sqrt_softplus(m->router, c.experts, m->st);
-    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = m->prefetch2 > 0 && il + 2 < c.layers;
-    if (ahead) {
-        stbl_gemv_f32(m->router2, m->L[il + 1].gate_w, x, c.experts, c.dim, 0, m->st);
-        stbl_sqrt_softplus(m->router2, c.experts, m->st);
+void undo_save(stbl_model *m, float *dst, size_t n, int j) {
+    if (m->batch_n <= 1) return;
+    if (m->undo_used + n > m->undo_cap) throw std::runtime_error("undo log full");
+    float *saved = m->undo_mem + m->undo_used;
+    CK(cudaMemcpyAsync(saved, dst, n * 4, cudaMemcpyDeviceToDevice, m->st));
+    m->undo.push_back({dst, saved, n, j});
+    m->undo_used += n;
+}
+
+// y[n][rows] = W x[n][k]; FP8 weights quantize the inputs to FP8 per 32 first (into m->xq).
+void gemv_n(stbl_model *m, const Linear &l, float *y, const float *x, int n, bool round_out, bool xq_ready = false) {
+    if (l.type == QT_STBL_E4M3) {
+        if (!xq_ready) {
+            CK(cudaMemcpyAsync(m->xq, x, (size_t)n * l.k * 4, cudaMemcpyDeviceToDevice, m->st));
+            stbl_act_quant_fp8(m->xq, n * l.k, m->st);
+        }
+        stbl_gemv_fp8_n(y, l.w, l.s, m->xq, l.rows, l.k, round_out, n, m->st);
+    } else if (l.type == QT_BF16) {
+        stbl_gemv_bf16_n(y, l.w, x, (size_t)l.k, l.rows, l.k, round_out, 0, n, m->st);
+    } else {
+        stbl_gemv_f32_n(y, (const float *)l.w, x, l.rows, l.k, round_out, n, m->st);
     }
-    if (ahead2) {
-        stbl_gemv_f32(m->router3, m->L[il + 2].gate_w, x, c.experts, c.dim, 0, m->st);
-        stbl_sqrt_softplus(m->router3, c.experts, m->st);
-    }
-    const std::vector<float> sc = to_host(m, m->router, c.experts);
-    const std::vector<float> s3 = ahead2 ? to_host(m, m->router3, c.experts) : std::vector<float>();
-    const std::vector<float> &bias = l.bias_h;
-    std::vector<int> order(c.experts);
-    std::iota(order.begin(), order.end(), 0);
-    std::partial_sort(order.begin(), order.begin() + c.topk, order.end(), [&](int a, int b) {
-        const float va = sc[a] + bias[a], vb = sc[b] + bias[b];
+}
+
+// Stable top-k of s + bias (ties to the lower index), as the router and the guesses sort.
+std::vector<int> top_k(const float *s, const std::vector<float> &bias, int n, int k) {
+    std::vector<int> o(n);
+    std::iota(o.begin(), o.end(), 0);
+    std::partial_sort(o.begin(), o.begin() + k, o.end(), [&](int a, int b) {
+        const float va = s[a] + bias[a], vb = s[b] + bias[b];
         return va > vb || (va == vb && a < b);
     });
-    float sum = 0.f;
-    for (int i = 0; i < c.topk; i++) sum += sc[order[i]];
-    m->last_route.assign(order.begin(), order.begin() + c.topk);
-    if (m->pred_layer == il) {
-        auto routed = [&](int e) { return std::find(order.begin(), order.begin() + c.topk, e) != order.begin() + c.topk; };
+    o.resize(k);
+    return o;
+}
+
+// ---- MoE ------------------------------------------------------------------------------------------
+
+void moe(stbl_model *m, int il, const float *x, float *out, int n) {
+    const Cfg &c = m->c;
+    Layer &l = m->L[il];
+    const int E = c.experts, K = c.topk;
+    mark(m, T_ROUTER);
+    stbl_gemv_f32_n(m->router, l.gate_w, x, E, c.dim, 0, n, m->st);
+    stbl_sqrt_softplus(m->router, n * E, m->st);
+    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = m->prefetch2 > 0 && il + 2 < c.layers;
+    if (ahead) {
+        stbl_gemv_f32_n(m->router2, m->L[il + 1].gate_w, x, E, c.dim, 0, n, m->st);
+        stbl_sqrt_softplus(m->router2, n * E, m->st);
+    }
+    if (ahead2) {
+        stbl_gemv_f32_n(m->router3, m->L[il + 2].gate_w, x, E, c.dim, 0, n, m->st);
+        stbl_sqrt_softplus(m->router3, n * E, m->st);
+    }
+    const std::vector<float> sc = to_host(m, m->router, n * E);
+    const std::vector<float> s3 = ahead2 ? to_host(m, m->router3, n * E) : std::vector<float>();
+    std::vector<std::vector<int>> order(n);
+    std::vector<float> sum(n, 0.f);
+    std::vector<int> routed_all;  // distinct experts of all positions, by position then rank
+    for (int j = 0; j < n; j++) {
+        order[j] = top_k(sc.data() + (size_t)j * E, l.bias_h, E, K);
+        for (int i = 0; i < K; i++) sum[j] += sc[(size_t)j * E + order[j][i]];
+        for (int e : order[j])
+            if (std::find(routed_all.begin(), routed_all.end(), e) == routed_all.end()) routed_all.push_back(e);
+    }
+    m->last_route = order[n - 1];
+    auto routed = [&](int e) { return std::find(routed_all.begin(), routed_all.end(), e) != routed_all.end(); };
+    if (m->pred_layer == il && n == 1) {
         for (size_t i = 0; i < m->pred.size(); i++)
             if (m->pred_cold[i]) m->la[0]++, m->la[1] += routed(m->pred[i]);
-        for (int i = 0; i < c.topk; i++)
-            if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)order[i]))
-                m->la[2]++, m->la[3] += std::find(m->pred.begin(), m->pred.end(), order[i]) != m->pred.end();
+        for (int i = 0; i < K; i++)
+            if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)order[0][i]))
+                m->la[2]++, m->la[3] += std::find(m->pred.begin(), m->pred.end(), order[0][i]) != m->pred.end();
     }
-    if (ahead) {
-        const std::vector<float> s2 = to_host(m, m->router2, c.experts);
-        const std::vector<float> &b2 = m->L[il + 1].bias_h;
-        std::vector<int> o2(c.experts);
-        std::iota(o2.begin(), o2.end(), 0);
-        const int k2 = std::min(m->ahead, c.experts);
-        std::partial_sort(o2.begin(), o2.begin() + k2, o2.end(), [&](int a, int b) {
-            const float va = s2[a] + b2[a], vb = s2[b] + b2[b];
-            return va > vb || (va == vb && a < b);
-        });
-        m->pred.assign(o2.begin(), o2.begin() + k2);
-        m->pred_cold.assign(k2, 0);
-        for (int i = 0; i < k2; i++) m->pred_cold[i] = !m->ec.where.count((uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
+    if (ahead) {  // the guesses of every position, interleaved by rank
+        const std::vector<float> s2 = to_host(m, m->router2, n * E);
+        const int k2 = std::min(m->ahead, E);
+        std::vector<std::vector<int>> g(n);
+        for (int j = 0; j < n; j++) g[j] = top_k(s2.data() + (size_t)j * E, m->L[il + 1].bias_h, E, k2);
+        m->pred.clear();
+        for (int r = 0; r < k2; r++)
+            for (int j = 0; j < n; j++)
+                if (std::find(m->pred.begin(), m->pred.end(), g[j][r]) == m->pred.end()) m->pred.push_back(g[j][r]);
+        m->pred_cold.assign(m->pred.size(), 0);
+        for (size_t i = 0; i < m->pred.size(); i++)
+            m->pred_cold[i] = !m->ec.where.count((uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
         m->pred_layer = il + 1;
     }
     if (m->dump_routes)
-        for (int i = 0; i < c.topk; i++) fwrite(&order[i], 4, 1, m->dump_routes);
+        for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->dump_routes);
     if (m->prefetch > 0) {  // this layer's unrouted guesses: cancel the ones not started; forget landed older ones
-        auto routed = [&](int e) { return std::find(order.begin(), order.begin() + c.topk, e) != order.begin() + c.topk; };
         for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
             PfJob &jb = *it->second;
             int state = 0;
@@ -496,55 +553,61 @@ void moe(stbl_model *m, int il, const float *x, float *out) {
     }
     // m->st is idle here (to_host synced it), so evicted slots are no longer read by earlier kernels.
     // Cached experts of this layer are touched first so that a miss cannot evict one of them.
-    for (int i = 0; i < c.topk; i++) {
-        auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)order[i]);
+    for (int e : routed_all) {
+        auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
         if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
     }
     std::vector<Piece> ps;
-    std::vector<const uint8_t *> ew(c.topk);
-    std::vector<char> missing(c.topk);
-    std::vector<std::shared_ptr<PfJob>> pending(c.topk);
-    for (int i = 0; i < c.topk; i++) missing[i] = expert(m, il, order[i], ps, &ew[i], &pending[i]) != 0;
-    CK(cudaMemsetAsync(m->moe_y, 0, (size_t)c.dim * 4, m->st));
-    CK(cudaMemcpyAsync(m->moe_xq, x, (size_t)c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-    stbl_act_quant_fp8(m->moe_xq, c.dim, m->st);
+    const int U = (int)routed_all.size();
+    std::vector<const uint8_t *> ew(U);
+    std::vector<char> missing(U);
+    std::vector<std::shared_ptr<PfJob>> pending(U);
+    for (int u = 0; u < U; u++) missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u]) != 0;
+    auto uidx = [&](int e) { return (int)(std::find(routed_all.begin(), routed_all.end(), e) - routed_all.begin()); };
+    CK(cudaMemsetAsync(m->moe_y, 0, (size_t)n * c.dim * 4, m->st));
+    CK(cudaMemcpyAsync(m->moe_xq, x, (size_t)n * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_act_quant_fp8(m->moe_xq, n * c.dim, m->st);
     const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
-    // expert i's output goes to moe_eo[i]; the outputs are added in top-k order at the end, so queueing
-    // the cached experts and the shared expert before the reads finish does not change the sums
-    // the experts with missing[i] == want, batched: gate and up in one launch, then SwiGLU, quantization
-    // and down, each in one launch; every row is computed as it would be one expert at a time
+    // (position j, rank i) pairs whose expert has missing == want, kMxBatch / 2 at a time: gate and up in
+    // one launch, then SwiGLU, quantization and down, each in one launch; pair (j, i) lands in
+    // moe_eo[j][i], and the outputs are added in top-k order at the end, so the order the pairs run in
+    // does not change the sums
     auto run_experts = [&](bool want) {
-        std::vector<int> idx;
-        for (int i = 0; i < c.topk; i++)
-            if ((bool)missing[i] == want) idx.push_back(i);
-        const int n = (int)idx.size();
-        if (n == 0) return;
-        std::vector<float *> y(2 * n), yd(n);
-        std::vector<const void *> w(2 * n), wd(n);
-        std::vector<const float *> xs(2 * n, m->moe_xq), xd(n);
-        std::vector<float> ws(n);
-        for (int j = 0; j < n; j++) {
-            const int i = idx[j];
-            float wt = sc[order[i]];
-            wt /= sum + 1e-20f;
-            wt *= c.route_scale;
-            ws[j] = wt;
-            y[j] = m->moe_g + (size_t)j * c.inter, w[j] = ew[i];
-            y[n + j] = m->moe_u + (size_t)j * c.inter, w[n + j] = ew[i] + up;
-            yd[j] = m->moe_eo + (size_t)i * c.dim, wd[j] = ew[i] + down, xd[j] = m->moe_mid + (size_t)j * c.inter;
+        std::vector<std::pair<int, int>> pairs;
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < K; i++)
+                if ((bool)missing[uidx(order[j][i])] == want) pairs.emplace_back(j, i);
+        for (size_t p0 = 0; p0 < pairs.size(); p0 += kMxBatch / 2) {
+            const int b = (int)std::min<size_t>(kMxBatch / 2, pairs.size() - p0);
+            std::vector<float *> y(2 * b), yd(b);
+            std::vector<const void *> w(2 * b), wd(b);
+            std::vector<const float *> xs(2 * b), xd(b);
+            std::vector<float> ws(b);
+            for (int q = 0; q < b; q++) {
+                const int j = pairs[p0 + q].first, i = pairs[p0 + q].second;
+                const uint8_t *we = ew[uidx(order[j][i])];
+                float wt = sc[(size_t)j * E + order[j][i]];
+                wt /= sum[j] + 1e-20f;
+                wt *= c.route_scale;
+                ws[q] = wt;
+                xs[q] = xs[b + q] = m->moe_xq + (size_t)j * c.dim;
+                y[q] = m->moe_g + (size_t)q * c.inter, w[q] = we;
+                y[b + q] = m->moe_u + (size_t)q * c.inter, w[b + q] = we + up;
+                yd[q] = m->moe_eo + ((size_t)j * K + i) * c.dim, wd[q] = we + down, xd[q] = m->moe_mid + (size_t)q * c.inter;
+            }
+            stbl_gemv_mxfp4_batch(y.data(), w.data(), xs.data(), 2 * b, c.inter, c.dim, m->st);
+            stbl_swiglu_batch(m->moe_mid, m->moe_g, m->moe_u, ws.data(), b, c.swiglu_limit, c.inter, m->st);
+            stbl_act_quant_fp8(m->moe_mid, b * c.inter, m->st);
+            stbl_gemv_mxfp4_batch(yd.data(), wd.data(), xd.data(), b, c.dim, c.inter, m->st);
         }
-        stbl_gemv_mxfp4_batch(y.data(), w.data(), xs.data(), 2 * n, c.inter, c.dim, m->st);
-        stbl_swiglu_batch(m->moe_mid, m->moe_g, m->moe_u, ws.data(), n, c.swiglu_limit, c.inter, m->st);
-        stbl_act_quant_fp8(m->moe_mid, n * c.inter, m->st);
-        stbl_gemv_mxfp4_batch(yd.data(), wd.data(), xd.data(), n, c.dim, c.inter, m->st);
     };
     mark(m, T_EXPERT);
     run_experts(false);
     mark(m, T_SHARED);
-    gemv(m, l.sh_w1, m->moe_g, x, true);
-    gemv(m, l.sh_w3, m->moe_u, x, true, l.sh_w1.type == QT_STBL_E4M3);
-    stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, c.inter, m->st);
-    gemv(m, l.sh_w2, m->moe_out, m->moe_mid, true);
+    gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
+    gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
+    stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
+    gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
     mark(m, T_READ);
     read_pieces(m, ps);  // the GPU runs the kernels queued above meanwhile
     for (auto &jb : pending) {
@@ -552,8 +615,8 @@ void moe(stbl_model *m, int il, const float *x, float *out) {
         while (jb->state.load() == 1) std::this_thread::yield();
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
-    auto issue = [&](int layer, const std::vector<int> &guess, int n) {  // under pf_mu
-        for (int i = 0; i < std::min<int>(n, (int)guess.size()); i++) {
+    auto issue = [&](int layer, const std::vector<int> &guess, int count) {  // under pf_mu
+        for (int i = 0; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
             if (m->ec.where.count(key)) continue;
             auto jb = std::make_shared<PfJob>();
@@ -569,27 +632,26 @@ void moe(stbl_model *m, int il, const float *x, float *out) {
     };
     if (m->prefetch > 0 && m->pred_layer == il + 1) {
         std::lock_guard<std::mutex> lk(m->pf_mu);
-        issue(il + 1, m->pred, m->prefetch);
+        issue(il + 1, m->pred, n == 1 ? m->prefetch : (int)m->pred.size());
         if (ahead2) {
-            const std::vector<float> &b3 = m->L[il + 2].bias_h;
-            std::vector<int> o3(c.experts);
-            std::iota(o3.begin(), o3.end(), 0);
-            const int k3 = std::min(m->prefetch2, c.experts);
-            std::partial_sort(o3.begin(), o3.begin() + k3, o3.end(), [&](int a, int b) {
-                const float va = s3[a] + b3[a], vb = s3[b] + b3[b];
-                return va > vb || (va == vb && a < b);
-            });
-            o3.resize(k3);
-            issue(il + 2, o3, k3);
+            const int k3 = std::min(m->prefetch2, E);
+            std::vector<int> o3;
+            for (int j = 0; j < n; j++)
+                for (int e : top_k(s3.data() + (size_t)j * E, m->L[il + 2].bias_h, E, k3))
+                    if (std::find(o3.begin(), o3.end(), e) == o3.end()) o3.push_back(e);
+            issue(il + 2, o3, (int)o3.size());
         }
         m->pf_cv.notify_all();
     }
     mark(m, T_EXPERT);
     run_experts(true);
-    for (int i = 0; i < c.topk; i++) stbl_axpy(m->moe_y, m->moe_eo + (size_t)i * c.dim, 1.f, c.dim, m->st);
-    stbl_axpy(m->moe_y, m->moe_out, 1.f, c.dim, m->st);
-    CK(cudaMemcpyAsync(out, m->moe_y, (size_t)c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-    stbl_round_bf16(out, c.dim, m->st);
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < K; i++)
+            stbl_axpy(m->moe_y + (size_t)j * c.dim, m->moe_eo + ((size_t)j * K + i) * c.dim, 1.f, c.dim, m->st);
+        stbl_axpy(m->moe_y + (size_t)j * c.dim, m->moe_out + (size_t)j * c.dim, 1.f, c.dim, m->st);
+    }
+    CK(cudaMemcpyAsync(out, m->moe_y, (size_t)n * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_round_bf16(out, n * c.dim, m->st);
     mark(m, T_HC);
 }
 
@@ -619,22 +681,18 @@ std::vector<char> candidate_mask(const std::vector<float> &s, int n, int blocks,
     return keep;
 }
 
-// Indexer of an index source layer: scores the compressed positions and keeps the top index_topk.
-void indexer(stbl_model *m, int il, const float *x, int comp_len, const float *rope_cs) {
+// Indexer scores of position j of an index source layer (its idx_q / idx_w already computed): keeps the
+// top index_topk compressed positions as that position's shared picks.
+void index_pick(stbl_model *m, int il, int j, int comp_len) {
     const Cfg &c = m->c;
-    Layer &l = m->L[il];
     const Layer &owner = m->L[owner_of(c, il)];
-    gemv(m, l.idx_wq_b, m->idx_q, m->qr, true);
-    stbl_rope(m->idx_q, rope_cs, c.ih, c.idim, c.rope, 0, m->st);
-    stbl_act_quant_fp4(m->idx_q, c.ih * c.idim, 32, 0, m->st);
-    gemv(m, l.idx_proj, m->idx_w, x, true);
-    stbl_scale_bf16(m->idx_w, (float)(1.0 / sqrt((double)c.idim) * (1.0 / sqrt((double)c.ih))), c.ih, m->st);
-    stbl_index_score(m->idx_score, m->idx_q, owner.idx_k, m->idx_w, comp_len, c.ih, c.idim, m->st);
+    stbl_index_score(m->idx_score, m->idx_q + (size_t)j * c.ih * c.idim, owner.idx_k, m->idx_w + (size_t)j * c.ih,
+                     comp_len, c.ih, c.idim, m->st);
     std::vector<float> s = to_host(m, m->idx_score, comp_len);
     if (il == c.cand_layer) {
-        m->candidates = candidate_mask(s, comp_len, c.cand_blocks, c.cand_block);
+        m->cand[j] = candidate_mask(s, comp_len, c.cand_blocks, c.cand_block);
     } else if (c.cand_layer >= 0 && il > c.cand_layer) {
-        for (int i = 0; i < comp_len; i++) if (!m->candidates[i]) s[i] = -INFINITY;
+        for (int i = 0; i < comp_len; i++) if (!m->cand[j][i]) s[i] = -INFINITY;
     }
     std::vector<int> o(comp_len);
     std::iota(o.begin(), o.end(), 0);
@@ -642,122 +700,149 @@ void indexer(stbl_model *m, int il, const float *x, int comp_len, const float *r
     std::partial_sort(o.begin(), o.begin() + k, o.end(), [&](int a, int b) { return s[a] > s[b] || (s[a] == s[b] && a < b); });
     o.resize(k);
     std::sort(o.begin(), o.end());
-    m->topk_shared.clear();
-    for (int p : o) m->topk_shared.push_back(c.window + p);  // decode: every pick is < comp_len, so valid
+    m->topk_shared[j].clear();
+    for (int p : o) m->topk_shared[j].push_back(c.window + p);  // decode: every pick is < comp_len, so valid
 }
 
-void attention(stbl_model *m, int il, const float *x, float *out) {
+void attention(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    const int pos = m->pos, ratio = c.ratio[il];
-    const float *cs = (ratio ? m->rope_comp : m->rope_plain) + (size_t)pos * c.rope;
-    gemv(m, l.wq_a, m->t0, x, true);
-    stbl_rms_norm(m->qr, m->t0, l.q_norm, 1, c.q_rank, c.eps, m->st);
-    gemv(m, l.wkv, m->t0, x, true, l.wq_a.type == QT_STBL_E4M3);  // before wq_b, which requantizes m->xq
-    float *kv = l.win_kv + (size_t)(pos % c.window) * c.head_dim;
-    stbl_rms_norm(kv, m->t0, l.kv_norm, 1, c.head_dim, c.eps, m->st);
-    stbl_rope(kv, cs, 1, c.head_dim, c.rope, 0, m->st);
-    stbl_act_quant_fp8(kv, c.head_dim, m->st);
-    gemv(m, l.wq_b, m->q, m->qr, true);
-    stbl_rope(m->q, cs, c.heads, c.head_dim, c.rope, 0, m->st);
-    std::vector<int> idx;
-    for (int s = 0; s < c.window && s <= pos; s++) idx.push_back(s);
+    const int ratio = c.ratio[il];
+    const size_t qd = (size_t)c.heads * c.head_dim;
+    auto cs = [&](int j) { return (ratio ? m->rope_comp : m->rope_plain) + (size_t)(m->pos + j) * c.rope; };
+    gemv_n(m, l.wq_a, m->t0, x, n, true);
+    stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
+    gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);  // before wq_b, which requantizes m->xq
+    stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
+    for (int j = 0; j < n; j++) stbl_rope(m->kvs + (size_t)j * c.head_dim, cs(j), 1, c.head_dim, c.rope, 0, m->st);
+    stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
+    gemv_n(m, l.wq_b, m->q, m->qr, n, true);
+    for (int j = 0; j < n; j++) stbl_rope(m->q + (size_t)j * qd, cs(j), c.heads, c.head_dim, c.rope, 0, m->st);
     const float *comp_kv = nullptr;
     if (ratio) {
-        const Layer &owner = m->L[owner_of(c, il)];
-        comp_kv = owner.comp_kv;
-        const int comp_len = (pos + 1) / ratio;
-        bool have_latent = false;
-        if (l.kv_source) {  // Compressor
-            if (ratio == 1) {
-                gemv(m, l.comp_wkv, m->t0, x, true);
-                stbl_rms_norm(m->latent, m->t0, l.comp_norm, 1, c.head_dim, c.eps, m->st);
-                have_latent = true;
-            } else {
-                const int slot = pos % ratio;
-                gemv(m, l.comp_wkv, l.comp_state_kv + (size_t)slot * c.head_dim, x, false);
-                gemv(m, l.comp_gate, l.comp_state_sc + (size_t)slot * c.head_dim, x, false);
-                if ((pos + 1) % ratio == 0) {
-                    stbl_compress_pool(m->t0, l.comp_state_kv, l.comp_state_sc, ratio, c.head_dim, m->st);
-                    stbl_rms_norm(m->latent, m->t0, l.comp_norm, 1, c.head_dim, c.eps, m->st);
+        comp_kv = m->L[owner_of(c, il)].comp_kv;
+        if (l.kv_source) {
+            gemv_n(m, l.comp_wkv, m->compk, x, n, ratio == 1);
+            if (ratio > 1) gemv_n(m, l.comp_gate, m->compg, x, n, false);
+        }
+        if (l.index_source) {
+            gemv_n(m, l.idx_wq_b, m->idx_q, m->qr, n, true);
+            for (int j = 0; j < n; j++)
+                stbl_rope(m->idx_q + (size_t)j * c.ih * c.idim, cs(j), c.ih, c.idim, c.rope, 0, m->st);
+            stbl_act_quant_fp4(m->idx_q, n * c.ih * c.idim, 32, 0, m->st);
+            gemv_n(m, l.idx_proj, m->idx_w, x, n, true);
+            stbl_scale_bf16(m->idx_w, (float)(1.0 / sqrt((double)c.idim) * (1.0 / sqrt((double)c.ih))), n * c.ih, m->st);
+        }
+    }
+    std::vector<std::vector<int>> idx(n);
+    for (int j = 0; j < n; j++) {
+        const int pos = m->pos + j;
+        float *slot_kv = l.win_kv + (size_t)(pos % c.window) * c.head_dim;
+        undo_save(m, slot_kv, c.head_dim, j);
+        CK(cudaMemcpyAsync(slot_kv, m->kvs + (size_t)j * c.head_dim, (size_t)c.head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+        for (int s = 0; s < c.window && s <= pos; s++) idx[j].push_back(s);
+        if (ratio) {
+            const int comp_len = (pos + 1) / ratio;
+            bool have_latent = false;
+            if (l.kv_source) {  // Compressor
+                if (ratio == 1) {
+                    stbl_rms_norm(m->latent, m->compk + (size_t)j * c.head_dim, l.comp_norm, 1, c.head_dim, c.eps, m->st);
                     have_latent = true;
+                } else {
+                    const int slot = pos % ratio;
+                    float *skv = l.comp_state_kv + (size_t)slot * c.head_dim, *ssc = l.comp_state_sc + (size_t)slot * c.head_dim;
+                    undo_save(m, skv, c.head_dim, j);
+                    undo_save(m, ssc, c.head_dim, j);
+                    CK(cudaMemcpyAsync(skv, m->compk + (size_t)j * c.head_dim, (size_t)c.head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+                    CK(cudaMemcpyAsync(ssc, m->compg + (size_t)j * c.head_dim, (size_t)c.head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+                    if ((pos + 1) % ratio == 0) {
+                        stbl_compress_pool(m->t0, l.comp_state_kv, l.comp_state_sc, ratio, c.head_dim, m->st);
+                        stbl_rms_norm(m->latent, m->t0, l.comp_norm, 1, c.head_dim, c.eps, m->st);
+                        have_latent = true;
+                    }
                 }
             }
-        }
-        const float *lat_cs = m->rope_comp + (size_t)(pos + 1 - ratio) * c.rope;
-        if (l.index_source) {
-            if (have_latent) {  // index keys from the latent before its RoPE
-                gemv(m, l.idx_wk, m->t0, m->latent, true);
-                stbl_rms_norm(m->kbuf, m->t0, l.idx_k_norm, 1, c.idim, c.eps, m->st);
-                stbl_rope(m->kbuf, lat_cs, 1, c.idim, c.rope, 0, m->st);
-                stbl_act_quant_fp4(m->kbuf, c.idim, 32, 0, m->st);
-                CK(cudaMemcpyAsync(l.idx_k + (size_t)(pos / ratio) * c.idim, m->kbuf, (size_t)c.idim * 4,
+            const float *lat_cs = m->rope_comp + (size_t)(pos + 1 - ratio) * c.rope;
+            if (l.index_source) {
+                if (have_latent) {  // index keys from the latent before its RoPE
+                    gemv(m, l.idx_wk, m->t0, m->latent, true);
+                    stbl_rms_norm(m->kbuf, m->t0, l.idx_k_norm, 1, c.idim, c.eps, m->st);
+                    stbl_rope(m->kbuf, lat_cs, 1, c.idim, c.rope, 0, m->st);
+                    stbl_act_quant_fp4(m->kbuf, c.idim, 32, 0, m->st);
+                    CK(cudaMemcpyAsync(l.idx_k + (size_t)(pos / ratio) * c.idim, m->kbuf, (size_t)c.idim * 4,
+                                       cudaMemcpyDeviceToDevice, m->st));
+                }
+                if (comp_len == 0) m->topk_shared[j].clear();
+                else index_pick(m, il, j, comp_len);
+            }
+            if (have_latent) {
+                stbl_rope(m->latent, lat_cs, 1, c.head_dim, c.rope, 0, m->st);
+                stbl_act_quant_fp4(m->latent, c.head_dim, 16, 1, m->st);
+                CK(cudaMemcpyAsync(l.comp_kv + (size_t)(pos / ratio) * c.head_dim, m->latent, (size_t)c.head_dim * 4,
                                    cudaMemcpyDeviceToDevice, m->st));
             }
-            if (comp_len == 0) m->topk_shared.clear();
-            else indexer(m, il, x, comp_len, cs);
+            for (int p : m->topk_shared[j]) idx[j].push_back(p);
         }
-        if (have_latent) {
-            stbl_rope(m->latent, lat_cs, 1, c.head_dim, c.rope, 0, m->st);
-            stbl_act_quant_fp4(m->latent, c.head_dim, 16, 1, m->st);
-            CK(cudaMemcpyAsync(l.comp_kv + (size_t)(pos / ratio) * c.head_dim, m->latent, (size_t)c.head_dim * 4,
-                               cudaMemcpyDeviceToDevice, m->st));
-        }
-        for (int p : m->topk_shared) idx.push_back(p);
+        int *aidx = m->attn_idx + (size_t)j * (c.window + c.index_topk + 8);
+        CK(cudaMemcpyAsync(aidx, idx[j].data(), idx[j].size() * 4, cudaMemcpyHostToDevice, m->st));
+        stbl_sparse_attn(m->o + (size_t)j * qd, m->q + (size_t)j * qd, l.win_kv, c.window, comp_kv ? comp_kv : l.win_kv,
+                         aidx, (int)idx[j].size(), l.sinks, c.heads, c.head_dim, (float)(1.0 / sqrt((double)c.head_dim)),
+                         m->st);
     }
-    CK(cudaMemcpyAsync(m->attn_idx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice, m->st));
-    stbl_sparse_attn(m->o, m->q, l.win_kv, c.window, comp_kv ? comp_kv : l.win_kv, m->attn_idx, (int)idx.size(),
-                     l.sinks, c.heads, c.head_dim, (float)(1.0 / sqrt((double)c.head_dim)), m->st);
-    CK(cudaStreamSynchronize(m->st));  // idx is a host vector
-    stbl_rope(m->o, cs, c.heads, c.head_dim, c.rope, 1, m->st);
-    stbl_act_quant_fp8(m->o, c.heads * c.head_dim, m->st);
-    stbl_gemv_bf16(m->low, l.wo_a.w, m->o, c.o_groups * c.o_rank, c.heads * c.head_dim / c.o_groups, 1, c.o_rank, m->st);
-    gemv(m, l.wo_b, out, m->low, true);
+    CK(cudaStreamSynchronize(m->st));  // idx holds host vectors
+    for (int j = 0; j < n; j++) stbl_rope(m->o + (size_t)j * qd, cs(j), c.heads, c.head_dim, c.rope, 1, m->st);
+    stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
+    stbl_gemv_bf16_n(m->low, l.wo_a.w, m->o, qd, c.o_groups * c.o_rank, (int)qd / c.o_groups, 1, c.o_rank, n, m->st);
+    gemv_n(m, l.wo_b, out, m->low, n, true);
 }
 
 // ---- Engram ----------------------------------------------------------------------------------------
 
-// Table rows of engram layer li for the current position.
-std::vector<int64_t> engram_rows(const stbl_model *m, int li) {
-    const int n = (int)m->history.size() - 1;  // n = current position
+// Table rows of engram layer li for history position p.
+std::vector<int64_t> engram_rows(const stbl_model *m, int li, int p) {
     const int per_layer = (m->eng_ngram - 1) * m->eng_heads;
     std::vector<int64_t> rows(per_layer);
     uint64_t rolling = 0;
     for (int shift = 0; shift < m->eng_ngram; shift++) {
-        const int64_t tok = n < shift ? m->eng_pad : m->history[n - shift];
+        const int64_t tok = p < shift ? m->eng_pad : m->history[p - shift];
         const uint64_t prod = (uint64_t)tok * m->mult[(size_t)li * m->eng_ngram + shift];
         rolling = shift == 0 ? prod : rolling ^ prod;
         if (shift == 0) continue;
         for (int h = 0; h < m->eng_heads; h++) {
             const int j = (shift - 1) * m->eng_heads + h;
-            const uint64_t p = m->primes[(size_t)li * per_layer + j];
+            const uint64_t pr = m->primes[(size_t)li * per_layer + j];
             uint64_t off = 0;
             for (int q = 0; q < j; q++) off += m->primes[(size_t)li * per_layer + q];
-            rows[j] = (int64_t)(rolling % p + off);
+            rows[j] = (int64_t)(rolling % pr + off);
         }
     }
     return rows;
 }
 
-// Reads the current position's rows of every engram layer into eng_stage, with 8 threads: the rows
-// depend only on the tokens, so this runs while the GPU works through the layers before them.
-void read_engram(stbl_model *m) {
+// Reads the rows of every engram layer for the last n history positions into eng_stage
+// [position][engram layer][64 rows][264 bytes], with 8 threads: the rows depend only on the tokens, so
+// this runs while the GPU works through the layers before them.
+void read_engram(stbl_model *m, int n) {
     struct Row {
         uint8_t *dst;
         uint64_t off;
     };
     std::vector<Row> todo;
-    for (int li = 0; li < (int)m->eng_layers.size(); li++) {
-        const std::vector<int64_t> rows = engram_rows(m, li);
-        const uint64_t base = m->L[m->eng_layers[li]].eng_rows_off;
-        for (size_t j = 0; j < rows.size(); j++)
-            todo.push_back({m->eng_stage + ((size_t)li * 64 + j) * 264, base + (uint64_t)rows[j] * 264});
+    const int nl = (int)m->eng_layers.size();
+    for (int j = 0; j < n; j++) {
+        const int p = (int)m->history.size() - n + j;
+        for (int li = 0; li < nl; li++) {
+            const std::vector<int64_t> rows = engram_rows(m, li, p);
+            const uint64_t base = m->L[m->eng_layers[li]].eng_rows_off;
+            for (size_t r = 0; r < rows.size(); r++)
+                todo.push_back({m->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264, base + (uint64_t)rows[r] * 264});
+        }
     }
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
     auto work = [&] {
-        for (size_t j; ok && (j = next++) < todo.size();)
-            if (pread(m->f.fd, todo[j].dst, 264, (off_t)todo[j].off) != 264) ok = false;
+        for (size_t r; ok && (r = next++) < todo.size();)
+            if (pread(m->f.fd, todo[r].dst, 264, (off_t)todo[r].off) != 264) ok = false;
     };
     std::vector<std::thread> pool;
     for (int t = 0; t < 8; t++) pool.emplace_back(work);
@@ -765,73 +850,112 @@ void read_engram(stbl_model *m) {
     if (!ok) throw std::runtime_error("engram row read failed");
 }
 
-void engram(stbl_model *m, int il) {
+void engram(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    const int li = l.engram;
+    const int li = l.engram, nl = (int)m->eng_layers.size();
     mark(m, T_ENGRAM);
     const int per_layer = (m->eng_ngram - 1) * m->eng_heads;
     if (m->eng_read.valid()) m->eng_read.get();  // rethrows a failed read
-    CK(cudaMemcpyAsync(m->sub, m->eng_stage + (size_t)li * 64 * 264, (size_t)per_layer * 264, cudaMemcpyHostToDevice,
-                       m->st));
-    stbl_engram_rows(m->eng_vals, m->sub, per_layer, m->st);
-    gemv(m, l.eng_kv, m->eng_kv, m->eng_vals, true);
-    stbl_engram_gate(m->h, m->eng_kv, l.eng_q, l.eng_k, c.dim, c.hc, c.eps, m->st);
-    CK(cudaStreamSynchronize(m->st));  // eng_stage is reused next token
+    for (int j = 0; j < n; j++) {
+        uint8_t *raw = m->eng_raw + (size_t)j * 64 * 264;
+        CK(cudaMemcpyAsync(raw, m->eng_stage + ((size_t)j * nl + li) * 64 * 264, (size_t)per_layer * 264,
+                           cudaMemcpyHostToDevice, m->st));
+        stbl_engram_rows(m->eng_vals + (size_t)j * per_layer * 256, raw, per_layer, m->st);
+    }
+    gemv_n(m, l.eng_kv, m->eng_kv, m->eng_vals, n, true);
+    for (int j = 0; j < n; j++)
+        stbl_engram_gate(m->h + (size_t)j * c.hc * c.dim, m->eng_kv + (size_t)j * (c.hc + 1) * c.dim, l.eng_q, l.eng_k,
+                         c.dim, c.hc, c.eps, m->st);
+    CK(cudaStreamSynchronize(m->st));  // eng_stage is reused next forward
     mark(m, T_HC);
 }
 
 // ---- block / forward ---------------------------------------------------------------------------------
 
-void block(stbl_model *m, int il) {
+void block(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    const int n = c.hc * c.dim;
-    CK(cudaMemcpyAsync(m->res, m->h, (size_t)n * 4, cudaMemcpyDeviceToDevice, m->st));
-    stbl_hc_mixes(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
-                  c.sinkhorn, c.eps, c.hc_eps, m->st);
-    stbl_hc_pre(m->t0, m->h, m->pre_mix, c.hc, c.dim, m->st);
-    stbl_rms_norm(m->xn, m->t0, l.norm[0], 1, c.dim, c.eps, m->st);
+    const size_t H = (size_t)c.hc * c.dim, hc = c.hc;
+    CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
+    for (int j = 0; j < n; j++) {
+        stbl_hc_mixes(m->pre_attn + j * hc, m->post + j * hc, m->comb + j * hc * hc, m->h + j * H, l.hc_fn[0],
+                      l.hc_scale[0], l.hc_base[0], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, m->st);
+        stbl_hc_pre(m->t0 + j * c.dim, m->h + j * H, m->pre_mix + j * hc, c.hc, c.dim, m->st);
+    }
+    stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
     mark(m, T_ATTN);
-    attention(m, il, m->xn, m->sub);
+    attention(m, il, m->xn, m->sub, n);
     mark(m, T_HC);
-    stbl_hc_post(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, m->st);
-    CK(cudaMemcpyAsync(m->res, m->h, (size_t)n * 4, cudaMemcpyDeviceToDevice, m->st));
-    stbl_hc_mixes(m->pre_ffn, m->post, m->comb, m->h, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
-                  c.sinkhorn, c.eps, c.hc_eps, m->st);
-    stbl_hc_pre(m->t0, m->h, m->pre_attn, c.hc, c.dim, m->st);
-    stbl_rms_norm(m->xn, m->t0, l.norm[1], 1, c.dim, c.eps, m->st);
-    moe(m, il, m->xn, m->sub);
-    stbl_hc_post(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, m->st);
-    CK(cudaMemcpyAsync(m->pre_mix, m->pre_ffn, (size_t)c.hc * 4, cudaMemcpyDeviceToDevice, m->st));
+    for (int j = 0; j < n; j++)
+        stbl_hc_post(m->h + j * H, m->sub + (size_t)j * c.dim, m->res + j * H, m->post + j * hc, m->comb + j * hc * hc,
+                     c.hc, c.dim, m->st);
+    CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
+    for (int j = 0; j < n; j++) {
+        stbl_hc_mixes(m->pre_ffn + j * hc, m->post + j * hc, m->comb + j * hc * hc, m->h + j * H, l.hc_fn[1],
+                      l.hc_scale[1], l.hc_base[1], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, m->st);
+        stbl_hc_pre(m->t0 + j * c.dim, m->h + j * H, m->pre_attn + j * hc, c.hc, c.dim, m->st);
+    }
+    stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
+    moe(m, il, m->xn, m->sub, n);
+    for (int j = 0; j < n; j++)
+        stbl_hc_post(m->h + j * H, m->sub + (size_t)j * c.dim, m->res + j * H, m->post + j * hc, m->comb + j * hc * hc,
+                     c.hc, c.dim, m->st);
+    CK(cudaMemcpyAsync(m->pre_mix, m->pre_ffn, n * hc * 4, cudaMemcpyDeviceToDevice, m->st));
 }
 
-int forward(stbl_model *m, int token, float *logits_out) {
+// Positions pos .. pos + n - 1 with tokens[0..n): logits_out (if given) gets [n][vocab], next[j] the
+// greedy token after position j.
+void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *next) {
     const Cfg &c = m->c;
-    if (m->pos >= m->ctx) throw std::runtime_error("context full");
-    if (token < 0 || token >= c.vocab) throw std::runtime_error("token out of range");
-    m->history.push_back((int64_t)m->token_map[token]);
-    if (!m->eng_layers.empty()) m->eng_read = std::async(std::launch::async, read_engram, m);
-    stbl_embed(m->h, m->embed, token, c.dim, c.hc, m->st);
+    if (n < 1 || n > kMaxPos) throw std::runtime_error("bad position count");
+    if (m->pos + n > m->ctx) throw std::runtime_error("context full");
+    for (int j = 0; j < n; j++)
+        if (tokens[j] < 0 || tokens[j] >= c.vocab) throw std::runtime_error("token out of range");
+    m->batch_pos0 = m->pos, m->batch_n = n;
+    m->undo.clear(), m->undo_used = 0;
+    for (int j = 0; j < n; j++) m->history.push_back((int64_t)m->token_map[tokens[j]]);
+    if (!m->eng_layers.empty()) m->eng_read = std::async(std::launch::async, read_engram, m, n);
+    const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
-    CK(cudaMemcpyAsync(m->pre_mix, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
+    for (int j = 0; j < n; j++) {
+        stbl_embed(m->h + j * H, m->embed, tokens[j], c.dim, c.hc, m->st);
+        CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
+    }
     for (int il = 0; il < c.layers; il++) {
-        if (m->L[il].engram >= 0) engram(m, il);
-        block(m, il);
-        if (m->dump) {
-            std::vector<float> h = to_host(m, m->h, c.hc * c.dim);
+        if (m->L[il].engram >= 0) engram(m, il, n);
+        block(m, il, n);
+        if (m->dump && n == 1) {
+            std::vector<float> h = to_host(m, m->h, (int)H);
             fwrite(h.data(), 4, h.size(), m->dump);
         }
     }
     mark(m, T_HEAD);
-    stbl_hc_pre(m->t0, m->h, m->pre_mix, c.hc, c.dim, m->st);
-    stbl_rms_norm(m->xn, m->t0, m->out_norm, 1, c.dim, c.eps, m->st);
-    stbl_gemv_bf16(m->logits, m->head, m->xn, c.vocab, c.dim, 0, 0, m->st);
-    std::vector<float> lg = to_host(m, m->logits, c.vocab);
+    for (int j = 0; j < n; j++) stbl_hc_pre(m->t0 + (size_t)j * c.dim, m->h + j * H, m->pre_mix + (size_t)j * c.hc, c.hc, c.dim, m->st);
+    stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
+    stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+    std::vector<float> lg = to_host(m, m->logits, n * c.vocab);  // also completes the stream (one_hot)
     mark(m, T_HC);
-    m->pos++;
+    m->pos += n;
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
-    return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+    for (int j = 0; j < n; j++) {
+        const float *row = lg.data() + (size_t)j * c.vocab;
+        next[j] = (int)(std::max_element(row, row + c.vocab) - row);
+    }
+}
+
+// Keeps the first `keep` positions of the last forward and drops the rest.
+void rollback(stbl_model *m, int keep) {
+    if (keep < 0 || keep > m->batch_n) throw std::runtime_error("bad rollback");
+    if (keep < m->batch_n && m->batch_n > 1) {
+        for (auto it = m->undo.rbegin(); it != m->undo.rend(); ++it)
+            if (it->j >= keep) CK(cudaMemcpyAsync(it->dst, it->saved, it->n * 4, cudaMemcpyDeviceToDevice, m->st));
+        CK(cudaStreamSynchronize(m->st));
+    }
+    m->pos = m->batch_pos0 + keep;
+    m->history.resize(m->pos);
+    m->batch_n = keep;
+    m->undo.clear(), m->undo_used = 0;
 }
 
 void load(stbl_model *m, const char *path, int ctx, int slots) {
@@ -986,24 +1110,30 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     m->dfd = open(path, O_RDONLY | O_DIRECT);  // -1 (buffered reads) where the file system refuses it
     if ((m->eng_ngram - 1) * m->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
-    CK(cudaMallocHost(&m->eng_stage, std::max<size_t>(m->eng_layers.size(), 1) * 64 * 264));
+    CK(cudaMallocHost(&m->eng_stage, (size_t)kMaxPos * std::max<size_t>(m->eng_layers.size(), 1) * 64 * 264));
+    CK(cudaMalloc(&m->eng_raw, (size_t)kMaxPos * 64 * 264));
 
-    const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.heads * c.head_dim;
-    m->h = dalloc(n); m->h2 = dalloc(n); m->res = dalloc(n);
-    m->xn = dalloc(c.dim); m->sub = dalloc(std::max<size_t>(c.dim, 64 * 264 / 4 + 1));
-    m->xq = dalloc(std::max<size_t>(qd, 32768));
-    m->pre_mix = dalloc(c.hc); m->pre_attn = dalloc(c.hc); m->pre_ffn = dalloc(c.hc);
-    m->post = dalloc(c.hc); m->comb = dalloc(c.hc * c.hc);
-    m->t0 = dalloc(std::max<size_t>(c.dim, qd)); m->qr = dalloc(c.q_rank); m->q = dalloc(qd);
-    m->latent = dalloc(c.head_dim); m->kbuf = dalloc(c.idim); m->o = dalloc(qd);
-    m->low = dalloc((size_t)c.o_groups * c.o_rank);
-    m->idx_q = dalloc((size_t)c.ih * c.idim); m->idx_w = dalloc(c.ih); m->idx_score = dalloc(ctx);
-    m->router = dalloc(c.experts); m->moe_xq = dalloc(c.dim); m->moe_g = dalloc((size_t)c.topk * c.inter);
-    m->moe_u = dalloc((size_t)c.topk * c.inter); m->moe_mid = dalloc((size_t)c.topk * c.inter); m->moe_out = dalloc(c.dim); m->moe_y = dalloc(c.dim);
-    m->moe_eo = dalloc((size_t)c.topk * c.dim);
-    if (2 * c.topk > kMxBatch) throw std::runtime_error("top-k too large for the batched expert kernels");
-    m->router2 = dalloc(c.experts);
-    m->router3 = dalloc(c.experts);
+    const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.heads * c.head_dim, NP = kMaxPos;
+    m->h = dalloc(NP * n); m->h2 = dalloc(NP * n); m->res = dalloc(NP * n);
+    m->xn = dalloc(NP * c.dim); m->sub = dalloc(NP * c.dim);
+    m->xq = dalloc(NP * std::max<size_t>(qd, 32768));
+    m->pre_mix = dalloc(NP * c.hc); m->pre_attn = dalloc(NP * c.hc); m->pre_ffn = dalloc(NP * c.hc);
+    m->post = dalloc(NP * c.hc); m->comb = dalloc(NP * c.hc * c.hc);
+    m->t0 = dalloc(NP * std::max<size_t>(c.dim, qd)); m->qr = dalloc(NP * c.q_rank); m->q = dalloc(NP * qd);
+    m->latent = dalloc(c.head_dim); m->kbuf = dalloc(c.idim); m->o = dalloc(NP * qd);
+    m->kvs = dalloc(NP * c.head_dim); m->compk = dalloc(NP * c.head_dim); m->compg = dalloc(NP * c.head_dim);
+    m->low = dalloc(NP * c.o_groups * c.o_rank);
+    m->idx_q = dalloc(NP * c.ih * c.idim); m->idx_w = dalloc(NP * c.ih); m->idx_score = dalloc(ctx);
+    m->router = dalloc(NP * c.experts); m->moe_xq = dalloc(NP * c.dim);
+    m->moe_g = dalloc((size_t)kMxBatch / 2 * c.inter);  // also the shared expert's, NP <= kMxBatch / 2
+    m->moe_u = dalloc((size_t)kMxBatch / 2 * c.inter); m->moe_mid = dalloc((size_t)kMxBatch / 2 * c.inter);
+    m->moe_out = dalloc(NP * c.dim); m->moe_y = dalloc(NP * c.dim);
+    m->moe_eo = dalloc(NP * c.topk * c.dim);
+    if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
+    m->router2 = dalloc(NP * c.experts);
+    m->router3 = dalloc(NP * c.experts);
+    m->undo_cap = (size_t)c.layers * NP * 3 * c.head_dim;
+    m->undo_mem = dalloc(m->undo_cap);
     const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
     m->ahead = ahead && ahead[0] ? atoi(ahead) : 0;
     m->prefetch = pf && pf[0] ? atoi(pf) : 8;
@@ -1013,9 +1143,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *pt = getenv("STBL_PREFETCH_THREADS");
     const int pf_readers = m->prefetch > 0 ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
-    m->eng_vals = dalloc(64 * 256); m->eng_kv = dalloc((size_t)(c.hc + 1) * c.dim);
-    m->logits = dalloc(c.vocab);
-    CK(cudaMalloc(&m->attn_idx, (size_t)(c.window + c.index_topk + 8) * sizeof(int)));
+    m->eng_vals = dalloc(NP * 64 * 256); m->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
+    m->logits = dalloc(NP * c.vocab);
+    CK(cudaMalloc(&m->attn_idx, NP * (c.window + c.index_topk + 8) * sizeof(int)));
     CK(cudaDeviceSynchronize());  // the uploads and memsets above ran on the legacy stream, which m->st does not wait for
     const char *timing = getenv("STBL_TIMING");
     m->timing = timing && timing[0] && timing[0] != '0';
@@ -1044,11 +1174,39 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
 
 int stbl_step(stbl_model *m, int token, float *logits) {
     try {
-        return forward(m, token, logits);
+        int next;
+        forward(m, &token, 1, logits, &next);
+        return next;
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
     }
+}
+
+int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
+    try {
+        forward(m, tokens, n, logits, next);
+        return 0;
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+int stbl_rollback(stbl_model *m, int keep) {
+    try {
+        rollback(m, keep);
+        return 0;
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+void stbl_reset(stbl_model *m) {
+    m->pos = 0;
+    m->history.clear();
+    m->batch_n = 0;
 }
 
 int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in,
@@ -1057,6 +1215,7 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
         const Cfg &c = m->c;
         const size_t n = (size_t)c.hc * c.dim;
         m->pos = pos;
+        m->batch_n = 1;
         if (pos == 0) m->history.clear();
         if ((int)m->history.size() == pos) m->history.push_back((int64_t)m->token_map[token]);
         if ((int)m->history.size() != pos + 1) throw std::runtime_error("positions must be fed in order");
@@ -1064,8 +1223,8 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
         // m->st does not wait for, and may return before a pageable source reaches the device
         if (stage >= 3) {
             CK(cudaMemcpyAsync(m->xn, h_in, (size_t)c.dim * 4, cudaMemcpyHostToDevice, m->st));
-            if (stage == 3) attention(m, il, m->xn, m->sub);
-            else moe(m, il, m->xn, m->sub);
+            if (stage == 3) attention(m, il, m->xn, m->sub, 1);
+            else moe(m, il, m->xn, m->sub, 1);
             CK(cudaStreamSynchronize(m->st));
             CK(cudaMemcpy(h_out, m->sub, (size_t)c.dim * 4, cudaMemcpyDeviceToHost));
             return 0;
@@ -1073,10 +1232,10 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
         CK(cudaMemcpyAsync(m->h, h_in, n * 4, cudaMemcpyHostToDevice, m->st));
         CK(cudaMemcpyAsync(m->pre_mix, pre_in, (size_t)c.hc * 4, cudaMemcpyHostToDevice, m->st));
         if (m->L[il].engram >= 0 && stage != 2) {
-            read_engram(m);
-            engram(m, il);
+            read_engram(m, 1);
+            engram(m, il, 1);
         }
-        if (stage != 1) block(m, il);
+        if (stage != 1) block(m, il, 1);
         CK(cudaStreamSynchronize(m->st));
         CK(cudaMemcpy(h_out, m->h, n * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(pre_out, m->pre_mix, (size_t)c.hc * 4, cudaMemcpyDeviceToHost));
