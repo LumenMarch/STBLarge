@@ -11,6 +11,11 @@ Every tensor keeps its source numbers exactly:
 - Engram tables: rows packed as 256 E4M3 bytes + 8 E8M0 scales, unchanged.
 Every conversion is checked (repacked codes, round trips) and fails instead of rounding.
 Resumable: an interrupted run continues with --resume.
+
+--dspark writes the DSpark draft head (the mtp.* tensors) to its own GGUF instead: its three stages
+as blk.40..42 with the same tensor names and rules as the backbone layers (128 routed experts each),
+plus dspark.main_proj / main_norm (stage 0) and dspark.norm / markov_embd / markov_head / confidence
+(last stage).
 """
 
 import argparse
@@ -48,7 +53,7 @@ def fp8_values(codes):
     return FP8_LUT[codes]
 
 
-def build_plan(db, config):
+def build_plan(db, config, dspark=False):
     c = config["text_config"]
     if config["quantization_config"]["weight_block_size"] != [32, 32]:
         raise ValueError("expected native 32x32 FP8 blocks")
@@ -85,11 +90,7 @@ def build_plan(db, config):
         claim(scale_name(source), [(d + 31) // 32 for d in shape], "F8_E8M0")
         plan.append(G.TensorPlan(name, tuple(reversed(shape)), BF16, role, source=source, transform="E4M3*E8M0->BF16"))
 
-    plain("token_embd.weight", "embed.weight", (vocab, dim), "BF16", BF16, "embedding")
-    plain("output_norm.weight", "norm.weight", (dim,), "BF16", F32, "norm")
-    plain("output.weight", "head.weight", (vocab, dim), "BF16", BF16, "output")
-    for layer in range(c["num_hidden_layers"]):
-        src, dst = f"layers.{layer}", f"blk.{layer}"
+    def add_layer(layer, src, dst, experts):
         for site in ("attn", "ffn"):
             plain(f"{dst}.hc_{site}_fn.weight", f"{src}.hc_{site}_fn", (hc * (hc + 2), hc * dim), "F32", F32, "mhc")
             plain(f"{dst}.hc_{site}_base.weight", f"{src}.hc_{site}_base", (hc * (hc + 2),), "F32", F32, "mhc")
@@ -135,7 +136,27 @@ def build_plan(db, config):
             for part in ("q", "k"):
                 plain(f"{dst}.engram_{part}_norm.weight", f"{engram}.{part}_weight", (hc, dim), "BF16", F32, "engram")
             fp8(f"{dst}.engram_kv.weight", f"{engram}.wkv.weight", ((hc + 1) * dim, 24 * 256), "engram")
-    omitted = {name for name in db.tensors if name.startswith(("mtp.", "vision.", "aligner.", "image_"))}
+
+    if dspark:
+        n_layers, stages, rank = c["num_hidden_layers"], c["num_nextn_predict_layers"], c["dspark_markov_rank"]
+        for stage in range(stages):
+            add_layer(n_layers + stage, f"mtp.{stage}", f"blk.{n_layers + stage}", c["dspark_n_routed_experts"])
+        targets = len(c["dspark_target_layer_ids"])
+        fp8("dspark.main_proj.weight", "mtp.0.main_proj.weight", (dim, targets * dim), "dspark")
+        plain("dspark.main_norm.weight", "mtp.0.main_norm.weight", (dim,), "BF16", F32, "norm")
+        last = f"mtp.{stages - 1}"
+        plain("dspark.norm.weight", f"{last}.norm.weight", (dim,), "BF16", F32, "norm")
+        plain("dspark.markov_embd.weight", f"{last}.markov_head.embed.weight", (vocab, rank), "BF16", BF16, "dspark")
+        plain("dspark.markov_head.weight", f"{last}.markov_head.head.weight", (vocab, rank), "BF16", BF16, "dspark")
+        plain("dspark.confidence.weight", f"{last}.confidence_head.proj.weight", (1, dim + rank), "BF16", F32, "dspark")
+        omitted = {name for name in db.tensors if not name.startswith("mtp.")}
+    else:
+        plain("token_embd.weight", "embed.weight", (vocab, dim), "BF16", BF16, "embedding")
+        plain("output_norm.weight", "norm.weight", (dim,), "BF16", F32, "norm")
+        plain("output.weight", "head.weight", (vocab, dim), "BF16", BF16, "output")
+        for layer in range(c["num_hidden_layers"]):
+            add_layer(layer, f"layers.{layer}", f"blk.{layer}", experts)
+        omitted = {name for name in db.tensors if name.startswith(("mtp.", "vision.", "aligner.", "image_"))}
     if consumed | omitted != set(db.tensors):
         raise ValueError(f"unclaimed source tensors: {sorted(set(db.tensors) - consumed - omitted)[:10]}")
     offset = 0
@@ -271,12 +292,15 @@ def main():
     ap.add_argument("--source-revision", required=True)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--dspark", action="store_true", help="write the DSpark draft head (mtp.*) to its own GGUF")
     args = ap.parse_args()
     config, records = metadata(args.hf, args.source_revision)
     records.append(G.kv_string("deepseek41.quantization", "STBLarge lossless: native MXFP4 experts, native E4M3+E8M0 linears"))
+    if args.dspark:
+        records.append(G.kv_string("deepseek41.part", "dspark draft head (mtp.*)"))
     db = G.SourceDB(args.hf, index_validator=lambda _: None, scale_validator=validate_scales)
     try:
-        plan = build_plan(db, config)
+        plan = build_plan(db, config, args.dspark)
         if args.dry_run:
             G.print_plan(plan, records, [], GGUF_ALIGNMENT)
             for item in plan[:6] + plan[-3:]:
