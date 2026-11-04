@@ -29,6 +29,8 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--experts", type=int, default=0)  # 0: sized from free memory
     ap.add_argument("--spec", action="store_true")
+    ap.add_argument("--conf", type=float, default=float("-inf"),
+                    help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one)")
     a = ap.parse_args()
     if a.spec:
         os.environ.setdefault("STBL_DSPARK", GGUF.removesuffix(".gguf") + "-dspark.gguf")
@@ -86,7 +88,7 @@ def main():
     before = snapshot()
     out_ids, all_logits = [], []
     t0 = time.time()
-    passes, t_draft, t_verify = 0, 0.0, 0.0
+    passes, t_draft, t_verify, pass_log = 0, 0.0, 0.0, []
     while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
         if not out_ids:
             out_ids.append(nxt), all_logits.append(logits.clone())
@@ -97,11 +99,17 @@ def main():
         if lib.stbl_draft(m, out_ids[-1], d, conf) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         t2 = time.time()
-        buf, g = step_n([out_ids[-1]] + list(d))
+        n_d = 1
+        while n_d < 5 and conf[n_d] >= a.conf:
+            n_d += 1
+        if conf[0] < a.conf:
+            n_d = 1
+        buf, g = step_n([out_ids[-1]] + list(d)[:n_d])
         t_draft, t_verify = t_draft + t2 - t1, t_verify + time.time() - t2
         k = 0
-        while k < 5 and d[k] == g[k]:
+        while k < n_d and d[k] == g[k]:
             k += 1
+        pass_log.append((list(conf), n_d, k))
         if lib.stbl_rollback(m, k + 1) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         passes += 1
@@ -143,7 +151,8 @@ def main():
         lib.stbl_prefetch(m, pf)
         print(f"stbl: prefetch top {os.environ.get("STBL_PREFETCH", "8")}: issued {pf[0]}, routed and landed {pf[1]},"
               f" routed while reading {pf[2]}, cancelled {pf[3]}", flush=True)
-    torch.save({"prompt_ids": ids, "ids": out_ids, "logits": torch.stack(all_logits), "text": tok.decode(out_ids)}, a.out)
+    torch.save({"prompt_ids": ids, "ids": out_ids, "logits": torch.stack(all_logits), "text": tok.decode(out_ids),
+                "passes": pass_log}, a.out)
     print("stbl: text", repr(tok.decode(out_ids)))
 
 
