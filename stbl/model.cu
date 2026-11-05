@@ -12,6 +12,9 @@
 // STBL_DSGUESS=M scores every layer's router on the draft positions' hidden states (each layer's FFN
 // norm on the draft head's output stream) and counts, at the verify forward, how its per-position top M
 // covers the routed experts, next to the stale-router guess (stbl_dsguess).
+// STBL_PREFETCH_VERIFY=C caps the guesses read per layer in a several-position forward (default 0: all of
+// them, interleaved by rank). STBL_PF_DEMOTE=1 moves a layer's unrouted prefetches that landed or are
+// landing to the eviction end of the LRU once the layer has routed.
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
 // totals (stbl_timing); it slows decoding down and serializes the expert reads with the GPU work they
@@ -158,7 +161,7 @@ struct stbl_model {
     std::vector<uint64_t> dsg;
     // STBL_PREFETCH: jobs stay in pf_jobs until their layer consumes them or the slot is evicted; slots
     // come from next_slot (never used), free_slots (cancelled prefetches) or the LRU end
-    int prefetch = 0, prefetch2 = 0, next_slot = 0;
+    int prefetch = 0, prefetch2 = 0, next_slot = 0, pf_verify = 0, pf_demote = 0;
     float *router3 = nullptr;
     std::vector<int> free_slots;
     std::unordered_map<uint64_t, std::shared_ptr<PfJob>> pf_jobs;
@@ -581,6 +584,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 m->ec.where.erase(w);
                 m->pf[3]++;
                 it = m->pf_jobs.erase(it);
+            } else if (m->pf_demote && jb.layer == il && !routed(jb.e) && (state == 1 || state == 2)) {
+                m->ec.lru.splice(m->ec.lru.end(), m->ec.lru, m->ec.where.find(it->first)->second.second);
+                ++it;
             } else if (jb.layer < il && jb.state.load() == 2) {
                 it = m->pf_jobs.erase(it);
             } else {
@@ -680,7 +686,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     if (m->prefetch > 0 && m->pred_layer == il + 1) {
         std::lock_guard<std::mutex> lk(m->pf_mu);
-        issue(il + 1, m->pred, n == 1 ? m->prefetch : (int)m->pred.size());
+        issue(il + 1, m->pred, n == 1 ? m->prefetch : m->pf_verify > 0 ? m->pf_verify : (int)m->pred.size());
         if (ahead2) {
             const int k3 = std::min(m->prefetch2, E);
             std::vector<int> o3;
@@ -1438,6 +1444,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *pf2 = getenv("STBL_PREFETCH2");
     m->prefetch2 = m->prefetch > 0 && pf2 && pf2[0] ? atoi(pf2) : 0;
     m->ahead = std::max(m->ahead, m->prefetch);
+    const char *pfv = getenv("STBL_PREFETCH_VERIFY"), *pfd = getenv("STBL_PF_DEMOTE");
+    m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 0;
+    m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 0;
     const char *dg = getenv("STBL_DSGUESS");
     m->dsguess = dg && dg[0] ? atoi(dg) : 0;
     m->dsg.assign((size_t)c.layers * 6, 0);
