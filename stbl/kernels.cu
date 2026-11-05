@@ -205,10 +205,14 @@ struct MxCols {
     float *y[kMxBatch][kCols];
 };
 
+// The block sums go through shared memory and lane c adds column c's in block order (the same additions
+// as the one-column kernel's shuffle loop, without every lane repeating them for every column). The
+// staged inputs take dynamic shared memory sized for the launch's widest matrix.
 __global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
     __shared__ uint2 stage[8][68];
     __shared__ float fp4[16];
-    __shared__ __align__(16) float xs[kCols][32 * 36];  // the columns' current chunk, 32-value blocks padded to 36
+    __shared__ float ps[8][kCols][33];  // each warp's block sums by column, padded so lanes hit distinct banks
+    extern __shared__ __align__(16) float xs[];  // [ncol][32 * 36]: the columns' current chunk, blocks padded to 36
     if (threadIdx.x < 16) fp4[threadIdx.x] = kFp4[threadIdx.x];
     const int e = blockIdx.y, ncol = b.n[e];
     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, r = blockIdx.x * 8 + warp;
@@ -216,18 +220,17 @@ __global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
     const int nblk = k / 32;
     const uint8_t *wr = b.w[e] + (size_t)min(r, rows - 1) * nblk * 17;
     const uint8_t *sb = (const uint8_t *)stage[warp];
-    float acc[kCols] = {};
+    float acc = 0.f;  // lane c < ncol: column c
     for (int kb0 = 0; kb0 < nblk; kb0 += 32) {
         const int nb = min(32, nblk - kb0), words = nb * 17 / 8;
         __syncthreads();
         for (int i = threadIdx.x; i < ncol * nb * 8; i += blockDim.x) {  // float4 units
             const int c = i / (nb * 8), j = i % (nb * 8), blk = j / 8, q = j % 8;
-            *(float4 *)&xs[c][blk * 36 + q * 4] = *(const float4 *)(b.x[e][c] + (size_t)(kb0 + blk) * 32 + q * 4);
+            *(float4 *)&xs[c * 32 * 36 + blk * 36 + q * 4] = *(const float4 *)(b.x[e][c] + (size_t)(kb0 + blk) * 32 + q * 4);
         }
         const uint2 *src = (const uint2 *)(wr + (size_t)kb0 * 17);
         for (int i = lane; i < words; i += 32) stage[warp][i] = __ldcs(src + i);
         __syncthreads();
-        float bs[kCols] = {};
         if (live && lane < nb) {
             const uint8_t *blk = sb + lane * 17;
             float wf[32];
@@ -240,7 +243,7 @@ __global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
 #pragma unroll
             for (int c = 0; c < kCols; c++) {
                 if (c >= ncol) break;
-                const float *xb = &xs[c][lane * 36];
+                const float *xb = &xs[c * 32 * 36 + lane * 36];
                 float p[32];
 #pragma unroll
                 for (int q = 0; q < 8; q++) {
@@ -252,21 +255,17 @@ __global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
                 for (int o = 16; o > 0; o >>= 1)
 #pragma unroll
                     for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
-                bs[c] = p[0] * s;
+                ps[warp][c][lane] = p[0] * s;
             }
         }
-#pragma unroll
-        for (int c = 0; c < kCols; c++) {
-            if (c >= ncol) break;
-            for (int bb = 0; bb < nb; bb++) acc[c] = __fadd_rn(acc[c], __shfl_sync(0xffffffffu, bs[c], bb));
+        __syncwarp();
+        if (live && lane < ncol) {
+            const float *q = ps[warp][lane];
+#pragma unroll 8
+            for (int bb = 0; bb < nb; bb++) acc = __fadd_rn(acc, q[bb]);
         }
     }
-    if (live && lane == 0)
-#pragma unroll
-        for (int c = 0; c < kCols; c++) {
-            if (c >= ncol) break;
-            b.y[e][c][r] = bf16r(acc[c]);
-        }
+    if (live && lane < ncol) b.y[e][lane][r] = bf16r(acc);
 }
 
 // The block's 8 rows share each 32-block chunk of the n inputs, staged in shared memory (each 32-value
@@ -771,7 +770,15 @@ void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *co
         b.w[j] = (const uint8_t *)w[j], b.n[j] = ncol[j];
         for (int c = 0; c < ncol[j]; c++) b.x[j][c] = x[j * kCols + c], b.y[j][c] = y[j * kCols + c];
     }
-    k_gemv_mxfp4_c<<<dim3(GRID(rows, 8), n), 256, 0, st>>>(b, rows, k);
+    int widest = 1;
+    for (int j = 0; j < n; j++) widest = std::max(widest, ncol[j]);
+    const int smem = widest * 32 * 36 * (int)sizeof(float);
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(k_gemv_mxfp4_c, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 * 36 * (int)sizeof(float));
+        attr = true;
+    }
+    k_gemv_mxfp4_c<<<dim3(GRID(rows, 8), n), 256, smem, st>>>(b, rows, k);
 }
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
                     cudaStream_t st) {
