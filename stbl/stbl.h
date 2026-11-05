@@ -30,6 +30,9 @@ const char *stbl_error(const stbl_model *m);
 void stbl_stats(const stbl_model *m, uint64_t *expert_hits, uint64_t *expert_misses);
 // STBL_LOOKAHEAD counters: uncached guesses, of them routed, misses at guessed layers, of them guessed.
 void stbl_lookahead(const stbl_model *m, uint64_t *out);
+// STBL_DSGUESS counters, 6 per layer: draft-position guesses, of them routed, routed, stale-router
+// guesses, of them routed, routed covered by either guess (verify forwards only).
+void stbl_dsguess(const stbl_model *m, uint64_t *out);
 // STBL_PREFETCH counters: issued, routed and landed in time, routed and still reading, cancelled.
 void stbl_prefetch(const stbl_model *m, uint64_t *out);
 // Test hook: run Engram (if layer il has one) and block il alone at position pos, on the given residual

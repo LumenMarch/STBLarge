@@ -9,6 +9,9 @@
 // the next layer finds them, with STBL_PREFETCH_THREADS (default 8) readers; reads the current layer is
 // waiting for go first. Implies STBL_LOOKAHEAD >= M. STBL_PREFETCH2=M2 also reads the top M2 of the
 // layer after next (its router on this layer's FFN input), queued behind the next layer's.
+// STBL_DSGUESS=M scores every layer's router on the draft positions' hidden states (each layer's FFN
+// norm on the draft head's output stream) and counts, at the verify forward, how its per-position top M
+// covers the routed experts, next to the stale-router guess (stbl_dsguess).
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
 // totals (stbl_timing); it slows decoding down and serializes the expert reads with the GPU work they
@@ -148,6 +151,11 @@ struct stbl_model {
     std::vector<int> pred;
     std::vector<char> pred_cold;
     uint64_t la[4] = {};
+    // STBL_DSGUESS: per layer, the draft positions' guesses; per layer {guesses, of them routed, routed,
+    // stale-router guesses, of them routed, routed covered by either}
+    int dsguess = 0;
+    std::vector<std::vector<std::vector<int>>> dsg_pred;
+    std::vector<uint64_t> dsg;
     // STBL_PREFETCH: jobs stay in pf_jobs until their layer consumes them or the slot is evicted; slots
     // come from next_slot (never used), free_slots (cancelled prefetches) or the LRU end
     int prefetch = 0, prefetch2 = 0, next_slot = 0;
@@ -521,6 +529,24 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     m->last_route = order[n - 1];
     auto routed = [&](int e) { return std::find(routed_all.begin(), routed_all.end(), e) != routed_all.end(); };
+    if (m->dsguess > 0 && n > 1 && (int)m->dsg_pred.size() > il && !m->dsg_pred[il].empty()) {
+        std::vector<int> g;
+        for (int j = 0; j < std::min<int>(n, (int)m->dsg_pred[il].size()); j++)
+            for (int e : m->dsg_pred[il][j])
+                if (std::find(g.begin(), g.end(), e) == g.end()) g.push_back(e);
+        const bool stale = m->pred_layer == il;
+        uint64_t *d = &m->dsg[(size_t)il * 6];
+        d[0] += g.size(), d[2] += routed_all.size();
+        for (int e : g) d[1] += routed(e);
+        if (stale) {
+            d[3] += m->pred.size();
+            for (int e : m->pred) d[4] += routed(e);
+        }
+        for (int e : routed_all)
+            d[5] += std::find(g.begin(), g.end(), e) != g.end() ||
+                    (stale && std::find(m->pred.begin(), m->pred.end(), e) != m->pred.end());
+        m->dsg_pred[il].clear();
+    }
     if (m->pred_layer == il && n == 1) {
         for (size_t i = 0; i < m->pred.size(); i++)
             if (m->pred_cold[i]) m->la[0]++, m->la[1] += routed(m->pred[i]);
@@ -1052,6 +1078,18 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
     std::vector<float> lg = to_host(m, m->logits, n * c.vocab);
     const std::vector<float> xk = to_host(m, m->t0, n * c.dim);
+    if (m->dsguess > 0) {  // STBL_DSGUESS: every layer's router on the draft positions' streams
+        const int E = c.experts;
+        m->dsg_pred.assign(c.layers, {});
+        for (int il = 0; il < c.layers; il++) {
+            stbl_rms_norm(m->moe_xq, m->t0, m->L[il].norm[1], n, c.dim, c.eps, m->st);
+            stbl_gemv_f32_n(m->router2, m->L[il].gate_w, m->moe_xq, E, c.dim, 0, n, m->st);
+            stbl_sqrt_softplus(m->router2, n * E, m->st);
+            const std::vector<float> s = to_host(m, m->router2, n * E);
+            for (int j = 0; j < n; j++)
+                m->dsg_pred[il].push_back(top_k(s.data() + (size_t)j * E, m->L[il].bias_h, E, std::min(m->dsguess, E)));
+        }
+    }
     const int R = 256;
     int prev = token;
     for (int k = 0; k < n; k++) {
@@ -1400,6 +1438,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *pf2 = getenv("STBL_PREFETCH2");
     m->prefetch2 = m->prefetch > 0 && pf2 && pf2[0] ? atoi(pf2) : 0;
     m->ahead = std::max(m->ahead, m->prefetch);
+    const char *dg = getenv("STBL_DSGUESS");
+    m->dsguess = dg && dg[0] ? atoi(dg) : 0;
+    m->dsg.assign((size_t)c.layers * 6, 0);
     const char *pt = getenv("STBL_PREFETCH_THREADS");
     const int pf_readers = m->prefetch > 0 ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
@@ -1536,6 +1577,10 @@ void stbl_prefetch(const stbl_model *m, uint64_t *out) {
 
 void stbl_lookahead(const stbl_model *m, uint64_t *out) {
     for (int i = 0; i < 4; i++) out[i] = m->la[i];
+}
+
+void stbl_dsguess(const stbl_model *m, uint64_t *out) {
+    std::copy(m->dsg.begin(), m->dsg.end(), out);
 }
 
 void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {

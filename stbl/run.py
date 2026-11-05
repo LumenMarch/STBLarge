@@ -146,6 +146,16 @@ def main():
         lib.stbl_lookahead(m, la)
         print(f"stbl: lookahead top {os.environ['STBL_LOOKAHEAD']}: uncached guesses {la[0]}, routed {la[1]}"
               f" ({la[1] / max(la[0], 1):.0%}); misses {la[2]}, guessed {la[3]} ({la[3] / max(la[2], 1):.0%})", flush=True)
+    if os.environ.get("STBL_DSGUESS", "0") not in ("", "0"):
+        lib.stbl_dsguess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        nl = 40  # V4.1-Flash layers
+        dg = (ctypes.c_uint64 * (6 * nl))()
+        lib.stbl_dsguess(m, dg)
+        for a0 in range(0, nl, 10):
+            t = [sum(dg[l * 6 + i] for l in range(a0, min(a0 + 10, nl))) for i in range(6)]
+            print(f"stbl: dsguess top {os.environ['STBL_DSGUESS']} layers {a0}-{min(a0 + 10, nl) - 1}: draft guesses {t[0]}, routed {t[1]}"
+                  f" ({t[1] / max(t[0], 1):.0%}), covering {t[1] / max(t[2], 1):.0%} of {t[2]} routed; stale guesses {t[3]},"
+                  f" routed {t[4]} ({t[4] / max(t[3], 1):.0%}); either covers {t[5] / max(t[2], 1):.0%}", flush=True)
     if os.environ.get("STBL_PREFETCH", "8") not in ("", "0"):
         pf = (ctypes.c_uint64 * 4)()
         lib.stbl_prefetch(m, pf)
