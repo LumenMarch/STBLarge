@@ -12,8 +12,8 @@
 // STBL_DSGUESS=M scores every layer's router on the draft positions' hidden states (each layer's FFN
 // norm on the draft head's output stream) and counts, at the verify forward, how its per-position top M
 // covers the routed experts, next to the stale-router guess (stbl_dsguess).
-// STBL_PREFETCH_VERIFY=C caps the guesses read per layer in a several-position forward (default 0: all of
-// them, interleaved by rank). STBL_PF_DEMOTE=1 moves a layer's unrouted prefetches that landed or are
+// STBL_PREFETCH_VERIFY=C caps the guesses read per layer in a several-position forward (default 12, 0: all of
+// them, interleaved by rank). STBL_PF_DEMOTE=1 (default; 0: off) moves a layer's unrouted prefetches that landed or are
 // landing to the eviction end of the LRU once the layer has routed.
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
@@ -1445,8 +1445,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->prefetch2 = m->prefetch > 0 && pf2 && pf2[0] ? atoi(pf2) : 0;
     m->ahead = std::max(m->ahead, m->prefetch);
     const char *pfv = getenv("STBL_PREFETCH_VERIFY"), *pfd = getenv("STBL_PF_DEMOTE");
-    m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 0;
-    m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 0;
+    m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 12;
+    m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 1;
     const char *dg = getenv("STBL_DSGUESS");
     m->dsguess = dg && dg[0] ? atoi(dg) : 0;
     m->dsg.assign((size_t)c.layers * 6, 0);
