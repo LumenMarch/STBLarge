@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--experts", type=int, default=0)  # 0: sized from free memory
     ap.add_argument("--spec", action="store_true")
-    ap.add_argument("--conf", type=float, default=float("-inf"),
+    ap.add_argument("--conf", type=float, default=1.0,
                     help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one)")
     a = ap.parse_args()
     if a.spec:
