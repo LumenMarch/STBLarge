@@ -23,7 +23,7 @@
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_URING=1 (default; 0: the reader threads) does every expert read (demand and prefetch) on one
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
-// (default: the depth) of them prefetch pieces; demand pieces go first, and prefetch pieces are only
+// (default 8) of them prefetch pieces; demand pieces go first, and prefetch pieces are only
 // started while no demand piece is queued or in flight.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
 // totals (stbl_timing); it slows decoding down and serializes the expert reads with the GPU work they
@@ -1769,7 +1769,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH"), *up = getenv("STBL_URING_PF");
     if (!ur || !ur[0] || atoi(ur)) {
         const int depth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
-        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : depth);
+        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8));
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
