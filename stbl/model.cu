@@ -1406,28 +1406,41 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
         order[j] = top_k(sc.data() + (size_t)j * E, l.bias_h, E, K);
         for (int i = 0; i < K; i++) sum[j] += sc[(size_t)j * E + order[j][i]], pairs.emplace_back(j, i);
     }
-    for (size_t p0 = 0; p0 < pairs.size(); p0 += kMxBatch / 2) {
-        const int b = (int)std::min<size_t>(kMxBatch / 2, pairs.size() - p0);
-        std::vector<float *> y(2 * b), yd(b);
-        std::vector<const void *> w(2 * b), wd(b);
-        std::vector<const float *> xs(2 * b), xd(b);
-        std::vector<float> ws(b);
-        for (int q = 0; q < b; q++) {
-            const int j = pairs[p0 + q].first, i = pairs[p0 + q].second;
-            const uint8_t *we = m->ds_exp + ((size_t)L * E + order[j][i]) * m->ec.slot_bytes;
-            float wt = sc[(size_t)j * E + order[j][i]];
-            wt /= sum[j] + 1e-20f;
-            wt *= c.route_scale;
-            ws[q] = wt;
-            xs[q] = xs[b + q] = m->moe_xq + (size_t)j * c.dim;
-            y[q] = m->moe_g + (size_t)q * c.inter, w[q] = we;
-            y[b + q] = m->moe_u + (size_t)q * c.inter, w[b + q] = we + up;
-            yd[q] = m->moe_eo + ((size_t)j * K + i) * c.dim, wd[q] = we + down, xd[q] = m->moe_mid + (size_t)q * c.inter;
+    // grouped by expert (positions of the block often pick the same ones): each expert's weights are read
+    // once for all its (position, rank) pairs, as moe() does
+    std::vector<int> us;
+    for (auto [j, i] : pairs)
+        if (std::find(us.begin(), us.end(), order[j][i]) == us.end()) us.push_back(order[j][i]);
+    for (size_t u0 = 0; u0 < us.size(); u0 += kMxBatch / 2) {
+        const int ne = (int)std::min<size_t>(kMxBatch / 2, us.size() - u0);
+        std::vector<const void *> w(2 * ne), wd(ne);
+        std::vector<int> nc(2 * ne);
+        std::vector<const float *> xs(2 * ne * 8), xd(ne * 8);
+        std::vector<float *> y(2 * ne * 8), yd(ne * 8);
+        std::vector<float> ws;
+        int q = 0;
+        for (int g = 0; g < ne; g++) {
+            const uint8_t *we = m->ds_exp + ((size_t)L * E + us[u0 + g]) * m->ec.slot_bytes;
+            w[g] = we, w[ne + g] = we + up, wd[g] = we + down;
+            int col = 0;
+            for (auto [j, i] : pairs) {
+                if (order[j][i] != us[u0 + g]) continue;
+                ws.push_back(sc[(size_t)j * E + order[j][i]] / (sum[j] + 1e-20f) * c.route_scale);
+                xs[g * 8 + col] = xs[(ne + g) * 8 + col] = m->moe_xq + (size_t)j * c.dim;
+                y[g * 8 + col] = m->moe_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->moe_u + (size_t)q * c.inter;
+                xd[g * 8 + col] = m->moe_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->moe_eo + ((size_t)j * K + i) * c.dim;
+                col++, q++;
+            }
+            nc[g] = nc[ne + g] = col;
         }
-        stbl_gemv_mxfp4_batch(y.data(), w.data(), xs.data(), 2 * b, c.inter, c.dim, m->st);
-        stbl_swiglu_batch(m->moe_mid, m->moe_g, m->moe_u, ws.data(), b, c.swiglu_limit, c.inter, m->st);
-        stbl_act_quant_fp8(m->moe_mid, b * c.inter, m->st);
-        stbl_gemv_mxfp4_batch(yd.data(), wd.data(), xd.data(), b, c.dim, c.inter, m->st);
+        stbl_gemv_mxfp4_cols(w.data(), nc.data(), xs.data(), y.data(), 2 * ne, c.inter, c.dim, m->st);
+        for (int q0 = 0; q0 < q; q0 += kMxBatch) {
+            const int cnt = std::min<int>(kMxBatch, q - q0);
+            stbl_swiglu_batch(m->moe_mid + (size_t)q0 * c.inter, m->moe_g + (size_t)q0 * c.inter,
+                              m->moe_u + (size_t)q0 * c.inter, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+        }
+        stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
+        stbl_gemv_mxfp4_cols(wd.data(), nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter, m->st);
     }
     gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
     gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
