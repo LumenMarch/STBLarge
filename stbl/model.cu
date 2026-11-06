@@ -3,6 +3,8 @@
 // Engram rows are read from the file on lookup; everything else is resident on the GPU.
 // STBL_DUMP=FILE appends the residual stream (hc x dim fp32) after every layer of every token;
 // STBL_DUMP_ROUTES=FILE appends the routed expert ids (int32, top-k order) of every layer.
+// STBL_DUMP_MOE=FILE appends, for every MoE layer of every forward: int32 layer, positions n, first
+// position; int32 routed ids [n][top-k]; the router inputs [n][dim] as bf16 (round to nearest even).
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 8, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -196,7 +198,7 @@ struct stbl_model {
     void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
     std::vector<float> ds_conf;
     int ds_pos = 0;
-    FILE *dump = nullptr, *dump_routes = nullptr;
+    FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
     // STBL_TIMING
     int timing = 0;
     std::vector<cudaEvent_t> tev;  // STBL_TIMING=2: this forward's section events and their sections
@@ -588,6 +590,19 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     if (m->dump_routes)
         for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->dump_routes);
+    if (m->dump_moe) {
+        const int hdr[3] = {il, n, m->pos};
+        fwrite(hdr, 4, 3, m->dump_moe);
+        for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->dump_moe);
+        const std::vector<float> xh = to_host(m, x, n * c.dim);
+        std::vector<uint16_t> xb(xh.size());
+        for (size_t i = 0; i < xh.size(); i++) {
+            uint32_t u;
+            memcpy(&u, &xh[i], 4);
+            xb[i] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        }
+        fwrite(xb.data(), 2, xb.size(), m->dump_moe);
+    }
     if (m->prefetch > 0) {  // this layer's unrouted guesses: cancel the ones not started; forget landed older ones
         for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
             PfJob &jb = *it->second;
@@ -1491,6 +1506,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
     const char *routes = getenv("STBL_DUMP_ROUTES");
     if (routes && routes[0] && !(m->dump_routes = fopen(routes, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_ROUTES");
+    const char *dmoe = getenv("STBL_DUMP_MOE");
+    if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
 }
 
 }  // namespace
@@ -1627,6 +1644,7 @@ void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
 void stbl_close(stbl_model *m) {
     if (m && m->dump) fclose(m->dump);
     if (m && m->dump_routes) fclose(m->dump_routes);
+    if (m && m->dump_moe) fclose(m->dump_moe);
     if (m) {
         {
             std::lock_guard<std::mutex> lk(m->pf_mu);
