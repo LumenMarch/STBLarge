@@ -165,6 +165,8 @@ def main():
     torch.save({"prompt_ids": ids, "ids": out_ids, "logits": torch.stack(all_logits), "text": tok.decode(out_ids),
                 "passes": pass_log}, a.out)
     print("stbl: text", repr(tok.decode(out_ids)))
+    lib.stbl_close.argtypes = [ctypes.c_void_p]
+    lib.stbl_close(m)  # writes STBL_TRACE, flushes the dumps
 
 
 if __name__ == "__main__":
