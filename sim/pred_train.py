@@ -1,9 +1,12 @@
 """Learned next-layer expert predictor vs the stale router (train on one collect_moe.py set, test on another).
 
-usage: pred_train.py TRAIN_DIR TEST_DIR [--ahead 1] [--rank 64] [--epochs 30]   (GPU, as an stb task)
+usage: pred_train.py TRAIN_DIR TEST_DIR [--ahead 1] [--rank 64] [--epochs 30] [--loss ce|bce] [--lr 3e-4]
+(GPU, as an stb task)
 For layer L+a (a = --ahead), from layer L of the same forward: base = sqrtsoftplus(W[L+a] x[L]) + b[L+a]
 (the stale-router score the engine ranks by). Models, each per target layer, trained with BCE on the
-positions' routed experts:
+positions' routed experts (bce: per expert; ce: softmax over the 384 against the routed set, 1/6 each);
+every 10th training prompt is held out, and each model keeps the epoch with the best held-out top-6 recall
+(stopping after 3 epochs without gain); the low-rank path sees x scaled to unit RMS:
   stale     base alone
   lowrank   alpha * base + beta + U V x[L]             (V: dim -> rank, U: rank -> 384, U starts at 0)
   prev      alpha * base + beta + P prev               (prev: multi-hot of the last committed position's
@@ -14,6 +17,7 @@ forward's union ranked like the engine (each position's rank 0, then rank 1, ...
 precision and coverage.
 """
 import argparse
+import copy
 import sys
 
 import torch
@@ -67,7 +71,7 @@ class Pred(torch.nn.Module):
     def forward(self, x, prev):
         z = self.alpha * self.base(x) + self.beta
         if self.use_low:
-            z = z + self.U(self.V(x))
+            z = z + self.U(self.V(x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)))
         if self.use_prev:
             z = z + self.P(prev)
         return z
@@ -82,6 +86,12 @@ def union_rank(s, budget):
             if top[j][r] not in seen:
                 seen.add(top[j][r]), out.append(top[j][r])
     return out[:budget]
+
+
+def recall6(model, d):
+    with torch.no_grad():
+        s = model(d["x"], d["prev"])
+    return d["y"].gather(1, s.topk(6, dim=1).indices).sum().item() / d["y"].sum().item()
 
 
 def evaluate(model, d):
@@ -111,27 +121,49 @@ def main():
     ap.add_argument("--ahead", type=int, default=1)
     ap.add_argument("--rank", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--loss", choices=("ce", "bce"), default="ce")
+    ap.add_argument("--lr", type=float, default=3e-4)
     a = ap.parse_args()
     g = gates()
-    tr, te = samples(load(a.train), a.ahead), samples(load(a.test), a.ahead)
-    print(f"ahead {a.ahead}: {tr[a.ahead]['x'].shape[0]} train / {te[a.ahead]['x'].shape[0]} test positions per layer", flush=True)
+    full = load(a.train)
+    tr = samples([p for i, p in enumerate(full) if i % 10], a.ahead)
+    va = samples([p for i, p in enumerate(full) if i % 10 == 0], a.ahead)
+    te = samples(load(a.test), a.ahead)
+    print(f"ahead {a.ahead}: {tr[a.ahead]['x'].shape[0]} train / {va[a.ahead]['x'].shape[0]} held out / "
+          f"{te[a.ahead]['x'].shape[0]} test positions per layer; loss {a.loss}, lr {a.lr}, rank {a.rank}", flush=True)
     variants = {"stale": (False, False), "lowrank": (True, False), "prev": (False, True), "both": (True, True)}
     tot = {k: torch.zeros(8) for k in variants}
     for t in range(a.ahead, L):
         dtr = {k: v.to(dev).float() if k != "f" else v.to(dev) for k, v in tr[t].items()}
         dte = {k: v.to(dev).float() if k != "f" else v.to(dev) for k, v in te[t].items()}
+        dva = {k: v.to(dev).float() if k != "f" else v.to(dev) for k, v in va[t].items()}
         w, b = g[t][0].to(dev), g[t][1].to(dev)
         for name, (lo, pr) in variants.items():
             m = Pred(w, b, a.rank, lo, pr).to(dev)
             if name != "stale":
-                opt = torch.optim.AdamW([p for p in m.parameters()], lr=1e-3, weight_decay=1e-2)
+                decay = [m.U.weight, m.V.weight, m.P.weight]
+                opt = torch.optim.AdamW([{"params": decay, "weight_decay": 1e-2},
+                                         {"params": [m.alpha, m.beta], "weight_decay": 0.0}], lr=a.lr)
                 N = dtr["x"].shape[0]
+                best, best_state, stale_epochs = recall6(m, dva), copy.deepcopy(m.state_dict()), 0
                 for _ in range(a.epochs):
                     perm = torch.randperm(N, device=dev)
                     for s0 in range(0, N, 512):
                         idx = perm[s0:s0 + 512]
-                        loss = F.binary_cross_entropy_with_logits(m(dtr["x"][idx], dtr["prev"][idx]), dtr["y"][idx])
+                        z, y = m(dtr["x"][idx], dtr["prev"][idx]), dtr["y"][idx]
+                        if a.loss == "bce":
+                            loss = F.binary_cross_entropy_with_logits(z, y)
+                        else:
+                            loss = -(y / y.sum(1, keepdim=True) * F.log_softmax(z, 1)).sum(1).mean()
                         opt.zero_grad(), loss.backward(), opt.step()
+                    r = recall6(m, dva)
+                    if r > best:
+                        best, best_state, stale_epochs = r, copy.deepcopy(m.state_dict()), 0
+                    else:
+                        stale_epochs += 1
+                        if stale_epochs >= 3:
+                            break
+                m.load_state_dict(best_state)
             r6, r8, un = evaluate(m, dte)
             tot[name] += torch.tensor([r6, r8] + [v for pc in un for v in pc])
         line = "  ".join(f"{k} r6 {v[0] / (t - a.ahead + 1):.0%}" for k, v in tot.items())
