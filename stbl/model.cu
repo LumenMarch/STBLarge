@@ -21,6 +21,9 @@
 // this one, alpha * (stale-router score + bias) + U V x/rms(x), replace the stale-router ranking of that
 // prefetch (ahead 2 needs STBL_PREFETCH2). Both prefetches order the positions' guesses by rank.
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
+// STBL_URING=1 does every expert read (demand and prefetch) on one io_uring thread instead, with
+// STBL_URING_DEPTH (default 16) pieces in flight; demand pieces go first, and prefetch pieces are only
+// started while no demand piece is queued or in flight.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
 // totals (stbl_timing); it slows decoding down and serializes the expert reads with the GPU work they
 // otherwise overlap, so it is for measurement runs only. STBL_TIMING=2 records a CUDA event at each
@@ -28,10 +31,14 @@
 // GPU spends waiting for the host (expert reads, routing) lands in the section the GPU has reached.
 #include <cuda_runtime.h>
 #include <fcntl.h>
+#include <linux/io_uring.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -111,6 +118,40 @@ struct PfJob {
     std::atomic<int> done{0};   // pieces landed
 };
 
+// STBL_URING: a piece to read, for a read_pieces call (left / ok) or a prefetch job.
+struct UrReq {
+    Piece pc{};
+    std::atomic<int> *left = nullptr;
+    std::atomic<bool> *ok = nullptr;
+    std::shared_ptr<PfJob> job;
+};
+
+// STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying).
+struct Uring {
+    int fd = -1;
+    unsigned *sq_tail = nullptr, *sq_mask = nullptr, *sq_arr = nullptr, *cq_head = nullptr, *cq_tail = nullptr,
+             *cq_mask = nullptr;
+    io_uring_sqe *sqes = nullptr;
+    io_uring_cqe *cqes = nullptr;
+    bool fixed = false;  // stages registered (IORING_OP_READ_FIXED)
+    struct Buf {
+        uint8_t *stage = nullptr;
+        cudaStream_t st = nullptr;
+        cudaEvent_t ev = nullptr;
+        int state = 0;
+        uint64_t need = 0;
+        const uint8_t *src = nullptr;
+        UrReq rq;
+    };
+    std::vector<Buf> b;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<UrReq> demand;
+    int demand_busy = 0;  // demand pieces reading or copying
+    bool stop = false;
+    std::thread th;
+};
+
 struct ExpertCache {
     int slots = 0;
     uint64_t slot_bytes = 0;
@@ -187,6 +228,7 @@ struct stbl_model {
     std::condition_variable pf_cv;
     bool pf_stop = false;
     std::vector<std::thread> pf_threads;
+    std::unique_ptr<Uring> ur;  // STBL_URING
     std::atomic<int> demand{0};  // demand reads in flight; prefetch readers wait while it is non-zero
     uint64_t pf[4] = {};         // issued, routed and landed, routed and still reading, cancelled
     std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
@@ -356,6 +398,19 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
         explicit Demand(std::atomic<int> &c) : n(c) { n++; }
         ~Demand() { n--; }
     } demand(m->demand);
+    if (m->ur) {
+        if (ps.empty()) return;
+        std::atomic<int> left{(int)ps.size()};
+        std::atomic<bool> ok{true};
+        {
+            std::lock_guard<std::mutex> lk(m->ur->mu);
+            for (const Piece &pc : ps) m->ur->demand.push_back({pc, &left, &ok, nullptr});
+        }
+        m->ur->cv.notify_all();
+        while (left.load()) std::this_thread::yield();
+        if (!ok) throw std::runtime_error("expert read failed");
+        return;
+    }
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
     auto work = [&](int w) {
@@ -409,6 +464,145 @@ void prefetch_worker(stbl_model *m) {
     }
     cudaFreeHost(stage);
     cudaStreamDestroy(st);
+}
+
+// STBL_URING: the next piece to start: a demand piece, else (with no demand piece busy) a prefetch piece.
+bool uring_next(stbl_model *m, UrReq &rq) {
+    Uring &u = *m->ur;
+    {
+        std::lock_guard<std::mutex> lk(u.mu);
+        if (!u.demand.empty()) {
+            rq = u.demand.front();
+            u.demand.pop_front();
+            u.demand_busy++;
+            return true;
+        }
+        if (u.demand_busy) return false;
+    }
+    std::lock_guard<std::mutex> lk(m->pf_mu);
+    while (!m->pf_queue.empty()) {
+        auto [job, piece] = m->pf_queue.front();
+        m->pf_queue.pop_front();
+        int state = 0;
+        if (!job->state.compare_exchange_strong(state, 1) && state != 1) continue;  // cancelled, failed or taken
+        rq = {job->ps[piece], nullptr, nullptr, job};
+        return true;
+    }
+    return false;
+}
+
+// STBL_URING: a piece has been read and copied (ok) or failed.
+void uring_done(stbl_model *m, UrReq &rq, bool ok) {
+    if (rq.left) {
+        if (!ok) *rq.ok = false;
+        {
+            std::lock_guard<std::mutex> lk(m->ur->mu);
+            m->ur->demand_busy--;
+        }
+        rq.left->fetch_sub(1);
+    } else if (!ok) {
+        rq.job->state = 4;
+    } else if (++rq.job->done == (int)rq.job->ps.size()) {
+        int state = 1;
+        rq.job->state.compare_exchange_strong(state, 2);
+    }
+    rq = UrReq();
+}
+
+// STBL_URING: the reader thread.
+void uring_loop(stbl_model *m) {
+    Uring &u = *m->ur;
+    const int fd = m->dfd >= 0 ? m->dfd : m->f.fd;
+    int reading = 0;
+    for (;;) {
+        bool copying = false;
+        for (Uring::Buf &bf : u.b) {
+            if (bf.state != 2) continue;
+            const cudaError_t q = cudaEventQuery(bf.ev);
+            if (q == cudaErrorNotReady) {
+                copying = true;
+                continue;
+            }
+            uring_done(m, bf.rq, q == cudaSuccess);
+            bf.state = 0;
+        }
+        unsigned tail = *u.sq_tail, queued = 0;
+        for (int i = 0; i < (int)u.b.size(); i++) {
+            Uring::Buf &bf = u.b[i];
+            if (bf.state || !uring_next(m, bf.rq)) continue;
+            const Piece &pc = bf.rq.pc;
+            const uint64_t start = m->dfd >= 0 ? pc.off & ~(kAlign - 1) : pc.off;
+            bf.need = pc.off - start + pc.bytes;
+            bf.src = bf.stage + (pc.off - start);
+            io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
+            memset(e, 0, sizeof *e);
+            e->opcode = u.fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
+            e->fd = fd, e->off = start, e->addr = (uint64_t)bf.stage;
+            e->len = (unsigned)(m->dfd >= 0 ? (bf.need + kAlign - 1) & ~(kAlign - 1) : bf.need);
+            e->buf_index = (uint16_t)i, e->user_data = (uint64_t)i;
+            u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
+            tail++, queued++, bf.state = 1;
+        }
+        __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
+        reading += (int)queued;
+        if (!reading && !copying) {
+            std::unique_lock<std::mutex> lk(u.mu);
+            if (u.stop) break;
+            if (u.demand.empty()) u.cv.wait_for(lk, std::chrono::milliseconds(1));
+            continue;
+        }
+        const unsigned wait = reading && !copying ? 1 : 0;  // pending copies are polled
+        if (syscall(__NR_io_uring_enter, u.fd, queued, wait, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR)
+            throw std::runtime_error("io_uring_enter failed");
+        unsigned head = *u.cq_head, reaped = 0;
+        while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
+            const io_uring_cqe &c = u.cqes[head & *u.cq_mask];
+            Uring::Buf &bf = u.b[c.user_data];
+            head++, reaped++, reading--;
+            if (c.res < 0 || (uint64_t)c.res < bf.need ||
+                cudaMemcpyAsync(bf.rq.pc.dst, bf.src, bf.rq.pc.bytes, cudaMemcpyHostToDevice, bf.st) != cudaSuccess ||
+                cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+                uring_done(m, bf.rq, false);
+                bf.state = 0;
+                continue;
+            }
+            bf.state = 2;
+        }
+        __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
+        if (!reaped && copying) std::this_thread::yield();
+    }
+}
+
+void uring_open(stbl_model *m, int depth) {
+    auto u = std::make_unique<Uring>();
+    io_uring_params pr;
+    memset(&pr, 0, sizeof pr);
+    u->fd = (int)syscall(__NR_io_uring_setup, depth, &pr);
+    if (u->fd < 0) throw std::runtime_error("io_uring_setup failed");
+    auto ring = [&](size_t bytes, uint64_t what) {
+        void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, (off_t)what);
+        if (p == MAP_FAILED) throw std::runtime_error("io_uring mmap failed");
+        return (uint8_t *)p;
+    };
+    uint8_t *sq = ring(pr.sq_off.array + pr.sq_entries * 4, IORING_OFF_SQ_RING);
+    uint8_t *cq = ring(pr.cq_off.cqes + pr.cq_entries * sizeof(io_uring_cqe), IORING_OFF_CQ_RING);
+    u->sqes = (io_uring_sqe *)ring(pr.sq_entries * sizeof(io_uring_sqe), IORING_OFF_SQES);
+    u->sq_tail = (unsigned *)(sq + pr.sq_off.tail), u->sq_mask = (unsigned *)(sq + pr.sq_off.ring_mask);
+    u->sq_arr = (unsigned *)(sq + pr.sq_off.array);
+    u->cq_head = (unsigned *)(cq + pr.cq_off.head), u->cq_tail = (unsigned *)(cq + pr.cq_off.tail);
+    u->cq_mask = (unsigned *)(cq + pr.cq_off.ring_mask), u->cqes = (io_uring_cqe *)(cq + pr.cq_off.cqes);
+    u->b.resize(depth);
+    std::vector<iovec> iov(depth);
+    for (int i = 0; i < depth; i++) {
+        CK(cudaMallocHost(&u->b[i].stage, kPiece + 2 * kAlign));
+        if ((uintptr_t)u->b[i].stage % kAlign) throw std::runtime_error("reader stage is not page aligned");
+        CK(cudaStreamCreateWithFlags(&u->b[i].st, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&u->b[i].ev, cudaEventDisableTiming));
+        iov[i] = {u->b[i].stage, kPiece + 2 * kAlign};
+    }
+    u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), depth) == 0;
+    m->ur = std::move(u);
+    m->ur->th = std::thread(uring_loop, m);
 }
 
 // A slot to fill: never used, freed by a cancelled prefetch, or the least recently used one that no
@@ -764,6 +958,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             issue(il + 2, o3, n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
         }
         m->pf_cv.notify_all();
+        if (m->ur) m->ur->cv.notify_all();
     }
     mark(m, T_EXPERT);
     run_experts(true);
@@ -1561,7 +1756,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->dsguess = dg && dg[0] ? atoi(dg) : 0;
     m->dsg.assign((size_t)c.layers * 6, 0);
     const char *pt = getenv("STBL_PREFETCH_THREADS");
-    const int pf_readers = m->prefetch > 0 ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
+    const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH");
+    if (ur && ur[0] && atoi(ur)) uring_open(m, std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64)));
+    const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
     m->eng_vals = dalloc(NP * 64 * 256); m->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
     m->logits = dalloc(NP * c.vocab);
@@ -1735,6 +1932,15 @@ void stbl_close(stbl_model *m) {
         }
         m->pf_cv.notify_all();
         for (auto &t : m->pf_threads) t.join();
+        if (m->ur) {
+            {
+                std::lock_guard<std::mutex> lk(m->ur->mu);
+                m->ur->stop = true;
+            }
+            m->ur->cv.notify_all();
+            m->ur->th.join();
+            close(m->ur->fd);
+        }
     }
     if (m && m->dfd >= 0) close(m->dfd);
     delete m;  // device memory is released with the process
