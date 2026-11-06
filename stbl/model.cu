@@ -224,7 +224,9 @@ struct stbl_model {
     int dfd = -1;
     std::vector<uint8_t *> rstage;
     std::vector<cudaStream_t> rstream;
-    std::vector<std::vector<int>> topk_shared = std::vector<std::vector<int>>(kMaxPos);  // per position
+    // per position: the latest index source layer's picks ([kMaxPos][index_topk] on the device) and their count
+    int *picks = nullptr;
+    int npick[kMaxPos] = {};
     std::vector<int> last_route;
     // STBL_LOOKAHEAD: guessed experts of layer pred_layer, and whether each was uncached when guessed;
     // la = {uncached guesses, of them routed, misses at guessed layers, of them guessed}
@@ -1140,12 +1142,23 @@ std::vector<char> candidate_mask(const std::vector<float> &s, int n, int blocks,
 }
 
 // Indexer scores of position j of an index source layer (its idx_q / idx_w already computed): keeps the
-// top index_topk compressed positions as that position's shared picks.
+// top index_topk compressed positions as that position's shared picks. Up to cand_blocks * cand_block
+// positions every candidate block survives (the scores are finite), so the picks are a top-k on the device;
+// past that the candidate mask runs on the host.
 void index_pick(stbl_model *m, int il, int j, int comp_len) {
     const Cfg &c = m->c;
     const Layer &owner = m->L[owner_of(c, il)];
-    stbl_index_score(m->idx_score, m->idx_q + (size_t)j * c.ih * c.idim, owner.idx_k, m->idx_w + (size_t)j * c.ih,
-                     comp_len, c.ih, c.idim, m->st);
+    const int k = std::min(c.index_topk, comp_len);
+    int *picks = m->picks + (size_t)j * c.index_topk;
+    m->npick[j] = k;
+    const bool host = c.cand_layer >= 0 && m->pos + j + 1 > (int64_t)c.cand_blocks * c.cand_block;
+    if (comp_len > k || host)
+        stbl_index_score(m->idx_score, m->idx_q + (size_t)j * c.ih * c.idim, owner.idx_k, m->idx_w + (size_t)j * c.ih,
+                         comp_len, c.ih, c.idim, m->st);
+    if (!host) {
+        stbl_index_topk(picks, m->idx_score, comp_len, k, c.window, m->st);
+        return;
+    }
     std::vector<float> s = to_host(m, m->idx_score, comp_len);
     if (il == c.cand_layer) {
         m->cand[j] = candidate_mask(s, comp_len, c.cand_blocks, c.cand_block);
@@ -1154,12 +1167,12 @@ void index_pick(stbl_model *m, int il, int j, int comp_len) {
     }
     std::vector<int> o(comp_len);
     std::iota(o.begin(), o.end(), 0);
-    const int k = std::min(c.index_topk, comp_len);
     std::partial_sort(o.begin(), o.begin() + k, o.end(), [&](int a, int b) { return s[a] > s[b] || (s[a] == s[b] && a < b); });
     o.resize(k);
     std::sort(o.begin(), o.end());
-    m->topk_shared[j].clear();
-    for (int p : o) m->topk_shared[j].push_back(c.window + p);  // decode: every pick is < comp_len, so valid
+    for (int &p : o) p += c.window;  // decode: every pick is < comp_len, so valid
+    CK(cudaMemcpyAsync(picks, o.data(), (size_t)k * 4, cudaMemcpyHostToDevice, m->st));
+    CK(cudaStreamSynchronize(m->st));
 }
 
 void attention(stbl_model *m, int il, const float *x, float *out, int n) {
@@ -1193,13 +1206,12 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
         }
     }
     mark(m, T_ATTN_POS);
-    std::vector<std::vector<int>> idx(n);
     for (int j = 0; j < n; j++) {
         const int pos = m->pos + j;
         float *slot_kv = l.win_kv + (size_t)(pos % c.window) * c.head_dim;
         undo_save(m, slot_kv, c.head_dim, j);
         CK(cudaMemcpyAsync(slot_kv, m->kvs + (size_t)j * c.head_dim, (size_t)c.head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
-        for (int s = 0; s < c.window && s <= pos; s++) idx[j].push_back(s);
+        const int nwin = std::min(c.window, pos + 1);
         if (ratio) {
             const int comp_len = (pos + 1) / ratio;
             bool have_latent = false;
@@ -1231,7 +1243,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
                     CK(cudaMemcpyAsync(l.idx_k + (size_t)(pos / ratio) * c.idim, m->kbuf, (size_t)c.idim * 4,
                                        cudaMemcpyDeviceToDevice, m->st));
                 }
-                if (comp_len == 0) m->topk_shared[j].clear();
+                if (comp_len == 0) m->npick[j] = 0;
                 else index_pick(m, il, j, comp_len);
             }
             if (have_latent) {
@@ -1240,15 +1252,14 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
                 CK(cudaMemcpyAsync(l.comp_kv + (size_t)(pos / ratio) * c.head_dim, m->latent, (size_t)c.head_dim * 4,
                                    cudaMemcpyDeviceToDevice, m->st));
             }
-            for (int p : m->topk_shared[j]) idx[j].push_back(p);
         }
+        const int npick = ratio ? m->npick[j] : 0;
         int *aidx = m->attn_idx + (size_t)j * (c.window + c.index_topk + 8);
-        CK(cudaMemcpyAsync(aidx, idx[j].data(), idx[j].size() * 4, cudaMemcpyHostToDevice, m->st));
+        stbl_attn_idx(aidx, nwin, m->picks + (size_t)j * c.index_topk, npick, m->st);
         stbl_sparse_attn(m->o + (size_t)j * qd, m->q + (size_t)j * qd, l.win_kv, c.window, comp_kv ? comp_kv : l.win_kv,
-                         aidx, (int)idx[j].size(), l.sinks, c.heads, c.head_dim, (float)(1.0 / sqrt((double)c.head_dim)),
+                         aidx, nwin + npick, l.sinks, c.heads, c.head_dim, (float)(1.0 / sqrt((double)c.head_dim)),
                          m->st);
     }
-    CK(cudaStreamSynchronize(m->st));  // idx holds host vectors
     mark(m, T_ATTN);
     for (int j = 0; j < n; j++) stbl_rope(m->o + (size_t)j * qd, cs(j), c.heads, c.head_dim, c.rope, 1, m->st);
     stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
@@ -1962,6 +1973,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->eng_vals = dalloc(NP * 64 * 256); m->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
     m->logits = dalloc(NP * c.vocab);
     CK(cudaMalloc(&m->attn_idx, NP * (c.window + c.index_topk + 8) * sizeof(int)));
+    CK(cudaMalloc(&m->picks, NP * c.index_topk * sizeof(int)));
     CK(cudaDeviceSynchronize());  // the uploads and memsets above ran on the legacy stream, which m->st does not wait for
     const char *timing = getenv("STBL_TIMING");
     m->timing = timing && timing[0] ? atoi(timing) : 0;

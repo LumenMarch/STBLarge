@@ -65,6 +65,10 @@ void stbl_engram_gate(float *h, const float *kv, const float *qw, const float *k
 void stbl_index_score(float *score, const float *q, const float *k, const float *w, int n, int heads, int d,
                       cudaStream_t st);
 void stbl_compress_pool(float *out, const float *kv, const float *score, int ratio, int width, cudaStream_t st);
+// picks[0..min(n, k)) = offset + indices of the k largest s (lowest index among ties), ascending; s unread if n <= k.
+void stbl_index_topk(int *picks, const float *s, int n, int k, int offset, cudaStream_t st);
+// aidx = 0..nwin-1 followed by picks[0..npick).
+void stbl_attn_idx(int *aidx, int nwin, const int *picks, int npick, cudaStream_t st);
 
 #ifdef __cplusplus
 }

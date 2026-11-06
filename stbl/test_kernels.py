@@ -221,6 +221,22 @@ def test_index_score():
     results.append(check("index_score", got, want.flatten(), 2e-2))
 
 
+def test_index_topk():
+    k, ok = 512, True
+    for n in (300, 512, 513, 1000, 4096, 16384):
+        s = bf((n,)).float()  # bf16 values: many ties
+        s[: n // 8] = 0.0
+        s[n // 8 : n // 4] = -0.0
+        s[n // 4 : n // 4 + 50] = -math.inf
+        s = s[torch.randperm(n, device=dev)].contiguous()
+        want = torch.sort(-s, stable=True).indices[: min(n, k)].sort().values.int() + 128
+        got = torch.full((k,), -1, device=dev, dtype=torch.int32)
+        lib.stbl_index_topk(ptr(got), ptr(s), I(n), I(k), I(128), None); sync()
+        ok &= torch.equal(got[: min(n, k)], want)
+    print(f"{'ok  ' if ok else 'FAIL'} index_topk")
+    results.append(ok)
+
+
 def test_compress_pool():
     ratio, width = 2, 512
     kv = torch.randn(ratio, width, device=dev, dtype=torch.float32)
