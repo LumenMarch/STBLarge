@@ -12,6 +12,9 @@ every 10th training prompt is held out, and each model keeps the epoch with the 
   prev      alpha * base + beta + P prev               (prev: multi-hot of the last committed position's
                                                         experts at L+a, from the previous forward)
   both      lowrank + prev
+--save FILE trains only stale and lowrank and writes the lowrank models for the engine (STBL_PREDICTOR):
+int32 'STBP', version 1, layers, ahead, rank, dim, experts; then per target layer ahead..layers-1: float32
+alpha, beta, V [rank][dim], U [experts][rank].
 Reported on the test verify forwards: per-position recall of the 6 routed in the top 6 / top 8, and the
 forward's union ranked like the engine (each position's rank 0, then rank 1, ...) at budgets 8 / 12 / 16:
 precision and coverage.
@@ -20,6 +23,7 @@ import argparse
 import copy
 import sys
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -123,6 +127,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--loss", choices=("ce", "bce"), default="ce")
     ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--save")
     a = ap.parse_args()
     g = gates()
     full = load(a.train)
@@ -132,6 +137,10 @@ def main():
     print(f"ahead {a.ahead}: {tr[a.ahead]['x'].shape[0]} train / {va[a.ahead]['x'].shape[0]} held out / "
           f"{te[a.ahead]['x'].shape[0]} test positions per layer; loss {a.loss}, lr {a.lr}, rank {a.rank}", flush=True)
     variants = {"stale": (False, False), "lowrank": (True, False), "prev": (False, True), "both": (True, True)}
+    if a.save:
+        variants = {k: variants[k] for k in ("stale", "lowrank")}
+        out = open(a.save, "wb")
+        out.write(b"STBP" + np.array([1, L, a.ahead, a.rank, DIM, E], dtype=np.int32).tobytes())
     tot = {k: torch.zeros(8) for k in variants}
     for t in range(a.ahead, L):
         dtr = {k: v.to(dev).float() if k != "f" else v.to(dev) for k, v in tr[t].items()}
@@ -164,10 +173,17 @@ def main():
                         if stale_epochs >= 3:
                             break
                 m.load_state_dict(best_state)
+            if a.save and name == "lowrank":
+                with torch.no_grad():
+                    out.write(np.array([m.alpha.item(), m.beta.item()], dtype=np.float32).tobytes())
+                    out.write(m.V.weight.float().cpu().numpy().astype(np.float32).tobytes())
+                    out.write(m.U.weight.float().cpu().numpy().astype(np.float32).tobytes())
             r6, r8, un = evaluate(m, dte)
             tot[name] += torch.tensor([r6, r8] + [v for pc in un for v in pc])
         line = "  ".join(f"{k} r6 {v[0] / (t - a.ahead + 1):.0%}" for k, v in tot.items())
         print(f"layer {t}: {line}", flush=True)
+    if a.save:
+        out.close()
     nl = L - a.ahead
     for k, v in tot.items():
         v = v / nl
