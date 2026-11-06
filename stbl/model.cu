@@ -21,7 +21,12 @@
 // this one, alpha * (stale-router score + bias) + U V x/rms(x), replace the stale-router ranking of that
 // prefetch (ahead 2 needs STBL_PREFETCH2). Both prefetches order the positions' guesses by rank.
 // STBL_PF_THRESH=T (with a predictor): those prefetches read instead every expert whose probability of
-// being routed by some position reaches T (sim/miss_eval.py), most likely first, without the caps.
+// being routed by some position reaches T (sim/miss_eval.py), most likely first, without the caps; the
+// probabilities are taken over the target layer's uncached experts only (sim/pred_cold.py models).
+// STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
+// expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
+// still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
+// landed, W GPU starts waiting for the layer's reads, X the reads are in.
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_URING=1 (default; 0: the reader threads) does every expert read (demand and prefetch) on one
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
@@ -259,6 +264,17 @@ struct stbl_model {
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
+    // STBL_TRACE: events (ms, kind, layer, expert), appended under tr_mu (the reader thread adds L)
+    struct TraceEv {
+        double t;
+        char k;
+        int16_t layer, e;
+    };
+    bool trace = false;
+    std::string trace_path;
+    std::mutex tr_mu;
+    std::vector<TraceEv> tr;
+    std::chrono::steady_clock::time_point tr0 = std::chrono::steady_clock::now();
     // STBL_TIMING
     int timing = 0;
     std::vector<cudaEvent_t> tev;  // STBL_TIMING=2: this forward's section events and their sections
@@ -379,6 +395,13 @@ std::vector<float> to_host(stbl_model *m, const float *d, int n) {
 }
 
 // ---- experts ------------------------------------------------------------------------------------
+
+void trace_ev(stbl_model *m, char k, int layer, int e) {
+    if (!m->trace) return;
+    const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m->tr0).count();
+    std::lock_guard<std::mutex> lk(m->tr_mu);
+    m->tr.push_back({t, k, (int16_t)layer, (int16_t)e});
+}
 
 constexpr uint64_t kPiece = 2 << 20, kAlign = 4096;
 
@@ -512,7 +535,7 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
             rq.job->state = 4;
         } else if (++rq.job->done == (int)rq.job->ps.size()) {
             int state = 1;
-            rq.job->state.compare_exchange_strong(state, 2);
+            if (rq.job->state.compare_exchange_strong(state, 2)) trace_ev(m, 'L', rq.job->layer, rq.job->e);
         }
     }
     rq = UrReq();
@@ -664,6 +687,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         auto jt = m->pf_jobs.find(key);
         if (jt == m->pf_jobs.end()) {
             ec.hits++;
+            trace_ev(m, 'H', layer, e);
             return 0;
         }
         std::shared_ptr<PfJob> jb = jt->second;
@@ -672,18 +696,22 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         if (jb->state.compare_exchange_strong(state, 5) || state == 4) {  // not started, or failed
             ps.insert(ps.end(), jb->ps.begin(), jb->ps.end());
             ec.misses++;
+            trace_ev(m, 'T', layer, e);
             return 1;
         }
         ec.hits++;
         if (state == 2) {
             m->pf[1]++;
+            trace_ev(m, 'A', layer, e);
             return 0;
         }
         m->pf[2]++;
+        trace_ev(m, 'I', layer, e);
         *job = jb;
         return 2;
     }
     ec.misses++;
+    trace_ev(m, 'M', layer, e);
     uint8_t *dst = ec.mem + (uint64_t)take_slot(m) * ec.slot_bytes;
     expert_pieces(m, layer, e, dst, ps);
     ec.lru.push_front(key);
@@ -758,18 +786,24 @@ void learned_scores(stbl_model *m, const Predictor &p, int t, int n, std::vector
 
 // Experts whose probability of being routed by any of the n positions reaches T, most likely first:
 // p_j(e) = min(1, topk * softmax(z_j)(e)), p(e) = 1 - prod_j (1 - p_j(e)), z the learned scores (bias in).
-std::vector<int> likely(const std::vector<float> &z, int n, int E, int topk, float T) {
+std::vector<int> likely(const stbl_model *m, int t, const std::vector<float> &z, int n, int E, int topk, float T) {
+    std::vector<char> cold(E);
+    for (int e = 0; e < E; e++) cold[e] = !m->ec.where.count((uint64_t)t << 32 | (uint32_t)e);
     std::vector<double> miss(E, 1.0);
     for (int j = 0; j < n; j++) {
         const float *r = z.data() + (size_t)j * E;
-        const float mx = *std::max_element(r, r + E);
+        float mx = -INFINITY;
+        for (int e = 0; e < E; e++)
+            if (cold[e]) mx = std::max(mx, r[e]);
         double sum = 0;
-        for (int e = 0; e < E; e++) sum += exp((double)r[e] - mx);
-        for (int e = 0; e < E; e++) miss[e] *= 1.0 - std::min(1.0, topk * exp((double)r[e] - mx) / sum);
+        for (int e = 0; e < E; e++)
+            if (cold[e]) sum += exp((double)r[e] - mx);
+        for (int e = 0; e < E; e++)
+            if (cold[e]) miss[e] *= 1.0 - std::min(1.0, topk * exp((double)r[e] - mx) / sum);
     }
     std::vector<int> out;
     for (int e = 0; e < E; e++)
-        if (1.0 - miss[e] >= T) out.push_back(e);
+        if (cold[e] && 1.0 - miss[e] >= T) out.push_back(e);
     std::sort(out.begin(), out.end(), [&](int a, int b) { return miss[a] < miss[b]; });
     return out;
 }
@@ -806,6 +840,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     if (learned1) learned_queue(m, m->pr[1], il + 1, n);
     if (learned2) learned_queue(m, m->pr[2], il + 2, n);
     const std::vector<float> sc = to_host(m, m->router, n * E);
+    trace_ev(m, 'R', il, n);
     std::vector<float> s3 = ahead2 ? to_host(m, m->router3, n * E) : std::vector<float>();
     const std::vector<float> zero(E, 0.f);
     if (learned2) learned_scores(m, m->pr[2], il + 2, n, s3);
@@ -848,7 +883,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     if (ahead) {  // the guesses of every position, interleaved by rank
         std::vector<float> s2 = to_host(m, m->router2, n * E);
         if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
-        m->pred = learned1 && m->pf_thresh > 0 ? likely(s2, n, E, K, m->pf_thresh)
+        m->pred = learned1 && m->pf_thresh > 0 ? likely(m, il + 1, s2, n, E, K, m->pf_thresh)
                                                : interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
         m->pred_cold.assign(m->pred.size(), 0);
         for (size_t i = 0; i < m->pred.size(); i++)
@@ -960,12 +995,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
     gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
     mark(m, T_READ);
+    trace_ev(m, 'W', il, 0);
     read_pieces(m, ps);  // the GPU runs the kernels queued above meanwhile
     for (auto &jb : pending) {
         if (!jb) continue;
         while (jb->state.load() == 1) std::this_thread::yield();
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
+    trace_ev(m, 'X', il, 0);
     auto issue = [&](int layer, const std::vector<int> &guess, int count) {  // under pf_mu
         for (int i = 0; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
@@ -979,6 +1016,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             m->pf_jobs[key] = jb;
             for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_queue.emplace_back(jb, pc);
             m->pf[0]++;
+            trace_ev(m, 'P', layer, jb->e);
         }
     };
     if (m->prefetch > 0 && m->pred_layer == il + 1) {
@@ -988,7 +1026,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (ahead2) {
             const bool thresh2 = learned2 && m->pf_thresh > 0;
             const std::vector<int> o3 =
-                thresh2 ? likely(s3, n, E, K, m->pf_thresh)
+                thresh2 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
                         : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
             issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
         }
@@ -1541,6 +1579,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     for (int j = 0; j < n; j++)
         if (tokens[j] < 0 || tokens[j] >= c.vocab) throw std::runtime_error("token out of range");
     if (m->timing == 2) m->tev_n = 0, mark(m, T_HC);
+    trace_ev(m, 'F', n, m->pos);
     ds_flush(m);  // the previous forward's kept positions, before mh is overwritten
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
@@ -1826,6 +1865,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         for (const Predictor &p : m->pr) rank = std::max(rank, p.rank);
         m->pr_h = dalloc(NP * rank);
     }
+    if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
 }
@@ -1965,6 +2005,13 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump) fclose(m->dump);
     if (m && m->dump_routes) fclose(m->dump_routes);
     if (m && m->dump_moe) fclose(m->dump_moe);
+    if (m && m->trace) {
+        if (FILE *f = fopen(m->trace_path.c_str(), "w")) {
+            std::lock_guard<std::mutex> lk(m->tr_mu);
+            for (const auto &ev : m->tr) fprintf(f, "%.3f %c %d %d\n", ev.t, ev.k, ev.layer, ev.e);
+            fclose(f);
+        }
+    }
     if (m) {
         {
             std::lock_guard<std::mutex> lk(m->pf_mu);
