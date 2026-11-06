@@ -23,6 +23,11 @@
 // STBL_PF_THRESH=T (with a predictor): those prefetches read instead every expert whose probability of
 // being routed by some position reaches T (sim/miss_eval.py), most likely first, without the caps; the
 // probabilities are taken over the target layer's uncached experts only (sim/pred_cold.py models).
+// Read timing (STBL_URING): STBL_PF_EARLY=1 queues a layer's demand reads, then issues the next layer's
+// prefetches, then waits (instead of issuing them once the reads are in); STBL_PF_WITH_DEMAND=K lets K
+// prefetch pieces be in flight while demand pieces are; STBL_PF_BG=N also issues the next N guesses after
+// the capped ones as background prefetches, started only when no demand or prefetch piece is queued or
+// busy, STBL_PF_BG_INFLIGHT (default 2) at a time.
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
 // expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
@@ -124,6 +129,7 @@ struct PfJob {
     std::vector<Piece> ps;
     std::atomic<int> state{0};  // 0 queued, 1 reading, 2 landed, 3 cancelled, 4 failed, 5 taken on demand
     std::atomic<int> done{0};   // pieces landed
+    bool bg = false;            // STBL_PF_BG: background class
 };
 
 // STBL_URING: a piece to read, for a read_pieces call (left / ok) or a prefetch job.
@@ -132,6 +138,7 @@ struct UrReq {
     std::atomic<int> *left = nullptr;
     std::atomic<bool> *ok = nullptr;
     std::shared_ptr<PfJob> job;
+    bool bg = false;
 };
 
 // STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying).
@@ -157,6 +164,7 @@ struct Uring {
     std::deque<UrReq> demand;
     int demand_busy = 0;  // demand pieces reading or copying
     int pf_busy = 0, pf_max = 0;  // prefetch pieces reading or copying (reader thread only), and the cap
+    int bg_busy = 0, bg_max = 2, with_demand = 0;  // background pieces busy and cap; prefetch pieces allowed beside demand
     bool stop = false;
     std::thread th;
 };
@@ -234,6 +242,8 @@ struct stbl_model {
     std::vector<int> free_slots;
     std::unordered_map<uint64_t, std::shared_ptr<PfJob>> pf_jobs;
     std::deque<std::pair<std::shared_ptr<PfJob>, int>> pf_queue;  // (job, piece), best guesses first
+    std::deque<std::pair<std::shared_ptr<PfJob>, int>> pf_bg;     // STBL_PF_BG background pieces
+    int pf_early = 0, pf_bgn = 0;
     std::mutex pf_mu;
     std::condition_variable pf_cv;
     bool pf_stop = false;
@@ -419,6 +429,27 @@ const uint8_t *read_range(stbl_model *m, uint8_t *stage, uint64_t off, uint64_t 
     return stage + (off - start);
 }
 
+// STBL_URING: demand pieces queued by uring_submit; uring_wait returns once every copy has landed.
+struct UrWait {
+    std::atomic<int> left{0};
+    std::atomic<bool> ok{true};
+};
+
+void uring_submit(stbl_model *m, const std::vector<Piece> &ps, UrWait &w) {
+    if (ps.empty()) return;
+    w.left = (int)ps.size();
+    {
+        std::lock_guard<std::mutex> lk(m->ur->mu);
+        for (const Piece &pc : ps) m->ur->demand.push_back({pc, &w.left, &w.ok, nullptr});
+    }
+    m->ur->cv.notify_all();
+}
+
+void uring_wait(UrWait &w) {
+    while (w.left.load()) std::this_thread::yield();
+    if (!w.ok) throw std::runtime_error("expert read failed");
+}
+
 // Reads the pieces into device memory with all reader threads; returns once every copy has landed.
 void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
     struct Demand {
@@ -427,16 +458,9 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
         ~Demand() { n--; }
     } demand(m->demand);
     if (m->ur) {
-        if (ps.empty()) return;
-        std::atomic<int> left{(int)ps.size()};
-        std::atomic<bool> ok{true};
-        {
-            std::lock_guard<std::mutex> lk(m->ur->mu);
-            for (const Piece &pc : ps) m->ur->demand.push_back({pc, &left, &ok, nullptr});
-        }
-        m->ur->cv.notify_all();
-        while (left.load()) std::this_thread::yield();
-        if (!ok) throw std::runtime_error("expert read failed");
+        UrWait w;
+        uring_submit(m, ps, w);
+        uring_wait(w);
         return;
     }
     std::atomic<size_t> next{0};
@@ -505,19 +529,24 @@ bool uring_next(stbl_model *m, UrReq &rq) {
             u.demand_busy++;
             return true;
         }
-        if (u.demand_busy || u.pf_busy >= u.pf_max) return false;
+        if (u.demand_busy > 0 && u.pf_busy >= u.with_demand) return false;
     }
+    const bool idle = u.demand_busy == 0;
     std::lock_guard<std::mutex> lk(m->pf_mu);
-    while (!m->pf_queue.empty()) {
-        auto [job, piece] = m->pf_queue.front();
-        m->pf_queue.pop_front();
-        int state = 0;
-        if (!job->state.compare_exchange_strong(state, 1) && state != 1) continue;  // cancelled, failed or taken
-        rq = {job->ps[piece], nullptr, nullptr, job};
-        u.pf_busy++;
-        return true;
-    }
-    return false;
+    auto take = [&](std::deque<std::pair<std::shared_ptr<PfJob>, int>> &q, bool bg) {
+        while (!q.empty()) {
+            auto [job, piece] = q.front();
+            q.pop_front();
+            int state = 0;
+            if (!job->state.compare_exchange_strong(state, 1) && state != 1) continue;  // cancelled, failed or taken
+            rq = {job->ps[piece], nullptr, nullptr, job, bg};
+            (bg ? u.bg_busy : u.pf_busy)++;
+            return true;
+        }
+        return false;
+    };
+    if (u.pf_busy < u.pf_max && take(m->pf_queue, false)) return true;
+    return idle && m->pf_queue.empty() && u.bg_busy < u.bg_max && take(m->pf_bg, true);
 }
 
 // STBL_URING: a piece has been read and copied (ok) or failed.
@@ -530,7 +559,7 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
         }
         rq.left->fetch_sub(1);
     } else {
-        m->ur->pf_busy--;
+        (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
         if (!ok) {
             rq.job->state = 4;
         } else if (++rq.job->done == (int)rq.job->ps.size()) {
@@ -608,6 +637,9 @@ void uring_loop(stbl_model *m) {
 void uring_open(stbl_model *m, int depth, int pf_max) {
     auto u = std::make_unique<Uring>();
     u->pf_max = pf_max;
+    const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
+    u->with_demand = wd && wd[0] ? atoi(wd) : 0;
+    u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     io_uring_params pr;
     memset(&pr, 0, sizeof pr);
     u->fd = (int)syscall(__NR_io_uring_setup, depth, &pr);
@@ -994,45 +1026,58 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
     stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
     gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
+    auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
+        for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
+            const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
+            if (m->ec.where.count(key)) continue;
+            auto jb = std::make_shared<PfJob>();
+            jb->layer = layer, jb->e = guess[i], jb->bg = bg;
+            const int slot = take_slot(m);
+            expert_pieces(m, layer, jb->e, m->ec.mem + (uint64_t)slot * m->ec.slot_bytes, jb->ps);
+            m->ec.lru.push_front(key);
+            m->ec.where[key] = {slot, m->ec.lru.begin()};
+            m->pf_jobs[key] = jb;
+            for (int pc = 0; pc < (int)jb->ps.size(); pc++) (bg ? m->pf_bg : m->pf_queue).emplace_back(jb, pc);
+            m->pf[0]++;
+            trace_ev(m, 'P', layer, jb->e);
+        }
+    };
+    auto prefetch_next = [&] {
+        if (m->prefetch > 0 && m->pred_layer == il + 1) {
+            std::lock_guard<std::mutex> lk(m->pf_mu);
+            const bool thresh1 = m->pr[1].rank > 0 && m->pf_thresh > 0;
+            const int cap1 = thresh1 || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify;
+            issue(il + 1, m->pred, cap1);
+            if (m->ur && m->pf_bgn > 0) issue(il + 1, m->pred, cap1 + m->pf_bgn, cap1, true);
+            if (ahead2) {
+                const bool thresh2 = learned2 && m->pf_thresh > 0;
+                const std::vector<int> o3 =
+                    thresh2 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
+                            : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
+                issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
+            }
+            m->pf_cv.notify_all();
+            if (m->ur) m->ur->cv.notify_all();
+        }
+    };
     mark(m, T_READ);
     trace_ev(m, 'W', il, 0);
-    read_pieces(m, ps);  // the GPU runs the kernels queued above meanwhile
+    const bool early = m->ur && m->pf_early;
+    if (early) {  // the demand pieces go first, the next layer's prefetches queue behind them
+        UrWait w;
+        uring_submit(m, ps, w);
+        prefetch_next();
+        uring_wait(w);
+    } else {
+        read_pieces(m, ps);  // the GPU runs the kernels queued above meanwhile
+    }
     for (auto &jb : pending) {
         if (!jb) continue;
         while (jb->state.load() == 1) std::this_thread::yield();
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
     trace_ev(m, 'X', il, 0);
-    auto issue = [&](int layer, const std::vector<int> &guess, int count) {  // under pf_mu
-        for (int i = 0; i < std::min<int>(count, (int)guess.size()); i++) {
-            const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
-            if (m->ec.where.count(key)) continue;
-            auto jb = std::make_shared<PfJob>();
-            jb->layer = layer, jb->e = guess[i];
-            const int slot = take_slot(m);
-            expert_pieces(m, layer, jb->e, m->ec.mem + (uint64_t)slot * m->ec.slot_bytes, jb->ps);
-            m->ec.lru.push_front(key);
-            m->ec.where[key] = {slot, m->ec.lru.begin()};
-            m->pf_jobs[key] = jb;
-            for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_queue.emplace_back(jb, pc);
-            m->pf[0]++;
-            trace_ev(m, 'P', layer, jb->e);
-        }
-    };
-    if (m->prefetch > 0 && m->pred_layer == il + 1) {
-        std::lock_guard<std::mutex> lk(m->pf_mu);
-        const bool thresh1 = m->pr[1].rank > 0 && m->pf_thresh > 0;
-        issue(il + 1, m->pred, thresh1 || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify);
-        if (ahead2) {
-            const bool thresh2 = learned2 && m->pf_thresh > 0;
-            const std::vector<int> o3 =
-                thresh2 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
-                        : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
-            issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
-        }
-        m->pf_cv.notify_all();
-        if (m->ur) m->ur->cv.notify_all();
-    }
+    if (!early) prefetch_next();
     mark(m, T_EXPERT);
     run_experts(true);
     for (int j = 0; j < n; j++) {
@@ -1826,6 +1871,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *pfv = getenv("STBL_PREFETCH_VERIFY"), *pfd = getenv("STBL_PF_DEMOTE");
     m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 12;
     m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 1;
+    const char *pfe = getenv("STBL_PF_EARLY"), *pfb = getenv("STBL_PF_BG");
+    m->pf_early = pfe && pfe[0] ? atoi(pfe) : 0;
+    m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
     const char *pth = getenv("STBL_PF_THRESH");
     m->pf_thresh = pth && pth[0] ? (float)atof(pth) : 0.f;
     const char *dg = getenv("STBL_DSGUESS");
