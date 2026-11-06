@@ -32,6 +32,7 @@
 // FFN norm) gives each position's expected uncached experts, sum over layers and experts of uncached(e) *
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
 // positions expected actual", actual = the uncached experts it routes that no earlier position does.
+// STBL_DRAFT_ALT=1 also finds each draft's runner-up token on the host (stbl_draft_alt; slow, for measuring).
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
 // expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
@@ -282,6 +283,8 @@ struct stbl_model {
     void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
     float *ds_embs = nullptr, *ds_pv = nullptr;  // markov embeddings of the drafts; argmax scratch
     int *ds_ids = nullptr, *ds_pi = nullptr;
+    bool draft_alt = false;
+    int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
@@ -1533,6 +1536,16 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
         CK(cudaMemcpyAsync(m->ds_embs + (size_t)k * R, m->ds_emb, R * 4, cudaMemcpyDeviceToDevice, m->st));
         stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
         stbl_argmax_add(m->ds_ids + k, m->logits + (size_t)k * c.vocab, m->ds_bias, c.vocab, m->ds_pv, m->ds_pi, m->st);
+        if (m->draft_alt) {  // the runner-up of row k + bias, on the host
+            const std::vector<float> row = to_host(m, m->logits + (size_t)k * c.vocab, c.vocab), b = to_host(m, m->ds_bias, c.vocab);
+            int b1 = 0, b2 = -1;
+            for (int v = 1; v < c.vocab; v++) {
+                const float x = row[v] + b[v];
+                if (x > row[b1] + b[b1]) b2 = b1, b1 = v;
+                else if (b2 < 0 || x > row[b2] + b[b2]) b2 = v;
+            }
+            m->alt[k] = b2;
+        }
     }
     std::vector<int> id(n);
     CK(cudaMemcpyAsync(id.data(), m->ds_ids, n * sizeof(int), cudaMemcpyDeviceToHost, m->st));
@@ -1972,6 +1985,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         for (const Predictor &p : m->pr) rank = std::max(rank, p.rank);
         m->pr_h = dalloc(NP * rank);
     }
+    if (const char *da = getenv("STBL_DRAFT_ALT"); da && da[0] && atoi(da)) m->draft_alt = true;
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
@@ -2029,6 +2043,10 @@ void stbl_reset(stbl_model *m) {
     m->history.clear();
     m->batch_n = 0;
     m->ds_pos = 0;
+}
+
+void stbl_draft_alt(const stbl_model *m, int *alt) {
+    std::copy(m->alt, m->alt + kDsBlock, alt);
 }
 
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {

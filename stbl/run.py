@@ -102,6 +102,7 @@ def main():
     lib.stbl_step_n.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_rollback.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    lib.stbl_draft_alt.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
     def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -162,7 +163,12 @@ def main():
         k = 0
         while k < n_d and d[k] == g[k]:
             k += 1
-        pass_log.append((list(conf), n_d, k))
+        if os.environ.get("STBL_DRAFT_ALT", "0") not in ("", "0"):  # runner-ups and the token the first miss wanted
+            alt = (ctypes.c_int * 5)()
+            lib.stbl_draft_alt(m, alt)
+            pass_log.append((list(conf), n_d, k, list(alt), g[k] if k < n_d else -1))
+        else:
+            pass_log.append((list(conf), n_d, k))
         if lib.stbl_rollback(m, k + 1) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         passes += 1
