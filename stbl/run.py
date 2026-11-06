@@ -73,7 +73,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--experts", type=int, default=0)  # 0: sized from free memory
     ap.add_argument("--spec", action="store_true")
-    ap.add_argument("--conf", default="1.0",
+    ap.add_argument("--conf", default="auto",
                     help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one), or auto")
     a = ap.parse_args()
     auto = a.conf == "auto"
