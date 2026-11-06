@@ -249,6 +249,8 @@ struct stbl_model {
     int prefetch = 0, prefetch2 = 0, next_slot = 0, pf_verify = 0, pf_demote = 0;
     float pf_thresh = 0.f;
     float *router3 = nullptr;
+    float *route_h = nullptr;  // pinned: router, router2, router3 scores ([kMaxPos][experts] each)
+    cudaEvent_t route_ev = nullptr;
     Predictor pr[3];  // by ahead
     float *pr_one = nullptr, *pr_xs = nullptr, *pr_h = nullptr;
     std::vector<int> free_slots;
@@ -887,9 +889,22 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     if (learned1 || learned2) stbl_rms_norm(m->pr_xs, x, m->pr_one, n, c.dim, 1e-6f, m->st);
     if (learned1) learned_queue(m, m->pr[1], il + 1, n);
     if (learned2) learned_queue(m, m->pr[2], il + 2, n);
-    const std::vector<float> sc = to_host(m, m->router, n * E);
+    // the router scores come back behind route_ev; the shared expert queued after it runs while the host routes
+    float *rh = m->route_h;
+    const size_t RS = (size_t)kMaxPos * E;
+    CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    CK(cudaEventRecord(m->route_ev, m->st));
+    mark(m, T_SHARED);
+    gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
+    gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
+    stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
+    gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
+    CK(cudaEventSynchronize(m->route_ev));
+    const std::vector<float> sc(rh, rh + (size_t)n * E);
     trace_ev(m, 'R', il, n);
-    std::vector<float> s3 = ahead2 ? to_host(m, m->router3, n * E) : std::vector<float>();
+    std::vector<float> s3 = ahead2 ? std::vector<float>(rh + 2 * RS, rh + 2 * RS + (size_t)n * E) : std::vector<float>();
     const std::vector<float> zero(E, 0.f);
     if (learned2) learned_scores(m, m->pr[2], il + 2, n, s3);
     std::vector<std::vector<int>> order(n);
@@ -938,7 +953,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 m->la[2]++, m->la[3] += std::find(m->pred.begin(), m->pred.end(), order[0][i]) != m->pred.end();
     }
     if (ahead) {  // the guesses of every position, interleaved by rank
-        std::vector<float> s2 = to_host(m, m->router2, n * E);
+        std::vector<float> s2(rh + RS, rh + RS + (size_t)n * E);
         if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
         m->pred = learned1 && m->pf_thresh > 0 ? likely(m, il + 1, s2, n, E, K, m->pf_thresh)
                                                : interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
@@ -983,7 +998,8 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
         }
     }
-    // m->st is idle here (to_host synced it), so evicted slots are no longer read by earlier kernels.
+    // m->st has passed route_ev (the shared expert after it reads no slot), so evicted slots are no longer
+    // read by earlier kernels.
     // Cached experts of this layer are touched first so that a miss cannot evict one of them.
     for (int e : routed_all) {
         auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
@@ -1046,11 +1062,6 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     mark(m, T_EXPERT);
     run_experts(false);
-    mark(m, T_SHARED);
-    gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
-    gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
-    stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
-    gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
     auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
         for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
@@ -1941,6 +1952,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
     m->router2 = dalloc(NP * c.experts);
     m->router3 = dalloc(NP * c.experts);
+    CK(cudaMallocHost(&m->route_h, 3 * NP * c.experts * sizeof(float)));
+    CK(cudaEventCreateWithFlags(&m->route_ev, cudaEventDisableTiming));
     m->undo_cap = (size_t)c.layers * NP * 3 * c.head_dim;
     m->undo_mem = dalloc(m->undo_cap);
     const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
