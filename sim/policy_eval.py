@@ -9,6 +9,7 @@ experts the forward does not need):
   lru       last use
   lru2      the use before the last (never used twice: last use - 1e9)
   lfu-H     uses, each weighted exp(position / H) (frequency decaying with half-life H ln 2 positions)
+  tail-N    among the N least recently used, the lowest lfu-H (H from --half)
   score-H   the router scores sqrtsoftplus(W x) of every expert of the layer, summed over the forward's
             positions, weighted exp(position / H): soft use, also from the experts not picked
 """
@@ -51,6 +52,10 @@ def accesses(p, g):
 def replay(seq, slots, policy, tot):
     kind, half = (policy.split("-") + ["0"])[:2]
     half = float(half)
+    tail = 0
+    if kind == "tail":
+        tail, half = int(half), float(policy.split("-")[2])
+        last = np.full(L * E, -1.0)
     nxt = []
     if kind == "belady":
         last = {}
@@ -79,6 +84,11 @@ def replay(seq, slots, policy, tot):
                     d, v = heapq.heappop(heap)
                     if res[v] and v not in keys and -d == bval[v] and v not in victims:
                         victims.append(v)
+            elif kind == "tail":
+                over = used + len(need) - slots
+                rec = np.where(np.isfinite(cand), last, np.inf)
+                old = np.argpartition(rec, tail + over - 1)[:tail + over]
+                victims = old[np.argsort(cand[old], kind="stable")[:over]]
             else:
                 victims = np.argpartition(cand, used + len(need) - slots - 1)[:used + len(need) - slots]
             res[victims] = False
@@ -94,8 +104,10 @@ def replay(seq, slots, policy, tot):
             elif kind == "lru2":
                 val[k] = last1[k] if last1[k] > -1e17 else t - 1e9
                 last1[k] = t
-            elif kind == "lfu":
+            elif kind in ("lfu", "tail"):
                 val[k] += np.exp(pos / half)
+                if kind == "tail":
+                    last[k] = t
             elif kind == "belady":
                 bval[k] = nxt[t][k]
                 heapq.heappush(heap, (-nxt[t][k], k))
@@ -116,7 +128,7 @@ def main():
     print(f"{len(seqs)} prompts, each from an empty cache", flush=True)
     for s in a.slots:
         for policy in a.policies:
-            for h in a.half if policy in ("lfu", "score") else [None]:
+            for h in a.half if policy in ("lfu", "score") or policy.startswith("tail") else [None]:
                 name = f"{policy}-{h:g}" if h else policy
                 tot = {"first": [0] * nw, "evicted": [0] * nw, "tokens": [0] * nw}
                 for seq in seqs:
