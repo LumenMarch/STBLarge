@@ -21,8 +21,9 @@
 // this one, alpha * (stale-router score + bias) + U V x/rms(x), replace the stale-router ranking of that
 // prefetch (ahead 2 needs STBL_PREFETCH2). Both prefetches order the positions' guesses by rank.
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
-// STBL_URING=1 does every expert read (demand and prefetch) on one io_uring thread instead, with
-// STBL_URING_DEPTH (default 16) pieces in flight; demand pieces go first, and prefetch pieces are only
+// STBL_URING=1 (default; 0: the reader threads) does every expert read (demand and prefetch) on one
+// io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
+// (default: the depth) of them prefetch pieces; demand pieces go first, and prefetch pieces are only
 // started while no demand piece is queued or in flight.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
 // totals (stbl_timing); it slows decoding down and serializes the expert reads with the GPU work they
@@ -148,6 +149,7 @@ struct Uring {
     std::condition_variable cv;
     std::deque<UrReq> demand;
     int demand_busy = 0;  // demand pieces reading or copying
+    int pf_busy = 0, pf_max = 0;  // prefetch pieces reading or copying (reader thread only), and the cap
     bool stop = false;
     std::thread th;
 };
@@ -161,12 +163,12 @@ struct ExpertCache {
     uint64_t hits = 0, misses = 0;
 };
 
-// A learned next-layer predictor (STBL_PREDICTOR) for target layers ahead..layers-1: V [rank][dim] per
-// layer on the device, U [experts][rank] and alpha per layer on the host.
+// A learned next-layer predictor (STBL_PREDICTOR) for target layers ahead..layers-1: V [rank][dim] and
+// U [experts][rank] per layer on the device, alpha per layer on the host; d holds U V x/rms(x) [n][experts].
 struct Predictor {
     int ahead = 0, rank = 0;
-    std::vector<float> alpha, U;
-    float *V = nullptr;
+    std::vector<float> alpha;
+    float *V = nullptr, *U = nullptr, *d = nullptr;
 };
 
 }  // namespace
@@ -477,7 +479,7 @@ bool uring_next(stbl_model *m, UrReq &rq) {
             u.demand_busy++;
             return true;
         }
-        if (u.demand_busy) return false;
+        if (u.demand_busy || u.pf_busy >= u.pf_max) return false;
     }
     std::lock_guard<std::mutex> lk(m->pf_mu);
     while (!m->pf_queue.empty()) {
@@ -486,6 +488,7 @@ bool uring_next(stbl_model *m, UrReq &rq) {
         int state = 0;
         if (!job->state.compare_exchange_strong(state, 1) && state != 1) continue;  // cancelled, failed or taken
         rq = {job->ps[piece], nullptr, nullptr, job};
+        u.pf_busy++;
         return true;
     }
     return false;
@@ -500,11 +503,14 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
             m->ur->demand_busy--;
         }
         rq.left->fetch_sub(1);
-    } else if (!ok) {
-        rq.job->state = 4;
-    } else if (++rq.job->done == (int)rq.job->ps.size()) {
-        int state = 1;
-        rq.job->state.compare_exchange_strong(state, 2);
+    } else {
+        m->ur->pf_busy--;
+        if (!ok) {
+            rq.job->state = 4;
+        } else if (++rq.job->done == (int)rq.job->ps.size()) {
+            int state = 1;
+            rq.job->state.compare_exchange_strong(state, 2);
+        }
     }
     rq = UrReq();
 }
@@ -573,8 +579,9 @@ void uring_loop(stbl_model *m) {
     }
 }
 
-void uring_open(stbl_model *m, int depth) {
+void uring_open(stbl_model *m, int depth, int pf_max) {
     auto u = std::make_unique<Uring>();
+    u->pf_max = pf_max;
     io_uring_params pr;
     memset(&pr, 0, sizeof pr);
     u->fd = (int)syscall(__NR_io_uring_setup, depth, &pr);
@@ -727,22 +734,23 @@ std::vector<int> top_k(const float *s, const std::vector<float> &bias, int n, in
 
 // ---- MoE ------------------------------------------------------------------------------------------
 
-// Turns the stale-router scores s [n][E] of target layer t (from this layer's x) into the learned
-// predictor's ranking scores, bias included (rank them with a zero bias).
-void learned_scores(stbl_model *m, const Predictor &p, int t, const float *x, int n, std::vector<float> &s) {
+// Queues the learned predictor's correction U V x/rms(x) for target layer t into p.d (pr_xs must hold
+// x/rms(x)), on m->st with the router products, so no extra sync is needed.
+void learned_queue(stbl_model *m, const Predictor &p, int t, int n) {
     const Cfg &c = m->c;
-    const int E = c.experts;
-    stbl_rms_norm(m->pr_xs, x, m->pr_one, n, c.dim, 1e-6f, m->st);
     stbl_gemv_f32_n(m->pr_h, p.V + (size_t)t * p.rank * c.dim, m->pr_xs, p.rank, c.dim, 0, n, m->st);
-    const std::vector<float> h = to_host(m, m->pr_h, n * p.rank);
-    const float *U = p.U.data() + (size_t)t * E * p.rank;
+    stbl_gemv_f32_n(p.d, p.U + (size_t)t * c.experts * p.rank, m->pr_h, c.experts, p.rank, 0, n, m->st);
+}
+
+// Turns the stale-router scores s [n][E] of target layer t into the learned predictor's ranking scores,
+// bias included (rank them with a zero bias); call after the stream has passed learned_queue.
+void learned_scores(stbl_model *m, const Predictor &p, int t, int n, std::vector<float> &s) {
+    const int E = m->c.experts;
+    const std::vector<float> d = to_host(m, p.d, n * E);
     const std::vector<float> &bias = m->L[t].bias_h;
     for (int j = 0; j < n; j++)
-        for (int e = 0; e < E; e++) {
-            float d = 0.f;
-            for (int r = 0; r < p.rank; r++) d += U[(size_t)e * p.rank + r] * h[(size_t)j * p.rank + r];
-            s[(size_t)j * E + e] = p.alpha[t] * (s[(size_t)j * E + e] + bias[e]) + d;
-        }
+        for (int e = 0; e < E; e++)
+            s[(size_t)j * E + e] = p.alpha[t] * (s[(size_t)j * E + e] + bias[e]) + d[(size_t)j * E + e];
 }
 
 // Each position's top k by s (+ bias), merged by rank: every position's best, then every second best, ...
@@ -772,11 +780,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         stbl_gemv_f32_n(m->router3, m->L[il + 2].gate_w, x, E, c.dim, 0, n, m->st);
         stbl_sqrt_softplus(m->router3, n * E, m->st);
     }
+    const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
+    if (learned1 || learned2) stbl_rms_norm(m->pr_xs, x, m->pr_one, n, c.dim, 1e-6f, m->st);
+    if (learned1) learned_queue(m, m->pr[1], il + 1, n);
+    if (learned2) learned_queue(m, m->pr[2], il + 2, n);
     const std::vector<float> sc = to_host(m, m->router, n * E);
     std::vector<float> s3 = ahead2 ? to_host(m, m->router3, n * E) : std::vector<float>();
     const std::vector<float> zero(E, 0.f);
-    const bool learned2 = ahead2 && m->pr[2].rank > 0;
-    if (learned2) learned_scores(m, m->pr[2], il + 2, x, n, s3);
+    if (learned2) learned_scores(m, m->pr[2], il + 2, n, s3);
     std::vector<std::vector<int>> order(n);
     std::vector<float> sum(n, 0.f);
     std::vector<int> routed_all;  // distinct experts of all positions, by position then rank
@@ -815,8 +826,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     if (ahead) {  // the guesses of every position, interleaved by rank
         std::vector<float> s2 = to_host(m, m->router2, n * E);
-        const bool learned1 = m->pr[1].rank > 0;
-        if (learned1) learned_scores(m, m->pr[1], il + 1, x, n, s2);
+        if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
         m->pred = interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
         m->pred_cold.assign(m->pred.size(), 0);
         for (size_t i = 0; i < m->pred.size(); i++)
@@ -1393,20 +1403,20 @@ void load_predictor(stbl_model *m, const std::string &path) {
     Predictor &p = m->pr[h[2]];
     p.ahead = h[2], p.rank = h[3];
     p.alpha.assign(c.layers, 0.f);
-    p.U.assign((size_t)c.layers * c.experts * p.rank, 0.f);
-    std::vector<float> V((size_t)c.layers * p.rank * c.dim, 0.f);
+    std::vector<float> U((size_t)c.layers * c.experts * p.rank, 0.f), V((size_t)c.layers * p.rank * c.dim, 0.f);
     bool ok = true;
     for (int t = p.ahead; t < c.layers && ok; t++) {
         float ab[2];
         ok = fread(ab, 4, 2, f) == 2 &&
              fread(V.data() + (size_t)t * p.rank * c.dim, 4, (size_t)p.rank * c.dim, f) == (size_t)p.rank * c.dim &&
-             fread(p.U.data() + (size_t)t * c.experts * p.rank, 4, (size_t)c.experts * p.rank, f) == (size_t)c.experts * p.rank;
+             fread(U.data() + (size_t)t * c.experts * p.rank, 4, (size_t)c.experts * p.rank, f) == (size_t)c.experts * p.rank;
         p.alpha[t] = ab[0];
     }
     fclose(f);
     if (!ok) throw std::runtime_error("short STBL_PREDICTOR " + path);
-    p.V = dalloc(V.size());
+    p.V = dalloc(V.size()), p.U = dalloc(U.size()), p.d = dalloc((size_t)kMaxPos * c.experts);
     CK(cudaMemcpy(p.V, V.data(), V.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(p.U, U.data(), U.size() * 4, cudaMemcpyHostToDevice));
 }
 
 void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
@@ -1756,8 +1766,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->dsguess = dg && dg[0] ? atoi(dg) : 0;
     m->dsg.assign((size_t)c.layers * 6, 0);
     const char *pt = getenv("STBL_PREFETCH_THREADS");
-    const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH");
-    if (ur && ur[0] && atoi(ur)) uring_open(m, std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64)));
+    const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH"), *up = getenv("STBL_URING_PF");
+    if (!ur || !ur[0] || atoi(ur)) {
+        const int depth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
+        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : depth);
+    }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
     m->eng_vals = dalloc(NP * 64 * 256); m->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
