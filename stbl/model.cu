@@ -90,7 +90,7 @@ struct Layer {
 
 constexpr int kMaxPos = 8;  // positions per forward
 
-enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_N };
+enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
 
 struct Piece {
     uint8_t *dst;
@@ -803,6 +803,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
             stbl_scale_bf16(m->idx_w, (float)(1.0 / sqrt((double)c.idim) * (1.0 / sqrt((double)c.ih))), n * c.ih, m->st);
         }
     }
+    mark(m, T_ATTN_POS);
     std::vector<std::vector<int>> idx(n);
     for (int j = 0; j < n; j++) {
         const int pos = m->pos + j;
@@ -859,6 +860,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
                          m->st);
     }
     CK(cudaStreamSynchronize(m->st));  // idx holds host vectors
+    mark(m, T_ATTN);
     for (int j = 0; j < n; j++) stbl_rope(m->o + (size_t)j * qd, cs(j), c.heads, c.head_dim, c.rope, 1, m->st);
     stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
     stbl_gemv_bf16_n(m->low, l.wo_a.w, m->o, qd, c.o_groups * c.o_rank, (int)qd / c.o_groups, 1, c.o_rank, n, m->st);

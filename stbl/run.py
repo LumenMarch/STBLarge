@@ -137,7 +137,8 @@ def main():
     print(f"stbl: generation {steps / dt:.2f} tok/s, experts hit {after[1]} miss {after[2]}"
           f" (generation: {(after[2] - before[2]) / steps:.1f} misses/token)", flush=True)
     if os.environ.get("STBL_TIMING", "0") not in ("", "0"):
-        names = ["hc/norm", "engram", "attention", "router", "expert read", "expert compute", "shared expert", "head"]
+        names = ["hc/norm", "engram", "attention", "router", "expert read", "expert compute", "shared expert", "head",
+                 "attention per position"]
         per = [(a_ - b_) / steps * 1000 for a_, b_ in zip(after[0], before[0])]
         print("stbl: timing ms/token " + "  ".join(f"{n} {v:.1f}" for n, v in zip(names, per))
               + f"  total {sum(per):.1f}", flush=True)
