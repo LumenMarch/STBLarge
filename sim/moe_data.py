@@ -20,8 +20,10 @@ def read_part(path):
     """Segments of a part file: each a list of forwards (lists of 40 (routes, x))."""
     raw = np.fromfile(path, dtype=np.uint8)
     segs, at = [], 0
-    while at < raw.size:
+    while at + 12 <= raw.size:
         il, n, pos0 = np.frombuffer(raw[at:at + 12], dtype=np.int32)
+        if at + 12 + n * K * 4 + n * DIM * 2 > raw.size:
+            break  # cut short (the writer did not close the file): its prompt is dropped by load()
         at += 12
         routes = torch.from_numpy(np.frombuffer(raw[at:at + n * K * 4], dtype=np.int32).reshape(n, K).astype(np.int64))
         at += n * K * 4
@@ -44,8 +46,12 @@ def load(d):
     for name, meta in sorted(metas.items(), key=lambda kv: (kv[1]["part"], kv[1]["order"])):
         if meta["part"] not in parts:
             parts[meta["part"]] = read_part(os.path.join(d, meta["part"]))
-        fwd = parts[meta["part"]][meta["order"]]
-        assert all(len(f) == L for f in fwd), name
+        segs = parts[meta["part"]]
+        fwd = segs[meta["order"]] if meta["order"] < len(segs) else []
+        npre = (len(meta["prompt_ids"]) + 7) // 8
+        if len(fwd) != npre + len(meta["passes"]) or any(len(f) != L for f in fwd):
+            print(f"moe_data: {name} incomplete in {meta[part]}, skipped", flush=True)
+            continue
         out.append({"name": name, "meta": meta, "fwd": fwd})
     return out
 

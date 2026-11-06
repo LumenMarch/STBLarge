@@ -96,6 +96,8 @@ def main():
         torch.save({"part": part, "order": order, "prompt_ids": ids, "ids": out_ids[:a.tokens], "passes": passes},
                    os.path.join(a.out, f"{name}.pt"))
         print(f"collect: {name} {len(ids)} prompt + {len(out_ids)} generated in {len(passes)} passes", flush=True)
+    lib.stbl_close.argtypes = [ctypes.c_void_p]
+    lib.stbl_close(m)  # flushes STBL_DUMP_MOE
 
 
 if __name__ == "__main__":
