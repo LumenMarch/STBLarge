@@ -28,6 +28,10 @@
 // prefetch pieces be in flight while demand pieces are; STBL_PF_BG=N also issues the next N guesses after
 // the capped ones as background prefetches, started only when no demand or prefetch piece is queued or
 // busy, STBL_PF_BG_INFLIGHT (default 2) at a time.
+// STBL_COSTLOG=FILE: after each draft, every layer's router on the draft positions' streams (each layer's
+// FFN norm) gives each position's expected uncached experts, sum over layers and experts of uncached(e) *
+// min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
+// positions expected actual", actual = the uncached experts it routes that no earlier position does.
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
 // expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
@@ -230,6 +234,10 @@ struct stbl_model {
     // STBL_DSGUESS: per layer, the draft positions' guesses; per layer {guesses, of them routed, routed,
     // stale-router guesses, of them routed, routed covered by either}
     int dsguess = 0;
+    FILE *costlog = nullptr;  // STBL_COSTLOG
+    bool cost_ready = false;
+    float cost_pred[kMaxPos] = {};
+    int cost_act[kMaxPos] = {};
     std::vector<std::vector<std::vector<int>>> dsg_pred;
     std::vector<uint64_t> dsg;
     // STBL_PREFETCH: jobs stay in pf_jobs until their layer consumes them or the slot is evicted; slots
@@ -886,6 +894,15 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             if (std::find(routed_all.begin(), routed_all.end(), e) == routed_all.end()) routed_all.push_back(e);
     }
     m->last_route = order[n - 1];
+    if (m->cost_ready && n > 1) {  // STBL_COSTLOG: uncached experts each position adds
+        std::vector<int> seen;
+        for (int j = 0; j < n; j++)
+            for (int e : order[j]) {
+                if (std::find(seen.begin(), seen.end(), e) != seen.end()) continue;
+                seen.push_back(e);
+                if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)e)) m->cost_act[j]++;
+            }
+    }
     auto routed = [&](int e) { return std::find(routed_all.begin(), routed_all.end(), e) != routed_all.end(); };
     if (m->dsguess > 0 && n > 1 && (int)m->dsg_pred.size() > il && !m->dsg_pred[il].empty()) {
         std::vector<int> g;
@@ -1467,17 +1484,30 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
     std::vector<float> lg = to_host(m, m->logits, n * c.vocab);
     const std::vector<float> xk = to_host(m, m->t0, n * c.dim);
-    if (m->dsguess > 0) {  // STBL_DSGUESS: every layer's router on the draft positions' streams
+    if (m->dsguess > 0 || m->costlog) {  // STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams
         const int E = c.experts;
         m->dsg_pred.assign(c.layers, {});
+        std::fill(m->cost_pred, m->cost_pred + kMaxPos, 0.f);
         for (int il = 0; il < c.layers; il++) {
             stbl_rms_norm(m->moe_xq, m->t0, m->L[il].norm[1], n, c.dim, c.eps, m->st);
             stbl_gemv_f32_n(m->router2, m->L[il].gate_w, m->moe_xq, E, c.dim, 0, n, m->st);
             stbl_sqrt_softplus(m->router2, n * E, m->st);
             const std::vector<float> s = to_host(m, m->router2, n * E);
-            for (int j = 0; j < n; j++)
-                m->dsg_pred[il].push_back(top_k(s.data() + (size_t)j * E, m->L[il].bias_h, E, std::min(m->dsguess, E)));
+            for (int j = 0; j < n; j++) {
+                const float *r = s.data() + (size_t)j * E;
+                if (m->dsguess > 0) m->dsg_pred[il].push_back(top_k(r, m->L[il].bias_h, E, std::min(m->dsguess, E)));
+                if (!m->costlog) continue;
+                double mx = -1e30, sum = 0, exp_cold = 0;
+                for (int e = 0; e < E; e++) mx = std::max(mx, 4.0 * (r[e] + m->L[il].bias_h[e]));
+                std::vector<double> w(E);
+                for (int e = 0; e < E; e++) sum += w[e] = exp(4.0 * (r[e] + m->L[il].bias_h[e]) - mx);
+                for (int e = 0; e < E; e++)
+                    if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)e)) exp_cold += std::min(1.0, 6 * w[e] / sum);
+                m->cost_pred[j] += (float)exp_cold;
+            }
         }
+        m->cost_ready = m->costlog != nullptr;
+        std::fill(m->cost_act, m->cost_act + kMaxPos, 0);
     }
     const int R = 256;
     int prev = token;
@@ -1661,6 +1691,10 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
             m->tsum[m->tev_cat[i]] += ms / 1000;
         }
         m->tev_n = 0;
+    }
+    if (m->cost_ready && n > 1) {
+        for (int j = 0; j < n; j++) fprintf(m->costlog, "%d %d %.3f %d\n", j, n, m->cost_pred[j], m->cost_act[j]);
+        m->cost_ready = false;
     }
     m->pos += n;
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
@@ -1876,6 +1910,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
     const char *pth = getenv("STBL_PF_THRESH");
     m->pf_thresh = pth && pth[0] ? (float)atof(pth) : 0.f;
+    if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
+        throw std::runtime_error("cannot open STBL_COSTLOG");
     const char *dg = getenv("STBL_DSGUESS");
     m->dsguess = dg && dg[0] ? atoi(dg) : 0;
     m->dsg.assign((size_t)c.layers * 6, 0);
@@ -2053,6 +2089,7 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump) fclose(m->dump);
     if (m && m->dump_routes) fclose(m->dump_routes);
     if (m && m->dump_moe) fclose(m->dump_moe);
+    if (m && m->costlog) fclose(m->costlog);
     if (m && m->trace) {
         if (FILE *f = fopen(m->trace_path.c_str(), "w")) {
             std::lock_guard<std::mutex> lk(m->tr_mu);
