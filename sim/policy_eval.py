@@ -1,23 +1,40 @@
-"""Expert cache replacement policies on long outputs: LRU against Belady (evict the expert used again
-furthest in the future), by windows of the generation.
+"""Expert cache replacement policies on long outputs, against Belady (evict the expert used again furthest
+in the future), by windows of the generation.
 
-usage: policy_eval.py DATADIR [--slots 4929 ...]   (CPU; collect_moe.py output)
+usage: policy_eval.py DATADIR [--slots 4929 ...] [--half 64 256 ...]   (CPU; collect_moe.py output)
 Each prompt replays from an empty cache; every (forward, layer) needs the union of its positions' experts
 resident at once. Misses per generated token by window (generated tokens per verify forward = accepted
-drafts + 1), split into first use and used before.
+drafts + 1), split into first use and used before. Policies (evict the lowest value among the resident
+experts the forward does not need):
+  lru       last use
+  lru2      the use before the last (never used twice: last use - 1e9)
+  lfu-H     uses, each weighted exp(position / H) (frequency decaying with half-life H ln 2 positions)
+  score-H   the router scores sqrtsoftplus(W x) of every expert of the layer, summed over the forward's
+            positions, weighted exp(position / H): soft use, also from the experts not picked
 """
 import argparse
 import heapq
-from collections import OrderedDict
 
-from moe_data import L, load
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from moe_data import E, L, gates, load
 
 WINDOWS = (0, 128, 256, 512, 1024, 1 << 30)
 
 
-def accesses(p):
-    """[(window or -1 for the prefill, generated tokens, keys)] per (forward, layer)."""
+def accesses(p, g):
+    """[(window or -1 for the prefill, generated tokens, position, layer, keys, scores [E] or None)] per (forward, layer)."""
     npre = (len(p["meta"]["prompt_ids"]) + 7) // 8
+    sc = None
+    if g is not None:  # router scores, one matmul per layer over all of the prompt's positions
+        sc = []
+        for il in range(L):
+            w, _ = g[il]
+            s = torch.sqrt(F.softplus(torch.cat([f[il][1] for f in p["fwd"]]).float() @ w.T))
+            sizes = [f[il][1].shape[0] for f in p["fwd"]]
+            sc.append(torch.stack([c.sum(0) for c in s.split(sizes)]).double().numpy())
     seq, gen = [], 0
     for fi, fwd in enumerate(p["fwd"]):
         w, ntok = -1, 0
@@ -26,43 +43,61 @@ def accesses(p):
             ntok = p["meta"]["passes"][fi - npre][2] + 1
             gen += ntok
         for il in range(L):
-            seq.append((w, ntok if il == 0 else 0, {il << 16 | e for e in fwd[il][0].flatten().tolist()}))
+            keys = sorted({il * E + e for e in fwd[il][0].flatten().tolist()})
+            seq.append((w, ntok if il == 0 else 0, p["pos"][fi], il, keys, sc[il][fi] if sc is not None else None))
     return seq
 
 
 def replay(seq, slots, policy, tot):
+    kind, half = (policy.split("-") + ["0"])[:2]
+    half = float(half)
     nxt = []
-    if policy == "belady":
+    if kind == "belady":
         last = {}
         for t in range(len(seq) - 1, -1, -1):
-            nxt.append({k: last.get(k, 1 << 60) for k in seq[t][2]})
-            for k in seq[t][2]:
+            nxt.append({k: last.get(k, 1 << 60) for k in seq[t][4]})
+            for k in seq[t][4]:
                 last[k] = t
         nxt.reverse()
-    res, seen, heap = OrderedDict(), set(), []
-    for t, (w, ntok, keys) in enumerate(seq):
+    val = np.zeros(L * E)
+    last1 = np.full(L * E, -1e18)
+    res = np.zeros(L * E, dtype=bool)
+    seen = np.zeros(L * E, dtype=bool)
+    heap, bval, used = [], {}, 0
+    for t, (w, ntok, pos, il, keys, s) in enumerate(seq):
         if w >= 0:
             tot["tokens"][w] += ntok
-        for k in keys:
-            if k in res:
-                res.move_to_end(k)
-                continue
+        if kind == "score":
+            val[il * E:(il + 1) * E] += s * np.exp(pos / half)
+        need = [k for k in keys if not res[k]]
+        if need and used + len(need) > slots:
+            cand = np.where(res, val if kind != "belady" else 0.0, np.inf)
+            cand[keys] = np.inf
+            if kind == "belady":
+                victims = []
+                while len(victims) < used + len(need) - slots:
+                    d, v = heapq.heappop(heap)
+                    if res[v] and v not in keys and -d == bval[v] and v not in victims:
+                        victims.append(v)
+            else:
+                victims = np.argpartition(cand, used + len(need) - slots - 1)[:used + len(need) - slots]
+            res[victims] = False
+            used -= len(victims)
+        for k in need:
             if w >= 0:
-                tot["evicted" if k in seen else "first"][w] += 1
-            if len(res) >= slots:
-                if policy == "lru":
-                    v = next(x for x in res if x not in keys)
-                else:
-                    while True:
-                        d, v = heapq.heappop(heap)
-                        if v in res and v not in keys and -d == res[v]:
-                            break
-                del res[v]
-            res[k] = None
-            seen.add(k)
-        if policy == "belady":
-            for k in keys:
-                res[k] = nxt[t][k]
+                tot["evicted" if seen[k] else "first"][w] += 1
+            res[k] = seen[k] = True
+            used += 1
+        for k in keys:
+            if kind == "lru":
+                val[k] = t
+            elif kind == "lru2":
+                val[k] = last1[k] if last1[k] > -1e17 else t - 1e9
+                last1[k] = t
+            elif kind == "lfu":
+                val[k] += np.exp(pos / half)
+            elif kind == "belady":
+                bval[k] = nxt[t][k]
                 heapq.heappush(heap, (-nxt[t][k], k))
 
 
@@ -70,19 +105,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("data")
     ap.add_argument("--slots", type=int, nargs="+", default=[4929])
+    ap.add_argument("--half", type=float, nargs="+", default=[64, 256, 1024])
+    ap.add_argument("--policies", nargs="+", default=["lru", "lru2", "lfu", "score", "belady"])
     a = ap.parse_args()
-    data = load(a.data, with_x=False)
-    seqs = [accesses(p) for p in data]
+    g = gates() if "score" in a.policies else None
+    data = load(a.data, with_x=g is not None)
+    seqs = [accesses(p, g) for p in data]
+    del data
     nw = len(WINDOWS) - 1
-    print(f"{len(data)} prompts, each from an empty cache", flush=True)
+    print(f"{len(seqs)} prompts, each from an empty cache", flush=True)
     for s in a.slots:
-        for policy in ("lru", "belady"):
-            tot = {"first": [0] * nw, "evicted": [0] * nw, "tokens": [0] * nw}
-            for seq in seqs:
-                replay(seq, s, policy, tot)
-            parts = [f"{WINDOWS[i]}-{min(WINDOWS[i + 1], 99999)}: first {tot['first'][i] / t:.1f} used before "
-                     f"{tot['evicted'][i] / t:.1f}" for i in range(nw) if (t := tot["tokens"][i])]
-            print(f"slots {s} {policy}: misses/token by generated tokens | " + " | ".join(parts), flush=True)
+        for policy in a.policies:
+            for h in a.half if policy in ("lfu", "score") else [None]:
+                name = f"{policy}-{h:g}" if h else policy
+                tot = {"first": [0] * nw, "evicted": [0] * nw, "tokens": [0] * nw}
+                for seq in seqs:
+                    replay(seq, s, name, tot)
+                parts = [f"{WINDOWS[i]}-{min(WINDOWS[i + 1], 99999)}: first {tot['first'][i] / t:.1f} used before "
+                         f"{tot['evicted'][i] / t:.1f}" for i in range(nw) if (t := tot["tokens"][i])]
+                print(f"slots {s} {name}: misses/token by generated tokens | " + " | ".join(parts), flush=True)
 
 
 if __name__ == "__main__":
