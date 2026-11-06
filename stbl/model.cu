@@ -18,7 +18,9 @@
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
 // totals (stbl_timing); it slows decoding down and serializes the expert reads with the GPU work they
-// otherwise overlap, so it is for measurement runs only.
+// otherwise overlap, so it is for measurement runs only. STBL_TIMING=2 records a CUDA event at each
+// section boundary instead (no syncs) and adds the GPU-timeline time between them, per forward; time the
+// GPU spends waiting for the host (expert reads, routing) lands in the section the GPU has reached.
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <math.h>
@@ -196,7 +198,10 @@ struct stbl_model {
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr;
     // STBL_TIMING
-    bool timing = false;
+    int timing = 0;
+    std::vector<cudaEvent_t> tev;  // STBL_TIMING=2: this forward's section events and their sections
+    std::vector<int> tev_cat;
+    size_t tev_n = 0;
     int tcat = T_HC;
     double tsum[T_N] = {};
     std::chrono::steady_clock::time_point tlast;
@@ -287,6 +292,16 @@ void gemv(stbl_model *m, const Linear &l, float *y, const float *x, bool round_o
 // Start timing section `cat`: the time since the previous mark goes to the previous section.
 void mark(stbl_model *m, int cat) {
     if (!m->timing) return;
+    if (m->timing == 2) {
+        if (m->tev_n == m->tev.size()) {
+            cudaEvent_t e;
+            CK(cudaEventCreate(&e));
+            m->tev.push_back(e), m->tev_cat.push_back(0);
+        }
+        CK(cudaEventRecord(m->tev[m->tev_n], m->st));
+        m->tev_cat[m->tev_n++] = cat;
+        return;
+    }
     CK(cudaStreamSynchronize(m->st));
     const auto now = std::chrono::steady_clock::now();
     m->tsum[m->tcat] += std::chrono::duration<double>(now - m->tlast).count();
@@ -1210,6 +1225,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
     for (int j = 0; j < n; j++)
         if (tokens[j] < 0 || tokens[j] >= c.vocab) throw std::runtime_error("token out of range");
+    if (m->timing == 2) m->tev_n = 0, mark(m, T_HC);
     ds_flush(m);  // the previous forward's kept positions, before mh is overwritten
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
@@ -1238,6 +1254,15 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
     std::vector<float> lg = to_host(m, m->logits, n * c.vocab);  // also completes the stream (one_hot)
     mark(m, T_HC);
+    if (m->timing == 2) {
+        CK(cudaEventSynchronize(m->tev[m->tev_n - 1]));
+        for (size_t i = 0; i + 1 < m->tev_n; i++) {
+            float ms;
+            CK(cudaEventElapsedTime(&ms, m->tev[i], m->tev[i + 1]));
+            m->tsum[m->tev_cat[i]] += ms / 1000;
+        }
+        m->tev_n = 0;
+    }
     m->pos += n;
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
     for (int j = 0; j < n; j++) {
@@ -1458,7 +1483,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CK(cudaMalloc(&m->attn_idx, NP * (c.window + c.index_topk + 8) * sizeof(int)));
     CK(cudaDeviceSynchronize());  // the uploads and memsets above ran on the legacy stream, which m->st does not wait for
     const char *timing = getenv("STBL_TIMING");
-    m->timing = timing && timing[0] && timing[0] != '0';
+    m->timing = timing && timing[0] ? atoi(timing) : 0;
     m->tlast = std::chrono::steady_clock::now();
     const char *dump = getenv("STBL_DUMP");
     if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
