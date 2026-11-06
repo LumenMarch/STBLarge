@@ -21,7 +21,7 @@ def read_part(path):
     raw = np.fromfile(path, dtype=np.uint8)
     segs, at = [], 0
     while at + 12 <= raw.size:
-        il, n, pos0 = np.frombuffer(raw[at:at + 12], dtype=np.int32)
+        il, n, pos0 = (int(v) for v in np.frombuffer(raw[at:at + 12], dtype=np.int32))  # Python ints: offsets pass 2 GiB
         if at + 12 + n * K * 4 + n * DIM * 2 > raw.size:
             break  # cut short (the writer did not close the file): its prompt is dropped by load()
         at += 12
