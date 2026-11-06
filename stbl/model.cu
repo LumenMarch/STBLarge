@@ -280,6 +280,8 @@ struct stbl_model {
     Linear ds_proj;
     float *ds_main_norm = nullptr, *ds_norm = nullptr, *mh = nullptr, *ds_mx = nullptr, *ds_emb = nullptr, *ds_bias = nullptr;
     void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
+    float *ds_embs = nullptr, *ds_pv = nullptr;  // markov embeddings of the drafts; argmax scratch
+    int *ds_ids = nullptr, *ds_pi = nullptr;
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
@@ -1497,9 +1499,8 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
     stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
-    std::vector<float> lg = to_host(m, m->logits, n * c.vocab);
+    const std::vector<float> xk = to_host(m, m->t0, n * c.dim);  // also completes the blocks and the output head
     trace_ev(m, 'h', 0, 0);
-    const std::vector<float> xk = to_host(m, m->t0, n * c.dim);
     if (m->dsguess > 0 || m->costlog) {  // STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams
         const int E = c.experts;
         m->dsg_pred.assign(c.layers, {});
@@ -1526,20 +1527,22 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
         std::fill(m->cost_act, m->cost_act + kMaxPos, 0);
     }
     const int R = 256;
-    int prev = token;
-    for (int k = 0; k < n; k++) {
-        stbl_embed(m->ds_emb, m->ds_mk_embd, prev, R, 1, m->st);
+    for (int k = 0; k < n; k++) {  // on the device: the markov bias of the previous token, then argmax
+        if (k == 0) stbl_embed(m->ds_emb, m->ds_mk_embd, token, R, 1, m->st);
+        else stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k - 1, R, m->st);
+        CK(cudaMemcpyAsync(m->ds_embs + (size_t)k * R, m->ds_emb, R * 4, cudaMemcpyDeviceToDevice, m->st));
         stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
-        const std::vector<float> bias = to_host(m, m->ds_bias, c.vocab);
-        const std::vector<float> emb = to_host(m, m->ds_emb, R);
-        float *row = lg.data() + (size_t)k * c.vocab;
-        for (int v = 0; v < c.vocab; v++) row[v] += bias[v];
-        ids[k] = (int)(std::max_element(row, row + c.vocab) - row);
+        stbl_argmax_add(m->ds_ids + k, m->logits + (size_t)k * c.vocab, m->ds_bias, c.vocab, m->ds_pv, m->ds_pi, m->st);
+    }
+    std::vector<int> id(n);
+    CK(cudaMemcpyAsync(id.data(), m->ds_ids, n * sizeof(int), cudaMemcpyDeviceToHost, m->st));
+    const std::vector<float> emb = to_host(m, m->ds_embs, n * R);  // completes the copy above too
+    for (int k = 0; k < n; k++) {
+        ids[k] = id[k];
         double s = 0;
         for (int d = 0; d < c.dim; d++) s += (double)m->ds_conf[d] * xk[(size_t)k * c.dim + d];
-        for (int d = 0; d < R; d++) s += (double)m->ds_conf[c.dim + d] * emb[d];
+        for (int d = 0; d < R; d++) s += (double)m->ds_conf[c.dim + d] * emb[(size_t)k * R + d];
         conf[k] = (float)s;
-        prev = ids[k];
     }
     trace_ev(m, 'e', 0, 0);
 }
@@ -1634,6 +1637,9 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
     m->ds_mx = dalloc((size_t)kMaxPos * c.dim);
     m->ds_emb = dalloc(256);
     m->ds_bias = dalloc(c.vocab);
+    m->ds_embs = dalloc((size_t)kDsBlock * 256), m->ds_pv = dalloc(256);
+    CK(cudaMalloc(&m->ds_ids, kMaxPos * sizeof(int)));
+    CK(cudaMalloc(&m->ds_pi, 256 * sizeof(int)));
     m->ds = true;
 }
 

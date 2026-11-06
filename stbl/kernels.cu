@@ -716,6 +716,48 @@ __global__ void k_embed(float *h, const __nv_bfloat16 *table, int token, int dim
     for (int j = 0; j < hc; j++) h[(size_t)j * dim + i] = v;
 }
 
+// Token from device memory (one copy of the row).
+__global__ void k_embed_dev(float *h, const __nv_bfloat16 *table, const int *token, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dim) h[i] = __bfloat162float(table[(size_t)*token * dim + i]);
+}
+
+// argmax over row + bias, the lowest index among equal maxima: each block reduces a strided share into
+// (pv, pi)[block], then k_argmax_final reduces the blocks into *out.
+__device__ inline void amax_merge(float &v, int &i, float v2, int i2) {
+    if (v2 > v || (v2 == v && i2 < i)) v = v2, i = i2;
+}
+
+__global__ void k_argmax_add(const float *row, const float *bias, int n, float *pv, int *pi) {
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    float v = -INFINITY;
+    int idx = 0x7fffffff;
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) amax_merge(v, idx, row[e] + bias[e], e);
+    sv[threadIdx.x] = v, si[threadIdx.x] = idx;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) amax_merge(sv[threadIdx.x], si[threadIdx.x], sv[threadIdx.x + o], si[threadIdx.x + o]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) pv[blockIdx.x] = sv[0], pi[blockIdx.x] = si[0];
+}
+
+__global__ void k_argmax_final(const float *pv, const int *pi, int nb, int *out) {
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    float v = -INFINITY;
+    int idx = 0x7fffffff;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) amax_merge(v, idx, pv[b], pi[b]);
+    sv[threadIdx.x] = v, si[threadIdx.x] = idx;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) amax_merge(sv[threadIdx.x], si[threadIdx.x], sv[threadIdx.x + o], si[threadIdx.x + o]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out = si[0];
+}
+
 }  // namespace
 
 // ---- host wrappers --------------------------------------------------------------------------------
@@ -858,6 +900,13 @@ void stbl_axpy(float *y, const float *x, float a, int n, cudaStream_t st) {
 }
 void stbl_hc_mean(float *out, const float *h, int hc, int dim, cudaStream_t st) {
     k_hc_mean<<<GRID(dim, 256), 256, 0, st>>>(out, h, hc, dim);
+}
+void stbl_embed_dev(float *h, const void *table, const int *token, int dim, cudaStream_t st) {
+    k_embed_dev<<<GRID(dim, 256), 256, 0, st>>>(h, (const __nv_bfloat16 *)table, token, dim);
+}
+void stbl_argmax_add(int *out, const float *row, const float *bias, int n, float *pv, int *pi, cudaStream_t st) {
+    k_argmax_add<<<256, 256, 0, st>>>(row, bias, n, pv, pi);
+    k_argmax_final<<<1, 256, 0, st>>>(pv, pi, 256, out);
 }
 void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st) {
     k_embed<<<GRID(dim, 256), 256, 0, st>>>(h, (const __nv_bfloat16 *)table, token, dim, hc);
