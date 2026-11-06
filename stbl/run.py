@@ -4,11 +4,16 @@ usage: run.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--exp
 The official tokenizer and chat encoding come from the checkpoint directory (STBL_OFFICIAL). The
 prompt is fed 8 positions per forward. --spec decodes with the DSpark draft head (STBL_DSPARK,
 default: the -dspark.gguf beside the model): each pass verifies the token and its 5 drafts in one
-forward and keeps the agreeing prefix; the greedy output is the same as without it.
+forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
+while their confidence logit is >= T; --conf auto picks each pass's draft count that minimises the expected
+time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
+~/research/stblarge/calib-2026-11-06, the same across kinds), and the verify time is fitted per run as
+a + s * positions (exponentially forgotten, with a fixed prior), so its expert reads are priced in.
 """
 
 import argparse
 import ctypes
+import math
 import os
 import sys
 import time
@@ -20,6 +25,45 @@ CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Fl
 GGUF = os.environ.get("STBL_GGUF", "/home/joyzhang14/models/stbl/DeepSeek-V4.1-Flash-1017-STBL.gguf")
 
 
+class VerifyCost:
+    """Verify seconds ~ a + s * positions: weighted least squares over the run's passes (weights decay by
+    `keep` per pass) plus a fixed prior of `prior` passes at 2 and at 4 positions."""
+
+    def __init__(self, a=0.10, s=0.025, prior=2.0, keep=0.97):
+        self.keep, self.sums = keep, [0.0] * 5
+        self.prior = [0.0] * 5
+        for n in (2, 4):
+            self._add(self.prior, n, a + s * n, prior)
+
+    @staticmethod
+    def _add(acc, n, t, w):
+        for i, v in enumerate((w, w * n, w * n * n, w * t, w * n * t)):
+            acc[i] += v
+
+    def add(self, n, t):
+        self.sums = [v * self.keep for v in self.sums]
+        self._add(self.sums, n, t, 1.0)
+
+    def fit(self):
+        w, wn, wnn, wt, wnt = (x + y for x, y in zip(self.sums, self.prior))
+        s = max((w * wnt - wn * wt) / (w * wnn - wn * wn), 0.0)
+        return (wt - s * wn) / w, s
+
+
+def drafts_to_verify(conf, cost, draft_s):
+    """The draft count 0..5 with the least expected seconds per generated token."""
+    a, s = cost.fit()
+    best, acc, tokens = (float("inf"), 0), 1.0, 1.0
+    for n in range(6):
+        if n:
+            acc *= 1 / (1 + math.exp(-(1.15 * conf[n - 1] - 0.1)))
+            tokens += acc
+        per_token = (draft_s + a + s * (n + 1)) / tokens
+        if per_token < best[0]:
+            best = (per_token, n)
+    return best[1]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
@@ -29,9 +73,11 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--experts", type=int, default=0)  # 0: sized from free memory
     ap.add_argument("--spec", action="store_true")
-    ap.add_argument("--conf", type=float, default=1.0,
-                    help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one)")
+    ap.add_argument("--conf", default="1.0",
+                    help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one), or auto")
     a = ap.parse_args()
+    auto = a.conf == "auto"
+    a.conf = 0.0 if auto else float(a.conf)
     if a.spec:
         os.environ.setdefault("STBL_DSPARK", GGUF.removesuffix(".gguf") + "-dspark.gguf")
 
@@ -89,6 +135,7 @@ def main():
     out_ids, all_logits = [], []
     t0 = time.time()
     passes, t_draft, t_verify, pass_log = 0, 0.0, 0.0, []
+    cost, draft_avg = VerifyCost(), 0.022
     while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
         if not out_ids:
             out_ids.append(nxt), all_logits.append(logits.clone())
@@ -99,12 +146,18 @@ def main():
         if lib.stbl_draft(m, out_ids[-1], d, conf) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         t2 = time.time()
-        n_d = 1
-        while n_d < 5 and conf[n_d] >= a.conf:
-            n_d += 1
-        if conf[0] < a.conf:
+        if auto:
+            draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+            n_d = drafts_to_verify(list(conf), cost, draft_avg)
+        else:
             n_d = 1
+            while n_d < 5 and conf[n_d] >= a.conf:
+                n_d += 1
+            if conf[0] < a.conf:
+                n_d = 1
         buf, g = step_n([out_ids[-1]] + list(d)[:n_d])
+        if auto:
+            cost.add(n_d + 1, time.time() - t2)
         t_draft, t_verify = t_draft + t2 - t1, t_verify + time.time() - t2
         k = 0
         while k < n_d and d[k] == g[k]:
@@ -122,6 +175,10 @@ def main():
         del out_ids[a.tokens:], all_logits[a.tokens:]
         print(f"stbl: spec {passes} passes, {(len(out_ids) - 1) / max(passes, 1):.2f} tokens per pass; per pass "
               f"draft {t_draft / max(passes, 1) * 1000:.0f} ms, verify {t_verify / max(passes, 1) * 1000:.0f} ms", flush=True)
+        if auto:
+            ca, cs = cost.fit()
+            print(f"stbl: conf auto: verify ~ {ca * 1000:.0f} + {cs * 1000:.1f} ms x positions at the end; drafts verified "
+                  f"{sum(nd for _, nd, _ in pass_log) / max(passes, 1):.2f} per pass", flush=True)
     for step in range(0 if a.spec else a.tokens):
         out_ids.append(nxt)
         all_logits.append(logits.clone())
