@@ -1,18 +1,21 @@
 """stbl_gemv_mxfp4_cols as moe() calls it: 8 experts per call (gate+up 16 matrices, then down 8),
 rotating over 64 experts (1.2 GB, far beyond L2).
 
-usage: bench_cols.py [LIBSTBL.so]   (seconds, no model: may run outside an stb task)
+usage: bench_cols.py [LIBSTBL.so] [--host]   (seconds, no model: may run outside an stb task)
+--host puts the expert weights in pinned host memory that the kernels read directly (zero copy).
 """
 import ctypes, os, sys
 import torch
-lib = ctypes.CDLL(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "libstbl.so"))
+HOST = "--host" in sys.argv
+args = [a for a in sys.argv[1:] if a != "--host"]
+lib = ctypes.CDLL(args[0] if args else os.path.join(os.path.dirname(os.path.abspath(__file__)), "libstbl.so"))
 P, I = ctypes.c_void_p, ctypes.c_int
 DIM, INTER, NE, POOL = 5120, 2304, 8, 64
 dev = "cuda"
 def mk(rows, k):
     w = torch.randint(0, 256, (rows, k // 32 * 17), device=dev, dtype=torch.uint8)
     w[:, ::17] = torch.randint(110, 130, (rows, k // 32), device=dev, dtype=torch.uint8)
-    return w
+    return w.cpu().pin_memory() if HOST else w
 gate = [mk(INTER, DIM) for _ in range(POOL)]; up = [mk(INTER, DIM) for _ in range(POOL)]; down = [mk(DIM, INTER) for _ in range(POOL)]
 x = torch.randn(8, DIM, device=dev); mid = torch.randn(8, INTER, device=dev)
 yg = torch.empty(NE, 8, INTER, device=dev); yu = torch.empty(NE, 8, INTER, device=dev); yd = torch.empty(NE, 8, DIM, device=dev)
