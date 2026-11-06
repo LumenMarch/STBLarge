@@ -35,7 +35,8 @@
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
 // expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
-// landed, W GPU starts waiting for the layer's reads, X the reads are in.
+// landed, W GPU starts waiting for the layer's reads, X the reads are in; draft head: d start, h blocks and
+// output head done (logits on the host), e drafts done.
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_URING=1 (default; 0: the reader threads) does every expert read (demand and prefetch) on one
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
@@ -1470,6 +1471,7 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     if (!m->ds) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
     if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
     if (token < 0 || token >= c.vocab) throw std::runtime_error("token out of range");
+    trace_ev(m, 'd', 0, 0);
     ds_flush(m);
     const int i = m->pos - 1, n = kDsBlock;
     const size_t H = (size_t)c.hc * c.dim;
@@ -1483,6 +1485,7 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
     stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
     std::vector<float> lg = to_host(m, m->logits, n * c.vocab);
+    trace_ev(m, 'h', 0, 0);
     const std::vector<float> xk = to_host(m, m->t0, n * c.dim);
     if (m->dsguess > 0 || m->costlog) {  // STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams
         const int E = c.experts;
@@ -1525,6 +1528,7 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
         conf[k] = (float)s;
         prev = ids[k];
     }
+    trace_ev(m, 'e', 0, 0);
 }
 
 void load_predictor(stbl_model *m, const std::string &path) {
