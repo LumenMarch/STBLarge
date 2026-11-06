@@ -5,7 +5,8 @@ Each prompt replays an LRU cache of SLOTS experts from empty (every routed exper
 simulated). For target layer t = L + ahead of a verify forward, the candidates are layer t's uncached experts
 and the targets the uncached ones it routes (forwards with none are skipped). Variants (sim/pred_train.py
 Pred, lowrank path): "stale" (U = 0), "lowrank" (softmax CE over all 384 experts, as pred_train.py), "cold"
-(softmax CE over the candidates only). Ranking: p(e) = 1 - prod_j (1 - min(1, k_j * softmax_j(e))) over the
+(softmax CE over the candidates only), "mlp" (cold loss, alpha * base + beta + W2 gelu(W1 x/rms(x)), hidden
+--hidden), "two" (cold loss, low-rank paths on x[L] and on the previous layer's x[L-1]). Ranking: p(e) = 1 - prod_j (1 - min(1, k_j * softmax_j(e))) over the
 candidates, k_j the position's uncached routed count estimate 6. Reported on the test verify forwards for
 B uncached reads per layer: precision and coverage of the uncached routed experts. --save writes "cold"
 in the STBP format (pred_train.py --save), for STBL_PREDICTOR.
@@ -26,8 +27,9 @@ BUDGETS = (2, 4, 8)
 
 
 def samples(data, ahead, slots):
-    """Per target layer t: x [N, dim], y [N, E] routed, cold [N, E] uncached at t, f [N] forward id."""
-    out = {t: {"x": [], "y": [], "cold": [], "f": []} for t in range(ahead, L)}
+    """Per target layer t: x [N, dim], x1 (the layer before, or x again at layer 0), y [N, E] routed,
+    cold [N, E] uncached at t, f [N] forward id."""
+    out = {t: {"x": [], "x1": [], "y": [], "cold": [], "f": []} for t in range(ahead, L)}
     fid = 0
     for p in data:
         cache = OrderedDict()
@@ -44,7 +46,8 @@ def samples(data, ahead, slots):
                     if (y * cold).sum() > 0:
                         d = out[t]
                         n = y.shape[0]
-                        d["x"].append(fwd[il][1]), d["y"].append(y), d["cold"].append(cold.expand(n, E))
+                        d["x"].append(fwd[il][1]), d["x1"].append(fwd[max(il - 1, 0)][1])
+                        d["y"].append(y), d["cold"].append(cold.expand(n, E))
                         d["f"].append(torch.full((n,), fid))
                 for e in fwd[il][0].flatten().tolist():
                     k = (il, e)
@@ -58,13 +61,43 @@ def samples(data, ahead, slots):
     return {t: {k: torch.cat(v) for k, v in d.items()} for t, d in out.items() if d["x"]}
 
 
+class Extra(torch.nn.Module):
+    """alpha * base + beta + correction: "mlp" W2 gelu(W1 x/rms(x)), or "two" U1 V1 x + U2 V2 x1 (both /rms)."""
+
+    def __init__(self, w, b, kind, rank, hidden):
+        super().__init__()
+        self.w, self.b, self.kind = w, b, kind
+        self.alpha, self.beta = torch.nn.Parameter(torch.tensor(4.0)), torch.nn.Parameter(torch.tensor(-8.0))
+        if kind == "mlp":
+            self.A, self.B = torch.nn.Linear(DIM, hidden), torch.nn.Linear(hidden, E, bias=False)
+            torch.nn.init.zeros_(self.B.weight)
+        else:
+            self.V1, self.U1 = torch.nn.Linear(DIM, rank, bias=False), torch.nn.Linear(rank, E, bias=False)
+            self.V2, self.U2 = torch.nn.Linear(DIM, rank, bias=False), torch.nn.Linear(rank, E, bias=False)
+            torch.nn.init.zeros_(self.U1.weight), torch.nn.init.zeros_(self.U2.weight)
+
+    def decay(self):
+        return [p for n, p in self.named_parameters() if n not in ("alpha", "beta")]
+
+    def forward(self, x, x1):
+        z = self.alpha * (torch.sqrt(F.softplus(x @ self.w.T)) + self.b) + self.beta
+        r = lambda v: v * torch.rsqrt(v.pow(2).mean(-1, keepdim=True) + 1e-6)
+        if self.kind == "mlp":
+            return z + self.B(F.gelu(self.A(r(x))))
+        return z + self.U1(self.V1(r(x))) + self.U2(self.V2(r(x1)))
+
+
 def masked(z, cold):
     return z.masked_fill(cold == 0, float("-inf"))
 
 
+def scores(m, x, x1):
+    return m(x, x1) if isinstance(m, Extra) else m(x, torch.zeros(x.shape[0], E, device=x.device))
+
+
 def evaluate(m, d):
     with torch.no_grad():
-        z = masked(m(d["x"], torch.zeros(d["x"].shape[0], E, device=dev)), d["cold"])
+        z = masked(scores(m, d["x"], d["x1"]), d["cold"])
         pj = (6 * torch.softmax(z, 1)).clamp(max=1)
     res = torch.zeros(len(BUDGETS), 2)
     routed_tot = 0
@@ -90,6 +123,8 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--slots", type=int, default=4929)
     ap.add_argument("--save")
+    ap.add_argument("--hidden", type=int, default=512)
+    ap.add_argument("--variants", default="stale,lowrank,cold,mlp,two")
     a = ap.parse_args()
     g = gates()
     full = load(a.train)
@@ -101,7 +136,8 @@ def main():
     if a.save:
         out = open(a.save, "wb")
         out.write(b"STBP" + np.array([1, L, a.ahead, a.rank, DIM, E], dtype=np.int32).tobytes())
-    tot = {k: torch.zeros(len(BUDGETS), 2) for k in ("stale", "lowrank", "cold")}
+    names = a.variants.split(",")
+    tot = {k: torch.zeros(len(BUDGETS), 2) for k in names}
     nl = 0
     for t in range(a.ahead, L):
         gpu = lambda d: {k: (v.to(dev).float() if k != "f" else v.to(dev)) for k, v in d.items()}
@@ -112,10 +148,15 @@ def main():
             continue
         dtr, dva, dte = gpu(tr[t]), gpu(va.get(t, tr[t])), gpu(te[t])
         w, b = g[t][0].to(dev), g[t][1].to(dev)
-        for name in ("stale", "lowrank", "cold"):
-            m = Pred(w, b, a.rank, name != "stale", False).to(dev)
+        for name in names:
+            if name in ("mlp", "two"):
+                m = Extra(w, b, name, a.rank, a.hidden).to(dev)
+                decay = m.decay()
+            else:
+                m = Pred(w, b, a.rank, name != "stale", False).to(dev)
+                decay = [m.U.weight, m.V.weight]
             if name != "stale":
-                opt = torch.optim.AdamW([{"params": [m.U.weight, m.V.weight], "weight_decay": 1e-2},
+                opt = torch.optim.AdamW([{"params": decay, "weight_decay": 1e-2},
                                          {"params": [m.alpha, m.beta], "weight_decay": 0.0}], lr=a.lr)
                 score = lambda: sum(c for _, c in evaluate(m, dva))
                 best, best_state, bad = score(), copy.deepcopy(m.state_dict()), 0
@@ -125,9 +166,9 @@ def main():
                     perm = torch.randperm(N, device=dev)
                     for s0 in range(0, N, 512):
                         idx = perm[s0:s0 + 512]
-                        z = m(dtr["x"][idx], zero[:len(idx)])
+                        z = m(dtr["x"][idx], dtr["x1"][idx]) if isinstance(m, Extra) else m(dtr["x"][idx], zero[:len(idx)])
                         y = dtr["y"][idx]
-                        if name == "cold":
+                        if name != "lowrank":
                             z, y = masked(z, dtr["cold"][idx]), y * dtr["cold"][idx]
                             keep = y.sum(1) > 0
                             z, y = z[keep], y[keep]
