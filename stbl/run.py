@@ -184,7 +184,7 @@ def main():
         if auto:
             ca, cs = cost.fit()
             print(f"stbl: conf auto: verify ~ {ca * 1000:.0f} + {cs * 1000:.1f} ms x positions at the end; drafts verified "
-                  f"{sum(nd for _, nd, _ in pass_log) / max(passes, 1):.2f} per pass", flush=True)
+                  f"{sum(p[1] for p in pass_log) / max(passes, 1):.2f} per pass", flush=True)
     for step in range(0 if a.spec else a.tokens):
         out_ids.append(nxt)
         all_logits.append(logits.clone())
