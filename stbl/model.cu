@@ -20,6 +20,8 @@
 // STBL_PREDICTOR=FILE[,FILE] (sim/pred_train.py --save): learned guesses for the layer `ahead` (1 or 2) after
 // this one, alpha * (stale-router score + bias) + U V x/rms(x), replace the stale-router ranking of that
 // prefetch (ahead 2 needs STBL_PREFETCH2). Both prefetches order the positions' guesses by rank.
+// STBL_PF_THRESH=T (with a predictor): those prefetches read instead every expert whose probability of
+// being routed by some position reaches T (sim/miss_eval.py), most likely first, without the caps.
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_URING=1 (default; 0: the reader threads) does every expert read (demand and prefetch) on one
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
@@ -220,6 +222,7 @@ struct stbl_model {
     // STBL_PREFETCH: jobs stay in pf_jobs until their layer consumes them or the slot is evicted; slots
     // come from next_slot (never used), free_slots (cancelled prefetches) or the LRU end
     int prefetch = 0, prefetch2 = 0, next_slot = 0, pf_verify = 0, pf_demote = 0;
+    float pf_thresh = 0.f;
     float *router3 = nullptr;
     Predictor pr[3];  // by ahead
     float *pr_one = nullptr, *pr_xs = nullptr, *pr_h = nullptr;
@@ -753,6 +756,24 @@ void learned_scores(stbl_model *m, const Predictor &p, int t, int n, std::vector
             s[(size_t)j * E + e] = p.alpha[t] * (s[(size_t)j * E + e] + bias[e]) + d[(size_t)j * E + e];
 }
 
+// Experts whose probability of being routed by any of the n positions reaches T, most likely first:
+// p_j(e) = min(1, topk * softmax(z_j)(e)), p(e) = 1 - prod_j (1 - p_j(e)), z the learned scores (bias in).
+std::vector<int> likely(const std::vector<float> &z, int n, int E, int topk, float T) {
+    std::vector<double> miss(E, 1.0);
+    for (int j = 0; j < n; j++) {
+        const float *r = z.data() + (size_t)j * E;
+        const float mx = *std::max_element(r, r + E);
+        double sum = 0;
+        for (int e = 0; e < E; e++) sum += exp((double)r[e] - mx);
+        for (int e = 0; e < E; e++) miss[e] *= 1.0 - std::min(1.0, topk * exp((double)r[e] - mx) / sum);
+    }
+    std::vector<int> out;
+    for (int e = 0; e < E; e++)
+        if (1.0 - miss[e] >= T) out.push_back(e);
+    std::sort(out.begin(), out.end(), [&](int a, int b) { return miss[a] < miss[b]; });
+    return out;
+}
+
 // Each position's top k by s (+ bias), merged by rank: every position's best, then every second best, ...
 std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<float> &bias, int n, int E, int k) {
     std::vector<std::vector<int>> g(n);
@@ -827,7 +848,8 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     if (ahead) {  // the guesses of every position, interleaved by rank
         std::vector<float> s2 = to_host(m, m->router2, n * E);
         if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
-        m->pred = interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
+        m->pred = learned1 && m->pf_thresh > 0 ? likely(s2, n, E, K, m->pf_thresh)
+                                               : interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
         m->pred_cold.assign(m->pred.size(), 0);
         for (size_t i = 0; i < m->pred.size(); i++)
             m->pred_cold[i] = !m->ec.where.count((uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
@@ -961,11 +983,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     if (m->prefetch > 0 && m->pred_layer == il + 1) {
         std::lock_guard<std::mutex> lk(m->pf_mu);
-        issue(il + 1, m->pred, n == 1 ? m->prefetch : m->pf_verify > 0 ? m->pf_verify : (int)m->pred.size());
+        const bool thresh1 = m->pr[1].rank > 0 && m->pf_thresh > 0;
+        issue(il + 1, m->pred, thresh1 || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify);
         if (ahead2) {
+            const bool thresh2 = learned2 && m->pf_thresh > 0;
             const std::vector<int> o3 =
-                interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
-            issue(il + 2, o3, n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
+                thresh2 ? likely(s3, n, E, K, m->pf_thresh)
+                        : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
+            issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
         }
         m->pf_cv.notify_all();
         if (m->ur) m->ur->cv.notify_all();
@@ -1762,6 +1787,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *pfv = getenv("STBL_PREFETCH_VERIFY"), *pfd = getenv("STBL_PF_DEMOTE");
     m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 12;
     m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 1;
+    const char *pth = getenv("STBL_PF_THRESH");
+    m->pf_thresh = pth && pth[0] ? (float)atof(pth) : 0.f;
     const char *dg = getenv("STBL_DSGUESS");
     m->dsguess = dg && dg[0] ? atoi(dg) : 0;
     m->dsg.assign((size_t)c.layers * 6, 0);
