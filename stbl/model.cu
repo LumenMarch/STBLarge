@@ -248,6 +248,10 @@ struct stbl_model {
     // come from next_slot (never used), free_slots (cancelled prefetches) or the LRU end
     int prefetch = 0, prefetch2 = 0, next_slot = 0, pf_verify = 0, pf_demote = 0;
     float pf_thresh = 0.f;
+    // STBL_EVICT_TAIL: evict the lowest decayed use count among this many least recently used (0: LRU)
+    int ev_tail = 0, ev_pos0 = 0;
+    double ev_half = 128;
+    std::vector<double> ev_freq;
     float *router3 = nullptr;
     float *route_h = nullptr;  // pinned: router, router2, router3 scores ([kMaxPos][experts] each)
     cudaEvent_t route_ev = nullptr;
@@ -698,20 +702,24 @@ int take_slot(stbl_model *m) {
         return s;
     }
     if (m->next_slot < ec.slots) return m->next_slot++;
+    auto best = ec.lru.end();  // STBL_EVICT_TAIL: the lowest decayed use count of the tail (never used: at once)
+    double best_f = 0;
+    int seen = 0;
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
-        const uint64_t key = *it;
-        auto job = m->pf_jobs.find(key);
-        if (job != m->pf_jobs.end()) {
-            if (job->second->state.load() < 2) continue;
-            m->pf_jobs.erase(job);
-        }
-        const int s = ec.where[key].first;
-        ec.where.erase(key);
-        ec.lru.erase(it);
-        return s;
+        auto job = m->pf_jobs.find(*it);
+        if (job != m->pf_jobs.end() && job->second->state.load() < 2) continue;
+        const double f = m->ev_tail > 0 ? m->ev_freq[(size_t)(*it >> 32) * m->c.experts + (uint32_t)*it] : 0.0;
+        if (best == ec.lru.end() || f < best_f) best = it, best_f = f;
+        if (++seen >= m->ev_tail || f == 0.0) break;
     }
-    throw std::runtime_error("every expert cache slot is being read into");
+    if (best == ec.lru.end()) throw std::runtime_error("every expert cache slot is being read into");
+    const uint64_t key = *best;
+    if (auto job = m->pf_jobs.find(key); job != m->pf_jobs.end()) m->pf_jobs.erase(job);
+    const int s = ec.where[key].first;
+    ec.where.erase(key);
+    ec.lru.erase(best);
+    return s;
 }
 
 // Appends the bytes of expert e of a layer (gate, up, down) to `ps`, landing at dst.
@@ -1004,6 +1012,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     for (int e : routed_all) {
         auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
         if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+    }
+    if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((pos - ev_pos0) / ev_half)
+        if ((m->pos - m->ev_pos0) / m->ev_half > 600) {
+            const double f = exp(-(m->pos - m->ev_pos0) / m->ev_half);
+            for (double &v : m->ev_freq) v *= f;
+            m->ev_pos0 = m->pos;
+        }
+        for (int e : routed_all) m->ev_freq[(size_t)il * E + e] += exp((m->pos - m->ev_pos0) / m->ev_half);
     }
     std::vector<Piece> ps;
     const int U = (int)routed_all.size();
@@ -1970,6 +1986,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
     const char *pth = getenv("STBL_PF_THRESH");
     m->pf_thresh = pth && pth[0] ? (float)atof(pth) : 0.f;
+    const char *evt = getenv("STBL_EVICT_TAIL"), *evh = getenv("STBL_EVICT_HALF");
+    m->ev_tail = evt && evt[0] ? atoi(evt) : 0;
+    if (evh && evh[0]) m->ev_half = atof(evh);
+    m->ev_freq.assign((size_t)c.layers * c.experts, 0.0);
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_COSTLOG");
     const char *dg = getenv("STBL_DSGUESS");
