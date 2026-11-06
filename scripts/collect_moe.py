@@ -91,6 +91,8 @@ def main():
             passes.append((list(conf), n_d, k))
             check(lib.stbl_rollback(m, k + 1))
             out_ids += g[:k + 1]
+            if tok.eos_token_id in g[:k + 1]:
+                del out_ids[out_ids.index(tok.eos_token_id) + 1:]
         torch.save({"part": part, "order": order, "prompt_ids": ids, "ids": out_ids[:a.tokens], "passes": passes},
                    os.path.join(a.out, f"{name}.pt"))
         print(f"collect: {name} {len(ids)} prompt + {len(out_ids)} generated in {len(passes)} passes", flush=True)
