@@ -35,6 +35,9 @@ void stbl_gemv_f32_n(float *y, const float *w, const float *x, int rows, int k, 
 
 void stbl_rms_norm(float *out, const float *x, const float *weight, int rows, int dim, float eps, cudaStream_t st);
 void stbl_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, cudaStream_t st);
+// n consecutive positions: x + j * xstride with cos_sin + j * rope.
+void stbl_rope_n(float *x, size_t xstride, const float *cos_sin, int n, int heads, int width, int rope, int inverse,
+                 cudaStream_t st);
 void stbl_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                    const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, cudaStream_t st);
 void stbl_hc_pre(float *out, const float *x, const float *pre, int hc, int dim, cudaStream_t st);
@@ -53,6 +56,8 @@ void stbl_swiglu(float *out, const float *g, const float *u, float weight, float
 void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *weights, int count, float limit, int n,
                        cudaStream_t st);
 void stbl_axpy(float *y, const float *x, float a, int n, cudaStream_t st);
+// out[j] = bf16(sum of eo[j][0..K) in order, plus shared[j]), j < n; each [dim].
+void stbl_moe_sum(float *out, const float *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
 void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st);
 // table row of the token at *token (device), one copy.
 void stbl_embed_dev(float *h, const void *table, const int *token, int dim, cudaStream_t st);

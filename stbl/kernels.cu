@@ -397,10 +397,12 @@ __global__ void k_rms_norm(float *out, const float *x, const float *weight, int 
 
 // Rotary embedding on the last `rope` dims of each of `heads` rows of width `width`: adjacent pairs
 // are complex numbers multiplied by (cos, sin) (conjugated when inverse); result rounded to bf16.
-__global__ void k_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse) {
+// Position blockIdx.y: x + y * xstride, cos_sin + y * rope (consecutive positions).
+__global__ void k_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, size_t xstride) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;  // pair index
     const int pairs = rope / 2;
     if (i >= heads * pairs) return;
+    x += blockIdx.y * xstride, cos_sin += (size_t)blockIdx.y * rope;
     const int h = i / pairs, p = i % pairs;
     float *v = x + (size_t)h * width + (width - rope) + 2 * p;
     const float c = cos_sin[2 * p], s = inverse ? -cos_sin[2 * p + 1] : cos_sin[2 * p + 1];
@@ -627,6 +629,16 @@ __global__ void k_swiglu(float *out, const float *g, const float *u, Weights wei
 __global__ void k_axpy(float *y, const float *x, float a, int n) {  // y += a*x (fp32)
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += a * x[i];
+}
+
+// out[j] = bf16(((0 + eo[j][0]) + ... + eo[j][K-1]) + shared[j]): the additions of the per-expert axpy calls.
+__global__ void k_moe_sum(float *out, const float *eo, const float *shared, int n, int K, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * dim) return;
+    const int j = i / dim, d = i % dim;
+    float v = 0.f;
+    for (int r = 0; r < K; r++) v += eo[((size_t)j * K + r) * dim + d];
+    out[i] = bf16r(v + shared[i]);
 }
 
 __global__ void k_scale_bf16(float *x, float a, int n) {  // x = bf16(x * a)
@@ -908,7 +920,11 @@ void stbl_rms_norm(float *out, const float *x, const float *weight, int rows, in
     k_rms_norm<<<rows, 256, 0, st>>>(out, x, weight, dim, eps);
 }
 void stbl_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, cudaStream_t st) {
-    k_rope<<<GRID(heads * rope / 2, 256), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse);
+    k_rope<<<GRID(heads * rope / 2, 256), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse, 0);
+}
+void stbl_rope_n(float *x, size_t xstride, const float *cos_sin, int n, int heads, int width, int rope, int inverse,
+                 cudaStream_t st) {
+    k_rope<<<dim3(GRID(heads * rope / 2, 256), n), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse, xstride);
 }
 // n_pos <= 8 positions, each [hc][dim] in x, [hc] / [hc][hc] in pre, post, comb (bit for bit as one at a time).
 void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
@@ -954,6 +970,9 @@ void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *
     Weights ws;
     for (int j = 0; j < count; j++) ws.w[j] = weights[j];
     k_swiglu<<<dim3(GRID(n, 256), count), 256, 0, st>>>(out, g, u, ws, limit, n);
+}
+void stbl_moe_sum(float *out, const float *eo, const float *shared, int n, int K, int dim, cudaStream_t st) {
+    k_moe_sum<<<GRID(n * dim, 256), 256, 0, st>>>(out, eo, shared, n, K, dim);
 }
 void stbl_axpy(float *y, const float *x, float a, int n, cudaStream_t st) {
     k_axpy<<<GRID(n, 256), 256, 0, st>>>(y, x, a, n);
