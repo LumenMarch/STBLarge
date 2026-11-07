@@ -67,6 +67,9 @@ void stbl_gemv_fp8w_n(float *y, const void *w, const void *scale, const float *x
 unsigned stbl_fp8_mismatch(const void *q, const void *scale, const void *w, int rows, int k, cudaStream_t st);
 // out = bf16(in) (load time); returns how many values BF16 does not hold exactly
 unsigned stbl_f32_to_bf16(void *out, const float *in, size_t n, cudaStream_t st);
+// blocks MXFP4 blocks of 17 bytes at dst from the checkpoint's FP4 codes w (16 bytes per block) and E8M0 scales s (one
+// per block); w and s may be pinned host memory. Returns the launch's cudaError_t.
+int stbl_mxfp4_pack(void *dst, const void *w, const void *s, size_t blocks, cudaStream_t st);
 // out[j] = bf16(sum of eo[j][0..K) in order, plus shared[j]), j < n; each [dim].
 void stbl_moe_sum(float *out, const float *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
 void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st);

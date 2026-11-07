@@ -445,6 +445,22 @@ __global__ void k_gemv_fp8w_n(float *y, const uint8_t *w, const uint8_t *scale, 
 }
 
 // out = bf16(in); counts the values that BF16 does not hold exactly.
+// The checkpoint's routed-expert FP4 (16 bytes of codes, value 2i in the low nibble of byte i, value 2i + 1 in the
+// high one, and an E8M0 scale per 32 values) as 17-byte MXFP4 blocks: the scale byte, then byte j = value j | value
+// 16 + j << 4 (tools/convert_official.py encode_expert). One thread per output byte; w and s may be pinned host memory.
+__global__ void k_mxfp4_pack(uint8_t *dst, const uint8_t *w, const uint8_t *s, size_t blocks) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= blocks * 17) return;
+    const size_t b = i / 17;
+    const int j = (int)(i % 17) - 1;
+    if (j < 0) {
+        dst[i] = s[b];
+        return;
+    }
+    const int sh = 4 * (j & 1);
+    dst[i] = (uint8_t)(((w[b * 16 + j / 2] >> sh) & 15) | (((w[b * 16 + 8 + j / 2] >> sh) & 15) << 4));
+}
+
 __global__ void k_f32_to_bf16(__nv_bfloat16 *out, const float *in, size_t n, unsigned *bad) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1137,6 +1153,11 @@ unsigned stbl_fp8_mismatch(const void *q, const void *scale, const void *w, int 
     cudaStreamSynchronize(st);
     cudaFree(bad);
     return h;
+}
+int stbl_mxfp4_pack(void *dst, const void *w, const void *s, size_t blocks, cudaStream_t st) {
+    k_mxfp4_pack<<<(unsigned)GRID(blocks * 17, 256), 256, 0, st>>>((uint8_t *)dst, (const uint8_t *)w, (const uint8_t *)s,
+                                                                 blocks);
+    return (int)cudaGetLastError();
 }
 void stbl_quant_fp8_tiles(void *q, void *scale, const void *w, int rows, int k, cudaStream_t st) {
     k_quant_fp8_tiles<<<dim3(k / 32, rows / 32), 256, 0, st>>>((uint8_t *)q, (uint8_t *)scale, (const __nv_bfloat16 *)w, k);
