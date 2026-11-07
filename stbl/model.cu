@@ -48,6 +48,8 @@
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
 // (default 8) of them prefetch pieces; demand pieces go first, and prefetch pieces are only
 // started while no demand piece is queued or in flight.
+// STBL_ENGRAM_URING=1 (default; 0: 32 reader threads per forward) submits all of a forward's Engram row reads (codes and
+// scales) in one io_uring batch at its start; each Engram layer waits only for its own rows.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
 // totals (stbl_timing); it slows decoding down and serializes the expert reads with the GPU work they
 // otherwise overlap, so it is for measurement runs only. STBL_TIMING=2 records a CUDA event at each
@@ -233,6 +235,10 @@ struct stbl_model {
     std::vector<int64_t> history;
     uint8_t *eng_stage = nullptr;  // [engram layer][64 rows][264 bytes]
     std::future<void> eng_read;     // this token's rows of every engram layer, read at the token's start
+    std::unique_ptr<Uring> eur;     // STBL_ENGRAM_URING: the Engram reads' ring (only the ring fields are used)
+    std::vector<int> eng_left;      // per engram layer: reads not yet reaped
+    unsigned eng_inflight = 0;
+    bool eng_bad = false;
     // rope tables [ctx][rope/2][cos, sin]
     float *rope_plain = nullptr, *rope_comp = nullptr;
     // activations
@@ -803,28 +809,33 @@ void uring_loop(stbl_model *m) {
     }
 }
 
+// Sets up an io_uring of `entries` submission entries and maps its rings into u.
+void ring_setup(Uring &u, unsigned entries) {
+    io_uring_params pr;
+    memset(&pr, 0, sizeof pr);
+    u.fd = (int)syscall(__NR_io_uring_setup, entries, &pr);
+    if (u.fd < 0) throw std::runtime_error("io_uring_setup failed");
+    auto ring = [&](size_t bytes, uint64_t what) {
+        void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u.fd, (off_t)what);
+        if (p == MAP_FAILED) throw std::runtime_error("io_uring mmap failed");
+        return (uint8_t *)p;
+    };
+    uint8_t *sq = ring(pr.sq_off.array + pr.sq_entries * 4, IORING_OFF_SQ_RING);
+    uint8_t *cq = ring(pr.cq_off.cqes + pr.cq_entries * sizeof(io_uring_cqe), IORING_OFF_CQ_RING);
+    u.sqes = (io_uring_sqe *)ring(pr.sq_entries * sizeof(io_uring_sqe), IORING_OFF_SQES);
+    u.sq_tail = (unsigned *)(sq + pr.sq_off.tail), u.sq_mask = (unsigned *)(sq + pr.sq_off.ring_mask);
+    u.sq_arr = (unsigned *)(sq + pr.sq_off.array);
+    u.cq_head = (unsigned *)(cq + pr.cq_off.head), u.cq_tail = (unsigned *)(cq + pr.cq_off.tail);
+    u.cq_mask = (unsigned *)(cq + pr.cq_off.ring_mask), u.cqes = (io_uring_cqe *)(cq + pr.cq_off.cqes);
+}
+
 void uring_open(stbl_model *m, int depth, int pf_max) {
     auto u = std::make_unique<Uring>();
     u->pf_max = pf_max;
     const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
     u->with_demand = wd && wd[0] ? atoi(wd) : 0;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
-    io_uring_params pr;
-    memset(&pr, 0, sizeof pr);
-    u->fd = (int)syscall(__NR_io_uring_setup, 2 * depth, &pr);  // two reads per piece
-    if (u->fd < 0) throw std::runtime_error("io_uring_setup failed");
-    auto ring = [&](size_t bytes, uint64_t what) {
-        void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, (off_t)what);
-        if (p == MAP_FAILED) throw std::runtime_error("io_uring mmap failed");
-        return (uint8_t *)p;
-    };
-    uint8_t *sq = ring(pr.sq_off.array + pr.sq_entries * 4, IORING_OFF_SQ_RING);
-    uint8_t *cq = ring(pr.cq_off.cqes + pr.cq_entries * sizeof(io_uring_cqe), IORING_OFF_CQ_RING);
-    u->sqes = (io_uring_sqe *)ring(pr.sq_entries * sizeof(io_uring_sqe), IORING_OFF_SQES);
-    u->sq_tail = (unsigned *)(sq + pr.sq_off.tail), u->sq_mask = (unsigned *)(sq + pr.sq_off.ring_mask);
-    u->sq_arr = (unsigned *)(sq + pr.sq_off.array);
-    u->cq_head = (unsigned *)(cq + pr.cq_off.head), u->cq_tail = (unsigned *)(cq + pr.cq_off.tail);
-    u->cq_mask = (unsigned *)(cq + pr.cq_off.ring_mask), u->cqes = (io_uring_cqe *)(cq + pr.cq_off.cqes);
+    ring_setup(*u, 2 * depth);  // two reads per piece
     u->b.resize(depth);
     std::vector<iovec> iov(depth);
     for (int i = 0; i < depth; i++) {
@@ -1501,25 +1512,69 @@ std::vector<int64_t> engram_rows(const stbl_model *m, int li, int p) {
     return rows;
 }
 
+// STBL_ENGRAM_URING: reaps the Engram ring's completions until engram layer li's reads (li < 0: all) are in.
+void eng_reap(stbl_model *m, int li) {
+    Uring &u = *m->eur;
+    for (;;) {
+        unsigned head = *u.cq_head;
+        while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
+            const io_uring_cqe &c = u.cqes[head & *u.cq_mask];  // user_data: length << 32 | engram layer
+            if (c.res != (int)(c.user_data >> 32)) m->eng_bad = true;
+            m->eng_left[(uint32_t)c.user_data]--, m->eng_inflight--, head++;
+        }
+        __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
+        if (li < 0 ? !m->eng_inflight : !m->eng_left[li]) break;
+        if (syscall(__NR_io_uring_enter, u.fd, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR)
+            throw std::runtime_error("io_uring_enter failed");
+    }
+    if (m->eng_bad) throw std::runtime_error("engram row read failed");
+}
+
 // Reads the rows of every engram layer for the last n history positions into eng_stage
-// [position][engram layer][64 rows][264 bytes], with 32 threads: the rows depend only on the tokens, so
-// this runs while the GPU works through the layers before them.
+// [position][engram layer][64 rows][264 bytes], first engram layer first: in one io_uring batch submitted here
+// (STBL_ENGRAM_URING, reaped by engram()), else with 32 threads; the rows depend only on the tokens, so
+// the reads run while the GPU works through the layers before them.
 void read_engram(stbl_model *m, int n) {
     struct Row {
         uint8_t *dst;
         const Layer *l;
         uint64_t row;
+        int li;
     };
     std::vector<Row> todo;
     const int nl = (int)m->eng_layers.size();
-    for (int j = 0; j < n; j++) {
-        const int p = (int)m->history.size() - n + j;
-        for (int li = 0; li < nl; li++) {
-            const std::vector<int64_t> rows = engram_rows(m, li, p);
-            const Layer *l = &m->L[m->eng_layers[li]];
+    for (int li = 0; li < nl; li++) {
+        const Layer *l = &m->L[m->eng_layers[li]];
+        for (int j = 0; j < n; j++) {
+            const std::vector<int64_t> rows = engram_rows(m, li, (int)m->history.size() - n + j);
             for (size_t r = 0; r < rows.size(); r++)
-                todo.push_back({m->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264, l, (uint64_t)rows[r]});
+                todo.push_back({m->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264, l, (uint64_t)rows[r], li});
         }
+    }
+    if (m->eur) {
+        Uring &u = *m->eur;
+        eng_reap(m, -1);  // the last forward's reads (its engram layers have reaped them unless it failed)
+        unsigned tail = *u.sq_tail;
+        for (const Row &w : todo)
+            for (int r = 0; r < 2; r++) {  // its 256 E4M3 bytes, its 8 E8M0 scales
+                io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
+                memset(e, 0, sizeof *e);
+                e->opcode = IORING_OP_READ;
+                e->fd = w.l->eng_fd[r];
+                e->off = r ? w.l->eng_scale_off + w.row * 8 : w.l->eng_rows_off + w.row * 256;
+                e->addr = (uint64_t)(w.dst + r * 256);
+                e->len = r ? 8 : 256;
+                e->user_data = (uint64_t)e->len << 32 | (uint32_t)w.li;
+                u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
+                tail++, m->eng_left[w.li]++, m->eng_inflight++;
+            }
+        __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
+        for (unsigned left = (unsigned)todo.size() * 2; left;) {
+            const int k = (int)syscall(__NR_io_uring_enter, u.fd, left, 0, 0, nullptr, 0);
+            if (k < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) throw std::runtime_error("io_uring_enter failed");
+            if (k > 0) left -= (unsigned)k;
+        }
+        return;
     }
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
@@ -1544,6 +1599,7 @@ void engram(stbl_model *m, int il, int n) {
     mark(m, T_ENGRAM);
     const int per_layer = (m->eng_ngram - 1) * m->eng_heads;
     if (m->eng_read.valid()) m->eng_read.get();  // rethrows a failed read
+    else if (m->eur) eng_reap(m, li);
     for (int j = 0; j < n; j++) {
         uint8_t *raw = m->eng_raw + (size_t)j * 64 * 264;
         CK(cudaMemcpyAsync(raw, m->eng_stage + ((size_t)j * nl + li) * 64 * 264, (size_t)per_layer * 264,
@@ -1992,7 +2048,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
     for (int j = 0; j < n; j++) m->history.push_back((int64_t)m->token_map[tokens[j]]);
-    if (!m->eng_layers.empty()) m->eng_read = std::async(std::launch::async, read_engram, m, n);
+    if (!m->eur && !m->eng_layers.empty()) m->eng_read = std::async(std::launch::async, read_engram, m, n);
+    else if (m->eur && m->L[0].engram >= 0) read_engram(m, n);
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
     embed_rows(m, tokens, n);
@@ -2023,6 +2080,9 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         m->st = main;
     };
     run_front(0);
+    // STBL_ENGRAM_URING: submitting the reads keeps the host busy for a while (page cache lookups, the misses sent to
+    // the drive), so unless layer 0 has Engram it runs once layer 0's front half is queued
+    if (m->eur && m->L[0].engram < 0) read_engram(m, n);
     for (int il = 0; il < c.layers; il++) {
         if (early && il + 1 < c.layers) run_front(il + 1);
         if (early) CK(cudaStreamWaitEvent(main, m->front_ev[il & 1]));
@@ -2267,6 +2327,12 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if ((m->eng_ngram - 1) * m->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
     CK(cudaMallocHost(&m->eng_stage, (size_t)kMaxPos * std::max<size_t>(m->eng_layers.size(), 1) * 64 * 264));
     CK(cudaMalloc(&m->eng_raw, (size_t)kMaxPos * 64 * 264));
+    const char *eu = getenv("STBL_ENGRAM_URING");
+    if (!m->eng_layers.empty() && (!eu || !eu[0] || atoi(eu))) {
+        m->eur = std::make_unique<Uring>();
+        ring_setup(*m->eur, (unsigned)(kMaxPos * m->eng_layers.size() * 64 * 2));
+        m->eng_left.assign(m->eng_layers.size(), 0);
+    }
 
     const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.heads * c.head_dim, NP = kMaxPos;
     m->h = dalloc(NP * n); m->h2 = dalloc(NP * n); m->res = dalloc(NP * n);
@@ -2549,6 +2615,7 @@ void stbl_close(stbl_model *m) {
             m->ur->th.join();
             close(m->ur->fd);
         }
+        if (m->eur) close(m->eur->fd);
     }
     if (m && m->direct)
         for (int d : m->rfd) close(d);
