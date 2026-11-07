@@ -347,7 +347,8 @@ __global__ void k_gemv_wide_n(float *y, const W *w, const float *x, size_t xs, i
     const W *wr = w + (size_t)r * k;
     if (group_rows > 0) x += (size_t)(r / group_rows) * k;
     float acc[kCols] = {};
-    for (int i = lane; i < k; i += 32) {
+#pragma unroll 8
+    for (int i = lane; i < k; i += 32) {  // unrolled: the loads go out together, the additions keep their order
         const float wv = to_f32(wr[i]);
 #pragma unroll
         for (int c = 0; c < kCols; c++)
@@ -369,6 +370,7 @@ __global__ void k_gemv_bf16(float *y, const __nv_bfloat16 *w, const float *x, in
     const __nv_bfloat16 *wr = w + (size_t)r * k;
     if (group_rows > 0) x += (size_t)(r / group_rows) * k;
     float acc = 0.f;
+#pragma unroll 8
     for (int i = lane; i < k; i += 32) acc += x[i] * __bfloat162float(wr[i]);
     acc = warp_sum(acc);
     if (lane == 0) y[r] = round_out ? bf16r(acc) : acc;
@@ -379,6 +381,7 @@ __global__ void k_gemv_f32(float *y, const float *w, const float *x, int rows, i
     if (r >= rows) return;
     const float *wr = w + (size_t)r * k;
     float acc = 0.f;
+#pragma unroll 8
     for (int i = lane; i < k; i += 32) acc += x[i] * wr[i];
     acc = warp_sum(acc);
     if (lane == 0) y[r] = round_out ? bf16r(acc) : acc;
