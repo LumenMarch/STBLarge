@@ -308,6 +308,7 @@ struct stbl_model {
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
+    FILE *dump_attn = nullptr;  // STBL_DUMP_ATTN: each layer's attention input (hc_pre, before the norm), as dump_moe
     // STBL_ORACLE: the route dump (STBL_DUMP_ROUTES) of an identical earlier run; this forward's records start at or_base
     std::vector<int> oracle;
     size_t or_base = 0, or_next = 0;
@@ -1733,6 +1734,18 @@ void block_front(stbl_model *m, int il, int n) {
     stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+    if (m->dump_attn) {
+        const int hdr[3] = {il, n, m->pos};
+        fwrite(hdr, 4, 3, m->dump_attn);
+        const std::vector<float> th = to_host(m, m->t0, n * c.dim);
+        std::vector<uint16_t> tb(th.size());
+        for (size_t i = 0; i < th.size(); i++) {
+            uint32_t u;
+            memcpy(&u, &th[i], 4);
+            tb[i] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        }
+        fwrite(tb.data(), 2, tb.size(), m->dump_attn);
+    }
     stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
     mark(m, T_ATTN);
     attention(m, il, m->xn, m->sub, n);
@@ -1779,7 +1792,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     // Early fronts (not with timing, dumps or the host candidate path, which sync the stream): layer il + 1's
     // front half is queued on s2 before layer il's back half, so its launches overlap the host's waits for
     // routing and reads; the flag keeps the GPU order of the plain sequence.
-    const bool early = m->early_on && !m->timing && !m->dump && !(c.cand_layer >= 0 && m->pos + n > (int64_t)c.cand_blocks * c.cand_block);
+    const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !(c.cand_layer >= 0 && m->pos + n > (int64_t)c.cand_blocks * c.cand_block);
     cudaStream_t main = m->st, front = early ? m->s2 : m->st;
     if (early) {
         CK(cudaEventRecord(m->front_ev[1], main));
@@ -2124,6 +2137,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
+    if (const char *da = getenv("STBL_DUMP_ATTN"); da && da[0] && !(m->dump_attn = fopen(da, "wb")))
+        throw std::runtime_error("cannot open STBL_DUMP_ATTN");
 }
 
 }  // namespace
@@ -2265,6 +2280,7 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump) fclose(m->dump);
     if (m && m->dump_routes) fclose(m->dump_routes);
     if (m && m->dump_moe) fclose(m->dump_moe);
+    if (m && m->dump_attn) fclose(m->dump_attn);
     if (m && m->costlog) fclose(m->costlog);
     if (m && m->trace) {
         if (FILE *f = fopen(m->trace_path.c_str(), "w")) {

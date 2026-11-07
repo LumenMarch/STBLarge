@@ -3,7 +3,7 @@
 usage: collect_moe.py OUTDIR [--prompts scripts/prompts_train.json] [--tokens 64] [--conf 1]
 Loads the engine once and decodes every prompt as run.py --spec does (8-position prefill, DSpark drafts
 verified while confident), with STBL_DUMP_MOE writing each MoE layer's routes and router inputs to
-OUTDIR/moe-<k>.bin. A run picks up after the prompts already saved, in a new moe-<k>.bin; OUTDIR/<name>.pt
+OUTDIR/moe-<k>.bin and STBL_DUMP_ATTN each layer's attention input to OUTDIR/attn-<k>.bin. A run picks up after the prompts already saved, in a new moe-<k>.bin; OUTDIR/<name>.pt
 holds each finished prompt (part file, order in it, prompt ids, generated ids, passes). Records start a
 new prompt where layer 0 has first position 0.
 """
@@ -38,6 +38,7 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     part = f"moe-{len(glob.glob(os.path.join(a.out, 'moe-*.bin')))}.bin"
     os.environ["STBL_DUMP_MOE"] = os.path.join(a.out, part)
+    os.environ["STBL_DUMP_ATTN"] = os.path.join(a.out, part.replace("moe-", "attn-"))  # attention inputs, same order
     os.environ.setdefault("STBL_DSPARK", GGUF.removesuffix(".gguf") + "-dspark.gguf")
 
     sys.path.insert(0, os.path.join(CKPT, "encoding"))
