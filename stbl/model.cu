@@ -264,6 +264,7 @@ struct stbl_model {
     CUdeviceptr flag = 0;
     uint32_t tick = 0;
     bool early_on = true;  // STBL_EARLY=0: the plain sequence
+    bool etrace = false;   // STBL_EARLY_TRACE: host progress of the layer halves on stderr
     float *b_in = nullptr, *b_out = nullptr;  // the back half's hc_post buffers
     Predictor pr[3];  // by ahead
     float *pr_one = nullptr, *pr_xs = nullptr, *pr_h = nullptr;
@@ -944,6 +945,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     float *rh = m->route_h;
     const size_t RS = (size_t)kMaxPos * E;
     CK(cudaEventSynchronize(m->route_ev[il & 1]));
+    if (m->etrace) fprintf(stderr, "early: routed %d\n", il);
     const std::vector<float> sc(rh, rh + (size_t)n * E);
     trace_ev(m, 'R', il, n);
     std::vector<float> s3 = ahead2 ? std::vector<float>(rh + 2 * RS, rh + 2 * RS + (size_t)n * E) : std::vector<float>();
@@ -1783,7 +1785,9 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         CK(cudaEventRecord(m->front_ev[1], main));
         CK(cudaStreamWaitEvent(front, m->front_ev[1]));
     }
+    if (m->etrace) fprintf(stderr, "early: forward pos %d n %d early %d tick %u\n", m->pos, n, (int)early, m->tick);
     auto run_front = [&](int il) {
+        if (m->etrace) fprintf(stderr, "early: front %d\n", il);
         m->st = front;
         if (early && il > 0) CU(cuStreamWaitValue32((CUstream)front, m->flag, m->tick + il, CU_STREAM_WAIT_VALUE_GEQ));
         if (m->L[il].engram >= 0) engram(m, il, n);
@@ -1798,6 +1802,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     for (int il = 0; il < c.layers; il++) {
         if (early && il + 1 < c.layers) run_front(il + 1);
         if (early) CK(cudaStreamWaitEvent(main, m->front_ev[il & 1]));
+        if (m->etrace) fprintf(stderr, "early: back %d\n", il);
         block_back(m, il, n);
         if (early) CU(cuStreamWriteValue32((CUstream)main, m->flag, m->tick + il + 1, CU_STREAM_WRITE_VALUE_DEFAULT));
         else if (il + 1 < c.layers) run_front(il + 1);
@@ -2036,6 +2041,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CU(cuMemAlloc(&m->flag, 4));
     CU(cuMemsetD32(m->flag, 0, 1));
     if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
+    if (const char *et = getenv("STBL_EARLY_TRACE"); et && et[0]) m->etrace = atoi(et) != 0;
     CUmoduleLoadingMode lm;
     CU(cuModuleGetLoadingMode(&lm));
     if (m->early_on && lm == CU_MODULE_LAZY_LOADING) {  // CUDA was set up before this library (lazy): plain sequence
