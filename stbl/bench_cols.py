@@ -1,13 +1,15 @@
 """stbl_gemv_mxfp4_cols as moe() calls it: 8 experts per call (gate+up 16 matrices, then down 8),
 rotating over 64 experts (1.2 GB, far beyond L2).
 
-usage: bench_cols.py [LIBSTBL.so] [--host]   (seconds, no model: may run outside an stb task)
---host puts the expert weights in pinned host memory that the kernels read directly (zero copy).
+usage: bench_cols.py [LIBSTBL.so] [--host | --malloc | --managed]   (seconds, no model: may run outside an stb task)
+--host puts the expert weights in pinned host memory that the kernels read directly (zero copy); --malloc in
+pageable memory from malloc (read through ATS); --huge in anonymous mmap memory advised to transparent huge
+pages; --managed in cudaMallocManaged memory.
 """
 import ctypes, os, sys
 import torch
-HOST = "--host" in sys.argv
-args = [a for a in sys.argv[1:] if a != "--host"]
+MODE = next((a for a in sys.argv[1:] if a in ("--host", "--malloc", "--huge", "--managed")), "")
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
 lib = ctypes.CDLL(args[0] if args else os.path.join(os.path.dirname(os.path.abspath(__file__)), "libstbl.so"))
 P, I = ctypes.c_void_p, ctypes.c_int
 DIM, INTER, NE, POOL = 5120, 2304, 8, 64
@@ -15,7 +17,25 @@ dev = "cuda"
 def mk(rows, k):
     w = torch.randint(0, 256, (rows, k // 32 * 17), device=dev, dtype=torch.uint8)
     w[:, ::17] = torch.randint(110, 130, (rows, k // 32), device=dev, dtype=torch.uint8)
-    return w.cpu().pin_memory() if HOST else w
+    if MODE == "--host":
+        return w.cpu().pin_memory()
+    if MODE == "--malloc":
+        return w.cpu()
+    if MODE == "--huge":
+        import mmap
+        mm = mmap.mmap(-1, (w.numel() + (2 << 20) - 1) // (2 << 20) * (2 << 20))
+        mm.madvise(mmap.MADV_HUGEPAGE)
+        t = torch.frombuffer(mm, dtype=torch.uint8, count=w.numel()).view(w.shape)
+        t.copy_(w.cpu())
+        t._mm = mm
+        return t
+    if MODE == "--managed":
+        rt = ctypes.CDLL("libcudart.so")
+        ptr = ctypes.c_void_p()
+        assert rt.cudaMallocManaged(ctypes.byref(ptr), ctypes.c_size_t(w.numel()), 1) == 0
+        assert rt.cudaMemcpy(ptr, ctypes.c_void_p(w.data_ptr()), ctypes.c_size_t(w.numel()), 4) == 0
+        return type("Managed", (), {"data_ptr": lambda self, v=ptr.value: v})()
+    return w
 gate = [mk(INTER, DIM) for _ in range(POOL)]; up = [mk(INTER, DIM) for _ in range(POOL)]; down = [mk(DIM, INTER) for _ in range(POOL)]
 x = torch.randn(8, DIM, device=dev); mid = torch.randn(8, INTER, device=dev)
 yg = torch.empty(NE, 8, INTER, device=dev); yu = torch.empty(NE, 8, INTER, device=dev); yd = torch.empty(NE, 8, DIM, device=dev)
