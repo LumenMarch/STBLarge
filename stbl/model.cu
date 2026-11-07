@@ -214,8 +214,8 @@ struct stbl_model {
     float *rope_plain = nullptr, *rope_comp = nullptr;
     // activations
     float *h, *h2, *res, *xn, *sub, *xq, *pre_mix, *pre_attn, *pre_ffn, *post, *comb;
-    // activations: [kMaxPos][...] per position, except latent / kbuf / idx_score (used one position at a time)
-    float *t0, *qr, *q, *latent, *kbuf, *o, *low, *idx_q, *idx_w, *idx_score, *kvs, *compk, *compg;
+    // activations: [kMaxPos][...] per position, except idx_score (used one position at a time)
+    float *t0, *qr, *q, *o, *low, *idx_q, *idx_w, *idx_score, *kvs, *compk, *compg;
     uint8_t *eng_raw = nullptr;  // [kMaxPos][64 rows][264 bytes] on the device
     float *router, *moe_xq, *moe_g, *moe_u, *moe_mid, *moe_out, *moe_eo, *eng_vals, *eng_kv, *logits;
     int *attn_idx;
@@ -1247,9 +1247,11 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
         if (ratio) {
             const int comp_len = (pos + 1) / ratio;
             bool have_latent = false;
+            // the latent and the index key are built in place in their cache rows
+            float *lat = l.kv_source ? l.comp_kv + (size_t)(pos / ratio) * c.head_dim : nullptr;
             if (l.kv_source) {  // Compressor
                 if (ratio == 1) {
-                    stbl_rms_norm(m->latent, m->compk + (size_t)j * c.head_dim, l.comp_norm, 1, c.head_dim, c.eps, m->st);
+                    stbl_rms_norm(lat, m->compk + (size_t)j * c.head_dim, l.comp_norm, 1, c.head_dim, c.eps, m->st);
                     have_latent = true;
                 } else {
                     const int slot = pos % ratio;
@@ -1260,7 +1262,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
                     CK(cudaMemcpyAsync(ssc, m->compg + (size_t)j * c.head_dim, (size_t)c.head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
                     if ((pos + 1) % ratio == 0) {
                         stbl_compress_pool(m->t0, l.comp_state_kv, l.comp_state_sc, ratio, c.head_dim, m->st);
-                        stbl_rms_norm(m->latent, m->t0, l.comp_norm, 1, c.head_dim, c.eps, m->st);
+                        stbl_rms_norm(lat, m->t0, l.comp_norm, 1, c.head_dim, c.eps, m->st);
                         have_latent = true;
                     }
                 }
@@ -1268,21 +1270,18 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
             const float *lat_cs = m->rope_comp + (size_t)(pos + 1 - ratio) * c.rope;
             if (l.index_source) {
                 if (have_latent) {  // index keys from the latent before its RoPE
-                    gemv(m, l.idx_wk, m->t0, m->latent, true);
-                    stbl_rms_norm(m->kbuf, m->t0, l.idx_k_norm, 1, c.idim, c.eps, m->st);
-                    stbl_rope(m->kbuf, lat_cs, 1, c.idim, c.rope, 0, m->st);
-                    stbl_act_quant_fp4(m->kbuf, c.idim, 32, 0, m->st);
-                    CK(cudaMemcpyAsync(l.idx_k + (size_t)(pos / ratio) * c.idim, m->kbuf, (size_t)c.idim * 4,
-                                       cudaMemcpyDeviceToDevice, m->st));
+                    float *key = l.idx_k + (size_t)(pos / ratio) * c.idim;
+                    gemv(m, l.idx_wk, m->t0, lat, true);
+                    stbl_rms_norm(key, m->t0, l.idx_k_norm, 1, c.idim, c.eps, m->st);
+                    stbl_rope(key, lat_cs, 1, c.idim, c.rope, 0, m->st);
+                    stbl_act_quant_fp4(key, c.idim, 32, 0, m->st);
                 }
                 if (comp_len == 0) m->npick[j] = 0;
                 else index_pick(m, il, j, comp_len);
             }
             if (have_latent) {
-                stbl_rope(m->latent, lat_cs, 1, c.head_dim, c.rope, 0, m->st);
-                stbl_act_quant_fp4(m->latent, c.head_dim, 16, 1, m->st);
-                CK(cudaMemcpyAsync(l.comp_kv + (size_t)(pos / ratio) * c.head_dim, m->latent, (size_t)c.head_dim * 4,
-                                   cudaMemcpyDeviceToDevice, m->st));
+                stbl_rope(lat, lat_cs, 1, c.head_dim, c.rope, 0, m->st);
+                stbl_act_quant_fp4(lat, c.head_dim, 16, 1, m->st);
             }
         }
         const int npick = ratio ? m->npick[j] : 0;
@@ -1949,7 +1948,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->pre_mix = dalloc(NP * c.hc); m->pre_attn = dalloc(NP * c.hc); m->pre_ffn = dalloc(NP * c.hc);
     m->post = dalloc(NP * c.hc); m->comb = dalloc(NP * c.hc * c.hc);
     m->t0 = dalloc(NP * std::max<size_t>(c.dim, qd)); m->qr = dalloc(NP * c.q_rank); m->q = dalloc(NP * qd);
-    m->latent = dalloc(c.head_dim); m->kbuf = dalloc(c.idim); m->o = dalloc(NP * qd);
+    m->o = dalloc(NP * qd);
     m->kvs = dalloc(NP * c.head_dim); m->compk = dalloc(NP * c.head_dim); m->compg = dalloc(NP * c.head_dim);
     m->low = dalloc(NP * c.o_groups * c.o_rank);
     m->idx_q = dalloc(NP * c.ih * c.idim); m->idx_w = dalloc(NP * c.ih); m->idx_score = dalloc(ctx);
