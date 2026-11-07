@@ -1690,7 +1690,7 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
     m->ds_embs = dalloc((size_t)kDsBlock * 256), m->ds_pv = dalloc(256);
     CK(cudaMalloc(&m->ds_ids, kMaxPos * sizeof(int)));
     CK(cudaMalloc(&m->ds_pi, 256 * sizeof(int)));
-    if (const char *h8 = getenv("STBL_DS_HEAD8"); h8 && h8[0] && atoi(h8)) {  // the draft's output head in FP8
+    if (const char *h8 = getenv("STBL_DS_HEAD8"); !h8 || !h8[0] || atoi(h8)) {  // the draft's output head in FP8 (=0: BF16)
         CK(cudaMalloc(&m->ds_head8, (size_t)c.vocab * c.dim));
         CK(cudaMalloc(&m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
         stbl_quant_fp8_tiles(m->ds_head8, m->ds_head8_s, m->head, c.vocab, c.dim, m->st);
