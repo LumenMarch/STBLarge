@@ -248,7 +248,7 @@ struct stbl_model {
     // come from next_slot (never used), free_slots (cancelled prefetches) or the LRU end
     int prefetch = 0, prefetch2 = 0, next_slot = 0, pf_verify = 0, pf_demote = 0;
     float pf_thresh = 0.f;
-    // STBL_EVICT_TAIL: evict the lowest decayed use count among this many least recently used (0: LRU)
+    // STBL_EVICT_TAIL (default 1024): evict the lowest decayed use count among this many least recently used (0: LRU)
     int ev_tail = 0, ev_pos0 = 0;
     double ev_half = 128;
     std::vector<double> ev_freq;
@@ -1987,7 +1987,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *pth = getenv("STBL_PF_THRESH");
     m->pf_thresh = pth && pth[0] ? (float)atof(pth) : 0.f;
     const char *evt = getenv("STBL_EVICT_TAIL"), *evh = getenv("STBL_EVICT_HALF");
-    m->ev_tail = evt && evt[0] ? atoi(evt) : 0;
+    m->ev_tail = evt && evt[0] ? atoi(evt) : 1024;
     if (evh && evh[0]) m->ev_half = atof(evh);
     m->ev_freq.assign((size_t)c.layers * c.experts, 0.0);
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
