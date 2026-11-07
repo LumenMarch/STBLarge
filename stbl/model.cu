@@ -1998,7 +1998,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *dsp = getenv("STBL_DSPARK");
     if (dsp && dsp[0]) load_dspark(m, dsp, expert_bytes);  // before the cache is sized from free memory
     if (slots <= 0) {
-        // MemAvailable less 12 GiB of headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves
+        // MemAvailable less 12 GiB of headroom (STBL_CACHE_HEADROOM_GIB); on GB10 cudaMemGetInfo counts only MemFree, which leaves
         // out the page cache Linux can give back
         uint64_t avail_kb = 0;
         if (FILE *mi = fopen("/proc/meminfo", "r")) {
@@ -2007,7 +2007,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 if (sscanf(line, "MemAvailable: %lu kB", &avail_kb) == 1) break;
             fclose(mi);
         }
-        const int64_t room = (int64_t)(avail_kb << 10) - (12LL << 30);
+        const char *hr = getenv("STBL_CACHE_HEADROOM_GIB");  // default 12
+        const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)((hr && hr[0] ? atof(hr) : 12.0) * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
         if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
         fprintf(stderr, "stbl: expert cache %d slots (%.1f GiB)\n", slots, slots * (double)expert_bytes / (1 << 30));
