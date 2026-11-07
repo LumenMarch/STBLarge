@@ -55,10 +55,10 @@ __device__ __forceinline__ float fp4_round(float v) {  // v within [-6, 6], ties
 
 // act_quant(x, 32, ue8m0, inplace): per 32 values, scale = 2^ceil(log2(max(amax,1e-4)/448)),
 // value -> e4m3(x/scale)*scale. One warp per block of 32.
-__global__ void k_act_quant_fp8(float *x, int n_blocks) {
+__global__ void k_act_quant_fp8(float *x, const float *src, int n_blocks) {  // src may be x
     const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (b >= n_blocks) return;
-    float v = x[b * 32 + lane];
+    float v = src[b * 32 + lane];
     const float amax = fmaxf(warp_max(fabsf(v)), 1e-4f);
     const float s = pow2_ceil(amax * (1.0f / 448.0f));
     x[b * 32 + lane] = bf16r(e4m3_round(fminf(fmaxf(v / s, -448.f), 448.f)) * s);
@@ -840,7 +840,10 @@ __global__ void k_attn_idx(int *aidx, int nwin, const int *picks, int npick) {
 extern "C" {
 
 void stbl_act_quant_fp8(float *x, int n, cudaStream_t st) {
-    k_act_quant_fp8<<<GRID(n / 32, 8), 256, 0, st>>>(x, n / 32);
+    k_act_quant_fp8<<<GRID(n / 32, 8), 256, 0, st>>>(x, x, n / 32);
+}
+void stbl_act_quant_fp8_to(float *dst, const float *src, int n, cudaStream_t st) {
+    k_act_quant_fp8<<<GRID(n / 32, 8), 256, 0, st>>>(dst, src, n / 32);
 }
 void stbl_act_quant_fp4(float *x, int n, int block, int e4m3_scale, cudaStream_t st) {
     k_act_quant_fp4<<<GRID(n, 256), 256, 0, st>>>(x, n, block, e4m3_scale);

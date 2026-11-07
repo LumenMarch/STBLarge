@@ -7,6 +7,8 @@ extern "C" {
 #endif
 
 void stbl_act_quant_fp8(float *x, int n, cudaStream_t st);
+// dst = act_quant_fp8(src), out of place.
+void stbl_act_quant_fp8_to(float *dst, const float *src, int n, cudaStream_t st);
 void stbl_act_quant_fp4(float *x, int n, int block, int e4m3_scale, cudaStream_t st);
 void stbl_round_bf16(float *x, int n, cudaStream_t st);
 void stbl_scale_bf16(float *x, float a, int n, cudaStream_t st);

@@ -391,8 +391,7 @@ float *rope_table(int dim, int ctx, double orig, double base, double factor, dou
 void gemv(stbl_model *m, const Linear &l, float *y, const float *x, bool round_out, bool xq_ready = false) {
     if (l.type == QT_STBL_E4M3) {
         if (!xq_ready) {
-            CK(cudaMemcpyAsync(m->xq, x, (size_t)l.k * 4, cudaMemcpyDeviceToDevice, m->st));
-            stbl_act_quant_fp8(m->xq, l.k, m->st);
+            stbl_act_quant_fp8_to(m->xq, x, l.k, m->st);
         }
         stbl_gemv_fp8(y, l.w, l.s, m->xq, l.rows, l.k, round_out, m->st);
     } else if (l.type == QT_BF16) {
@@ -801,8 +800,7 @@ void undo_save(stbl_model *m, float *dst, size_t n, int j) {
 void gemv_n(stbl_model *m, const Linear &l, float *y, const float *x, int n, bool round_out, bool xq_ready = false) {
     if (l.type == QT_STBL_E4M3) {
         if (!xq_ready) {
-            CK(cudaMemcpyAsync(m->xq, x, (size_t)n * l.k * 4, cudaMemcpyDeviceToDevice, m->st));
-            stbl_act_quant_fp8(m->xq, n * l.k, m->st);
+            stbl_act_quant_fp8_to(m->xq, x, n * l.k, m->st);
         }
         stbl_gemv_fp8_n(y, l.w, l.s, m->xq, l.rows, l.k, round_out, n, m->st);
     } else if (l.type == QT_BF16) {
@@ -1041,8 +1039,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     std::vector<char> missing(U);
     std::vector<std::shared_ptr<PfJob>> pending(U);
     for (int u = 0; u < U; u++) missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u]) != 0;
-    CK(cudaMemcpyAsync(m->moe_xq, x, (size_t)n * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-    stbl_act_quant_fp8(m->moe_xq, n * c.dim, m->st);
+    stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
     const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
     // the experts with missing == want, each taking its (position j, rank i) pairs as columns: gate and up
     // of up to kMxBatch / 2 experts per launch, then SwiGLU and quantization of their pairs, then down;
@@ -1444,8 +1441,7 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
     stbl_gemv_f32_n(m->router, l.gate_w, x, E, c.dim, 0, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);
-    CK(cudaMemcpyAsync(m->moe_xq, x, (size_t)n * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-    stbl_act_quant_fp8(m->moe_xq, n * c.dim, m->st);
+    stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
     const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
     std::vector<std::pair<int, int>> pairs;
     std::vector<std::vector<int>> order(n);
@@ -1501,22 +1497,21 @@ void ds_block(stbl_model *m, int L, int i) {
     const Cfg &c = m->c;
     Layer &l = m->D[L];
     const int n = kDsBlock;
-    const size_t H = (size_t)c.hc * c.dim, hc = c.hc;
-    CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
     stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
     ds_attention(m, l, i, m->xn, m->sub);
-    stbl_hc_post_n(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, n, m->st);
-    CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    std::swap(m->h, m->res);
     stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->h, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
     ds_moe(m, L, m->xn, m->sub);
-    stbl_hc_post_n(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, n, m->st);
-    CK(cudaMemcpyAsync(m->pre_mix, m->pre_ffn, n * hc * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    std::swap(m->h, m->res);
+    std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
 }
 
 // Drafts the kDsBlock tokens after `token`, the greedy token following the last position. ids[k] is
@@ -1698,8 +1693,6 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
 void block(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    const size_t H = (size_t)c.hc * c.dim, hc = c.hc;
-    CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
     stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
@@ -1707,15 +1700,16 @@ void block(stbl_model *m, int il, int n) {
     mark(m, T_ATTN);
     attention(m, il, m->xn, m->sub, n);
     mark(m, T_HC);
-    stbl_hc_post_n(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, n, m->st);
-    CK(cudaMemcpyAsync(m->res, m->h, n * H * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    std::swap(m->h, m->res);
     stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->h, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
     moe(m, il, m->xn, m->sub, n);
-    stbl_hc_post_n(m->h, m->sub, m->res, m->post, m->comb, c.hc, c.dim, n, m->st);
-    CK(cudaMemcpyAsync(m->pre_mix, m->pre_ffn, n * hc * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    std::swap(m->h, m->res);
+    std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
 }
 
 // Positions pos .. pos + n - 1 with tokens[0..n): logits_out (if given) gets [n][vocab], next[j] the
