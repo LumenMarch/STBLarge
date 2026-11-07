@@ -40,6 +40,8 @@
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
 // landed, W GPU starts waiting for the layer's reads, X the reads are in; draft head: d start, h blocks and
 // output head done (logits on the host), e drafts done.
+// The draft head's routed experts share the expert cache (keys: layer c.layers + block), read when a draft routes them
+// and not cached; STBL_DRAFT_RESIDENT=1 keeps all 3 x 128 of them resident instead (7.2 GB less for the cache).
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_URING=1 (default; 0: the reader threads) does every expert read (demand and prefetch) on one
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
@@ -308,11 +310,13 @@ struct stbl_model {
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;
     size_t undo_cap = 0, undo_used = 0;
-    // DSpark draft head (STBL_DSPARK, the checkpoint's mtp.*): layers, resident experts [3][128][slot], main_x inputs mh
+    // DSpark draft head (STBL_DSPARK, the checkpoint's mtp.*): layers, resident experts [3][128][slot] (STBL_DRAFT_RESIDENT=1;
+    // else they live in the expert cache, and ds_hits / ds_misses count their lookups), main_x inputs mh
     // [kMaxPos][3 targets][dim] of the last forward, draft windows filled through ds_pos
     bool ds = false;
     std::vector<Layer> D;
     uint8_t *ds_exp = nullptr;
+    uint64_t ds_hits = 0, ds_misses = 0;
     Linear ds_proj;
     float *ds_main_norm = nullptr, *ds_norm = nullptr, *mh = nullptr, *ds_mx = nullptr, *ds_emb = nullptr, *ds_bias = nullptr;
     void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
@@ -864,7 +868,7 @@ int take_slot(stbl_model *m) {
 // Appends the reads of expert e of a layer (gate, up, down) to `ps`, landing at dst: runs of at most kPiece / 16
 // blocks of 32 values, each its FP4 codes and their scales.
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps) {
-    const Layer &l = m->L[layer];
+    const Layer &l = layer < m->c.layers ? m->L[layer] : m->D[layer - m->c.layers];  // the draft blocks follow the layers
     for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
         const Layer::ExpSrc &x = l.exp_src[p][e];
         const uint64_t blocks = l.exp_bytes[p] / 17;
@@ -1597,7 +1601,7 @@ void ds_attention(stbl_model *m, Layer &l, int i, const float *x, float *out) {
     gemv_n(m, l.wo_b, out, m->low, n, true);
 }
 
-// Draft MoE: 128 resident experts, top 3, plus the shared expert.
+// Draft MoE: 128 experts, top 3, plus the shared expert.
 void ds_moe(stbl_model *m, int L, const float *x, float *out) {
     const Cfg &c = m->c;
     Layer &l = m->D[L];
@@ -1619,6 +1623,31 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
     std::vector<int> us;
     for (auto [j, i] : pairs)
         if (std::find(us.begin(), us.end(), order[j][i]) == us.end()) us.push_back(order[j][i]);
+    // their slots: resident, or in the expert cache under layer c.layers + L, the missing ones read now (to_host above
+    // synced the stream, so no queued kernel still reads a slot that a miss evicts)
+    std::vector<const uint8_t *> ew(us.size());
+    if (m->ds_exp) {
+        for (size_t u = 0; u < us.size(); u++) ew[u] = m->ds_exp + ((size_t)L * E + us[u]) * m->ec.slot_bytes;
+    } else {
+        const int il = c.layers + L;
+        const uint64_t h0 = m->ec.hits, m0 = m->ec.misses;
+        for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
+            auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
+            if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+            if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((m->pos - m->ev_pos0) / m->ev_half);
+        }
+        std::vector<Piece> ps;
+        std::vector<std::shared_ptr<PfJob>> pending(us.size());
+        for (size_t u = 0; u < us.size(); u++) expert(m, il, us[u], ps, &ew[u], &pending[u]);
+        read_pieces(m, ps);
+        for (auto &jb : pending) {
+            if (!jb) continue;
+            while (jb->state.load() == 1) std::this_thread::yield();
+            if (jb->state.load() == 4) read_pieces(m, jb->ps);
+        }
+        m->ds_hits += m->ec.hits - h0, m->ds_misses += m->ec.misses - m0;  // apart from the main model's counts
+        m->ec.hits = h0, m->ec.misses = m0;
+    }
     for (size_t u0 = 0; u0 < us.size(); u0 += kMxBatch / 2) {
         const int ne = (int)std::min<size_t>(kMxBatch / 2, us.size() - u0);
         std::vector<const void *> w(2 * ne), wd(ne);
@@ -1628,7 +1657,7 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
         std::vector<float> ws;
         int q = 0;
         for (int g = 0; g < ne; g++) {
-            const uint8_t *we = m->ds_exp + ((size_t)L * E + us[u0 + g]) * m->ec.slot_bytes;
+            const uint8_t *we = ew[u0 + g];
             w[g] = we, w[ne + g] = we + up, wd[g] = we + down;
             int col = 0;
             for (auto [j, i] : pairs) {
@@ -1815,7 +1844,8 @@ void load_dspark(stbl_model *m, uint64_t slot) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
     m->D.resize(3);
-    CK(cudaMalloc(&m->ds_exp, (size_t)3 * kDsExperts * slot));
+    const char *res = getenv("STBL_DRAFT_RESIDENT");  // 1: the routed experts resident; else read into the expert cache
+    if (res && res[0] && atoi(res)) CK(cudaMalloc(&m->ds_exp, (size_t)3 * kDsExperts * slot));
     for (int s = 0; s < 3; s++) {
         Layer &l = m->D[s];
         const std::string b = "mtp." + std::to_string(s) + ".";
@@ -1841,11 +1871,14 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         l.sh_w3 = load_linear(f, b + "ffn_up_shexp");
         l.sh_w2 = load_linear(f, b + "ffn_down_shexp");
         expert_srcs(f, l, b, kDsExperts);
+        for (int p = 0; p < 3; p++)
+            if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
+        l.win_kv = dalloc((size_t)c.window * c.head_dim);
+        if (!m->ds_exp) continue;
         uint8_t *raw;  // one part's codes and scales, repacked into the slot
         CK(cudaMalloc(&raw, l.exp_bytes[0] / 17 * 16 + l.exp_bytes[0] / 17));
         uint64_t at = 0;
         for (int p = 0; p < 3; p++) {
-            if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
             const uint64_t blocks = l.exp_bytes[p] / 17;
             for (int x = 0; x < kDsExperts; x++) {
                 const Layer::ExpSrc &src = l.exp_src[p][x];
@@ -1858,7 +1891,6 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         }
         CK(cudaDeviceSynchronize());
         CK(cudaFree(raw));
-        l.win_kv = dalloc((size_t)c.window * c.head_dim);
     }
     m->ds_proj = load_linear(f, "dspark.main_proj");
     m->ds_main_norm = upload_f32(f, "dspark.main_norm.weight");
@@ -2261,7 +2293,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *evt = getenv("STBL_EVICT_TAIL"), *evh = getenv("STBL_EVICT_HALF");
     m->ev_tail = evt && evt[0] ? atoi(evt) : 1024;
     if (evh && evh[0]) m->ev_half = atof(evh);
-    m->ev_freq.assign((size_t)c.layers * c.experts, 0.0);
+    m->ev_freq.assign((size_t)(c.layers + 3) * c.experts, 0.0);  // the draft blocks' too
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_COSTLOG");
     const char *dg = getenv("STBL_DSGUESS");
@@ -2452,6 +2484,11 @@ void stbl_dsguess(const stbl_model *m, uint64_t *out) {
 void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
     *hits = m->ec.hits;
     *misses = m->ec.misses;
+}
+
+void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
+    *hits = m->ds_hits;
+    *misses = m->ds_misses;
 }
 
 void stbl_close(stbl_model *m) {

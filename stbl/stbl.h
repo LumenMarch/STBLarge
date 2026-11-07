@@ -28,6 +28,8 @@ void stbl_reset(stbl_model *m);
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
 // STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's 5 positions.
 void stbl_draft_alt(const stbl_model *m, int *alt);
+// The draft head's expert cache lookups (0 with STBL_DRAFT_RESIDENT=1); not in stbl_stats.
+void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
 int stbl_vocab(const stbl_model *m);
 const char *stbl_error(const stbl_model *m);
 void stbl_stats(const stbl_model *m, uint64_t *expert_hits, uint64_t *expert_misses);

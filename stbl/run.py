@@ -102,6 +102,7 @@ def main():
     lib.stbl_rollback.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_alt.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.stbl_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
 
     def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -180,6 +181,9 @@ def main():
         del out_ids[a.tokens:], all_logits[a.tokens:]
         print(f"stbl: spec {passes} passes, {(len(out_ids) - 1) / max(passes, 1):.2f} tokens per pass; per pass "
               f"draft {t_draft / max(passes, 1) * 1000:.0f} ms, verify {t_verify / max(passes, 1) * 1000:.0f} ms", flush=True)
+        dh, dm = ctypes.c_uint64(), ctypes.c_uint64()
+        lib.stbl_draft_stats(m, ctypes.byref(dh), ctypes.byref(dm))
+        print(f"stbl: draft experts hit {dh.value} miss {dm.value} ({dm.value / max(passes, 1):.2f} misses/pass)", flush=True)
         if auto:
             ca, cs = cost.fit()
             print(f"stbl: conf auto: verify ~ {ca * 1000:.0f} + {cs * 1000:.1f} ms x positions at the end; drafts verified "
