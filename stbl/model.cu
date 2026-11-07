@@ -296,6 +296,9 @@ struct stbl_model {
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
+    // STBL_ORACLE: the route dump (STBL_DUMP_ROUTES) of an identical earlier run; this forward's records start at or_base
+    std::vector<int> oracle;
+    size_t or_base = 0, or_next = 0;
     // STBL_TRACE: events (ms, kind, layer, expert), appended under tr_mu (the reader thread adds L)
     struct TraceEv {
         double t;
@@ -877,10 +880,20 @@ std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<
     return out;
 }
 
+// STBL_ORACLE: the experts layer t routes in this forward (distinct, by position then rank), from the dump.
+std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
+    const size_t K = m->c.topk, at = m->or_base + (size_t)t * n * K;
+    std::vector<int> s;
+    for (size_t i = at; i < at + n * K && i < m->oracle.size(); i++)
+        if (std::find(s.begin(), s.end(), m->oracle[i]) == s.end()) s.push_back(m->oracle[i]);
+    return s;
+}
+
 void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     const int E = c.experts, K = c.topk;
+    if (il == 0) m->or_base = m->or_next, m->or_next += (size_t)c.layers * n * K;
     mark(m, T_ROUTER);
     stbl_gemv_f32_n(m->router, l.gate_w, x, E, c.dim, 0, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
@@ -965,6 +978,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
         m->pred = learned1 && m->pf_thresh > 0 ? likely(m, il + 1, s2, n, E, K, m->pf_thresh)
                                                : interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
+        if (!m->oracle.empty()) m->pred = oracle_set(m, il + 1, n);
         m->pred_cold.assign(m->pred.size(), 0);
         for (size_t i = 0; i < m->pred.size(); i++)
             m->pred_cold[i] = !m->ec.where.count((uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
@@ -1098,15 +1112,17 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (m->prefetch > 0 && m->pred_layer == il + 1) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
             const bool thresh1 = m->pr[1].rank > 0 && m->pf_thresh > 0;
-            const int cap1 = thresh1 || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify;
+            const int cap1 = thresh1 || !m->oracle.empty() || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size()
+                             : n == 1 ? m->prefetch : m->pf_verify;
             issue(il + 1, m->pred, cap1);
             if (m->ur && m->pf_bgn > 0) issue(il + 1, m->pred, cap1 + m->pf_bgn, cap1, true);
             if (ahead2) {
                 const bool thresh2 = learned2 && m->pf_thresh > 0;
                 const std::vector<int> o3 =
-                    thresh2 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
-                            : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
-                issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
+                    !m->oracle.empty() ? oracle_set(m, il + 2, n)
+                    : thresh2 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
+                              : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
+                issue(il + 2, o3, thresh2 || !m->oracle.empty() || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
             }
             m->pf_cv.notify_all();
             if (m->ur) m->ur->cv.notify_all();
@@ -2015,6 +2031,15 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
     const char *routes = getenv("STBL_DUMP_ROUTES");
     if (routes && routes[0] && !(m->dump_routes = fopen(routes, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_ROUTES");
+    if (const char *orc = getenv("STBL_ORACLE"); orc && orc[0]) {
+        FILE *f = fopen(orc, "rb");
+        if (!f) throw std::runtime_error("cannot open STBL_ORACLE");
+        fseek(f, 0, SEEK_END);
+        m->oracle.resize(ftell(f) / 4);
+        fseek(f, 0, SEEK_SET);
+        if (fread(m->oracle.data(), 4, m->oracle.size(), f) != m->oracle.size()) throw std::runtime_error("short STBL_ORACLE");
+        fclose(f);
+    }
     if (const char *pf = getenv("STBL_PREDICTOR"); pf && pf[0]) {
         m->pr_xs = dalloc(NP * c.dim);
         std::vector<float> one(c.dim, 1.f);
