@@ -1482,7 +1482,7 @@ std::vector<int64_t> engram_rows(const stbl_model *m, int li, int p) {
 }
 
 // Reads the rows of every engram layer for the last n history positions into eng_stage
-// [position][engram layer][64 rows][264 bytes], with 8 threads: the rows depend only on the tokens, so
+// [position][engram layer][64 rows][264 bytes], with 32 threads: the rows depend only on the tokens, so
 // this runs while the GPU works through the layers before them.
 void read_engram(stbl_model *m, int n) {
     struct Row {
@@ -1512,7 +1512,7 @@ void read_engram(stbl_model *m, int n) {
         }
     };
     std::vector<std::thread> pool;
-    for (int t = 0; t < 8; t++) pool.emplace_back(work);
+    for (int t = 0; t < 32; t++) pool.emplace_back(work);  // two small reads per row (32 threads: 5.7 -> 2.2 ms/token waited)
     for (auto &t : pool) t.join();
     if (!ok) throw std::runtime_error("engram row read failed");
 }
@@ -2077,7 +2077,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     for (uint64_t v : g.uints(P + "index_source_layer_ids")) c.index_source.push_back((int)v);
     if (c.hc != 4) throw std::runtime_error("hc_mult must be 4");
     m->ctx = ctx;
-    CK(cudaStreamCreateWithFlags(&m->st, cudaStreamNonBlocking));
+    // the compute stream at the highest priority: the expert reads' repacking kernels (stbl_mxfp4_pack, on the
+    // copy streams) only take the SMs it leaves
+    int prio_lo, prio_hi;
+    CK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
+    CK(cudaStreamCreateWithPriority(&m->st, cudaStreamNonBlocking, prio_hi));
 
     m->rope_plain = rope_table(c.rope, ctx, 0, g.u32(P + "rope_theta"), 1, 0, 0);
     m->rope_comp = rope_table(c.rope, ctx, g.f32(P + "rope_scaling.original_max_position_embeddings"),
