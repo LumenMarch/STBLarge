@@ -5,8 +5,9 @@ usage: online_eval.py TESTDIR [--ahead 1] [--rank 16] [--lr 1e-2] [--slots 4929]
 Per prompt (from an empty LRU cache, as pred_cold.py), per target layer t = L + ahead, the forwards are
 taken in generation order: rank layer t's uncached experts from layer L's FFN input, score the ranking
 (B uncached reads per layer: precision and coverage of the uncached routed experts), then take one
-optimizer step on that forward's routes (softmax cross-entropy over the uncached candidates, as pred_cold.py
-"cold"). Models: "stale" (alpha * (sqrtsoftplus(W[t] x) + b) + beta, no learning), "bias" (+ a per-expert
+optimizer step on that forward's routes (--target cold: softmax cross-entropy over the uncached candidates, as
+pred_cold.py "cold"; --target all: over all experts, the routing itself; the routed experts are cached by the
+next forward, so learning them as cold targets teaches the model what is about to stop being cold). Models: "stale" (alpha * (sqrtsoftplus(W[t] x) + b) + beta, no learning), "bias" (+ a per-expert
 offset learned online), "lowrank" (+ offset + U V x/rms(x)), each reset at every prompt; "lowrank-keep"
 keeps learning across the prompts (a long-running server). Reported over all forwards and over the forwards
 after the first 128 generated tokens.
@@ -60,6 +61,7 @@ def main():
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-2)
     ap.add_argument("--slots", type=int, default=4929)
+    ap.add_argument("--target", default="cold", choices=("cold", "all"))
     a = ap.parse_args()
     g = {t: (w.to(dev), b.to(dev)) for t, (w, b) in gates().items()}
     data = load(a.test)
@@ -93,6 +95,10 @@ def main():
                     if late:
                         score(z, y[idx], cold[idx], res[k]["late"])
                     if k in opts:
+                        if a.target == "all":  # learn the routing itself; the ranking still looks at the uncached
+                            loss = -(F.log_softmax(m(x[idx]), 1) * y[idx]).sum(1).div(6).mean()
+                            opts[k].zero_grad(), loss.backward(), opts[k].step()
+                            continue
                         zz = m(x[idx]).masked_fill(cold[idx] == 0, float("-inf"))
                         tgt = y[idx] * cold[idx]
                         rows = tgt.sum(1) > 0
