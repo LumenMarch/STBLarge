@@ -444,6 +444,14 @@ __global__ void k_gemv_fp8w_n(float *y, const uint8_t *w, const uint8_t *scale, 
     }
 }
 
+// out = bf16(in); counts the values that BF16 does not hold exactly.
+__global__ void k_f32_to_bf16(__nv_bfloat16 *out, const float *in, size_t n, unsigned *bad) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = __float2bfloat16(in[i]);
+    if (__bfloat162float(out[i]) != in[i]) atomicAdd(bad, 1u);
+}
+
 // Counts the values whose FP8 copy (k_quant_fp8_tiles) does not give back the BF16 value exactly.
 __global__ void k_fp8_mismatch(const uint8_t *q, const uint8_t *scale, const __nv_bfloat16 *w, int rows, int k,
                                unsigned *bad) {
@@ -1108,6 +1116,16 @@ void stbl_gemv_fp8w_n(float *y, const void *w, const void *scale, const float *x
                       int round_out, int group_rows, int n, cudaStream_t st) {
     k_gemv_fp8w_n<<<GRID(rows, 8), 256, 0, st>>>(y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out,
                                                  group_rows, n);
+}
+unsigned stbl_f32_to_bf16(void *out, const float *in, size_t n, cudaStream_t st) {
+    unsigned *bad, h = 0;
+    cudaMalloc(&bad, 4);
+    cudaMemsetAsync(bad, 0, 4, st);
+    k_f32_to_bf16<<<(unsigned)((n + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)out, in, n, bad);
+    cudaMemcpyAsync(&h, bad, 4, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    cudaFree(bad);
+    return h;
 }
 unsigned stbl_fp8_mismatch(const void *q, const void *scale, const void *w, int rows, int k, cudaStream_t st) {
     unsigned *bad, h = 0;

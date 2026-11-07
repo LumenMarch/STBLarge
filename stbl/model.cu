@@ -108,6 +108,7 @@ struct Layer {
     Linear comp_wkv, comp_gate, idx_wk, idx_wq_b, idx_proj;
     float *comp_norm = nullptr, *idx_k_norm = nullptr;
     float *gate_w, *gate_b;
+    void *gate16 = nullptr;  // the router in BF16 (its checkpoint dtype) when exact; gate_w is then freed
     std::vector<float> bias_h;  // gate_b on the host
     Linear sh_w1, sh_w2, sh_w3;
     const uint8_t *exp_w[3];
@@ -353,6 +354,24 @@ float *upload_f32(const GgufFile &f, const std::string &name) {
     const GgufTensor &t = need(f, name);
     if (t.type != QT_F32) throw std::runtime_error(name + " is not F32");
     return (float *)upload(f, t);
+}
+
+// The router weights are BF16 in the checkpoint (F32 in the GGUF): keep them in BF16 when every value is exact,
+// read half the bytes, and get bit for bit the same products (the GEMVs add in the same order).
+void gate_bf16(Layer &l, int rows, int k, cudaStream_t st) {
+    CK(cudaMalloc(&l.gate16, (size_t)rows * k * 2));
+    if (stbl_f32_to_bf16(l.gate16, l.gate_w, (size_t)rows * k, st) != 0) {
+        CK(cudaFree(l.gate16));
+        l.gate16 = nullptr;
+        return;
+    }
+    CK(cudaFree(l.gate_w));
+    l.gate_w = nullptr;
+}
+
+void router_gemv(const Layer &l, float *y, const float *x, int rows, int k, int n, cudaStream_t st) {
+    if (l.gate16) stbl_gemv_bf16_n(y, l.gate16, x, (size_t)k, rows, k, 0, 0, n, st);
+    else stbl_gemv_f32_n(y, l.gate_w, x, rows, k, 0, n, st);
 }
 
 // The checkpoint stores wo_a in FP8 (e4m3, e8m0 per 32 x 32) and the conversion widened it to BF16 exactly;
@@ -927,15 +946,15 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     const int E = c.experts, K = c.topk;
     if (il == 0) m->or_base = m->or_next, m->or_next += (size_t)c.layers * n * K;
     mark(m, T_ROUTER);
-    stbl_gemv_f32_n(m->router, l.gate_w, x, E, c.dim, 0, n, m->st);
+    router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = m->prefetch2 > 0 && il + 2 < c.layers;
     if (ahead) {
-        stbl_gemv_f32_n(m->router2, m->L[il + 1].gate_w, x, E, c.dim, 0, n, m->st);
+        router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
         stbl_sqrt_softplus(m->router2, n * E, m->st);
     }
     if (ahead2) {
-        stbl_gemv_f32_n(m->router3, m->L[il + 2].gate_w, x, E, c.dim, 0, n, m->st);
+        router_gemv(m->L[il + 2], m->router3, x, E, c.dim, n, m->st);
         stbl_sqrt_softplus(m->router3, n * E, m->st);
     }
     const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
@@ -1491,7 +1510,7 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
     const Cfg &c = m->c;
     Layer &l = m->D[L];
     const int n = kDsBlock, E = kDsExperts, K = kDsTopk;
-    stbl_gemv_f32_n(m->router, l.gate_w, x, E, c.dim, 0, n, m->st);
+    router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);
     stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
@@ -1600,7 +1619,7 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
         std::fill(m->cost_pred, m->cost_pred + kMaxPos, 0.f);
         for (int il = 0; il < c.layers; il++) {
             stbl_rms_norm(m->moe_xq, m->t0, m->L[il].norm[1], n, c.dim, c.eps, m->st);
-            stbl_gemv_f32_n(m->router2, m->L[il].gate_w, m->moe_xq, E, c.dim, 0, n, m->st);
+            router_gemv(m->L[il], m->router2, m->moe_xq, E, c.dim, n, m->st);
             stbl_sqrt_softplus(m->router2, n * E, m->st);
             const std::vector<float> s = to_host(m, m->router2, n * E);
             for (int j = 0; j < n; j++) {
@@ -1707,6 +1726,7 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
         wo_a_fp8(l, m->st);
         l.wo_b = load_linear(f, b + "attn_output_b");
         l.gate_w = upload_f32(f, b + "ffn_gate_inp.weight");
+        gate_bf16(l, kDsExperts, c.dim, m->st);
         const GgufTensor &gb = need(f, b + "exp_probs_b.bias");
         if ((int)gb.dims[0] != kDsExperts) throw std::runtime_error("unexpected draft expert count");
         const float *bh = (const float *)f.data(gb);
@@ -1999,6 +2019,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             l.idx_proj = load_linear(f, b + "indexer.proj");
         }
         l.gate_w = upload_f32(f, b + "ffn_gate_inp.weight");
+        gate_bf16(l, c.experts, c.dim, m->st);
         l.gate_b = upload_f32(f, b + "exp_probs_b.bias");
         const float *bh = (const float *)f.data(need(f, b + "exp_probs_b.bias"));
         l.bias_h.assign(bh, bh + c.experts);
