@@ -426,7 +426,8 @@ __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
     if (m < mix) {
         if (threadIdx.x >= 32) return;
         float a = 0.f;
-        for (int i = lane; i < n; i += 32) a += fn[(size_t)m * n + i] * x[i];
+#pragma unroll 16
+        for (int i = lane; i < n; i += 32) a += fn[(size_t)m * n + i] * x[i];  // unrolled: the loads go out together
         a = warp_sum(a);
         if (lane == 0) part_out[m] = a;
         return;
