@@ -263,7 +263,7 @@ struct stbl_model {
     cudaEvent_t front_ev[2] = {};
     CUdeviceptr flag = 0;
     uint32_t tick = 0;
-    bool early_on = true;  // STBL_EARLY=0: the plain sequence
+    bool early_on = false;  // STBL_EARLY=1 (off by default: the per-kernel gaps are on the GPU side, early1 -1.2%)
     bool etrace = false;   // STBL_EARLY_TRACE: host progress of the layer halves on stderr
     float *b_in = nullptr, *b_out = nullptr;  // the back half's hc_post buffers
     Predictor pr[3];  // by ahead
