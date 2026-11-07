@@ -347,12 +347,45 @@ __global__ void k_gemv_wide_n(float *y, const W *w, const float *x, size_t xs, i
     const W *wr = w + (size_t)r * k;
     if (group_rows > 0) x += (size_t)(r / group_rows) * k;
     float acc[kCols] = {};
-#pragma unroll 8
-    for (int i = lane; i < k; i += 32) {  // unrolled: the loads go out together, the additions keep their order
-        const float wv = to_f32(wr[i]);
+    if constexpr (sizeof(W) == 2) {
+        // BF16 rows (k % 8 == 0, 16-byte aligned): the warp stages 1024 values at a time with 16-byte loads,
+        // the next chunk loaded ahead into registers; each lane then takes its values i = lane + 32t from
+        // shared memory in the same order as the strided loop
+        __shared__ uint4 stage[8][128];
+        const uint4 *src = (const uint4 *)wr;
+        const int words = k / 8, warp = threadIdx.x / 32;
+        uint4 next[4];
+        auto load = [&](int w0) {
 #pragma unroll
-        for (int c = 0; c < kCols; c++)
-            if (c < n) acc[c] += x[(size_t)c * xs + i] * wv;
+            for (int t = 0; t < 4; t++)
+                if (w0 + lane + 32 * t < words) next[t] = __ldcs(src + w0 + lane + 32 * t);
+        };
+        load(0);
+        for (int w0 = 0; w0 < words; w0 += 128) {
+            __syncwarp();
+#pragma unroll
+            for (int t = 0; t < 4; t++)
+                if (w0 + lane + 32 * t < words) stage[warp][lane + 32 * t] = next[t];
+            if (w0 + 128 < words) load(w0 + 128);
+            __syncwarp();
+            const W *sb = (const W *)stage[warp];
+            const int base = w0 * 8, cnt = min(1024, k - base);
+#pragma unroll 8
+            for (int i = lane; i < cnt; i += 32) {
+                const float wv = to_f32(sb[i]);
+#pragma unroll
+                for (int c = 0; c < kCols; c++)
+                    if (c < n) acc[c] += x[(size_t)c * xs + base + i] * wv;
+            }
+        }
+    } else {
+#pragma unroll 8
+        for (int i = lane; i < k; i += 32) {  // unrolled: the loads go out together, the additions keep their order
+            const float wv = to_f32(wr[i]);
+#pragma unroll
+            for (int c = 0; c < kCols; c++)
+                if (c < n) acc[c] += x[(size_t)c * xs + i] * wv;
+        }
     }
 #pragma unroll
     for (int c = 0; c < kCols; c++) {
