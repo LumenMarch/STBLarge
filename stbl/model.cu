@@ -1857,6 +1857,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     // early fronts need eager module loading: a kernel's first launch under lazy loading waits for the device,
     // and a front half queued behind the flag never finishes before the back half that launches it
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+    // and a stream of its own per hardware queue: a front half waiting on s2 must not hold up the read copies
+    // of a stream that would share its queue (18+ streams with the io_uring copy streams; 8 queues by default)
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
     std::string e;
     if (!m->f.open(path, e)) throw std::runtime_error(e);
     GgufFile &f = m->f;
