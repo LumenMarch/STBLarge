@@ -55,6 +55,10 @@
 // otherwise overlap, so it is for measurement runs only. STBL_TIMING=2 records a CUDA event at each
 // section boundary instead (no syncs) and adds the GPU-timeline time between them, per forward; time the
 // GPU spends waiting for the host (expert reads, routing) lands in the section the GPU has reached.
+// STBL_GRAPH=1 replays the fixed-shape stretches of each layer (up to the per-position attention loop, and from there
+// to the router scores and the shared expert) as CUDA graphs, captured once per layer, position count and buffer
+// parity; the RoPE rows of those stretches come from the forward's first position on the device (d_pos). Not with
+// STBL_TIMING, STBL_DUMP_ATTN or STBL_EARLY.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -295,6 +299,11 @@ struct stbl_model {
     bool early_on = false;  // STBL_EARLY=1 (off by default: the per-kernel gaps are on the GPU side, early1 -1.2%)
     bool etrace = false;   // STBL_EARLY_TRACE: host progress of the layer halves on stderr
     float *b_in = nullptr, *b_out = nullptr;  // the back half's hc_post buffers
+    // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
+    bool graphs = false, graph_now = false, capturing = false;
+    CUdeviceptr d_pos = 0;
+    float *pre_mix0 = nullptr, *h0 = nullptr;
+    std::unordered_map<uint64_t, cudaGraphExec_t> gexec;
     Predictor pr[3];  // by ahead
     float *pr_one = nullptr, *pr_xs = nullptr, *pr_h = nullptr;
     std::vector<int> free_slots;
@@ -1049,8 +1058,7 @@ std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
 void moe_front(stbl_model *m, int il, const float *x, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    const int E = c.experts, K = c.topk;
-    if (il == 0) m->or_base = m->or_next, m->or_next += (size_t)c.layers * n * K;
+    const int E = c.experts;
     mark(m, T_ROUTER);
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
@@ -1073,7 +1081,8 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
     if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
     if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
-    CK(cudaEventRecord(m->route_ev[il & 1], m->st));
+    CK(m->capturing ? cudaEventRecordWithFlags(m->route_ev[il & 1], m->st, cudaEventRecordExternal)
+                    : cudaEventRecord(m->route_ev[il & 1], m->st));
     mark(m, T_SHARED);
     gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
     gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
@@ -1387,35 +1396,52 @@ void wo_a_gemv(stbl_model *m, const Layer &l, int n) {
     else stbl_gemv_bf16_n(m->low, l.wo_a.w, m->o, qd, c.o_groups * c.o_rank, (int)qd / c.o_groups, 1, c.o_rank, n, m->st);
 }
 
-void attention(stbl_model *m, int il, const float *x, float *out, int n) {
+// RoPE of the forward's positions pos .. pos + n - 1 (in a graph forward the first one is read from d_pos).
+void rope_pos(stbl_model *m, int ratio, float *x, size_t xs, int n, int heads, int width, int inverse) {
+    const float *t = ratio ? m->rope_comp : m->rope_plain;
+    if (m->graph_now) stbl_rope_n_at(x, xs, t, (const int *)m->d_pos, n, heads, width, m->c.rope, inverse, m->st);
+    else stbl_rope_n(x, xs, t + (size_t)m->pos * m->c.rope, n, heads, width, m->c.rope, inverse, m->st);
+}
+
+// part 0: the products before the per-position loop (fixed shape), 1: the loop, 2: the output products (fixed shape).
+void attention(stbl_model *m, int il, const float *x, float *out, int n, int part) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     const int ratio = c.ratio[il];
     const size_t qd = (size_t)c.heads * c.head_dim;
-    auto cs = [&](int j) { return (ratio ? m->rope_comp : m->rope_plain) + (size_t)(m->pos + j) * c.rope; };
-    gemv_n(m, l.wq_a, m->t0, x, n, true);
-    stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
-    gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);  // before wq_b, which requantizes m->xq
-    stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
-    stbl_rope_n(m->kvs, c.head_dim, cs(0), n, 1, c.head_dim, c.rope, 0, m->st);
-    stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
-    gemv_n(m, l.wq_b, m->q, m->qr, n, true);
-    stbl_rope_n(m->q, qd, cs(0), n, c.heads, c.head_dim, c.rope, 0, m->st);
-    const float *comp_kv = nullptr;
-    if (ratio) {
-        comp_kv = m->L[owner_of(c, il)].comp_kv;
-        if (l.kv_source) {
-            gemv_n(m, l.comp_wkv, m->compk, x, n, ratio == 1);
-            if (ratio > 1) gemv_n(m, l.comp_gate, m->compg, x, n, false);
+    if (part == 0) {
+        gemv_n(m, l.wq_a, m->t0, x, n, true);
+        stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
+        gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);  // before wq_b, which requantizes m->xq
+        stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
+        rope_pos(m, ratio, m->kvs, c.head_dim, n, 1, c.head_dim, 0);
+        stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
+        gemv_n(m, l.wq_b, m->q, m->qr, n, true);
+        rope_pos(m, ratio, m->q, qd, n, c.heads, c.head_dim, 0);
+        if (ratio) {
+            if (l.kv_source) {
+                gemv_n(m, l.comp_wkv, m->compk, x, n, ratio == 1);
+                if (ratio > 1) gemv_n(m, l.comp_gate, m->compg, x, n, false);
+            }
+            if (l.index_source) {
+                gemv_n(m, l.idx_wq_b, m->idx_q, m->qr, n, true);
+                rope_pos(m, ratio, m->idx_q, (size_t)c.ih * c.idim, n, c.ih, c.idim, 0);
+                stbl_act_quant_fp4(m->idx_q, n * c.ih * c.idim, 32, 0, m->st);
+                gemv_n(m, l.idx_proj, m->idx_w, x, n, true);
+                stbl_scale_bf16(m->idx_w, (float)(1.0 / sqrt((double)c.idim) * (1.0 / sqrt((double)c.ih))), n * c.ih, m->st);
+            }
         }
-        if (l.index_source) {
-            gemv_n(m, l.idx_wq_b, m->idx_q, m->qr, n, true);
-            stbl_rope_n(m->idx_q, (size_t)c.ih * c.idim, cs(0), n, c.ih, c.idim, c.rope, 0, m->st);
-            stbl_act_quant_fp4(m->idx_q, n * c.ih * c.idim, 32, 0, m->st);
-            gemv_n(m, l.idx_proj, m->idx_w, x, n, true);
-            stbl_scale_bf16(m->idx_w, (float)(1.0 / sqrt((double)c.idim) * (1.0 / sqrt((double)c.ih))), n * c.ih, m->st);
-        }
+        return;
     }
+    if (part == 2) {
+        mark(m, T_ATTN);
+        rope_pos(m, ratio, m->o, qd, n, c.heads, c.head_dim, 1);
+        stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
+        wo_a_gemv(m, l, n);
+        gemv_n(m, l.wo_b, out, m->low, n, true);
+        return;
+    }
+    const float *comp_kv = ratio ? m->L[owner_of(c, il)].comp_kv : nullptr;
     mark(m, T_ATTN_POS);
     for (int j = 0; j < n; j++) {
         const int pos = m->pos + j;
@@ -1470,11 +1496,6 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
                          aidx, nwin + npick, l.sinks, c.heads, c.head_dim, (float)(1.0 / sqrt((double)c.head_dim)),
                          m->st);
     }
-    mark(m, T_ATTN);
-    stbl_rope_n(m->o, qd, cs(0), n, c.heads, c.head_dim, c.rope, 1, m->st);
-    stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
-    wo_a_gemv(m, l, n);
-    gemv_n(m, l.wo_b, out, m->low, n, true);
 }
 
 // With the embedding table on SSD, reads the rows of tokens[0..n) into embed[0..n), so that token j is row j there
@@ -1994,37 +2015,73 @@ void load_dspark(stbl_model *m, uint64_t slot) {
 
 // The front half of a layer, up to the router scores and the shared expert; it leaves h / pre_mix as the next
 // layer reads them (the back half's hc_post writes the buffer that becomes h).
+// STBL_GRAPH: queues f's work on m->st as a CUDA graph, captured from f on the second call with this key (the first
+// runs f plainly, so its kernels are loaded before any capture; f may only queue work on m->st). Plain forwards run f.
+template <class F>
+void graph_part(stbl_model *m, uint64_t key, F &&f) {
+    if (!m->graph_now) return f();
+    auto it = m->gexec.find(key);
+    if (it == m->gexec.end()) {
+        m->gexec.emplace(key, nullptr);
+        return f();
+    }
+    if (!it->second) {
+        cudaGraph_t g;
+        cudaGraphExec_t e;
+        CK(cudaStreamBeginCapture(m->st, cudaStreamCaptureModeThreadLocal));
+        m->capturing = true;
+        f();
+        m->capturing = false;
+        CK(cudaStreamEndCapture(m->st, &g));
+        CK(cudaGraphInstantiate(&e, g, 0));
+        CK(cudaGraphDestroy(g));
+        it->second = e;
+    }
+    CK(cudaGraphLaunch(it->second, m->st));
+}
+
+// A layer's stretch `part` for n positions under the current buffer assignment (pre_mix / pre_ffn alternate).
+uint64_t gkey(const stbl_model *m, int il, int n, int part) {
+    return (((uint64_t)il * 16 + n) * 2 + part) * 4 + (m->pre_mix == m->pre_mix0) * 2 + (m->h == m->h0);
+}
+
 void block_front(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
-                    c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-    stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
-    if (m->dump_attn) {
-        const int hdr[3] = {il, n, m->pos};
-        fwrite(hdr, 4, 3, m->dump_attn);
-        const std::vector<float> th = to_host(m, m->t0, n * c.dim);
-        std::vector<uint16_t> tb(th.size());
-        for (size_t i = 0; i < th.size(); i++) {
-            uint32_t u;
-            memcpy(&u, &th[i], 4);
-            tb[i] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    graph_part(m, gkey(m, il, n, 0), [&] {
+        stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
+                        c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+        stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+        if (m->dump_attn) {
+            const int hdr[3] = {il, n, m->pos};
+            fwrite(hdr, 4, 3, m->dump_attn);
+            const std::vector<float> th = to_host(m, m->t0, n * c.dim);
+            std::vector<uint16_t> tb(th.size());
+            for (size_t i = 0; i < th.size(); i++) {
+                uint32_t u;
+                memcpy(&u, &th[i], 4);
+                tb[i] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+            }
+            fwrite(tb.data(), 2, tb.size(), m->dump_attn);
         }
-        fwrite(tb.data(), 2, tb.size(), m->dump_attn);
-    }
-    stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
-    mark(m, T_ATTN);
-    attention(m, il, m->xn, m->sub, n);
-    mark(m, T_HC);
-    stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
-    std::swap(m->h, m->res);
-    stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->h, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
-                    c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-    stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
-    moe_front(m, il, m->xn, n);
-    m->b_in = m->h, m->b_out = m->res;
-    std::swap(m->h, m->res);
+        stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
+        mark(m, T_ATTN);
+        attention(m, il, m->xn, m->sub, n, 0);
+    });
+    attention(m, il, m->xn, m->sub, n, 1);
+    if (il == 0) m->or_base = m->or_next, m->or_next += (size_t)c.layers * n * c.topk;
+    // the new stream goes into res (the back half's input), the back half's output into h
+    graph_part(m, gkey(m, il, n, 1), [&] {
+        attention(m, il, m->xn, m->sub, n, 2);
+        mark(m, T_HC);
+        stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);
+        stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
+                        c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+        stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
+        stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
+        moe_front(m, il, m->xn, n);
+    });
+    m->b_in = m->res, m->b_out = m->h;
     std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
 }
 
@@ -2062,6 +2119,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     // routing and reads; the flag keeps the GPU order of the plain sequence.
     const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !(c.cand_layer >= 0 && m->pos + n > (int64_t)c.cand_blocks * c.cand_block);
     cudaStream_t main = m->st, front = early ? m->s2 : m->st;
+    m->graph_now = m->graphs && !early && !m->timing && !m->dump_attn;
+    if (m->graph_now) CU(cuStreamWriteValue32((CUstream)m->st, m->d_pos, (uint32_t)m->pos, CU_STREAM_WRITE_VALUE_DEFAULT));
     if (early) {
         CK(cudaEventRecord(m->front_ev[1], main));
         CK(cudaStreamWaitEvent(front, m->front_ev[1]));
@@ -2096,6 +2155,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         }
     }
     m->tick += c.layers;
+    m->graph_now = false;
     mark(m, T_HEAD);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
@@ -2362,6 +2422,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CU(cuMemAlloc(&m->flag, 4));
     CU(cuMemsetD32(m->flag, 0, 1));
     if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
+    if (const char *gr = getenv("STBL_GRAPH"); gr && gr[0]) m->graphs = atoi(gr) != 0;
+    CU(cuMemAlloc(&m->d_pos, 4));
+    m->pre_mix0 = m->pre_mix, m->h0 = m->h;
     if (const char *et = getenv("STBL_EARLY_TRACE"); et && et[0]) m->etrace = atoi(et) != 0;
     CUmoduleLoadingMode lm;
     CU(cuModuleGetLoadingMode(&lm));
@@ -2528,7 +2591,8 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
         // m->st does not wait for, and may return before a pageable source reaches the device
         if (stage >= 3) {
             CK(cudaMemcpyAsync(m->xn, h_in, (size_t)c.dim * 4, cudaMemcpyHostToDevice, m->st));
-            if (stage == 3) attention(m, il, m->xn, m->sub, 1);
+            if (stage == 3)
+                for (int part = 0; part < 3; part++) attention(m, il, m->xn, m->sub, 1, part);
             else moe_front(m, il, m->xn, 1), moe(m, il, m->xn, m->sub, 1);
             CK(cudaStreamSynchronize(m->st));
             CK(cudaMemcpy(h_out, m->sub, (size_t)c.dim * 4, cudaMemcpyDeviceToHost));

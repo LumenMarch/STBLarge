@@ -526,12 +526,14 @@ __global__ void k_rms_norm(float *out, const float *x, const float *weight, int 
 
 // Rotary embedding on the last `rope` dims of each of `heads` rows of width `width`: adjacent pairs
 // are complex numbers multiplied by (cos, sin) (conjugated when inverse); result rounded to bf16.
-// Position blockIdx.y: x + y * xstride, cos_sin + y * rope (consecutive positions).
-__global__ void k_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, size_t xstride) {
+// Position blockIdx.y: x + y * xstride, cos_sin + y * rope (consecutive positions); with pos0, cos_sin is the table and
+// the first position is read from *pos0 (so a CUDA graph can replay the launch at later positions).
+__global__ void k_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, size_t xstride,
+                       const int *pos0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;  // pair index
     const int pairs = rope / 2;
     if (i >= heads * pairs) return;
-    x += blockIdx.y * xstride, cos_sin += (size_t)blockIdx.y * rope;
+    x += blockIdx.y * xstride, cos_sin += ((pos0 ? (size_t)*pos0 : 0) + blockIdx.y) * rope;
     const int h = i / pairs, p = i % pairs;
     float *v = x + (size_t)h * width + (width - rope) + 2 * p;
     const float c = cos_sin[2 * p], s = inverse ? -cos_sin[2 * p + 1] : cos_sin[2 * p + 1];
@@ -1077,11 +1079,15 @@ void stbl_rms_norm(float *out, const float *x, const float *weight, int rows, in
     k_rms_norm<<<rows, 256, 0, st>>>(out, x, weight, dim, eps);
 }
 void stbl_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, cudaStream_t st) {
-    k_rope<<<GRID(heads * rope / 2, 256), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse, 0);
+    k_rope<<<GRID(heads * rope / 2, 256), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse, 0, nullptr);
 }
 void stbl_rope_n(float *x, size_t xstride, const float *cos_sin, int n, int heads, int width, int rope, int inverse,
                  cudaStream_t st) {
-    k_rope<<<dim3(GRID(heads * rope / 2, 256), n), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse, xstride);
+    k_rope<<<dim3(GRID(heads * rope / 2, 256), n), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse, xstride, nullptr);
+}
+void stbl_rope_n_at(float *x, size_t xstride, const float *table, const int *pos0, int n, int heads, int width, int rope,
+                    int inverse, cudaStream_t st) {
+    k_rope<<<dim3(GRID(heads * rope / 2, 256), n), 256, 0, st>>>(x, table, heads, width, rope, inverse, xstride, pos0);
 }
 // n_pos <= 8 positions, each [hc][dim] in x, [hc] / [hc][hc] in pre, post, comb (bit for bit as one at a time).
 void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,

@@ -40,6 +40,9 @@ void stbl_rope(float *x, const float *cos_sin, int heads, int width, int rope, i
 // n consecutive positions: x + j * xstride with cos_sin + j * rope.
 void stbl_rope_n(float *x, size_t xstride, const float *cos_sin, int n, int heads, int width, int rope, int inverse,
                  cudaStream_t st);
+// as stbl_rope_n with cos_sin = table + *pos0 * rope, *pos0 read on the device.
+void stbl_rope_n_at(float *x, size_t xstride, const float *table, const int *pos0, int n, int heads, int width, int rope,
+                    int inverse, cudaStream_t st);
 void stbl_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                    const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, cudaStream_t st);
 void stbl_hc_pre(float *out, const float *x, const float *pre, int hc, int dim, cudaStream_t st);
