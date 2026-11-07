@@ -2,7 +2,8 @@
 // few consecutive positions at a time (bit for bit the same), on the official safetensors checkpoint directory (the
 // config and Engram layout from tools/stbl_meta.py's file, STBL_META). Routed experts stay on SSD and are read into a
 // GPU LRU cache (repacked on the GPU into 17-byte MXFP4 blocks); Engram rows are read from the files on lookup;
-// everything else is resident on the GPU.
+// the token embedding rows are read from the file when a token is embedded (STBL_EMBED_RESIDENT=1 keeps the table on
+// the GPU instead, 1.2 GiB less for the expert cache); everything else is resident on the GPU.
 // STBL_DUMP=FILE appends the residual stream (hc x dim fp32) after every layer of every token;
 // STBL_DUMP_ROUTES=FILE appends the routed expert ids (int32, top-k order) of every layer.
 // STBL_DUMP_MOE=FILE appends, for every MoE layer of every forward: int32 layer, positions n, first
@@ -217,7 +218,10 @@ struct stbl_model {
     GgufFile meta;  // config and Engram layout (tools/stbl_meta.py)
     Cfg c;
     std::vector<Layer> L;
-    void *embed = nullptr, *head = nullptr;
+    void *embed = nullptr, *head = nullptr;  // embed: the table, or with emb_fd >= 0 the rows of this forward [kMaxPos][dim]
+    int emb_fd = -1;                          // the table's shard (buffered); emb_off its data, emb_stage pinned rows
+    uint64_t emb_off = 0;
+    uint8_t *emb_stage = nullptr;
     float *out_norm = nullptr;
     cudaStream_t st = nullptr;
     int ctx = 0, pos = 0;
@@ -1462,6 +1466,18 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
     gemv_n(m, l.wo_b, out, m->low, n, true);
 }
 
+// With the embedding table on SSD, reads the rows of tokens[0..n) into embed[0..n), so that token j is row j there
+// (the same kernel then reads the same bytes).
+void embed_rows(stbl_model *m, const int *tokens, int n) {
+    if (m->emb_fd < 0) return;
+    const size_t row = (size_t)m->c.dim * 2;
+    for (int j = 0; j < n; j++)
+        if (pread(m->emb_fd, m->emb_stage + j * row, row, (off_t)(m->emb_off + (uint64_t)tokens[j] * row)) != (ssize_t)row)
+            throw std::runtime_error("embedding row read failed");
+    // the stage is rewritten only by the next forward or draft, after this one's final sync
+    CK(cudaMemcpyAsync(m->embed, m->emb_stage, n * row, cudaMemcpyHostToDevice, m->st));
+}
+
 // ---- Engram ----------------------------------------------------------------------------------------
 
 // Table rows of engram layer li for history position p.
@@ -1719,8 +1735,11 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     const int i = m->pos - 1, n = kDsBlock;
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
+    int toks[kDsBlock];
+    for (int j = 0; j < n; j++) toks[j] = j == 0 ? token : kDsNoise;
+    embed_rows(m, toks, n);
     for (int j = 0; j < n; j++) {
-        stbl_embed(m->h + j * H, m->embed, j == 0 ? token : kDsNoise, c.dim, c.hc, m->st);
+        stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : toks[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
     for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i);
@@ -1976,8 +1995,9 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     if (!m->eng_layers.empty()) m->eng_read = std::async(std::launch::async, read_engram, m, n);
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
+    embed_rows(m, tokens, n);
     for (int j = 0; j < n; j++) {
-        stbl_embed(m->h + j * H, m->embed, tokens[j], c.dim, c.hc, m->st);
+        stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
     // Early fronts (not with timing, dumps or the host candidate path, which sync the stream): layer il + 1's
@@ -2128,7 +2148,16 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->eng_ngram = (int)(m->mult.size() / m->eng_layers.size());
     m->eng_heads = (int)(m->primes.size() / m->eng_layers.size() / (m->eng_ngram - 1));
 
-    m->embed = upload(f, need(f, "token_embd.weight"));
+    const StTensor &emb = need(f, "token_embd.weight");
+    if (emb.type != QT_BF16 || emb.dims[0] != (uint64_t)c.dim) throw std::runtime_error("unexpected token embedding");
+    const char *er = getenv("STBL_EMBED_RESIDENT");  // set and not 0: the whole table on the GPU
+    if (er && er[0] && strcmp(er, "0")) {
+        m->embed = upload(f, emb);
+    } else {
+        m->emb_fd = f.fd[emb.shard], m->emb_off = emb.offset;
+        CK(cudaMalloc(&m->embed, (size_t)kMaxPos * c.dim * 2));
+        CK(cudaMallocHost(&m->emb_stage, (size_t)kMaxPos * c.dim * 2));
+    }
     m->head = upload(f, need(f, "output.weight"));
     m->out_norm = upload_f32(f, "output_norm.weight");
     m->L.resize(c.layers);
