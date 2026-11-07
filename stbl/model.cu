@@ -55,10 +55,10 @@
 // otherwise overlap, so it is for measurement runs only. STBL_TIMING=2 records a CUDA event at each
 // section boundary instead (no syncs) and adds the GPU-timeline time between them, per forward; time the
 // GPU spends waiting for the host (expert reads, routing) lands in the section the GPU has reached.
-// STBL_GRAPH=1 replays the fixed-shape stretches of each layer (up to the per-position attention loop, and from there
-// to the router scores and the shared expert) as CUDA graphs, captured once per layer, position count and buffer
-// parity; the RoPE rows of those stretches come from the forward's first position on the device (d_pos). Not with
-// STBL_TIMING, STBL_DUMP_ATTN or STBL_EARLY.
+// STBL_GRAPH=1 (default; 0: plain launches) replays the fixed-shape stretches of each layer (up to the per-position
+// attention loop, and from there to the router scores and the shared expert) as CUDA graphs, captured once per layer,
+// position count and buffer parity; the RoPE rows of those stretches come from the forward's first position on the
+// device (d_pos). Not with STBL_TIMING, STBL_DUMP_ATTN or STBL_EARLY.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -300,7 +300,7 @@ struct stbl_model {
     bool etrace = false;   // STBL_EARLY_TRACE: host progress of the layer halves on stderr
     float *b_in = nullptr, *b_out = nullptr;  // the back half's hc_post buffers
     // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
-    bool graphs = false, graph_now = false, capturing = false;
+    bool graphs = true, graph_now = false, capturing = false;
     CUdeviceptr d_pos = 0;
     float *pre_mix0 = nullptr, *h0 = nullptr;
     std::unordered_map<uint64_t, cudaGraphExec_t> gexec;
