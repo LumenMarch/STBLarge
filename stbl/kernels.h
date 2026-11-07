@@ -58,6 +58,8 @@ void stbl_swiglu(float *out, const float *g, const float *u, float weight, float
 void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *weights, int count, float limit, int n,
                        cudaStream_t st);
 void stbl_axpy(float *y, const float *x, float a, int n, cudaStream_t st);
+// FP8 copy (e4m3 [rows][k], e8m0 scale per 32 x 32 tile) of a BF16 matrix; rows, k multiples of 32.
+void stbl_quant_fp8_tiles(void *q, void *scale, const void *w, int rows, int k, cudaStream_t st);
 // out[j] = bf16(sum of eo[j][0..K) in order, plus shared[j]), j < n; each [dim].
 void stbl_moe_sum(float *out, const float *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
 void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st);

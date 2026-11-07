@@ -290,6 +290,7 @@ struct stbl_model {
     float *ds_main_norm = nullptr, *ds_norm = nullptr, *mh = nullptr, *ds_mx = nullptr, *ds_emb = nullptr, *ds_bias = nullptr;
     void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
     float *ds_embs = nullptr, *ds_pv = nullptr;  // markov embeddings of the drafts; argmax scratch
+    uint8_t *ds_head8 = nullptr, *ds_head8_s = nullptr;  // STBL_DS_HEAD8: FP8 copy of the output head for the drafts
     int *ds_ids = nullptr, *ds_pi = nullptr;
     bool draft_alt = false;
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
@@ -1532,7 +1533,12 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
-    stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+    if (m->ds_head8) {  // STBL_DS_HEAD8: drafts only steer the verification, so an FP8 head reading half the bytes will do
+        stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
+        stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, c.vocab, c.dim, 0, n, m->st);
+    } else {
+        stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+    }
     const std::vector<float> xk = to_host(m, m->t0, n * c.dim);  // also completes the blocks and the output head
     trace_ev(m, 'h', 0, 0);
     if (m->dsguess > 0 || m->costlog) {  // STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams
@@ -1684,6 +1690,12 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
     m->ds_embs = dalloc((size_t)kDsBlock * 256), m->ds_pv = dalloc(256);
     CK(cudaMalloc(&m->ds_ids, kMaxPos * sizeof(int)));
     CK(cudaMalloc(&m->ds_pi, 256 * sizeof(int)));
+    if (const char *h8 = getenv("STBL_DS_HEAD8"); h8 && h8[0] && atoi(h8)) {  // the draft's output head in FP8
+        CK(cudaMalloc(&m->ds_head8, (size_t)c.vocab * c.dim));
+        CK(cudaMalloc(&m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
+        stbl_quant_fp8_tiles(m->ds_head8, m->ds_head8_s, m->head, c.vocab, c.dim, m->st);
+        CK(cudaStreamSynchronize(m->st));
+    }
     m->ds = true;
 }
 
