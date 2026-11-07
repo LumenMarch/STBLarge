@@ -69,13 +69,15 @@ def main():
         nxt = ev[i1][0] if i1 < len(ev) else seg[-1][1]
         wall = (nxt - seg[0][0]) / 1e6
         last, busy, small, large, nk, nshort, tshort, other = seg[0][0], 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0
-        late, call, prev = 0.0, 0.0, None
+        late, call, prev, seen = 0.0, 0.0, None, set()
         for s, e, st, name in seg:
             if st != main_st:
                 other += (e - s) / 1e6
                 continue
-            c = api.get(corr.get((s, e, st), -1))
-            if c:
+            q = corr.get((s, e, st), -1)
+            c = api.get(q)
+            if c and q not in seen:  # a graph's kernels share their launch's correlation
+                seen.add(q)
                 call += (c[1] - c[0]) / 1e6
             if s > last:
                 g = (s - last) / 1e6
