@@ -1,6 +1,8 @@
 // STBLarge DeepSeek-V4.1 decode engine: the official inference/model.py forward, for one position or a
-// few consecutive positions at a time (bit for bit the same), on the lossless STBLarge GGUF. Routed experts stay on SSD and are read into a GPU LRU cache;
-// Engram rows are read from the file on lookup; everything else is resident on the GPU.
+// few consecutive positions at a time (bit for bit the same), on the official safetensors checkpoint directory (the
+// config and Engram layout from tools/stbl_meta.py's file, STBL_META). Routed experts stay on SSD and are read into a
+// GPU LRU cache (repacked on the GPU into 17-byte MXFP4 blocks); Engram rows are read from the files on lookup;
+// everything else is resident on the GPU.
 // STBL_DUMP=FILE appends the residual stream (hc x dim fp32) after every layer of every token;
 // STBL_DUMP_ROUTES=FILE appends the routed expert ids (int32, top-k order) of every layer.
 // STBL_DUMP_MOE=FILE appends, for every MoE layer of every forward: int32 layer, positions n, first
@@ -80,6 +82,7 @@
 
 #include "gguf.h"
 #include "kernels.h"
+#include "safetensors.h"
 #include "stbl.h"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
@@ -101,21 +104,26 @@ struct Linear {  // FP8 weight with E8M0 32x32 block scales, BF16 or F32
 };
 
 struct Layer {
-    void *wo_a8 = nullptr, *wo_a8s = nullptr;  // wo_a as exact FP8 (STBL_WOA8, default on); its BF16 copy is freed
+    void *wo_a8 = nullptr, *wo_a8s = nullptr;  // wo_a in its checkpoint FP8 (STBL_WOA8, default on; 0: wo_a in BF16)
     float *hc_fn[2], *hc_scale[2], *hc_base[2], *norm[2];  // [0] attention, [1] ffn
     float *sinks, *q_norm, *kv_norm;
     Linear wq_a, wq_b, wkv, wo_a, wo_b;
     Linear comp_wkv, comp_gate, idx_wk, idx_wq_b, idx_proj;
     float *comp_norm = nullptr, *idx_k_norm = nullptr;
     float *gate_w, *gate_b;
-    void *gate16 = nullptr;  // the router in BF16 (its checkpoint dtype) when exact; gate_w is then freed
+    void *gate16 = nullptr;  // the router in BF16 (its checkpoint dtype); gate_w stays null
     std::vector<float> bias_h;  // gate_b on the host
     Linear sh_w1, sh_w2, sh_w3;
-    const uint8_t *exp_w[3];
-    uint64_t exp_bytes[3];
+    struct ExpSrc {
+        int shard;
+        uint64_t w, s;  // file offsets of the packed FP4 codes and of their E8M0 scales
+    };
+    std::vector<ExpSrc> exp_src[3];  // per routed expert: gate (w1), up (w3), down (w2)
+    uint64_t exp_bytes[3];           // in the cache slot: 17 bytes per 32 values
     Linear eng_kv;
     float *eng_q = nullptr, *eng_k = nullptr;
-    uint64_t eng_rows_off = 0;
+    uint64_t eng_rows_off = 0, eng_scale_off = 0;  // the table's E4M3 rows (256 bytes) and E8M0 scales (8 bytes)
+    int eng_fd[2] = {-1, -1};
     int engram = -1;
     bool kv_source = false, index_source = false;
     float *win_kv;                                          // [window][head_dim]
@@ -127,9 +135,11 @@ constexpr int kMaxPos = 8;  // positions per forward
 
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
 
+// bytes of packed FP4 codes at off and their bytes / 16 scales at soff (file fd), repacked into bytes / 16 * 17 at dst
 struct Piece {
     uint8_t *dst;
-    uint64_t off, bytes;
+    int fd;
+    uint64_t off, bytes, soff;
 };
 
 // STBL_PREFETCH: a background read of a guessed expert into its cache slot. Its pieces are spread over
@@ -151,7 +161,8 @@ struct UrReq {
     bool bg = false;
 };
 
-// STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying).
+// STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying); a piece is
+// two reads (codes, scales), then the repacking into the slot.
 struct Uring {
     int fd = -1;
     unsigned *sq_tail = nullptr, *sq_mask = nullptr, *sq_arr = nullptr, *cq_head = nullptr, *cq_tail = nullptr,
@@ -163,9 +174,10 @@ struct Uring {
         uint8_t *stage = nullptr;
         cudaStream_t st = nullptr;
         cudaEvent_t ev = nullptr;
-        int state = 0;
-        uint64_t need = 0;
-        const uint8_t *src = nullptr;
+        int state = 0, reads = 0;  // reads still in flight
+        bool bad = false;
+        uint64_t need[2] = {};
+        const uint8_t *src[2] = {};
         UrReq rq;
     };
     std::vector<Buf> b;
@@ -199,7 +211,8 @@ struct Predictor {
 }  // namespace
 
 struct stbl_model {
-    GgufFile f;
+    StDir f;        // the checkpoint's shards
+    GgufFile meta;  // config and Engram layout (tools/stbl_meta.py)
     Cfg c;
     std::vector<Layer> L;
     void *embed = nullptr, *head = nullptr;
@@ -224,8 +237,10 @@ struct stbl_model {
     float *router, *moe_xq, *moe_g, *moe_u, *moe_mid, *moe_out, *moe_eo, *eng_vals, *eng_kv, *logits;
     int *attn_idx;
     ExpertCache ec;
-    // expert readers: one pinned stage and copy stream each; dfd is the O_DIRECT descriptor (-1: buffered)
-    int dfd = -1;
+    // expert readers: one pinned stage and copy stream each; rfd: the shards' O_DIRECT descriptors when direct,
+    // else f.fd (buffered)
+    std::vector<int> rfd;
+    bool direct = false;
     std::vector<uint8_t *> rstage;
     std::vector<cudaStream_t> rstream;
     // per position: the latest index source layer's picks ([kMaxPos][index_topk] on the device) and their count
@@ -293,10 +308,9 @@ struct stbl_model {
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;
     size_t undo_cap = 0, undo_used = 0;
-    // DSpark draft head (STBL_DSPARK): layers, resident experts [3][128][slot], main_x inputs mh
+    // DSpark draft head (STBL_DSPARK, the checkpoint's mtp.*): layers, resident experts [3][128][slot], main_x inputs mh
     // [kMaxPos][3 targets][dim] of the last forward, draft windows filled through ds_pos
     bool ds = false;
-    GgufFile df;
     std::vector<Layer> D;
     uint8_t *ds_exp = nullptr;
     Linear ds_proj;
@@ -337,36 +351,87 @@ struct stbl_model {
 
 namespace {
 
-const GgufTensor &need(const GgufFile &f, const std::string &name) {
-    const GgufTensor *t = f.tensor(name);
-    if (!t) throw std::runtime_error("missing tensor " + name);
+// The checkpoint name of an engine tensor. The engine names them as the converted GGUF did (tools/convert_official.py):
+// blk.L.<name> is layers.L.<checkpoint name>, mtp.S.<name> (draft head stage S) keeps its prefix, dspark.* are in mtp.0 / mtp.2.
+std::string official(const std::string &n) {
+    static const std::map<std::string, std::string> top = {
+        {"token_embd.weight", "embed.weight"}, {"output_norm.weight", "norm.weight"}, {"output.weight", "head.weight"},
+        {"dspark.main_proj.weight", "mtp.0.main_proj.weight"}, {"dspark.main_proj.scale", "mtp.0.main_proj.scale"},
+        {"dspark.main_norm.weight", "mtp.0.main_norm.weight"}, {"dspark.norm.weight", "mtp.2.norm.weight"},
+        {"dspark.markov_embd.weight", "mtp.2.markov_head.embed.weight"},
+        {"dspark.markov_head.weight", "mtp.2.markov_head.head.weight"},
+        {"dspark.confidence.weight", "mtp.2.confidence_head.proj.weight"}};
+    static const std::map<std::string, std::string> full = {  // no .weight suffix in the checkpoint
+        {"hc_attn_fn.weight", "hc_attn_fn"}, {"hc_attn_base.weight", "hc_attn_base"}, {"hc_attn_scale.weight", "hc_attn_scale"},
+        {"hc_ffn_fn.weight", "hc_ffn_fn"}, {"hc_ffn_base.weight", "hc_ffn_base"}, {"hc_ffn_scale.weight", "hc_ffn_scale"},
+        {"attn_sinks.weight", "attn.attn_sink"}, {"engram_q_norm.weight", "engram.q_weight"},
+        {"engram_k_norm.weight", "engram.k_weight"}};
+    static const std::map<std::string, std::string> stem = {  // the .weight / .scale / .bias suffix carries over
+        {"attn_q_a", "attn.wq_a"}, {"attn_q_b", "attn.wq_b"}, {"attn_kv", "attn.wkv"}, {"attn_output_a", "attn.wo_a"},
+        {"attn_output_b", "attn.wo_b"}, {"attn_q_a_norm", "attn.q_norm"}, {"attn_kv_a_norm", "attn.kv_norm"},
+        {"attn_compressor_kv", "attn.compressor.wkv"}, {"attn_compressor_norm", "attn.compressor.norm"},
+        {"attn_compressor_gate", "attn.compressor.wgate"}, {"indexer.attn_k", "attn.indexer.wk"},
+        {"indexer.k_norm", "attn.indexer.k_norm"}, {"indexer.attn_q_b", "attn.indexer.wq_b"},
+        {"indexer.proj", "attn.indexer.weights_proj"}, {"ffn_gate_inp", "ffn.gate"}, {"exp_probs_b", "ffn.gate"},
+        {"ffn_gate_shexp", "ffn.shared_experts.w1"}, {"ffn_up_shexp", "ffn.shared_experts.w3"},
+        {"ffn_down_shexp", "ffn.shared_experts.w2"}, {"engram_kv", "engram.wkv"}, {"engram_embd", "engram.embed"}};
+    if (auto it = top.find(n); it != top.end()) return it->second;
+    const size_t p = n.find('.', n.find('.') + 1);  // the end of blk.L / mtp.S
+    if (p == std::string::npos) return n;
+    std::string pre = n.substr(0, p + 1);
+    const std::string rest = n.substr(p + 1);
+    if (pre.compare(0, 4, "blk.") == 0) pre = "layers." + pre.substr(4);
+    if (auto it = full.find(rest); it != full.end()) return pre + it->second;
+    const size_t dot = rest.rfind('.');
+    if (auto it = stem.find(rest.substr(0, dot)); dot != std::string::npos && it != stem.end())
+        return pre + it->second + rest.substr(dot);
+    return pre + rest;  // attn_norm.weight, ffn_norm.weight
+}
+
+const StTensor &need(const StDir &f, const std::string &name) {
+    const StTensor *t = f.tensor(official(name));
+    if (!t) throw std::runtime_error("missing tensor " + name + " (" + official(name) + ")");
     return *t;
 }
 
-void *upload(const GgufFile &f, const GgufTensor &t) {
+void *upload(const StDir &f, const StTensor &t) {
     void *d;
     CK(cudaMalloc(&d, t.nbytes));
     CK(cudaMemcpy(d, f.data(t), t.nbytes, cudaMemcpyHostToDevice));
     return d;
 }
 
-float *upload_f32(const GgufFile &f, const std::string &name) {
-    const GgufTensor &t = need(f, name);
-    if (t.type != QT_F32) throw std::runtime_error(name + " is not F32");
-    return (float *)upload(f, t);
+// An F32 tensor, or a BF16 one widened to F32 (exact), on the host.
+std::vector<float> host_f32(const StDir &f, const std::string &name) {
+    const StTensor &t = need(f, name);
+    if (t.type == QT_F32) {
+        const float *p = (const float *)f.data(t);
+        return std::vector<float>(p, p + t.nbytes / 4);
+    }
+    if (t.type != QT_BF16) throw std::runtime_error(name + " is not F32 or BF16");
+    const uint16_t *p = (const uint16_t *)f.data(t);
+    std::vector<float> v(t.nbytes / 2);
+    for (size_t i = 0; i < v.size(); i++) {
+        const uint32_t u = (uint32_t)p[i] << 16;
+        memcpy(&v[i], &u, 4);
+    }
+    return v;
 }
 
-// The router weights are BF16 in the checkpoint (F32 in the GGUF): keep them in BF16 when every value is exact,
-// read half the bytes, and get bit for bit the same products (the GEMVs add in the same order).
-void gate_bf16(Layer &l, int rows, int k, cudaStream_t st) {
-    CK(cudaMalloc(&l.gate16, (size_t)rows * k * 2));
-    if (stbl_f32_to_bf16(l.gate16, l.gate_w, (size_t)rows * k, st) != 0) {
-        CK(cudaFree(l.gate16));
-        l.gate16 = nullptr;
-        return;
-    }
-    CK(cudaFree(l.gate_w));
-    l.gate_w = nullptr;
+float *upload_f32(const StDir &f, const std::string &name) {
+    const std::vector<float> v = host_f32(f, name);
+    float *d;
+    CK(cudaMalloc(&d, v.size() * 4));
+    CK(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+    return d;
+}
+
+// The router weights stay in their checkpoint BF16: the BF16 GEMV gives bit for bit the products of their exact F32
+// widening (the GEMVs add in the same order), reading half the bytes.
+void gate_bf16(Layer &l, const StDir &f, const std::string &name, int rows, int k) {
+    const StTensor &t = need(f, name);
+    if (t.type != QT_BF16 || t.nbytes != (uint64_t)rows * k * 2) throw std::runtime_error(name + ": unexpected router");
+    l.gate16 = upload(f, t);
 }
 
 void router_gemv(const Layer &l, float *y, const float *x, int rows, int k, int n, cudaStream_t st) {
@@ -374,27 +439,8 @@ void router_gemv(const Layer &l, float *y, const float *x, int rows, int k, int 
     else stbl_gemv_f32_n(y, l.gate_w, x, rows, k, 0, n, st);
 }
 
-// The checkpoint stores wo_a in FP8 (e4m3, e8m0 per 32 x 32) and the conversion widened it to BF16 exactly;
-// the FP8 copy rebuilt here is used only if it gives back every BF16 value, so the GEMV is bit for bit the same.
-void wo_a_fp8(Layer &l, cudaStream_t st) {
-    if (const char *e = getenv("STBL_WOA8"); e && e[0] && !atoi(e)) return;
-    if (l.wo_a.type != QT_BF16 || l.wo_a.rows % 32 || l.wo_a.k % 32) return;
-    const size_t n = (size_t)l.wo_a.rows * l.wo_a.k;
-    CK(cudaMalloc(&l.wo_a8, n));
-    CK(cudaMalloc(&l.wo_a8s, n / 1024));
-    stbl_quant_fp8_tiles(l.wo_a8, l.wo_a8s, l.wo_a.w, l.wo_a.rows, l.wo_a.k, st);
-    if (stbl_fp8_mismatch(l.wo_a8, l.wo_a8s, l.wo_a.w, l.wo_a.rows, l.wo_a.k, st) != 0) {
-        CK(cudaFree(l.wo_a8));
-        CK(cudaFree(l.wo_a8s));
-        l.wo_a8 = l.wo_a8s = nullptr;
-        return;
-    }
-    CK(cudaFree(l.wo_a.w));
-    l.wo_a.w = nullptr;
-}
-
-Linear load_linear(const GgufFile &f, const std::string &name) {
-    const GgufTensor &t = need(f, name + ".weight");
+Linear load_linear(const StDir &f, const std::string &name) {
+    const StTensor &t = need(f, name + ".weight");
     Linear l;
     l.type = t.type;
     l.k = (int)t.dims[0];
@@ -403,6 +449,38 @@ Linear load_linear(const GgufFile &f, const std::string &name) {
     if (t.type == QT_STBL_E4M3) l.s = upload(f, need(f, name + ".scale"));
     else if (t.type != QT_BF16 && t.type != QT_F32) throw std::runtime_error(name + ": unexpected type");
     return l;
+}
+
+// wo_a is FP8 in the checkpoint (e4m3, e8m0 per 32 x 32) and is used as is (k_gemv_fp8w_n gives bit for bit the BF16
+// GEMV on its exact BF16 values). STBL_WOA8=0 widens it to that BF16 copy instead (every e4m3 * 2^s fits BF16).
+void load_wo_a(Layer &l, const StDir &f, const std::string &name) {
+    l.wo_a = load_linear(f, name);
+    if (l.wo_a.type != QT_STBL_E4M3 || l.wo_a.rows % 32 || l.wo_a.k % 32)
+        throw std::runtime_error(name + ": expected FP8 in 32 x 32 blocks");
+    if (const char *e = getenv("STBL_WOA8"); e && e[0] && !atoi(e)) {
+        const int rows = l.wo_a.rows, k = l.wo_a.k;
+        const uint8_t *q = f.data(need(f, name + ".weight")), *s = f.data(need(f, name + ".scale"));
+        std::vector<uint16_t> b((size_t)rows * k);
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < k; c++) {
+                const uint8_t x = q[(size_t)r * k + c];
+                const int ex = (x >> 3) & 15, man = x & 7;
+                float v = ex ? ldexpf(1.f + man / 8.f, ex - 7) : ldexpf(man / 8.f, -6);
+                v = ldexpf(x & 0x80 ? -v : v, (int)s[(size_t)(r / 32) * (k / 32) + c / 32] - 127);
+                uint32_t u;
+                memcpy(&u, &v, 4);
+                b[(size_t)r * k + c] = (uint16_t)(u >> 16);
+            }
+        CK(cudaFree(l.wo_a.w));
+        CK(cudaFree(l.wo_a.s));
+        CK(cudaMalloc(&l.wo_a.w, b.size() * 2));
+        CK(cudaMemcpy(l.wo_a.w, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
+        l.wo_a.s = nullptr;
+        l.wo_a.type = QT_BF16;
+        return;
+    }
+    l.wo_a8 = l.wo_a.w, l.wo_a8s = l.wo_a.s;
+    l.wo_a.w = l.wo_a.s = nullptr;
 }
 
 float *dalloc(size_t n) {
@@ -489,13 +567,14 @@ void trace_ev(stbl_model *m, char k, int layer, int e) {
     m->tr.push_back({t, k, (int16_t)layer, (int16_t)e});
 }
 
-constexpr uint64_t kPiece = 2 << 20, kAlign = 4096;
+// A piece holds at most kPiece bytes of FP4 codes. A stage holds its codes at 0 and its scales at kScaleAt, each read
+// as the 4 KiB-aligned range around it (O_DIRECT).
+constexpr uint64_t kPiece = 2 << 20, kAlign = 4096, kScaleAt = kPiece + 2 * kAlign, kStage = kScaleAt + kPiece / 16 + 2 * kAlign;
 
-// Reads `bytes` at file offset `off` into `stage` (kPiece + 2 * kAlign bytes); returns where the data starts.
-const uint8_t *read_range(stbl_model *m, uint8_t *stage, uint64_t off, uint64_t bytes) {
-    const int fd = m->dfd >= 0 ? m->dfd : m->f.fd;
-    const uint64_t start = m->dfd >= 0 ? off & ~(kAlign - 1) : off, need = off - start + bytes;
-    const uint64_t len = m->dfd >= 0 ? (need + kAlign - 1) & ~(kAlign - 1) : need;
+// Reads `bytes` at offset `off` of file fd into `stage`; returns where the data starts.
+const uint8_t *read_range(stbl_model *m, uint8_t *stage, int fd, uint64_t off, uint64_t bytes) {
+    const uint64_t start = m->direct ? off & ~(kAlign - 1) : off, need = off - start + bytes;
+    const uint64_t len = m->direct ? (need + kAlign - 1) & ~(kAlign - 1) : need;
     uint64_t got = 0;
     while (got < need) {
         const ssize_t n = pread(fd, stage + got, len - got, (off_t)(start + got));
@@ -503,6 +582,13 @@ const uint8_t *read_range(stbl_model *m, uint8_t *stage, uint64_t off, uint64_t 
         got += (uint64_t)n;
     }
     return stage + (off - start);
+}
+
+// Reads a piece into `stage` and queues its repacking into the cache slot on st; false on a failed read or launch.
+bool land_piece(stbl_model *m, uint8_t *stage, const Piece &pc, cudaStream_t st) {
+    const uint8_t *w = read_range(m, stage, pc.fd, pc.off, pc.bytes);
+    const uint8_t *s = w ? read_range(m, stage + kScaleAt, pc.fd, pc.soff, pc.bytes / 16) : nullptr;
+    return s && stbl_mxfp4_pack(pc.dst, w, s, pc.bytes / 16, st) == 0;
 }
 
 // STBL_URING: demand pieces queued by uring_submit; uring_wait returns once every copy has landed.
@@ -543,9 +629,7 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
     std::atomic<bool> ok{true};
     auto work = [&](int w) {
         for (size_t j; ok && (j = next++) < ps.size();) {
-            const uint8_t *src = read_range(m, m->rstage[w], ps[j].off, ps[j].bytes);
-            if (!src || cudaMemcpyAsync(ps[j].dst, src, ps[j].bytes, cudaMemcpyHostToDevice, m->rstream[w]) != cudaSuccess ||
-                cudaStreamSynchronize(m->rstream[w]) != cudaSuccess)
+            if (!land_piece(m, m->rstage[w], ps[j], m->rstream[w]) || cudaStreamSynchronize(m->rstream[w]) != cudaSuccess)
                 ok = false;
         }
     };
@@ -562,7 +646,7 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
 void prefetch_worker(stbl_model *m) {
     uint8_t *stage = nullptr;
     cudaStream_t st = nullptr;
-    if (cudaMallocHost(&stage, kPiece + 2 * kAlign) != cudaSuccess ||
+    if (cudaMallocHost(&stage, kStage) != cudaSuccess ||
         cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess)
         return;  // queued jobs stay at 0 and are read on demand
     for (;;) {
@@ -578,10 +662,7 @@ void prefetch_worker(stbl_model *m) {
         while (m->demand.load() > 0) std::this_thread::yield();
         int state = 0;
         if (!job->state.compare_exchange_strong(state, 1) && state != 1) continue;  // cancelled, failed or taken
-        const Piece &pc = job->ps[piece];
-        const uint8_t *src = read_range(m, stage, pc.off, pc.bytes);
-        if (!src || cudaMemcpyAsync(pc.dst, src, pc.bytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaStreamSynchronize(st) != cudaSuccess) {
+        if (!land_piece(m, stage, job->ps[piece], st) || cudaStreamSynchronize(st) != cudaSuccess) {
             job->state = 4;
             continue;
         }
@@ -649,7 +730,6 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
 // STBL_URING: the reader thread.
 void uring_loop(stbl_model *m) {
     Uring &u = *m->ur;
-    const int fd = m->dfd >= 0 ? m->dfd : m->f.fd;
     int reading = 0;
     for (;;) {
         bool copying = false;
@@ -668,17 +748,21 @@ void uring_loop(stbl_model *m) {
             Uring::Buf &bf = u.b[i];
             if (bf.state || !uring_next(m, bf.rq)) continue;
             const Piece &pc = bf.rq.pc;
-            const uint64_t start = m->dfd >= 0 ? pc.off & ~(kAlign - 1) : pc.off;
-            bf.need = pc.off - start + pc.bytes;
-            bf.src = bf.stage + (pc.off - start);
-            io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
-            memset(e, 0, sizeof *e);
-            e->opcode = u.fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
-            e->fd = fd, e->off = start, e->addr = (uint64_t)bf.stage;
-            e->len = (unsigned)(m->dfd >= 0 ? (bf.need + kAlign - 1) & ~(kAlign - 1) : bf.need);
-            e->buf_index = (uint16_t)i, e->user_data = (uint64_t)i;
-            u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
-            tail++, queued++, bf.state = 1;
+            for (int r = 0; r < 2; r++) {  // codes, scales
+                const uint64_t off = r ? pc.soff : pc.off, start = m->direct ? off & ~(kAlign - 1) : off;
+                uint8_t *buf = bf.stage + (r ? kScaleAt : 0);
+                bf.need[r] = off - start + (r ? pc.bytes / 16 : pc.bytes);
+                bf.src[r] = buf + (off - start);
+                io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
+                memset(e, 0, sizeof *e);
+                e->opcode = u.fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
+                e->fd = pc.fd, e->off = start, e->addr = (uint64_t)buf;
+                e->len = (unsigned)(m->direct ? (bf.need[r] + kAlign - 1) & ~(kAlign - 1) : bf.need[r]);
+                e->buf_index = (uint16_t)i, e->user_data = (uint64_t)i * 2 + r;
+                u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
+                tail++, queued++;
+            }
+            bf.state = 1, bf.reads = 2, bf.bad = false;
         }
         __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
         reading += (int)queued;
@@ -694,10 +778,11 @@ void uring_loop(stbl_model *m) {
         unsigned head = *u.cq_head, reaped = 0;
         while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
             const io_uring_cqe &c = u.cqes[head & *u.cq_mask];
-            Uring::Buf &bf = u.b[c.user_data];
+            Uring::Buf &bf = u.b[c.user_data / 2];
             head++, reaped++, reading--;
-            if (c.res < 0 || (uint64_t)c.res < bf.need ||
-                cudaMemcpyAsync(bf.rq.pc.dst, bf.src, bf.rq.pc.bytes, cudaMemcpyHostToDevice, bf.st) != cudaSuccess ||
+            if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 2]) bf.bad = true;
+            if (--bf.reads) continue;
+            if (bf.bad || stbl_mxfp4_pack(bf.rq.pc.dst, bf.src[0], bf.src[1], bf.rq.pc.bytes / 16, bf.st) != 0 ||
                 cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
                 uring_done(m, bf.rq, false);
                 bf.state = 0;
@@ -718,7 +803,7 @@ void uring_open(stbl_model *m, int depth, int pf_max) {
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     io_uring_params pr;
     memset(&pr, 0, sizeof pr);
-    u->fd = (int)syscall(__NR_io_uring_setup, depth, &pr);
+    u->fd = (int)syscall(__NR_io_uring_setup, 2 * depth, &pr);  // two reads per piece
     if (u->fd < 0) throw std::runtime_error("io_uring_setup failed");
     auto ring = [&](size_t bytes, uint64_t what) {
         void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, (off_t)what);
@@ -735,11 +820,11 @@ void uring_open(stbl_model *m, int depth, int pf_max) {
     u->b.resize(depth);
     std::vector<iovec> iov(depth);
     for (int i = 0; i < depth; i++) {
-        CK(cudaMallocHost(&u->b[i].stage, kPiece + 2 * kAlign));
+        CK(cudaMallocHost(&u->b[i].stage, kStage));
         if ((uintptr_t)u->b[i].stage % kAlign) throw std::runtime_error("reader stage is not page aligned");
         CK(cudaStreamCreateWithFlags(&u->b[i].st, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&u->b[i].ev, cudaEventDisableTiming));
-        iov[i] = {u->b[i].stage, kPiece + 2 * kAlign};
+        iov[i] = {u->b[i].stage, kStage};
     }
     u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), depth) == 0;
     m->ur = std::move(u);
@@ -776,13 +861,15 @@ int take_slot(stbl_model *m) {
     return s;
 }
 
-// Appends the bytes of expert e of a layer (gate, up, down) to `ps`, landing at dst.
+// Appends the reads of expert e of a layer (gate, up, down) to `ps`, landing at dst: runs of at most kPiece / 16
+// blocks of 32 values, each its FP4 codes and their scales.
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps) {
     const Layer &l = m->L[layer];
     for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
-        const uint64_t file_off = (uint64_t)(l.exp_w[p] - m->f.map) + (uint64_t)e * l.exp_bytes[p];
-        for (uint64_t i = 0; i < l.exp_bytes[p]; i += kPiece)
-            ps.push_back({dst + at + i, file_off + i, std::min(kPiece, l.exp_bytes[p] - i)});
+        const Layer::ExpSrc &x = l.exp_src[p][e];
+        const uint64_t blocks = l.exp_bytes[p] / 17;
+        for (uint64_t b = 0; b < blocks; b += kPiece / 16)
+            ps.push_back({dst + at + b * 17, m->rfd[x.shard], x.w + b * 16, std::min(kPiece / 16, blocks - b) * 16, x.s + b});
     }
 }
 
@@ -1400,7 +1487,8 @@ std::vector<int64_t> engram_rows(const stbl_model *m, int li, int p) {
 void read_engram(stbl_model *m, int n) {
     struct Row {
         uint8_t *dst;
-        uint64_t off;
+        const Layer *l;
+        uint64_t row;
     };
     std::vector<Row> todo;
     const int nl = (int)m->eng_layers.size();
@@ -1408,16 +1496,20 @@ void read_engram(stbl_model *m, int n) {
         const int p = (int)m->history.size() - n + j;
         for (int li = 0; li < nl; li++) {
             const std::vector<int64_t> rows = engram_rows(m, li, p);
-            const uint64_t base = m->L[m->eng_layers[li]].eng_rows_off;
+            const Layer *l = &m->L[m->eng_layers[li]];
             for (size_t r = 0; r < rows.size(); r++)
-                todo.push_back({m->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264, base + (uint64_t)rows[r] * 264});
+                todo.push_back({m->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264, l, (uint64_t)rows[r]});
         }
     }
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
     auto work = [&] {
-        for (size_t r; ok && (r = next++) < todo.size();)
-            if (pread(m->f.fd, todo[r].dst, 264, (off_t)todo[r].off) != 264) ok = false;
+        for (size_t r; ok && (r = next++) < todo.size();) {  // a row: its 256 E4M3 bytes, then its 8 E8M0 scales
+            const Row &w = todo[r];
+            if (pread(w.l->eng_fd[0], w.dst, 256, (off_t)(w.l->eng_rows_off + w.row * 256)) != 256 ||
+                pread(w.l->eng_fd[1], w.dst + 256, 8, (off_t)(w.l->eng_scale_off + w.row * 8)) != 8)
+                ok = false;
+        }
     };
     std::vector<std::thread> pool;
     for (int t = 0; t < 8; t++) pool.emplace_back(work);
@@ -1699,16 +1791,34 @@ void load_predictor(stbl_model *m, const std::string &path) {
     CK(cudaMemcpy(p.U, U.data(), U.size() * 4, cudaMemcpyHostToDevice));
 }
 
-void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
-    std::string e;
-    if (!m->df.open(path, e)) throw std::runtime_error(e);
-    GgufFile &f = m->df;
+// The routed experts in the checkpoint under `pre` (layers.L. / mtp.S.): gate w1, up w3, down w2, each FP4 codes
+// (I8 [rows][cols / 2], value 2i in the low nibble) and E8M0 scales ([rows][cols / 32]) in one shard. A cache slot holds
+// them as 17-byte blocks (stbl_mxfp4_pack); returns the slot bytes.
+uint64_t expert_srcs(const StDir &f, Layer &l, const std::string &pre, int experts) {
+    const char *w[3] = {"w1", "w3", "w2"};
+    for (int p = 0; p < 3; p++) {
+        l.exp_src[p].resize(experts);
+        for (int e = 0; e < experts; e++) {
+            const std::string n = pre + "ffn.experts." + std::to_string(e) + "." + w[p];
+            const StTensor *t = f.tensor(n + ".weight"), *s = f.tensor(n + ".scale");
+            if (!t || !s || t->type != QT_I8 || s->type != QT_STBL_E8M0 || t->nbytes != s->nbytes * 16 ||
+                t->shard != s->shard || (e && s->nbytes * 17 != l.exp_bytes[p]))
+                throw std::runtime_error("unexpected expert tensor " + n);
+            l.exp_src[p][e] = {t->shard, t->offset, s->offset};
+            l.exp_bytes[p] = s->nbytes * 17;
+        }
+    }
+    return l.exp_bytes[0] + l.exp_bytes[1] + l.exp_bytes[2];
+}
+
+void load_dspark(stbl_model *m, uint64_t slot) {
+    const StDir &f = m->f;
     const Cfg &c = m->c;
     m->D.resize(3);
     CK(cudaMalloc(&m->ds_exp, (size_t)3 * kDsExperts * slot));
     for (int s = 0; s < 3; s++) {
         Layer &l = m->D[s];
-        const std::string b = "blk." + std::to_string(c.layers + s) + ".";
+        const std::string b = "mtp." + std::to_string(s) + ".";
         const char *site[2] = {"attn", "ffn"};
         for (int k = 0; k < 2; k++) {
             l.hc_fn[k] = upload_f32(f, b + "hc_" + site[k] + "_fn.weight");
@@ -1722,31 +1832,32 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
         l.wq_a = load_linear(f, b + "attn_q_a");
         l.wq_b = load_linear(f, b + "attn_q_b");
         l.wkv = load_linear(f, b + "attn_kv");
-        l.wo_a = load_linear(f, b + "attn_output_a");
-        wo_a_fp8(l, m->st);
+        load_wo_a(l, f, b + "attn_output_a");
         l.wo_b = load_linear(f, b + "attn_output_b");
-        l.gate_w = upload_f32(f, b + "ffn_gate_inp.weight");
-        gate_bf16(l, kDsExperts, c.dim, m->st);
-        const GgufTensor &gb = need(f, b + "exp_probs_b.bias");
-        if ((int)gb.dims[0] != kDsExperts) throw std::runtime_error("unexpected draft expert count");
-        const float *bh = (const float *)f.data(gb);
-        l.bias_h.assign(bh, bh + kDsExperts);
+        gate_bf16(l, f, b + "ffn_gate_inp.weight", kDsExperts, c.dim);
+        l.bias_h = host_f32(f, b + "exp_probs_b.bias");
+        if ((int)l.bias_h.size() != kDsExperts) throw std::runtime_error("unexpected draft expert count");
         l.sh_w1 = load_linear(f, b + "ffn_gate_shexp");
         l.sh_w3 = load_linear(f, b + "ffn_up_shexp");
         l.sh_w2 = load_linear(f, b + "ffn_down_shexp");
-        const char *part[3] = {"gate", "up", "down"};
+        expert_srcs(f, l, b, kDsExperts);
+        uint8_t *raw;  // one part's codes and scales, repacked into the slot
+        CK(cudaMalloc(&raw, l.exp_bytes[0] / 17 * 16 + l.exp_bytes[0] / 17));
         uint64_t at = 0;
         for (int p = 0; p < 3; p++) {
-            const GgufTensor &t = need(f, b + "ffn_" + part[p] + "_exps.weight");
-            if (t.type != QT_MXFP4 || (int)t.dims[2] != kDsExperts) throw std::runtime_error("unexpected draft expert tensor");
-            l.exp_w[p] = f.data(t);
-            l.exp_bytes[p] = t.nbytes / kDsExperts;
             if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
-            for (int x = 0; x < kDsExperts; x++)
-                CK(cudaMemcpy(m->ds_exp + ((size_t)s * kDsExperts + x) * slot + at, l.exp_w[p] + (size_t)x * l.exp_bytes[p],
-                              l.exp_bytes[p], cudaMemcpyHostToDevice));
+            const uint64_t blocks = l.exp_bytes[p] / 17;
+            for (int x = 0; x < kDsExperts; x++) {
+                const Layer::ExpSrc &src = l.exp_src[p][x];
+                CK(cudaMemcpy(raw, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(raw + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
+                if (stbl_mxfp4_pack(m->ds_exp + ((size_t)s * kDsExperts + x) * slot + at, raw, raw + blocks * 16, blocks, 0) != 0)
+                    throw std::runtime_error("draft expert repacking failed");
+            }
             at += l.exp_bytes[p];
         }
+        CK(cudaDeviceSynchronize());
+        CK(cudaFree(raw));
         l.win_kv = dalloc((size_t)c.window * c.head_dim);
     }
     m->ds_proj = load_linear(f, "dspark.main_proj");
@@ -1754,9 +1865,8 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
     m->ds_norm = upload_f32(f, "dspark.norm.weight");
     m->ds_mk_embd = upload(f, need(f, "dspark.markov_embd.weight"));
     m->ds_mk_head = upload(f, need(f, "dspark.markov_head.weight"));
-    const GgufTensor &cw = need(f, "dspark.confidence.weight");
-    const float *cwp = (const float *)f.data(cw);
-    m->ds_conf.assign(cwp, cwp + c.dim + 256);
+    m->ds_conf = host_f32(f, "dspark.confidence.weight");
+    if (m->ds_conf.size() != (size_t)c.dim + 256) throw std::runtime_error("unexpected draft confidence head");
     m->mh = dalloc((size_t)kMaxPos * 3 * c.dim);
     m->ds_mx = dalloc((size_t)kMaxPos * c.dim);
     m->ds_emb = dalloc(256);
@@ -1923,52 +2033,62 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     // of a stream that would share its queue (18+ streams with the io_uring copy streams; 8 queues by default)
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
     std::string e;
-    if (!m->f.open(path, e)) throw std::runtime_error(e);
-    GgufFile &f = m->f;
+    std::string dir = path;
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    if (!m->f.open(dir, e)) throw std::runtime_error(e);
+    const StDir &f = m->f;
+    // the records tools/stbl_meta.py writes, by default to <parent of dir>/stbl/<dir name>-meta.gguf
+    const size_t cut = dir.rfind('/');
+    const char *mp = getenv("STBL_META");
+    const std::string meta = mp && mp[0] ? std::string(mp)
+                                         : (cut == std::string::npos ? std::string(".") : dir.substr(0, cut)) + "/stbl/" +
+                                               dir.substr(cut + 1) + "-meta.gguf";
+    if (!m->meta.open(meta.c_str(), e)) throw std::runtime_error(e + " (write it with tools/stbl_meta.py --hf " + dir + ")");
+    const GgufFile &g = m->meta;
     Cfg &c = m->c;
     const std::string P = "deepseek41.";
-    c.vocab = f.u32(P + "vocab_size");
-    c.dim = f.u32(P + "hidden_size");
-    c.inter = f.u32(P + "moe_intermediate_size");
-    c.layers = f.u32(P + "num_hidden_layers");
-    c.heads = f.u32(P + "num_attention_heads");
-    c.head_dim = f.u32(P + "head_dim");
-    c.rope = f.u32(P + "qk_rope_head_dim");
-    c.q_rank = f.u32(P + "q_lora_rank");
-    c.o_rank = f.u32(P + "o_lora_rank");
-    c.o_groups = f.u32(P + "o_groups");
-    c.experts = f.u32(P + "n_routed_experts");
-    c.topk = f.u32(P + "num_experts_per_tok");
-    c.window = f.u32(P + "sliding_window");
-    c.ih = f.u32(P + "index_n_heads");
-    c.idim = f.u32(P + "index_head_dim");
-    c.index_topk = f.u32(P + "index_topk");
-    c.cand_layer = (int)f.u32(P + "candidate_source_layer_id");
-    c.cand_blocks = f.u32(P + "candidate_topk_blocks");
-    c.cand_block = f.u32(P + "candidate_block_size");
-    c.hc = f.u32(P + "hc_mult");
-    c.sinkhorn = f.u32(P + "hc_sinkhorn_iters");
-    c.eps = f.f32(P + "rms_norm_eps");
-    c.hc_eps = f.f32(P + "hc_eps");
-    c.swiglu_limit = f.f32(P + "swiglu_limit");
-    c.route_scale = f.f32(P + "routed_scaling_factor");
-    for (uint64_t v : f.uints(P + "compress_ratios")) c.ratio.push_back((int)v);
-    for (uint64_t v : f.uints(P + "kv_source_layer_ids")) c.kv_source.push_back((int)v);
-    for (uint64_t v : f.uints(P + "index_source_layer_ids")) c.index_source.push_back((int)v);
+    c.vocab = g.u32(P + "vocab_size");
+    c.dim = g.u32(P + "hidden_size");
+    c.inter = g.u32(P + "moe_intermediate_size");
+    c.layers = g.u32(P + "num_hidden_layers");
+    c.heads = g.u32(P + "num_attention_heads");
+    c.head_dim = g.u32(P + "head_dim");
+    c.rope = g.u32(P + "qk_rope_head_dim");
+    c.q_rank = g.u32(P + "q_lora_rank");
+    c.o_rank = g.u32(P + "o_lora_rank");
+    c.o_groups = g.u32(P + "o_groups");
+    c.experts = g.u32(P + "n_routed_experts");
+    c.topk = g.u32(P + "num_experts_per_tok");
+    c.window = g.u32(P + "sliding_window");
+    c.ih = g.u32(P + "index_n_heads");
+    c.idim = g.u32(P + "index_head_dim");
+    c.index_topk = g.u32(P + "index_topk");
+    c.cand_layer = (int)g.u32(P + "candidate_source_layer_id");
+    c.cand_blocks = g.u32(P + "candidate_topk_blocks");
+    c.cand_block = g.u32(P + "candidate_block_size");
+    c.hc = g.u32(P + "hc_mult");
+    c.sinkhorn = g.u32(P + "hc_sinkhorn_iters");
+    c.eps = g.f32(P + "rms_norm_eps");
+    c.hc_eps = g.f32(P + "hc_eps");
+    c.swiglu_limit = g.f32(P + "swiglu_limit");
+    c.route_scale = g.f32(P + "routed_scaling_factor");
+    for (uint64_t v : g.uints(P + "compress_ratios")) c.ratio.push_back((int)v);
+    for (uint64_t v : g.uints(P + "kv_source_layer_ids")) c.kv_source.push_back((int)v);
+    for (uint64_t v : g.uints(P + "index_source_layer_ids")) c.index_source.push_back((int)v);
     if (c.hc != 4) throw std::runtime_error("hc_mult must be 4");
     m->ctx = ctx;
     CK(cudaStreamCreateWithFlags(&m->st, cudaStreamNonBlocking));
 
-    m->rope_plain = rope_table(c.rope, ctx, 0, f.u32(P + "rope_theta"), 1, 0, 0);
-    m->rope_comp = rope_table(c.rope, ctx, f.f32(P + "rope_scaling.original_max_position_embeddings"),
-                              f.u32(P + "compress_rope_theta"), f.f32(P + "rope_scaling.factor"),
-                              f.f32(P + "rope_scaling.beta_fast"), f.f32(P + "rope_scaling.beta_slow"));
+    m->rope_plain = rope_table(c.rope, ctx, 0, g.u32(P + "rope_theta"), 1, 0, 0);
+    m->rope_comp = rope_table(c.rope, ctx, g.f32(P + "rope_scaling.original_max_position_embeddings"),
+                              g.u32(P + "compress_rope_theta"), g.f32(P + "rope_scaling.factor"),
+                              g.f32(P + "rope_scaling.beta_fast"), g.f32(P + "rope_scaling.beta_slow"));
 
-    for (uint64_t v : f.uints(P + "engram.layer_ids")) m->eng_layers.push_back((int)v);
-    m->token_map = f.uints(P + "engram.token_map");
-    m->primes = f.uints(P + "engram.primes");
-    m->mult = f.uints(P + "engram.multipliers");
-    m->eng_pad = f.u32(P + "engram.pad_id");
+    for (uint64_t v : g.uints(P + "engram.layer_ids")) m->eng_layers.push_back((int)v);
+    m->token_map = g.uints(P + "engram.token_map");
+    m->primes = g.uints(P + "engram.primes");
+    m->mult = g.uints(P + "engram.multipliers");
+    m->eng_pad = g.u32(P + "engram.pad_id");
     m->eng_ngram = (int)(m->mult.size() / m->eng_layers.size());
     m->eng_heads = (int)(m->primes.size() / m->eng_layers.size() / (m->eng_ngram - 1));
 
@@ -1993,8 +2113,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         l.wq_a = load_linear(f, b + "attn_q_a");
         l.wq_b = load_linear(f, b + "attn_q_b");
         l.wkv = load_linear(f, b + "attn_kv");
-        l.wo_a = load_linear(f, b + "attn_output_a");
-        wo_a_fp8(l, m->st);
+        load_wo_a(l, f, b + "attn_output_a");
         l.wo_b = load_linear(f, b + "attn_output_b");
         l.kv_source = std::find(c.kv_source.begin(), c.kv_source.end(), il) != c.kv_source.end();
         l.index_source = std::find(c.index_source.begin(), c.index_source.end(), il) != c.index_source.end();
@@ -2018,36 +2137,30 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             l.idx_wq_b = load_linear(f, b + "indexer.attn_q_b");
             l.idx_proj = load_linear(f, b + "indexer.proj");
         }
-        l.gate_w = upload_f32(f, b + "ffn_gate_inp.weight");
-        gate_bf16(l, c.experts, c.dim, m->st);
+        gate_bf16(l, f, b + "ffn_gate_inp.weight", c.experts, c.dim);
         l.gate_b = upload_f32(f, b + "exp_probs_b.bias");
-        const float *bh = (const float *)f.data(need(f, b + "exp_probs_b.bias"));
-        l.bias_h.assign(bh, bh + c.experts);
+        l.bias_h = host_f32(f, b + "exp_probs_b.bias");
         l.sh_w1 = load_linear(f, b + "ffn_gate_shexp");
         l.sh_w3 = load_linear(f, b + "ffn_up_shexp");
         l.sh_w2 = load_linear(f, b + "ffn_down_shexp");
-        const char *part[3] = {"gate", "up", "down"};
-        uint64_t bytes = 0;
-        for (int p = 0; p < 3; p++) {
-            const GgufTensor &t = need(f, b + "ffn_" + part[p] + "_exps.weight");
-            if (t.type != QT_MXFP4 || (int)t.dims[2] != c.experts) throw std::runtime_error("unexpected expert tensor");
-            l.exp_w[p] = f.data(t);
-            l.exp_bytes[p] = t.nbytes / c.experts;
-            bytes += l.exp_bytes[p];
-        }
-        expert_bytes = std::max(expert_bytes, bytes);
+        expert_bytes = std::max(expert_bytes, expert_srcs(f, l, "layers." + std::to_string(il) + ".", c.experts));
         auto eit = std::find(m->eng_layers.begin(), m->eng_layers.end(), il);
         if (eit != m->eng_layers.end()) {
             l.engram = (int)(eit - m->eng_layers.begin());
             l.eng_kv = load_linear(f, b + "engram_kv");
             l.eng_q = upload_f32(f, b + "engram_q_norm.weight");
             l.eng_k = upload_f32(f, b + "engram_k_norm.weight");
-            l.eng_rows_off = need(f, b + "engram_embd.weight").offset;
+            const StTensor &ew = need(f, b + "engram_embd.weight"), &es = need(f, b + "engram_embd.scale");
+            if (ew.type != QT_STBL_E4M3 || es.type != QT_STBL_E8M0 || ew.dims[0] != 256 || es.dims[0] != 8 ||
+                ew.dims[1] != es.dims[1])
+                throw std::runtime_error("unexpected Engram table in layer " + std::to_string(il));
+            l.eng_rows_off = ew.offset, l.eng_scale_off = es.offset;
+            l.eng_fd[0] = f.fd[ew.shard], l.eng_fd[1] = f.fd[es.shard];
         }
         l.win_kv = dalloc((size_t)c.window * c.head_dim);
     }
-    const char *dsp = getenv("STBL_DSPARK");
-    if (dsp && dsp[0]) load_dspark(m, dsp, expert_bytes);  // before the cache is sized from free memory
+    const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
+    if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
     if (slots <= 0) {
         // MemAvailable less 5 GiB of headroom (STBL_CACHE_HEADROOM_GIB); on GB10 cudaMemGetInfo counts only MemFree, which leaves
         // out the page cache Linux can give back
@@ -2072,11 +2185,20 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->rstage.resize(readers);
     m->rstream.resize(readers);
     for (int w = 0; w < readers; w++) {
-        CK(cudaMallocHost(&m->rstage[w], kPiece + 2 * kAlign));
+        CK(cudaMallocHost(&m->rstage[w], kStage));
         if ((uintptr_t)m->rstage[w] % kAlign) throw std::runtime_error("reader stage is not page aligned");  // O_DIRECT needs it
         CK(cudaStreamCreateWithFlags(&m->rstream[w], cudaStreamNonBlocking));
     }
-    m->dfd = open(path, O_RDONLY | O_DIRECT);  // -1 (buffered reads) where the file system refuses it
+    m->direct = true;  // O_DIRECT descriptors for the expert reads, or buffered ones where the file system refuses it
+    for (const std::string &p : f.paths) {
+        m->rfd.push_back(open(p.c_str(), O_RDONLY | O_DIRECT));
+        if (m->rfd.back() < 0) m->direct = false;
+    }
+    if (!m->direct) {
+        for (int d : m->rfd)
+            if (d >= 0) close(d);
+        m->rfd = f.fd;
+    }
     if ((m->eng_ngram - 1) * m->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
     CK(cudaMallocHost(&m->eng_stage, (size_t)kMaxPos * std::max<size_t>(m->eng_layers.size(), 1) * 64 * 264));
     CK(cudaMalloc(&m->eng_raw, (size_t)kMaxPos * 64 * 264));
@@ -2358,7 +2480,8 @@ void stbl_close(stbl_model *m) {
             close(m->ur->fd);
         }
     }
-    if (m && m->dfd >= 0) close(m->dfd);
+    if (m && m->direct)
+        for (int d : m->rfd) close(d);
     delete m;  // device memory is released with the process
 }
 

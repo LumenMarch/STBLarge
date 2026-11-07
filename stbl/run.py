@@ -1,9 +1,9 @@
 """Greedy generation with the STBLarge engine (libstbl.so), saved like ref/run_ref.py for comparison.
 
 usage: run.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N] [--spec]
-The official tokenizer and chat encoding come from the checkpoint directory (STBL_OFFICIAL). The
-prompt is fed 8 positions per forward. --spec decodes with the DSpark draft head (STBL_DSPARK,
-default: the -dspark.gguf beside the model): each pass verifies the token and its 5 drafts in one
+The engine, the official tokenizer and chat encoding read the checkpoint directory (STBL_OFFICIAL). The
+prompt is fed 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
+mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in one
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
 while their confidence logit is >= T; --conf auto picks each pass's draft count that minimises the expected
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
@@ -22,7 +22,6 @@ import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
-GGUF = os.environ.get("STBL_GGUF", "/home/joyzhang14/models/stbl/DeepSeek-V4.1-Flash-1017-STBL.gguf")
 
 
 class VerifyCost:
@@ -79,7 +78,7 @@ def main():
     auto = a.conf == "auto"
     a.conf = 0.0 if auto else float(a.conf)
     if a.spec:
-        os.environ.setdefault("STBL_DSPARK", GGUF.removesuffix(".gguf") + "-dspark.gguf")
+        os.environ.setdefault("STBL_DSPARK", "1")
 
     sys.path.insert(0, os.path.join(CKPT, "encoding"))
     from encoding import encode_messages
@@ -119,7 +118,7 @@ def main():
         return list(sec[:n]), hits.value, misses.value
     err = ctypes.create_string_buffer(512)
     t0 = time.time()
-    m = lib.stbl_open(GGUF.encode(), a.ctx, a.experts, err, 512)
+    m = lib.stbl_open(CKPT.encode(), a.ctx, a.experts, err, 512)
     if not m:
         sys.exit(f"stbl: {err.value.decode()}")
     vocab = lib.stbl_vocab(m)

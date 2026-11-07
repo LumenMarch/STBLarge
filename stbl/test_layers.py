@@ -21,7 +21,6 @@ sys.path.insert(0, os.path.join(HERE, "..", "ref"))
 import run_ref as R  # noqa: E402
 
 M = R.M
-GGUF = os.environ.get("STBL_GGUF", "/home/joyzhang14/models/stbl/DeepSeek-V4.1-Flash-1017-STBL.gguf")
 
 
 def main():
@@ -77,7 +76,7 @@ def main():
     lib.stbl_error.restype = ctypes.c_char_p
     lib.stbl_error.argtypes = [ctypes.c_void_p]
     err = ctypes.create_string_buffer(512)
-    eng = lib.stbl_open(GGUF.encode(), 1024, 400, err, 512)
+    eng = lib.stbl_open(R.CKPT.encode(), 1024, 400, err, 512)
     if not eng:
         sys.exit(f"stbl: {err.value.decode()}")
     out = torch.empty(4 * args.dim, dtype=torch.float32, device="cpu")  # host buffers for the C API

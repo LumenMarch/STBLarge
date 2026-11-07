@@ -8,7 +8,8 @@ extern "C" {
 
 typedef struct stbl_model stbl_model;
 
-// Open the STBLarge GGUF; ctx is the maximum sequence length, expert_slots the GPU expert cache size
+// Open the official checkpoint directory (safetensors; config and Engram layout from tools/stbl_meta.py's file,
+// STBL_META); ctx is the maximum sequence length, expert_slots the GPU expert cache size
 // (<= 0: as many as fit in MemAvailable less 12 GiB).
 // Returns NULL and fills err on failure.
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen);
@@ -22,7 +23,7 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 int stbl_rollback(stbl_model *m, int keep);
 // Start over at position 0 (the caches are rewritten as positions are fed again).
 void stbl_reset(stbl_model *m);
-// DSpark (STBL_DSPARK=draft GGUF at open): the 5 tokens drafted after `token`, the greedy token that
+// DSpark (STBL_DSPARK=1 at open: the checkpoint's mtp.* draft head): the 5 tokens drafted after `token`, the greedy token that
 // follows the last position; conf[k] is the draft head's confidence logit. Returns 5, or -1.
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
 // STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's 5 positions.

@@ -18,7 +18,7 @@ import time
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-GGUF = os.environ.get("STBL_GGUF", "/home/joyzhang14/models/stbl/DeepSeek-V4.1-Flash-1017-STBL.gguf")
+CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
 
 
 def main():
@@ -38,7 +38,7 @@ def main():
     lib.stbl_error.restype = ctypes.c_char_p
     lib.stbl_error.argtypes = [ctypes.c_void_p]
     err = ctypes.create_string_buffer(512)
-    m = lib.stbl_open(GGUF.encode(), 4096, 0, err, 512)
+    m = lib.stbl_open(CKPT.encode(), 4096, 0, err, 512)
     if not m:
         sys.exit(f"stbl: {err.value.decode()}")
     vocab = lib.stbl_vocab(m)

@@ -19,7 +19,6 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
 CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
-GGUF = os.environ.get("STBL_GGUF", "/home/joyzhang14/models/stbl/DeepSeek-V4.1-Flash-1017-STBL.gguf")
 
 
 def main():
@@ -39,7 +38,7 @@ def main():
     part = f"moe-{len(glob.glob(os.path.join(a.out, 'moe-*.bin')))}.bin"
     os.environ["STBL_DUMP_MOE"] = os.path.join(a.out, part)
     os.environ["STBL_DUMP_ATTN"] = os.path.join(a.out, part.replace("moe-", "attn-"))  # attention inputs, same order
-    os.environ.setdefault("STBL_DSPARK", GGUF.removesuffix(".gguf") + "-dspark.gguf")
+    os.environ.setdefault("STBL_DSPARK", "1")
 
     sys.path.insert(0, os.path.join(CKPT, "encoding"))
     from encoding import encode_messages
@@ -57,7 +56,7 @@ def main():
     lib.stbl_error.restype = ctypes.c_char_p
     lib.stbl_error.argtypes = [ctypes.c_void_p]
     err = ctypes.create_string_buffer(512)
-    m = lib.stbl_open(GGUF.encode(), 4096, 0, err, 512)
+    m = lib.stbl_open(CKPT.encode(), 4096, 0, err, 512)
     if not m:
         sys.exit(f"collect: {err.value.decode()}")
     vocab = lib.stbl_vocab(m)
