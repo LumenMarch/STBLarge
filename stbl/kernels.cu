@@ -221,6 +221,15 @@ __global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
     const uint8_t *wr = b.w[e] + (size_t)min(r, rows - 1) * nblk * 17;
     const uint8_t *sb = (const uint8_t *)stage[warp];
     float acc = 0.f;  // lane c < ncol: column c
+    uint2 next[3];  // the next chunk's words of this lane (a chunk has at most 68 words), loaded a chunk ahead
+    auto load = [&](int kb0) {
+        const uint2 *src = (const uint2 *)(wr + (size_t)kb0 * 17);
+        const int words = min(32, nblk - kb0) * 17 / 8;
+#pragma unroll
+        for (int t = 0; t < 3; t++)
+            if (lane + 32 * t < words) next[t] = __ldcs(src + lane + 32 * t);
+    };
+    load(0);
     for (int kb0 = 0; kb0 < nblk; kb0 += 32) {
         const int nb = min(32, nblk - kb0), words = nb * 17 / 8;
         __syncthreads();
@@ -228,8 +237,10 @@ __global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
             const int c = i / (nb * 8), j = i % (nb * 8), blk = j / 8, q = j % 8;
             *(float4 *)&xs[c * 32 * 36 + blk * 36 + q * 4] = *(const float4 *)(b.x[e][c] + (size_t)(kb0 + blk) * 32 + q * 4);
         }
-        const uint2 *src = (const uint2 *)(wr + (size_t)kb0 * 17);
-        for (int i = lane; i < words; i += 32) stage[warp][i] = __ldcs(src + i);
+#pragma unroll
+        for (int t = 0; t < 3; t++)
+            if (lane + 32 * t < words) stage[warp][lane + 32 * t] = next[t];
+        if (kb0 + 32 < nblk) load(kb0 + 32);
         __syncthreads();
         if (live && lane < nb) {
             const uint8_t *blk = sb + lane * 17;
