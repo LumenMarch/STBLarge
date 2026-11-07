@@ -48,6 +48,7 @@
 // otherwise overlap, so it is for measurement runs only. STBL_TIMING=2 records a CUDA event at each
 // section boundary instead (no syncs) and adds the GPU-timeline time between them, per forward; time the
 // GPU spends waiting for the host (expert reads, routing) lands in the section the GPU has reached.
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -82,6 +83,7 @@
 #include "stbl.h"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
+#define CU(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) throw std::runtime_error(std::string(#x) + ": driver error " + std::to_string(e_)); } while (0)
 
 namespace {
 
@@ -254,7 +256,15 @@ struct stbl_model {
     std::vector<double> ev_freq;
     float *router3 = nullptr;
     float *route_h = nullptr;  // pinned: router, router2, router3 scores ([kMaxPos][experts] each)
-    cudaEvent_t route_ev = nullptr;
+    cudaEvent_t route_ev[2] = {};  // by layer parity: the next layer's front half may be queued before this one is read
+    // early fronts: each layer's front half (block_front) is queued on s2 one layer ahead, behind a flag that the
+    // back half of the layer before writes on st (tick + layer + 1); front_ev[parity] marks a front half's end
+    cudaStream_t s2 = nullptr;
+    cudaEvent_t front_ev[2] = {};
+    CUdeviceptr flag = 0;
+    uint32_t tick = 0;
+    bool early_on = true;  // STBL_EARLY=0: the plain sequence
+    float *b_in = nullptr, *b_out = nullptr;  // the back half's hc_post buffers
     Predictor pr[3];  // by ahead
     float *pr_one = nullptr, *pr_xs = nullptr, *pr_h = nullptr;
     std::vector<int> free_slots;
@@ -888,7 +898,8 @@ std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
     return s;
 }
 
-void moe(stbl_model *m, int il, const float *x, float *out, int n) {
+// The front half of the MoE: the routers, their scores to the host behind route_ev[il & 1], the shared expert.
+void moe_front(stbl_model *m, int il, const float *x, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     const int E = c.experts, K = c.topk;
@@ -915,13 +926,24 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
     if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
     if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
-    CK(cudaEventRecord(m->route_ev, m->st));
+    CK(cudaEventRecord(m->route_ev[il & 1], m->st));
     mark(m, T_SHARED);
     gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
     gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
     stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
     gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
-    CK(cudaEventSynchronize(m->route_ev));
+}
+
+// The back half: routing on the host, the routed experts (reading the missing ones), the sum into out.
+void moe(stbl_model *m, int il, const float *x, float *out, int n) {
+    const Cfg &c = m->c;
+    Layer &l = m->L[il];
+    const int E = c.experts, K = c.topk;
+    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = m->prefetch2 > 0 && il + 2 < c.layers;
+    const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
+    float *rh = m->route_h;
+    const size_t RS = (size_t)kMaxPos * E;
+    CK(cudaEventSynchronize(m->route_ev[il & 1]));
     const std::vector<float> sc(rh, rh + (size_t)n * E);
     trace_ev(m, 'R', il, n);
     std::vector<float> s3 = ahead2 ? std::vector<float>(rh + 2 * RS, rh + 2 * RS + (size_t)n * E) : std::vector<float>();
@@ -1019,7 +1041,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
         }
     }
-    // m->st has passed route_ev (the shared expert after it reads no slot), so evicted slots are no longer
+    // the GPU has passed route_ev (the shared expert after it reads no slot), so evicted slots are no longer
     // read by earlier kernels.
     // Cached experts of this layer are touched first so that a miss cannot evict one of them.
     for (int e : routed_all) {
@@ -1370,7 +1392,7 @@ void engram(stbl_model *m, int il, int n) {
     for (int j = 0; j < n; j++)
         stbl_engram_gate(m->h + (size_t)j * c.hc * c.dim, m->eng_kv + (size_t)j * (c.hc + 1) * c.dim, l.eng_q, l.eng_k,
                          c.dim, c.hc, c.eps, m->st);
-    CK(cudaStreamSynchronize(m->st));  // eng_stage is reused next forward
+    // eng_stage is rewritten only by the next forward's read_engram, after this forward's final sync
     mark(m, T_HC);
 }
 
@@ -1701,7 +1723,9 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
 
 // ---- block / forward ---------------------------------------------------------------------------------
 
-void block(stbl_model *m, int il, int n) {
+// The front half of a layer, up to the router scores and the shared expert; it leaves h / pre_mix as the next
+// layer reads them (the back half's hc_post writes the buffer that becomes h).
+void block_front(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
@@ -1717,10 +1741,16 @@ void block(stbl_model *m, int il, int n) {
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
-    moe(m, il, m->xn, m->sub, n);
-    stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    moe_front(m, il, m->xn, n);
+    m->b_in = m->h, m->b_out = m->res;
     std::swap(m->h, m->res);
     std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
+}
+
+void block_back(stbl_model *m, int il, int n) {
+    const Cfg &c = m->c;
+    moe(m, il, m->xn, m->sub, n);
+    stbl_hc_post_n(m->b_out, m->sub, m->b_in, m->post, m->comb, c.hc, c.dim, n, m->st);
 }
 
 // Positions pos .. pos + n - 1 with tokens[0..n): logits_out (if given) gets [n][vocab], next[j] the
@@ -1744,17 +1774,39 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         stbl_embed(m->h + j * H, m->embed, tokens[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
-    for (int il = 0; il < c.layers; il++) {
+    // Early fronts (not with timing, dumps or the host candidate path, which sync the stream): layer il + 1's
+    // front half is queued on s2 before layer il's back half, so its launches overlap the host's waits for
+    // routing and reads; the flag keeps the GPU order of the plain sequence.
+    const bool early = m->early_on && !m->timing && !m->dump && !(c.cand_layer >= 0 && m->pos + n > (int64_t)c.cand_blocks * c.cand_block);
+    cudaStream_t main = m->st, front = early ? m->s2 : m->st;
+    if (early) {
+        CK(cudaEventRecord(m->front_ev[1], main));
+        CK(cudaStreamWaitEvent(front, m->front_ev[1]));
+    }
+    auto run_front = [&](int il) {
+        m->st = front;
+        if (early && il > 0) CU(cuStreamWaitValue32((CUstream)front, m->flag, m->tick + il, CU_STREAM_WAIT_VALUE_GEQ));
         if (m->L[il].engram >= 0) engram(m, il, n);
         for (int t = 0; m->ds && t < 3; t++)  // the draft head reads the attention input of its target layers
             if (il == kDsTargets[t])
                 for (int j = 0; j < n; j++) stbl_hc_mean(m->mh + ((size_t)j * 3 + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
-        block(m, il, n);
+        block_front(m, il, n);
+        if (early) CK(cudaEventRecord(m->front_ev[il & 1], front));
+        m->st = main;
+    };
+    run_front(0);
+    for (int il = 0; il < c.layers; il++) {
+        if (early && il + 1 < c.layers) run_front(il + 1);
+        if (early) CK(cudaStreamWaitEvent(main, m->front_ev[il & 1]));
+        block_back(m, il, n);
+        if (early) CU(cuStreamWriteValue32((CUstream)main, m->flag, m->tick + il + 1, CU_STREAM_WRITE_VALUE_DEFAULT));
+        else if (il + 1 < c.layers) run_front(il + 1);
         if (m->dump && n == 1) {
             std::vector<float> h = to_host(m, m->h, (int)H);
             fwrite(h.data(), 4, h.size(), m->dump);
         }
     }
+    m->tick += c.layers;
     mark(m, T_HEAD);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
@@ -1973,7 +2025,14 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->router2 = dalloc(NP * c.experts);
     m->router3 = dalloc(NP * c.experts);
     CK(cudaMallocHost(&m->route_h, 3 * NP * c.experts * sizeof(float)));
-    CK(cudaEventCreateWithFlags(&m->route_ev, cudaEventDisableTiming));
+    for (int i = 0; i < 2; i++) {
+        CK(cudaEventCreateWithFlags(&m->route_ev[i], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&m->front_ev[i], cudaEventDisableTiming));
+    }
+    CK(cudaStreamCreateWithFlags(&m->s2, cudaStreamNonBlocking));
+    CU(cuMemAlloc(&m->flag, 4));
+    CU(cuMemsetD32(m->flag, 0, 1));
+    if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
     m->undo_cap = (size_t)c.layers * NP * 3 * c.head_dim;
     m->undo_mem = dalloc(m->undo_cap);
     const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
@@ -2132,7 +2191,7 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
         if (stage >= 3) {
             CK(cudaMemcpyAsync(m->xn, h_in, (size_t)c.dim * 4, cudaMemcpyHostToDevice, m->st));
             if (stage == 3) attention(m, il, m->xn, m->sub, 1);
-            else moe(m, il, m->xn, m->sub, 1);
+            else moe_front(m, il, m->xn, 1), moe(m, il, m->xn, m->sub, 1);
             CK(cudaStreamSynchronize(m->st));
             CK(cudaMemcpy(h_out, m->sub, (size_t)c.dim * 4, cudaMemcpyDeviceToHost));
             return 0;
@@ -2143,7 +2202,7 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
             read_engram(m, 1);
             engram(m, il, 1);
         }
-        if (stage != 1) block(m, il, 1);
+        if (stage != 1) block_front(m, il, 1), block_back(m, il, 1);
         CK(cudaStreamSynchronize(m->st));
         CK(cudaMemcpy(h_out, m->h, n * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(pre_out, m->pre_mix, (size_t)c.hc * 4, cudaMemcpyDeviceToHost));
