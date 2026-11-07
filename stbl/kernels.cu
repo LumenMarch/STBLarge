@@ -395,6 +395,64 @@ __global__ void k_gemv_wide_n(float *y, const W *w, const float *x, size_t xs, i
     }
 }
 
+// FP8 rows (e4m3 with an e8m0 scale per 32 x 32 block, the model's FP8 layout) in the strided order of the
+// BF16 path of k_gemv_wide_n: every value e4m3 * 2^s is exact in BF16, so this gives bit for bit what that
+// kernel gives on the BF16 copy, reading half the bytes. 2048 values per warp staged at a time (16-byte loads,
+// the next chunk loaded ahead into registers). Needs k % 2048 == 0 or k % 16 == 0 with 16-byte aligned rows.
+__global__ void k_gemv_fp8w_n(float *y, const uint8_t *w, const uint8_t *scale, const float *x, size_t xs, int rows,
+                              int k, int round_out, int group_rows, int n) {
+    __shared__ float lut[256];  // e4m3 byte -> value
+    lut[threadIdx.x] = e4m3_value((uint8_t)threadIdx.x);
+    __syncthreads();
+    const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    if (r >= rows) return;
+    const uint8_t *wr = w + (size_t)r * k, *sr = scale + (size_t)(r / 32) * (k / 32);
+    if (group_rows > 0) x += (size_t)(r / group_rows) * k;
+    float acc[kCols] = {};
+    __shared__ uint4 stage[8][128];
+    const uint4 *src = (const uint4 *)wr;
+    const int words = k / 16;
+    uint4 next[4];
+    auto load = [&](int w0) {
+#pragma unroll
+        for (int t = 0; t < 4; t++)
+            if (w0 + lane + 32 * t < words) next[t] = __ldcs(src + w0 + lane + 32 * t);
+    };
+    load(0);
+    for (int w0 = 0; w0 < words; w0 += 128) {
+        __syncwarp();
+#pragma unroll
+        for (int t = 0; t < 4; t++)
+            if (w0 + lane + 32 * t < words) stage[warp][lane + 32 * t] = next[t];
+        if (w0 + 128 < words) load(w0 + 128);
+        __syncwarp();
+        const uint8_t *sb = (const uint8_t *)stage[warp];
+        const int base = w0 * 16, cnt = min(2048, k - base);
+#pragma unroll 8
+        for (int i = lane; i < cnt; i += 32) {
+            const float wv = lut[sb[i]] * e8m0(sr[(base + i) / 32]);
+#pragma unroll
+            for (int c = 0; c < kCols; c++)
+                if (c < n) acc[c] += x[(size_t)c * xs + base + i] * wv;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < kCols; c++) {
+        if (c >= n) break;
+        const float a = warp_sum(acc[c]);
+        if (lane == 0) y[(size_t)c * rows + r] = round_out ? bf16r(a) : a;
+    }
+}
+
+// Counts the values whose FP8 copy (k_quant_fp8_tiles) does not give back the BF16 value exactly.
+__global__ void k_fp8_mismatch(const uint8_t *q, const uint8_t *scale, const __nv_bfloat16 *w, int rows, int k,
+                               unsigned *bad) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * k) return;
+    const int r = (int)(i / k), c = (int)(i % k);
+    if (e4m3_value(q[i]) * e8m0(scale[(size_t)(r / 32) * (k / 32) + c / 32]) != __bfloat162float(w[i])) atomicAdd(bad, 1u);
+}
+
 // group_rows > 0: row r reads x + (r / group_rows) * k (the block-diagonal wo_a einsum).
 __global__ void k_gemv_bf16(float *y, const __nv_bfloat16 *w, const float *x, int rows, int k, int round_out,
                             int group_rows) {
@@ -1045,6 +1103,22 @@ void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *
     Weights ws;
     for (int j = 0; j < count; j++) ws.w[j] = weights[j];
     k_swiglu<<<dim3(GRID(n, 256), count), 256, 0, st>>>(out, g, u, ws, limit, n);
+}
+void stbl_gemv_fp8w_n(float *y, const void *w, const void *scale, const float *x, size_t xs, int rows, int k,
+                      int round_out, int group_rows, int n, cudaStream_t st) {
+    k_gemv_fp8w_n<<<GRID(rows, 8), 256, 0, st>>>(y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out,
+                                                 group_rows, n);
+}
+unsigned stbl_fp8_mismatch(const void *q, const void *scale, const void *w, int rows, int k, cudaStream_t st) {
+    unsigned *bad, h = 0;
+    cudaMalloc(&bad, 4);
+    cudaMemsetAsync(bad, 0, 4, st);
+    k_fp8_mismatch<<<(unsigned)(((size_t)rows * k + 255) / 256), 256, 0, st>>>((const uint8_t *)q, (const uint8_t *)scale,
+                                                                             (const __nv_bfloat16 *)w, rows, k, bad);
+    cudaMemcpyAsync(&h, bad, 4, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    cudaFree(bad);
+    return h;
 }
 void stbl_quant_fp8_tiles(void *q, void *scale, const void *w, int rows, int k, cudaStream_t st) {
     k_quant_fp8_tiles<<<dim3(k / 32, rows / 32), 256, 0, st>>>((uint8_t *)q, (uint8_t *)scale, (const __nv_bfloat16 *)w, k);

@@ -101,6 +101,7 @@ struct Linear {  // FP8 weight with E8M0 32x32 block scales, BF16 or F32
 };
 
 struct Layer {
+    void *wo_a8 = nullptr, *wo_a8s = nullptr;  // wo_a as exact FP8 (STBL_WOA8, default on); its BF16 copy is freed
     float *hc_fn[2], *hc_scale[2], *hc_base[2], *norm[2];  // [0] attention, [1] ffn
     float *sinks, *q_norm, *kv_norm;
     Linear wq_a, wq_b, wkv, wo_a, wo_b;
@@ -352,6 +353,25 @@ float *upload_f32(const GgufFile &f, const std::string &name) {
     const GgufTensor &t = need(f, name);
     if (t.type != QT_F32) throw std::runtime_error(name + " is not F32");
     return (float *)upload(f, t);
+}
+
+// The checkpoint stores wo_a in FP8 (e4m3, e8m0 per 32 x 32) and the conversion widened it to BF16 exactly;
+// the FP8 copy rebuilt here is used only if it gives back every BF16 value, so the GEMV is bit for bit the same.
+void wo_a_fp8(Layer &l, cudaStream_t st) {
+    if (const char *e = getenv("STBL_WOA8"); e && e[0] && !atoi(e)) return;
+    if (l.wo_a.type != QT_BF16 || l.wo_a.rows % 32 || l.wo_a.k % 32) return;
+    const size_t n = (size_t)l.wo_a.rows * l.wo_a.k;
+    CK(cudaMalloc(&l.wo_a8, n));
+    CK(cudaMalloc(&l.wo_a8s, n / 1024));
+    stbl_quant_fp8_tiles(l.wo_a8, l.wo_a8s, l.wo_a.w, l.wo_a.rows, l.wo_a.k, st);
+    if (stbl_fp8_mismatch(l.wo_a8, l.wo_a8s, l.wo_a.w, l.wo_a.rows, l.wo_a.k, st) != 0) {
+        CK(cudaFree(l.wo_a8));
+        CK(cudaFree(l.wo_a8s));
+        l.wo_a8 = l.wo_a8s = nullptr;
+        return;
+    }
+    CK(cudaFree(l.wo_a.w));
+    l.wo_a.w = nullptr;
 }
 
 Linear load_linear(const GgufFile &f, const std::string &name) {
@@ -1234,6 +1254,14 @@ void index_pick(stbl_model *m, int il, int j, int comp_len) {
     CK(cudaStreamSynchronize(m->st));
 }
 
+// low = wo_a o, grouped (block-diagonal over the o_groups); the exact FP8 copy when there is one.
+void wo_a_gemv(stbl_model *m, const Layer &l, int n) {
+    const Cfg &c = m->c;
+    const size_t qd = (size_t)c.heads * c.head_dim;
+    if (l.wo_a8) stbl_gemv_fp8w_n(m->low, l.wo_a8, l.wo_a8s, m->o, qd, c.o_groups * c.o_rank, (int)qd / c.o_groups, 1, c.o_rank, n, m->st);
+    else stbl_gemv_bf16_n(m->low, l.wo_a.w, m->o, qd, c.o_groups * c.o_rank, (int)qd / c.o_groups, 1, c.o_rank, n, m->st);
+}
+
 void attention(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
@@ -1320,7 +1348,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n) {
     mark(m, T_ATTN);
     stbl_rope_n(m->o, qd, cs(0), n, c.heads, c.head_dim, c.rope, 1, m->st);
     stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
-    stbl_gemv_bf16_n(m->low, l.wo_a.w, m->o, qd, c.o_groups * c.o_rank, (int)qd / c.o_groups, 1, c.o_rank, n, m->st);
+    wo_a_gemv(m, l, n);
     gemv_n(m, l.wo_b, out, m->low, n, true);
 }
 
@@ -1454,7 +1482,7 @@ void ds_attention(stbl_model *m, Layer &l, int i, const float *x, float *out) {
     CK(cudaStreamSynchronize(m->st));  // idx is a host vector
     stbl_rope_n(m->o, qd, cs(0), n, c.heads, c.head_dim, c.rope, 1, m->st);
     stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
-    stbl_gemv_bf16_n(m->low, l.wo_a.w, m->o, qd, c.o_groups * c.o_rank, (int)qd / c.o_groups, 1, c.o_rank, n, m->st);
+    wo_a_gemv(m, l, n);
     gemv_n(m, l.wo_b, out, m->low, n, true);
 }
 
@@ -1676,6 +1704,7 @@ void load_dspark(stbl_model *m, const char *path, uint64_t slot) {
         l.wq_b = load_linear(f, b + "attn_q_b");
         l.wkv = load_linear(f, b + "attn_kv");
         l.wo_a = load_linear(f, b + "attn_output_a");
+        wo_a_fp8(l, m->st);
         l.wo_b = load_linear(f, b + "attn_output_b");
         l.gate_w = upload_f32(f, b + "ffn_gate_inp.weight");
         const GgufTensor &gb = need(f, b + "exp_probs_b.bias");
@@ -1945,6 +1974,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         l.wq_b = load_linear(f, b + "attn_q_b");
         l.wkv = load_linear(f, b + "attn_kv");
         l.wo_a = load_linear(f, b + "attn_output_a");
+        wo_a_fp8(l, m->st);
         l.wo_b = load_linear(f, b + "attn_output_b");
         l.kv_source = std::find(c.kv_source.begin(), c.kv_source.end(), il) != c.kv_source.end();
         l.index_source = std::find(c.index_source.begin(), c.index_source.end(), il) != c.index_source.end();
