@@ -1849,6 +1849,9 @@ void rollback(stbl_model *m, int keep) {
 }
 
 void load(stbl_model *m, const char *path, int ctx, int slots) {
+    // early fronts need eager module loading: a kernel's first launch under lazy loading waits for the device,
+    // and a front half queued behind the flag never finishes before the back half that launches it
+    setenv("CUDA_MODULE_LOADING", "EAGER", 0);
     std::string e;
     if (!m->f.open(path, e)) throw std::runtime_error(e);
     GgufFile &f = m->f;
@@ -2033,6 +2036,12 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CU(cuMemAlloc(&m->flag, 4));
     CU(cuMemsetD32(m->flag, 0, 1));
     if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
+    CUmoduleLoadingMode lm;
+    CU(cuModuleGetLoadingMode(&lm));
+    if (m->early_on && lm == CU_MODULE_LAZY_LOADING) {  // CUDA was set up before this library (lazy): plain sequence
+        m->early_on = false;
+        fprintf(stderr, "stbl: lazy CUDA module loading, early fronts off\n");
+    }
     m->undo_cap = (size_t)c.layers * NP * 3 * c.head_dim;
     m->undo_mem = dalloc(m->undo_cap);
     const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
