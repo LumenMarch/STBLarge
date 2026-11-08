@@ -1684,9 +1684,20 @@ void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, cons
     }
     int widest = 1, sum = 0;
     for (int j = 0; j < n; j++) widest = std::max(widest, ncol[j]), sum += ncol[j];
-    // the groupings of stbl_gemv_mxfp4_cols
-    if (k / 32 % 32 ? sum >= 4 * n : sum > 4 * n) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
-    if (k / 32 % 32 == 0 && sum <= 2 * n) return mx_cv<1, 2, true>(b, n, rows, k, widest, st);
+    static const int force = [] {  // STBL_MX_G=41 / 21 / 12 (A/B): always that grouping (G, R)
+        const char *e = getenv("STBL_MX_G");
+        return e && e[0] ? atoi(e) : 0;
+    }();
+    if (force == 41) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
+    if (force == 21) return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
+    if (force == 12) return mx_cv<1, 2, true>(b, n, rows, k, widest, st);
+    // the fastest grouping by shape and columns per matrix (mx2 scan, bench_split_g.py): chunks of 32 blocks (gate / up)
+    // two rows per lane up to 2 columns per matrix, else 4 groups; otherwise (down) 4 groups once any matrix has 2 columns
+    if (k / 32 % 32 == 0) {
+        if (sum <= 2 * n) return mx_cv<1, 2, true>(b, n, rows, k, widest, st);
+        return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
+    }
+    if (sum > n) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
     return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
 }
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
