@@ -1,6 +1,6 @@
 """One layer-wise prefill of a bench input's first turn (first N tokens), timed; for profiling (nsys) and quick timings.
 
-usage: prof_prefill.py LIB.so IDS.json [N]   (uses the GPU: run as an stb task)
+usage: prof_prefill.py LIB.so IDS.json [N [LOGITS.f32]]   (uses the GPU: run as an stb task; LOGITS: the last position's logits)
 """
 import ctypes, json, os, sys, time
 
@@ -22,8 +22,12 @@ m = lib.stbl_open(CKPT.encode(), (len(ids) + 300) // 256 * 256 + 256, 0, err, 51
 if not m:
     sys.exit(err.value.decode())
 t0 = time.time()
-r = lib.stbl_prefill(m, (ctypes.c_int * len(ids))(*ids), len(ids), None)
+lib.stbl_vocab.argtypes = [P]
+lg = (ctypes.c_float * lib.stbl_vocab(m))()
+r = lib.stbl_prefill(m, (ctypes.c_int * len(ids))(*ids), len(ids), lg)
 if r < 0:
     sys.exit(lib.stbl_error(m).decode())
 print(f"prof: prefill {len(ids)} tokens {time.time() - t0:.1f}s ({len(ids) / (time.time() - t0):.1f} tok/s)", flush=True)
+if len(sys.argv) > 4:
+    open(sys.argv[4], "wb").write(bytes(lg))
 lib.stbl_close(m)
