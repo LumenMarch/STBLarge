@@ -17,7 +17,7 @@
 // STBL_SPEC_CHECK=1 runs it on the exact stream after the sum instead and counts layers whose scores equal the router's.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
-// STBL_PREFETCH=M (default 8, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
+// STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
 // the next layer finds them, with STBL_PREFETCH_THREADS (default 8) readers; reads the current layer is
 // waiting for go first. Implies STBL_LOOKAHEAD >= M. STBL_PREFETCH2=M2 also reads the top M2 of the
 // layer after next (its router on this layer's FFN input), queued behind the next layer's.
@@ -33,12 +33,12 @@
 // STBL_PF_THRESH=T (with a predictor): those prefetches read instead every expert whose probability of
 // being routed by some position reaches T (sim/miss_eval.py), most likely first, without the caps; the
 // probabilities are taken over the target layer's uncached experts only (sim/pred_cold.py models).
-// Read timing (STBL_URING): STBL_PF_EARLY=1 queues a layer's demand reads, then issues the next layer's
+// Read timing (STBL_URING): STBL_PF_EARLY=1 (default; 0: off) queues a layer's demand reads, then issues the next layer's
 // prefetches, then waits (instead of issuing them once the reads are in); STBL_PF_WITH_DEMAND=K lets K
 // prefetch pieces be in flight while demand pieces are; STBL_PF_BG=N also issues the next N guesses after
 // the capped ones as background prefetches, started only when no demand or prefetch piece is queued or
 // busy, STBL_PF_BG_INFLIGHT (default 2) at a time.
-// STBL_PF_ABANDON=1: at a layer's routing, its unrouted prefetches that are partly read stop (their other pieces are
+// STBL_PF_ABANDON=1 (default; 0: off): at a layer's routing, its unrouted prefetches that are partly read stop (their other pieces are
 // skipped, the slot is freed once the pieces being read have landed; trace K). STBL_PF_PIECE=KiB: FP4 code bytes per
 // prefetch piece (default 2048), so that fewer bytes of prefetch are in flight ahead of a demand read. STBL_PF_REFINE=1
 // (with STBL_PREFETCH2): at a layer's routing, the next layer's prefetches from a layer earlier that are not in its new
@@ -352,7 +352,7 @@ struct stbl_model {
     int pf_early = 0, pf_bgn = 0;
     int pf_refine = 0;              // STBL_PF_REFINE: drop the next layer's earlier prefetches its new guess leaves out
     uint64_t pf_refined = 0;
-    int pf_abandon = 0;             // STBL_PF_ABANDON: stop the reads of a layer's unrouted prefetches at its routing
+    int pf_abandon = 1;             // STBL_PF_ABANDON: stop the reads of a layer's unrouted prefetches at its routing
     uint64_t pf_piece = 0;          // STBL_PF_PIECE: FP4 code bytes per prefetch piece (0: kPiece)
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
     uint64_t pf_abandoned = 0;
@@ -2729,7 +2729,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->undo_win = dalloc((size_t)c.layers * kMaxPos * c.head_dim);
     const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
     m->ahead = ahead && ahead[0] ? atoi(ahead) : 0;
-    m->prefetch = pf && pf[0] ? atoi(pf) : 8;
+    m->prefetch = pf && pf[0] ? atoi(pf) : 5;
     const char *pf2 = getenv("STBL_PREFETCH2");
     m->prefetch2 = m->prefetch > 0 && pf2 && pf2[0] ? atoi(pf2) : 0;
     m->ahead = std::max(m->ahead, m->prefetch);
@@ -2737,7 +2737,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 12;
     m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 1;
     const char *pfe = getenv("STBL_PF_EARLY"), *pfb = getenv("STBL_PF_BG");
-    m->pf_early = pfe && pfe[0] ? atoi(pfe) : 0;
+    m->pf_early = pfe && pfe[0] ? atoi(pfe) : 1;
     m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
     if (const char *v = getenv("STBL_PF_ABANDON"); v && v[0]) m->pf_abandon = atoi(v);
     if (const char *v = getenv("STBL_PF_REFINE"); v && v[0]) m->pf_refine = atoi(v);

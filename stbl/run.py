@@ -230,10 +230,10 @@ def main():
             print(f"stbl: dsguess top {os.environ['STBL_DSGUESS']} layers {a0}-{min(a0 + 10, nl) - 1}: draft guesses {t[0]}, routed {t[1]}"
                   f" ({t[1] / max(t[0], 1):.0%}), covering {t[1] / max(t[2], 1):.0%} of {t[2]} routed; stale guesses {t[3]},"
                   f" routed {t[4]} ({t[4] / max(t[3], 1):.0%}); either covers {t[5] / max(t[2], 1):.0%}", flush=True)
-    if os.environ.get("STBL_PREFETCH", "8") not in ("", "0"):
+    if os.environ.get("STBL_PREFETCH", "5") not in ("", "0"):
         pf = (ctypes.c_uint64 * 4)()
         lib.stbl_prefetch(m, pf)
-        print(f"stbl: prefetch top {os.environ.get("STBL_PREFETCH", "8")}: issued {pf[0]}, routed and landed {pf[1]},"
+        print(f"stbl: prefetch top {os.environ.get("STBL_PREFETCH", "5")}: issued {pf[0]}, routed and landed {pf[1]},"
               f" routed while reading {pf[2]}, cancelled {pf[3]}", flush=True)
     torch.save({"prompt_ids": ids, "ids": out_ids, "logits": torch.stack(all_logits), "text": tok.decode(out_ids),
                 "passes": pass_log}, a.out)
