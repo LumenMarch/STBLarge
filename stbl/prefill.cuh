@@ -12,9 +12,9 @@
 // shorter prompts go through stbl_step_n. STBL_PF_KEEP (default 64): the experts that the last this many positions of a pass
 // route stay in the expert cache (as after feeding the prompt through the decode path, its newest positions' experts are
 // what the generation after it is most likely to route); the other experts read for the prefill do not displace cached
-// ones. STBL_PF_ALL (default 2048): passes of at least this many positions read every uncached expert of the next two
-// layers ahead (in a long prompt nearly every expert is routed), keeping the drive busy while the GPU computes; shorter
-// ones read ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's top k.
+// ones. A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
+// top k. STBL_PF_ALL=N (default 0: off): passes of at least N positions instead read every uncached expert of the next two
+// layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
@@ -24,7 +24,7 @@
 #include <cuda_bf16.h>
 
 struct PfState {
-    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 2048;
+    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0;
     int timing = 0;
     FILE *dump = nullptr;
     // per position of a pass
@@ -654,7 +654,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 std::vector<int> o(E);
                 std::iota(o.begin(), o.end(), 0);
                 std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
-                if (n >= p.all_n) {
+                if (p.all_n > 0 && n >= p.all_n) {
                     for (int e : o)
                         if (pool_free.empty() || !queue_read(il + 1, e, true)) break;
                     for (int e = 0; e < E && il + 2 < c.layers; e++)

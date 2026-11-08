@@ -2655,7 +2655,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.tr = env("STBL_PF_TR", 2) == 1 ? 1 : 2;
         p.min_n = env("STBL_PF_MIN", 64);
         p.keep = env("STBL_PF_KEEP", 64);
-        p.all_n = env("STBL_PF_ALL", 2048);
+        p.all_n = env("STBL_PF_ALL", 0);
         p.timing = env("STBL_PF_TIMING", 0);
         if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
         pf_alloc(m, p);
