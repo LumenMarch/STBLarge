@@ -17,8 +17,9 @@
 // route stay in the expert cache (as after feeding the prompt through the decode path, its newest positions' experts are
 // what the generation after it is most likely to route). STBL_PF_RETAIN=1 (default; 0: off): more of the experts read for
 // the prefill stay cached, into free cache slots and slots of cold cached experts (decayed use count below one use at the
-// pass's first position, so experts that decoding uses do not go): each layer takes an equal share of those slots (what a
-// layer leaves goes to the later ones) for its experts with the highest decayed use count over the pass (the counts the
+// pass's first position, so experts that decoding uses do not go): each layer takes, for its experts with the highest
+// decayed use count over the pass, what the later layers will not need if they read as many experts per layer as the layers
+// so far did on average, and at least an equal share of those slots (what a layer leaves goes to the later ones; the counts the
 // decode path would give them: one use per 8-position forward, weighted by recency); afterwards the pass's experts stand in
 // the LRU order of their last use. The pool's slots of the other experts are reused oldest first, and the experts still in
 // them at the end stay cached too (at the least recently used end, behind the ones above). A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
@@ -556,6 +557,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         std::sort(cold.begin(), cold.end());
     }
     int64_t share = p.retain ? (int64_t)m->free_slots.size() + (m->ec.slots - m->next_slot) + (int64_t)cold.size() : 0;
+    int64_t share0 = share, read_all = 0, kept_all = 0;  // for the log: the slots, the pooled experts, those kept
     std::vector<std::pair<int, uint64_t>> last_use;  // (last position, key)
     // a slot without displacing a used expert: free, never used, or a cold expert's (dropped); -1 if none
     auto spare = [&]() -> int {
@@ -834,9 +836,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     else cand.push_back(e);
                 }
                 std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return use_cur[a] > use_cur[b]; });
-                const int64_t quota = std::max<int64_t>(0, share / (c.layers - il) - kept);
-                for (int i = 0; i < (int)std::min<int64_t>(quota, (int64_t)cand.size()); i++) keep_cur[cand[i]] = 2;
-                share -= kept + std::min<int64_t>(quota, (int64_t)cand.size());
+                const int rest = c.layers - il;  // this layer and the later ones
+                read_all += kept + (int64_t)cand.size();
+                const int64_t future = (int64_t)((double)read_all / (il + 1) * (rest - 1));
+                const int64_t quota = std::max<int64_t>(0, std::max(share / rest, share - future) - kept);
+                const int64_t take = std::min<int64_t>(quota, (int64_t)cand.size());
+                for (int i = 0; i < (int)take; i++) keep_cur[cand[i]] = 2;
+                share -= kept + take;
+                kept_all += kept + take;
             }
             // read ahead: the next layer's experts that its router, on this layer's FFN input, puts in some position's top
             // K, by how many positions do (only while the pool has room for them besides this layer's); in a long pass every
@@ -965,6 +972,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     }
     for (int s : pool_free) m->free_slots.push_back(s);
     if (p.timing) fprintf(stderr, "stbl: prefill reads %lu experts\n", (unsigned long)rd.reads);
+    if (p.retain)
+        fprintf(stderr, "stbl: prefill of %d positions keeps %ld of the %ld experts it read (%ld spare slots, %zu of them cold), "
+                "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());
     // the logits of the last position
     const int jl = n - 1;
     stbl_bf16_to_f32_async(p.h, p.hb + (size_t)jl * H, H, m->st);
