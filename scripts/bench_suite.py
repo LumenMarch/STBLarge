@@ -167,7 +167,7 @@ def build(bench):
               f"(first {len(ids[0])}, later max {max(map(len, ids[1:]), default=0)})")
 
 
-def run(out, name, bench, lib_path):
+def run(out_path, name, bench, lib_path):
     import torch
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
     from run import VerifyCost, drafts_to_verify
@@ -276,8 +276,8 @@ def run(out, name, bench, lib_path):
            "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
            "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3)}
     torch.save({"name": name, "fed_ids": fed, "gen_ids": gens, "top2": top2,
-                "text": [tok.decode(g) for g in gens]}, f"{out_dir(out)}/{name}.pt")
-    json.dump(res, open(f"{out}/{name}.json", "w"), indent=1)
+                "text": [tok.decode(g) for g in gens]}, f"{out_path}/{name}.pt")
+    json.dump(res, open(f"{out_path}/{name}.json", "w"), indent=1)
     print(f"suite: {name} decode {res['decode_tok_s']} tok/s over {gen} tokens; prefill {res['prefill_tokens']} tokens "
           f"{pre:.0f}s ({res['prefill_tok_s']} tok/s)", flush=True)
 
