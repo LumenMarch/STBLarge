@@ -172,6 +172,8 @@ def main():
             alt = (ctypes.c_int * 5)()
             lib.stbl_draft_alt(m, alt)
             pass_log.append((list(conf), n_d, k, list(alt), g[k] if k < n_d else -1))
+        elif os.environ.get("STBL_DRAFT_TOPK"):  # the drafts and the verify's greedy tokens
+            pass_log.append((list(conf), n_d, k, list(d), list(g)))
         else:
             pass_log.append((list(conf), n_d, k))
         if lib.stbl_rollback(m, k + 1) < 0:

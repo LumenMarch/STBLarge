@@ -43,6 +43,8 @@
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
 // positions expected actual", actual = the uncached experts it routes that no earlier position does.
 // STBL_DRAFT_ALT=1 also finds each draft's runner-up token on the host (stbl_draft_alt; slow, for measuring).
+// STBL_DRAFT_TOPK=FILE appends per draft (measuring, slow): int32 pos, token, then per draft position k the top 16 of
+// logits + markov bias (int32 ids[16], float values[16]) and the top 64 of the logits alone (int32 ids[64], float[64]).
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
 // expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
@@ -373,6 +375,7 @@ struct stbl_model {
     int *ds_ids = nullptr, *ds_pi = nullptr;
     bool draft_alt = false;
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
+    FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
@@ -2081,6 +2084,26 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
             }
             m->alt[k] = b2;
         }
+        if (m->draft_topk) {  // STBL_DRAFT_TOPK: the top candidates of row k with and without the bias, on the host
+            const std::vector<float> row = to_host(m, m->logits + (size_t)k * c.vocab, c.vocab), b = to_host(m, m->ds_bias, c.vocab);
+            std::vector<float> rb(c.vocab);
+            for (int v = 0; v < c.vocab; v++) rb[v] = row[v] + b[v];
+            if (k == 0) {
+                const int head[2] = {m->pos, token};
+                fwrite(head, 4, 2, m->draft_topk);
+            }
+            for (int t = 0; t < 2; t++) {
+                const std::vector<float> &x = t ? row : rb;
+                const int K = t ? 64 : 16;
+                std::vector<int> ix(c.vocab);
+                for (int v = 0; v < c.vocab; v++) ix[v] = v;
+                std::partial_sort(ix.begin(), ix.begin() + K, ix.end(), [&](int p, int q) { return x[p] > x[q]; });
+                std::vector<float> val(K);
+                for (int j = 0; j < K; j++) val[j] = x[ix[j]];
+                fwrite(ix.data(), 4, K, m->draft_topk);
+                fwrite(val.data(), 4, K, m->draft_topk);
+            }
+        }
     }
     std::vector<int> id(n);
     CK(cudaMemcpyAsync(id.data(), m->ds_ids, n * sizeof(int), cudaMemcpyDeviceToHost, m->st));
@@ -2713,6 +2736,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->pr_h = dalloc(NP * rank);
     }
     if (const char *da = getenv("STBL_DRAFT_ALT"); da && da[0] && atoi(da)) m->draft_alt = true;
+    if (const char *dt = getenv("STBL_DRAFT_TOPK"); dt && dt[0] && !(m->draft_topk = fopen(dt, "wb")))
+        throw std::runtime_error("cannot open STBL_DRAFT_TOPK");
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
@@ -2887,6 +2912,7 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump_moe) fclose(m->dump_moe);
     if (m && m->dump_attn) fclose(m->dump_attn);
     if (m && m->costlog) fclose(m->costlog);
+    if (m && m->draft_topk) fclose(m->draft_topk);
     if (m && m->spec) {
         fprintf(stderr, "stbl: spec guesses %llu, GPU %.3f ms each\n", (unsigned long long)m->sp_runs,
                 m->sp_ms / std::max<uint64_t>(m->sp_runs, 1));
