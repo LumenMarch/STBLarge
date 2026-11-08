@@ -906,6 +906,87 @@ __global__ void k_attn_out(float *out, const float *kv1, int n1, const float *kv
     for (int hh = 0; hh < kAttnHeads; hh++) out[(size_t)(h0 + hh) * d + i] = bf16r(a[hh] / red[hh][0]);
 }
 
+// k_attn_out with the same arithmetic in fewer instructions per pick, and the exps added off the critical path: the picks
+// with a row (idx >= 0; the others add nothing) listed once per block in order with their row pointers and the 4 heads'
+// bf16(exp) side by side (one 16-byte read per pick), each head's maximum by one warp (max is exact, so any order gives the
+// same value), and the exps of each head added in index order by one thread of an extra warp while the other warps
+// accumulate their output dims over the listed picks in order.
+constexpr int kAttnDims = 256;  // output dims per block (blockDim.x = kAttnDims + 32)
+
+__global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, const float *kv1, int n1, const float *kv2,
+                                                               const int *idx, int n_idx, const float *sink, int d) {
+    extern __shared__ __align__(16) float sm[];
+    float *sc = sm;                                         // [head][pick] scores, then exps
+    float4 *pr = (float4 *)(sc + kAttnHeads * n_idx);       // [listed pick] bf16(exp) of the 4 heads
+    const float **row = (const float **)(pr + n_idx);       // [listed pick] kv row
+    int *tl = (int *)(row + n_idx);                         // [listed pick] its index t
+    __shared__ float red[kAttnHeads][2];
+    __shared__ int n_list;
+    const int h0 = blockIdx.x * kAttnHeads, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    for (int t = threadIdx.x; t < kAttnHeads * n_idx; t += blockDim.x) sc[t] = g_attn_sc[(size_t)h0 * n_idx + t];
+    __syncthreads();
+    if (warp < kAttnHeads) {
+        const float *s = sc + warp * n_idx;
+        float mx = -1e30f;
+        for (int t = lane; t < n_idx; t += 32) mx = fmaxf(mx, s[t]);
+        mx = warp_max(mx);
+        if (lane == 0) red[warp][1] = mx;
+    } else if (warp == kAttnHeads) {
+        int base = 0;
+        for (int t0 = 0; t0 < n_idx; t0 += 32) {
+            const int t = t0 + lane, r = t < n_idx ? idx[t] : -1;
+            const unsigned m = __ballot_sync(0xffffffffu, r >= 0);
+            if (r >= 0) {
+                const int p = base + __popc(m & ((1u << lane) - 1));
+                row[p] = r < n1 ? kv1 + (size_t)r * d : kv2 + (size_t)(r - n1) * d;
+                tl[p] = t;
+            }
+            base += __popc(m);
+        }
+        if (lane == 0) n_list = base;
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < kAttnHeads * n_idx; t += blockDim.x) sc[t] = expf(sc[t] - red[t / n_idx][1]);
+    __syncthreads();
+    const int nl = n_list;
+    for (int p = threadIdx.x; p < nl; p += blockDim.x) {
+        const int t = tl[p];
+        pr[p] = make_float4(bf16r(sc[t]), bf16r(sc[n_idx + t]), bf16r(sc[2 * n_idx + t]), bf16r(sc[3 * n_idx + t]));
+    }
+    __syncthreads();
+    const int i = blockIdx.y * kAttnDims + threadIdx.x;
+    float a[kAttnHeads] = {};
+    if (threadIdx.x >= kAttnDims) {  // the extra warp: the sums of exps
+        if (lane < kAttnHeads) {
+            const float *s = sc + lane * n_idx;
+            float sum = 0.f;
+            for (int t = 0; t < n_idx; t++) sum += s[t];
+            red[lane][0] = sum + expf(sink[h0 + lane] - red[lane][1]);
+        }
+    } else if (i < d) {
+        int p = 0;
+        for (; p + 32 <= nl; p += 32) {
+            float v[32];
+#pragma unroll
+            for (int u = 0; u < 32; u++) v[u] = row[p + u][i];
+#pragma unroll
+            for (int u = 0; u < 32; u++) {
+                const float4 q = pr[p + u];
+                a[0] += q.x * v[u], a[1] += q.y * v[u], a[2] += q.z * v[u], a[3] += q.w * v[u];
+            }
+        }
+        for (; p < nl; p++) {
+            const float v = row[p][i];
+            const float4 q = pr[p];
+            a[0] += q.x * v, a[1] += q.y * v, a[2] += q.z * v, a[3] += q.w * v;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < kAttnDims && i < d)
+#pragma unroll
+        for (int hh = 0; hh < kAttnHeads; hh++) out[(size_t)(h0 + hh) * d + i] = bf16r(a[hh] / red[hh][0]);
+}
+
 // Router scores: s = sqrt(softplus(logit)) (softplus threshold 20 as torch).
 __global__ void k_sqrt_softplus(float *s, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1328,8 +1409,12 @@ void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, cons
     k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
         q, kv1, n1, kv2, idx, n_idx, d, scale);
     // heads % kAttnHeads == 0
-    k_attn_out<<<dim3(heads / kAttnHeads, GRID(d, 256)), 256, (size_t)(2 * kAttnHeads + 1) * n_idx * sizeof(float), st>>>(
-        out, kv1, n1, kv2, idx, n_idx, sink, d);
+    if (kernels_old())
+        k_attn_out<<<dim3(heads / kAttnHeads, GRID(d, 256)), 256, (size_t)(2 * kAttnHeads + 1) * n_idx * sizeof(float), st>>>(
+            out, kv1, n1, kv2, idx, n_idx, sink, d);
+    else  // smem: scores [4][n_idx], then per listed pick 4 bf16(exp), a row pointer and its index
+        k_attn_out_list<<<dim3(heads / kAttnHeads, GRID(d, kAttnDims)), kAttnDims + 32,
+                      (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out, kv1, n1, kv2, idx, n_idx, sink, d);
 }
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st) { k_sqrt_softplus<<<GRID(n, 256), 256, 0, st>>>(s, n); }
 void stbl_swiglu(float *out, const float *g, const float *u, float weight, float limit, int n, cudaStream_t st) {
