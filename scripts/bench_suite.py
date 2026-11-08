@@ -191,10 +191,14 @@ def run(out_path, name, bench, lib_path):
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
     lib.stbl_close.argtypes = [ctypes.c_void_p]
+    layerwise = os.environ.get("STBL_PREFILL_LAYERWISE", "0") not in ("", "0")  # 逐层预填充（stbl_prefill）
+    if layerwise:
+        lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
 
     def check(r):
         if r < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+        return r
 
     def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -219,8 +223,12 @@ def run(out_path, name, bench, lib_path):
     for t, ids in enumerate(turns):
         feed = pending + ids
         t0 = time.time()
-        for p in range(0, len(feed), 8):
-            buf, nx = step_n(feed[p:p + 8])
+        if layerwise:
+            buf = torch.empty(1, vocab, dtype=torch.float32)
+            nx = [check(lib.stbl_prefill(m, (ctypes.c_int * len(feed))(*feed), len(feed), ctypes.c_void_p(buf.data_ptr())))]
+        else:
+            for p in range(0, len(feed), 8):
+                buf, nx = step_n(feed[p:p + 8])
         pre_s = time.time() - t0
         fed.append(feed)
         out, tops = [nx[-1]], [buf[-1].topk(2).values]

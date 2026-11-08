@@ -186,7 +186,7 @@ void pf_reader_loop(stbl_model *m, PfReader *r) {
             r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty(); });
             if (r->stop) return;
             auto &from = r->q.empty() ? r->qp : r->q;
-            while (!from.empty() && batch.size() < 2) batch.push_back(from.front()), from.pop_front();
+            while (!from.empty() && batch.size() < 4) batch.push_back(from.front()), from.pop_front();
         }
         std::vector<Piece> ps;
         for (auto &j : batch) expert_pieces(m, j->layer, j->e, j->dst, ps);
