@@ -12,7 +12,10 @@
 // shorter prompts go through stbl_step_n. STBL_PF_KEEP (default 64): the experts that the last this many positions of a pass
 // route stay in the expert cache (as after feeding the prompt through the decode path, its newest positions' experts are
 // what the generation after it is most likely to route); the other experts read for the prefill do not displace cached
-// ones. STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
+// ones. STBL_PF_ALL (default 2048): passes of at least this many positions read every uncached expert of the next two
+// layers ahead (in a long prompt nearly every expert is routed), keeping the drive busy while the GPU computes; shorter
+// ones read ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's top k.
+// STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
 
@@ -21,7 +24,7 @@
 #include <cuda_bf16.h>
 
 struct PfState {
-    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64;
+    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 2048;
     int timing = 0;
     FILE *dump = nullptr;
     // per position of a pass
@@ -633,17 +636,24 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             }
             for (uint64_t key : convert) adopt(key);  // after this layer's cached experts were touched: none is evicted
             // read ahead: the next layer's experts that its router, on this layer's FFN input, puts in some position's top
-            // K, by how many positions do (only while the pool has room for them besides this layer's)
+            // K, by how many positions do (only while the pool has room for them besides this layer's); in a long pass every
+            // uncached expert of the next two layers, while the pool has room
             if (il + 1 < c.layers) {
                 std::vector<int> cnt(E, 0);
                 for (int j = 0; j < n; j++)
                     for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) cnt[e]++;
-                std::vector<int> o;
-                for (int e = 0; e < E; e++)
-                    if (cnt[e]) o.push_back(e);
+                std::vector<int> o(E);
+                std::iota(o.begin(), o.end(), 0);
                 std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
-                for (int e : o)
-                    if ((int)pool_free.size() <= E || !queue_read(il + 1, e, true)) break;
+                if (n >= p.all_n) {
+                    for (int e : o)
+                        if (pool_free.empty() || !queue_read(il + 1, e, true)) break;
+                    for (int e = 0; e < E && il + 2 < c.layers; e++)
+                        if (pool_free.empty() || !queue_read(il + 2, e, true)) break;
+                } else {
+                    for (int e : o)
+                        if (!cnt[e] || (int)pool_free.size() <= E || !queue_read(il + 1, e, true)) break;
+                }
             }
             pf_mark(m, p, 6, t_last);
             // experts already in place first, then the rest in read order
