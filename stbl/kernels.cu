@@ -1038,34 +1038,82 @@ __global__ void k_hc_post(float *out, const float *x, const float *res, const fl
 // accumulates each output dim over the picks in order, loading 32 picks ahead of the additions.
 constexpr int kAttnMax = 64 * 1024;  // heads x picks
 constexpr int kAttnHeads = 4;  // heads per k_attn_out block: each kv value loaded serves them all
-__device__ float g_attn_sc[kAttnMax];
+__device__ float g_attn_sc[8 * kAttnMax];  // [query (blockIdx.z)][head][pick]
+
+// The rows one query reads, in order (nullptr: none): the list idx into the window cache kv1 (idx < n1) or the
+// compressed cache kv2 (row idx - n1), -1 = none.
+struct AttnList {
+    const int *idx;
+    int n_idx, n1, d;
+    const float *kv1, *kv2;
+    __device__ void at(int) {}
+    __device__ int count() const { return n_idx; }
+    __device__ const float *row(int t) const {
+        const int r = idx[t];
+        return r < 0 ? nullptr : r < n1 ? kv1 + (size_t)r * d : kv2 + (size_t)(r - n1) * d;
+    }
+};
+
+// Query z of the positions first, first + 1, ... (first = *pos_dev when given, else pos0), each with the list that
+// stbl_attn_idx builds for it: its nwin = min(w, pos + 1) window slots in slot order, then its npick = min(ktop,
+// (pos + 1) / ratio) picks (none when ratio is 0; codes as AttnList with n1 = w). The window cache still holds the rows
+// from before these positions: a slot that one of them at or before pos wrote last is read from its row of kvs.
+struct AttnBatch {
+    const float *win, *kv2, *kvs;
+    const int *picks, *pos_dev;
+    int w, pos0, ktop, ratio, pstride, d;
+    int first, pos, nwin, npick;
+    const int *pk;
+    __device__ void at(int z) {
+        first = pos_dev ? *pos_dev : pos0;
+        pos = first + z;
+        nwin = min(w, pos + 1);
+        npick = ratio ? min(ktop, (pos + 1) / ratio) : 0;
+        pk = picks + (size_t)z * pstride;
+    }
+    __device__ int count() const { return nwin + npick; }
+    __device__ const float *slot(int s) const {
+        const int p = pos - (pos - s) % w;  // the latest position <= pos in slot s
+        return p >= first ? kvs + (size_t)(p - first) * d : win + (size_t)s * d;
+    }
+    __device__ const float *row(int t) const {
+        if (t < nwin) return slot(t);
+        const int r = pk[t - nwin];
+        return r < 0 ? nullptr : r < w ? slot(r) : kv2 + (size_t)(r - w) * d;
+    }
+};
 
 // kScoreHeads heads x 16 picks per block, one pick per warp at a time: the kv row is loaded once and
 // dotted with each head's q (staged in shared memory), each dot added as the reference does.
 constexpr int kScoreHeads = 8;
 
-__global__ void k_attn_scores(const float *q, const float *kv1, int n1, const float *kv2, const int *idx, int n_idx,
-                              int d, float scale) {
+// Query blockIdx.z (q + z * qstride; scores at g_attn_sc + z * kAttnMax) reads the rows `rows` gives for it.
+template <class R>
+__global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, float scale) {
     extern __shared__ float qs[];  // [kScoreHeads][d]
+    rows.at(blockIdx.z);
+    const int n_idx = rows.count();
+    if ((int)blockIdx.y * 16 >= n_idx) return;  // several queries: the grid of the longest list
+    q += blockIdx.z * qstride;
+    float *g_sc = g_attn_sc + (size_t)blockIdx.z * kAttnMax;
     const int h0 = blockIdx.x * kScoreHeads, lane = threadIdx.x & 31;
     for (int i = threadIdx.x; i < kScoreHeads * d; i += blockDim.x) qs[i] = q[(size_t)h0 * d + i];
     __syncthreads();
     const int t_end = min(n_idx, (int)(blockIdx.y + 1) * 16);
     for (int t = blockIdx.y * 16 + threadIdx.x / 32; t < t_end; t += blockDim.x / 32) {
-        const int r = idx[t];
-        const float *row = r < n1 ? kv1 + (size_t)r * d : kv2 + (size_t)(r - n1) * d;
+        const float *row = rows.row(t);
         float v[16];  // d <= 512
-        if (r >= 0)
+        if (row)
 #pragma unroll
             for (int c = 0; c < 16; c++) v[c] = lane + c * 32 < d ? row[lane + c * 32] : 0.f;
         for (int hh = 0; hh < kScoreHeads; hh++) {
             float a = 0.f;
-            if (r >= 0)
+            if (row)
 #pragma unroll
                 for (int c = 0; c < 16; c++)
                     if (lane + c * 32 < d) a += qs[hh * d + lane + c * 32] * v[c];
             a = warp_sum(a);
-            if (lane == 0) g_attn_sc[(size_t)(h0 + hh) * n_idx + t] = r >= 0 ? a * scale : -INFINITY;
+            if (lane == 0) g_sc[(size_t)(h0 + hh) * n_idx + t] = row ? a * scale : -INFINITY;
         }
     }
 }
@@ -1132,9 +1180,15 @@ __global__ void k_attn_out(float *out, const float *kv1, int n1, const float *kv
 // accumulate their output dims over the listed picks in order.
 constexpr int kAttnDims = 256;  // output dims per block (blockDim.x = kAttnDims + 32)
 
-__global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, const float *kv1, int n1, const float *kv2,
-                                                               const int *idx, int n_idx, const float *sink, int d) {
+// Query blockIdx.z: out + z * ostride, rows and scores as k_attn_scores.
+template <class R>
+__global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, size_t ostride, R rows, const float *sink,
+                                                               int d) {
     extern __shared__ __align__(16) float sm[];
+    rows.at(blockIdx.z);
+    const int n_idx = rows.count();
+    out += blockIdx.z * ostride;
+    const float *g_sc = g_attn_sc + (size_t)blockIdx.z * kAttnMax;
     float *sc = sm;                                         // [head][pick] scores, then exps
     float4 *pr = (float4 *)(sc + kAttnHeads * n_idx);       // [listed pick] bf16(exp) of the 4 heads
     const float **row = (const float **)(pr + n_idx);       // [listed pick] kv row
@@ -1142,7 +1196,7 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, co
     __shared__ float red[kAttnHeads][2];
     __shared__ int n_list;
     const int h0 = blockIdx.x * kAttnHeads, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    for (int t = threadIdx.x; t < kAttnHeads * n_idx; t += blockDim.x) sc[t] = g_attn_sc[(size_t)h0 * n_idx + t];
+    for (int t = threadIdx.x; t < kAttnHeads * n_idx; t += blockDim.x) sc[t] = g_sc[(size_t)h0 * n_idx + t];
     __syncthreads();
     if (warp < kAttnHeads) {
         const float *s = sc + warp * n_idx;
@@ -1153,11 +1207,12 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, co
     } else if (warp == kAttnHeads) {
         int base = 0;
         for (int t0 = 0; t0 < n_idx; t0 += 32) {
-            const int t = t0 + lane, r = t < n_idx ? idx[t] : -1;
-            const unsigned m = __ballot_sync(0xffffffffu, r >= 0);
-            if (r >= 0) {
+            const int t = t0 + lane;
+            const float *rw = t < n_idx ? rows.row(t) : nullptr;
+            const unsigned m = __ballot_sync(0xffffffffu, rw != nullptr);
+            if (rw) {
                 const int p = base + __popc(m & ((1u << lane) - 1));
-                row[p] = r < n1 ? kv1 + (size_t)r * d : kv2 + (size_t)(r - n1) * d;
+                row[p] = rw;
                 tl[p] = t;
             }
             base += __popc(m);
@@ -1459,6 +1514,16 @@ __global__ void k_attn_idx(int *aidx, int nwin, const int *picks, int npick) {
     else if (i < nwin + npick) aidx[i] = picks[i - nwin];
 }
 
+// Row blockIdx.y of kvs into window slot (first + y) % w (first as AttnBatch), the slot's old row to undo first.
+__global__ void k_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int d) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    const int s = ((pos_dev ? *pos_dev : pos0) + blockIdx.y) % w;
+    float *dst = win + (size_t)s * d + i;
+    if (undo) undo[(size_t)blockIdx.y * d + i] = *dst;
+    *dst = kvs[(size_t)blockIdx.y * d + i];
+}
+
 }  // namespace
 
 // ---- host wrappers --------------------------------------------------------------------------------
@@ -1652,15 +1717,30 @@ void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, cons
                       int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st) {
     // heads * n_idx <= kAttnMax (64 heads, at most window + index_topk + 8 picks)
     // heads % kScoreHeads == 0, d <= 512
+    const AttnList rows{idx, n_idx, n1, d, kv1, kv2};
     k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
-        q, kv1, n1, kv2, idx, n_idx, d, scale);
+        rows, q, 0, d, scale);
     // heads % kAttnHeads == 0
     if (kernels_old())
         k_attn_out<<<dim3(heads / kAttnHeads, GRID(d, 256)), 256, (size_t)(2 * kAttnHeads + 1) * n_idx * sizeof(float), st>>>(
             out, kv1, n1, kv2, idx, n_idx, sink, d);
     else  // smem: scores [4][n_idx], then per listed pick 4 bf16(exp), a row pointer and its index
         k_attn_out_list<<<dim3(heads / kAttnHeads, GRID(d, kAttnDims)), kAttnDims + 32,
-                      (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out, kv1, n1, kv2, idx, n_idx, sink, d);
+                      (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out, 0, rows, sink, d);
+}
+void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                        const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
+                        int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
+    const AttnBatch rows{win, kv2, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
+    const size_t qd = (size_t)heads * d;
+    k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+        rows, q, qd, d, scale);
+    k_attn_out_list<<<dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
+                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out, qd, rows, sink, d);
+}
+void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int n, int d,
+                    cudaStream_t st) {
+    k_win_write<<<dim3(GRID(d, 256), n), 256, 0, st>>>(win, w, kvs, undo, pos_dev, pos0, d);
 }
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st) { k_sqrt_softplus<<<GRID(n, 256), 256, 0, st>>>(s, n); }
 void stbl_swiglu(float *out, const float *g, const float *u, float weight, float limit, int n, cudaStream_t st) {

@@ -59,6 +59,9 @@
 // attention loop, and from there to the router scores and the shared expert) as CUDA graphs, captured once per layer,
 // position count and buffer parity; the RoPE rows of those stretches come from the forward's first position on the
 // device (d_pos). Not with STBL_TIMING, STBL_DUMP_ATTN or STBL_EARLY.
+// STBL_ATTN_BATCH=1 (default; 0: position by position) runs the sparse attention of all of a forward's positions in one
+// launch each (scores, outputs) and then writes their window KV slots in one more, at the start of the second stretch
+// (so inside its CUDA graph); the per-position loop keeps only the compressor and indexer work of the layers that have it.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -301,6 +304,7 @@ struct stbl_model {
     float *b_in = nullptr, *b_out = nullptr;  // the back half's hc_post buffers
     // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
     bool graphs = true, graph_now = false, capturing = false;
+    bool attn_batch = true;  // STBL_ATTN_BATCH
     CUdeviceptr d_pos = 0;
     float *pre_mix0 = nullptr, *h0 = nullptr;
     std::unordered_map<uint64_t, cudaGraphExec_t> gexec;
@@ -329,6 +333,7 @@ struct stbl_model {
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;
     size_t undo_cap = 0, undo_used = 0;
+    float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window slots' saved rows [layer][kMaxPos][head_dim]
     // DSpark draft head (STBL_DSPARK, the checkpoint's mtp.*): layers, resident experts [3][128][slot] (STBL_DRAFT_RESIDENT=1;
     // else they live in the expert cache, and ds_hits / ds_misses count their lookups), main_x inputs mh
     // [kMaxPos][3 targets][dim] of the last forward, draft windows filled through ds_pos
@@ -1336,6 +1341,14 @@ int owner_of(const Cfg &c, int il) {
     return o;
 }
 
+// The compression ratio of the latest index source layer up to il (whose picks layer il reads).
+int pick_ratio(const Cfg &c, int il) {
+    int r = 0;
+    for (int s : c.index_source) if (s <= il) r = c.ratio[s];
+    if (!r) throw std::runtime_error("no index source layer before a compressed layer");
+    return r;
+}
+
 // official select_candidate_blocks for one decode query: blocks scored by their best position, the
 // newest (partial) block pinned, top `blocks` blocks kept.
 std::vector<char> candidate_mask(const std::vector<float> &s, int n, int blocks, int block) {
@@ -1434,6 +1447,17 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
         return;
     }
     if (part == 2) {
+        if (m->attn_batch) {  // all positions at once, then their window slots (the loop logged the undo records)
+            const int *pd = m->graph_now ? (const int *)m->d_pos : nullptr;
+            const int rs = ratio ? pick_ratio(c, il) : 0, last = (int)m->pos + n - 1;
+            const int nmax = m->graph_now ? c.window + (ratio ? c.index_topk : 0)
+                                          : std::min(c.window, last + 1) + (ratio ? std::min(c.index_topk, (last + 1) / rs) : 0);
+            stbl_sparse_attn_n(m->o, m->q, l.win_kv, c.window, ratio ? m->L[owner_of(c, il)].comp_kv : l.win_kv, m->kvs,
+                               m->picks, c.index_topk, c.index_topk, rs, pd, (int)m->pos, n, nmax, l.sinks, c.heads,
+                               c.head_dim, (float)(1.0 / sqrt((double)c.head_dim)), m->st);
+            stbl_win_write(l.win_kv, c.window, m->kvs, m->batch_n > 1 ? m->undo_win + (size_t)il * kMaxPos * c.head_dim : nullptr,
+                           pd, (int)m->pos, n, c.head_dim, m->st);
+        }
         mark(m, T_ATTN);
         rope_pos(m, ratio, m->o, qd, n, c.heads, c.head_dim, 1);
         stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
@@ -1446,8 +1470,12 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     for (int j = 0; j < n; j++) {
         const int pos = m->pos + j;
         float *slot_kv = l.win_kv + (size_t)(pos % c.window) * c.head_dim;
-        undo_save(m, slot_kv, c.head_dim, j);
-        CK(cudaMemcpyAsync(slot_kv, m->kvs + (size_t)j * c.head_dim, (size_t)c.head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+        if (!m->attn_batch) {
+            undo_save(m, slot_kv, c.head_dim, j);
+            CK(cudaMemcpyAsync(slot_kv, m->kvs + (size_t)j * c.head_dim, (size_t)c.head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+        } else if (m->batch_n > 1) {  // part 2 saves the slot there before writing it
+            m->undo.push_back({slot_kv, m->undo_win + ((size_t)il * kMaxPos + j) * c.head_dim, (size_t)c.head_dim, j});
+        }
         const int nwin = std::min(c.window, pos + 1);
         if (ratio) {
             const int comp_len = (pos + 1) / ratio;
@@ -1490,6 +1518,10 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
             }
         }
         const int npick = ratio ? m->npick[j] : 0;
+        if (m->attn_batch) {  // part 2 counts the picks from the position
+            if (ratio && npick != std::min(c.index_topk, (pos + 1) / pick_ratio(c, il))) throw std::runtime_error("unexpected pick count");
+            continue;
+        }
         int *aidx = m->attn_idx + (size_t)j * (c.window + c.index_topk + 8);
         stbl_attn_idx(aidx, nwin, m->picks + (size_t)j * c.index_topk, npick, m->st);
         stbl_sparse_attn(m->o + (size_t)j * qd, m->q + (size_t)j * qd, l.win_kv, c.window, comp_kv ? comp_kv : l.win_kv,
@@ -2423,6 +2455,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CU(cuMemsetD32(m->flag, 0, 1));
     if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
     if (const char *gr = getenv("STBL_GRAPH"); gr && gr[0]) m->graphs = atoi(gr) != 0;
+    if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) m->attn_batch = atoi(ab) != 0;
     CU(cuMemAlloc(&m->d_pos, 4));
     m->pre_mix0 = m->pre_mix, m->h0 = m->h;
     if (const char *et = getenv("STBL_EARLY_TRACE"); et && et[0]) m->etrace = atoi(et) != 0;
@@ -2434,6 +2467,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     m->undo_cap = (size_t)c.layers * NP * 3 * c.head_dim;
     m->undo_mem = dalloc(m->undo_cap);
+    m->undo_win = dalloc((size_t)c.layers * kMaxPos * c.head_dim);
     const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
     m->ahead = ahead && ahead[0] ? atoi(ahead) : 0;
     m->prefetch = pf && pf[0] ? atoi(pf) : 8;

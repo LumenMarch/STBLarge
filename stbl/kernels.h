@@ -55,6 +55,17 @@ void stbl_hc_post_n(float *out, const float *x, const float *res, const float *p
                     int dim, int n_pos, cudaStream_t st);
 void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, const float *kv2, const int *idx,
                       int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st);
+// n <= 8 consecutive positions pos0 .. pos0 + n - 1 (pos0 = *pos_dev when given), one launch for all: position j as
+// stbl_attn_idx + stbl_sparse_attn give it once the window slots of positions 0..j are written (q, out [n][heads][d];
+// picks + j * pstride; nwin = min(w, pos + 1), npick = ratio ? min(ktop, (pos + 1) / ratio) : 0), while the window cache
+// win still holds the rows from before them: their own rows are read from kvs [n][d]. n_idx_max >= each nwin + npick.
+void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                        const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
+                        int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
+// kvs row j into window slot (pos0 + j) % w, j < n <= w (pos0 = *pos_dev when given), the slot's old row first to
+// undo + j * d (unless undo is null).
+void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int n, int d,
+                    cudaStream_t st);
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st);
 void stbl_swiglu(float *out, const float *g, const float *u, float weight, float limit, int n, cudaStream_t st);
 // count <= kMxBatch consecutive n-long segments, segment j scaled by weights[j].
