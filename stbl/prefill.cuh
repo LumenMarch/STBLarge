@@ -20,7 +20,8 @@
 // pass's first position, so experts that decoding uses do not go): each layer takes an equal share of those slots (what a
 // layer leaves goes to the later ones) for its experts with the highest decayed use count over the pass (the counts the
 // decode path would give them: one use per 8-position forward, weighted by recency); afterwards the pass's experts stand in
-// the LRU order of their last use. A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
+// the LRU order of their last use. The pool's slots of the other experts are reused oldest first, and the experts still in
+// them at the end stay cached too (at the least recently used end, behind the ones above). A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
 // top k. STBL_PF_ALL=N (default 0: off): passes of at least N positions instead read every uncached expert of the next two
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
@@ -494,15 +495,25 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // the expert pool: slots borrowed from the cache for the experts this prefill reads
     std::vector<int> pool_free;
     for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
+    // STBL_PF_RETAIN: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
+    // after the empty ones, and the ones left at the end join the cache (its least recently used end)
+    std::deque<std::pair<uint64_t, int>> stale;
+    auto avail = [&] { return pool_free.size() + stale.size(); };
     std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<PfReader::Job>>> pooled;  // key -> (slot, read)
     PfReader rd;
     rd.th = std::thread(pf_reader_loop, m, &rd);
     auto queue_read = [&](int layer, int e, bool ahead) {  // false: no free slot
         const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
         if (pooled.count(key) || m->ec.where.count(key)) return true;
-        if (pool_free.empty()) return false;
-        const int slot = pool_free.back();
-        pool_free.pop_back();
+        if (!avail()) return false;
+        int slot;
+        if (!pool_free.empty()) {
+            slot = pool_free.back();
+            pool_free.pop_back();
+        } else {
+            slot = stale.front().second;
+            stale.pop_front();
+        }
         auto j = std::make_shared<PfReader::Job>();
         j->layer = layer, j->e = e, j->dst = m->ec.mem + (uint64_t)slot * m->ec.slot_bytes;
         pooled[key] = {slot, j};
@@ -777,7 +788,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     convert.push_back(it->first);
                     ++it;
                 } else if (layer < il && it->second.second->done.load() != 0) {
-                    pool_free.push_back(it->second.first);
+                    if (p.retain && it->second.second->done.load() == 1) stale.push_back({it->first, it->second.first});
+                    else pool_free.push_back(it->second.first);
                     it = pooled.erase(it);
                 } else {
                     ++it;
@@ -838,12 +850,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
                 if (p.all_n > 0 && n >= p.all_n) {
                     for (int e : o)
-                        if (pool_free.empty() || !queue_read(il + 1, e, true)) break;
+                        if (!avail() || !queue_read(il + 1, e, true)) break;
                     for (int e = 0; e < E && il + 2 < c.layers; e++)
-                        if (pool_free.empty() || !queue_read(il + 2, e, true)) break;
+                        if (!avail() || !queue_read(il + 2, e, true)) break;
                 } else {
                     for (int e : o)
-                        if (!cnt[e] || (int)pool_free.size() <= E || !queue_read(il + 1, e, true)) break;
+                        if (!cnt[e] || (int)avail() <= E || !queue_read(il + 1, e, true)) break;
                 }
             }
             pf_mark(m, p, 6, t_last);
@@ -946,6 +958,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         } else {
             m->free_slots.push_back(kv.second.first);
         }
+    }
+    for (auto it = stale.rbegin(); it != stale.rend(); ++it) {  // the oldest at the very end
+        m->ec.lru.push_back(it->first);
+        m->ec.where[it->first] = {it->second, std::prev(m->ec.lru.end())};
     }
     for (int s : pool_free) m->free_slots.push_back(s);
     if (p.timing) fprintf(stderr, "stbl: prefill reads %lu experts\n", (unsigned long)rd.reads);
