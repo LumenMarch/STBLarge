@@ -22,7 +22,7 @@
 // so far did on average, and at least an equal share of those slots (what a layer leaves goes to the later ones; the counts the
 // decode path would give them: one use per 8-position forward, weighted by recency); afterwards the pass's experts stand in
 // the LRU order of their last use. The pool's slots of the other experts are reused oldest first, and the experts still in
-// them at the end stay cached too (at the least recently used end, behind the ones above). A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
+// them at the end stay cached too, with their use counts and in the same LRU order. A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
 // top k. STBL_PF_ALL=N (default 0: off): passes of at least N positions instead read every uncached expert of the next two
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
@@ -498,7 +498,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
     // STBL_PF_RETAIN: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
     // after the empty ones, and the ones left at the end join the cache (its least recently used end)
-    std::deque<std::pair<uint64_t, int>> stale;
+    struct Stale {
+        uint64_t key;
+        int slot;
+        double use;  // its decayed use count over the pass (0: read ahead, not routed)
+    };
+    std::deque<Stale> stale;
     auto avail = [&] { return pool_free.size() + stale.size(); };
     std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<PfReader::Job>>> pooled;  // key -> (slot, read)
     PfReader rd;
@@ -512,7 +517,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             slot = pool_free.back();
             pool_free.pop_back();
         } else {
-            slot = stale.front().second;
+            slot = stale.front().slot;
             stale.pop_front();
         }
         auto j = std::make_shared<PfReader::Job>();
@@ -790,7 +795,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     convert.push_back(it->first);
                     ++it;
                 } else if (layer < il && it->second.second->done.load() != 0) {
-                    if (p.retain && it->second.second->done.load() == 1) stale.push_back({it->first, it->second.first});
+                    if (p.retain && it->second.second->done.load() == 1)
+                        stale.push_back({it->first, it->second.first, layer == il - 1 ? use_prev[(uint32_t)it->first] : 0.0});
                     else pool_free.push_back(it->second.first);
                     it = pooled.erase(it);
                 } else {
@@ -951,24 +957,27 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         auto it = pooled.find(key);
         if (keep_cur[e] && it != pooled.end() && it->second.second->done.load() == 1) adopt(key, keep_cur[e], use_cur[e]);
     }
-    if (p.retain) {  // the pass's cached experts in the LRU order of their last use (the newest at the front), as the decode path
-        std::stable_sort(last_use.begin(), last_use.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-        for (auto &[pos, key] : last_use)
-            if (auto w = m->ec.where.find(key); w != m->ec.where.end())
-                m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, w->second.second);
-    }
     // the pool's slots go back to the cache holding what they hold (the least recently used end), the rest free
     for (auto &kv : pooled) {
         if (kv.second.second->done.load() == 1) {
             m->ec.lru.push_back(kv.first);
             m->ec.where[kv.first] = {kv.second.first, std::prev(m->ec.lru.end())};
+            if (p.retain && m->ev_tail > 0 && (int)(kv.first >> 32) == c.layers - 1)  // the last layer's: its use counts
+                m->ev_freq[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first] += use_cur[(uint32_t)kv.first];
         } else {
             m->free_slots.push_back(kv.second.first);
         }
     }
-    for (auto it = stale.rbegin(); it != stale.rend(); ++it) {  // the oldest at the very end
-        m->ec.lru.push_back(it->first);
-        m->ec.where[it->first] = {it->second, std::prev(m->ec.lru.end())};
+    for (auto it = stale.rbegin(); it != stale.rend(); ++it) {  // the pool's leftovers: the oldest at the very end
+        m->ec.lru.push_back(it->key);
+        m->ec.where[it->key] = {it->slot, std::prev(m->ec.lru.end())};
+        if (m->ev_tail > 0) m->ev_freq[(size_t)(it->key >> 32) * E + (uint32_t)it->key] += it->use;
+    }
+    if (p.retain) {  // the pass's cached experts in the LRU order of their last use (the newest at the front), as the decode path
+        std::stable_sort(last_use.begin(), last_use.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (auto &[pos, key] : last_use)
+            if (auto w = m->ec.where.find(key); w != m->ec.where.end())
+                m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, w->second.second);
     }
     for (int s : pool_free) m->free_slots.push_back(s);
     if (p.timing) fprintf(stderr, "stbl: prefill reads %lu experts\n", (unsigned long)rd.reads);
