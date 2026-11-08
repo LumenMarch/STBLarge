@@ -73,7 +73,8 @@ def main():
         cap = defaultdict(float)
         nlayers, stall_layers = 0, 0
         wins = []  # idle window lengths inside cycles
-        pf_used = pf_waste = 0
+        pf_used = pf_waste = pf_late_waste = 0
+        stall_own = []
         dem_pf_inflight = []  # prefetch pieces in flight when a stall layer starts waiting
         for i0, i1 in cycles:
             seg = ev[i0:i1]
@@ -138,13 +139,22 @@ def main():
                     fit = int(idle(a, R[L]) / EXP_MS)
                     cap[f"fit{lead}"] += min(fit, miss[L])
                     cap[f"slots{lead}"] += fit
-            # prefetch pieces: routed at their layer?
+            # prefetch pieces: routed at their layer? started after their layer had routed?
             for t, k, lay, x in seg:
                 if k == "Q":
                     if x in routed.get(lay, ()):
                         pf_used += 1
                     else:
                         pf_waste += 1
+                        if lay in R and t > R[lay]:
+                            pf_late_waste += 1
+            # stall waits: the layer's own demand pieces at the device rate against the wait
+            for L, w in W.items():
+                x = X.get(L)
+                if x is None or x - w <= 0.05:
+                    continue
+                own = sum(1 for t, k, lay, _ in seg if k == "D" and lay == L and w - 0.01 <= t <= x)
+                stall_own.append((x - w, own * EXP_MS / 9))
             # prefetch pieces in flight when a stall wait starts
             for L, w in W.items():
                 x = X.get(L)
@@ -182,6 +192,11 @@ def main():
         print(f"  demand misses per cycle {cap['misses'] / C:.1f}; whole expert reads fitting in idle SSD time before "
               f"the layer's routing: 1-layer window {cap['fit1'] / C:.1f} ({cap['fit1'] / m:.0%}, slots {cap['slots1'] / C:.1f}), "
               f"2-layer window {cap['fit2'] / C:.1f} ({cap['fit2'] / m:.0%}, slots {cap['slots2'] / C:.1f})")
+        if stall_own:
+            ws, os_ = sum(a for a, _ in stall_own), sum(b for _, b in stall_own)
+            print(f"  stall waits {ws / C:.1f} ms per cycle; their own demand pieces at {12.3:.1f} GB/s {os_ / C:.1f} ms "
+                  f"(the rest {(ws - os_) / C:.1f}: late prefetches, pieces ahead of them, latency); unrouted prefetch "
+                  f"pieces started after their layer routed {pf_late_waste / C:.1f} per cycle")
         if dem_pf_inflight:
             v = sorted(dem_pf_inflight)
             print(f"  prefetch pieces in flight when a stall wait starts: mean {sum(v) / len(v):.1f}, p50 {v[len(v) // 2]}, "
