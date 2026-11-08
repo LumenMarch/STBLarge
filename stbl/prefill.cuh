@@ -179,25 +179,65 @@ struct PfReader {
 };
 
 void pf_reader_loop(stbl_model *m, PfReader *r) {
+    if (!m->ur) {  // the reader threads: a few experts per read_pieces call
+        for (;;) {
+            std::vector<std::shared_ptr<PfReader::Job>> batch;
+            {
+                std::unique_lock<std::mutex> lk(r->mu);
+                r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty(); });
+                if (r->stop) return;
+                auto &from = r->q.empty() ? r->qp : r->q;
+                while (!from.empty() && batch.size() < 4) batch.push_back(from.front()), from.pop_front();
+            }
+            std::vector<Piece> ps;
+            for (auto &j : batch) expert_pieces(m, j->layer, j->e, j->dst, ps);
+            int ok = 1;
+            try {
+                read_pieces(m, ps);
+            } catch (const std::exception &) {
+                ok = 2;
+            }
+            for (auto &j : batch) j->done.store(ok);
+            r->reads += batch.size();
+        }
+    }
+    // io_uring: up to kInFlight experts submitted at a time (their pieces queue as demand pieces), the next one submitted
+    // as soon as one lands, so the drive always has a full queue
+    constexpr int kInFlight = 6;
+    struct Fl {
+        std::shared_ptr<PfReader::Job> j;
+        std::unique_ptr<UrWait> w;
+    };
+    std::vector<Fl> fl;
     for (;;) {
-        std::vector<std::shared_ptr<PfReader::Job>> batch;
+        for (size_t i = 0; i < fl.size();) {
+            if (fl[i].w->left.load() == 0) {
+                fl[i].j->done.store(fl[i].w->ok ? 1 : 2);
+                r->reads++;
+                fl.erase(fl.begin() + i);
+            } else {
+                i++;
+            }
+        }
+        std::shared_ptr<PfReader::Job> next;
         {
             std::unique_lock<std::mutex> lk(r->mu);
-            r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty(); });
-            if (r->stop) return;
-            auto &from = r->q.empty() ? r->qp : r->q;
-            while (!from.empty() && batch.size() < 4) batch.push_back(from.front()), from.pop_front();
+            if (r->stop && fl.empty()) return;
+            if ((int)fl.size() < kInFlight) {
+                if (fl.empty()) r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty(); });
+                if (r->stop && fl.empty()) return;
+                auto &from = r->q.empty() ? r->qp : r->q;
+                if (!r->stop && !from.empty()) next = from.front(), from.pop_front();
+            }
         }
-        std::vector<Piece> ps;
-        for (auto &j : batch) expert_pieces(m, j->layer, j->e, j->dst, ps);
-        int ok = 1;
-        try {
-            read_pieces(m, ps);
-        } catch (const std::exception &) {
-            ok = 2;
+        if (next) {
+            std::vector<Piece> ps;
+            expert_pieces(m, next->layer, next->e, next->dst, ps);
+            fl.push_back({next, std::make_unique<UrWait>()});
+            uring_submit(m, ps, *fl.back().w);
+        } else if (!fl.empty()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
-        for (auto &j : batch) j->done.store(ok);
-        r->reads += batch.size();
     }
 }
 
