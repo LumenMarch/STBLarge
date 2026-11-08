@@ -323,12 +323,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.heads * c.head_dim;
     auto t_last = std::chrono::steady_clock::now();
     for (int j = 0; j < n; j++) m->history.push_back((int64_t)m->token_map[tokens[j]]);
-    // Engram rows of every position and engram layer, read while the layers before them run
+    // Engram rows of every position and engram layer, read (first engram layer first, positions in order) while the layers
+    // before them run; eng_done[li * n + j] turns 1 once position j's rows of engram layer li are in (2: a read failed)
     const int erows = (m->eng_ngram - 1) * m->eng_heads, nl = (int)m->eng_layers.size();
+    std::unique_ptr<std::atomic<uint8_t>[]> eng_done(new std::atomic<uint8_t>[std::max(1, nl * n)]());
     std::future<void> eng_read;
     if (nl) {
         if (m->eur) eng_reap(m, -1);
-        eng_read = std::async(std::launch::async, [m, &p, n, erows, nl] {
+        eng_read = std::async(std::launch::async, [m, &p, n, erows, nl, done = eng_done.get()] {
             std::atomic<int> next{0};
             std::atomic<bool> ok{true};
             const int H0 = (int)m->history.size() - n;
@@ -337,16 +339,19 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     const int li = t / n, j = t % n;
                     const Layer &l = m->L[m->eng_layers[li]];
                     const std::vector<int64_t> rows = engram_rows(m, li, H0 + j);
+                    bool good = true;
                     for (int r = 0; r < erows; r++) {
                         uint8_t *dst = p.eng_stage + (((size_t)li * p.cap + j) * erows + r) * 264;
                         if (pread(l.eng_fd[0], dst, 256, (off_t)(l.eng_rows_off + (uint64_t)rows[r] * 256)) != 256 ||
                             pread(l.eng_fd[1], dst + 256, 8, (off_t)(l.eng_scale_off + (uint64_t)rows[r] * 8)) != 8)
-                            ok = false;
+                            good = false;
                     }
+                    if (!good) ok = false;
+                    done[t].store(good ? 1 : 2);
                 }
             };
             std::vector<std::thread> pool;
-            for (int t = 0; t < 32; t++) pool.emplace_back(work);
+            for (int t = 0; t < 64; t++) pool.emplace_back(work);
             for (auto &t : pool) t.join();
             if (!ok) throw std::runtime_error("engram row read failed");
         });
@@ -426,7 +431,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             const int ratio = c.ratio[il];
             const float *rope_t = ratio ? m->rope_comp : m->rope_plain;
             // ---- stage 1, sub-chunk by sub-chunk: Engram, attention, the FFN input and the routers
-            if (l.engram >= 0 && eng_read.valid()) eng_read.get();
             // compressor groups: the pass's rows of compk / compg start at row `lead` (the earlier positions of the
             // first group come from the state)
             const int lead = ratio > 1 ? P0 % ratio : 0;
@@ -440,6 +444,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 stbl_bf16_to_f32_async(p.h, p.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
                 if (l.engram >= 0) {
                     const int li = l.engram;
+                    for (int j = j0; j < j0 + sn; j++) {  // this sub-chunk's rows
+                        int v;
+                        while ((v = eng_done[(size_t)li * n + j].load()) == 0) std::this_thread::yield();
+                        if (v == 2) throw std::runtime_error("engram row read failed");
+                    }
                     CK(cudaMemcpyAsync(p.eng_raw, p.eng_stage + ((size_t)li * p.cap + j0) * erows * 264, (size_t)sn * erows * 264,
                                        cudaMemcpyHostToDevice, m->st));
                     stbl_engram_rows(p.eng_vals, p.eng_raw, sn * erows, m->st);
@@ -735,6 +744,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         throw;
     }
     finish();
+    if (eng_read.valid()) eng_read.get();
     for (int e = 0; e < E; e++) {  // the last layer's kept experts
         const uint64_t key = (uint64_t)(c.layers - 1) << 32 | (uint32_t)e;
         auto it = pooled.find(key);
