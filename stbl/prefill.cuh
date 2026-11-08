@@ -9,7 +9,10 @@
 // STBL_PF_SUB (default 256): positions per sub-chunk of the dense part. STBL_PF_POOL (default 1024, at most a quarter of
 // the cache): cache slots borrowed for the experts the prefill reads (the layer's own; the next layer's read ahead while
 // more than `experts` slots are free); afterwards they return to the cache's least recently used end. STBL_PF_TR (default 2): rows per thread of the tree GEMM. STBL_PF_MIN (default 64):
-// shorter prompts go through stbl_step_n. STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
+// shorter prompts go through stbl_step_n. STBL_PF_KEEP (default 64): the experts that the last this many positions of a pass
+// route stay in the expert cache (as after feeding the prompt through the decode path, its newest positions' experts are
+// what the generation after it is most likely to route); the other experts read for the prefill do not displace cached
+// ones. STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
 
@@ -18,7 +21,7 @@
 #include <cuda_bf16.h>
 
 struct PfState {
-    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64;
+    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64;
     int timing = 0;
     FILE *dump = nullptr;
     // per position of a pass
@@ -395,6 +398,18 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (rd.th.joinable()) rd.th.join();
     };
     std::vector<std::vector<char>> cand(n);
+    std::vector<char> keep_prev(E, 0), keep_cur(E, 0);  // experts the pass's last p.keep positions route (previous / this layer)
+    std::vector<uint64_t> convert;                     // pooled experts of the previous layer that join the cache
+    // a pooled expert joins the cache (its slot leaves the pool; the pool gets a slot from the cache's least recently used end)
+    auto adopt = [&](uint64_t key) {
+        auto it = pooled.find(key);
+        m->ec.lru.push_front(key);
+        m->ec.where[key] = {it->second.first, m->ec.lru.begin()};
+        if (m->ev_tail > 0)
+            m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] += exp((m->pos + n - m->ev_pos0) / m->ev_half);
+        pooled.erase(it);
+        pool_free.push_back(take_slot(m));
+    };
     std::vector<float> dbg_x;  // STBL_DUMP_MOE: the layer's router inputs
     const int ds_n = m->ds ? std::min(n, 128) : 0;  // the last positions whose draft windows the prefill fills
     try {
@@ -548,9 +563,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::vector<std::vector<std::pair<int, int>>> by(E);  // expert -> (position, rank)
             std::vector<int> routes;
             std::vector<float> wpair((size_t)n * K);
+            keep_prev.swap(keep_cur);
+            std::fill(keep_cur.begin(), keep_cur.end(), 0);
             for (int j = 0; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
                 const std::vector<int> order = top_k(sc, L.bias_h, E, K);
+                if (j >= n - p.keep)
+                    for (int e : order) keep_cur[e] = 1;
                 float sum = 0.f;
                 for (int i = 0; i < K; i++) sum += sc[order[i]];
                 if (m->dump_moe) routes.insert(routes.end(), order.begin(), order.end());
@@ -567,9 +586,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 dbg_x.clear();
             }
             // the previous layer's pool slots are free (its kernels ran before the sync above), except reads in flight
+            convert.clear();
             for (auto it = pooled.begin(); it != pooled.end();) {
                 const int layer = (int)(it->first >> 32);
-                if (layer < il && it->second.second->done.load() != 0) {
+                if (layer == il - 1 && keep_prev[(uint32_t)it->first] && it->second.second->done.load() == 1) {
+                    convert.push_back(it->first);
+                    ++it;
+                } else if (layer < il && it->second.second->done.load() != 0) {
                     pool_free.push_back(it->second.first);
                     it = pooled.erase(it);
                 } else {
@@ -603,12 +626,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 wjob[e] = pe.second;
                 m->ec.misses++;
             }
+            for (uint64_t key : convert) adopt(key);  // after this layer's cached experts were touched: none is evicted
             // read ahead: the next layer's experts that its router, on this layer's FFN input, puts in some position's top
-            // K + 2, by how many positions do (only while the pool has room for them besides this layer's)
+            // K, by how many positions do (only while the pool has room for them besides this layer's)
             if (il + 1 < c.layers) {
                 std::vector<int> cnt(E, 0);
                 for (int j = 0; j < n; j++)
-                    for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K + 2)) cnt[e]++;
+                    for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) cnt[e]++;
                 std::vector<int> o;
                 for (int e = 0; e < E; e++)
                     if (cnt[e]) o.push_back(e);
@@ -691,6 +715,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         throw;
     }
     finish();
+    for (int e = 0; e < E; e++) {  // the last layer's kept experts
+        const uint64_t key = (uint64_t)(c.layers - 1) << 32 | (uint32_t)e;
+        auto it = pooled.find(key);
+        if (keep_cur[e] && it != pooled.end() && it->second.second->done.load() == 1) adopt(key);
+    }
     // the pool's slots go back to the cache holding what they hold (the least recently used end), the rest free
     for (auto &kv : pooled) {
         if (kv.second.second->done.load() == 1) {
