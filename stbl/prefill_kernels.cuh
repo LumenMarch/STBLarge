@@ -415,6 +415,32 @@ struct AttnPf {
     __device__ float *scores(int z) const { return sc + (size_t)z * kAttnMax; }
 };
 
+// k_rope for n rows, row y at position p0 + y * pstep of the table (x + y * xstride).
+__global__ void k_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int heads, int width, int rope,
+                          int inverse) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int pairs = rope / 2;
+    if (i >= heads * pairs) return;
+    x += blockIdx.y * xstride;
+    const float *cos_sin = table + ((size_t)p0 + (size_t)blockIdx.y * pstep) * rope;
+    const int h = i / pairs, p = i % pairs;
+    float *v = x + (size_t)h * width + (width - rope) + 2 * p;
+    const float c = cos_sin[2 * p], s = inverse ? -cos_sin[2 * p + 1] : cos_sin[2 * p + 1];
+    const float a = v[0], b = v[1];
+    v[0] = bf16r(a * c - b * s);
+    v[1] = bf16r(a * s + b * c);
+}
+
+// bf16 <-> fp32 copies of bf16 values (exact).
+__global__ void k_pf_to_bf16(__nv_bfloat16 *out, const float *in, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2bfloat16_rn(in[i]);
+}
+__global__ void k_pf_from_bf16(float *out, const __nv_bfloat16 *in, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __bfloat162float(in[i]);
+}
+
 // Embedding rows: h[j] = hc copies of row (tokens ? tokens[j] : j) of table (bf16).
 __global__ void k_pf_embed(float *h, const __nv_bfloat16 *table, const int *tokens, int dim, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

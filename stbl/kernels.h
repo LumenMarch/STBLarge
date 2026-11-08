@@ -141,6 +141,12 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
                          const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
                          const float *sink, int heads, int d, float scale, float *sc, cudaStream_t st);
 size_t stbl_pf_attn_scores_per_query(void);
+// stbl_rope_n with row y at table position p0 + y * pstep.
+void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,
+                  int inverse, cudaStream_t st);
+// bf16 copies of fp32 values that are bf16 values, and back (exact).
+void stbl_f32_to_bf16_async(void *out, const float *in, size_t n, cudaStream_t st);
+void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t st);
 // h[j] = hc copies of table row tokens[j] (tokens null: row j), n positions.
 void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st);
 // measurement only: e4m3 block sums by MMA and by the tree; FP8 MMA (mma 1) or FP32 FMA throughput.

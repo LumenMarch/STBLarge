@@ -231,6 +231,8 @@ struct Predictor {
 
 }  // namespace
 
+struct PfState;  // prefill.cuh
+
 struct stbl_model {
     StDir f;        // the checkpoint's shards
     GgufFile meta;  // config and Engram layout (tools/stbl_meta.py)
@@ -402,6 +404,7 @@ struct stbl_model {
     int tcat = T_HC;
     double tsum[T_N] = {};
     std::chrono::steady_clock::time_point tlast;
+    PfState *lwp = nullptr;  // STBL_PREFILL_LAYERWISE (prefill.cuh)
 };
 
 namespace {
@@ -2429,6 +2432,8 @@ void rollback(stbl_model *m, int keep) {
     m->undo.clear(), m->undo_used = 0;
 }
 
+#include "prefill.cuh"
+
 void load(stbl_model *m, const char *path, int ctx, int slots) {
     // early fronts need eager module loading: a kernel's first launch under lazy loading waits for the device,
     // and a front half queued behind the flag never finishes before the back half that launches it
@@ -2578,6 +2583,23 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
+    if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); pl && pl[0] && atoi(pl)) {  // before the cache takes the memory
+        m->lwp = new PfState();
+        PfState &p = *m->lwp;
+        auto env = [](const char *k, int d) {
+            const char *v = getenv(k);
+            return v && v[0] ? atoi(v) : d;
+        };
+        p.cap = std::max(1, std::min(env("STBL_PREFILL_MAX", 16384), ctx));
+        p.sub = std::max(8, std::min(env("STBL_PF_SUB", 256), p.cap));
+        p.pool_n = env("STBL_PF_POOL", 1024);
+        p.tr = env("STBL_PF_TR", 2) == 1 ? 1 : 2;
+        p.min_n = env("STBL_PF_MIN", 64);
+        p.timing = env("STBL_PF_TIMING", 0);
+        if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
+        pf_alloc(m, p);
+        fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, %.2f GiB\n", p.cap, p.bytes / (double)(1 << 30));
+    }
     if (slots <= 0) {
         // MemAvailable less 5 GiB of headroom (STBL_CACHE_HEADROOM_GIB); on GB10 cudaMemGetInfo counts only MemFree, which leaves
         // out the page cache Linux can give back
@@ -2597,6 +2619,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;
     CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
+    if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
     const char *rt = getenv("STBL_READ_THREADS");
     const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
     m->rstage.resize(readers);
@@ -2796,6 +2819,15 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
     try {
         forward(m, tokens, n, logits, next);
         return 0;
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
+    try {
+        return prefill(m, tokens, n, logits);
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;

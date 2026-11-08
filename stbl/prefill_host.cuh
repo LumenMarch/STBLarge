@@ -62,6 +62,16 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
                       (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out + z0 * qd, qd, rows, sink, d);
 }
 size_t stbl_pf_attn_scores_per_query(void) { return kAttnMax; }
+void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,
+                  int inverse, cudaStream_t st) {
+    k_pf_rope<<<dim3(GRID(heads * rope / 2, 256), n), 256, 0, st>>>(x, xstride, table, p0, pstep, heads, width, rope, inverse);
+}
+void stbl_f32_to_bf16_async(void *out, const float *in, size_t n, cudaStream_t st) {
+    k_pf_to_bf16<<<(unsigned)((n + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)out, in, n);
+}
+void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t st) {
+    k_pf_from_bf16<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(out, (const __nv_bfloat16 *)in, n);
+}
 void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st) {
     k_pf_embed<<<dim3(GRID(dim, 256), n), 256, 0, st>>>(h, (const __nv_bfloat16 *)table, tokens, dim, hc);
 }
