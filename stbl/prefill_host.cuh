@@ -3,9 +3,9 @@
 void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
                   int round_out, int out_bf16, cudaStream_t st) {
     const PfMat *m = (const PfMat *)mats;
-    static const int ku = [] {  // STBL_PF_KU=1: the fully unrolled stage (A/B)
+    static const int ku = [] {  // STBL_PF_KU=0: one block per iteration (smaller code; slower in pf8, MXFP4 most)
         const char *e = getenv("STBL_PF_KU");
-        return e && e[0] ? atoi(e) : 0;
+        return e && e[0] ? atoi(e) : 1;
     }();
     static const int occ = [] {  // STBL_PF_OCC=2: TR = 1 with registers for two blocks per SM (A/B)
         const char *e = getenv("STBL_PF_OCC");
@@ -29,10 +29,11 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
 int stbl_pf_mat_bytes(void) { return (int)sizeof(PfMat); }
 void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,
                      int n, int round_out, int group_rows, cudaStream_t st) {
-    static const int nc = [] {  // STBL_PF_SNC: columns per warp of the lane-strided GEMM (8 or 16, default 16)
+    static const int snc = [] {  // STBL_PF_SNC: columns per warp of the lane-strided GEMM (8 or 16; default 8 for FP8, 16 else)
         const char *e = getenv("STBL_PF_SNC");
-        return e && e[0] && atoi(e) == 8 ? 8 : 16;
+        return e && e[0] ? atoi(e) : 0;
     }();
+    const int nc = snc == 8 || snc == 16 ? snc : wtype == 2 ? 8 : 16;
 #define PFS(W, NC) k_pf_strided<W, NC><<<dim3(GRID(n, NC), GRID(rows, 64)), 256, 0, st>>>(y, (const W *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out, group_rows)
     if (nc == 8) {
         if (wtype == 0) PFS(float, 8);
