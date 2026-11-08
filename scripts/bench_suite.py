@@ -1,0 +1,325 @@
+"""STBLarge 速度评测套件 suite1：原 5 提示词 + 工具调用 + 多轮智能体会话 + 长输入 + 长输出，全部来自公开基准。
+
+贪心、--spec --conf=auto，解码循环与 stbl/run.py 相同（草稿头 DSpark、按期望时间选草稿数）；每个样本单独一个进程
+（专家缓存冷启动，同 run.py）。速度指标：每样本 decode tok/s =（生成 token 数 - 每轮 1）/ 解码秒数（不含预填）；
+合并平均 = 全部样本 decode tok/s 的算术平均（每样本一票）。
+
+用法：
+  bench_suite.py fetch [--bench DIR]                       下载钉死版本的基准文件（只取用到的样本）
+  bench_suite.py build [--bench DIR]                       编码成 token id：DIR/inputs/<样本>.json
+  bench_suite.py run OUT NAME [--bench DIR] [--lib SO]     跑一个样本：OUT/NAME.pt（逐轮 token id）、OUT/NAME.json（统计）
+  bench_suite.py summary OUT [--bench DIR]                 汇总表与合并平均
+
+多轮会话（tau-*）：不用模拟用户，按数据集记录的轨迹回放——用户话语与工具结果取自轨迹，助手每一轮由模型贪心生成
+（停在 EOS 或每轮上限），模型自己的输出留在上下文里（KV 跨轮保留，只预填新增的一段）；新增段的文本 = 官方编码
+encode_messages(到下一轮助手之前) 减去 encode_messages(到上一轮助手为止) 的前缀。
+"""
+import argparse
+import ast
+import ctypes
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.dirname(HERE)
+CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
+BENCH = "/home/joyzhang14/research/stblarge/bench"
+SYSTEM = "You are a helpful assistant"  # 原 5 提示词沿用的系统提示
+
+BFCL = "https://raw.githubusercontent.com/ShishirPatil/gorilla/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/data/"
+TAU = "https://raw.githubusercontent.com/sierra-research/tau-bench/59a200c6d575d595120f1cb70fea53cef0632f6b/"
+TAU_TOOLS = ["book_reservation", "calculate", "cancel_reservation", "get_reservation_details", "get_user_details",
+             "list_all_airports", "search_direct_flight", "search_onestop_flight", "send_certificate", "think",
+             "transfer_to_human_agents", "update_reservation_baggages", "update_reservation_flights",
+             "update_reservation_passengers"]  # tau_bench/envs/airline/tools/__init__.py 的 ALL_TOOLS 顺序
+LBV2_REV = "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9"  # zai-org/LongBench-v2 数据集版本（datasets-server 按行取）
+LBV2_ROWS = "https://datasets-server.huggingface.co/rows?dataset=zai-org/LongBench-v2&config=default&split=train&length=1&offset="
+LBV2_PROMPT = "https://raw.githubusercontent.com/THUDM/LongBench/2e00731f8d0bff23dc4325161044d0ed8af94c1e/prompts/0shot_cot.txt"
+LBW = "https://raw.githubusercontent.com/THUDM/LongWriter/447539b356a8b09760b51eca876e19b6fc1f2dd7/evaluation/longbench_write.jsonl"
+
+# 套件定义：名字、类别、来源、每轮生成上限。改动即换套件版本（suite2 ...），保证以后逐 token 可比。
+# 选样规则（先定规则再取样，与速度无关）：
+#   工具调用：BFCL v4 simple_python / multiple / parallel 各取第一条（id *_0）。
+#   多轮智能体：τ-bench gpt-4o-airline.json 里 reward=1 的轨迹中助手轮数最多的一条（并列取文件中最靠前的）：下标 113。
+#   长输入：LongBench v2 按数据集行序，第一条 context 在 [60k, 90k) 字符的（行 21）和第一条在 [100k, 130k) 字符的（行 27），
+#           用 0shot_cot 模板；约 16k / 24k token 量级。
+#   长输出：LongBench-Write 按文件行序，要求长度 >= 5000 的第一条英文（行 98）和第一条中文（含汉字，行 95）。
+SUITE = [
+    *({"name": n, "cat": "orig", "src": ["orig", n], "tokens": 1024}
+      for n in ("c-hashtable", "py-lru", "en-story", "zh-essay", "chat")),
+    {"name": "bfcl-simple_python_0", "cat": "tool", "src": ["bfcl", "simple_python", "simple_python_0"], "tokens": 512},
+    {"name": "bfcl-multiple_0", "cat": "tool", "src": ["bfcl", "multiple", "multiple_0"], "tokens": 512},
+    {"name": "bfcl-parallel_0", "cat": "tool", "src": ["bfcl", "parallel", "parallel_0"], "tokens": 512},
+    {"name": "tau-airline-113", "cat": "agent", "src": ["tau", 113], "tokens": 512},
+    {"name": "lbv2-66f39aa7", "cat": "long-in", "src": ["lbv2", 21, "66f39aa7821e116aacb2da76"], "tokens": 512},
+    {"name": "lbv2-66fcf2f2", "cat": "long-in", "src": ["lbv2", 27, "66fcf2f2bb02136c067c9169"], "tokens": 512},
+    {"name": "lbw-en-98", "cat": "long-out", "src": ["lbw", 98], "tokens": 8192},
+    {"name": "lbw-zh-95", "cat": "long-out", "src": ["lbw", 95], "tokens": 8192},
+]
+CATS = {"orig": "原 5 提示词", "tool": "工具调用（BFCL v4）", "agent": "多轮智能体（τ-bench 轨迹回放）",
+        "long-in": "长输入（LongBench v2）", "long-out": "长输出（LongBench-Write）"}
+
+
+def get(url, path):
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data = urllib.request.urlopen(url, timeout=300).read()
+        open(path + ".part", "wb").write(data)
+        os.replace(path + ".part", path)
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
+
+
+def fetch(bench):
+    for s in SUITE:
+        src = s["src"]
+        if src[0] == "bfcl":
+            print(src[1], get(f"{BFCL}BFCL_v4_{src[1]}.json", f"{bench}/bfcl/BFCL_v4_{src[1]}.json"))
+        elif src[0] == "tau":
+            print("airline", get(f"{TAU}historical_trajectories/gpt-4o-airline.json", f"{bench}/tau-bench/gpt-4o-airline.json"))
+            for t in TAU_TOOLS:
+                get(f"{TAU}tau_bench/envs/airline/tools/{t}.py", f"{bench}/tau-bench/tools/{t}.py")
+            get(f"{TAU}LICENSE", f"{bench}/tau-bench/LICENSE")
+        elif src[0] == "lbv2":
+            path = f"{bench}/longbench-v2/{src[2]}.json"
+            print(src[2], get(f"{LBV2_ROWS}{src[1]}", path))
+            row = json.load(open(path))["rows"][0]["row"]
+            assert row["_id"] == src[2], (row["_id"], src)
+            get(LBV2_PROMPT, f"{bench}/longbench-v2/0shot_cot.txt")
+        elif src[0] == "lbw":
+            print("longbench_write", get(LBW, f"{bench}/longbench-write/longbench_write.jsonl"))
+
+
+def bfcl_tool(f):
+    """BFCL 的 OpenAI 函数调用预处理：Python 函数说明加注、名字里的点换成下划线、Gorilla 类型名换成 JSON Schema 类型。"""
+    types = {"dict": "object", "float": "number", "tuple": "array", "any": "string", "list": "array", "bool": "boolean"}
+
+    def fix(x):
+        if isinstance(x, dict):
+            return {k: (types.get(v, v) if k == "type" and isinstance(v, str) else fix(v)) for k, v in x.items()}
+        return [fix(v) for v in x] if isinstance(x, list) else x
+    f = fix(f)
+    f["name"] = f["name"].replace(".", "_")
+    f["description"] = f["description"] + " Note that the provided function is in Python 3 syntax."
+    return {"type": "function", "function": f}
+
+
+def tau_tool(path):
+    """tau-bench 工具文件里 get_info() 返回的字面量（只用 ast 读，不执行）。"""
+    for node in ast.walk(ast.parse(open(path).read())):
+        if isinstance(node, ast.FunctionDef) and node.name == "get_info":
+            return ast.literal_eval(next(n for n in ast.walk(node) if isinstance(n, ast.Return)).value)
+    raise ValueError(path)
+
+
+def build(bench):
+    sys.path.insert(0, os.path.join(CKPT, "encoding"))
+    sys.path.insert(0, HERE)
+    from encoding import encode_messages
+    from transformers import AutoTokenizer
+    from collect_traces import PROMPTS
+    tok = AutoTokenizer.from_pretrained(CKPT)
+
+    def enc(msgs):
+        return encode_messages(msgs, thinking_mode="chat")
+
+    os.makedirs(f"{bench}/inputs", exist_ok=True)
+    for s in SUITE:
+        src, meta = s["src"], {}
+        if src[0] == "orig":
+            texts = [enc([{"role": "system", "content": SYSTEM}, {"role": "user", "content": PROMPTS[src[1]]}])]
+        elif src[0] == "bfcl":
+            row = next(r for r in map(json.loads, open(f"{bench}/bfcl/BFCL_v4_{src[1]}.json")) if r["id"] == src[2])
+            tools = [bfcl_tool(f) for f in row["function"]]
+            texts = [enc([{"role": "system", "content": "", "tools": tools}] + row["question"][0])]
+        elif src[0] == "tau":
+            ep = json.load(open(f"{bench}/tau-bench/gpt-4o-airline.json"))[src[1]]
+            tools = [tau_tool(f"{bench}/tau-bench/tools/{t}.py") for t in TAU_TOOLS]
+            msgs = [{"role": "system", "content": ep["traj"][0]["content"], "tools": tools}] + ep["traj"][1:]
+            turns = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
+            meta = {"task_id": ep["task_id"], "trial": ep["trial"], "reward": ep["reward"]}
+            texts, prev = [], ""
+            for i in turns:
+                full = enc(msgs[:i])  # 到这一轮助手之前，以 <｜Assistant｜></think> 结尾
+                assert full.startswith(prev), f"{s['name']}: turn at message {i} does not extend the history"
+                texts.append(full[len(prev):])
+                prev = enc(msgs[:i + 1])  # 含数据集的这一轮助手，只为取下一段的前缀
+        elif src[0] == "lbv2":
+            row = json.load(open(f"{bench}/longbench-v2/{src[2]}.json"))["rows"][0]["row"]
+            p = open(f"{bench}/longbench-v2/0shot_cot.txt").read()
+            for k, v in (("$DOC$", row["context"]), ("$Q$", row["question"]), ("$C_A$", row["choice_A"]),
+                         ("$C_B$", row["choice_B"]), ("$C_C$", row["choice_C"]), ("$C_D$", row["choice_D"])):
+                p = p.replace(k, v.strip())
+            meta = {k: row[k] for k in ("_id", "domain", "sub_domain", "difficulty", "length")}
+            texts = [enc([{"role": "user", "content": p}])]
+        elif src[0] == "lbw":
+            row = [json.loads(l) for l in open(f"{bench}/longbench-write/longbench_write.jsonl")][src[1]]
+            meta = {"type": row["type"], "length": row["length"]}
+            texts = [enc([{"role": "user", "content": row["prompt"]}])]
+        ids = [tok.encode(texts[0])] + [tok.encode(t, add_special_tokens=False) for t in texts[1:]]
+        json.dump({**s, "meta": meta, "turns": [{"text": t, "ids": i} for t, i in zip(texts, ids)]},
+                  open(f"{bench}/inputs/{s['name']}.json", "w"), ensure_ascii=False)
+        print(f"{s['name']}: {len(ids)} turns, input {sum(map(len, ids))} tokens "
+              f"(first {len(ids[0])}, later max {max(map(len, ids[1:]), default=0)})")
+
+
+def run(out, name, bench, lib_path):
+    import torch
+    sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
+    from run import VerifyCost, drafts_to_verify
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(CKPT)
+    eos = tok.eos_token_id
+    spec = json.load(open(f"{bench}/inputs/{name}.json"))
+    turns, cap = [t["ids"] for t in spec["turns"]], spec["tokens"]
+    ctx = -(-(sum(map(len, turns)) + len(turns) * (cap + 2) + 64) // 256) * 256
+    os.environ.setdefault("STBL_DSPARK", "1")
+
+    lib = ctypes.CDLL(lib_path)
+    lib.stbl_open.restype = ctypes.c_void_p
+    lib.stbl_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    lib.stbl_vocab.argtypes = [ctypes.c_void_p]
+    lib.stbl_error.restype = ctypes.c_char_p
+    lib.stbl_error.argtypes = [ctypes.c_void_p]
+    lib.stbl_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+    lib.stbl_step_n.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    lib.stbl_rollback.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    lib.stbl_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+    lib.stbl_close.argtypes = [ctypes.c_void_p]
+
+    def check(r):
+        if r < 0:
+            sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+
+    def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
+        arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
+        buf = torch.empty(len(toks), vocab, dtype=torch.float32)
+        check(lib.stbl_step_n(m, arr, len(toks), ctypes.c_void_p(buf.data_ptr()), nx))
+        return buf, list(nx)
+
+    def misses():
+        h, mi = ctypes.c_uint64(), ctypes.c_uint64()
+        lib.stbl_stats(m, ctypes.byref(h), ctypes.byref(mi))
+        return mi.value
+
+    err = ctypes.create_string_buffer(512)
+    t0 = time.time()
+    m = lib.stbl_open(CKPT.encode(), ctx, 0, err, 512)
+    if not m:
+        sys.exit(f"stbl: {err.value.decode()}")
+    vocab = lib.stbl_vocab(m)
+    print(f"suite: {name} loaded in {time.time() - t0:.0f}s, ctx {ctx}, {len(turns)} turns, cap {cap}", flush=True)
+
+    fed, gens, top2, stats, pending = [], [], [], [], []
+    for t, ids in enumerate(turns):
+        feed = pending + ids
+        t0 = time.time()
+        for p in range(0, len(feed), 8):
+            buf, nx = step_n(feed[p:p + 8])
+        pre_s = time.time() - t0
+        fed.append(feed)
+        out, tops = [nx[-1]], [buf[-1].topk(2).values]
+        m0, passes, t_draft, t_verify, verified = misses(), 0, 0.0, 0.0, 0
+        dh0, dm0 = ctypes.c_uint64(), ctypes.c_uint64()
+        lib.stbl_draft_stats(m, ctypes.byref(dh0), ctypes.byref(dm0))
+        cost, draft_avg = VerifyCost(), 0.022
+        t0 = time.time()
+        while len(out) < cap and out[-1] != eos:
+            d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
+            t1 = time.time()
+            check(lib.stbl_draft(m, out[-1], d, conf))
+            t2 = time.time()
+            draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+            n_d = drafts_to_verify(list(conf), cost, draft_avg)
+            buf, g = step_n([out[-1]] + list(d)[:n_d])
+            cost.add(n_d + 1, time.time() - t2)
+            t_draft, t_verify, verified = t_draft + t2 - t1, t_verify + time.time() - t2, verified + n_d
+            k = 0
+            while k < n_d and d[k] == g[k]:
+                k += 1
+            keep = min(next((q + 1 for q in range(k + 1) if g[q] == eos), k + 1), cap - len(out))
+            check(lib.stbl_rollback(m, keep))  # 引擎里只留下已输出 token 之前的位置（最后一个输出 token 尚未喂入）
+            passes += 1
+            out += g[:keep]
+            tops += [buf[q].topk(2).values for q in range(keep)]
+        dec_s = time.time() - t0
+        dh, dm = ctypes.c_uint64(), ctypes.c_uint64()
+        lib.stbl_draft_stats(m, ctypes.byref(dh), ctypes.byref(dm))
+        steps = max(len(out) - 1, 1)
+        st = {"turn": t, "prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "gen_tokens": len(out),
+              "decode_s": round(dec_s, 3), "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None,
+              "passes": passes, "tokens_per_pass": round((len(out) - 1) / max(passes, 1), 3),
+              "drafts_verified_per_pass": round(verified / max(passes, 1), 3),
+              "draft_ms": round(t_draft / max(passes, 1) * 1000, 1), "verify_ms": round(t_verify / max(passes, 1) * 1000, 1),
+              "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
+              "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + len(out) - 1}
+        stats.append(st)
+        print(f"suite: turn {t} prefill {len(feed)} tokens {pre_s:.1f}s ({len(feed) / pre_s:.1f} tok/s); "
+              f"decode {len(out)} tokens {dec_s:.1f}s ({st['decode_tok_s']} tok/s), {st['tokens_per_pass']} tokens/pass, "
+              f"verify {st['verify_ms']} ms, {st['misses_per_token']} misses/token, eos {st['eos']}", flush=True)
+        gens.append(out)
+        top2.append(torch.stack(tops).half())
+        pending = [out[-1]] + ([] if out[-1] == eos else [eos])  # 最后一个输出 token 未喂；截断的一轮补 EOS 收尾
+    lib.stbl_close(m)
+    gen = sum(len(g) - 1 for g in gens)
+    dec = sum(s["decode_s"] for s in stats)
+    pre = sum(s["prefill_s"] for s in stats)
+    res = {"name": name, "cat": spec["cat"], "lib": lib_path, "ctx": ctx, "turns": stats,
+           "decode_tok_s": round(gen / dec, 3), "gen_tokens": sum(map(len, gens)),
+           "prefill_tokens": sum(map(len, fed)), "prefill_s": round(pre, 1), "decode_s": round(dec, 1),
+           "prefill_tok_s": round(sum(map(len, fed)) / pre, 2),
+           "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
+           "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3)}
+    torch.save({"name": name, "fed_ids": fed, "gen_ids": gens, "top2": top2,
+                "text": [tok.decode(g) for g in gens]}, f"{out_dir(out)}/{name}.pt")
+    json.dump(res, open(f"{out}/{name}.json", "w"), indent=1)
+    print(f"suite: {name} decode {res['decode_tok_s']} tok/s over {gen} tokens; prefill {res['prefill_tokens']} tokens "
+          f"{pre:.0f}s ({res['prefill_tok_s']} tok/s)", flush=True)
+
+
+def out_dir(out):
+    os.makedirs(out, exist_ok=True)
+    return out
+
+
+def summary(out):
+    rows = [json.load(open(f"{out}/{s['name']}.json")) for s in SUITE if os.path.exists(f"{out}/{s['name']}.json")]
+    lines = ["| 样本 | 类别 | 轮数 | 预填 token | 预填 s | 预填 tok/s | 生成 token | decode tok/s | token/轮次 | 缺失/token |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        lines.append(f"| {r['name']} | {r['cat']} | {len(r['turns'])} | {r['prefill_tokens']} | {r['prefill_s']} | "
+                     f"{r['prefill_tok_s']} | {r['gen_tokens']} | {r['decode_tok_s']:.2f} | {r['tokens_per_pass']} | {r['misses_per_token']} |")
+    lines.append("")
+    for c, label in CATS.items():
+        v = [r["decode_tok_s"] for r in rows if r["cat"] == c]
+        if v:
+            lines.append(f"{label}：{len(v)} 个样本，平均 {sum(v) / len(v):.2f} tok/s")
+    v = [r["decode_tok_s"] for r in rows]
+    lines.append(f"合并平均（{len(v)}/{len(SUITE)} 个样本，每样本一票）：{sum(v) / max(len(v), 1):.2f} tok/s")
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["fetch", "build", "run", "summary"])
+    ap.add_argument("args", nargs="*")
+    ap.add_argument("--bench", default=BENCH)
+    ap.add_argument("--lib", default=os.path.join(APP, "stbl", "libstbl.so"))
+    a = ap.parse_args()
+    if a.cmd == "fetch":
+        fetch(a.bench)
+    elif a.cmd == "build":
+        build(a.bench)
+    elif a.cmd == "run":
+        run(out_dir(a.args[0]), a.args[1], a.bench, a.lib)
+    else:
+        print(summary(a.args[0]))
+
+
+if __name__ == "__main__":
+    main()
