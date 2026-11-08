@@ -2642,7 +2642,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
-    if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // before the cache takes the memory
+    if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
         m->lwp = new PfState();
         PfState &p = *m->lwp;
         auto env = [](const char *k, int d) {
@@ -2656,10 +2656,12 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.min_n = env("STBL_PF_MIN", 64);
         p.keep = env("STBL_PF_KEEP", 64);
         p.all_n = env("STBL_PF_ALL", 0);
+        p.retain = env("STBL_PF_RETAIN", 1);
         p.timing = env("STBL_PF_TIMING", 0);
         if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
-        pf_alloc(m, p);
-        fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, %.2f GiB\n", p.cap, p.bytes / (double)(1 << 30));
+        pf_alloc(m, p, p.cap, nullptr);  // counts only
+        fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
+                p.bytes / (double)(1 << 30));
     }
     if (slots <= 0) {
         // MemAvailable less 5 GiB of headroom (STBL_CACHE_HEADROOM_GIB); on GB10 cudaMemGetInfo counts only MemFree, which leaves
