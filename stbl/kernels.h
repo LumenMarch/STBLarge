@@ -25,6 +25,10 @@ void stbl_gemv_mxfp4_batch(float *const *y, const void *const *w, const float *c
 // column bit for bit as stbl_gemv_mxfp4.
 void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *const *x, float *const *y, int n,
                           int rows, int k, cudaStream_t st);
+// stbl_gemv_mxfp4_cols on the checkpoint's layout: codes w[j] [rows][k / 2] (16-byte aligned; byte i of a block: value 2i
+// low nibble, 2i + 1 high) and E8M0 scales s[j] [rows][k / 32]; bit for bit the same outputs as on their 17-byte blocks.
+void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, const int *ncol, const float *const *x,
+                                float *const *y, int n, int rows, int k, cudaStream_t st);
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
                     cudaStream_t st);
 void stbl_gemv_f32(float *y, const float *w, const float *x, int rows, int k, int round_out, cudaStream_t st);
@@ -107,7 +111,8 @@ void stbl_attn_idx(int *aidx, int nwin, const int *picks, int npick, cudaStream_
 // ---- layer-wise prefill (prefill_kernels.cuh): many positions per launch, each output bit for bit what the decode
 // kernels above give for that position.
 // Block-tree GEMM over nmats matrices (mats: device array of stbl_pf_mat_bytes()-sized records {w, s, x, xi, y, yi, n}):
-// fmt 0 FP8 rows (e4m3 + e8m0 per 32 x 32), 1 MXFP4 17-byte blocks; tr rows per thread (1 or 2); each column as
+// fmt 0 FP8 rows (e4m3 + e8m0 per 32 x 32), 1 MXFP4 17-byte blocks, 2 MXFP4 in the checkpoint's layout (w codes
+// [rows][k / 2], s scales [rows][k / 32]); tr rows per thread (1 or 2); each column as
 // stbl_gemv_fp8 / stbl_gemv_mxfp4 computes it. out_bf16: y holds bf16.
 void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
                   int round_out, int out_bf16, cudaStream_t st);

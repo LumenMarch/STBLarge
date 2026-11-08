@@ -4,7 +4,8 @@
 
 // One matrix of a tree GEMM: column c reads x + (xi ? xi[c] : c) * ldx and writes y + (yi ? yi[c] : c) * ldy.
 struct PfMat {
-    const uint8_t *w, *s;  // FP8: e4m3 [rows][k] and e8m0 [rows / 32][k / 32]; MXFP4: 17-byte blocks [rows][k / 32]
+    const uint8_t *w, *s;  // FP8: e4m3 [rows][k] and e8m0 [rows / 32][k / 32]; MXFP4: 17-byte blocks [rows][k / 32];
+                           // MXFP4 as in the checkpoint: codes [rows][k / 2], e8m0 [rows][k / 32]
     const float *x;
     const int *xi;
     void *y;
@@ -18,7 +19,9 @@ constexpr int kPfBC = 64;  // columns per block of the tree GEMM
 // added by the xor-butterfly tree, times the block's power-of-two scale, the block sums added in block order. The first
 // tree level is an FMA of one product onto the other (exact products, so the same rounding as their sum). Thread: TR
 // consecutive rows, 16 columns; warps 2 along rows x 4 along columns; the columns' inputs pass through shared memory four
-// blocks at a time and are read by every lane at once (broadcast). FMT 0: FP8 rows, 1: MXFP4 17-byte blocks.
+// blocks at a time and are read by every lane at once (broadcast). FMT 0: FP8 rows, 1: MXFP4 17-byte blocks, 2: MXFP4 in
+// the checkpoint's layout (byte i of a block's 16 code bytes holds value 2i in its low nibble, 2i + 1 in its high one;
+// the scales apart; w 16-byte and s 4-byte aligned): the same decoded values, so the same arithmetic.
 // out_bf16: y is __nv_bfloat16 (values rounded to bf16 anyway). Needs k % 128 == 0, ldx % 4 == 0, 16-byte aligned x.
 // KU: the four blocks of a stage unrolled (MXFP4 weights loaded as whole words); else one block per iteration (smaller code,
 // MXFP4 weights byte by byte).
@@ -66,13 +69,25 @@ __global__ void __launch_bounds__(256, MB) k_pf_tree(const PfMat *mats, int rows
         }
         __syncthreads();
         if (kb0 + KB < nblk) xload(kb0 + KB);
-        uint32_t mw[TR][17];  // MXFP4: the 4 blocks of each row (68 bytes)
+        uint32_t mw[TR][17];  // MXFP4: the 4 blocks of each row (68 bytes; FMT 2: their codes, then their 4 scales)
         if constexpr (FMT == 1 && KU) {
 #pragma unroll
             for (int r = 0; r < TR; r++) {
                 const uint32_t *src = (const uint32_t *)(M.w + ((size_t)(rr + r) * nblk + kb0) * 17);
 #pragma unroll
                 for (int t = 0; t < 17; t++) mw[r][t] = __ldg(src + t);
+            }
+        }
+        if constexpr (FMT == 2 && KU) {
+#pragma unroll
+            for (int r = 0; r < TR; r++) {
+                const uint4 *src = (const uint4 *)(M.w + ((size_t)(rr + r) * nblk + kb0) * 16);
+#pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    const uint4 v = __ldg(src + t);
+                    mw[r][4 * t] = v.x, mw[r][4 * t + 1] = v.y, mw[r][4 * t + 2] = v.z, mw[r][4 * t + 3] = v.w;
+                }
+                mw[r][16] = __ldg((const uint32_t *)(M.s + (size_t)(rr + r) * nblk + kb0));
             }
         }
 #pragma unroll(KU ? KB : 1)
@@ -92,6 +107,21 @@ __global__ void __launch_bounds__(256, MB) k_pf_tree(const PfMat *mats, int rows
                         wf[r][q * 4] = lo.x, wf[r][q * 4 + 1] = lo.y, wf[r][q * 4 + 2] = hi.x, wf[r][q * 4 + 3] = hi.y;
                     }
                     sc[r] = e8m0(M.s[(size_t)((rr + r) / 32) * nblk + kb]);
+                } else if constexpr (FMT == 2 && KU) {
+#pragma unroll
+                    for (int q = 0; q < 16; q++) {
+                        const uint32_t b = (mw[r][kbl * 4 + (q >> 2)] >> ((q & 3) * 8)) & 0xffu;
+                        wf[r][2 * q] = fp4[b & 15], wf[r][2 * q + 1] = fp4[b >> 4];
+                    }
+                    sc[r] = e8m0((uint8_t)(mw[r][16] >> (kbl * 8)));
+                } else if constexpr (FMT == 2) {
+                    const uint8_t *blk = M.w + ((size_t)(rr + r) * nblk + kb) * 16;
+                    sc[r] = e8m0(__ldg(M.s + (size_t)(rr + r) * nblk + kb));
+#pragma unroll
+                    for (int q = 0; q < 16; q++) {
+                        const uint32_t b = __ldg(blk + q);
+                        wf[r][2 * q] = fp4[b & 15], wf[r][2 * q + 1] = fp4[b >> 4];
+                    }
                 } else if constexpr (KU) {
 #pragma unroll
                     for (int j = 0; j < 17; j++) {

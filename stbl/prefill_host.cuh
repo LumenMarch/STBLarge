@@ -16,13 +16,16 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
     if (occ == 2) {
         const dim3 g1(GRID(max_cols, kPfBC), GRID(rows, 64), nmats);
         if (fmt == 0) k_pf_tree<0, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
-        else k_pf_tree<1, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+        else if (fmt == 1) k_pf_tree<1, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+        else k_pf_tree<2, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
     } else if (ku) {
         if (fmt == 0) tr == 1 ? PFT(0, 1, true) : PFT(0, 2, true);
-        else tr == 1 ? PFT(1, 1, true) : PFT(1, 2, true);
+        else if (fmt == 1) tr == 1 ? PFT(1, 1, true) : PFT(1, 2, true);
+        else tr == 1 ? PFT(2, 1, true) : PFT(2, 2, true);
     } else {
         if (fmt == 0) tr == 1 ? PFT(0, 1, false) : PFT(0, 2, false);
-        else tr == 1 ? PFT(1, 1, false) : PFT(1, 2, false);
+        else if (fmt == 1) tr == 1 ? PFT(1, 1, false) : PFT(1, 2, false);
+        else tr == 1 ? PFT(2, 1, false) : PFT(2, 2, false);
     }
 #undef PFT
 }

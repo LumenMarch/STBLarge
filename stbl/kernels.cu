@@ -201,6 +201,7 @@ constexpr int kCols = 8;
 // and decoded once, each column computed exactly as k_gemv_mxfp4 computes one.
 struct MxCols {
     const uint8_t *w[kMxBatch];
+    const uint8_t *s[kMxBatch];  // the checkpoint layout (k_gemv_mxfp4_cv<G, R, true>): the scales; w holds the codes
     int n[kMxBatch];
     const float *x[kMxBatch][kCols];
     float *y[kMxBatch][kCols];
@@ -302,7 +303,11 @@ __device__ __forceinline__ void mx_cut(const uint4 &a, const uint4 &b, int o, ui
 // chunk over 8 G R rows; with R = 1 the next input chunk is loaded ahead into registers like the weights. Products,
 // trees and block sums in block order are those of k_gemv_mxfp4_c. Needs 16-byte aligned w and matrices of a multiple
 // of 16 bytes (so that the aligned loads stay inside them).
-template <int G, int R>
+// S: the checkpoint's layout instead, as read from it: codes w [rows][k / 2] (byte i of a block holds value 2i in its low
+// nibble, 2i + 1 in its high one; 16-byte aligned) and E8M0 scales s [rows][k / 32]. A lane loads its block's 16 code
+// bytes with one aligned 16-byte load and its scale byte; the decoded values, and so every product and addition, are the
+// same as from the 17-byte blocks that stbl_mxfp4_pack makes of them.
+template <int G, int R, bool S = false>
 __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b, int rows, int k) {
     constexpr int NB = 32 / G, NA = (G * R * kCols + 31) / 32, XQ = R == 1 ? kCols * NB * 8 / 256 : 0;
     __shared__ float fp4[16];
@@ -313,20 +318,29 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, g = lane / NB, li = lane % NB;
     const int rb = (blockIdx.x * 8 + warp) * G * R;
     const int nblk = k / 32;
-    const uint8_t *row[R];
+    const uint8_t *row[R], *srow[R];
 #pragma unroll
-    for (int r = 0; r < R; r++)  // the lane's block of chunk 0; rows past the end repeat the last one
-        row[r] = b.w[e] + (size_t)min(rb + g * R + r, rows - 1) * nblk * 17 + 17 * li;
+    for (int r = 0; r < R; r++) {  // the lane's block of chunk 0; rows past the end repeat the last one
+        const size_t rr = (size_t)min(rb + g * R + r, rows - 1);
+        if constexpr (S) row[r] = b.w[e] + rr * nblk * 16 + 16 * li, srow[r] = b.s[e] + rr * nblk + li;
+        else row[r] = b.w[e] + rr * nblk * 17 + 17 * li;
+    }
     uint4 nx[R][2] = {};
     int no[R] = {};
+    uint8_t ns[R] = {};  // S: the scale bytes
     auto load = [&](int kb0) {
         if (li < nblk - kb0)
 #pragma unroll
             for (int r = 0; r < R; r++) {
-                const uintptr_t a = (uintptr_t)(row[r] + (size_t)kb0 * 17);
-                const uint4 *p = (const uint4 *)(a & ~(uintptr_t)15);
-                no[r] = (int)(a & 15);
-                nx[r][0] = __ldcs(p), nx[r][1] = __ldcs(p + 1);
+                if constexpr (S) {
+                    nx[r][0] = __ldcs((const uint4 *)(row[r] + (size_t)kb0 * 16));
+                    ns[r] = __ldcs(srow[r] + kb0);
+                } else {
+                    const uintptr_t a = (uintptr_t)(row[r] + (size_t)kb0 * 17);
+                    const uint4 *p = (const uint4 *)(a & ~(uintptr_t)15);
+                    no[r] = (int)(a & 15);
+                    nx[r][0] = __ldcs(p), nx[r][1] = __ldcs(p + 1);
+                }
             }
     };
     float4 xn[XQ > 0 ? XQ : 1];
@@ -343,9 +357,13 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     load(0);
     for (int kb0 = 0; kb0 < nblk; kb0 += NB) {
         const int nb = min(NB, nblk - kb0);
-        uint32_t cw[R][5];  // the lane's block of each row from its first byte: scale, then the 16 code bytes
+        uint32_t cw[R][5];  // the lane's block of each row from its first byte: scale, then the 16 code bytes (S: the
+                            // code bytes, then the scale)
 #pragma unroll
-        for (int r = 0; r < R; r++) mx_cut(nx[r][0], nx[r][1], no[r], cw[r]);
+        for (int r = 0; r < R; r++) {
+            if constexpr (S) cw[r][0] = nx[r][0].x, cw[r][1] = nx[r][0].y, cw[r][2] = nx[r][0].z, cw[r][3] = nx[r][0].w, cw[r][4] = ns[r];
+            else mx_cut(nx[r][0], nx[r][1], no[r], cw[r]);
+        }
         if (kb0 + NB < nblk) load(kb0 + NB);
         __syncthreads();
         if constexpr (R == 1) {
@@ -368,14 +386,22 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
             for (int r = 0; r < R; r++) {
 #pragma unroll
                 for (int t = 0; t < 4; t++) {
-                    const uint32_t v = __funnelshift_r(cw[r][t], cw[r][t + 1], 8);  // code bytes 4t .. 4t + 3
+                    if constexpr (S) {
 #pragma unroll
-                    for (int j = 0; j < 4; j++) {
-                        const uint32_t c = (v >> (8 * j)) & 0xff;
-                        wf[r][4 * t + j] = fp4[c & 15], wf[r][16 + 4 * t + j] = fp4[c >> 4];
+                        for (int j = 0; j < 4; j++) {  // code byte 4t + j: values 8t + 2j, 8t + 2j + 1
+                            const uint32_t c = (cw[r][t] >> (8 * j)) & 0xff;
+                            wf[r][8 * t + 2 * j] = fp4[c & 15], wf[r][8 * t + 2 * j + 1] = fp4[c >> 4];
+                        }
+                    } else {
+                        const uint32_t v = __funnelshift_r(cw[r][t], cw[r][t + 1], 8);  // code bytes 4t .. 4t + 3
+#pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            const uint32_t c = (v >> (8 * j)) & 0xff;
+                            wf[r][4 * t + j] = fp4[c & 15], wf[r][16 + 4 * t + j] = fp4[c >> 4];
+                        }
                     }
                 }
-                s[r] = e8m0((uint8_t)cw[r][0]);
+                s[r] = e8m0((uint8_t)(S ? cw[r][4] : cw[r][0]));
             }
 #pragma unroll
             for (int c = 0; c < kCols; c++) {
@@ -1561,14 +1587,14 @@ static void gemv_wv(float *y, const W *w, const uint8_t *s, const float *x, size
 }
 
 // k_gemv_mxfp4_cv with G groups of R rows per warp (dynamic shared memory: the widest matrix's input chunks).
-template <int G, int R>
+template <int G, int R, bool S = false>
 static void mx_cv(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
     static bool attr = false;
     if (!attr) {
-        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 / G * 36 * (int)sizeof(float));
+        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 / G * 36 * (int)sizeof(float));
         attr = true;
     }
-    k_gemv_mxfp4_cv<G, R><<<dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float), st>>>(b, rows, k);
+    k_gemv_mxfp4_cv<G, R, S><<<dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float), st>>>(b, rows, k);
 }
 
 extern "C" {
@@ -1648,6 +1674,20 @@ void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *co
         attr = true;
     }
     k_gemv_mxfp4_c<<<dim3(GRID(rows, 8), n), 256, smem, st>>>(b, rows, k);
+}
+void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, const int *ncol, const float *const *x,
+                                float *const *y, int n, int rows, int k, cudaStream_t st) {
+    MxCols b;
+    for (int j = 0; j < n; j++) {
+        b.w[j] = (const uint8_t *)w[j], b.s[j] = (const uint8_t *)s[j], b.n[j] = ncol[j];
+        for (int c = 0; c < ncol[j]; c++) b.x[j][c] = x[j * kCols + c], b.y[j][c] = y[j * kCols + c];
+    }
+    int widest = 1, sum = 0;
+    for (int j = 0; j < n; j++) widest = std::max(widest, ncol[j]), sum += ncol[j];
+    // the groupings of stbl_gemv_mxfp4_cols
+    if (k / 32 % 32 ? sum >= 4 * n : sum > 4 * n) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
+    if (k / 32 % 32 == 0 && sum <= 2 * n) return mx_cv<1, 2, true>(b, n, rows, k, widest, st);
+    return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
 }
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
                     cudaStream_t st) {

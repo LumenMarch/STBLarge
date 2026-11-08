@@ -1,7 +1,8 @@
 // STBLarge DeepSeek-V4.1 decode engine: the official inference/model.py forward, for one position or a
 // few consecutive positions at a time (bit for bit the same), on the official safetensors checkpoint directory (the
 // config and Engram layout from tools/stbl_meta.py's file, STBL_META). Routed experts stay on SSD and are read into a
-// GPU LRU cache (repacked on the GPU into 17-byte MXFP4 blocks); Engram rows are read from the files on lookup;
+// GPU LRU cache, each matrix in the checkpoint's layout (its FP4 codes, then its E8M0 scales; the expert kernels decode
+// that layout; STBL_MX_PACK=1: repacked on the GPU into 17-byte MXFP4 blocks instead, as before); Engram rows are read from the files on lookup;
 // the token embedding rows are read from the file when a token is embedded (STBL_EMBED_RESIDENT=1 keeps the table on
 // the GPU instead, 1.2 GiB less for the expert cache); everything else is resident on the GPU.
 // STBL_DUMP=FILE appends the residual stream (hc x dim fp32) after every layer of every token;
@@ -147,7 +148,7 @@ struct Layer {
         uint64_t w, s;  // file offsets of the packed FP4 codes and of their E8M0 scales
     };
     std::vector<ExpSrc> exp_src[3];  // per routed expert: gate (w1), up (w3), down (w2)
-    uint64_t exp_bytes[3];           // in the cache slot: 17 bytes per 32 values
+    uint64_t exp_bytes[3];           // in the cache slot: 17 bytes per 32 values (16 of codes, then the scales)
     Linear eng_kv;
     float *eng_q = nullptr, *eng_k = nullptr;
     uint64_t eng_rows_off = 0, eng_scale_off = 0;  // the table's E4M3 rows (256 bytes) and E8M0 scales (8 bytes)
@@ -163,12 +164,14 @@ constexpr int kMaxPos = 8;  // positions per forward
 
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
 
-// bytes of packed FP4 codes at off and their bytes / 16 scales at soff (file fd), repacked into bytes / 16 * 17 at dst
+// bytes of packed FP4 codes at off and their bytes / 16 scales at soff (file fd): copied to dst and sdst as read, or
+// (sdst null, STBL_MX_PACK=1) repacked into bytes / 16 * 17 at dst
 struct Piece {
     uint8_t *dst;
     int fd;
     uint64_t off, bytes, soff;
     int16_t layer = -1, e = -1;  // the expert it belongs to (STBL_TRACE)
+    uint8_t *sdst = nullptr;
 };
 
 // STBL_PREFETCH: a background read of a guessed expert into its cache slot. Its pieces are spread over
@@ -192,7 +195,7 @@ struct UrReq {
 };
 
 // STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying); a piece is
-// two reads (codes, scales), then the repacking into the slot.
+// two reads (codes, scales), then their copies into the slot (STBL_MX_PACK=1: the repacking).
 struct Uring {
     int fd = -1;
     unsigned *sq_tail = nullptr, *sq_mask = nullptr, *sq_arr = nullptr, *cq_head = nullptr, *cq_tail = nullptr,
@@ -420,6 +423,7 @@ struct stbl_model {
     double tsum[T_N] = {};
     std::chrono::steady_clock::time_point tlast;
     PfState *lwp = nullptr;  // layer-wise prefill, unless STBL_PREFILL_LAYERWISE=0 (prefill.cuh)
+    bool mx_split = true;    // experts in the checkpoint's layout (STBL_MX_PACK=1: false, 17-byte blocks)
 };
 
 namespace {
@@ -657,11 +661,19 @@ const uint8_t *read_range(stbl_model *m, uint8_t *stage, int fd, uint64_t off, u
     return stage + (off - start);
 }
 
-// Reads a piece into `stage` and queues its repacking into the cache slot on st; false on a failed read or launch.
+// Queues the copy of a piece's codes w and scales s (pinned) into the cache slot on st (or with STBL_MX_PACK=1 their
+// repacking); returns the cudaError_t.
+int land_copy(const Piece &pc, const uint8_t *w, const uint8_t *s, cudaStream_t st) {
+    if (!pc.sdst) return stbl_mxfp4_pack(pc.dst, w, s, pc.bytes / 16, st);
+    const cudaError_t e = cudaMemcpyAsync(pc.dst, w, pc.bytes, cudaMemcpyHostToDevice, st);
+    return e != cudaSuccess ? e : cudaMemcpyAsync(pc.sdst, s, pc.bytes / 16, cudaMemcpyHostToDevice, st);
+}
+
+// Reads a piece into `stage` and queues its landing in the cache slot on st; false on a failed read or launch.
 bool land_piece(stbl_model *m, uint8_t *stage, const Piece &pc, cudaStream_t st) {
     const uint8_t *w = read_range(m, stage, pc.fd, pc.off, pc.bytes);
     const uint8_t *s = w ? read_range(m, stage + kScaleAt, pc.fd, pc.soff, pc.bytes / 16) : nullptr;
-    return s && stbl_mxfp4_pack(pc.dst, w, s, pc.bytes / 16, st) == 0;
+    return s && land_copy(pc, w, s, st) == 0;
 }
 
 // STBL_URING: demand pieces queued by uring_submit; uring_wait returns once every copy has landed.
@@ -863,7 +875,7 @@ void uring_loop(stbl_model *m) {
             if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 2]) bf.bad = true;
             if (--bf.reads) continue;
             trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'z' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
-            if (bf.bad || stbl_mxfp4_pack(bf.rq.pc.dst, bf.src[0], bf.src[1], bf.rq.pc.bytes / 16, bf.st) != 0 ||
+            if (bf.bad || land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 ||
                 cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
                 uring_done(m, bf.rq, false);
                 bf.state = 0;
@@ -949,16 +961,27 @@ int take_slot(stbl_model *m) {
 }
 
 // Appends the reads of expert e of a layer (gate, up, down) to `ps`, landing at dst: runs of at most kPiece / 16
-// blocks of 32 values, each its FP4 codes and their scales.
+// blocks of 32 values, each its FP4 codes and their scales. A matrix's region of the slot holds its codes, then its
+// scales (STBL_MX_PACK=1: its 17-byte blocks).
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece) {
     const Layer &l = layer < m->c.layers ? m->L[layer] : m->D[layer - m->c.layers];  // the draft blocks follow the layers
     for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
         const Layer::ExpSrc &x = l.exp_src[p][e];
         const uint64_t blocks = l.exp_bytes[p] / 17;
         for (uint64_t b = 0; b < blocks; b += piece / 16)
-            ps.push_back({dst + at + b * 17, m->rfd[x.shard], x.w + b * 16, std::min(piece / 16, blocks - b) * 16, x.s + b,
-                          (int16_t)layer, (int16_t)e});
+            ps.push_back({dst + at + b * (m->mx_split ? 16 : 17), m->rfd[x.shard], x.w + b * 16, std::min(piece / 16, blocks - b) * 16,
+                          x.s + b, (int16_t)layer, (int16_t)e, m->mx_split ? dst + at + blocks * 16 + b : nullptr});
     }
+}
+
+// The routed experts' products of a launch: n matrices w[j] of rows x k (each its region of a cache slot), as
+// stbl_gemv_mxfp4_cols takes them, in the cache's layout.
+void expert_gemv(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y,
+                 int n, int rows, int k) {
+    if (!m->mx_split) return stbl_gemv_mxfp4_cols(w.data(), nc, x, y, n, rows, k, m->st);
+    std::vector<const void *> s(n);
+    for (int j = 0; j < n; j++) s[j] = (const uint8_t *)w[j] + (size_t)rows * k / 2;
+    stbl_gemv_mxfp4_cols_split(w.data(), s.data(), nc, x, y, n, rows, k, m->st);
 }
 
 // Cache slot of expert e of a layer, in *ptr. Returns 0 when its bytes are there; 1 when they were
@@ -1356,14 +1379,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                     }
                 nc[g] = nc[ne + g] = col;
             }
-            stbl_gemv_mxfp4_cols(w.data(), nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim, m->st);
+            expert_gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
             for (int q0 = 0; q0 < q; q0 += kMxBatch) {
                 const int cnt = std::min<int>(kMxBatch, q - q0);
                 stbl_swiglu_batch(m->moe_mid + (size_t)q0 * c.inter, m->moe_g + (size_t)q0 * c.inter,
                                   m->moe_u + (size_t)q0 * c.inter, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
             }
             stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
-            stbl_gemv_mxfp4_cols(wd.data(), nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter, m->st);
+            expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
         }
     };
     mark(m, T_EXPERT);
@@ -2037,14 +2060,14 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
             }
             nc[g] = nc[ne + g] = col;
         }
-        stbl_gemv_mxfp4_cols(w.data(), nc.data(), xs.data(), y.data(), 2 * ne, c.inter, c.dim, m->st);
+        expert_gemv(m, w, nc.data(), xs.data(), y.data(), 2 * ne, c.inter, c.dim);
         for (int q0 = 0; q0 < q; q0 += kMxBatch) {
             const int cnt = std::min<int>(kMxBatch, q - q0);
             stbl_swiglu_batch(m->moe_mid + (size_t)q0 * c.inter, m->moe_g + (size_t)q0 * c.inter,
                               m->moe_u + (size_t)q0 * c.inter, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
         }
         stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
-        stbl_gemv_mxfp4_cols(wd.data(), nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter, m->st);
+        expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
     }
     gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
     gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
@@ -2212,7 +2235,7 @@ void load_predictor(stbl_model *m, const std::string &path) {
 
 // The routed experts in the checkpoint under `pre` (layers.L. / mtp.S.): gate w1, up w3, down w2, each FP4 codes
 // (I8 [rows][cols / 2], value 2i in the low nibble) and E8M0 scales ([rows][cols / 32]) in one shard. A cache slot holds
-// them as 17-byte blocks (stbl_mxfp4_pack); returns the slot bytes.
+// each as its codes, then its scales (STBL_MX_PACK=1: as 17-byte blocks, stbl_mxfp4_pack); returns the slot bytes.
 uint64_t expert_srcs(const StDir &f, Layer &l, const std::string &pre, int experts) {
     const char *w[3] = {"w1", "w3", "w2"};
     for (int p = 0; p < 3; p++) {
@@ -2272,6 +2295,12 @@ void load_dspark(stbl_model *m, uint64_t slot) {
             const uint64_t blocks = l.exp_bytes[p] / 17;
             for (int x = 0; x < kDsExperts; x++) {
                 const Layer::ExpSrc &src = l.exp_src[p][x];
+                if (m->mx_split) {  // as read
+                    uint8_t *dst = m->ds_exp + ((size_t)s * kDsExperts + x) * slot + at;
+                    CK(cudaMemcpy(dst, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
+                    CK(cudaMemcpy(dst + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
+                    continue;
+                }
                 CK(cudaMemcpy(raw, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(raw + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
                 if (stbl_mxfp4_pack(m->ds_exp + ((size_t)s * kDsExperts + x) * slot + at, raw, raw + blocks * 16, blocks, 0) != 0)
@@ -2514,6 +2543,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (!m->meta.open(meta.c_str(), e)) throw std::runtime_error(e + " (write it with tools/stbl_meta.py --hf " + dir + ")");
     const GgufFile &g = m->meta;
     Cfg &c = m->c;
+    if (const char *mp = getenv("STBL_MX_PACK"); mp && mp[0]) m->mx_split = !atoi(mp);
     const std::string P = "deepseek41.";
     c.vocab = g.u32(P + "vocab_size");
     c.dim = g.u32(P + "hidden_size");
@@ -2545,8 +2575,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     for (uint64_t v : g.uints(P + "index_source_layer_ids")) c.index_source.push_back((int)v);
     if (c.hc != 4) throw std::runtime_error("hc_mult must be 4");
     m->ctx = ctx;
-    // the compute stream at the highest priority: the expert reads' repacking kernels (stbl_mxfp4_pack, on the
-    // copy streams) only take the SMs it leaves
+    // the compute stream at the highest priority: the expert reads' repacking kernels (STBL_MX_PACK=1: stbl_mxfp4_pack, on
+    // the copy streams) only take the SMs it leaves
     int prio_lo, prio_hi;
     CK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
     CK(cudaStreamCreateWithPriority(&m->st, cudaStreamNonBlocking, prio_hi));
