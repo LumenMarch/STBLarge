@@ -1,4 +1,4 @@
-"""SSD busy / idle timeline of the verify cycles in an STBL_TRACE (with the piece events D / Q / G, Y / Z / z).
+"""SSD busy / idle timeline of the verify cycles in an STBL_TRACE (with the piece events D / Q / B, Y / Z / b).
 
 usage: ssd_idle.py TRACE [TRACE ...]   (each next to its run.py log NAME.log, for the prompt length)
 A verify cycle runs from a verify forward's F to the next F: head (F -> layer 0 routing), the layers, tail (last
@@ -57,7 +57,7 @@ def main():
     for path in sys.argv[1:]:
         P = prompt_len(path)
         ev = sorted((float(t), k, int(a), int(b)) for t, k, a, b in (l.split() for l in open(path)))
-        busy = busy_intervals(ev, "DQG", "YZz")
+        busy = busy_intervals(ev, "DQB", "YZb")
         dem = busy_intervals(ev, "D", "Y")
         bends, dends = [b for _, b in busy], [b for _, b in dem]
         idle = lambda a, b: (b - a) - overlap(busy, bends, a, b)
@@ -164,7 +164,7 @@ def main():
                 for t, k, lay, _ in seg:
                     if t > w:
                         break
-                    n += 1 if k in "QG" else -1 if k in "Zz" else 0
+                    n += 1 if k in "QB" else -1 if k in "Zb" else 0
                 dem_pf_inflight.append(n)
         C = max(len(cycles), 1)
         wall = sum(ptime.values()) / C
@@ -176,7 +176,7 @@ def main():
             f"{p} {ptime[p] / C:.1f} / {phase[p] / C:.1f}" for p in order))
         n_dem = sum(1 for x in ev if x[1] == "D")
         n_pf = sum(1 for x in ev if x[1] == "Q")
-        n_bg = sum(1 for x in ev if x[1] == "G")
+        n_bg = sum(1 for x in ev if x[1] == "B")
         dbusy = sum(b - a for a, b in dem)
         bbusy = sum(b - a for a, b in busy)
         print(f"  pieces per cycle: demand {n_dem / C:.0f}, prefetch {n_pf / C:.0f} (routed at their layer {pf_used / C:.0f}, "

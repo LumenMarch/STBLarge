@@ -7,7 +7,8 @@ usage: spec_eval.py LOG [LOG ...]   (each LOG next to its run.py log: NAME.spec 
 stale: layer t's router on layer t - 1's FFN input; spec: layer t's router after its own front half on the stream
 t - 1 gives without its missing experts; both: stale's top B/2, then spec's; hybrid: spec where t - 1 had missing
 experts (only there is it computed while the GPU waits), else stale. Prefill forwards (positions before the prompt's
-end) are skipped.
+end) are skipped. Mode 3 records (groups "L+2 ...") are the guess two layers ahead: layer t's router on the guessed
+FFN input of t - 1 (made while t - 2 waits) against t's router on t - 2's FFN input, both with t's uncached set then.
 """
 import os
 import re
@@ -84,10 +85,12 @@ def main():
             routes, cold = r["routes"], r["cold"]
             stall = r["nmiss"] > 0
             groups = ("all", name, "stall" if stall else "nostall", f"stall {bucket(r['nmiss'])}")
-            if stall:
+            if r["mode"] == 3:
+                groups = tuple("L+2 " + g for g in groups)
+            if stall and r["mode"] != 3:
                 wf[name].append(r["wfrac"]), er[name].append(r["err"])
                 wf["all"].append(r["wfrac"]), er["all"].append(r["err"])
-            elif r["mode"] == 1:  # the exact stream: the guess is the router's own top k
+            elif r["mode"] == 1 and not stall:  # the exact stream: the guess is the router's own top k
                 exact[0] += 1
                 exact[1] += all(set(np.argsort(-r["spec"][j], kind="stable")[:K].tolist()) == set(routes[j].tolist())
                                 for j in range(r["n"]))
@@ -110,6 +113,7 @@ def main():
                         res[g][k][i][1] += B
     order = ["all", "stall", "nostall"] + [f"stall {b}" for b in ("1", "2", "3-4", "5+")] + \
             [os.path.basename(p)[:-5] for p in paths]
+    order += ["L+2 " + g for g in order]
     print(f"spec on the exact stream (layers before without misses): top-{K} sets equal the routes in {exact[1]} / {exact[0]}")
     for g in order:
         if g not in recs:

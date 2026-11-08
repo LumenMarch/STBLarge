@@ -45,7 +45,7 @@ def samples(path):
                 X.setdefault(lay, t)
             elif k in "AITMH":
                 routed[lay] += 1
-            elif k in "YZz":
+            elif k in "YZzb":
                 done.append(t)
         layers = sorted(R)
         for a, L in enumerate(layers[:-1]):

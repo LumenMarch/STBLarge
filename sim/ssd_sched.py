@@ -378,7 +378,7 @@ def calibrate(trace, P):
                 W.setdefault(lay, t)
             elif k == "X":
                 X.setdefault(lay, t)
-            elif k in "YZz":
+            elif k in "YZzb":
                 done.append(t)
         ls = sorted(R)
         if not ls:
