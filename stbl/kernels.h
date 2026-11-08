@@ -1,6 +1,7 @@
 // STBLarge DeepSeek-V4.1 kernels (see kernels.cu). Activations are fp32 device buffers.
 #pragma once
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
