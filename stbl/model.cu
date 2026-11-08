@@ -49,7 +49,8 @@
 // expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
 // landed, W GPU starts waiting for the layer's reads, X the reads are in; draft head: d start, h blocks and
-// output head done (logits on the host), e drafts done.
+// output head done (logits on the host), e drafts done. With STBL_URING, per expert piece (layer, expert): D / Q / G a
+// demand / prefetch / background piece's reads submitted, Y / Z / z its codes and scales read (sim/ssd_idle.py).
 // The draft head's routed experts share the expert cache (keys: layer c.layers + block), read when a draft routes them
 // and not cached; STBL_DRAFT_RESIDENT=1 keeps all 3 x 128 of them resident instead (7.2 GB less for the cache).
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
@@ -161,6 +162,7 @@ struct Piece {
     uint8_t *dst;
     int fd;
     uint64_t off, bytes, soff;
+    int16_t layer = -1, e = -1;  // the expert it belongs to (STBL_TRACE)
 };
 
 // STBL_PREFETCH: a background read of a guessed expert into its cache slot. Its pieces are spread over
@@ -818,6 +820,7 @@ void uring_loop(stbl_model *m) {
                 tail++, queued++;
             }
             bf.state = 1, bf.reads = 2, bf.bad = false;
+            trace_ev(m, bf.rq.left ? 'D' : bf.rq.bg ? 'G' : 'Q', pc.layer, pc.e);
         }
         __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
         reading += (int)queued;
@@ -837,6 +840,7 @@ void uring_loop(stbl_model *m) {
             head++, reaped++, reading--;
             if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 2]) bf.bad = true;
             if (--bf.reads) continue;
+            trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'z' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
             if (bf.bad || stbl_mxfp4_pack(bf.rq.pc.dst, bf.src[0], bf.src[1], bf.rq.pc.bytes / 16, bf.st) != 0 ||
                 cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
                 uring_done(m, bf.rq, false);
@@ -929,7 +933,8 @@ void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vec
         const Layer::ExpSrc &x = l.exp_src[p][e];
         const uint64_t blocks = l.exp_bytes[p] / 17;
         for (uint64_t b = 0; b < blocks; b += kPiece / 16)
-            ps.push_back({dst + at + b * 17, m->rfd[x.shard], x.w + b * 16, std::min(kPiece / 16, blocks - b) * 16, x.s + b});
+            ps.push_back({dst + at + b * 17, m->rfd[x.shard], x.w + b * 16, std::min(kPiece / 16, blocks - b) * 16, x.s + b,
+                          (int16_t)layer, (int16_t)e});
     }
 }
 
