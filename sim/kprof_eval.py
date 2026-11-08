@@ -1,6 +1,6 @@
 """Where a verify forward's GPU time goes, from a kprof_inject.cpp timeline (KPROF_OUT).
 
-usage: kprof_eval.py TIMELINE [--skip 20]   (CPU)
+usage: kprof_eval.py TIMELINE [--skip 20] [--draft]   (CPU; --draft: the short segments instead, by embed count)
 Forwards start at a run of k_embed kernels (one per position, each followed by its 16-byte pre_mix upload).
 A verify forward is one with more than 1000 events (the draft head's block of 5 and its markov step are
 short); the first --skip verify forwards are dropped. On the compute stream (the one with the most kernels):
@@ -34,6 +34,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("timeline")
     ap.add_argument("--skip", type=int, default=20)
+    ap.add_argument("--draft", action="store_true")
     a = ap.parse_args()
     ev, api, corr = [], {}, {}
     for l in open(a.timeline):
@@ -59,7 +60,7 @@ def main():
         else:
             i += 1
     segs = [(starts[q][0], starts[q + 1][0] if q + 1 < len(starts) else len(ev), starts[q][1]) for q in range(len(starts))]
-    ver = [s for s in segs if s[1] - s[0] > 1000][a.skip:]
+    ver = [s for s in segs if (s[1] - s[0] > 1000) != a.draft][a.skip:]
     tot = defaultdict(float)
     by = defaultdict(lambda: [0, 0.0])
     pairs = defaultdict(lambda: [0, 0.0])
@@ -104,7 +105,8 @@ def main():
                      if have_api else ()):
             tot[k2] += v
     n = max(len(ver), 1)
-    print(f"{len(ver)} verify forwards (after {a.skip}), compute stream {main_st}; per forward:")
+    kind, unit = ("draft segments", "segment") if a.draft else ("verify forwards", "forward")
+    print(f"{len(ver)} {kind} (after {a.skip}), compute stream {main_st}; per {unit}:")
     print("  " + ", ".join(f"{k} {v / n:.1f}" for k, v in tot.items()))
     print("time by kernel on the compute stream (ms per forward, count per forward):")
     for name, (cnt, t) in sorted(by.items(), key=lambda kv: -kv[1][1])[:30]:
