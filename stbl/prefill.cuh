@@ -1,4 +1,4 @@
-// Layer-wise prefill (STBL_PREFILL_LAYERWISE=1, stbl_prefill): a prompt of n positions runs layer by layer instead of
+// Layer-wise prefill (stbl_prefill; default, STBL_PREFILL_LAYERWISE=0 at open: off): a prompt of n positions runs layer by layer instead of
 // eight positions per forward. Each layer reads its dense weights once for all positions and every routed expert the
 // positions route to once (the cached ones from the expert cache, the others streamed from SSD into a pool of cache
 // slots borrowed for the prefill, the next layer's likely ones read while this layer computes). Every value is computed

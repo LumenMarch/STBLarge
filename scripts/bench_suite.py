@@ -191,7 +191,7 @@ def run(out_path, name, bench, lib_path):
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
     lib.stbl_close.argtypes = [ctypes.c_void_p]
-    layerwise = os.environ.get("STBL_PREFILL_LAYERWISE", "0") not in ("", "0")  # 逐层预填充（stbl_prefill）
+    layerwise = os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0")  # 逐层预填充（stbl_prefill；=0 关）
     if layerwise:
         lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
 

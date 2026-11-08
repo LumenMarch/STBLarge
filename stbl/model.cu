@@ -419,7 +419,7 @@ struct stbl_model {
     int tcat = T_HC;
     double tsum[T_N] = {};
     std::chrono::steady_clock::time_point tlast;
-    PfState *lwp = nullptr;  // STBL_PREFILL_LAYERWISE (prefill.cuh)
+    PfState *lwp = nullptr;  // layer-wise prefill, unless STBL_PREFILL_LAYERWISE=0 (prefill.cuh)
 };
 
 namespace {
@@ -2642,7 +2642,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
-    if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); pl && pl[0] && atoi(pl)) {  // before the cache takes the memory
+    if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // before the cache takes the memory
         m->lwp = new PfState();
         PfState &p = *m->lwp;
         auto env = [](const char *k, int d) {

@@ -2,7 +2,7 @@
 
 usage: run.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N] [--spec]
 The engine, the official tokenizer and chat encoding read the checkpoint directory (STBL_OFFICIAL). The
-prompt is fed 8 positions per forward (STBL_PREFILL_LAYERWISE=1: layer by layer, stbl_prefill). --spec decodes with the DSpark draft head (the checkpoint's
+prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
 mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in one
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
 while their confidence logit is >= T; --conf auto picks each pass's draft count that minimises the expected
@@ -132,7 +132,7 @@ def main():
 
     logits = torch.empty(vocab, dtype=torch.float32)
     t0 = time.time()
-    if os.environ.get("STBL_PREFILL_LAYERWISE", "0") not in ("", "0"):
+    if os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0"):
         lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
         nxt = lib.stbl_prefill(m, (ctypes.c_int * len(ids))(*ids), len(ids), ctypes.c_void_p(logits.data_ptr()))
         if nxt < 0:

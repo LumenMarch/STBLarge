@@ -19,7 +19,7 @@ int stbl_step(stbl_model *m, int token, float *logits);
 // Run n <= 8 tokens at the next n positions in one pass, bit for bit as n stbl_step calls. Writes
 // [n][vocab] logits when logits != NULL and next[j] = the argmax after position j; returns 0, or -1.
 int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next);
-// The next n positions at once (any n): with STBL_PREFILL_LAYERWISE=1 at open, layer by layer for n >= STBL_PF_MIN (prefill.cuh),
+// The next n positions at once (any n): unless STBL_PREFILL_LAYERWISE=0 at open, layer by layer for n >= STBL_PF_MIN (prefill.cuh),
 // bit for bit as stbl_step_n in chunks of 8; else through stbl_step_n. Writes the last position's logits when logits != NULL;
 // returns the greedy token after it, or -1. Afterwards stbl_rollback has nothing to drop.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits);
