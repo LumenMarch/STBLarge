@@ -43,11 +43,11 @@ def main():
                     out["in the 2 layers before"] += 1
                 elif f_v == f_now:
                     out["earlier in the same forward"] += 1
-                elif f_now - f_v <= 2:
+                elif f_now - f_v <= 1:
                     out["1 cycle back"] += 1
-                elif f_now - f_v <= 8:
+                elif f_now - f_v <= 4:
                     out["<=4 cycles back"] += 1
-                elif f_now - f_v <= 32:
+                elif f_now - f_v <= 16:
                     out["<=16 cycles back"] += 1
                 else:
                     out["older"] += 1
