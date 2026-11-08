@@ -27,7 +27,7 @@ DEPTH = 16
 NOSTALL = {1: 1.74, 2: 2.11, 3: 2.43, 4: 2.71, 5: 3.02}  # routing to routing without reads to wait for (ms)
 B_AFTER = 1.1              # reads in -> next routing
 HOST = 0.04                # routing -> reads queued
-CONTEND = 0.17             # GPU ms per expert read landing while the GPU computes
+CONTEND = 0.3              # GPU ms per expert read landing while the GPU computes (ssd2: k5 vs base)
 LAT = 0.3                  # last piece read -> expert usable (copy, repacking, host notice)
 TAIL = {1: 19.5, 2: 20.8, 3: 22.2, 4: 23.1, 5: 26.5}       # last layer's reads in -> next forward (tail, draft)
 HEAD = {1: 0.9, 2: 1.3, 3: 1.8, 4: 2.7, 5: 2.1}
@@ -40,6 +40,11 @@ POLICIES = {
     "k6": dict(k=6, cap1=6, capn=12, abandon=True, piece=2 << 20, pf_max=8),
     "k5": dict(k=5, cap1=5, capn=12, abandon=True, piece=2 << 20, pf_max=8),
     "k5-512": dict(k=5, cap1=5, capn=12, abandon=True, piece=512 << 10, pf_max=8),
+    "k4": dict(k=4, cap1=4, capn=12, abandon=True, piece=2 << 20, pf_max=8),
+    "k3": dict(k=3, cap1=3, capn=12, abandon=True, piece=2 << 20, pf_max=8),
+    "k5c10": dict(k=5, cap1=5, capn=10, abandon=True, piece=2 << 20, pf_max=8),
+    "k5c8": dict(k=5, cap1=5, capn=8, abandon=True, piece=2 << 20, pf_max=8),
+    "k5-p2": dict(k=5, cap1=5, capn=12, abandon=True, piece=2 << 20, pf_max=8, lead=2, early=True),
     "spec": dict(k=8, cap1=8, capn=12, abandon=True, piece=512 << 10, pf_max=8, spec=True),
     "early": dict(k=8, cap1=8, capn=12, abandon=True, piece=512 << 10, pf_max=8, early=True),
     "oracle": dict(k=8, cap1=8, capn=12, abandon=True, piece=2 << 20, pf_max=8, oracle=True),
@@ -222,9 +227,10 @@ def simulate(recs, P, pol):
             if lead != 99 and i + lead < len(ts):
                 pends[ts[i + lead]] = issue(ts[i + lead], R + HOST if pol.get("early") else X)
             # GPU time: memory traffic of reads landing while it computes
-            t_end = max(R + (NOSTALL[n] - B_AFTER), X) + B_AFTER
+            gpu_free = R + (NOSTALL[n] - B_AFTER)          # the GPU waits from here to X
+            t_end = max(gpu_free, X) + B_AFTER
             ssd.advance(t_end)
-            landed = sum(1 for tl, _ in ssd.landed if X <= tl < t_end)
+            landed = sum(1 for tl, _ in ssd.landed if tl < t_end and not gpu_free <= tl < X)
             ssd.landed = [x for x in ssd.landed if x[0] >= t_end]
             now = t_end + CONTEND * landed
             out["contention ms"] += CONTEND * landed
