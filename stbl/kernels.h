@@ -135,6 +135,13 @@ void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *
 // stbl_index_topk for nq queries.
 void stbl_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
                         cudaStream_t st);
+// The official select_candidate_blocks for nq queries (scores s + y * lds, n[y] of them): blocks of `block` scored by
+// their maximum (the newest pinned), the top `blocks` kept: keep + y * ldk (bytes per block); bs, nb, cpicks: scratch
+// [nq][ldb], [nq], [nq][blocks]. stbl_pf_cand_mask sets the scores outside kept blocks to -inf (n[y] = 0: untouched).
+void stbl_pf_cand(uint8_t *keep, size_t ldk, float *bs, size_t ldb, int *nb, int *cpicks, const float *s, size_t lds,
+                  const int *n, int max_n, int nq, int block, int blocks, cudaStream_t st);
+void stbl_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t ldk, const int *n, int max_n, int nq, int block,
+                       cudaStream_t st);
 // stbl_sparse_attn_n for queries z0 .. z0 + nq - 1 of a chunk at positions first, ...: kvs holds the window rows of the
 // whole chunk, win the rows from before it; sc: nq * stbl_pf_attn_scores_per_query() floats of scratch.
 void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,

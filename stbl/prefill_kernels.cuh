@@ -397,6 +397,35 @@ __global__ void k_pf_index_topk(int *picks, int pstride, const float *s, size_t 
     }
 }
 
+// The official select_candidate_blocks on the device (candidate_mask's arithmetic): query blockIdx.y's n[y] scores (s + y *
+// lds) as blocks of `block`, each scored by its maximum, the block of the newest position pinned to +inf, into bs + y * ldb
+// (nb[y] blocks); then k_pf_index_topk picks the top `blocks` of them (lowest index first among equals).
+__global__ void k_pf_block_max(float *bs, size_t ldb, int *nb, const float *s, size_t lds, const int *n, int block) {
+    const int y = blockIdx.y, b = blockIdx.x * blockDim.x + threadIdx.x, ny = n[y], nby = (ny + block - 1) / block;
+    if (b == 0) nb[y] = nby;
+    if (b >= nby) return;
+    float mx = -INFINITY;
+    for (int i = b * block; i < min(ny, (b + 1) * block); i++) mx = fmaxf(mx, s[(size_t)y * lds + i]);
+    bs[(size_t)y * ldb + b] = b == (ny - 1) / block ? INFINITY : mx;
+}
+
+// keep + y * ldk (cleared before): 1 for the picked blocks (picks + y * pstride, min(nb[y], blocks) of them) scored above
+// -inf.
+__global__ void k_pf_cand_set(uint8_t *keep, size_t ldk, const int *picks, int pstride, const float *bs, size_t ldb,
+                              const int *nb, int blocks) {
+    const int y = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < min(nb[y], blocks)) {
+        const int b = picks[(size_t)y * pstride + i];
+        if (bs[(size_t)y * ldb + b] > -INFINITY) keep[(size_t)y * ldk + b] = 1;
+    }
+}
+
+// s[t] = -inf where the candidate block of t is not kept (query y's n[y] scores).
+__global__ void k_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t ldk, const int *n, int block) {
+    const int y = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n[y] && !keep[(size_t)y * ldk + t / block]) s[(size_t)y * lds + t] = -INFINITY;
+}
+
 // Sparse attention rows of query z0 + z of a prefill chunk (positions first, first + 1, ...): AttnBatch with the whole
 // chunk's window rows in kvs and the scores in sc [query][kAttnMax].
 struct AttnPf {
