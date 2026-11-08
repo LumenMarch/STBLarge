@@ -8,6 +8,13 @@
 // STBL_DUMP_ROUTES=FILE appends the routed expert ids (int32, top-k order) of every layer.
 // STBL_DUMP_MOE=FILE appends, for every MoE layer of every forward: int32 layer, positions n, first
 // position; int32 routed ids [n][top-k]; the router inputs [n][dim] as bf16 (round to nearest even).
+// STBL_SPEC_LOG=FILE (sim/spec_eval.py): while a layer waits for its missing experts, runs the next layer's front half
+// (Engram, hc, attention, hc, ffn norm, router) on the stream the layer gives without them (attention, shared expert
+// and the cached experts' outputs), on scratch buffers, its cache writes undone; appends per forward and target
+// layer: int32 layer, n, first position, the layer before's missing experts, 0, mode; float32 the cached share of
+// that layer's routing weights, the relative error of its approximate sum; int32 routed ids [n][top-k]; uint8 per
+// expert whether it was uncached at guess time; float32 stale-router and these scores + bias [n][experts] each.
+// STBL_SPEC_CHECK=1 runs it on the exact stream after the sum instead and counts layers whose scores equal the router's.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 8, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -310,6 +317,23 @@ struct stbl_model {
     std::unordered_map<uint64_t, cudaGraphExec_t> gexec;
     Predictor pr[3];  // by ahead
     float *pr_one = nullptr, *pr_xs = nullptr, *pr_h = nullptr;
+    // STBL_SPEC_LOG / STBL_SPEC_CHECK (spec 1 / 2): scratch stream and buffers, the save area of the attention's cache
+    // writes, the guess (sp_rh, pinned) for layer sp_layer with the uncached set and stale scores at guess time
+    int spec = 0, sp_layer = -1, sp_nmiss = 0;
+    FILE *spec_log = nullptr;
+    float *sp_h = nullptr, *sp_res = nullptr, *sp_sub = nullptr, *sp_sub0 = nullptr, *sp_xn = nullptr;
+    float *sp_pre_attn = nullptr, *sp_pre_ffn = nullptr, *sp_post = nullptr, *sp_comb = nullptr, *sp_router = nullptr;
+    float *sp_rh = nullptr, *sp_save = nullptr;
+    int *sp_picks = nullptr;
+    size_t sp_cap = 0, sp_used = 0;
+    std::vector<std::tuple<float *, float *, size_t>> sp_keep;
+    std::vector<char> sp_cold;
+    std::vector<float> sp_stale;
+    float sp_wfrac = 0.f, sp_err = 0.f;
+    bool sp_ran = false;
+    cudaEvent_t sp_t0 = nullptr, sp_t1 = nullptr;
+    double sp_ms = 0;
+    uint64_t sp_runs = 0, sp_check[2] = {};
     std::vector<int> free_slots;
     std::unordered_map<uint64_t, std::shared_ptr<PfJob>> pf_jobs;
     std::deque<std::pair<std::shared_ptr<PfJob>, int>> pf_queue;  // (job, piece), best guesses first
@@ -1095,6 +1119,12 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
 }
 
+// STBL_SPEC (defined after engram()).
+void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order,
+                const std::vector<int> &routed_all, const std::vector<char> &missing);
+void spec_after(stbl_model *m, int il, int n, const float *out);
+void spec_record(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order);
+
 // The back half: routing on the host, the routed experts (reading the missing ones), the sum into out.
 void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
@@ -1121,6 +1151,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             if (std::find(routed_all.begin(), routed_all.end(), e) == routed_all.end()) routed_all.push_back(e);
     }
     m->last_route = order[n - 1];
+    if (m->spec) spec_record(m, il, n, sc, order);
     if (m->cost_ready && n > 1) {  // STBL_COSTLOG: uncached experts each position adds
         std::vector<int> seen;
         for (int j = 0; j < n; j++)
@@ -1273,6 +1304,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     mark(m, T_EXPERT);
     run_experts(false);
+    if (m->spec && il + 1 < c.layers) spec_guess(m, il, n, sc, order, routed_all, missing);
     auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
         for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
@@ -1330,6 +1362,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     mark(m, T_EXPERT);
     run_experts(true);
     stbl_moe_sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
+    if (m->spec && il + 1 < c.layers) spec_after(m, il, n, out);
     mark(m, T_HC);
 }
 
@@ -1665,6 +1698,150 @@ void engram(stbl_model *m, int il, int n) {
                          c.dim, c.hc, c.eps, m->st);
     // eng_stage is rewritten only by the next forward's read_engram, after this forward's final sync
     mark(m, T_HC);
+}
+
+// ---- STBL_SPEC: the next layer's routing, guessed while a layer waits for its reads ---------------------
+
+// Saves n floats at dst into the spec save area; spec_front puts them back.
+void spec_keep(stbl_model *m, float *dst, size_t n) {
+    if (m->sp_used + n > m->sp_cap) throw std::runtime_error("spec save area full");
+    float *saved = m->sp_save + m->sp_used;
+    CK(cudaMemcpyAsync(saved, dst, n * 4, cudaMemcpyDeviceToDevice, m->st));
+    m->sp_keep.emplace_back(dst, saved, n);
+    m->sp_used += n;
+}
+
+// Layer t's front half for the n positions on the stream sp_h (Engram, hc, attention, hc, ffn norm, router), on scratch
+// buffers: the cache rows its attention writes (window slots, compressor state and rows, index keys) and the picks are
+// saved first and put back after, its undo records dropped, so the real front half finds everything as it was. The
+// router scores go to sp_rh.
+void spec_front(stbl_model *m, int t, int n) {
+    const Cfg &c = m->c;
+    Layer &l = m->L[t];
+    const int ratio = c.ratio[t], E = c.experts;
+    CK(cudaEventRecord(m->sp_t0, m->st));
+    if (l.engram >= 0) {
+        float *h = m->h;
+        m->h = m->sp_h;
+        engram(m, t, n);
+        m->h = h;
+    }
+    stbl_hc_mixes_n(m->sp_pre_attn, m->sp_post, m->sp_comb, m->sp_h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
+                    c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->sp_h, m->pre_mix, c.hc, c.dim, n, m->st);
+    stbl_rms_norm(m->sp_xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
+    m->sp_used = 0;
+    m->sp_keep.clear();
+    for (int j = 0; j < n; j++) spec_keep(m, l.win_kv + (size_t)((m->pos + j) % c.window) * c.head_dim, c.head_dim);
+    if (ratio && l.kv_source) {
+        const int r0 = m->pos / ratio, r1 = (m->pos + n - 1) / ratio;
+        if (ratio > 1) {
+            spec_keep(m, l.comp_state_kv, (size_t)ratio * c.head_dim);
+            spec_keep(m, l.comp_state_sc, (size_t)ratio * c.head_dim);
+        }
+        spec_keep(m, l.comp_kv + (size_t)r0 * c.head_dim, (size_t)(r1 - r0 + 1) * c.head_dim);
+        if (l.index_source) spec_keep(m, l.idx_k + (size_t)r0 * c.idim, (size_t)(r1 - r0 + 1) * c.idim);
+    }
+    CK(cudaMemcpyAsync(m->sp_picks, m->picks, (size_t)kMaxPos * c.index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
+    int npick[kMaxPos];
+    memcpy(npick, m->npick, sizeof npick);
+    const std::vector<std::vector<char>> cand = m->cand;
+    const size_t undo_n = m->undo.size(), undo_used = m->undo_used;
+    for (int part = 0; part < 3; part++) attention(m, t, m->sp_xn, m->sp_sub, n, part);
+    for (auto it = m->sp_keep.rbegin(); it != m->sp_keep.rend(); ++it)
+        CK(cudaMemcpyAsync(std::get<0>(*it), std::get<1>(*it), std::get<2>(*it) * 4, cudaMemcpyDeviceToDevice, m->st));
+    CK(cudaMemcpyAsync(m->picks, m->sp_picks, (size_t)kMaxPos * c.index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
+    memcpy(m->npick, npick, sizeof npick);
+    m->cand = cand;
+    m->undo.resize(undo_n), m->undo_used = undo_used;
+    stbl_hc_post_n(m->sp_res, m->sp_sub, m->sp_h, m->sp_post, m->sp_comb, c.hc, c.dim, n, m->st);
+    stbl_hc_mixes_n(m->sp_pre_ffn, m->sp_post, m->sp_comb, m->sp_res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
+                    c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->sp_res, m->sp_pre_attn, c.hc, c.dim, n, m->st);
+    stbl_rms_norm(m->sp_xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
+    router_gemv(l, m->sp_router, m->sp_xn, E, c.dim, n, m->st);
+    stbl_sqrt_softplus(m->sp_router, n * E, m->st);
+    CK(cudaMemcpyAsync(m->sp_rh, m->sp_router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    CK(cudaEventRecord(m->sp_t1, m->st));
+    m->sp_ran = true;
+}
+
+// In layer il's back half once its cached experts are queued: layer il + 1's uncached set and stale-router scores now,
+// the cached share of il's routing weights; spec 1: the stream without the missing experts' outputs (their output
+// rows zeroed, the missing experts write them later) and the guess on it.
+void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order,
+                const std::vector<int> &routed_all, const std::vector<char> &missing) {
+    const Cfg &c = m->c;
+    const int E = c.experts, K = c.topk, t = il + 1;
+    m->sp_cold.assign(E, 0);
+    for (int e = 0; e < E; e++) m->sp_cold[e] = !m->ec.where.count((uint64_t)t << 32 | (uint32_t)e);
+    m->sp_stale.assign((size_t)n * E, 0.f);
+    if (m->ahead > 0)
+        for (int j = 0; j < n; j++)
+            for (int e = 0; e < E; e++)
+                m->sp_stale[(size_t)j * E + e] = m->route_h[(size_t)kMaxPos * E + (size_t)j * E + e] + m->L[t].bias_h[e];
+    auto miss = [&](int e) { return (bool)missing[std::find(routed_all.begin(), routed_all.end(), e) - routed_all.begin()]; };
+    double wf = 0;
+    for (int j = 0; j < n; j++) {
+        double a = 0, b = 0;
+        for (int i = 0; i < K; i++) {
+            const float w = sc[(size_t)j * E + order[j][i]];
+            b += w, a += miss(order[j][i]) ? 0 : w;
+        }
+        wf += a / std::max(b, 1e-20);
+    }
+    m->sp_wfrac = (float)(wf / n);
+    m->sp_nmiss = 0;
+    for (char x : missing) m->sp_nmiss += x;
+    m->sp_layer = t, m->sp_ran = false, m->sp_err = 0.f;
+    if (m->spec != 1) return;
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < K; i++)
+            if (miss(order[j][i])) CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.dim, 0, (size_t)c.dim * 4, m->st));
+    stbl_moe_sum(m->sp_sub0, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
+    stbl_hc_post_n(m->sp_h, m->sp_sub0, m->b_in, m->post, m->comb, c.hc, c.dim, n, m->st);
+    spec_front(m, t, n);
+}
+
+// After layer il's sum (out): spec 1: the approximate sum's relative error; spec 2: the guess on the exact stream.
+void spec_after(stbl_model *m, int il, int n, const float *out) {
+    const Cfg &c = m->c;
+    if (m->spec == 2) {
+        stbl_hc_post_n(m->sp_h, out, m->b_in, m->post, m->comb, c.hc, c.dim, n, m->st);
+        spec_front(m, il + 1, n);
+        return;
+    }
+    const std::vector<float> a = to_host(m, m->sp_sub0, n * c.dim), b = to_host(m, out, n * c.dim);
+    double d = 0, s = 0;
+    for (size_t i = 0; i < a.size(); i++) d += (double)(a[i] - b[i]) * (a[i] - b[i]), s += (double)b[i] * b[i];
+    m->sp_err = (float)sqrt(d / std::max(s, 1e-30));
+}
+
+// At layer il's routing (sc, order): the record of the guess made for it.
+void spec_record(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order) {
+    if (m->sp_layer != il) return;
+    m->sp_layer = -1;
+    const Cfg &c = m->c;
+    const int E = c.experts, K = c.topk;
+    std::vector<float> guess((size_t)n * E, 0.f);
+    if (m->sp_ran) {
+        float ms = 0;
+        CK(cudaEventSynchronize(m->sp_t1));
+        CK(cudaEventElapsedTime(&ms, m->sp_t0, m->sp_t1));
+        m->sp_ms += ms, m->sp_runs++;
+        if (m->spec == 2) m->sp_check[0]++, m->sp_check[1] += !memcmp(m->sp_rh, sc.data(), (size_t)n * E * 4);
+        for (int j = 0; j < n; j++)
+            for (int e = 0; e < E; e++) guess[(size_t)j * E + e] = m->sp_rh[(size_t)j * E + e] + m->L[il].bias_h[e];
+    }
+    if (!m->spec_log) return;
+    const int hdr[6] = {il, n, m->pos, m->sp_nmiss, 0, m->spec};
+    const float f[2] = {m->sp_wfrac, m->sp_err};
+    fwrite(hdr, 4, 6, m->spec_log);
+    fwrite(f, 4, 2, m->spec_log);
+    for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->spec_log);
+    fwrite(m->sp_cold.data(), 1, E, m->spec_log);
+    fwrite(m->sp_stale.data(), 4, (size_t)n * E, m->spec_log);
+    fwrite(guess.data(), 4, (size_t)n * E, m->spec_log);
 }
 
 // ---- DSpark draft head ------------------------------------------------------------------------------
@@ -2541,6 +2718,26 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
     if (const char *da = getenv("STBL_DUMP_ATTN"); da && da[0] && !(m->dump_attn = fopen(da, "wb")))
         throw std::runtime_error("cannot open STBL_DUMP_ATTN");
+    {
+        const char *sl = getenv("STBL_SPEC_LOG"), *sk = getenv("STBL_SPEC_CHECK");
+        if (sl && sl[0] && !(m->spec_log = fopen(sl, "wb"))) throw std::runtime_error("cannot open STBL_SPEC_LOG");
+        m->spec = sk && sk[0] && atoi(sk) ? 2 : m->spec_log ? 1 : 0;
+    }
+    if (m->spec) {
+        int rmax = 1;
+        for (int r : c.ratio) rmax = std::max(rmax, r);
+        m->sp_h = dalloc(NP * n), m->sp_res = dalloc(NP * n);
+        m->sp_sub = dalloc(NP * c.dim), m->sp_sub0 = dalloc(NP * c.dim), m->sp_xn = dalloc(NP * c.dim);
+        m->sp_pre_attn = dalloc(NP * c.hc), m->sp_pre_ffn = dalloc(NP * c.hc), m->sp_post = dalloc(NP * c.hc);
+        m->sp_comb = dalloc(NP * c.hc * c.hc), m->sp_router = dalloc(NP * c.experts);
+        m->sp_cap = (NP + 2 * rmax + NP + 1) * (size_t)c.head_dim + (NP + 1) * (size_t)c.idim;
+        m->sp_save = dalloc(m->sp_cap);
+        CK(cudaMalloc(&m->sp_picks, NP * c.index_topk * sizeof(int)));
+        CK(cudaMallocHost(&m->sp_rh, NP * c.experts * sizeof(float)));
+        CK(cudaEventCreate(&m->sp_t0));
+        CK(cudaEventCreate(&m->sp_t1));
+        CK(cudaDeviceSynchronize());
+    }
 }
 
 }  // namespace
@@ -2690,6 +2887,14 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump_moe) fclose(m->dump_moe);
     if (m && m->dump_attn) fclose(m->dump_attn);
     if (m && m->costlog) fclose(m->costlog);
+    if (m && m->spec) {
+        fprintf(stderr, "stbl: spec guesses %llu, GPU %.3f ms each\n", (unsigned long long)m->sp_runs,
+                m->sp_ms / std::max<uint64_t>(m->sp_runs, 1));
+        if (m->spec == 2)
+            fprintf(stderr, "stbl: spec check %llu / %llu layers identical\n", (unsigned long long)m->sp_check[1],
+                    (unsigned long long)m->sp_check[0]);
+        if (m->spec_log) fclose(m->spec_log);
+    }
     if (m && m->trace) {
         if (FILE *f = fopen(m->trace_path.c_str(), "w")) {
             std::lock_guard<std::mutex> lk(m->tr_mu);
