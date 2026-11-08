@@ -40,7 +40,9 @@
 // busy, STBL_PF_BG_INFLIGHT (default 2) at a time.
 // STBL_PF_ABANDON=1: at a layer's routing, its unrouted prefetches that are partly read stop (their other pieces are
 // skipped, the slot is freed once the pieces being read have landed; trace K). STBL_PF_PIECE=KiB: FP4 code bytes per
-// prefetch piece (default 2048), so that fewer bytes of prefetch are in flight ahead of a demand read.
+// prefetch piece (default 2048), so that fewer bytes of prefetch are in flight ahead of a demand read. STBL_PF_REFINE=1
+// (with STBL_PREFETCH2): at a layer's routing, the next layer's prefetches from a layer earlier that are not in its new
+// guess are cancelled (not started) or, with STBL_PF_ABANDON, abandoned (partly read).
 // STBL_COSTLOG=FILE: after each draft, every layer's router on the draft positions' streams (each layer's
 // FFN norm) gives each position's expected uncached experts, sum over layers and experts of uncached(e) *
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
@@ -348,6 +350,8 @@ struct stbl_model {
     std::deque<std::pair<std::shared_ptr<PfJob>, int>> pf_queue;  // (job, piece), best guesses first
     std::deque<std::pair<std::shared_ptr<PfJob>, int>> pf_bg;     // STBL_PF_BG background pieces
     int pf_early = 0, pf_bgn = 0;
+    int pf_refine = 0;              // STBL_PF_REFINE: drop the next layer's earlier prefetches its new guess leaves out
+    uint64_t pf_refined = 0;
     int pf_abandon = 0;             // STBL_PF_ABANDON: stop the reads of a layer's unrouted prefetches at its routing
     uint64_t pf_piece = 0;          // STBL_PF_PIECE: FP4 code bytes per prefetch piece (0: kPiece)
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
@@ -1244,27 +1248,42 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             m->free_slots.insert(m->free_slots.end(), m->pf_free.begin(), m->pf_free.end());
             m->pf_free.clear();
         }
+        // STBL_PF_REFINE: the next layer's prefetches issued a layer earlier (STBL_PREFETCH2) that its guess made now
+        // leaves out are dropped like a routed layer's unrouted ones
+        std::vector<int> keep;
+        const bool refine = m->pf_refine && ahead && m->pred_layer == il + 1;
+        if (refine) {
+            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || !m->oracle.empty() || (n > 1 && m->pf_verify <= 0);
+            const int cap1 = all ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify;
+            keep.assign(m->pred.begin(), m->pred.begin() + std::min<int>(cap1, (int)m->pred.size()));
+        }
+        auto drop = [&](const PfJob &jb) {
+            if (jb.layer == il) return !routed(jb.e);
+            return refine && jb.layer == il + 1 && std::find(keep.begin(), keep.end(), jb.e) == keep.end();
+        };
         for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
             PfJob &jb = *it->second;
             int state = 0;
-            if (m->pf_abandon && jb.layer == il && !routed(jb.e) && (state = 1, jb.state.compare_exchange_strong(state, 6))) {
+            if (m->pf_abandon && drop(jb) && (state = 1, jb.state.compare_exchange_strong(state, 6))) {
                 // partly read: its other pieces are skipped; the slot is freed once the pieces being read have landed
                 auto w = m->ec.where.find(it->first);
                 m->ec.lru.erase(w->second.second);
                 m->ec.where.erase(w);
                 if (jb.inflight == 0) m->free_slots.push_back(jb.slot);
                 m->pf_abandoned++;
+                m->pf_refined += jb.layer != il;
                 trace_ev(m, 'K', jb.layer, jb.e);
                 it = m->pf_jobs.erase(it);
                 continue;
             }
             state = 0;
-            if (jb.layer == il && !routed(jb.e) && jb.state.compare_exchange_strong(state, 3)) {
+            if (drop(jb) && jb.state.compare_exchange_strong(state, 3)) {
                 auto w = m->ec.where.find(it->first);
                 m->free_slots.push_back(w->second.first);
                 m->ec.lru.erase(w->second.second);
                 m->ec.where.erase(w);
                 m->pf[3]++;
+                m->pf_refined += jb.layer != il;
                 it = m->pf_jobs.erase(it);
             } else if (m->pf_demote && jb.layer == il && !routed(jb.e) && (state == 1 || state == 2)) {
                 m->ec.lru.splice(m->ec.lru.end(), m->ec.lru, m->ec.where.find(it->first)->second.second);
@@ -2721,6 +2740,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->pf_early = pfe && pfe[0] ? atoi(pfe) : 0;
     m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
     if (const char *v = getenv("STBL_PF_ABANDON"); v && v[0]) m->pf_abandon = atoi(v);
+    if (const char *v = getenv("STBL_PF_REFINE"); v && v[0]) m->pf_refine = atoi(v);
     if (const char *v = getenv("STBL_PF_PIECE"); v && v[0])
         m->pf_piece = std::max<uint64_t>(64, std::min<uint64_t>(kPiece >> 10, (uint64_t)atoi(v))) << 10;
     const char *pth = getenv("STBL_PF_THRESH");
@@ -2964,7 +2984,9 @@ void stbl_close(stbl_model *m) {
                     (unsigned long long)m->sp_check[0]);
         if (m->spec_log) fclose(m->spec_log);
     }
-    if (m && m->pf_abandon) fprintf(stderr, "stbl: prefetch abandoned %llu\n", (unsigned long long)m->pf_abandoned);
+    if (m && (m->pf_abandon || m->pf_refine))
+        fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu\n", (unsigned long long)m->pf_abandoned,
+                (unsigned long long)m->pf_refined);
     if (m && m->trace) {
         if (FILE *f = fopen(m->trace_path.c_str(), "w")) {
             std::lock_guard<std::mutex> lk(m->tr_mu);
