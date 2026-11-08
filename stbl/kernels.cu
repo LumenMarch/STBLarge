@@ -679,6 +679,75 @@ __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
     }
 }
 
+// k_hc_dot's sums with fn read once for all positions and the loads spread over the whole block: block m < mix takes row m
+// of fn for the NP positions, the row and the positions' x passing through shared memory kHcChunk values at a time (every
+// thread keeping the next chunks in flight in registers) while warp p adds position p's products (each lane its values
+// i = lane + 32t, in order, as before); block mix + p is position p's sum of squares, as before. Needs n % 4 == 0 and
+// 16-byte aligned fn and x.
+constexpr int kHcChunk = 1024;
+
+template <int NP>
+__global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float *fn, int n, int mix) {
+    constexpr int A = 12 / (1 + NP) > 2 ? 12 / (1 + NP) : 2;  // chunks in flight
+    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    if ((int)blockIdx.x >= mix) {
+        const int p = blockIdx.x - mix;
+        __shared__ float part[8];
+        x += (size_t)p * n;
+        float s = 0.f;
+#pragma unroll 40
+        for (int i = threadIdx.x; i < n; i += blockDim.x) s = fmaf(x[i], x[i], s);
+        s = warp_sum(s);
+        if (lane == 0) part[warp] = s;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float t = 0.f;
+            for (int w = 0; w < (int)blockDim.x / 32; w++) t += part[w];
+            g_hc_part[p * 65 + mix] = t;
+        }
+        return;
+    }
+    const int m = blockIdx.x;
+    __shared__ float4 sf[kHcChunk / 4], sx[NP][kHcChunk / 4];
+    const float4 *f4 = (const float4 *)(fn + (size_t)m * n), *x4 = (const float4 *)x;
+    const int n4 = n / 4;
+    float4 rf[A], rx[A][NP];
+    auto load = [&](int d, int c4) {
+        const int i = c4 + threadIdx.x;  // kHcChunk / 4 == blockDim.x: one float4 of each per thread
+        if (i < n4) {
+            rf[d] = f4[i];
+#pragma unroll
+            for (int p = 0; p < NP; p++) rx[d][p] = x4[(size_t)p * n4 + i];
+        }
+    };
+#pragma unroll
+    for (int d = 0; d < A; d++) load(d, d * kHcChunk / 4);
+    float a = 0.f;
+    for (int c0 = 0; c0 < n; c0 += A * kHcChunk) {
+#pragma unroll
+        for (int d = 0; d < A; d++) {
+            const int cc = c0 + d * kHcChunk;
+            if (cc >= n) break;
+            __syncthreads();
+            sf[threadIdx.x] = rf[d];
+#pragma unroll
+            for (int p = 0; p < NP; p++) sx[p][threadIdx.x] = rx[d][p];
+            __syncthreads();
+            load(d, (cc + A * kHcChunk) / 4);
+            if (warp < NP) {
+                const float *pf = (const float *)sf, *px = (const float *)sx[warp];
+                const int cnt = min(kHcChunk, n - cc);
+#pragma unroll 16
+                for (int i = lane; i < cnt; i += 32) a = fmaf(pf[i], px[i], a);
+            }
+        }
+    }
+    if (warp < NP) {
+        a = warp_sum(a);
+        if (lane == 0) g_hc_part[warp * 65 + m] = a;
+    }
+}
+
 __global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *scale, const float *base, int hc,
                            int dim, int iters, float norm_eps, float hc_eps) {
     pre += blockIdx.x * hc, post += blockIdx.x * hc, comb += blockIdx.x * hc * hc;
@@ -1224,7 +1293,14 @@ void stbl_rope_n_at(float *x, size_t xstride, const float *table, const int *pos
 void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                      const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st) {
     const int n = hc * dim, mix = (2 + hc) * hc;  // mix <= 64
-    k_hc_dot<<<dim3(mix + 1, n_pos), 256, 0, st>>>(x, fn, n, mix);
+    if (!kernels_old() && n % 4 == 0 && !(((uintptr_t)x | (uintptr_t)fn) & 15))
+        switch (n_pos) {
+#define HCP(c) case c: k_hc_dot_pos<c><<<mix + c, 256, 0, st>>>(x, fn, n, mix); break;
+            HCP(1) HCP(2) HCP(3) HCP(4) HCP(5) HCP(6) HCP(7) HCP(8)
+#undef HCP
+        }
+    else
+        k_hc_dot<<<dim3(mix + 1, n_pos), 256, 0, st>>>(x, fn, n, mix);
     k_hc_mixes<<<n_pos, 96, 0, st>>>(pre, post, comb, scale, base, hc, dim, iters, norm_eps, hc_eps);
 }
 void stbl_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
