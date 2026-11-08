@@ -660,32 +660,37 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::vector<int> ready, later;
             for (int e : need) (wjob[e] && wjob[e]->done.load() == 0 ? later : ready).push_back(e);
             const uint64_t up = L.exp_bytes[0], down = L.exp_bytes[0] + L.exp_bytes[1];
+            // work items: an expert's (position, rank) pairs in slices of at most 2048, so no item outgrows the pair buffers
             auto run = [&](const std::vector<int> &es) {
-                for (size_t a = 0; a < es.size();) {
-                    std::vector<int> grp;
+                std::vector<std::tuple<int, int, int>> items;  // expert, first pair, pairs
+                for (int e : es)
+                    for (int a0 = 0; a0 < (int)by[e].size(); a0 += 2048) items.emplace_back(e, a0, std::min<int>(2048, (int)by[e].size() - a0));
+                for (size_t a = 0; a < items.size();) {
+                    std::vector<std::tuple<int, int, int>> grp;
                     int np = 0, widest = 0;
-                    while (a < es.size() && grp.size() < 64 && np + (int)by[es[a]].size() <= p.pairs_cap) {
-                        np += (int)by[es[a]].size();
-                        widest = std::max(widest, (int)by[es[a]].size());
-                        grp.push_back(es[a++]);
+                    while (a < items.size() && grp.size() < 64 && np + std::get<2>(items[a]) <= p.pairs_cap) {
+                        np += std::get<2>(items[a]);
+                        widest = std::max(widest, std::get<2>(items[a]));
+                        grp.push_back(items[a++]);
                     }
-                    if (grp.empty()) throw std::runtime_error("prefill pair buffer too small");
-                    for (int e : grp)
+                    for (auto &it : grp) {
+                        const int e = std::get<0>(it);
                         if (wjob[e]) {
                             while (wjob[e]->done.load() == 0) std::this_thread::yield();
                             if (wjob[e]->done.load() == 2) throw std::runtime_error("expert read failed");
                         }
+                    }
                     CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
                     p.mats_used = 0;
                     std::vector<PfMatH> gu, dn;
                     int q = 0;
-                    for (int e : grp) {
+                    for (auto &[e, a0, cnt] : grp) {
                         const int q0 = q;
-                        for (auto [j, i] : by[e]) {
+                        for (int t = a0; t < a0 + cnt; t++) {
+                            const auto [j, i] = by[e][t];
                             p.xi_h[q] = j, p.yi_h[q] = j * K + i, p.wts_h[q] = wpair[(size_t)j * K + i];
                             q++;
                         }
-                        const int cnt = q - q0;
                         gu.push_back({wslot[e], nullptr, p.xq, p.xi + q0, p.g + (size_t)q0 * c.inter, nullptr, cnt});
                         dn.push_back({wslot[e] + down, nullptr, p.mid + (size_t)q0 * c.inter, nullptr, p.eo, p.yi + q0, cnt});
                     }
