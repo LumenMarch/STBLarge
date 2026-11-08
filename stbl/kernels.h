@@ -1,6 +1,7 @@
 // STBLarge DeepSeek-V4.1 kernels (see kernels.cu). Activations are fp32 device buffers.
 #pragma once
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -102,6 +103,63 @@ void stbl_compress_pool(float *out, const float *kv, const float *score, int rat
 void stbl_index_topk(int *picks, const float *s, int n, int k, int offset, cudaStream_t st);
 // aidx = 0..nwin-1 followed by picks[0..npick).
 void stbl_attn_idx(int *aidx, int nwin, const int *picks, int npick, cudaStream_t st);
+
+// ---- layer-wise prefill (prefill_kernels.cuh): many positions per launch, each output bit for bit what the decode
+// kernels above give for that position.
+// Block-tree GEMM over nmats matrices (mats: device array of stbl_pf_mat_bytes()-sized records {w, s, x, xi, y, yi, n}):
+// fmt 0 FP8 rows (e4m3 + e8m0 per 32 x 32), 1 MXFP4 17-byte blocks; tr rows per thread (1 or 2); each column as
+// stbl_gemv_fp8 / stbl_gemv_mxfp4 computes it. out_bf16: y holds bf16.
+void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
+                  int round_out, int out_bf16, cudaStream_t st);
+int stbl_pf_mat_bytes(void);
+// Lane-strided GEMM (wtype 0 F32, 1 BF16, 2 FP8 with 32 x 32 scales as stbl_gemv_fp8w_n): each column as
+// stbl_gemv_f32 / stbl_gemv_bf16 / stbl_gemv_fp8w_n compute it; column c reads x + c * ldx, writes y + c * ldy.
+void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,
+                     int n, int round_out, int group_rows, cudaStream_t st);
+// stbl_hc_mixes_n for any n_pos (part: n_pos * 65 floats of scratch).
+void stbl_pf_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
+                      const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part,
+                      cudaStream_t st);
+// rows n-long segments, segment j scaled by weights[j] (device).
+void stbl_pf_swiglu(float *out, const float *g, const float *u, const float *weights, float limit, int n, int rows,
+                    cudaStream_t st);
+// stbl_moe_sum with eo in bf16.
+void stbl_pf_moe_sum(float *out, const void *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
+// stbl_compress_pool for `groups` consecutive groups (kv, score: [groups * ratio][width]).
+void stbl_pf_compress_pool(float *out, const float *kv, const float *score, int ratio, int width, int groups, cudaStream_t st);
+// stbl_engram_gate for n positions.
+void stbl_pf_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps, int n,
+                         cudaStream_t st);
+// stbl_index_score for nq queries (d = 128): query y has n[y] (device) keys, scores at score + y * lds.
+void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
+                         int heads, int nq, cudaStream_t st);
+// stbl_index_topk for nq queries.
+void stbl_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
+                        cudaStream_t st);
+// The official select_candidate_blocks for nq queries (scores s + y * lds, n[y] of them): blocks of `block` scored by
+// their maximum (the newest pinned), the top `blocks` kept: keep + y * ldk (bytes per block); bs, nb, cpicks: scratch
+// [nq][ldb], [nq], [nq][blocks]. stbl_pf_cand_mask sets the scores outside kept blocks to -inf (n[y] = 0: untouched).
+void stbl_pf_cand(uint8_t *keep, size_t ldk, float *bs, size_t ldb, int *nb, int *cpicks, const float *s, size_t lds,
+                  const int *n, int max_n, int nq, int block, int blocks, cudaStream_t st);
+void stbl_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t ldk, const int *n, int max_n, int nq, int block,
+                       cudaStream_t st);
+// stbl_sparse_attn_n for queries z0 .. z0 + nq - 1 of a chunk at positions first, ...: kvs holds the window rows of the
+// whole chunk, win the rows from before it; sc: nq * stbl_pf_attn_scores_per_query() floats of scratch.
+void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                         const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                         const float *sink, int heads, int d, float scale, float *sc, cudaStream_t st);
+size_t stbl_pf_attn_scores_per_query(void);
+// stbl_rope_n with row y at table position p0 + y * pstep.
+void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,
+                  int inverse, cudaStream_t st);
+// bf16 copies of fp32 values that are bf16 values, and back (exact).
+void stbl_f32_to_bf16_async(void *out, const float *in, size_t n, cudaStream_t st);
+void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t st);
+// h[j] = hc copies of table row tokens[j] (tokens null: row j), n positions.
+void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st);
+// measurement only: e4m3 block sums by MMA and by the tree; FP8 MMA (mma 1) or FP32 FMA throughput.
+void stbl_pf_mma_blocksum(float *mma, float *tree, const void *a, const void *b, int tiles, cudaStream_t st);
+void stbl_pf_rate(float *out, int mma, int blocks, int iters, cudaStream_t st);
 
 #ifdef __cplusplus
 }

@@ -1052,6 +1052,7 @@ struct AttnList {
         const int r = idx[t];
         return r < 0 ? nullptr : r < n1 ? kv1 + (size_t)r * d : kv2 + (size_t)(r - n1) * d;
     }
+    __device__ float *scores(int z) const { return g_attn_sc + (size_t)z * kAttnMax; }
 };
 
 // Query z of the positions first, first + 1, ... (first = *pos_dev when given, else pos0), each with the list that
@@ -1081,26 +1082,27 @@ struct AttnBatch {
         const int r = pk[t - nwin];
         return r < 0 ? nullptr : r < w ? slot(r) : kv2 + (size_t)(r - w) * d;
     }
+    __device__ float *scores(int z) const { return g_attn_sc + (size_t)z * kAttnMax; }
 };
 
 // kScoreHeads heads x 16 picks per block, one pick per warp at a time: the kv row is loaded once and
 // dotted with each head's q (staged in shared memory), each dot added as the reference does.
 constexpr int kScoreHeads = 8;
 
-// Query blockIdx.z (q + z * qstride; scores at g_attn_sc + z * kAttnMax) reads the rows `rows` gives for it.
-template <class R>
+// Query blockIdx.z (q + z * qstride; scores at rows.scores(z)) reads the rows `rows` gives for it.
+template <class R, int PB = 16>  // PB picks per block
 __global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, float scale) {
     extern __shared__ float qs[];  // [kScoreHeads][d]
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
-    if ((int)blockIdx.y * 16 >= n_idx) return;  // several queries: the grid of the longest list
+    if ((int)blockIdx.y * PB >= n_idx) return;  // several queries: the grid of the longest list
     q += blockIdx.z * qstride;
-    float *g_sc = g_attn_sc + (size_t)blockIdx.z * kAttnMax;
+    float *g_sc = rows.scores(blockIdx.z);
     const int h0 = blockIdx.x * kScoreHeads, lane = threadIdx.x & 31;
     for (int i = threadIdx.x; i < kScoreHeads * d; i += blockDim.x) qs[i] = q[(size_t)h0 * d + i];
     __syncthreads();
-    const int t_end = min(n_idx, (int)(blockIdx.y + 1) * 16);
-    for (int t = blockIdx.y * 16 + threadIdx.x / 32; t < t_end; t += blockDim.x / 32) {
+    const int t_end = min(n_idx, (int)(blockIdx.y + 1) * PB);
+    for (int t = blockIdx.y * PB + threadIdx.x / 32; t < t_end; t += blockDim.x / 32) {
         const float *row = rows.row(t);
         float v[16];  // d <= 512
         if (row)
@@ -1188,7 +1190,7 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, si
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
     out += blockIdx.z * ostride;
-    const float *g_sc = g_attn_sc + (size_t)blockIdx.z * kAttnMax;
+    const float *g_sc = rows.scores(blockIdx.z);
     float *sc = sm;                                         // [head][pick] scores, then exps
     float4 *pr = (float4 *)(sc + kAttnHeads * n_idx);       // [listed pick] bf16(exp) of the 4 heads
     const float **row = (const float **)(pr + n_idx);       // [listed pick] kv row
@@ -1524,6 +1526,8 @@ __global__ void k_win_write(float *win, int w, const float *kvs, float *undo, co
     *dst = kvs[(size_t)blockIdx.y * d + i];
 }
 
+#include "prefill_kernels.cuh"
+
 }  // namespace
 
 // ---- host wrappers --------------------------------------------------------------------------------
@@ -1813,5 +1817,7 @@ void stbl_attn_idx(int *aidx, int nwin, const int *picks, int npick, cudaStream_
 void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st) {
     k_embed<<<GRID(dim, 256), 256, 0, st>>>(h, (const __nv_bfloat16 *)table, token, dim, hc);
 }
+
+#include "prefill_host.cuh"
 
 }  // extern "C"
