@@ -155,40 +155,43 @@ __global__ void __launch_bounds__(256, MB) k_pf_tree(const PfMat *mats, int rows
 // columns, its lanes the 32 chains of each; the block's 8 warps take 8 row groups of the same 8 columns. Weights: W =
 // float, __nv_bfloat16, or uint8_t (e4m3 with an e8m0 scale per 32 x 32 tile, value e4m3 * 2^s, the BF16 copy's value).
 // Column c reads x + c * ldx (+ (r / group_rows) * k for row r when group_rows > 0) and writes y + c * ldy + r.
-template <typename W>
+template <typename W, int NC>  // NC columns per warp
 __global__ void __launch_bounds__(256) k_pf_strided(float *y, const W *w, const uint8_t *scale, const float *x, int ldx,
                                                     int ldy, int rows, int k, int n, int round_out, int group_rows) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
-    const int r0 = (blockIdx.y * 8 + warp) * 8, c0 = blockIdx.x * 8;
+    const int r0 = (blockIdx.y * 8 + warp) * 8, c0 = blockIdx.x * NC;
     if (r0 >= rows) return;
-    float acc[8][8] = {};
-    const float *xc[8];
+    float acc[8][NC] = {};
+    const float *xc[NC];
 #pragma unroll
-    for (int c = 0; c < 8; c++) xc[c] = x + (size_t)min(c0 + c, n - 1) * ldx + (group_rows > 0 ? (size_t)(r0 / group_rows) * k : 0);
+    for (int c = 0; c < NC; c++) xc[c] = x + (size_t)min(c0 + c, n - 1) * ldx + (group_rows > 0 ? (size_t)(r0 / group_rows) * k : 0);
+    const W *wr[8];
+#pragma unroll
+    for (int r = 0; r < 8; r++) wr[r] = w + (size_t)min(r0 + r, rows - 1) * k;
+    // FP8: the 8 rows share one 32 x 32 scale tile (rows % 8 == 0 within a tile), one scale per 32 values
+    const uint8_t *sr = sizeof(W) == 1 ? scale + (size_t)(min(r0, rows - 1) / 32) * (k / 32) : nullptr;
     for (int i = lane; i < k; i += 32) {
-        float wv[8], xv[8];
+        float wv[8], xv[NC];
+        float s = 1.f;
+        if constexpr (sizeof(W) == 1) s = e8m0(sr[i / 32]);
 #pragma unroll
         for (int r = 0; r < 8; r++) {
-            const int rr = min(r0 + r, rows - 1);
-            if constexpr (sizeof(W) == 1) {
-                wv[r] = e4m3_value(w[(size_t)rr * k + i]) * e8m0(scale[(size_t)(rr / 32) * (k / 32) + i / 32]);
-            } else {
-                wv[r] = to_f32(w[(size_t)rr * k + i]);
-            }
+            if constexpr (sizeof(W) == 1) wv[r] = e4m3_value(wr[r][i]) * s;
+            else wv[r] = to_f32(wr[r][i]);
         }
 #pragma unroll
-        for (int c = 0; c < 8; c++) xv[c] = xc[c][i];
+        for (int c = 0; c < NC; c++) xv[c] = xc[c][i];
 #pragma unroll
         for (int r = 0; r < 8; r++)
 #pragma unroll
-            for (int c = 0; c < 8; c++) acc[r][c] = fmaf(xv[c], wv[r], acc[r][c]);
+            for (int c = 0; c < NC; c++) acc[r][c] = fmaf(xv[c], wv[r], acc[r][c]);
     }
 #pragma unroll
     for (int r = 0; r < 8; r++)
 #pragma unroll
-        for (int c = 0; c < 8; c++) {
+        for (int c = 0; c < NC; c++) {
             const float a = warp_sum(acc[r][c]);
-            if (lane == (r * 8 + c) % 32 && r0 + r < rows && c0 + c < n) y[(size_t)(c0 + c) * ldy + r0 + r] = round_out ? bf16r(a) : a;
+            if (lane == (r * NC + c) % 32 && r0 + r < rows && c0 + c < n) y[(size_t)(c0 + c) * ldy + r0 + r] = round_out ? bf16r(a) : a;
         }
 }
 

@@ -29,13 +29,21 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
 int stbl_pf_mat_bytes(void) { return (int)sizeof(PfMat); }
 void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,
                      int n, int round_out, int group_rows, cudaStream_t st) {
-    const dim3 g(GRID(n, 8), GRID(rows, 64));
-    if (wtype == 0) k_pf_strided<float><<<g, 256, 0, st>>>(y, (const float *)w, nullptr, x, ldx, ldy, rows, k, n, round_out, group_rows);
-    else if (wtype == 1)
-        k_pf_strided<__nv_bfloat16><<<g, 256, 0, st>>>(y, (const __nv_bfloat16 *)w, nullptr, x, ldx, ldy, rows, k, n, round_out, group_rows);
-    else
-        k_pf_strided<uint8_t><<<g, 256, 0, st>>>(y, (const uint8_t *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out,
-                                                 group_rows);
+    static const int nc = [] {  // STBL_PF_SNC: columns per warp of the lane-strided GEMM (8 or 16, default 16)
+        const char *e = getenv("STBL_PF_SNC");
+        return e && e[0] && atoi(e) == 8 ? 8 : 16;
+    }();
+#define PFS(W, NC) k_pf_strided<W, NC><<<dim3(GRID(n, NC), GRID(rows, 64)), 256, 0, st>>>(y, (const W *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out, group_rows)
+    if (nc == 8) {
+        if (wtype == 0) PFS(float, 8);
+        else if (wtype == 1) PFS(__nv_bfloat16, 8);
+        else PFS(uint8_t, 8);
+    } else {
+        if (wtype == 0) PFS(float, 16);
+        else if (wtype == 1) PFS(__nv_bfloat16, 16);
+        else PFS(uint8_t, 16);
+    }
+#undef PFS
 }
 void stbl_pf_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                       const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part,
