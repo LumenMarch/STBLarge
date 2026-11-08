@@ -21,7 +21,8 @@
 // decayed use count over the pass, what the later layers will not need if they read as many experts per layer as the layers
 // so far did on average, and at least an equal share of those slots (what a layer leaves goes to the later ones; the counts the
 // decode path would give them: one use per 8-position forward, weighted by recency); afterwards the pass's experts stand in
-// the LRU order of their last use. The pool's slots of the other experts are reused oldest first, and the experts still in
+// the LRU order of their last use. STBL_PF_RETAIN=2 (A/B): the experts with the newest last use over all layers instead (as
+// the decode path's LRU keeps them), the threshold set so that the layers so far, scaled to all layers, fill the slots. The pool's slots of the other experts are reused oldest first, and the experts still in
 // them at the end stay cached too, with their use counts and in the same LRU order. A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
 // top k. STBL_PF_ALL=N (default 0: off): passes of at least N positions instead read every uncached expert of the next two
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
@@ -562,7 +563,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         std::sort(cold.begin(), cold.end());
     }
     int64_t share = p.retain ? (int64_t)m->free_slots.size() + (m->ec.slots - m->next_slot) + (int64_t)cold.size() : 0;
-    int64_t share0 = share, read_all = 0, kept_all = 0;  // for the log: the slots, the pooled experts, those kept
+    int64_t share0 = share, read_all = 0, kept_all = 0;  // the slots at the start; for the log: the pooled experts, those kept
+    std::vector<int> lu_all;  // STBL_PF_RETAIN=2: last positions of the layers' read experts so far
     std::vector<std::pair<int, uint64_t>> last_use;  // (last position, key)
     // a slot without displacing a used expert: free, never used, or a cold expert's (dropped); -1 if none
     auto spare = [&]() -> int {
@@ -841,12 +843,26 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     if (keep_cur[e]) kept++;
                     else cand.push_back(e);
                 }
-                std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return use_cur[a] > use_cur[b]; });
                 const int rest = c.layers - il;  // this layer and the later ones
                 read_all += kept + (int64_t)cand.size();
-                const int64_t future = (int64_t)((double)read_all / (il + 1) * (rest - 1));
-                const int64_t quota = std::max<int64_t>(0, std::max(share / rest, share - future) - kept);
-                const int64_t take = std::min<int64_t>(quota, (int64_t)cand.size());
+                int64_t take;
+                if (p.retain == 2) {  // by last use over all layers: the newest last uses that the slots hold
+                    for (int e : need)
+                        if (wjob[e]) lu_all.push_back(by[e].back().first);
+                    std::sort(lu_all.begin(), lu_all.end(), std::greater<int>());
+                    // the last-use threshold at which the layers so far, scaled to all layers, fill the slots
+                    const size_t k = (size_t)((double)share0 * (il + 1) / c.layers);
+                    const int T = k < lu_all.size() ? lu_all[k] : -1;  // keep last uses above T
+                    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return by[a].back().first > by[b].back().first; });
+                    take = 0;
+                    while (take < (int64_t)cand.size() && by[cand[take]].back().first > T) take++;
+                    take = std::min<int64_t>(take, std::max<int64_t>(0, share - kept));
+                } else {  // an even share of the slots (or what the later layers will not need), by use count
+                    std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return use_cur[a] > use_cur[b]; });
+                    const int64_t future = (int64_t)((double)read_all / (il + 1) * (rest - 1));
+                    const int64_t quota = std::max<int64_t>(0, std::max(share / rest, share - future) - kept);
+                    take = std::min<int64_t>(quota, (int64_t)cand.size());
+                }
                 for (int i = 0; i < (int)take; i++) keep_cur[cand[i]] = 2;
                 share -= kept + take;
                 kept_all += kept + take;
