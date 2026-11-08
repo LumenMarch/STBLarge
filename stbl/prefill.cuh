@@ -42,7 +42,7 @@ struct PfState {
     void *emb_dev = nullptr;                           // [sub][dim] bf16
     int *tok_dev = nullptr, *nq_dev = nullptr, *nq_h = nullptr, *nm_dev = nullptr, *nm_h = nullptr;
     // candidate blocks (positions past cand_blocks * cand_block): kept blocks per position [cap][ldk]; scratch per query group
-    uint8_t *keep = nullptr;
+    uint8_t *ckeep = nullptr;
     size_t ldk = 0;
     float *cbs = nullptr;
     int *cnb = nullptr, *cpicks = nullptr;
@@ -109,7 +109,7 @@ void pf_alloc(stbl_model *m, PfState &p) {
     CK(cudaMallocHost(&p.nm_h, N * sizeof(int)));
     if (c.cand_layer >= 0 && m->ctx > (int64_t)c.cand_blocks * c.cand_block) {
         p.ldk = (size_t)m->ctx / c.cand_block + 8;
-        CK(cudaMalloc(&p.keep, N * p.ldk));
+        CK(cudaMalloc(&p.ckeep, N * p.ldk));
         p.bytes += N * p.ldk;
         p.cbs = dev((size_t)64 * p.ldk);
         CK(cudaMalloc(&p.cnb, 64 * sizeof(int)));
@@ -283,13 +283,13 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
             stbl_pf_index_score(p.iscore, lds, p.idx_q + (size_t)g0 * c.ih * c.idim, owner.idx_k, p.idx_w + (size_t)g0 * c.ih,
                                 nd, maxn, c.ih, gn, m->st);
         if (maxm > 0) {
-            if (!p.keep) throw std::runtime_error("prefill: no candidate buffers");
+            if (!p.ckeep) throw std::runtime_error("prefill: no candidate buffers");
             CK(cudaMemcpyAsync(md, mh, gn * sizeof(int), cudaMemcpyHostToDevice, m->st));
             if (il == c.cand_layer)
-                stbl_pf_cand(p.keep + (size_t)jg * p.ldk, p.ldk, p.cbs, p.ldk, p.cnb, p.cpicks, p.iscore, lds, md, maxm, gn,
+                stbl_pf_cand(p.ckeep + (size_t)jg * p.ldk, p.ldk, p.cbs, p.ldk, p.cnb, p.cpicks, p.iscore, lds, md, maxm, gn,
                              c.cand_block, c.cand_blocks, m->st);
             else
-                stbl_pf_cand_mask(p.iscore, lds, p.keep + (size_t)jg * p.ldk, p.ldk, md, maxm, gn, c.cand_block, m->st);
+                stbl_pf_cand_mask(p.iscore, lds, p.ckeep + (size_t)jg * p.ldk, p.ldk, md, maxm, gn, c.cand_block, m->st);
         }
         stbl_pf_index_topk(p.picks + (size_t)jg * c.index_topk, c.index_topk, p.iscore, lds, nd, gn, c.index_topk, c.window,
                            m->st);
