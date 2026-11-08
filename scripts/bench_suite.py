@@ -257,7 +257,7 @@ def run(out_path, name, bench, lib_path):
               "drafts_verified_per_pass": round(verified / max(passes, 1), 3),
               "draft_ms": round(t_draft / max(passes, 1) * 1000, 1), "verify_ms": round(t_verify / max(passes, 1) * 1000, 1),
               "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
-              "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + len(out) - 1}
+              "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
         stats.append(st)
         print(f"suite: turn {t} prefill {len(feed)} tokens {pre_s:.1f}s ({len(feed) / pre_s:.1f} tok/s); "
               f"decode {len(out)} tokens {dec_s:.1f}s ({st['decode_tok_s']} tok/s), {st['tokens_per_pass']} tokens/pass, "
