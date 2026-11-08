@@ -2,7 +2,7 @@
 
 usage: run.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N] [--spec]
 The engine, the official tokenizer and chat encoding read the checkpoint directory (STBL_OFFICIAL). The
-prompt is fed 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
+prompt is fed 8 positions per forward (STBL_PREFILL_LAYERWISE=1: layer by layer, stbl_prefill). --spec decodes with the DSpark draft head (the checkpoint's
 mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in one
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
 while their confidence logit is >= T; --conf auto picks each pass's draft count that minimises the expected
@@ -132,10 +132,16 @@ def main():
 
     logits = torch.empty(vocab, dtype=torch.float32)
     t0 = time.time()
-    for p in range(0, len(ids), 8):
-        buf, nx = step_n(ids[p:p + 8])
-    logits.copy_(buf[-1])
-    nxt = nx[-1]
+    if os.environ.get("STBL_PREFILL_LAYERWISE", "0") not in ("", "0"):
+        lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        nxt = lib.stbl_prefill(m, (ctypes.c_int * len(ids))(*ids), len(ids), ctypes.c_void_p(logits.data_ptr()))
+        if nxt < 0:
+            sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+    else:
+        for p in range(0, len(ids), 8):
+            buf, nx = step_n(ids[p:p + 8])
+        logits.copy_(buf[-1])
+        nxt = nx[-1]
     print(f"stbl: prefill {len(ids) / (time.time() - t0):.2f} tok/s", flush=True)
     before = snapshot()
     out_ids, all_logits = [], []
