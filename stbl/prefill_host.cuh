@@ -100,6 +100,18 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
     else
         k_pf_attn_out<AttnPf, 8><<<dim3(heads / 8, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
 }
+void stbl_pf_cand(uint8_t *keep, size_t ldk, float *bs, size_t ldb, int *nb, int *cpicks, const float *s, size_t lds,
+                  const int *n, int max_n, int nq, int block, int blocks, cudaStream_t st) {
+    const int max_nb = (max_n + block - 1) / block;
+    k_pf_block_max<<<dim3(GRID(max_nb, 256), nq), 256, 0, st>>>(bs, ldb, nb, s, lds, n, block);
+    k_pf_index_topk<<<nq, 1024, 0, st>>>(cpicks, blocks, bs, ldb, nb, blocks, 0);
+    cudaMemsetAsync(keep, 0, ldk * nq, st);
+    k_pf_cand_set<<<dim3(GRID(std::min(max_nb, blocks), 256), nq), 256, 0, st>>>(keep, ldk, cpicks, blocks, bs, ldb, nb, blocks);
+}
+void stbl_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t ldk, const int *n, int max_n, int nq, int block,
+                       cudaStream_t st) {
+    if (max_n > 0) k_pf_cand_mask<<<dim3(GRID(max_n, 256), nq), 256, 0, st>>>(s, lds, keep, ldk, n, block);
+}
 size_t stbl_pf_attn_scores_per_query(void) { return kAttnMax; }
 void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,
                   int inverse, cudaStream_t st) {
