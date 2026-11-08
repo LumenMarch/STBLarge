@@ -7,9 +7,17 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
         const char *e = getenv("STBL_PF_KU");
         return e && e[0] ? atoi(e) : 0;
     }();
+    static const int occ = [] {  // STBL_PF_OCC=2: TR = 1 with registers for two blocks per SM (A/B)
+        const char *e = getenv("STBL_PF_OCC");
+        return e && e[0] ? atoi(e) : 1;
+    }();
     const dim3 g(GRID(max_cols, kPfBC), GRID(rows, 64 * tr), nmats);
 #define PFT(F, T, U) k_pf_tree<F, T, U><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
-    if (ku) {
+    if (occ == 2) {
+        const dim3 g1(GRID(max_cols, kPfBC), GRID(rows, 64), nmats);
+        if (fmt == 0) k_pf_tree<0, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+        else k_pf_tree<1, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+    } else if (ku) {
         if (fmt == 0) tr == 1 ? PFT(0, 1, true) : PFT(0, 2, true);
         else tr == 1 ? PFT(1, 1, true) : PFT(1, 2, true);
     } else {

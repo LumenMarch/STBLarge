@@ -22,8 +22,8 @@ constexpr int kPfBC = 64;  // columns per block of the tree GEMM
 // out_bf16: y is __nv_bfloat16 (values rounded to bf16 anyway). Needs k % 128 == 0, ldx % 4 == 0, 16-byte aligned x.
 // KU: the four blocks of a stage unrolled (MXFP4 weights loaded as whole words); else one block per iteration (smaller code,
 // MXFP4 weights byte by byte).
-template <int FMT, int TR, bool KU>
-__global__ void __launch_bounds__(256) k_pf_tree(const PfMat *mats, int rows, int k, int ldx, int ldy, int round_out,
+template <int FMT, int TR, bool KU, int MB = 1>  // MB: blocks per SM the registers are limited for
+__global__ void __launch_bounds__(256, MB) k_pf_tree(const PfMat *mats, int rows, int k, int ldx, int ldy, int round_out,
                                                  int out_bf16) {
     constexpr int KB = 4, XP = KB * 32 + 4;  // blocks per stage, padded row of the staged inputs
     __shared__ __align__(16) float xs[kPfBC][XP];
