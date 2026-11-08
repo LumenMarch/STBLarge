@@ -83,7 +83,7 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
     const AttnPf rows{win, kv2, kvs, picks, sc, w, first, z0, ktop, ratio, pstride, d};
     const size_t qd = (size_t)heads * d;
     constexpr int PB = 64;  // picks per score block
-    static const int hb = [] {  // STBL_PF_HB: heads per output block (8 or 16, default 8)
+    static const int hb = [] {  // STBL_PF_HB=16: 16 heads per output block (A/B only; default 8; pf9: its logits differ)
         const char *e = getenv("STBL_PF_HB");
         return e && e[0] && atoi(e) == 16 ? 16 : 8;
     }();

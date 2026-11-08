@@ -15,6 +15,8 @@
 // ones. A pass reads ahead the next layer's experts that its router, on this layer's FFN input, puts in some position's
 // top k. STBL_PF_ALL=N (default 0: off): passes of at least N positions instead read every uncached expert of the next two
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
+// STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
+// (pf9: the last position's logits differ), so it stays off.
 // STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
