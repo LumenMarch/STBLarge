@@ -1,0 +1,75 @@
+// ---- layer-wise prefill (prefill_kernels.cuh) ------------------------------------------------------------------------
+
+void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
+                  int round_out, int out_bf16, cudaStream_t st) {
+    const PfMat *m = (const PfMat *)mats;
+    const dim3 g(GRID(max_cols, kPfBC), GRID(rows, 64 * tr), nmats);
+    if (fmt == 0 && tr == 1) k_pf_tree<0, 1><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+    else if (fmt == 0) k_pf_tree<0, 2><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+    else if (tr == 1) k_pf_tree<1, 1><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+    else k_pf_tree<1, 2><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+}
+int stbl_pf_mat_bytes(void) { return (int)sizeof(PfMat); }
+void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,
+                     int n, int round_out, int group_rows, cudaStream_t st) {
+    const dim3 g(GRID(n, 8), GRID(rows, 64));
+    if (wtype == 0) k_pf_strided<float><<<g, 256, 0, st>>>(y, (const float *)w, nullptr, x, ldx, ldy, rows, k, n, round_out, group_rows);
+    else if (wtype == 1)
+        k_pf_strided<__nv_bfloat16><<<g, 256, 0, st>>>(y, (const __nv_bfloat16 *)w, nullptr, x, ldx, ldy, rows, k, n, round_out, group_rows);
+    else
+        k_pf_strided<uint8_t><<<g, 256, 0, st>>>(y, (const uint8_t *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out,
+                                                 group_rows);
+}
+void stbl_pf_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
+                      const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part,
+                      cudaStream_t st) {
+    const int n = hc * dim, mix = (2 + hc) * hc;
+    stbl_pf_strided(part, fn, 0, nullptr, x, n, 65, mix, n, n_pos, 0, 0, st);
+    k_pf_hc_sq<<<n_pos, 256, 0, st>>>(part, x, n, mix);
+    k_pf_hc_mixes<<<n_pos, 96, 0, st>>>(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps);
+}
+void stbl_pf_swiglu(float *out, const float *g, const float *u, const float *weights, float limit, int n, int rows,
+                    cudaStream_t st) {
+    k_pf_swiglu<<<dim3(GRID(n, 256), rows), 256, 0, st>>>(out, g, u, weights, limit, n);
+}
+void stbl_pf_moe_sum(float *out, const void *eo, const float *shared, int n, int K, int dim, cudaStream_t st) {
+    k_pf_moe_sum<<<GRID(n * dim, 256), 256, 0, st>>>(out, (const __nv_bfloat16 *)eo, shared, n, K, dim);
+}
+void stbl_pf_compress_pool(float *out, const float *kv, const float *score, int ratio, int width, int groups, cudaStream_t st) {
+    k_pf_compress_pool<<<dim3(GRID(width, 256), groups), 256, 0, st>>>(out, kv, score, ratio, width);
+}
+void stbl_pf_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps, int n,
+                         cudaStream_t st) {
+    k_pf_engram_gate<<<dim3(hc, n), 256, 0, st>>>(h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)));
+}
+void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
+                         int heads, int nq, cudaStream_t st) {
+    if (max_n <= 0) return;
+    k_pf_index_score<<<dim3(GRID(max_n, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads);
+}
+void stbl_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
+                        cudaStream_t st) {
+    k_pf_index_topk<<<nq, 1024, 0, st>>>(picks, pstride, s, lds, n, k, offset);
+}
+void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                         const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                         const float *sink, int heads, int d, float scale, float *sc, cudaStream_t st) {
+    const AttnPf rows{win, kv2, kvs, picks, sc, w, first, z0, ktop, ratio, pstride, d};
+    const size_t qd = (size_t)heads * d;
+    k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx_max, 16), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+        rows, q + z0 * qd, qd, d, scale);
+    k_attn_out_list<<<dim3(heads / kAttnHeads, GRID(d, kAttnDims), nq), kAttnDims + 32,
+                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out + z0 * qd, qd, rows, sink, d);
+}
+size_t stbl_pf_attn_scores_per_query(void) { return kAttnMax; }
+void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st) {
+    k_pf_embed<<<dim3(GRID(dim, 256), n), 256, 0, st>>>(h, (const __nv_bfloat16 *)table, tokens, dim, hc);
+}
+void stbl_pf_mma_blocksum(float *mma, float *tree, const void *a, const void *b, int tiles, cudaStream_t st) {
+    k_pf_mma_blocksum<<<GRID(tiles * 32, 256), 256, 0, st>>>(mma, (const uint8_t *)a, (const uint8_t *)b, tiles);
+    k_pf_tree_blocksum<<<GRID(tiles * 128, 256), 256, 0, st>>>(tree, (const uint8_t *)a, (const uint8_t *)b, tiles);
+}
+void stbl_pf_rate(float *out, int mma, int blocks, int iters, cudaStream_t st) {
+    if (mma) k_pf_mma_rate<<<blocks, 256, 0, st>>>(out, iters);
+    else k_pf_ffma_rate<<<blocks, 256, 0, st>>>(out, iters);
+}
