@@ -1,7 +1,7 @@
 """Builds of libstbl.so side by side at the decode shapes: bitwise comparison with the first build and GPU time per call
 (weights and caches rotated over copies larger than L2, builds interleaved), for the wo_a FP8 GEMV (n = 1..8), the
 hc_mixes dot products (positions 1..8), sparse attention, the routed experts' MXFP4 GEMVs (column counts 1..8, random shapes
-bitwise) and the BF16 router and output head GEMVs (n >= 2).
+bitwise), the FP8 GEMVs of the attention and shared expert (n = 2..8) and the BF16 router and output head GEMVs (n >= 2).
 
 usage: bench_kern.py REF.so [OTHER.so ...]   (uses the GPU: run as an stb task)
 """
@@ -198,6 +198,34 @@ for name, rows, k, nm in (("gate+up 16x2304x5120", 2304, 5120, 16), ("down 8x512
         race(f"mxfp4 {name} {cname}", lambda lib: (lambda i: lib.stbl_gemv_mxfp4_cols(
             *a[i % NS], I(nm), I(rows), I(k), None)), nm * rows * (k // 32) * 17)
     del sets
+
+# FP8 GEMVs with n >= 2 columns (stbl_gemv_fp8_n): wq_b, wo_b, shared expert w1 / w2, wq_a, indexer wq_b, wkv
+for name, rows, k in (("wq_b", 32768, 1280), ("wo_b", 5120, 8192), ("sh_w1", 2304, 5120), ("sh_w2", 5120, 2304),
+                      ("wq_a", 1280, 5120), ("idx_wq_b", 4096, 1280), ("wkv", 512, 5120), ("odd", 100, 512)):
+    NW8 = max(2, min(16, (200 << 20) // (rows * k)))
+    ws = []
+    for _ in range(NW8):
+        w = torch.randint(0, 256, (rows, k), device=dev, dtype=torch.uint8)
+        w[(w & 0x7f) == 0x7f] = 0
+        ws.append((w, torch.randint(110, 135, ((rows + 31) // 32, k // 32), device=dev, dtype=torch.uint8)))
+    for n in range(2, 9):
+        x = torch.randn(n, k, device=dev) * 10 ** torch.empty(n, k, device=dev).uniform_(-3, 2)
+        x.view(-1, 32)[torch.rand(n * k // 32, device=dev) < 0.05] = 0
+        for c in range(n):
+            libs[0][1].stbl_act_quant_fp8(p(x[c]), I(k), None)
+        for ro in (0, 1):
+            outs = []
+            for _, lib in libs:
+                y = torch.full((n, rows), float("nan"), device=dev)
+                lib.stbl_gemv_fp8_n(p(y), p(ws[0][0]), p(ws[0][1]), p(x), I(rows), I(k), I(ro), I(n), None)
+                torch.cuda.synchronize()
+                outs.append(y.view(torch.int32))
+            same(f"fp8_n {name} {rows}x{k} n={n} round_out={ro}", outs)
+        if name != "odd" and n in (2, 3, 4, 6, 8):
+            y = torch.empty(n, rows, device=dev)
+            race(f"fp8_n {name} {rows}x{k} n={n}", lambda lib: (lambda i: lib.stbl_gemv_fp8_n(
+                p(y), p(ws[i % NW8][0]), p(ws[i % NW8][1]), p(x), I(rows), I(k), I(1), I(n), None)), rows * k + rows * k // 1024)
+    del ws
 
 # router: BF16 [384, 5120]
 NR = 16

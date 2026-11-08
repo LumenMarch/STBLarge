@@ -418,6 +418,87 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     }
 }
 
+// k_gemv_fp8_n in the grouping of k_gemv_mxfp4_cv<2, 1>: the warp's two half-warps take rows rb and rb + 1, lane i of a
+// half block i of each 16-block chunk (its 32 bytes by two 16-byte loads), weights and inputs loaded a chunk ahead into
+// registers. Both rows read the same staged inputs, and the block's 8 warps share each chunk over 16 rows; the block
+// sums go through shared memory and lane h NC + c adds those of row rb + h, column c in block order. Products, trees and
+// additions are those of k_gemv_fp8_n.
+template <int NC>
+__global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv(float *y, const uint8_t *w, const uint8_t *scale, const float *x,
+                                                        int rows, int k, int round_out) {
+    constexpr int NB = 16, XQ = (NC * NB * 8 + 255) / 256;
+    __shared__ float ps[8][NC][33];
+    __shared__ __align__(16) float xs[NC * NB * 36];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, h = lane / NB, li = lane % NB;
+    const int rb = (blockIdx.x * 8 + warp) * 2, nblk = k / 32, rr = min(rb + h, rows - 1);
+    const uint8_t *wr = w + (size_t)rr * k + 32 * li, *sr = scale + (size_t)(rr / 32) * nblk + li;
+    uint4 nx[2] = {};
+    uint8_t ns = 0;
+    auto load = [&](int kb0) {
+        if (li < nblk - kb0) {
+            const uint4 *q = (const uint4 *)(wr + (size_t)kb0 * 32);
+            nx[0] = __ldcs(q), nx[1] = __ldcs(q + 1), ns = sr[kb0];
+        }
+    };
+    float4 xn[XQ];
+    auto xload = [&](int kb0) {
+        const int nb = min(NB, nblk - kb0);
+#pragma unroll
+        for (int t = 0; t < XQ; t++) {
+            const int i = threadIdx.x + 256 * t, c = i / (nb * 8), j = i % (nb * 8);
+            if (i < NC * nb * 8) xn[t] = *(const float4 *)(x + (size_t)c * k + (size_t)(kb0 + j / 8) * 32 + j % 8 * 4);
+        }
+    };
+    float acc = 0.f;  // lane h NC + c < 2 NC: row rb + h, column c
+    xload(0);
+    load(0);
+    for (int kb0 = 0; kb0 < nblk; kb0 += NB) {
+        const int nb = min(NB, nblk - kb0);
+        const uint32_t wv[8] = {nx[0].x, nx[0].y, nx[0].z, nx[0].w, nx[1].x, nx[1].y, nx[1].z, nx[1].w};
+        const float s = e8m0(ns);
+        if (kb0 + NB < nblk) load(kb0 + NB);
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < XQ; t++) {
+            const int i = threadIdx.x + 256 * t, c = i / (nb * 8), j = i % (nb * 8);
+            if (i < NC * nb * 8) *(float4 *)&xs[(c * NB + j / 8) * 36 + j % 8 * 4] = xn[t];
+        }
+        if (kb0 + NB < nblk) xload(kb0 + NB);
+        __syncthreads();
+        if (li < nb) {
+            float wf[32];
+#pragma unroll
+            for (int q = 0; q < 8; q++)
+#pragma unroll
+                for (int b = 0; b < 4; b++) wf[q * 4 + b] = e4m3_value((wv[q] >> (8 * b)) & 0xff);
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+                const float *xb = &xs[(c * NB + li) * 36];
+                float p[32];
+#pragma unroll
+                for (int q = 0; q < 8; q++) {
+                    const float4 xq = *(const float4 *)(xb + q * 4);
+                    p[q * 4] = __fmul_rn(xq.x, wf[q * 4]), p[q * 4 + 1] = __fmul_rn(xq.y, wf[q * 4 + 1]);
+                    p[q * 4 + 2] = __fmul_rn(xq.z, wf[q * 4 + 2]), p[q * 4 + 3] = __fmul_rn(xq.w, wf[q * 4 + 3]);
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                    for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
+                ps[warp][c][lane] = p[0] * s;
+            }
+        }
+        __syncwarp();
+        if (lane < 2 * NC) {
+            const float *q = &ps[warp][lane % NC][lane / NC * NB];
+#pragma unroll 8
+            for (int bb = 0; bb < nb; bb++) acc = __fadd_rn(acc, q[bb]);
+        }
+    }
+    const int r = rb + lane / NC;
+    if (lane < 2 * NC && r < rows) y[(size_t)(lane % NC) * rows + r] = round_out ? bf16r(acc) : acc;
+}
+
 // The block's 8 rows share each 32-block chunk of the n inputs, staged in shared memory (each 32-value
 // block padded to 36 floats so the lanes' 16-byte reads do not collide in a bank); the weights stream
 // past the L1.
@@ -1384,13 +1465,14 @@ __global__ void k_attn_idx(int *aidx, int nwin, const int *picks, int npick) {
 
 #define GRID(n, b) (((n) + (b) - 1) / (b))
 
-// STBL_KOLD=1: the earlier kernels where a faster one with the same arithmetic replaced them (A/B runs).
-static bool kernels_old() {
-    static const bool v = [] {
+// STBL_KOLD=1: the earlier kernels where a faster one with the same arithmetic replaced them (A/B runs); STBL_KOLD=2:
+// only those of the latest round (k_gemv_mxfp4_cv, k_gemv_fp8_cv), which kernels_old(2) asks for.
+static bool kernels_old(int round = 1) {
+    static const int v = [] {
         const char *e = getenv("STBL_KOLD");
-        return e && atoi(e) != 0;
+        return e ? atoi(e) : 0;
     }();
-    return v;
+    return v >= 1 && v <= round;
 }
 
 // k_gemv_wv for n columns (4 rows per warp; 64-thread blocks for small matrices, so that every SM gets rows).
@@ -1440,6 +1522,14 @@ void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x,
                      cudaStream_t st) {
     if (n == 1) return stbl_gemv_fp8(y, w, scale, x, rows, k, round_out, st);
     const uint8_t *wb = (const uint8_t *)w, *sb = (const uint8_t *)scale;
+    if (!kernels_old(2)) {
+        switch (n) {
+#define FP8C(c) case c: k_gemv_fp8_cv<c><<<GRID(rows, 16), 256, 0, st>>>(y, wb, sb, x, rows, k, round_out); break;
+            FP8C(2) FP8C(3) FP8C(4) FP8C(5) FP8C(6) FP8C(7) FP8C(8)
+#undef FP8C
+        }
+        return;
+    }
     switch (n) {
 #define FP8N(c) case c: k_gemv_fp8_n<c><<<GRID(rows, 8), 256, 0, st>>>(y, wb, sb, x, rows, k, round_out); break;
         FP8N(2) FP8N(3) FP8N(4) FP8N(5) FP8N(6) FP8N(7) FP8N(8)
@@ -1475,7 +1565,7 @@ void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *co
     }
     int widest = 1, sum = 0;
     for (int j = 0; j < n; j++) widest = std::max(widest, ncol[j]), sum += ncol[j];
-    bool cv = !kernels_old() && (size_t)rows * (k / 32) * 17 % 16 == 0;
+    bool cv = !kernels_old(2) && (size_t)rows * (k / 32) * 17 % 16 == 0;
     for (int j = 0; j < n; j++) cv = cv && !((uintptr_t)w[j] & 15);
     if (cv) {  // the fastest grouping by shape and columns per matrix (bench_kern.py)
         if (k / 32 % 32 ? sum >= 4 * n : sum > 4 * n) return mx_cv<4, 1>(b, n, rows, k, widest, st);
