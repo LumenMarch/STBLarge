@@ -20,7 +20,9 @@ constexpr int kPfBC = 64;  // columns per block of the tree GEMM
 // consecutive rows, 16 columns; warps 2 along rows x 4 along columns; the columns' inputs pass through shared memory four
 // blocks at a time and are read by every lane at once (broadcast). FMT 0: FP8 rows, 1: MXFP4 17-byte blocks.
 // out_bf16: y is __nv_bfloat16 (values rounded to bf16 anyway). Needs k % 128 == 0, ldx % 4 == 0, 16-byte aligned x.
-template <int FMT, int TR>
+// KU: the four blocks of a stage unrolled (MXFP4 weights loaded as whole words); else one block per iteration (smaller code,
+// MXFP4 weights byte by byte).
+template <int FMT, int TR, bool KU>
 __global__ void __launch_bounds__(256) k_pf_tree(const PfMat *mats, int rows, int k, int ldx, int ldy, int round_out,
                                                  int out_bf16) {
     constexpr int KB = 4, XP = KB * 32 + 4;  // blocks per stage, padded row of the staged inputs
@@ -65,7 +67,7 @@ __global__ void __launch_bounds__(256) k_pf_tree(const PfMat *mats, int rows, in
         __syncthreads();
         if (kb0 + KB < nblk) xload(kb0 + KB);
         uint32_t mw[TR][17];  // MXFP4: the 4 blocks of each row (68 bytes)
-        if constexpr (FMT == 1) {
+        if constexpr (FMT == 1 && KU) {
 #pragma unroll
             for (int r = 0; r < TR; r++) {
                 const uint32_t *src = (const uint32_t *)(M.w + ((size_t)(rr + r) * nblk + kb0) * 17);
@@ -73,7 +75,7 @@ __global__ void __launch_bounds__(256) k_pf_tree(const PfMat *mats, int rows, in
                 for (int t = 0; t < 17; t++) mw[r][t] = __ldg(src + t);
             }
         }
-#pragma unroll
+#pragma unroll(KU ? KB : 1)
         for (int kbl = 0; kbl < KB; kbl++) {
             const int kb = kb0 + kbl;
             float wf[TR][32], sc[TR];
@@ -90,13 +92,21 @@ __global__ void __launch_bounds__(256) k_pf_tree(const PfMat *mats, int rows, in
                         wf[r][q * 4] = lo.x, wf[r][q * 4 + 1] = lo.y, wf[r][q * 4 + 2] = hi.x, wf[r][q * 4 + 3] = hi.y;
                     }
                     sc[r] = e8m0(M.s[(size_t)((rr + r) / 32) * nblk + kb]);
-                } else {
+                } else if constexpr (KU) {
 #pragma unroll
                     for (int j = 0; j < 17; j++) {
                         const int o = kbl * 17 + j;
                         const uint32_t b = (mw[r][o >> 2] >> ((o & 3) * 8)) & 0xffu;
                         if (j == 0) sc[r] = e8m0((uint8_t)b);
                         else wf[r][j - 1] = fp4[b & 15], wf[r][15 + j] = fp4[b >> 4];
+                    }
+                } else {
+                    const uint8_t *blk = M.w + ((size_t)(rr + r) * nblk + kb) * 17;
+                    sc[r] = e8m0(__ldg(blk));
+#pragma unroll
+                    for (int j = 1; j < 17; j++) {
+                        const uint32_t b = __ldg(blk + j);
+                        wf[r][j - 1] = fp4[b & 15], wf[r][15 + j] = fp4[b >> 4];
                     }
                 }
             }

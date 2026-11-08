@@ -3,11 +3,20 @@
 void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
                   int round_out, int out_bf16, cudaStream_t st) {
     const PfMat *m = (const PfMat *)mats;
+    static const int ku = [] {  // STBL_PF_KU=1: the fully unrolled stage (A/B)
+        const char *e = getenv("STBL_PF_KU");
+        return e && e[0] ? atoi(e) : 0;
+    }();
     const dim3 g(GRID(max_cols, kPfBC), GRID(rows, 64 * tr), nmats);
-    if (fmt == 0 && tr == 1) k_pf_tree<0, 1><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
-    else if (fmt == 0) k_pf_tree<0, 2><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
-    else if (tr == 1) k_pf_tree<1, 1><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
-    else k_pf_tree<1, 2><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+#define PFT(F, T, U) k_pf_tree<F, T, U><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
+    if (ku) {
+        if (fmt == 0) tr == 1 ? PFT(0, 1, true) : PFT(0, 2, true);
+        else tr == 1 ? PFT(1, 1, true) : PFT(1, 2, true);
+    } else {
+        if (fmt == 0) tr == 1 ? PFT(0, 1, false) : PFT(0, 2, false);
+        else tr == 1 ? PFT(1, 1, false) : PFT(1, 2, false);
+    }
+#undef PFT
 }
 int stbl_pf_mat_bytes(void) { return (int)sizeof(PfMat); }
 void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,

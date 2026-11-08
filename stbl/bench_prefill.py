@@ -1,7 +1,7 @@
 """Prefill kernels (prefill_kernels.cuh): bitwise checks against the decode GEMVs and throughput, plus the FP8 tensor-core
 comparison (how often an m16n8k32 e4m3 MMA's block sum differs from the GEMV tree's) and peak rates.
 
-usage: bench_prefill.py LIB.so   (uses the GPU: run as an stb task)
+usage: bench_prefill.py LIB.so [tree]   (uses the GPU: run as an stb task; `tree`: only the tree GEMMs)
 """
 import ctypes, struct, sys, time
 import torch
@@ -89,29 +89,31 @@ lib.stbl_index_score.argtypes = [P, P, P, P, I, I, I, P]
 lib.stbl_pf_index_topk.argtypes = [P, I, P, Z, P, I, I, I, P]
 lib.stbl_index_topk.argtypes = [P, P, I, I, I, P]
 SMS = prop.multi_processor_count
+TREE_ONLY = len(sys.argv) > 2 and sys.argv[2] == "tree"
 
-# ---- peak rates
-o = torch.zeros(4, device=dev)
-it = 4096
-t = timed(lambda: lib.stbl_pf_rate(p(o), 0, SMS * 8, it, st))
-ffma = SMS * 8 * 256 * it * 8 / t
-print(f"FP32 FMA: {ffma / 1e12:.2f} T FMA/s ({2 * ffma / 1e12:.1f} TFLOPS)", flush=True)
-t = timed(lambda: lib.stbl_pf_rate(p(o), 1, SMS * 8, it, st))
-mma = SMS * 8 * 8 * it * 4 * 16 * 8 * 32 / t
-print(f"FP8 MMA m16n8k32 (mma.sync): {mma / 1e12:.1f} T MAC/s ({2 * mma / 1e12:.0f} TFLOPS)", flush=True)
+if not TREE_ONLY:
+    # ---- peak rates
+    o = torch.zeros(4, device=dev)
+    it = 4096
+    t = timed(lambda: lib.stbl_pf_rate(p(o), 0, SMS * 8, it, st))
+    ffma = SMS * 8 * 256 * it * 8 / t
+    print(f"FP32 FMA: {ffma / 1e12:.2f} T FMA/s ({2 * ffma / 1e12:.1f} TFLOPS)", flush=True)
+    t = timed(lambda: lib.stbl_pf_rate(p(o), 1, SMS * 8, it, st))
+    mma = SMS * 8 * 8 * it * 4 * 16 * 8 * 32 / t
+    print(f"FP8 MMA m16n8k32 (mma.sync): {mma / 1e12:.1f} T MAC/s ({2 * mma / 1e12:.0f} TFLOPS)", flush=True)
 
-# ---- tensor-core block sums vs the GEMV tree (e4m3 activations as act_quant makes them, checkpoint-like e4m3 weights)
-tiles = 20000
-xa = acts(tiles * 8, 32)
-sa = torch.exp2(torch.ceil(torch.log2(xa.view(-1, 32).abs().amax(1, keepdim=True).clamp_min(1e-4) / 448)))
-qa = (xa.view(-1, 32) / sa).to(torch.float8_e4m3fn).view(torch.uint8).view(tiles, 8, 32).contiguous()
-wt, _ = rand_fp8(tiles * 16, 32)
-mm, tr = torch.zeros(tiles * 128, device=dev), torch.zeros(tiles * 128, device=dev)
-lib.stbl_pf_mma_blocksum(p(mm), p(tr), p(wt), p(qa), tiles, st)
-torch.cuda.synchronize()
-d = (mm != tr)
-print(f"FP8 MMA block sum vs GEMV tree: {d.sum().item()} of {d.numel()} block sums differ ({d.float().mean().item():.2%}); "
-      f"max rel diff {((mm - tr).abs() / tr.abs().clamp_min(1e-30))[d].max().item() if d.any() else 0:.2e}", flush=True)
+    # ---- tensor-core block sums vs the GEMV tree (e4m3 activations as act_quant makes them, checkpoint-like e4m3 weights)
+    tiles = 20000
+    xa = acts(tiles * 8, 32)
+    sa = torch.exp2(torch.ceil(torch.log2(xa.view(-1, 32).abs().amax(1, keepdim=True).clamp_min(1e-4) / 448)))
+    qa = (xa.view(-1, 32) / sa).to(torch.float8_e4m3fn).view(torch.uint8).view(tiles, 8, 32).contiguous()
+    wt, _ = rand_fp8(tiles * 16, 32)
+    mm, tr = torch.zeros(tiles * 128, device=dev), torch.zeros(tiles * 128, device=dev)
+    lib.stbl_pf_mma_blocksum(p(mm), p(tr), p(wt), p(qa), tiles, st)
+    torch.cuda.synchronize()
+    d = (mm != tr)
+    print(f"FP8 MMA block sum vs GEMV tree: {d.sum().item()} of {d.numel()} block sums differ ({d.float().mean().item():.2%}); "
+          f"max rel diff {((mm - tr).abs() / tr.abs().clamp_min(1e-30))[d].max().item() if d.any() else 0:.2e}", flush=True)
 
 
 # ---- tree GEMM: FP8 dense shapes
@@ -175,95 +177,96 @@ for name, rows, k in (("expert gate", 2304, 5120), ("expert down", 5120, 2304)):
             print(f"  MXFP4 tree {name} 16 experts x {per} columns TR={tr_}: {t * 1e3:.2f} ms, "
                   f"{E2 * per * rows * k / t / 1e12:.2f} T MAC/s ({E2 * rows * k / 32 * 17 / t / 1e9:.0f} GB/s weights)", flush=True)
 
-# ---- strided GEMM: BF16 router, F32 compressor gate / hc_fn, FP8 wo_a grouped
-for name, rows, k, wt_, grp in (("router bf16", 384, 5120, 1, 0), ("comp gate f32", 512, 5120, 0, 0),
-                                ("hc_fn f32", 24, 20480, 0, 0), ("wo_a fp8 grouped", 8192, 4096, 2, 1024)):
-    if wt_ == 2:
-        w, s = rand_fp8(rows, k)
-    else:
-        w = (torch.randn(rows, k, device=dev) * 0.02).to(torch.bfloat16 if wt_ == 1 else torch.float32)
-        s = None
-    ldx = k * (rows // grp if grp else 1)
-    x = acts(64, ldx)
-    ref = torch.zeros(24, rows, device=dev)
-    for c in range(24):
+if not TREE_ONLY:
+    # ---- strided GEMM: BF16 router, F32 compressor gate / hc_fn, FP8 wo_a grouped
+    for name, rows, k, wt_, grp in (("router bf16", 384, 5120, 1, 0), ("comp gate f32", 512, 5120, 0, 0),
+                                    ("hc_fn f32", 24, 20480, 0, 0), ("wo_a fp8 grouped", 8192, 4096, 2, 1024)):
         if wt_ == 2:
-            lib.stbl_gemv_fp8w_n(p(ref[c]), p(w), p(s), p(x[c]), ldx, rows, k, 1, grp, 1, st)
-        elif wt_ == 1:
-            lib.stbl_gemv_bf16(p(ref[c]), p(w), p(x[c]), rows, k, 1, grp, st)
+            w, s = rand_fp8(rows, k)
         else:
-            lib.stbl_gemv_f32(p(ref[c]), p(w), p(x[c]), rows, k, 0, st)
-    y = torch.zeros(24, rows, device=dev)
-    lib.stbl_pf_strided(p(y), p(w), wt_, p(s), p(x), ldx, rows, rows, k, 24, int(wt_ != 0), grp, st)
+            w = (torch.randn(rows, k, device=dev) * 0.02).to(torch.bfloat16 if wt_ == 1 else torch.float32)
+            s = None
+        ldx = k * (rows // grp if grp else 1)
+        x = acts(64, ldx)
+        ref = torch.zeros(24, rows, device=dev)
+        for c in range(24):
+            if wt_ == 2:
+                lib.stbl_gemv_fp8w_n(p(ref[c]), p(w), p(s), p(x[c]), ldx, rows, k, 1, grp, 1, st)
+            elif wt_ == 1:
+                lib.stbl_gemv_bf16(p(ref[c]), p(w), p(x[c]), rows, k, 1, grp, st)
+            else:
+                lib.stbl_gemv_f32(p(ref[c]), p(w), p(x[c]), rows, k, 0, st)
+        y = torch.zeros(24, rows, device=dev)
+        lib.stbl_pf_strided(p(y), p(w), wt_, p(s), p(x), ldx, rows, rows, k, 24, int(wt_ != 0), grp, st)
+        torch.cuda.synchronize()
+        check(f"strided {name} (24 columns)", y, ref)
+        for N in (512, 2048):
+            xx = acts(N, ldx)
+            yy = torch.zeros(N, rows, device=dev)
+            t = timed(lambda: lib.stbl_pf_strided(p(yy), p(w), wt_, p(s), p(xx), ldx, rows, rows, k, N, 1, grp, st), reps=3)
+            print(f"  strided {name} N={N}: {t * 1e3:.2f} ms, {rows * k * N / t / 1e12:.2f} T MAC/s", flush=True)
+
+    # ---- hc mixes for many positions
+    hc, dim = 4, 5120
+    fn = torch.randn(24, hc * dim, device=dev) * 0.01
+    scale = torch.rand(3, device=dev)
+    base = torch.randn(24, device=dev) * 0.1
+    for npos in (8, 300):
+        xh = acts(npos, hc * dim)
+        pre, post, comb = torch.zeros(npos, 4, device=dev), torch.zeros(npos, 4, device=dev), torch.zeros(npos, 16, device=dev)
+        pr2, po2, co2 = torch.zeros_like(pre), torch.zeros_like(post), torch.zeros_like(comb)
+        part = torch.zeros(npos, 65, device=dev)
+        lib.stbl_pf_hc_mixes(p(pre), p(post), p(comb), p(xh), p(fn), p(scale), p(base), hc, dim, 20, 1e-20, 1e-6, npos, p(part), st)
+        for j in range(npos):
+            lib.stbl_hc_mixes_n(p(pr2[j]), p(po2[j]), p(co2[j]), p(xh[j]), p(fn), p(scale), p(base), hc, dim, 20, 1e-20, 1e-6, 1, st)
+        torch.cuda.synchronize()
+        check(f"hc_mixes {npos} positions (pre / post / comb)", torch.cat([pre, post, comb], 1), torch.cat([pr2, po2, co2], 1))
+        t = timed(lambda: lib.stbl_pf_hc_mixes(p(pre), p(post), p(comb), p(xh), p(fn), p(scale), p(base), hc, dim, 20, 1e-20,
+                                               1e-6, npos, p(part), st), reps=3)
+        print(f"  hc_mixes {npos} positions: {t * 1e3:.2f} ms", flush=True)
+
+
+    # ---- indexer scores and top-k
+    def fp4q(x, block=32):
+        b = x.view(-1, block)
+        amax = b.abs().amax(1, keepdim=True).clamp_min(6 * 2 ** -126)
+        s = torch.exp2(torch.ceil(torch.log2(amax / 6)))
+        v = (b / s).clamp(-6, 6)
+        a = v.abs()
+        step = torch.where(a < 2, 0.5, torch.where(a < 4, 1.0, 2.0))
+        r = torch.sign(v) * torch.round(a / step) * step
+        return (r * s).view_as(x).bfloat16().float().contiguous()
+
+
+    heads, nk, nq = 32, 3000, 40
+    kk = fp4q(torch.randn(nk, 128, device=dev))
+    qq = fp4q(torch.randn(nq, heads * 128, device=dev))
+    ww = (torch.randn(nq, heads, device=dev) * 0.05).bfloat16().float()
+    nn = torch.randint(1, nk, (nq,), device=dev, dtype=torch.int32)
+    nn[0] = nk
+    sc = torch.full((nq, nk), -1.0, device=dev)
+    lib.stbl_pf_index_score(p(sc), nk, p(qq), p(kk), p(ww), p(nn), nk, heads, nq, st)
+    ref = torch.full((nq, nk), -1.0, device=dev)
+    for j in range(nq):
+        lib.stbl_index_score(p(ref[j]), p(qq[j]), p(kk), p(ww[j]), int(nn[j]), heads, 128, st)
     torch.cuda.synchronize()
-    check(f"strided {name} (24 columns)", y, ref)
-    for N in (512, 2048):
-        xx = acts(N, ldx)
-        yy = torch.zeros(N, rows, device=dev)
-        t = timed(lambda: lib.stbl_pf_strided(p(yy), p(w), wt_, p(s), p(xx), ldx, rows, rows, k, N, 1, grp, st), reps=3)
-        print(f"  strided {name} N={N}: {t * 1e3:.2f} ms, {rows * k * N / t / 1e12:.2f} T MAC/s", flush=True)
-
-# ---- hc mixes for many positions
-hc, dim = 4, 5120
-fn = torch.randn(24, hc * dim, device=dev) * 0.01
-scale = torch.rand(3, device=dev)
-base = torch.randn(24, device=dev) * 0.1
-for npos in (8, 300):
-    xh = acts(npos, hc * dim)
-    pre, post, comb = torch.zeros(npos, 4, device=dev), torch.zeros(npos, 4, device=dev), torch.zeros(npos, 16, device=dev)
-    pr2, po2, co2 = torch.zeros_like(pre), torch.zeros_like(post), torch.zeros_like(comb)
-    part = torch.zeros(npos, 65, device=dev)
-    lib.stbl_pf_hc_mixes(p(pre), p(post), p(comb), p(xh), p(fn), p(scale), p(base), hc, dim, 20, 1e-20, 1e-6, npos, p(part), st)
-    for j in range(npos):
-        lib.stbl_hc_mixes_n(p(pr2[j]), p(po2[j]), p(co2[j]), p(xh[j]), p(fn), p(scale), p(base), hc, dim, 20, 1e-20, 1e-6, 1, st)
+    check("index scores (40 queries, up to 3000 keys)", sc, ref)
+    pk = torch.zeros(nq, 512, device=dev, dtype=torch.int32)
+    pk2 = torch.zeros(nq, 512, device=dev, dtype=torch.int32)
+    lib.stbl_pf_index_topk(p(pk), 512, p(sc), nk, p(nn), nq, 512, 128, st)
+    for j in range(nq):
+        lib.stbl_index_topk(p(pk2[j]), p(ref[j]), int(nn[j]), 512, 128, st)
     torch.cuda.synchronize()
-    check(f"hc_mixes {npos} positions (pre / post / comb)", torch.cat([pre, post, comb], 1), torch.cat([pr2, po2, co2], 1))
-    t = timed(lambda: lib.stbl_pf_hc_mixes(p(pre), p(post), p(comb), p(xh), p(fn), p(scale), p(base), hc, dim, 20, 1e-20,
-                                           1e-6, npos, p(part), st), reps=3)
-    print(f"  hc_mixes {npos} positions: {t * 1e3:.2f} ms", flush=True)
-
-
-# ---- indexer scores and top-k
-def fp4q(x, block=32):
-    b = x.view(-1, block)
-    amax = b.abs().amax(1, keepdim=True).clamp_min(6 * 2 ** -126)
-    s = torch.exp2(torch.ceil(torch.log2(amax / 6)))
-    v = (b / s).clamp(-6, 6)
-    a = v.abs()
-    step = torch.where(a < 2, 0.5, torch.where(a < 4, 1.0, 2.0))
-    r = torch.sign(v) * torch.round(a / step) * step
-    return (r * s).view_as(x).bfloat16().float().contiguous()
-
-
-heads, nk, nq = 32, 3000, 40
-kk = fp4q(torch.randn(nk, 128, device=dev))
-qq = fp4q(torch.randn(nq, heads * 128, device=dev))
-ww = (torch.randn(nq, heads, device=dev) * 0.05).bfloat16().float()
-nn = torch.randint(1, nk, (nq,), device=dev, dtype=torch.int32)
-nn[0] = nk
-sc = torch.full((nq, nk), -1.0, device=dev)
-lib.stbl_pf_index_score(p(sc), nk, p(qq), p(kk), p(ww), p(nn), nk, heads, nq, st)
-ref = torch.full((nq, nk), -1.0, device=dev)
-for j in range(nq):
-    lib.stbl_index_score(p(ref[j]), p(qq[j]), p(kk), p(ww[j]), int(nn[j]), heads, 128, st)
-torch.cuda.synchronize()
-check("index scores (40 queries, up to 3000 keys)", sc, ref)
-pk = torch.zeros(nq, 512, device=dev, dtype=torch.int32)
-pk2 = torch.zeros(nq, 512, device=dev, dtype=torch.int32)
-lib.stbl_pf_index_topk(p(pk), 512, p(sc), nk, p(nn), nq, 512, 128, st)
-for j in range(nq):
-    lib.stbl_index_topk(p(pk2[j]), p(ref[j]), int(nn[j]), 512, 128, st)
-torch.cuda.synchronize()
-check("index top-k (40 queries)", pk.float(), pk2.float())
-nq2, nk2 = 512, 16384
-kk2 = fp4q(torch.randn(nk2, 128, device=dev))
-qq2 = fp4q(torch.randn(nq2, heads * 128, device=dev))
-ww2 = (torch.randn(nq2, heads, device=dev) * 0.05).bfloat16().float()
-nn2 = torch.full((nq2,), nk2, device=dev, dtype=torch.int32)
-sc2 = torch.zeros(nq2, nk2, device=dev)
-t = timed(lambda: lib.stbl_pf_index_score(p(sc2), nk2, p(qq2), p(kk2), p(ww2), p(nn2), nk2, heads, nq2, st), reps=3)
-print(f"  index scores 512 queries x 16384 keys: {t * 1e3:.1f} ms ({nq2 * nk2 * heads * 128 / t / 1e12:.2f} T MAC/s)", flush=True)
-t = timed(lambda: lib.stbl_pf_index_topk(p(pk), 512, p(sc2), nk2, p(nn2), 40, 512, 128, st), reps=3)
-print(f"  index top-k 40 queries x 16384: {t * 1e3:.2f} ms", flush=True)
+    check("index top-k (40 queries)", pk.float(), pk2.float())
+    nq2, nk2 = 512, 16384
+    kk2 = fp4q(torch.randn(nk2, 128, device=dev))
+    qq2 = fp4q(torch.randn(nq2, heads * 128, device=dev))
+    ww2 = (torch.randn(nq2, heads, device=dev) * 0.05).bfloat16().float()
+    nn2 = torch.full((nq2,), nk2, device=dev, dtype=torch.int32)
+    sc2 = torch.zeros(nq2, nk2, device=dev)
+    t = timed(lambda: lib.stbl_pf_index_score(p(sc2), nk2, p(qq2), p(kk2), p(ww2), p(nn2), nk2, heads, nq2, st), reps=3)
+    print(f"  index scores 512 queries x 16384 keys: {t * 1e3:.1f} ms ({nq2 * nk2 * heads * 128 / t / 1e12:.2f} T MAC/s)", flush=True)
+    t = timed(lambda: lib.stbl_pf_index_topk(p(pk), 512, p(sc2), nk2, p(nn2), 40, 512, 128, st), reps=3)
+    print(f"  index top-k 40 queries x 16384: {t * 1e3:.2f} ms", flush=True)
 
 print(f"\nbitwise differences: {bad}", flush=True)
