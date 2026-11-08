@@ -95,8 +95,8 @@ void pf_alloc(stbl_model *m, PfState &p) {
     CK(cudaMallocHost(&p.emb_stage, S * c.dim * 2));
     CK(cudaMalloc(&p.emb_dev, S * c.dim * 2));
     CK(cudaMalloc(&p.tok_dev, N * sizeof(int)));
-    CK(cudaMalloc(&p.nq_dev, 64 * sizeof(int)));
-    CK(cudaMallocHost(&p.nq_h, 64 * sizeof(int)));
+    CK(cudaMalloc(&p.nq_dev, N * sizeof(int)));  // per position of the pass: a pinned row is never rewritten while queued
+    CK(cudaMallocHost(&p.nq_h, N * sizeof(int)));
     p.mh = dev((size_t)128 * 3 * c.dim);
     p.g = dev((size_t)p.pairs_cap * c.inter), p.u = dev((size_t)p.pairs_cap * c.inter), p.mid = dev((size_t)p.pairs_cap * c.inter);
     p.wts = dev(p.pairs_cap);
@@ -209,18 +209,18 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq, std::ve
     const int ratio = c.ratio[il];
     for (int g0 = 0; g0 < nq; g0 += 64) {
         const int gn = std::min(64, nq - g0);
-        int maxn = 0;
+        int maxn = 0, *nh = p.nq_h + j0 + g0, *nd = p.nq_dev + j0 + g0;
         for (int i = 0; i < gn; i++) {
             const int pos = P0 + j0 + g0 + i;
-            p.nq_h[i] = (pos + 1) / ratio;
-            maxn = std::max(maxn, p.nq_h[i]);
+            nh[i] = (pos + 1) / ratio;
+            maxn = std::max(maxn, nh[i]);
         }
-        CK(cudaMemcpyAsync(p.nq_dev, p.nq_h, gn * sizeof(int), cudaMemcpyHostToDevice, m->st));
+        CK(cudaMemcpyAsync(nd, nh, gn * sizeof(int), cudaMemcpyHostToDevice, m->st));
         const size_t lds = (size_t)m->ctx + 8;
         if (maxn > c.index_topk)
             stbl_pf_index_score(p.iscore, lds, p.idx_q + (size_t)g0 * c.ih * c.idim, owner.idx_k, p.idx_w + (size_t)g0 * c.ih,
-                                p.nq_dev, maxn, c.ih, gn, m->st);
-        stbl_pf_index_topk(p.picks + (size_t)(j0 + g0) * c.index_topk, c.index_topk, p.iscore, lds, p.nq_dev, gn, c.index_topk,
+                                nd, maxn, c.ih, gn, m->st);
+        stbl_pf_index_topk(p.picks + (size_t)(j0 + g0) * c.index_topk, c.index_topk, p.iscore, lds, nd, gn, c.index_topk,
                            c.window, m->st);
         for (int i = 0; i < gn; i++) {  // the host path (official select_candidate_blocks), as index_pick
             const int pos = P0 + j0 + g0 + i, comp_len = (pos + 1) / ratio;
@@ -245,6 +245,23 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq, std::ve
             CK(cudaStreamSynchronize(m->st));
         }
     }
+}
+
+// STBL_DUMP_ATTN / STBL_DUMP_MOE records as the decode path writes them (one record for n positions): header (layer, n,
+// first position), routes [n][k] (when given), then the values [n][dim] as bf16 (device x, or host hx).
+void pf_dump_bf16(stbl_model *m, FILE *f, int il, int n, int pos, const float *x, const int *routes, int k,
+                  const std::vector<float> *hx = nullptr) {
+    const int hdr[3] = {il, n, pos};
+    fwrite(hdr, 4, 3, f);
+    if (routes) fwrite(routes, 4, (size_t)n * k, f);
+    const std::vector<float> v = hx ? *hx : to_host(m, x, n * m->c.dim);
+    std::vector<uint16_t> b(v.size());
+    for (size_t i = 0; i < v.size(); i++) {
+        uint32_t u;
+        memcpy(&u, &v[i], 4);
+        b[i] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    }
+    fwrite(b.data(), 2, b.size(), f);
 }
 
 // One pass: positions m->pos .. m->pos + n - 1. Returns the greedy token after the last; logits (if given) its logits.
@@ -338,6 +355,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (rd.th.joinable()) rd.th.join();
     };
     std::vector<std::vector<char>> cand(n);
+    std::vector<float> dbg_x;  // STBL_DUMP_MOE: the layer's router inputs
     const int ds_n = m->ds ? std::min(n, 128) : 0;  // the last positions whose draft windows the prefill fills
     try {
         for (int il = 0; il < c.layers; il++) {
@@ -372,6 +390,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 stbl_pf_hc_mixes(p.pre_attn, p.post, p.comb, p.h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                                  c.sinkhorn, c.eps, c.hc_eps, sn, p.part, m->st);
                 stbl_hc_pre_n(p.t0, p.h, p.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
+                if (m->dump_attn) pf_dump_bf16(m, m->dump_attn, il, sn, pos0, p.t0, nullptr, 0);
                 stbl_rms_norm(p.xn, p.t0, l.norm[0], sn, c.dim, c.eps, m->st);
                 pf_mark(m, p, 0, t_last);
                 // attention products (attention() part 0)
@@ -449,6 +468,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                                  p.part, m->st);
                 stbl_hc_pre_n(p.t0, p.res, p.pre_attn, c.hc, c.dim, sn, m->st);
                 stbl_rms_norm(p.xn, p.t0, l.norm[1], sn, c.dim, c.eps, m->st);
+                if (m->dump_moe) {
+                    const std::vector<float> xh = to_host(m, p.xn, sn * c.dim);
+                    dbg_x.insert(dbg_x.end(), xh.begin(), xh.end());
+                }
                 stbl_f32_to_bf16_async(p.hb + (size_t)j0 * H, p.res, (size_t)sn * H, m->st);  // hb now holds res
                 if (l.gate16) stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                 else stbl_pf_strided(p.router, l.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
@@ -483,12 +506,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // ---- stage 2: routing, the routed experts by expert, the sum and hc_post
             const Layer &L = l;
             std::vector<std::vector<std::pair<int, int>>> by(E);  // expert -> (position, rank)
+            std::vector<int> routes;
             std::vector<float> wpair((size_t)n * K);
             for (int j = 0; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
                 const std::vector<int> order = top_k(sc, L.bias_h, E, K);
                 float sum = 0.f;
                 for (int i = 0; i < K; i++) sum += sc[order[i]];
+                if (m->dump_moe) routes.insert(routes.end(), order.begin(), order.end());
                 for (int i = 0; i < K; i++) {
                     float wt = sc[order[i]];
                     wt /= sum + 1e-20f;
@@ -496,6 +521,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     wpair[(size_t)j * K + i] = wt;
                     by[order[i]].push_back({j, i});
                 }
+            }
+            if (m->dump_moe) {
+                pf_dump_bf16(m, m->dump_moe, il, n, P0, nullptr, routes.data(), K, &dbg_x);
+                dbg_x.clear();
             }
             // the previous layer's pool slots are free (its kernels ran before the sync above), except reads in flight
             for (auto it = pooled.begin(); it != pooled.end();) {
