@@ -54,6 +54,7 @@
 // landed, W GPU starts waiting for the layer's reads, X the reads are in; draft head: d start, h blocks and
 // output head done (logits on the host), e drafts done. With STBL_URING, per expert piece (layer, expert): D / Q / G a
 // demand / prefetch / background piece's reads submitted, Y / Z / z its codes and scales read (sim/ssd_idle.py).
+// V an expert evicted from the cache, K a partly read prefetch abandoned (STBL_PF_ABANDON).
 // The draft head's routed experts share the expert cache (keys: layer c.layers + block), read when a draft routes them
 // and not cached; STBL_DRAFT_RESIDENT=1 keeps all 3 x 128 of them resident instead (7.2 GB less for the cache).
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
@@ -932,6 +933,7 @@ int take_slot(stbl_model *m) {
     }
     if (best == ec.lru.end()) throw std::runtime_error("every expert cache slot is being read into");
     const uint64_t key = *best;
+    trace_ev(m, 'V', (int)(key >> 32), (int)(uint32_t)key);
     if (auto job = m->pf_jobs.find(key); job != m->pf_jobs.end()) m->pf_jobs.erase(job);
     const int s = ec.where[key].first;
     ec.where.erase(key);
