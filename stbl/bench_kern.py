@@ -1,10 +1,11 @@
 """Builds of libstbl.so side by side at the decode shapes: bitwise comparison with the first build and GPU time per call
 (weights and caches rotated over copies larger than L2, builds interleaved), for the wo_a FP8 GEMV (n = 1..8), the
-hc_mixes dot products (positions 1..8), sparse attention and the BF16 router and output head GEMVs (n >= 2).
+hc_mixes dot products (positions 1..8), sparse attention, the routed experts' MXFP4 GEMVs (column counts 1..8, random shapes
+bitwise) and the BF16 router and output head GEMVs (n >= 2).
 
 usage: bench_kern.py REF.so [OTHER.so ...]   (uses the GPU: run as an stb task)
 """
-import ctypes, re, sys
+import ctypes, random, re, sys
 import torch
 
 libs = [(p, ctypes.CDLL(p)) for p in sys.argv[1:]]
@@ -152,6 +153,51 @@ for n_idx in (13, 128, 300, 384, 640):
         p(o), p(q), p(kvs[i % NKV]), I(WIN), P(kvs[i % NKV][WIN:].data_ptr()), p(idx), I(n_idx), p(sink), I(HEADS), I(D),
         F(0.044), None)), n_idx * D * 4)
 del kvs
+
+# routed experts: MXFP4 (17-byte blocks) with column lists, bitwise on random shapes and column counts (sizes that are not
+# a multiple of 16 bytes take the old kernel); timed as moe() calls it: 16 matrices 2304x5120 (gate and up of 8 experts),
+# then 8 of 5120x2304 (down), every matrix with the same column count, and two mixes
+def mx_w(rows, k):
+    w = torch.randint(0, 256, (rows, k // 32 * 17), device=dev, dtype=torch.uint8)
+    w[:, ::17] = torch.randint(110, 135, (rows, k // 32), device=dev, dtype=torch.uint8)
+    return w
+
+
+def mx_args(ws, cols, xs, ys):
+    nm = len(ws)
+    return ((P * nm)(*[w.data_ptr() for w in ws]), (I * nm)(*cols),
+            (P * (nm * 8))(*[xs[j][c].data_ptr() if c < cols[j] else 0 for j in range(nm) for c in range(8)]),
+            (P * (nm * 8))(*[ys[j][c].data_ptr() if c < cols[j] else 0 for j in range(nm) for c in range(8)]))
+
+
+rng = random.Random(0)
+for rows, k in ((2304, 5120), (5120, 2304), (24, 512), (100, 256), (40, 2304), (13, 768)):
+    for t in range(10):
+        nm = 16 if t % 3 == 0 else rng.randint(1, 16)
+        cols = [t % 8 + 1] * nm if t < 8 else [rng.randint(1, 8) for _ in range(nm)]
+        ws = [mx_w(rows, k) for _ in range(nm)]
+        xs = [[torch.randn(k, device=dev) * 10 ** torch.empty(k, device=dev).uniform_(-3, 2) for _ in range(8)]
+              for _ in range(nm)]
+        for x in (x for xc in xs for x in xc):
+            x.view(-1, 32)[torch.rand(k // 32, device=dev) < 0.05] = 0  # zero blocks: signed zero sums
+        outs = []
+        for _, lib in libs:
+            ys = [[torch.full((rows,), float("nan"), device=dev) for _ in range(8)] for _ in range(nm)]
+            lib.stbl_gemv_mxfp4_cols(*mx_args(ws, cols, xs, ys), I(nm), I(rows), I(k), None)
+            torch.cuda.synchronize()
+            outs.append(torch.cat([ys[j][c] for j in range(nm) for c in range(cols[j])]).view(torch.int32))
+        same(f"mxfp4 cols {rows}x{k} cols={cols}", outs)
+for name, rows, k, nm in (("gate+up 16x2304x5120", 2304, 5120, 16), ("down 8x5120x2304", 5120, 2304, 8)):
+    NS = 6
+    sets = [[mx_w(rows, k) for _ in range(nm)] for _ in range(NS)]
+    xs = [[torch.randn(k, device=dev) for _ in range(8)] for _ in range(nm)]
+    ys = [[torch.empty(rows, device=dev) for _ in range(8)] for _ in range(nm)]
+    for cname, cols in [(f"{c} col", [c] * nm) for c in range(1, 9)] + [
+            ("mix 1.6", ([1, 2, 1, 3, 1, 2, 1, 2] * 2)[:nm]), ("mix 2.5", ([2, 3, 1, 4, 2, 3, 2, 3] * 2)[:nm])]:
+        a = [mx_args(s, cols, xs, ys) for s in sets]
+        race(f"mxfp4 {name} {cname}", lambda lib: (lambda i: lib.stbl_gemv_mxfp4_cols(
+            *a[i % NS], I(nm), I(rows), I(k), None)), nm * rows * (k // 32) * 17)
+    del sets
 
 # router: BF16 [384, 5120]
 NR = 16

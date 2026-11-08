@@ -54,9 +54,10 @@ for n in (2, 6):
     torch.cuda.synchronize(); d = (ya != yb).sum().item(); bad += d
     print(f"f32 384x5120 n={n}: diff {d}")
 
-# MXFP4 with column lists (experts shared by several positions)
-for rows, k in ((2304, 5120), (5120, 2304)):
-    nm, cols = 6, [1, 3, 6, 2, 8, 4]
+# MXFP4 with column lists (experts shared by several positions); the column counts pick each grouping of the kernel
+for rows, k, cols in ((r, k, c) for r, k in ((2304, 5120), (5120, 2304))
+                      for c in ([1, 1, 2, 1, 1, 2], [2, 3, 1, 4, 2, 3], [1, 3, 6, 2, 8, 4], [8, 8, 7, 8, 6, 8])):
+    nm = len(cols)
     ws = [torch.randint(0, 256, (rows, k // 32 * 17), device=dev, dtype=torch.uint8) for _ in range(nm)]
     for w in ws: w[:, ::17] = torch.randint(110, 130, (rows, k // 32), device=dev, dtype=torch.uint8)
     xs = [[torch.randn(k, device=dev) for _ in range(8)] for _ in range(nm)]
