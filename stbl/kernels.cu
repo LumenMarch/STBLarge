@@ -7,6 +7,7 @@
 #include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 namespace {
 
@@ -441,6 +442,109 @@ __global__ void k_gemv_fp8w_n(float *y, const uint8_t *w, const uint8_t *scale, 
         if (c >= n) break;
         const float a = warp_sum(acc[c]);
         if (lane == 0) y[(size_t)c * rows + r] = round_out ? bf16r(a) : a;
+    }
+}
+
+// k_gemv_wide_n's BF16 arithmetic (and k_gemv_fp8w_n's, the same on the exact values) with fewer instructions per value.
+// Lane l of those kernels adds x[i] * w[i] for i = l, l + 32, ... by FMA, then the warp's xor-butterfly. Here a warp takes
+// 4 rows and thread j of a row's 8 does the sums of lanes 4j .. 4j + 3: its weights of one 32-value block in 4 bytes (FP8:
+// e4m3 pairs converted by the hardware, times the e8m0 tile scale, exact) or 8 (BF16), one float4 of x per column, and the
+// butterfly by shuffles across the 8 threads (xor 16, 8, 4), then inside the thread (xor 2, 1). The warp loads kWvT blocks
+// of its rows at a time with 16-byte loads (whole lines; the next blocks ahead into registers) and passes them through
+// shared memory to the threads' words. Every product and addition is the one of the strided kernels. Needs rows % 4 == 0,
+// k % (32 * kWvT) == 0, xs % 4 == 0 and 16-byte aligned w, scale and x.
+constexpr int kWvT = 16;
+
+__device__ __forceinline__ void e4m3x4(uint32_t v, float s, float f[4]) {  // the 4 values times s, as lut[byte] * e8m0
+    const float2 lo = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(v & 0xffffu), __NV_E4M3)));
+    const float2 hi = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(v >> 16), __NV_E4M3)));
+    f[0] = lo.x * s, f[1] = lo.y * s, f[2] = hi.x * s, f[3] = hi.y * s;
+}
+
+template <typename W>
+constexpr int wv_smem(int threads) {  // dynamic shared memory of a launch: per warp [row][thread][block][word]
+    return threads / 32 * 4 * 8 * (kWvT * (int)sizeof(W) + 4) * 4;
+}
+
+template <int NC, typename W>  // W: uint8_t (FP8 with scales) or __nv_bfloat16
+__global__ void __launch_bounds__(256, 2) k_gemv_wv(float *y, const W *w, const uint8_t *scale, const float *x,
+                                                         size_t xs, int rows, int k, int round_out, int group_rows) {
+    constexpr int WT = sizeof(W);              // words per thread per block
+    constexpr int T = kWvT, P = T * WT + 4;     // words per thread column in shared memory (no bank conflicts)
+    constexpr int NL = T * 32 * WT / 512;       // 16-byte loads per lane per row per stage
+    extern __shared__ __align__(16) uint32_t wv_sm[];
+    const int lane = threadIdx.x & 31, g = lane / 8, j = lane & 7;
+    const int rb = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 4;
+    const int rw = min(rb, rows - 4), r = rw + g;  // past the end: repeat the last rows (the shuffles need every thread)
+    const uint8_t *w0 = (const uint8_t *)(w + (size_t)rw * k);
+    const uint8_t *sr = scale + (size_t)(rw / 32) * (k / 32);  // FP8: the 4 rows share their 32-row scale tile
+    const float *xr = x + (group_rows > 0 ? (size_t)(r / group_rows) * k : 0) + 4 * j;
+    uint32_t *sw = wv_sm + threadIdx.x / 32 * 4 * 8 * P;
+    const uint32_t *col = sw + (g * 8 + j) * P;
+    uint4 nx[4][NL];
+    auto load = [&](int t0) {
+#pragma unroll
+        for (int q = 0; q < 4; q++)
+#pragma unroll
+            for (int i = 0; i < NL; i++)
+                nx[q][i] = __ldcs((const uint4 *)(w0 + ((size_t)q * k + t0 * 32) * WT) + lane + 32 * i);
+    };
+    float acc[NC][4] = {};
+    load(0);
+    for (int t0 = 0; t0 < k / 32; t0 += T) {
+        __syncwarp();
+#pragma unroll
+        for (int q = 0; q < 4; q++)
+#pragma unroll
+            for (int i = 0; i < NL; i++) {  // the lane's 16 bytes: block (lane + 32i) * 16 / (32 WT), from thread 4 (lane % (2 WT)) / WT
+                const int b = (lane + 32 * i) / (2 * WT), j0 = 4 * (lane % (2 * WT)) / WT;
+                uint32_t *d = sw + (q * 8 + j0) * P + b * WT;
+                if constexpr (WT == 1) {
+                    d[0] = nx[q][i].x, d[P] = nx[q][i].y, d[2 * P] = nx[q][i].z, d[3 * P] = nx[q][i].w;
+                } else {
+                    *(uint2 *)d = make_uint2(nx[q][i].x, nx[q][i].y), *(uint2 *)(d + P) = make_uint2(nx[q][i].z, nx[q][i].w);
+                }
+            }
+        __syncwarp();
+        if (t0 + T < k / 32) load(t0 + T);
+#pragma unroll 2
+        for (int u = 0; u < T; u += 4 / WT) {  // 16 bytes of the thread's column: 4 / WT blocks
+            const uint4 wq = *(const uint4 *)(col + u * WT);
+            const uint32_t wv[4] = {wq.x, wq.y, wq.z, wq.w};
+            uint32_t sv = 0;
+            if constexpr (WT == 1) sv = *(const uint32_t *)(sr + t0 + u);
+#pragma unroll
+            for (int e = 0; e < 4 / WT; e++) {
+                float wf[4];
+                if constexpr (WT == 1) {
+                    e4m3x4(wv[e], e8m0((uint8_t)(sv >> (8 * e))), wf);
+                } else {
+                    wf[0] = __uint_as_float(wv[2 * e] << 16), wf[1] = __uint_as_float(wv[2 * e] & 0xffff0000u);
+                    wf[2] = __uint_as_float(wv[2 * e + 1] << 16), wf[3] = __uint_as_float(wv[2 * e + 1] & 0xffff0000u);
+                }
+#pragma unroll
+                for (int c = 0; c < NC; c++) {
+                    const float4 xv = *(const float4 *)(xr + (size_t)c * xs + (t0 + u + e) * 32);
+                    acc[c][0] = fmaf(xv.x, wf[0], acc[c][0]);
+                    acc[c][1] = fmaf(xv.y, wf[1], acc[c][1]);
+                    acc[c][2] = fmaf(xv.z, wf[2], acc[c][2]);
+                    acc[c][3] = fmaf(xv.w, wf[3], acc[c][3]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+        float v[4];
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+            v[e] = acc[c][e];
+            v[e] += __shfl_xor_sync(0xffffffffu, v[e], 4);  // lane xor 16
+            v[e] += __shfl_xor_sync(0xffffffffu, v[e], 2);  // xor 8
+            v[e] += __shfl_xor_sync(0xffffffffu, v[e], 1);  // xor 4
+        }
+        const float a = (v[0] + v[2]) + (v[1] + v[3]);  // xor 2, then xor 1
+        if (j == 0 && rb < rows) y[(size_t)c * rows + r] = round_out ? bf16r(a) : a;
     }
 }
 
@@ -992,6 +1096,31 @@ __global__ void k_attn_idx(int *aidx, int nwin, const int *picks, int npick) {
 
 #define GRID(n, b) (((n) + (b) - 1) / (b))
 
+// STBL_KOLD=1: the earlier kernels where a faster one with the same arithmetic replaced them (A/B runs).
+static bool kernels_old() {
+    static const bool v = [] {
+        const char *e = getenv("STBL_KOLD");
+        return e && atoi(e) != 0;
+    }();
+    return v;
+}
+
+// k_gemv_wv for n columns (4 rows per warp; 64-thread blocks for small matrices, so that every SM gets rows).
+static bool wv_ok(const void *w, const void *s, const float *x, size_t xs, int rows, int k, int n) {
+    return !kernels_old() && !(((uintptr_t)w | (uintptr_t)s | (uintptr_t)x) & 15) && k % (32 * kWvT) == 0 && rows % 4 == 0 &&
+           xs % 4 == 0 && n >= 1 && n <= kCols;
+}
+template <typename W>
+static void gemv_wv(float *y, const W *w, const uint8_t *s, const float *x, size_t xs, int rows, int k, int round_out,
+                    int group_rows, int n, cudaStream_t st) {
+    const int threads = rows >= 4096 ? 256 : 64, smem = wv_smem<W>(threads);
+    switch (n) {
+#define WV(c) case c: k_gemv_wv<c, W><<<GRID(rows, threads / 8), threads, smem, st>>>(y, w, s, x, xs, rows, k, round_out, group_rows); break;
+        WV(1) WV(2) WV(3) WV(4) WV(5) WV(6) WV(7) WV(8)
+#undef WV
+    }
+}
+
 extern "C" {
 
 void stbl_act_quant_fp8(float *x, int n, cudaStream_t st) {
@@ -1021,6 +1150,8 @@ void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x,
 void stbl_gemv_bf16_n(float *y, const void *w, const float *x, size_t xs, int rows, int k, int round_out, int group_rows,
                       int n, cudaStream_t st) {
     if (n == 1) return stbl_gemv_bf16(y, w, x, rows, k, round_out, group_rows, st);
+    if (wv_ok(w, nullptr, x, xs, rows, k, n))
+        return gemv_wv(y, (const __nv_bfloat16 *)w, nullptr, x, xs, rows, k, round_out, group_rows, n, st);
     k_gemv_wide_n<<<GRID(rows, 8), 256, 0, st>>>(y, (const __nv_bfloat16 *)w, x, xs, rows, k, round_out, group_rows, n);
 }
 void stbl_gemv_f32_n(float *y, const float *w, const float *x, int rows, int k, int round_out, int n, cudaStream_t st) {
@@ -1136,6 +1267,8 @@ void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *
 }
 void stbl_gemv_fp8w_n(float *y, const void *w, const void *scale, const float *x, size_t xs, int rows, int k,
                       int round_out, int group_rows, int n, cudaStream_t st) {
+    if (wv_ok(w, scale, x, xs, rows, k, n))
+        return gemv_wv(y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out, group_rows, n, st);
     k_gemv_fp8w_n<<<GRID(rows, 8), 256, 0, st>>>(y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out,
                                                  group_rows, n);
 }
