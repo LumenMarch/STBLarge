@@ -65,10 +65,16 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
                          const float *sink, int heads, int d, float scale, float *sc, cudaStream_t st) {
     const AttnPf rows{win, kv2, kvs, picks, sc, w, first, z0, ktop, ratio, pstride, d};
     const size_t qd = (size_t)heads * d;
-    k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx_max, 16), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+    constexpr int PB = 64, HB = 8;  // picks per score block, heads per output block
+    k_attn_scores<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
         rows, q + z0 * qd, qd, d, scale);
-    k_attn_out_list<<<dim3(heads / kAttnHeads, GRID(d, kAttnDims), nq), kAttnDims + 32,
-                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out + z0 * qd, qd, rows, sink, d);
+    const size_t smem = (size_t)n_idx_max * (HB * 4 * 2 + 8 + 4);
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(k_pf_attn_out<AttnPf, HB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
+        attr = true;
+    }
+    k_pf_attn_out<AttnPf, HB><<<dim3(heads / HB, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
 }
 void stbl_pf_cand(uint8_t *keep, size_t ldk, float *bs, size_t ldb, int *nb, int *cpicks, const float *s, size_t lds,
                   const int *n, int max_n, int nq, int block, int blocks, cudaStream_t st) {

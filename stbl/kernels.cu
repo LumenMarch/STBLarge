@@ -1090,19 +1090,19 @@ struct AttnBatch {
 constexpr int kScoreHeads = 8;
 
 // Query blockIdx.z (q + z * qstride; scores at rows.scores(z)) reads the rows `rows` gives for it.
-template <class R>
+template <class R, int PB = 16>  // PB picks per block
 __global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, float scale) {
     extern __shared__ float qs[];  // [kScoreHeads][d]
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
-    if ((int)blockIdx.y * 16 >= n_idx) return;  // several queries: the grid of the longest list
+    if ((int)blockIdx.y * PB >= n_idx) return;  // several queries: the grid of the longest list
     q += blockIdx.z * qstride;
     float *g_sc = rows.scores(blockIdx.z);
     const int h0 = blockIdx.x * kScoreHeads, lane = threadIdx.x & 31;
     for (int i = threadIdx.x; i < kScoreHeads * d; i += blockDim.x) qs[i] = q[(size_t)h0 * d + i];
     __syncthreads();
-    const int t_end = min(n_idx, (int)(blockIdx.y + 1) * 16);
-    for (int t = blockIdx.y * 16 + threadIdx.x / 32; t < t_end; t += blockDim.x / 32) {
+    const int t_end = min(n_idx, (int)(blockIdx.y + 1) * PB);
+    for (int t = blockIdx.y * PB + threadIdx.x / 32; t < t_end; t += blockDim.x / 32) {
         const float *row = rows.row(t);
         float v[16];  // d <= 512
         if (row)

@@ -480,6 +480,90 @@ __global__ void k_pf_from_bf16(float *out, const __nv_bfloat16 *in, size_t n) {
     if (i < n) out[i] = __bfloat162float(in[i]);
 }
 
+// k_attn_out_list with HB heads per block (each kv value loaded serves them all): the same products, exps and sums per head.
+template <class R, int HB>
+__global__ void __launch_bounds__(kAttnDims + 32) k_pf_attn_out(float *out, size_t ostride, R rows, const float *sink, int d) {
+    extern __shared__ __align__(16) float sm[];
+    rows.at(blockIdx.z);
+    const int n_idx = rows.count();
+    out += blockIdx.z * ostride;
+    const float *g_sc = rows.scores(blockIdx.z);
+    float *sc = sm;                                      // [head][pick] scores, then exps
+    float *pr = sc + HB * n_idx;                         // [listed pick][head] bf16(exp)
+    const float **row = (const float **)(pr + HB * n_idx);  // [listed pick] kv row
+    int *tl = (int *)(row + n_idx);                      // [listed pick] its index t
+    __shared__ float red[HB][2];
+    __shared__ int n_list;
+    const int h0 = blockIdx.x * HB, lane = threadIdx.x & 31, warp = threadIdx.x / 32, nwarp = blockDim.x / 32;
+    for (int t = threadIdx.x; t < HB * n_idx; t += blockDim.x) sc[t] = g_sc[(size_t)h0 * n_idx + t];
+    __syncthreads();
+    for (int hh = warp; hh < HB; hh += nwarp - 1) {  // the last warp builds the list
+        if (warp == nwarp - 1) break;
+        const float *s = sc + hh * n_idx;
+        float mx = -1e30f;
+        for (int t = lane; t < n_idx; t += 32) mx = fmaxf(mx, s[t]);
+        mx = warp_max(mx);
+        if (lane == 0) red[hh][1] = mx;
+    }
+    if (warp == nwarp - 1) {
+        int base = 0;
+        for (int t0 = 0; t0 < n_idx; t0 += 32) {
+            const int t = t0 + lane;
+            const float *rw = t < n_idx ? rows.row(t) : nullptr;
+            const unsigned m = __ballot_sync(0xffffffffu, rw != nullptr);
+            if (rw) {
+                const int p = base + __popc(m & ((1u << lane) - 1));
+                row[p] = rw;
+                tl[p] = t;
+            }
+            base += __popc(m);
+        }
+        if (lane == 0) n_list = base;
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < HB * n_idx; t += blockDim.x) sc[t] = expf(sc[t] - red[t / n_idx][1]);
+    __syncthreads();
+    const int nl = n_list;
+    for (int e = threadIdx.x; e < nl * HB; e += blockDim.x) {
+        const int p = e / HB, hh = e % HB;
+        pr[e] = bf16r(sc[hh * n_idx + tl[p]]);
+    }
+    __syncthreads();
+    const int i = blockIdx.y * kAttnDims + threadIdx.x;
+    float a[HB] = {};
+    if (threadIdx.x >= kAttnDims) {  // the extra warp: the sums of exps
+        if (lane < HB) {
+            const float *s = sc + lane * n_idx;
+            float sum = 0.f;
+            for (int t = 0; t < n_idx; t++) sum += s[t];
+            red[lane][0] = sum + expf(sink[h0 + lane] - red[lane][1]);
+        }
+    } else if (i < d) {
+        int p = 0;
+        for (; p + 32 <= nl; p += 32) {
+            float v[32];
+#pragma unroll
+            for (int u = 0; u < 32; u++) v[u] = row[p + u][i];
+#pragma unroll
+            for (int u = 0; u < 32; u++) {
+                const float *q = pr + (size_t)(p + u) * HB;
+#pragma unroll
+                for (int hh = 0; hh < HB; hh++) a[hh] += q[hh] * v[u];
+            }
+        }
+        for (; p < nl; p++) {
+            const float v = row[p][i];
+            const float *q = pr + (size_t)p * HB;
+#pragma unroll
+            for (int hh = 0; hh < HB; hh++) a[hh] += q[hh] * v;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < kAttnDims && i < d)
+#pragma unroll
+        for (int hh = 0; hh < HB; hh++) out[(size_t)(h0 + hh) * d + i] = bf16r(a[hh] / red[hh][0]);
+}
+
 // Embedding rows: h[j] = hc copies of row (tokens ? tokens[j] : j) of table (bf16).
 __global__ void k_pf_embed(float *h, const __nv_bfloat16 *table, const int *tokens, int dim, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
