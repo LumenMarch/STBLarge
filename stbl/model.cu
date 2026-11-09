@@ -75,6 +75,11 @@
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
 // positions expected actual", actual = the uncached experts it routes that no earlier position does.
 // STBL_DRAFT_ALT=1 also finds each draft's runner-up token on the host (stbl_draft_alt; slow, for measuring).
+// STBL_HEAD_SCREEN=1: a forward asked for no logits gets its greedy tokens by certified screening: the FP8 copy of the
+// output head (the draft's, else its own) scores every row, a per-row bound (Cauchy-Schwarz plus the fp32 rounding) keeps
+// the rows that can be among the top two, and only those are computed from the BF16 head in the full head's arithmetic,
+// so the tokens and the top two logits (stbl_top2) are the full head's bit for bit; more than kScreenCap candidates at a
+// position: the full head. =2 (log only): screens next to the full head and checks them. Candidate counts at close.
 // STBL_DRAFT_LAZY=1: stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
@@ -192,6 +197,7 @@ struct Layer {
 };
 
 constexpr int kMaxPos = 8;  // positions per forward
+constexpr int kScreenCap = 4096;  // STBL_HEAD_SCREEN: candidate rows per position before the full head
 
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
 
@@ -455,6 +461,17 @@ struct stbl_model {
     float *ds_embs = nullptr, *ds_pv = nullptr;  // markov embeddings of the drafts; argmax scratch
     uint8_t *ds_head8 = nullptr, *ds_head8_s = nullptr;  // STBL_DS_HEAD8: FP8 copy of the output head for the drafts
     int *ds_ids = nullptr, *ds_pi = nullptr;
+    // STBL_HEAD_SCREEN: the FP8 head copy (ds_head8's or its own), per-row bounds, scratch, results [kMaxPos][4]; the
+    // last screened forward's top two logits (top2_n positions, -1: none); candidate counts per position, fallbacks, and
+    // (=2) positions where screening and the full head disagree
+    int head_screen = 0, top2_n = -1;
+    uint8_t *head8 = nullptr, *head8_s = nullptr;
+    float *hs_c = nullptr;
+    void *hs_scr = nullptr;
+    int *hs_dev = nullptr;
+    float top2[kMaxPos][2] = {};
+    std::vector<int> hs_counts;
+    uint64_t hs_fallback = 0, hs_bad = 0;
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
@@ -2875,8 +2892,26 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     mark(m, T_HEAD);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
-    stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
-    std::vector<float> lg = to_host(m, m->logits, n * c.vocab);  // also completes the stream (one_hot)
+    const bool screen = m->head_screen == 2 || (m->head_screen == 1 && !logits_out);
+    int hs[kMaxPos][4];
+    bool full = !screen;
+    if (screen) {  // STBL_HEAD_SCREEN
+        stbl_gemv_fp8w_n(m->logits, m->head8, m->head8_s, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+        stbl_head_screen(m->hs_dev, m->logits, m->hs_c, m->head, m->xn, c.vocab, c.dim, n, kScreenCap, m->hs_scr, m->st);
+        CK(cudaMemcpyAsync(hs, m->hs_dev, sizeof(int) * 4 * n, cudaMemcpyDeviceToHost, m->st));
+        CK(cudaStreamSynchronize(m->st));  // also completes the stream (one_hot)
+        for (int j = 0; j < n; j++) {
+            m->hs_counts.push_back(hs[j][1]);
+            if (hs[j][1] < 2 || hs[j][1] > kScreenCap) full = true;
+        }
+        if (full) m->hs_fallback++;
+        if (m->head_screen == 2) full = true;
+    }
+    std::vector<float> lg;
+    if (full) {
+        stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+        lg = to_host(m, m->logits, n * c.vocab);  // also completes the stream (one_hot)
+    }
     mark(m, T_HC);
     if (m->timing == 2) {
         CK(cudaEventSynchronize(m->tev[m->tev_n - 1]));
@@ -2893,10 +2928,40 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     }
     m->pos += n;
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
+    m->top2_n = screen && m->head_screen == 1 ? n : -1;
     for (int j = 0; j < n; j++) {
+        if (!full) {
+            next[j] = hs[j][0];
+            memcpy(m->top2[j], &hs[j][2], 8);
+            continue;
+        }
         const float *row = lg.data() + (size_t)j * c.vocab;
         next[j] = (int)(std::max_element(row, row + c.vocab) - row);
+        if (!screen) continue;
+        float t[2] = {-INFINITY, -INFINITY};  // the full head's top two values
+        for (int v = 0; v < c.vocab; v++)
+            if (row[v] > t[0]) t[1] = t[0], t[0] = row[v];
+            else if (row[v] > t[1]) t[1] = row[v];
+        if (m->head_screen == 1) memcpy(m->top2[j], t, 8);
+        else if (hs[j][1] >= 2 && hs[j][1] <= kScreenCap && (hs[j][0] != next[j] || memcmp(t, &hs[j][2], 8))) m->hs_bad++;
     }
+}
+
+// STBL_HEAD_SCREEN: the FP8 copy of the output head (the draft's if loaded) and each row's bound.
+void head_screen_init(stbl_model *m) {
+    const Cfg &c = m->c;
+    if (m->ds_head8) {
+        m->head8 = m->ds_head8, m->head8_s = m->ds_head8_s;
+    } else {
+        CK(cudaMalloc(&m->head8, (size_t)c.vocab * c.dim));
+        CK(cudaMalloc(&m->head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
+        stbl_quant_fp8_tiles(m->head8, m->head8_s, m->head, c.vocab, c.dim, m->st);
+    }
+    m->hs_c = dalloc(c.vocab);
+    stbl_head_bound(m->hs_c, m->head, m->head8, m->head8_s, c.vocab, c.dim, m->st);
+    CK(cudaMalloc(&m->hs_scr, stbl_head_screen_scratch(kMaxPos, kScreenCap)));
+    CK(cudaMalloc(&m->hs_dev, kMaxPos * 4 * sizeof(int)));
+    CK(cudaStreamSynchronize(m->st));
 }
 
 // Keeps the first `keep` positions of the last forward and drops the rest.
@@ -3065,6 +3130,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
+    if (const char *hs = getenv("STBL_HEAD_SCREEN"); hs && hs[0]) m->head_screen = atoi(hs);
+    if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
     if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
         m->lwp = new PfState();
         PfState &p = *m->lwp;
@@ -3389,6 +3456,13 @@ int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
     }
 }
 
+int stbl_head_screen_mode(const stbl_model *m) { return m->head_screen; }
+
+int stbl_top2(const stbl_model *m, float *out) {
+    for (int j = 0; j < m->top2_n; j++) out[2 * j] = m->top2[j][0], out[2 * j + 1] = m->top2[j][1];
+    return m->top2_n;
+}
+
 int stbl_draft_lazy(const stbl_model *m) { return m->ds && m->draft_lazy; }
 
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
@@ -3475,6 +3549,20 @@ void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
 }
 
 void stbl_close(stbl_model *m) {
+    if (m && m->head_screen && !m->hs_counts.empty()) {
+        std::vector<int> v = m->hs_counts;
+        std::sort(v.begin(), v.end());
+        auto q = [&](double f) { return v[std::min(v.size() - 1, (size_t)(f * v.size()))]; };
+        std::string h;
+        for (int lo = 0, hi = 2; lo <= kScreenCap; lo = hi + 1, hi = hi * 2) {
+            const size_t k = std::upper_bound(v.begin(), v.end(), std::min(hi, kScreenCap)) - std::lower_bound(v.begin(), v.end(), lo);
+            if (k) h += " " + std::to_string(lo) + "-" + std::to_string(std::min(hi, kScreenCap)) + ":" + std::to_string(k);
+        }
+        const size_t over = v.end() - std::upper_bound(v.begin(), v.end(), kScreenCap);
+        fprintf(stderr, "stbl: head screen: %zu positions, candidates median %d p90 %d p99 %d max %d; histogram%s >%d:%zu; "
+                "full-head forwards %llu; mismatches %llu\n", v.size(), q(0.5), q(0.9), q(0.99), v.back(), h.c_str(), kScreenCap,
+                over, (unsigned long long)m->hs_fallback, (unsigned long long)m->hs_bad);
+    }
     if (m && m->dump) fclose(m->dump);
     if (m && m->dump_routes) fclose(m->dump_routes);
     if (m && m->dump_moe) fclose(m->dump_moe);

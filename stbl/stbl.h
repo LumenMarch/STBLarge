@@ -23,6 +23,12 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 // bit for bit as stbl_step_n in chunks of 8; else through stbl_step_n. Writes the last position's logits when logits != NULL;
 // returns the greedy token after it, or -1. Afterwards stbl_rollback has nothing to drop.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits);
+// STBL_HEAD_SCREEN at open (0 off, 1 screening, 2 log only). With 1, stbl_step / stbl_step_n without logits take the greedy
+// tokens from the certified screening of the output head (the same tokens, bit for bit the same top two logits).
+int stbl_head_screen_mode(const stbl_model *m);
+// After a screened stbl_step / stbl_step_n (no logits, STBL_HEAD_SCREEN=1): its top two logits [n][2], largest first; returns
+// n, or -1 when the last forward was not screened.
+int stbl_top2(const stbl_model *m, float *out);
 // Keep only the first `keep` positions of the last stbl_step_n (undoes the cache writes of the rest).
 int stbl_rollback(stbl_model *m, int keep);
 // Start over at position 0 (the caches are rewritten as positions are fed again).

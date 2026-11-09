@@ -191,6 +191,8 @@ def run(out_path, name, bench, lib_path):
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
     lib.stbl_close.argtypes = [ctypes.c_void_p]
+    if hasattr(lib, "stbl_head_screen_mode"):
+        lib.stbl_head_screen_mode.argtypes = [ctypes.c_void_p]
     if hasattr(lib, "stbl_draft_lazy"):  # STBL_DRAFT_LAZY：引擎内按同一规则逐个决定草稿（stbl_draft_auto）
         lib.stbl_draft_lazy.argtypes = [ctypes.c_void_p]
         lib.stbl_draft_auto.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
@@ -204,10 +206,12 @@ def run(out_path, name, bench, lib_path):
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         return r
 
-    def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
+    def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)；筛选时 logits 只有前两名 [n][2]（topk(2) 照样取）
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
-        buf = torch.empty(len(toks), vocab, dtype=torch.float32)
-        check(lib.stbl_step_n(m, arr, len(toks), ctypes.c_void_p(buf.data_ptr()), nx))
+        buf = torch.empty(len(toks), 2 if screen else vocab, dtype=torch.float32)
+        check(lib.stbl_step_n(m, arr, len(toks), None if screen else ctypes.c_void_p(buf.data_ptr()), nx))
+        if screen and lib.stbl_top2(m, ctypes.c_void_p(buf.data_ptr())) != len(toks):
+            sys.exit("stbl: no top two logits after a screened forward")
         return buf, list(nx)
 
     def misses():
@@ -222,6 +226,9 @@ def run(out_path, name, bench, lib_path):
         sys.exit(f"stbl: {err.value.decode()}")
     vocab = lib.stbl_vocab(m)
     lazy = hasattr(lib, "stbl_draft_lazy") and lib.stbl_draft_lazy(m)
+    screen = hasattr(lib, "stbl_head_screen_mode") and lib.stbl_head_screen_mode(m) == 1  # STBL_HEAD_SCREEN：验证不取全量 logits
+    if screen:
+        lib.stbl_top2.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     print(f"suite: {name} loaded in {time.time() - t0:.0f}s, ctx {ctx}, {len(turns)} turns, cap {cap}", flush=True)
 
     fed, gens, top2, stats, pending = [], [], [], [], []
