@@ -16,6 +16,10 @@
 // that layer's routing weights, the relative error of its approximate sum; int32 routed ids [n][top-k]; uint8 per
 // expert whether it was uncached at guess time; float32 stale-router and these scores + bias [n][experts] each.
 // STBL_SPEC_CHECK=1 runs it on the exact stream after the sum instead and counts layers whose scores equal the router's.
+// STBL_GUESS_LOG=FILE (sim/ssd_sched.py): int32 layers, experts, top-k, then float32 every layer's bias [layers][experts];
+// then per forward and layer il at its routing: int32 il, n, first position, routed ids [n][top-k]; uint8 per expert
+// whether it is uncached in layer il + 1 and in il + 2 (before this layer's prefetches); float32 the stale-router scores
+// of il + 1 and of il + 2 on this layer's FFN input [n][experts] each (zeros past the last layer).
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -337,6 +341,7 @@ struct stbl_model {
     // writes, the guess (sp_rh, pinned) for layer sp_layer with the uncached set and stale scores at guess time
     int spec = 0, sp_layer = -1, sp_nmiss = 0;
     FILE *spec_log = nullptr;
+    FILE *guess_log = nullptr;  // STBL_GUESS_LOG
     float *sp_h = nullptr, *sp_res = nullptr, *sp_sub = nullptr, *sp_sub0 = nullptr, *sp_xn = nullptr;
     float *sp_pre_attn = nullptr, *sp_pre_ffn = nullptr, *sp_post = nullptr, *sp_comb = nullptr, *sp_router = nullptr;
     float *sp_rh = nullptr, *sp_save = nullptr;
@@ -1145,7 +1150,7 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     mark(m, T_ROUTER);
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
-    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = m->prefetch2 > 0 && il + 2 < c.layers;
+    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
     if (ahead) {
         router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
         stbl_sqrt_softplus(m->router2, n * E, m->st);
@@ -1184,7 +1189,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     const int E = c.experts, K = c.topk;
-    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = m->prefetch2 > 0 && il + 2 < c.layers;
+    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
     const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
     float *rh = m->route_h;
     const size_t RS = (size_t)kMaxPos * E;
@@ -1251,6 +1256,19 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         for (size_t i = 0; i < m->pred.size(); i++)
             m->pred_cold[i] = !m->ec.where.count((uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
         m->pred_layer = il + 1;
+    }
+    if (m->guess_log) {  // STBL_GUESS_LOG
+        const int hdr[3] = {il, n, m->pos};
+        fwrite(hdr, 4, 3, m->guess_log);
+        for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->guess_log);
+        std::vector<uint8_t> cold(2 * E, 0);
+        for (int d = 1; d <= 2; d++)
+            for (int e = 0; e < E && il + d < c.layers; e++)
+                cold[(d - 1) * E + e] = !m->ec.where.count((uint64_t)(il + d) << 32 | (uint32_t)e);
+        fwrite(cold.data(), 1, cold.size(), m->guess_log);
+        const std::vector<float> z((size_t)n * E, 0.f);
+        fwrite(ahead ? rh + RS : z.data(), 4, (size_t)n * E, m->guess_log);
+        fwrite(ahead2 ? rh + 2 * RS : z.data(), 4, (size_t)n * E, m->guess_log);
     }
     if (m->dump_routes)
         for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->dump_routes);
@@ -1417,7 +1435,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                              : n == 1 ? m->prefetch : m->pf_verify;
             issue(il + 1, m->pred, cap1);
             if (m->ur && m->pf_bgn > 0) issue(il + 1, m->pred, cap1 + m->pf_bgn, cap1, true);
-            if (ahead2) {
+            if (ahead2 && m->prefetch2 > 0) {
                 const bool thresh2 = learned2 && m->pf_thresh > 0;
                 const std::vector<int> o3 =
                     !m->oracle.empty() ? oracle_set(m, il + 2, n)
@@ -2863,6 +2881,16 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
     if (const char *da = getenv("STBL_DUMP_ATTN"); da && da[0] && !(m->dump_attn = fopen(da, "wb")))
         throw std::runtime_error("cannot open STBL_DUMP_ATTN");
+    if (const char *gl = getenv("STBL_GUESS_LOG"); gl && gl[0]) {
+        if (!(m->guess_log = fopen(gl, "wb"))) throw std::runtime_error("cannot open STBL_GUESS_LOG");
+        const int hdr[3] = {c.layers, c.experts, c.topk};
+        fwrite(hdr, 4, 3, m->guess_log);
+        for (int il = 0; il < c.layers; il++) {
+            std::vector<float> b = m->L[il].bias_h;
+            b.resize(c.experts, 0.f);
+            fwrite(b.data(), 4, c.experts, m->guess_log);
+        }
+    }
     {
         const char *sl = getenv("STBL_SPEC_LOG"), *sk = getenv("STBL_SPEC_CHECK");
         if (sl && sl[0] && !(m->spec_log = fopen(sl, "wb"))) throw std::runtime_error("cannot open STBL_SPEC_LOG");
@@ -3042,6 +3070,7 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump_attn) fclose(m->dump_attn);
     if (m && m->costlog) fclose(m->costlog);
     if (m && m->draft_topk) fclose(m->draft_topk);
+    if (m && m->guess_log) fclose(m->guess_log);
     if (m && m->spec) {
         fprintf(stderr, "stbl: spec guesses %llu, GPU %.3f ms each\n", (unsigned long long)m->sp_runs,
                 m->sp_ms / std::max<uint64_t>(m->sp_runs, 1));
