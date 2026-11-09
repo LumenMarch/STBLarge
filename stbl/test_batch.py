@@ -6,7 +6,7 @@ at a time and keeps going greedily for N more positions, checking the generated 
 logits; pass 2 feeds the same sequence in chunks of 2..8 positions (stbl_step_n); pass 3 feeds chunks
 with garbage positions appended and rolls them back (stbl_rollback). Passes 2 and 3 must reproduce
 pass 1's logits bit for bit. With STBL_HEAD_SCREEN=1, pass 4 feeds chunks without logits (the screened head) and checks
-the greedy tokens and top two logits against pass 1.
+the greedy tokens and top logits against pass 1.
 """
 
 import argparse
@@ -100,7 +100,7 @@ def main():
     print(f"pass 3 (chunks + rolled-back garbage): {len(rows)} of {len(seq)} positions differ {rows[:10]} ({dt:.0f}s)", flush=True)
     if hasattr(lib, "stbl_head_screen_mode"):
         lib.stbl_head_screen_mode.argtypes = [ctypes.c_void_p]
-        lib.stbl_top2.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.stbl_top1.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     if hasattr(lib, "stbl_head_screen_mode") and lib.stbl_head_screen_mode(m) == 1:
         lib.stbl_reset(m)
         bad, p, k, t0 = [], 0, 0, time.time()
@@ -108,13 +108,13 @@ def main():
         while p < len(seq):
             n = min(sizes[k % len(sizes)], len(seq) - p)
             k += 1
-            nx, t2 = (ctypes.c_int * n)(), torch.empty(n, 2, dtype=torch.float32)
+            nx, t1 = (ctypes.c_int * n)(), torch.empty(n, dtype=torch.float32)
             check(lib.stbl_step_n(m, (ctypes.c_int * n)(*seq[p:p + n]), n, None, nx))
-            if lib.stbl_top2(m, ctypes.c_void_p(t2.data_ptr())) != n:
-                sys.exit("pass 4: no top two logits")
-            bad += [p + j for j in range(n) if nx[j] != int(L[p + j].argmax()) or not torch.equal(t2[j], L[p + j].topk(2).values)]
+            if lib.stbl_top1(m, ctypes.c_void_p(t1.data_ptr())) != n:
+                sys.exit("pass 4: no top logits")
+            bad += [p + j for j in range(n) if nx[j] != int(L[p + j].argmax()) or not torch.equal(t1[j], L[p + j].max())]
             p += n
-        print(f"pass 4 (screened head, chunks 1..8): {len(bad)} of {len(seq)} positions differ in token or top two {bad[:10]} "
+        print(f"pass 4 (screened head, chunks 1..8): {len(bad)} of {len(seq)} positions differ in token or top logit {bad[:10]} "
               f"({time.time() - t0:.0f}s)", flush=True)
 
 

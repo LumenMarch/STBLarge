@@ -77,8 +77,8 @@
 // STBL_DRAFT_ALT=1 also finds each draft's runner-up token on the host (stbl_draft_alt; slow, for measuring).
 // STBL_HEAD_SCREEN=1: a forward asked for no logits gets its greedy tokens by certified screening: the FP8 copy of the
 // output head (the draft's, else its own) scores every row, a per-row bound (Cauchy-Schwarz plus the fp32 rounding) keeps
-// the rows that can be among the top two, and only those are computed from the BF16 head in the full head's arithmetic,
-// so the tokens and the top two logits (stbl_top2) are the full head's bit for bit; more than kScreenCap candidates at a
+// the rows that can be the top one, and only those are computed from the BF16 head in the full head's arithmetic, so the
+// tokens and the top logits (stbl_top1) are the full head's bit for bit; more than kScreenCap candidates at a
 // position: the full head. =2 (log only): screens next to the full head and checks them. Candidate counts at close.
 // STBL_DRAFT_LAZY=1: stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
@@ -462,14 +462,14 @@ struct stbl_model {
     uint8_t *ds_head8 = nullptr, *ds_head8_s = nullptr;  // STBL_DS_HEAD8: FP8 copy of the output head for the drafts
     int *ds_ids = nullptr, *ds_pi = nullptr;
     // STBL_HEAD_SCREEN: the FP8 head copy (ds_head8's or its own), per-row bounds, scratch, results [kMaxPos][4]; the
-    // last screened forward's top two logits (top2_n positions, -1: none); candidate counts per position, fallbacks, and
+    // last screened forward's top logits (top1_n positions, -1: none); candidate counts per position, fallbacks, and
     // (=2) positions where screening and the full head disagree
-    int head_screen = 0, top2_n = -1;
+    int head_screen = 0, top1_n = -1;
     uint8_t *head8 = nullptr, *head8_s = nullptr;
     float *hs_c = nullptr;
     void *hs_scr = nullptr;
     int *hs_dev = nullptr;
-    float top2[kMaxPos][2] = {};
+    float top1[kMaxPos] = {};
     std::vector<int> hs_counts;
     uint64_t hs_fallback = 0, hs_bad = 0;
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
@@ -2902,7 +2902,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         CK(cudaStreamSynchronize(m->st));  // also completes the stream (one_hot)
         for (int j = 0; j < n; j++) {
             m->hs_counts.push_back(hs[j][1]);
-            if (hs[j][1] < 2 || hs[j][1] > kScreenCap) full = true;
+            if (hs[j][1] < 1 || hs[j][1] > kScreenCap) full = true;
         }
         if (full) m->hs_fallback++;
         if (m->head_screen == 2) full = true;
@@ -2928,22 +2928,18 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     }
     m->pos += n;
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
-    m->top2_n = screen && m->head_screen == 1 ? n : -1;
+    m->top1_n = screen && m->head_screen == 1 ? n : -1;
     for (int j = 0; j < n; j++) {
         if (!full) {
             next[j] = hs[j][0];
-            memcpy(m->top2[j], &hs[j][2], 8);
+            memcpy(&m->top1[j], &hs[j][2], 4);
             continue;
         }
         const float *row = lg.data() + (size_t)j * c.vocab;
         next[j] = (int)(std::max_element(row, row + c.vocab) - row);
         if (!screen) continue;
-        float t[2] = {-INFINITY, -INFINITY};  // the full head's top two values
-        for (int v = 0; v < c.vocab; v++)
-            if (row[v] > t[0]) t[1] = t[0], t[0] = row[v];
-            else if (row[v] > t[1]) t[1] = row[v];
-        if (m->head_screen == 1) memcpy(m->top2[j], t, 8);
-        else if (hs[j][1] >= 2 && hs[j][1] <= kScreenCap && (hs[j][0] != next[j] || memcmp(t, &hs[j][2], 8))) m->hs_bad++;
+        if (m->head_screen == 1) m->top1[j] = row[next[j]];
+        else if (hs[j][1] >= 1 && hs[j][1] <= kScreenCap && (hs[j][0] != next[j] || memcmp(&row[next[j]], &hs[j][2], 4))) m->hs_bad++;
     }
 }
 
@@ -3458,9 +3454,9 @@ int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
 
 int stbl_head_screen_mode(const stbl_model *m) { return m->head_screen; }
 
-int stbl_top2(const stbl_model *m, float *out) {
-    for (int j = 0; j < m->top2_n; j++) out[2 * j] = m->top2[j][0], out[2 * j + 1] = m->top2[j][1];
-    return m->top2_n;
+int stbl_top1(const stbl_model *m, float *out) {
+    std::copy(m->top1, m->top1 + std::max(m->top1_n, 0), out);
+    return m->top1_n;
 }
 
 int stbl_draft_lazy(const stbl_model *m) { return m->ds && m->draft_lazy; }

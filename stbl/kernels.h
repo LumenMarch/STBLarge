@@ -160,8 +160,8 @@ void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pste
 // Output-head screening: cb[r] bounds |y_r - z_r| / |x| for the BF16 rows w and their FP8 copy q (stbl_quant_fp8_tiles).
 void stbl_head_bound(float *cb, const void *w, const void *q, const void *scale, int rows, int k, cudaStream_t st);
 // From the FP8 scores z [n][rows] (stbl_gemv_fp8w_n on x [n][k]) and cb: out [n][4] = {argmax of W x by stbl_gemv_bf16's
-// values (the lowest row on ties), candidate rows, the top value, the second value (float bits)}, exact, computing only
-// the rows that can be in the top two; a position with more than cap candidates gets only its count.
+// values (the lowest row on ties), candidate rows, the top value (float bits), 0}, exact, computing only the rows that can
+// be the top one; a position with more than cap candidates gets only its count.
 void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n,
                       int cap, void *scratch, cudaStream_t st);
 size_t stbl_head_screen_scratch(int n, int cap);

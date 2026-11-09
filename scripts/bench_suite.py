@@ -206,12 +206,12 @@ def run(out_path, name, bench, lib_path):
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         return r
 
-    def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)；筛选时 logits 只有前两名 [n][2]（topk(2) 照样取）
+    def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)；筛选时 logits 只有第一名 [n][1]
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
-        buf = torch.empty(len(toks), 2 if screen else vocab, dtype=torch.float32)
+        buf = torch.empty(len(toks), 1 if screen else vocab, dtype=torch.float32)
         check(lib.stbl_step_n(m, arr, len(toks), None if screen else ctypes.c_void_p(buf.data_ptr()), nx))
-        if screen and lib.stbl_top2(m, ctypes.c_void_p(buf.data_ptr())) != len(toks):
-            sys.exit("stbl: no top two logits after a screened forward")
+        if screen and lib.stbl_top1(m, ctypes.c_void_p(buf.data_ptr())) != len(toks):
+            sys.exit("stbl: no top logits after a screened forward")
         return buf, list(nx)
 
     def misses():
@@ -228,7 +228,10 @@ def run(out_path, name, bench, lib_path):
     lazy = hasattr(lib, "stbl_draft_lazy") and lib.stbl_draft_lazy(m)
     screen = hasattr(lib, "stbl_head_screen_mode") and lib.stbl_head_screen_mode(m) == 1  # STBL_HEAD_SCREEN：验证不取全量 logits
     if screen:
-        lib.stbl_top2.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.stbl_top1.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    def top(row):  # 每个生成 token 存前两名 logit；筛选时只有第一名（top1）
+        return row.topk(1 if screen else 2).values
     print(f"suite: {name} loaded in {time.time() - t0:.0f}s, ctx {ctx}, {len(turns)} turns, cap {cap}", flush=True)
 
     fed, gens, top2, stats, pending = [], [], [], [], []
@@ -243,7 +246,7 @@ def run(out_path, name, bench, lib_path):
                 buf, nx = step_n(feed[p:p + 8])
         pre_s = time.time() - t0
         fed.append(feed)
-        out, tops = [nx[-1]], [buf[-1].topk(2).values]
+        out, tops = [nx[-1]], [top(buf[-1])]
         m0, passes, t_draft, t_verify, verified = misses(), 0, 0.0, 0.0, 0
         dh0, dm0 = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh0), ctypes.byref(dm0))
@@ -271,7 +274,7 @@ def run(out_path, name, bench, lib_path):
             check(lib.stbl_rollback(m, keep))  # 引擎里只留下已输出 token 之前的位置（最后一个输出 token 尚未喂入）
             passes += 1
             out += g[:keep]
-            tops += [buf[q].topk(2).values for q in range(keep)]
+            tops += [top(buf[q]) for q in range(keep)]
         dec_s = time.time() - t0
         dh, dm = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh), ctypes.byref(dm))
@@ -300,7 +303,7 @@ def run(out_path, name, bench, lib_path):
            "prefill_tok_s": round(sum(map(len, fed)) / pre, 2),
            "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
            "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3)}
-    torch.save({"name": name, "fed_ids": fed, "gen_ids": gens, "top2": top2,
+    torch.save({"name": name, "fed_ids": fed, "gen_ids": gens, "top1" if screen else "top2": top2,
                 "text": [tok.decode(g) for g in gens]}, f"{out_path}/{name}.pt")
     json.dump(res, open(f"{out_path}/{name}.json", "w"), indent=1)
     print(f"suite: {name} decode {res['decode_tok_s']} tok/s over {gen} tokens; prefill {res['prefill_tokens']} tokens "

@@ -1639,40 +1639,37 @@ __global__ void k_norm_ru(float *out, const float *x, int k) {
 }
 
 constexpr float kScreenTiny = 1e-37f;  // covers the underflow of the dot products' roundings
-__device__ inline void top2_merge(float &a, float &b, float a2, float b2) {  // the two largest of two (a >= b) pairs
-    b = fmaxf(fminf(a, a2), fmaxf(b, b2)), a = fmaxf(a, a2);
-}
 
-// Position blockIdx.y: per block the two largest lower bounds z - cb |x| (rounded down) of its rows.
-__global__ void k_screen_lo(float2 *part, const float *z, const float *cb, const float *xn, int rows) {
+// Position blockIdx.y: per block the largest lower bound z - cb |x| (rounded down) of its rows.
+__global__ void k_screen_lo(float *part, const float *z, const float *cb, const float *xn, int rows) {
     const int j = blockIdx.y;
     const float X = xn[j], *zr = z + (size_t)j * rows;
-    float a = -INFINITY, b = -INFINITY;
+    float a = -INFINITY;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x)
-        top2_merge(a, b, __fadd_rd(__fmaf_rd(-cb[r], X, zr[r]), -kScreenTiny), -INFINITY);
-    __shared__ float sa[256], sb[256];
-    sa[threadIdx.x] = a, sb[threadIdx.x] = b;
+        a = fmaxf(a, __fadd_rd(__fmaf_rd(-cb[r], X, zr[r]), -kScreenTiny));
+    a = warp_max(a);
+    __shared__ float sa[8];
+    if ((threadIdx.x & 31) == 0) sa[threadIdx.x / 32] = a;
     __syncthreads();
-    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
-        if (threadIdx.x < o) top2_merge(sa[threadIdx.x], sb[threadIdx.x], sa[threadIdx.x + o], sb[threadIdx.x + o]);
-        __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < 8; i++) a = fmaxf(a, sa[i]);
+        part[(size_t)j * gridDim.x + blockIdx.x] = a;
     }
-    if (threadIdx.x == 0) part[(size_t)j * gridDim.x + blockIdx.x] = make_float2(sa[0], sb[0]);
 }
 
-// The candidates of position blockIdx.y: rows whose upper bound z + cb |x| (rounded up) reaches the second largest lower
-// bound L2. Two rows are worth at least L2, so every other row is below the top two values. cand[j][< cap], count[j].
-__global__ void k_screen_select(int *cand, int *count, const float2 *part, int nparts, const float *z, const float *cb,
+// The candidates of position blockIdx.y: rows whose upper bound z + cb |x| (rounded up) reaches the largest lower bound L.
+// One row is worth at least L, so every other row is below the top value. cand[j][< cap], count[j].
+__global__ void k_screen_select(int *cand, int *count, const float *part, int nparts, const float *z, const float *cb,
                                 const float *xn, int rows, int cap) {
     const int j = blockIdx.y;
-    __shared__ float L2;
+    __shared__ float L;
     if (threadIdx.x == 0) {
-        float a = -INFINITY, b = -INFINITY;
-        for (int p = 0; p < nparts; p++) top2_merge(a, b, part[(size_t)j * nparts + p].x, part[(size_t)j * nparts + p].y);
-        L2 = b;
+        float a = -INFINITY;
+        for (int p = 0; p < nparts; p++) a = fmaxf(a, part[(size_t)j * nparts + p]);
+        L = a;
     }
     __syncthreads();
-    const float X = xn[j], t = L2, *zr = z + (size_t)j * rows;
+    const float X = xn[j], t = L, *zr = z + (size_t)j * rows;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x)
         if (__fadd_ru(__fmaf_ru(cb[r], X, zr[r]), kScreenTiny) >= t) {
             const int i = atomicAdd(count + j, 1);
@@ -1696,33 +1693,21 @@ __global__ void k_screen_rows(float *val, const __nv_bfloat16 *w, const float *x
     }
 }
 
-// Block j: out[j] = {greatest candidate value's row (the lowest on ties), candidate count, that value, the second
-// greatest value (bits)}.
+// Block j: out[j] = {greatest candidate value's row (the lowest on ties), candidate count, that value (bits), 0}.
 __global__ void k_screen_reduce(int *out, const float *val, const int *cand, const int *count, int cap) {
     const int j = blockIdx.x, cnt = count[j] > cap ? 0 : count[j];
-    float v1 = -INFINITY, v2 = -INFINITY;
+    float v1 = -INFINITY;
     int i1 = 0x7fffffff;
-    for (int i = threadIdx.x; i < cnt; i += blockDim.x) {
-        const float v = val[(size_t)j * cap + i];
-        const int r = cand[(size_t)j * cap + i];
-        if (v > v1 || (v == v1 && r < i1)) v2 = v1, v1 = v, i1 = r;
-        else v2 = fmaxf(v2, v);
-    }
-    __shared__ float s1[256], s2[256];
+    for (int i = threadIdx.x; i < cnt; i += blockDim.x) amax_merge(v1, i1, val[(size_t)j * cap + i], cand[(size_t)j * cap + i]);
+    __shared__ float s1[256];
     __shared__ int si[256];
-    s1[threadIdx.x] = v1, s2[threadIdx.x] = v2, si[threadIdx.x] = i1;
+    s1[threadIdx.x] = v1, si[threadIdx.x] = i1;
     __syncthreads();
     for (int o = blockDim.x / 2; o > 0; o >>= 1) {
-        if (threadIdx.x < o) {
-            const int t = threadIdx.x;
-            const float b = fmaxf(fminf(s1[t], s1[t + o]), fmaxf(s2[t], s2[t + o]));
-            amax_merge(s1[t], si[t], s1[t + o], si[t + o]);
-            s2[t] = b;
-        }
+        if (threadIdx.x < o) amax_merge(s1[threadIdx.x], si[threadIdx.x], s1[threadIdx.x + o], si[threadIdx.x + o]);
         __syncthreads();
     }
-    if (threadIdx.x == 0) out[j * 4] = si[0], out[j * 4 + 1] = count[j], out[j * 4 + 2] = __float_as_int(s1[0]),
-                          out[j * 4 + 3] = __float_as_int(s2[0]);
+    if (threadIdx.x == 0) out[j * 4] = si[0], out[j * 4 + 1] = count[j], out[j * 4 + 2] = __float_as_int(s1[0]), out[j * 4 + 3] = 0;
 }
 
 
@@ -2003,11 +1988,11 @@ void stbl_head_bound(float *cb, const void *w, const void *q, const void *scale,
 }
 static constexpr int kScreenParts = 64;
 size_t stbl_head_screen_scratch(int n, int cap) {
-    return (size_t)n * (2 * cap * 4 + kScreenParts * 8 + 8) + 256;
+    return (size_t)n * (2 * cap * 4 + kScreenParts * 4 + 8) + 256;
 }
 void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n,
                       int cap, void *scratch, cudaStream_t st) {
-    float2 *part = (float2 *)scratch;
+    float *part = (float *)scratch;
     float *xn = (float *)(part + (size_t)n * kScreenParts), *val = xn + n;
     int *count = (int *)(val + (size_t)n * cap), *cand = count + n;
     cudaMemsetAsync(count, 0, n * sizeof(int), st);
