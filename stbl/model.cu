@@ -22,15 +22,15 @@
 // of il + 1 and of il + 2 on this layer's FFN input [n][experts] each (zeros past the last layer).
 // With STBL_SPEC_LOG the guess also scores layer il + 2 (its router on the guessed layer il + 1 FFN input), next to
 // layer il + 2's router on layer il's FFN input, with il + 2's uncached set at guess time: records of mode 3.
-// STBL_SPEC_PF=B (STBL_URING): in a layer with missing experts, that guess runs on its own stream beside the missing
-// experts, and once its scores are in (polled while the demand reads land; at the latest after the layer's sum is
-// queued) the next layer's B most likely uncached experts (sim/spec_eval.py's ranking) are prefetched, ahead of the
-// stale-router guesses, which then still follow (STBL_SPEC_STALE=0: only where the guess came too late, and the
-// queued stale-router guesses it does not rank are cancelled when it comes). The demand reads are submitted before
+// STBL_SPEC_PF=B (default 4, 0: off; STBL_URING): in a layer with missing experts, that guess runs on its own stream beside
+// the missing experts, and once its scores are in (polled while the demand reads land; at the latest after the layer's sum
+// is queued) the next layer's B uncached experts ranked first by it (spec_rank) are prefetched, ahead of the stale-router
+// guesses, which then follow only where the guess came too late (STBL_SPEC_STALE=1: always), and the queued
+// stale-router guesses it does not rank are cancelled when it comes. The demand reads are submitted before
 // the guess is queued; its stream has the lowest priority. STBL_SPEC_MIN=K (default 1): only in layers with at
 // least K missing experts. STBL_SPEC_WAIT=MS: only in layers whose reads to wait for (the demand pieces and the rest of
 // the routed prefetches still being read, at 12.3 GB/s) take at least MS, so that the guess fits in the GPU's wait;
-// STBL_SPEC_WAIT=auto: MS starts at 3 and is tuned online so that about 5% of the guesses come after the reads.
+// STBL_SPEC_WAIT=auto (default): MS starts at 3 and is tuned online so that about 5% of the guesses come after the reads.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -384,7 +384,7 @@ struct stbl_model {
     cudaEvent_t sp_t0 = nullptr, sp_t1 = nullptr;
     double sp_ms = 0;
     uint64_t sp_runs = 0, sp_check[2] = {};
-    int spec_pf = 0, spec_stale = 1;  // STBL_SPEC_PF, STBL_SPEC_STALE
+    int spec_pf = 4, spec_stale = 0;  // STBL_SPEC_PF, STBL_SPEC_STALE
     cudaStream_t sp_st = nullptr;
     cudaEvent_t sp_ready = nullptr;
     uint64_t sp_pf[3] = {};  // guesses on time, late, issued reads
@@ -3239,13 +3239,12 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (sl && sl[0] && !(m->spec_log = fopen(sl, "wb"))) throw std::runtime_error("cannot open STBL_SPEC_LOG");
         m->spec = sk && sk[0] && atoi(sk) ? 2 : m->spec_log ? 1 : 0;
         const char *sp = getenv("STBL_SPEC_PF"), *ss = getenv("STBL_SPEC_STALE");
-        m->spec_pf = sp && sp[0] ? std::max(0, atoi(sp)) : 0;
-        if (ss && ss[0]) m->spec_stale = atoi(ss) != 0;
+        m->spec_pf = sp && sp[0] ? std::max(0, atoi(sp)) : 4;
+        m->spec_stale = ss && ss[0] && atoi(ss) != 0;
         if (const char *sm = getenv("STBL_SPEC_MIN"); sm && sm[0]) m->spec_min = std::max(1, atoi(sm));
-        if (const char *sw = getenv("STBL_SPEC_WAIT"); sw && sw[0]) {
-            m->spec_wait_auto = !strcmp(sw, "auto");
-            m->spec_wait = m->spec_wait_auto ? 3.f : (float)atof(sw);
-        }
+        const char *sw = getenv("STBL_SPEC_WAIT");
+        m->spec_wait_auto = !sw || !sw[0] || !strcmp(sw, "auto");
+        m->spec_wait = m->spec_wait_auto ? 3.f : (float)atof(sw);
     }
     if (m->spec || m->spec_pf) {
         int lo, hi;
