@@ -3036,6 +3036,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.cap = std::max(1, std::min(env("STBL_PREFILL_MAX", 16384), ctx));
         p.sub = std::max(8, std::min(env("STBL_PF_SUB", 256), p.cap));
         p.pool_n = env("STBL_PF_POOL", 1024);
+        p.lazy = env("STBL_PF_LAZY", 0);
         p.tr = env("STBL_PF_TR", 2) == 1 ? 1 : 2;
         p.min_n = env("STBL_PF_MIN", 64);
         p.keep = env("STBL_PF_KEEP", 64);

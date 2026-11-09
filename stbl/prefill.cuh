@@ -40,7 +40,7 @@
 #include <type_traits>
 
 struct PfState {
-    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1;
+    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 0;
     int timing = 0;
     int ncap = 0;                  // positions the buffers of this prefill hold (min(prompt, cap))
     int slot0 = -1, nslots = 0;    // the borrowed cache slots holding the device buffers
@@ -500,7 +500,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     }
     // the expert pool: slots borrowed from the cache for the experts this prefill reads
     std::vector<int> pool_free;
-    for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
+    int pool_left = p.lazy ? p.pool_n : 0;  // STBL_PF_LAZY: slots still to take from the cache, one per read that needs it
+    if (!p.lazy)
+        for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
     // STBL_PF_RETAIN: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
     // after the empty ones, and the ones left at the end join the cache (its least recently used end)
     struct Stale {
@@ -509,7 +511,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         double use;  // its decayed use count over the pass (0: read ahead, not routed)
     };
     std::deque<Stale> stale;
-    auto avail = [&] { return pool_free.size() + stale.size(); };
+    auto avail = [&] { return pool_free.size() + stale.size() + (size_t)pool_left; };
     std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<PfReader::Job>>> pooled;  // key -> (slot, read)
     PfReader rd;
     rd.th = std::thread(pf_reader_loop, m, &rd);
@@ -521,6 +523,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (!pool_free.empty()) {
             slot = pool_free.back();
             pool_free.pop_back();
+        } else if (pool_left > 0) {
+            slot = take_slot(m);
+            pool_left--;
         } else {
             slot = stale.front().slot;
             stale.pop_front();
