@@ -14,7 +14,8 @@ experts some position routes (targets with none are skipped, as spec_eval.py). S
 record of the same stall, "t-1 guessed"); L+1: t - 1 and t - 2 routed. Layer 0 is not in the log: sources there drop.
 Rankings (uncached experts by P(some position routes e) = 1 - prod_j (1 - p_j), j over the forward's positions):
   stale, spec   spec_eval.py's (p_j = min(1, 6 softmax(4 s - 8)) over the uncached set); stale-m, spec-m: by the
-                largest margin over positions of the score to that position's 6th score (no fitting)
+                largest margin over positions of the score to that position's 6th score (no fitting); stale-r,
+                spec-r: model.cu interleave_topk's order (best rank among all 384 over positions, uncached kept)
   aff2          naive Bayes from t - ahead routed only, per position (unions in log space: no float saturation); aff2-fwd: one naive Bayes over the forward's
                 union of t - ahead experts (the same score for every position, counted once)
   aff           naive Bayes from all routed sources (sum of evidences); aff+: plus t - 1 guessed (L+2 only)
@@ -142,6 +143,13 @@ def lp_margin(s, cold):
     return lp, s - np.partition(s, -K, axis=1)[:, -K][:, None]
 
 
+def rank_key(s, m):
+    """model.cu interleave_topk order: best rank of e over positions (ranks among all experts), then the margin."""
+    rk = np.empty(s.shape, np.int64)
+    np.put_along_axis(rk, np.argsort(-s, 1, kind="stable"), np.arange(E)[None, :].repeat(s.shape[0], 0), 1)
+    return -rk.min(0) + 0.5 * np.tanh(m.max(0))
+
+
 def log_sig(z):
     return -np.logaddexp(0, -z)
 
@@ -205,7 +213,8 @@ def samples(path, aff, ahead, pool):
             a_rs = fw.get((t - ahead, 1))
             p = {"stale": union(st_lp), "spec": union(sp_lp),
                  "aff2": union_key(prior + ev[0]), "aff": union_key(prior + ev[0] + ev[1]),
-                 "aff+": union_key(prior + ev[0] + ev[1] + ev[2]), "stale-m": st_m.max(0), "spec-m": sp_m.max(0)}
+                 "aff+": union_key(prior + ev[0] + ev[1] + ev[2]), "stale-m": st_m.max(0), "spec-m": sp_m.max(0),
+                 "stale-r": rank_key(r["stale"], st_m), "spec-r": rank_key(r["spec"], sp_m)}
             if a_rs is not None and t - ahead >= 1:
                 bag = np.unique(a_rs["routes"])
                 Wp, b = aff.w(t - ahead, t)
