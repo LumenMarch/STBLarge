@@ -29,7 +29,8 @@
 // queued stale-router guesses it does not rank are cancelled when it comes). The demand reads are submitted before
 // the guess is queued; its stream has the lowest priority. STBL_SPEC_MIN=K (default 1): only in layers with at
 // least K missing experts. STBL_SPEC_WAIT=MS: only in layers whose reads to wait for (the demand pieces and the rest of
-// the routed prefetches still being read, at 12.3 GB/s) take at least MS, so that the guess fits in the GPU's wait.
+// the routed prefetches still being read, at 12.3 GB/s) take at least MS, so that the guess fits in the GPU's wait;
+// STBL_SPEC_WAIT=auto: MS starts at 3 and is tuned online so that about 5% of the guesses come after the reads.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -389,6 +390,7 @@ struct stbl_model {
     uint64_t sp_pf[3] = {};  // guesses on time, late, issued reads
     int spec_min = 1;        // STBL_SPEC_MIN
     float spec_wait = 0.f;   // STBL_SPEC_WAIT
+    bool spec_wait_auto = false;
     // STBL_SPEC_LOG, two layers ahead (by target parity): guess and stale scores (pinned), uncached set, layer
     float *sp_router2 = nullptr, *sp_rh2[2] = {}, *sp_st2h[2] = {};
     std::vector<char> sp2_cold[2];
@@ -1700,8 +1702,12 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         trace_ev(m, 'S', il, (int)std::min<long>(32767, std::chrono::duration_cast<std::chrono::microseconds>(
                                                                std::chrono::steady_clock::now() - q0).count()));
         while (w.left.load()) {
-            if (!sp_done && cudaEventQuery(m->sp_t1) == cudaSuccess) m->sp_pf[0]++, spec_issue(), trace_ev(m, 'G', il, 1);
-            else std::this_thread::yield();
+            if (!sp_done && cudaEventQuery(m->sp_t1) == cudaSuccess) {
+                m->sp_pf[0]++, spec_issue(), trace_ev(m, 'G', il, 1);
+                if (m->spec_wait_auto) m->spec_wait = std::max(0.5f, m->spec_wait - 0.025f);  // on time: a little lower
+            } else {
+                std::this_thread::yield();
+            }
         }
         if (!w.ok) throw std::runtime_error("expert read failed");
     } else if (early) {  // the demand pieces go first, the next layer's prefetches queue behind them
@@ -1727,6 +1733,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (!sp_done) {
             CK(cudaEventSynchronize(m->sp_t1));
             m->sp_pf[1]++, spec_issue(), trace_ev(m, 'G', il, 0);
+            if (m->spec_wait_auto) m->spec_wait = std::min(12.f, m->spec_wait + 0.475f);  // late: higher (about 5% late)
         }
         CK(cudaStreamWaitEvent(m->st, m->sp_t1));
     }
@@ -3235,7 +3242,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->spec_pf = sp && sp[0] ? std::max(0, atoi(sp)) : 0;
         if (ss && ss[0]) m->spec_stale = atoi(ss) != 0;
         if (const char *sm = getenv("STBL_SPEC_MIN"); sm && sm[0]) m->spec_min = std::max(1, atoi(sm));
-        if (const char *sw = getenv("STBL_SPEC_WAIT"); sw && sw[0]) m->spec_wait = (float)atof(sw);
+        if (const char *sw = getenv("STBL_SPEC_WAIT"); sw && sw[0]) {
+            m->spec_wait_auto = !strcmp(sw, "auto");
+            m->spec_wait = m->spec_wait_auto ? 3.f : (float)atof(sw);
+        }
     }
     if (m->spec || m->spec_pf) {
         int lo, hi;
@@ -3421,6 +3431,7 @@ void stbl_close(stbl_model *m) {
     if (m && m->costlog) fclose(m->costlog);
     if (m && m->draft_topk) fclose(m->draft_topk);
     if (m && m->guess_log) fclose(m->guess_log);
+    if (m && m->spec_pf && m->spec_wait > 0) fprintf(stderr, "stbl: spec wait threshold %.2f ms\n", m->spec_wait);
     if (m && m->spec_pf)
         fprintf(stderr, "stbl: spec prefetch: guesses on time %llu, late %llu, reads issued %llu; at their layer: routed and "
                 "landed %llu, routed not landed %llu, unrouted read %llu, unrouted cancelled %llu; stale cancelled %llu\n",
