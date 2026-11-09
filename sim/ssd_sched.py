@@ -9,6 +9,11 @@ Each read of an expert landing while the GPU is not waiting adds CONTEND ms to i
 repacking). The SSD serves the pieces in flight in processor sharing at BW; as in the engine, demand pieces go first
 (up to DEPTH in flight) and prefetch pieces start only while no demand piece is queued or in flight (up to PF_MAX).
 Layer 0 has no record and is taken as a layer without reads. The uncached set does not follow the simulated policy.
+
+Round 2: ssd_sched.py --guess NAME.guess [...] [--policies2 base,p2bg3,defer,...] takes an STBL_GUESS_LOG with the
+STBL_TRACE and run.py log of the same run (NAME.trace, NAME.log): the next layer's and the layer after next's stale-router
+scores, the timeline constants calibrated on that trace, landing cost per piece fitted as in land_cost.py, three read
+classes (demand, prefetch, background), online hit rates for the threshold policies, and deferred landing (POL2).
 """
 import argparse
 import heapq
