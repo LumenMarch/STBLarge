@@ -48,6 +48,12 @@
 // prefetch piece (default 2048), so that fewer bytes of prefetch are in flight ahead of a demand read. STBL_PF_REFINE=1
 // (with STBL_PREFETCH2): at a layer's routing, the next layer's prefetches from a layer earlier that are not in its new
 // guess are cancelled (not started) or, with STBL_PF_ABANDON, abandoned (partly read).
+// STBL_PF2_BG=1 (with STBL_URING and STBL_PREFETCH2): the layer-after-next prefetches go to the background class (started
+// only while no demand or prefetch piece is queued or busy); one the next layer's guess also takes moves to the prefetch
+// queue, and one still being read when its layer routes it moves to the front of that queue.
+// STBL_PF_PROB=T / STBL_PF2_PROB=T2: the next layer's (layer after next's) prefetches read instead the uncached experts in some
+// position's top 16 whose hit rate reaches T (T2), most likely first, without caps; the hit rate is counted online over the
+// run by guess source, best rank over the positions and position count (1, 2, 3, 4+), with 1 / (1 + rank) until 32 samples.
 // STBL_COSTLOG=FILE: after each draft, every layer's router on the draft positions' streams (each layer's
 // FFN norm) gives each position's expected uncached experts, sum over layers and experts of uncached(e) *
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
@@ -366,6 +372,12 @@ struct stbl_model {
     uint64_t pf_piece = 0;          // STBL_PF_PIECE: FP4 code bytes per prefetch piece (0: kPiece)
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
     uint64_t pf_abandoned = 0;
+    int pf2_bg = 0;                  // STBL_PF2_BG
+    uint64_t pf_promoted = 0;
+    float pf_prob = 0.f, pf2_prob = 0.f;  // STBL_PF_PROB / STBL_PF2_PROB
+    uint32_t hr[2][16][4][2] = {};   // hit counts of uncached guesses: source (next layer, after next), best rank, positions: routed, all
+    std::vector<std::vector<std::pair<int, int>>> hr_cand[2];  // per target layer: its uncached guesses (expert, best rank)
+    std::vector<int> hr_n[2];        // and the positions of that forward
     std::mutex pf_mu;
     std::condition_variable pf_cv;
     bool pf_stop = false;
@@ -934,6 +946,23 @@ void uring_open(stbl_model *m, int depth, int pf_max) {
     m->ur->th = std::thread(uring_loop, m);
 }
 
+// STBL_PF2_BG: a background prefetch's queued pieces move to the prefetch queue, at its front when its layer is waiting
+// for it (pf_mu held).
+void pf_promote(stbl_model *m, const std::shared_ptr<PfJob> &jb, bool front) {
+    std::vector<std::pair<std::shared_ptr<PfJob>, int>> mv;
+    for (auto it = m->pf_bg.begin(); it != m->pf_bg.end();) {
+        if (it->first == jb) {
+            mv.push_back(*it);
+            it = m->pf_bg.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    jb->bg = false;
+    m->pf_promoted++;
+    m->pf_queue.insert(front ? m->pf_queue.begin() : m->pf_queue.end(), mv.begin(), mv.end());
+}
+
 // A slot to fill: never used, freed by a cancelled prefetch, or the least recently used one that no
 // prefetch is still reading into.
 int take_slot(stbl_model *m) {
@@ -1022,6 +1051,13 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         }
         m->pf[2]++;
         trace_ev(m, 'I', layer, e);
+        if (jb->bg) {
+            {
+                std::lock_guard<std::mutex> lk(m->pf_mu);
+                pf_promote(m, jb, true);
+            }
+            if (m->ur) m->ur->cv.notify_all();
+        }
         *job = jb;
         return 2;
     }
@@ -1130,6 +1166,45 @@ std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<
     for (int r = 0; r < k; r++)
         for (int j = 0; j < n; j++)
             if (std::find(out.begin(), out.end(), g[j][r]) == out.end()) out.push_back(g[j][r]);
+    return out;
+}
+
+// STBL_PF_PROB: the experts of layer t not cached (or only being prefetched) among some position's top kRankMax of s
+// (+ bias), with their best rank.
+constexpr int kRankMax = 16;
+std::vector<std::pair<int, int>> best_ranks(const stbl_model *m, int t, const std::vector<float> &s, int n) {
+    const int E = m->c.experts;
+    std::vector<int> best(E, kRankMax);
+    for (int j = 0; j < n; j++) {
+        const std::vector<int> o = top_k(s.data() + (size_t)j * E, m->L[t].bias_h, E, kRankMax);
+        for (int r = 0; r < kRankMax; r++) best[o[r]] = std::min(best[o[r]], r);
+    }
+    std::vector<std::pair<int, int>> out;
+    for (int e = 0; e < E; e++) {
+        const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
+        if (best[e] < kRankMax && (!m->ec.where.count(key) || m->pf_jobs.count(key))) out.push_back({e, best[e]});
+    }
+    return out;
+}
+
+// The online hit rate of a guess of source src (0: next layer, 1: layer after next) at best rank r with n positions.
+float hit_rate(const stbl_model *m, int src, int r, int n) {
+    const uint32_t *h = m->hr[src][r][std::min(n, 4) - 1];
+    return h[1] >= 32 ? (float)h[0] / (float)h[1] : 1.f / (1 + r);
+}
+
+// STBL_PF_PROB / STBL_PF2_PROB: the guesses for layer t whose hit rate reaches T, most likely first (kept for the counts).
+std::vector<int> prob_guess(stbl_model *m, int src, int t, const std::vector<float> &s, int n, float T) {
+    m->hr_cand[src][t] = best_ranks(m, t, s, n);
+    m->hr_n[src][t] = n;
+    std::vector<std::pair<float, int>> g;
+    for (auto [e, r] : m->hr_cand[src][t]) {
+        const float p = hit_rate(m, src, r, n);
+        if (p >= T) g.push_back({-p, e});
+    }
+    std::sort(g.begin(), g.end());
+    std::vector<int> out;
+    for (auto &x : g) out.push_back(x.second);
     return out;
 }
 
@@ -1246,10 +1321,20 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)order[0][i]))
                 m->la[2]++, m->la[3] += std::find(m->pred.begin(), m->pred.end(), order[0][i]) != m->pred.end();
     }
+    for (int src = 0; src < 2; src++) {  // STBL_PF_PROB / STBL_PF2_PROB: this layer's guesses' hits
+        if ((int)m->hr_cand[src].size() <= il) continue;
+        const int nb = std::min(m->hr_n[src][il], 4) - 1;
+        for (auto [e, r] : m->hr_cand[src][il]) {
+            m->hr[src][r][nb][0] += routed(e);
+            m->hr[src][r][nb][1]++;
+        }
+        m->hr_cand[src][il].clear();
+    }
     if (ahead) {  // the guesses of every position, interleaved by rank
         std::vector<float> s2(rh + RS, rh + RS + (size_t)n * E);
         if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
         m->pred = learned1 && m->pf_thresh > 0 ? likely(m, il + 1, s2, n, E, K, m->pf_thresh)
+                  : m->pf_prob > 0             ? prob_guess(m, 0, il + 1, s2, n, m->pf_prob)
                                                : interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
         if (!m->oracle.empty()) m->pred = oracle_set(m, il + 1, n);
         m->pred_cold.assign(m->pred.size(), 0);
@@ -1297,7 +1382,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         std::vector<int> keep;
         const bool refine = m->pf_refine && ahead && m->pred_layer == il + 1;
         if (refine) {
-            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || !m->oracle.empty() || (n > 1 && m->pf_verify <= 0);
+            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0 || !m->oracle.empty() || (n > 1 && m->pf_verify <= 0);
             const int cap1 = all ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify;
             keep.assign(m->pred.begin(), m->pred.begin() + std::min<int>(cap1, (int)m->pred.size()));
         }
@@ -1413,7 +1498,10 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
         for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
-            if (m->ec.where.count(key)) continue;
+            if (m->ec.where.count(key)) {  // STBL_PF2_BG: a background prefetch this guess also takes becomes a prefetch
+                if (auto jt = m->pf_jobs.find(key); !bg && jt != m->pf_jobs.end() && jt->second->bg) pf_promote(m, jt->second, false);
+                continue;
+            }
             auto jb = std::make_shared<PfJob>();
             jb->layer = layer, jb->e = guess[i], jb->bg = bg;
             const int slot = take_slot(m);
@@ -1430,18 +1518,20 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     auto prefetch_next = [&] {
         if (m->prefetch > 0 && m->pred_layer == il + 1) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
-            const bool thresh1 = m->pr[1].rank > 0 && m->pf_thresh > 0;
+            const bool thresh1 = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0;
             const int cap1 = thresh1 || !m->oracle.empty() || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size()
                              : n == 1 ? m->prefetch : m->pf_verify;
             issue(il + 1, m->pred, cap1);
             if (m->ur && m->pf_bgn > 0) issue(il + 1, m->pred, cap1 + m->pf_bgn, cap1, true);
             if (ahead2 && m->prefetch2 > 0) {
-                const bool thresh2 = learned2 && m->pf_thresh > 0;
+                const bool thresh2 = (learned2 && m->pf_thresh > 0) || m->pf2_prob > 0;
                 const std::vector<int> o3 =
                     !m->oracle.empty() ? oracle_set(m, il + 2, n)
-                    : thresh2 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
+                    : learned2 && m->pf_thresh > 0 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
+                    : m->pf2_prob > 0 ? prob_guess(m, 1, il + 2, s3, n, m->pf2_prob)
                               : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
-                issue(il + 2, o3, thresh2 || !m->oracle.empty() || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
+                issue(il + 2, o3, thresh2 || !m->oracle.empty() || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify, 0,
+                      m->ur && m->pf2_bg);
             }
             m->pf_cv.notify_all();
             if (m->ur) m->ur->cv.notify_all();
@@ -2816,6 +2906,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
     if (const char *v = getenv("STBL_PF_ABANDON"); v && v[0]) m->pf_abandon = atoi(v);
     if (const char *v = getenv("STBL_PF_REFINE"); v && v[0]) m->pf_refine = atoi(v);
+    if (const char *v = getenv("STBL_PF2_BG"); v && v[0]) m->pf2_bg = atoi(v);
+    if (const char *v = getenv("STBL_PF_PROB"); v && v[0]) m->pf_prob = (float)atof(v);
+    if (const char *v = getenv("STBL_PF2_PROB"); v && v[0]) m->pf2_prob = (float)atof(v);
+    for (int src = 0; src < 2; src++) m->hr_cand[src].assign(c.layers, {}), m->hr_n[src].assign(c.layers, 1);
     if (const char *v = getenv("STBL_PF_PIECE"); v && v[0])
         m->pf_piece = std::max<uint64_t>(64, std::min<uint64_t>(kPiece >> 10, (uint64_t)atoi(v))) << 10;
     const char *pth = getenv("STBL_PF_THRESH");
@@ -3080,8 +3174,17 @@ void stbl_close(stbl_model *m) {
         if (m->spec_log) fclose(m->spec_log);
     }
     if (m && (m->pf_abandon || m->pf_refine))
-        fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu\n", (unsigned long long)m->pf_abandoned,
-                (unsigned long long)m->pf_refined);
+        fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted from background %llu\n",
+                (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promoted);
+    if (m && (m->pf_prob > 0 || m->pf2_prob > 0))
+        for (int src = 0; src < 2; src++) {
+            fprintf(stderr, "stbl: prefetch hit rate %s (rank: 1 / 2 / 3 / 4+ positions):", src ? "after next" : "next layer");
+            for (int r = 0; r < 8; r++) {
+                fprintf(stderr, " r%d", r);
+                for (int b = 0; b < 4; b++) fprintf(stderr, "%s%.0f%%", b ? "/" : " ", 100.0 * hit_rate(m, src, r, b + 1));
+            }
+            fprintf(stderr, "\n");
+        }
     if (m && m->trace) {
         if (FILE *f = fopen(m->trace_path.c_str(), "w")) {
             std::lock_guard<std::mutex> lk(m->tr_mu);
