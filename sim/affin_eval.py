@@ -377,7 +377,7 @@ def main():
     names = sorted({d["name"] for d in data})
     groups = ["all", "stall", "nostall"] + names
     res = defaultdict(lambda: defaultdict(lambda: [[0, 0] for _ in BUDGETS]))
-    want_n, cal = defaultdict(int), defaultdict(list)
+    want_n, cal = defaultdict(int), defaultdict(lambda: defaultdict(list))
     pool_hit = 0
 
     def score(k, d, top, p_top):
@@ -387,7 +387,8 @@ def main():
             for g in gs:
                 res[k][g][i][0] += int(hit[:B].sum())
                 res[k][g][i][1] += B
-        cal[k] += list(zip(p_top[:4].tolist(), hit[:4].tolist()))
+        for g in ("all", "stall" if d["stall"] else "nostall"):
+            cal[g][k] += list(zip(p_top[:4].tolist(), hit[:4].tolist()))
 
     for d in data:
         for g in ("all", "stall" if d["stall"] else "nostall", d["name"]):
@@ -417,7 +418,8 @@ def main():
         print(f"fit-all weights (held out {held}, raw feature units): " + "  ".join(
             f"{f} {x:+.3f}" for f, x in zip(FEATS, w)) + f"  bias {b:+.3f}")
     report(f"{tag} uncached reads per layer (budget B): precision / coverage", res, want_n, groups)
-    reliability(tag, {k: v for k, v in cal.items() if not np.isnan(v[0][0])})
+    for g in ("all", "stall"):
+        reliability(f"{tag} [{g}]", {k: v for k, v in cal[g].items() if not np.isnan(v[0][0])})
     print(f"== CPU cost of aff + linear fusion ({tag})")
     cpu_cost(aff, a.ahead, next(iter(coefs.values())))
 
