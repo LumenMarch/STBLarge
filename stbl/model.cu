@@ -61,7 +61,8 @@
 // STBL_PF_DEFER=N (STBL_URING): N more pinned stages; a prefetch piece read before its layer routes it stays in its stage
 // instead of landing in the slot at once (the copy's memory traffic slows the GPU), and is copied when its layer routes
 // it, while the GPU waits for reads, or when fewer than STBL_URING_DEPTH stages are free; never when its job is abandoned
-// (trace C: a staged piece's copy queued, U: a staged piece dropped).
+// (trace C: a staged piece's copy queued, U: a staged piece dropped). STBL_PF_DEFER_FROM=R: only the guesses from place R on
+// of a layer's prefetch list (by rank, the positions interleaved) are staged; the likelier first R land at once.
 // STBL_PF2_BG=1 (with STBL_URING and STBL_PREFETCH2): the layer-after-next prefetches go to the background class (started
 // only while no demand or prefetch piece is queued or busy); one the next layer's guess also takes moves to the prefetch
 // queue, and one still being read when its layer routes it moves to the front of that queue.
@@ -408,6 +409,7 @@ struct stbl_model {
     uint64_t pf_abandoned = 0;
     int pf2_bg = 0;                  // STBL_PF2_BG
     int pf_defer = 0;                // STBL_PF_DEFER
+    int pf_defer_from = 0;           // STBL_PF_DEFER_FROM
     std::atomic<int> gpu_wait{0};    // STBL_PF_DEFER: the host waits for reads; the GPU is idle once idle_ev has passed
     cudaEvent_t idle_ev = nullptr;
     uint64_t pf_staged = 0, pf_unused = 0, pf_idle_copied = 0;  // staged pieces, dropped unused, copied while the GPU waited
@@ -1612,6 +1614,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
             auto jb = std::make_shared<PfJob>();
             jb->layer = layer, jb->e = guess[i], jb->bg = bg;
+            jb->urgent = i < m->pf_defer_from;  // STBL_PF_DEFER_FROM: the likeliest land at once
             const int slot = take_slot(m);
             jb->slot = slot;
             expert_pieces(m, layer, jb->e, m->ec.mem + (uint64_t)slot * m->ec.slot_bytes, jb->ps, m->pf_piece ? m->pf_piece : kPiece);
@@ -3165,6 +3168,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const int depth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
         if (const char *v = getenv("STBL_PF_DEFER"); v && v[0]) m->pf_defer = std::max(0, std::min(atoi(v), 512));
         if (m->pf_defer) CK(cudaEventCreateWithFlags(&m->idle_ev, cudaEventDisableTiming));
+        if (const char *v = getenv("STBL_PF_DEFER_FROM"); v && v[0]) m->pf_defer_from = std::max(0, atoi(v));
         uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8), m->pf_defer);
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
