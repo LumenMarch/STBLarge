@@ -1223,8 +1223,10 @@ void learned_scores(stbl_model *m, const Predictor &p, int t, int n, std::vector
             s[(size_t)j * E + e] = p.alpha[t] * (s[(size_t)j * E + e] + bias[e]) + d[(size_t)j * E + e];
 }
 
-// Experts whose probability of being routed by any of the n positions reaches T, most likely first:
-// p_j(e) = min(1, topk * softmax(z_j)(e)), p(e) = 1 - prod_j (1 - p_j(e)), z the learned scores (bias in).
+// Uncached experts whose probability of being routed by any of the n positions reaches T, most likely first:
+// p_j(e) = min(1, topk * softmax(z_j)(e)) with the softmax over all experts (so p follows each position's rank among all of
+// them; over the uncached ones only, a position whose top-k are all cached would give its next ones p = 1),
+// p(e) = 1 - prod_j (1 - p_j(e)), z the learned scores (bias in).
 std::vector<int> likely(const stbl_model *m, int t, const std::vector<float> &z, int n, int E, int topk, float T) {
     std::vector<char> cold(E);
     for (int e = 0; e < E; e++) cold[e] = !m->ec.where.count((uint64_t)t << 32 | (uint32_t)e);
@@ -1232,11 +1234,9 @@ std::vector<int> likely(const stbl_model *m, int t, const std::vector<float> &z,
     for (int j = 0; j < n; j++) {
         const float *r = z.data() + (size_t)j * E;
         float mx = -INFINITY;
-        for (int e = 0; e < E; e++)
-            if (cold[e]) mx = std::max(mx, r[e]);
+        for (int e = 0; e < E; e++) mx = std::max(mx, r[e]);
         double sum = 0;
-        for (int e = 0; e < E; e++)
-            if (cold[e]) sum += exp((double)r[e] - mx);
+        for (int e = 0; e < E; e++) sum += exp((double)r[e] - mx);
         for (int e = 0; e < E; e++)
             if (cold[e]) miss[e] *= 1.0 - std::min(1.0, topk * exp((double)r[e] - mx) / sum);
     }
@@ -2202,31 +2202,18 @@ void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
     m->st = main;
 }
 
-// Layer t's uncached (or still being prefetched) experts by the probability that some position routes them under the guess (sp_rh + bias), most
-// likely first (as sim/spec_eval.py: softmax of 4 s - 8 over the uncached, p_j = min(1, top-k softmax)).
+// Layer t's uncached (or still being prefetched) experts among the positions' top kRankMax under the guess (sp_rh + bias),
+// in each position's rank among all experts, interleaved by rank (interleave_topk; a softmax over the uncached ones only
+// would put a position's 7th or 8th expert first whenever its top-k are all cached).
 std::vector<int> spec_rank(const stbl_model *m, int t, int n) {
-    const int E = m->c.experts, K = m->c.topk;
-    std::vector<char> cold(E);
-    for (int e = 0; e < E; e++) {
+    const int E = m->c.experts;
+    const std::vector<float> s(m->sp_rh, m->sp_rh + (size_t)n * E);
+    std::vector<int> out;
+    for (int e : interleave_topk(s, m->L[t].bias_h, n, E, std::min(E, kRankMax))) {
         const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
         auto jb = m->pf_jobs.find(key);
-        cold[e] = !m->ec.where.count(key) || (jb != m->pf_jobs.end() && jb->second->state.load() < 2);
+        if (!m->ec.where.count(key) || (jb != m->pf_jobs.end() && jb->second->state.load() < 2)) out.push_back(e);
     }
-    std::vector<double> stay(E, 1.0);
-    for (int j = 0; j < n; j++) {
-        const float *r = m->sp_rh + (size_t)j * E;
-        double mx = -INFINITY, sum = 0;
-        for (int e = 0; e < E; e++)
-            if (cold[e]) mx = std::max(mx, 4.0 * (r[e] + m->L[t].bias_h[e]));
-        for (int e = 0; e < E; e++)
-            if (cold[e]) sum += exp(4.0 * (r[e] + m->L[t].bias_h[e]) - mx);
-        for (int e = 0; e < E; e++)
-            if (cold[e]) stay[e] *= 1.0 - std::min(1.0, K * exp(4.0 * (r[e] + m->L[t].bias_h[e]) - mx) / sum);
-    }
-    std::vector<int> out;
-    for (int e = 0; e < E; e++)
-        if (cold[e]) out.push_back(e);
-    std::stable_sort(out.begin(), out.end(), [&](int a, int b) { return stay[a] < stay[b]; });
     return out;
 }
 
