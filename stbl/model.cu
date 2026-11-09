@@ -16,6 +16,21 @@
 // that layer's routing weights, the relative error of its approximate sum; int32 routed ids [n][top-k]; uint8 per
 // expert whether it was uncached at guess time; float32 stale-router and these scores + bias [n][experts] each.
 // STBL_SPEC_CHECK=1 runs it on the exact stream after the sum instead and counts layers whose scores equal the router's.
+// STBL_GUESS_LOG=FILE (sim/ssd_sched.py): int32 layers, experts, top-k, then float32 every layer's bias [layers][experts];
+// then per forward and layer il at its routing: int32 il, n, first position, routed ids [n][top-k]; uint8 per expert
+// whether it is uncached in layer il + 1 and in il + 2 (before this layer's prefetches); float32 the stale-router scores
+// of il + 1 and of il + 2 on this layer's FFN input [n][experts] each (zeros past the last layer).
+// With STBL_SPEC_LOG the guess also scores layer il + 2 (its router on the guessed layer il + 1 FFN input), next to
+// layer il + 2's router on layer il's FFN input, with il + 2's uncached set at guess time: records of mode 3.
+// STBL_SPEC_PF=B (default 4, 0: off; STBL_URING): in a layer with missing experts, that guess runs on its own stream beside
+// the missing experts, and once its scores are in (polled while the demand reads land; at the latest after the layer's sum
+// is queued) the next layer's B uncached experts ranked first by it (spec_rank) are prefetched, ahead of the stale-router
+// guesses, which then follow only where the guess came too late (STBL_SPEC_STALE=1: always), and the queued
+// stale-router guesses it does not rank are cancelled when it comes. The demand reads are submitted before
+// the guess is queued; its stream has the lowest priority. STBL_SPEC_MIN=K (default 1): only in layers with at
+// least K missing experts. STBL_SPEC_WAIT=MS: only in layers whose reads to wait for (the demand pieces and the rest of
+// the routed prefetches still being read, at 12.3 GB/s) take at least MS, so that the guess fits in the GPU's wait;
+// STBL_SPEC_WAIT=auto (default): MS starts at 3 and is tuned online so that about 5% of the guesses come after the reads.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -44,6 +59,17 @@
 // prefetch piece (default 2048), so that fewer bytes of prefetch are in flight ahead of a demand read. STBL_PF_REFINE=1
 // (with STBL_PREFETCH2): at a layer's routing, the next layer's prefetches from a layer earlier that are not in its new
 // guess are cancelled (not started) or, with STBL_PF_ABANDON, abandoned (partly read).
+// STBL_PF_DEFER=N (STBL_URING): N more pinned stages; a prefetch piece read before its layer routes it stays in its stage
+// instead of landing in the slot at once (the copy's memory traffic slows the GPU), and is copied when its layer routes
+// it, while the GPU waits for reads, or when fewer than STBL_URING_DEPTH stages are free; never when its job is abandoned
+// (trace C: a staged piece's copy queued, U: a staged piece dropped). STBL_PF_DEFER_FROM=R: only the guesses from place R on
+// of a layer's prefetch list (by rank, the positions interleaved) are staged; the likelier first R land at once.
+// STBL_PF2_BG=1 (with STBL_URING and STBL_PREFETCH2): the layer-after-next prefetches go to the background class (started
+// only while no demand or prefetch piece is queued or busy); one the next layer's guess also takes moves to the prefetch
+// queue, and one still being read when its layer routes it moves to the front of that queue.
+// STBL_PF_PROB=T / STBL_PF2_PROB=T2: the next layer's (layer after next's) prefetches read instead the uncached experts in some
+// position's top 16 whose hit rate reaches T (T2), most likely first, without caps; the hit rate is counted online over the
+// run by guess source, best rank over the positions and position count (1, 2, 3, 4+), with 1 / (1 + rank) until 32 samples.
 // STBL_COSTLOG=FILE: after each draft, every layer's router on the draft positions' streams (each layer's
 // FFN norm) gives each position's expected uncached experts, sum over layers and experts of uncached(e) *
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
@@ -54,10 +80,12 @@
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
 // expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
-// landed, W GPU starts waiting for the layer's reads, X the reads are in; draft head: d start, h blocks and
-// output head done (logits on the host), e drafts done. With STBL_URING, per expert piece (layer, expert): D / Q / G a
-// demand / prefetch / background piece's reads submitted, Y / Z / z its codes and scales read (sim/ssd_idle.py).
-// V an expert evicted from the cache, K a partly read prefetch abandoned (STBL_PF_ABANDON).
+// landed, W GPU starts waiting for the layer's reads, X the reads are in; STBL_SPEC_PF: S the stall-time guess
+// queued (expert = microseconds the host took to queue it), G its prefetches issued (expert 1 before X, 0 after);
+// draft head: d start, h blocks and output head done (logits on the host), e drafts done. With STBL_URING, per
+// expert piece (layer, expert): D / Q / B a demand / prefetch / background piece's reads submitted, Y / Z / b its
+// codes and scales read (sim/ssd_idle.py). V an expert evicted from the cache, K a partly read prefetch abandoned
+// (STBL_PF_ABANDON).
 // The draft head's routed experts share the expert cache (keys: layer c.layers + block), read when a draft routes them
 // and not cached; STBL_DRAFT_RESIDENT=1 keeps all 3 x 128 of them resident instead (7.2 GB less for the cache).
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
@@ -183,6 +211,8 @@ struct PfJob {
     std::atomic<int> done{0};   // pieces landed
     bool bg = false;            // STBL_PF_BG: background class
     int inflight = 0, slot = -1;  // STBL_PF_ABANDON (under pf_mu): pieces being read or copied; the cache slot
+    bool spec = false;          // STBL_SPEC_PF: issued from the stall-time guess
+    std::atomic<bool> urgent{false};  // STBL_PF_DEFER: its layer routed it, so its pieces land at once
 };
 
 // STBL_URING: a piece to read, for a read_pieces call (left / ok) or a prefetch job.
@@ -192,6 +222,7 @@ struct UrReq {
     std::atomic<bool> *ok = nullptr;
     std::shared_ptr<PfJob> job;
     bool bg = false;
+    bool counted = true;  // in pf_busy / bg_busy (not once staged)
 };
 
 // STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying); a piece is
@@ -220,6 +251,8 @@ struct Uring {
     int demand_busy = 0;  // demand pieces reading or copying
     int pf_busy = 0, pf_max = 0;  // prefetch pieces reading or copying (reader thread only), and the cap
     int bg_busy = 0, bg_max = 2, with_demand = 0;  // background pieces busy and cap; prefetch pieces allowed beside demand
+    int depth = 0;           // stages reading at most (STBL_PF_DEFER: the rest hold staged pieces, state 3)
+    std::deque<int> staged;  // STBL_PF_DEFER: stages holding a read prefetch piece not yet copied, oldest first
     bool stop = false;
     std::thread th;
 };
@@ -337,6 +370,7 @@ struct stbl_model {
     // writes, the guess (sp_rh, pinned) for layer sp_layer with the uncached set and stale scores at guess time
     int spec = 0, sp_layer = -1, sp_nmiss = 0;
     FILE *spec_log = nullptr;
+    FILE *guess_log = nullptr;  // STBL_GUESS_LOG
     float *sp_h = nullptr, *sp_res = nullptr, *sp_sub = nullptr, *sp_sub0 = nullptr, *sp_xn = nullptr;
     float *sp_pre_attn = nullptr, *sp_pre_ffn = nullptr, *sp_post = nullptr, *sp_comb = nullptr, *sp_router = nullptr;
     float *sp_rh = nullptr, *sp_save = nullptr;
@@ -350,6 +384,20 @@ struct stbl_model {
     cudaEvent_t sp_t0 = nullptr, sp_t1 = nullptr;
     double sp_ms = 0;
     uint64_t sp_runs = 0, sp_check[2] = {};
+    int spec_pf = 4, spec_stale = 0;  // STBL_SPEC_PF, STBL_SPEC_STALE
+    cudaStream_t sp_st = nullptr;
+    cudaEvent_t sp_ready = nullptr;
+    uint64_t sp_pf[3] = {};  // guesses on time, late, issued reads
+    int spec_min = 1;        // STBL_SPEC_MIN
+    float spec_wait = 0.f;   // STBL_SPEC_WAIT
+    bool spec_wait_auto = false;
+    // STBL_SPEC_LOG, two layers ahead (by target parity): guess and stale scores (pinned), uncached set, layer
+    float *sp_router2 = nullptr, *sp_rh2[2] = {}, *sp_st2h[2] = {};
+    std::vector<char> sp2_cold[2];
+    int sp2_layer[2] = {-1, -1}, sp2_nmiss[2] = {};
+    float sp2_wfrac[2] = {};
+    uint64_t sp_use[5] = {};  // guessed reads at their layer: routed and landed, routed not landed, unrouted read,
+                              // unrouted cancelled; stale-router reads cancelled by the guess
     std::vector<int> free_slots;
     std::unordered_map<uint64_t, std::shared_ptr<PfJob>> pf_jobs;
     std::deque<std::pair<std::shared_ptr<PfJob>, int>> pf_queue;  // (job, piece), best guesses first
@@ -361,6 +409,17 @@ struct stbl_model {
     uint64_t pf_piece = 0;          // STBL_PF_PIECE: FP4 code bytes per prefetch piece (0: kPiece)
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
     uint64_t pf_abandoned = 0;
+    int pf2_bg = 0;                  // STBL_PF2_BG
+    int pf_defer = 0;                // STBL_PF_DEFER
+    int pf_defer_from = 0;           // STBL_PF_DEFER_FROM
+    std::atomic<int> gpu_wait{0};    // STBL_PF_DEFER: the host waits for reads; the GPU is idle once idle_ev has passed
+    cudaEvent_t idle_ev = nullptr;
+    uint64_t pf_staged = 0, pf_unused = 0, pf_idle_copied = 0;  // staged pieces, dropped unused, copied while the GPU waited
+    uint64_t pf_promoted = 0;
+    float pf_prob = 0.f, pf2_prob = 0.f;  // STBL_PF_PROB / STBL_PF2_PROB
+    uint32_t hr[2][16][4][2] = {};   // hit counts of uncached guesses: source (next layer, after next), best rank, positions: routed, all
+    std::vector<std::vector<std::pair<int, int>>> hr_cand[2];  // per target layer: its uncached guesses (expert, best rank)
+    std::vector<int> hr_n[2];        // and the positions of that forward
     std::mutex pf_mu;
     std::condition_variable pf_cv;
     bool pf_stop = false;
@@ -802,7 +861,7 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
         }
         rq.left->fetch_sub(1);
     } else {
-        (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
+        if (rq.counted) (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
         if (m->pf_abandon) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
             if (--rq.job->inflight == 0 && rq.job->state.load() == 6) m->pf_free.push_back(rq.job->slot);
@@ -834,10 +893,47 @@ void uring_loop(stbl_model *m) {
             uring_done(m, bf.rq, q == cudaSuccess);
             bf.state = 0;
         }
+        if (!u.staged.empty()) {  // STBL_PF_DEFER: drop the abandoned, copy the urgent (or all while the GPU waits)
+            const bool idle = m->gpu_wait.load() && cudaEventQuery(m->idle_ev) == cudaSuccess;
+            int short_ = u.depth;
+            for (const Uring::Buf &bf : u.b) short_ -= bf.state == 0;
+            for (auto it = u.staged.begin(); it != u.staged.end();) {
+                Uring::Buf &bf = u.b[*it];
+                const int st = bf.rq.job->state.load();
+                if (st == 6 || st == 3) {
+                    if (m->pf_abandon) {
+                        std::lock_guard<std::mutex> lk(m->pf_mu);
+                        if (--bf.rq.job->inflight == 0 && st == 6) m->pf_free.push_back(bf.rq.job->slot);
+                    }
+                    trace_ev(m, 'U', bf.rq.pc.layer, bf.rq.pc.e);
+                    m->pf_unused++;
+                    bf.rq = UrReq();
+                    bf.state = 0;
+                    it = u.staged.erase(it);
+                    continue;
+                }
+                const bool urgent = bf.rq.job->urgent.load();
+                if (!urgent && !idle && short_ <= 0) {
+                    ++it;
+                    continue;
+                }
+                if (!urgent && idle) m->pf_idle_copied++;
+                short_--;
+                trace_ev(m, 'C', bf.rq.pc.layer, bf.rq.pc.e);
+                if (land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 || cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+                    uring_done(m, bf.rq, false);
+                    bf.state = 0;
+                } else {
+                    bf.state = 2;
+                    copying = true;
+                }
+                it = u.staged.erase(it);
+            }
+        }
         unsigned tail = *u.sq_tail, queued = 0;
         for (int i = 0; i < (int)u.b.size(); i++) {
             Uring::Buf &bf = u.b[i];
-            if (bf.state || !uring_next(m, bf.rq)) continue;
+            if (bf.state || reading + (int)queued >= 2 * u.depth || !uring_next(m, bf.rq)) continue;
             const Piece &pc = bf.rq.pc;
             for (int r = 0; r < 2; r++) {  // codes, scales
                 const uint64_t off = r ? pc.soff : pc.off, start = m->direct ? off & ~(kAlign - 1) : off;
@@ -854,11 +950,11 @@ void uring_loop(stbl_model *m) {
                 tail++, queued++;
             }
             bf.state = 1, bf.reads = 2, bf.bad = false;
-            trace_ev(m, bf.rq.left ? 'D' : bf.rq.bg ? 'G' : 'Q', pc.layer, pc.e);
+            trace_ev(m, bf.rq.left ? 'D' : bf.rq.bg ? 'B' : 'Q', pc.layer, pc.e);
         }
         __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
         reading += (int)queued;
-        if (!reading && !copying) {
+        if (!reading && !copying && !(m->gpu_wait.load() && !u.staged.empty())) {
             std::unique_lock<std::mutex> lk(u.mu);
             if (u.stop) break;
             if (u.demand.empty()) u.cv.wait_for(lk, std::chrono::milliseconds(1));
@@ -874,7 +970,15 @@ void uring_loop(stbl_model *m) {
             head++, reaped++, reading--;
             if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 2]) bf.bad = true;
             if (--bf.reads) continue;
-            trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'z' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
+            trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
+            if (!bf.bad && !bf.rq.left && m->pf_defer && !bf.rq.job->urgent.load()) {  // STBL_PF_DEFER: stays staged
+                (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
+                bf.rq.counted = false;
+                bf.state = 3;
+                u.staged.push_back((int)(c.user_data / 2));
+                m->pf_staged++;
+                continue;
+            }
             if (bf.bad || land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 ||
                 cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
                 uring_done(m, bf.rq, false);
@@ -884,7 +988,7 @@ void uring_loop(stbl_model *m) {
             bf.state = 2;
         }
         __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
-        if (!reaped && copying) std::this_thread::yield();
+        if (!reaped && (copying || !u.staged.empty())) std::this_thread::yield();
     }
 }
 
@@ -908,25 +1012,44 @@ void ring_setup(Uring &u, unsigned entries) {
     u.cq_mask = (unsigned *)(cq + pr.cq_off.ring_mask), u.cqes = (io_uring_cqe *)(cq + pr.cq_off.cqes);
 }
 
-void uring_open(stbl_model *m, int depth, int pf_max) {
+void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     auto u = std::make_unique<Uring>();
     u->pf_max = pf_max;
+    u->depth = depth;
     const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
     u->with_demand = wd && wd[0] ? atoi(wd) : 0;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     ring_setup(*u, 2 * depth);  // two reads per piece
-    u->b.resize(depth);
-    std::vector<iovec> iov(depth);
-    for (int i = 0; i < depth; i++) {
+    const int nb = depth + extra;
+    u->b.resize(nb);
+    std::vector<iovec> iov(nb);
+    for (int i = 0; i < nb; i++) {
         CK(cudaMallocHost(&u->b[i].stage, kStage));
         if ((uintptr_t)u->b[i].stage % kAlign) throw std::runtime_error("reader stage is not page aligned");
         CK(cudaStreamCreateWithFlags(&u->b[i].st, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&u->b[i].ev, cudaEventDisableTiming));
         iov[i] = {u->b[i].stage, kStage};
     }
-    u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), depth) == 0;
+    u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), nb) == 0;
     m->ur = std::move(u);
     m->ur->th = std::thread(uring_loop, m);
+}
+
+// STBL_PF2_BG: a background prefetch's queued pieces move to the prefetch queue, at its front when its layer is waiting
+// for it (pf_mu held).
+void pf_promote(stbl_model *m, const std::shared_ptr<PfJob> &jb, bool front) {
+    std::vector<std::pair<std::shared_ptr<PfJob>, int>> mv;
+    for (auto it = m->pf_bg.begin(); it != m->pf_bg.end();) {
+        if (it->first == jb) {
+            mv.push_back(*it);
+            it = m->pf_bg.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    jb->bg = false;
+    m->pf_promoted++;
+    m->pf_queue.insert(front ? m->pf_queue.begin() : m->pf_queue.end(), mv.begin(), mv.end());
 }
 
 // A slot to fill: never used, freed by a cancelled prefetch, or the least recently used one that no
@@ -1017,6 +1140,17 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         }
         m->pf[2]++;
         trace_ev(m, 'I', layer, e);
+        if (m->pf_defer) {
+            jb->urgent = true;
+            m->ur->cv.notify_all();
+        }
+        if (jb->bg) {
+            {
+                std::lock_guard<std::mutex> lk(m->pf_mu);
+                pf_promote(m, jb, true);
+            }
+            if (m->ur) m->ur->cv.notify_all();
+        }
         *job = jb;
         return 2;
     }
@@ -1093,8 +1227,10 @@ void learned_scores(stbl_model *m, const Predictor &p, int t, int n, std::vector
             s[(size_t)j * E + e] = p.alpha[t] * (s[(size_t)j * E + e] + bias[e]) + d[(size_t)j * E + e];
 }
 
-// Experts whose probability of being routed by any of the n positions reaches T, most likely first:
-// p_j(e) = min(1, topk * softmax(z_j)(e)), p(e) = 1 - prod_j (1 - p_j(e)), z the learned scores (bias in).
+// Uncached experts whose probability of being routed by any of the n positions reaches T, most likely first:
+// p_j(e) = min(1, topk * softmax(z_j)(e)) with the softmax over all experts (so p follows each position's rank among all of
+// them; over the uncached ones only, a position whose top-k are all cached would give its next ones p = 1),
+// p(e) = 1 - prod_j (1 - p_j(e)), z the learned scores (bias in).
 std::vector<int> likely(const stbl_model *m, int t, const std::vector<float> &z, int n, int E, int topk, float T) {
     std::vector<char> cold(E);
     for (int e = 0; e < E; e++) cold[e] = !m->ec.where.count((uint64_t)t << 32 | (uint32_t)e);
@@ -1102,11 +1238,9 @@ std::vector<int> likely(const stbl_model *m, int t, const std::vector<float> &z,
     for (int j = 0; j < n; j++) {
         const float *r = z.data() + (size_t)j * E;
         float mx = -INFINITY;
-        for (int e = 0; e < E; e++)
-            if (cold[e]) mx = std::max(mx, r[e]);
+        for (int e = 0; e < E; e++) mx = std::max(mx, r[e]);
         double sum = 0;
-        for (int e = 0; e < E; e++)
-            if (cold[e]) sum += exp((double)r[e] - mx);
+        for (int e = 0; e < E; e++) sum += exp((double)r[e] - mx);
         for (int e = 0; e < E; e++)
             if (cold[e]) miss[e] *= 1.0 - std::min(1.0, topk * exp((double)r[e] - mx) / sum);
     }
@@ -1128,6 +1262,45 @@ std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<
     return out;
 }
 
+// STBL_PF_PROB: the experts of layer t not cached (or only being prefetched) among some position's top kRankMax of s
+// (+ bias), with their best rank.
+constexpr int kRankMax = 16;
+std::vector<std::pair<int, int>> best_ranks(const stbl_model *m, int t, const std::vector<float> &s, int n) {
+    const int E = m->c.experts;
+    std::vector<int> best(E, kRankMax);
+    for (int j = 0; j < n; j++) {
+        const std::vector<int> o = top_k(s.data() + (size_t)j * E, m->L[t].bias_h, E, kRankMax);
+        for (int r = 0; r < kRankMax; r++) best[o[r]] = std::min(best[o[r]], r);
+    }
+    std::vector<std::pair<int, int>> out;
+    for (int e = 0; e < E; e++) {
+        const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
+        if (best[e] < kRankMax && (!m->ec.where.count(key) || m->pf_jobs.count(key))) out.push_back({e, best[e]});
+    }
+    return out;
+}
+
+// The online hit rate of a guess of source src (0: next layer, 1: layer after next) at best rank r with n positions.
+float hit_rate(const stbl_model *m, int src, int r, int n) {
+    const uint32_t *h = m->hr[src][r][std::min(n, 4) - 1];
+    return h[1] >= 32 ? (float)h[0] / (float)h[1] : 1.f / (1 + r);
+}
+
+// STBL_PF_PROB / STBL_PF2_PROB: the guesses for layer t whose hit rate reaches T, most likely first (kept for the counts).
+std::vector<int> prob_guess(stbl_model *m, int src, int t, const std::vector<float> &s, int n, float T) {
+    m->hr_cand[src][t] = best_ranks(m, t, s, n);
+    m->hr_n[src][t] = n;
+    std::vector<std::pair<float, int>> g;
+    for (auto [e, r] : m->hr_cand[src][t]) {
+        const float p = hit_rate(m, src, r, n);
+        if (p >= T) g.push_back({-p, e});
+    }
+    std::sort(g.begin(), g.end());
+    std::vector<int> out;
+    for (auto &x : g) out.push_back(x.second);
+    return out;
+}
+
 // STBL_ORACLE: the experts layer t routes in this forward (distinct, by position then rank), from the dump.
 std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
     const size_t K = m->c.topk, at = m->or_base + (size_t)t * n * K;
@@ -1145,7 +1318,7 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     mark(m, T_ROUTER);
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
-    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = m->prefetch2 > 0 && il + 2 < c.layers;
+    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
     if (ahead) {
         router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
         stbl_sqrt_softplus(m->router2, n * E, m->st);
@@ -1178,13 +1351,16 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
                 const std::vector<int> &routed_all, const std::vector<char> &missing);
 void spec_after(stbl_model *m, int il, int n, const float *out);
 void spec_record(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order);
+void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int>> &order,
+                 const std::vector<int> &routed_all, const std::vector<char> &missing);
+std::vector<int> spec_rank(const stbl_model *m, int t, int n);
 
 // The back half: routing on the host, the routed experts (reading the missing ones), the sum into out.
 void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     const int E = c.experts, K = c.topk;
-    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = m->prefetch2 > 0 && il + 2 < c.layers;
+    const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
     const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
     float *rh = m->route_h;
     const size_t RS = (size_t)kMaxPos * E;
@@ -1241,16 +1417,39 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)order[0][i]))
                 m->la[2]++, m->la[3] += std::find(m->pred.begin(), m->pred.end(), order[0][i]) != m->pred.end();
     }
+    for (int src = 0; src < 2; src++) {  // STBL_PF_PROB / STBL_PF2_PROB: this layer's guesses' hits
+        if ((int)m->hr_cand[src].size() <= il) continue;
+        const int nb = std::min(m->hr_n[src][il], 4) - 1;
+        for (auto [e, r] : m->hr_cand[src][il]) {
+            m->hr[src][r][nb][0] += routed(e);
+            m->hr[src][r][nb][1]++;
+        }
+        m->hr_cand[src][il].clear();
+    }
     if (ahead) {  // the guesses of every position, interleaved by rank
         std::vector<float> s2(rh + RS, rh + RS + (size_t)n * E);
         if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
         m->pred = learned1 && m->pf_thresh > 0 ? likely(m, il + 1, s2, n, E, K, m->pf_thresh)
+                  : m->pf_prob > 0             ? prob_guess(m, 0, il + 1, s2, n, m->pf_prob)
                                                : interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
         if (!m->oracle.empty()) m->pred = oracle_set(m, il + 1, n);
         m->pred_cold.assign(m->pred.size(), 0);
         for (size_t i = 0; i < m->pred.size(); i++)
             m->pred_cold[i] = !m->ec.where.count((uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
         m->pred_layer = il + 1;
+    }
+    if (m->guess_log) {  // STBL_GUESS_LOG
+        const int hdr[3] = {il, n, m->pos};
+        fwrite(hdr, 4, 3, m->guess_log);
+        for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->guess_log);
+        std::vector<uint8_t> cold(2 * E, 0);
+        for (int d = 1; d <= 2; d++)
+            for (int e = 0; e < E && il + d < c.layers; e++)
+                cold[(d - 1) * E + e] = !m->ec.where.count((uint64_t)(il + d) << 32 | (uint32_t)e);
+        fwrite(cold.data(), 1, cold.size(), m->guess_log);
+        const std::vector<float> z((size_t)n * E, 0.f);
+        fwrite(ahead ? rh + RS : z.data(), 4, (size_t)n * E, m->guess_log);
+        fwrite(ahead2 ? rh + 2 * RS : z.data(), 4, (size_t)n * E, m->guess_log);
     }
     if (m->dump_routes)
         for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->dump_routes);
@@ -1267,6 +1466,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         }
         fwrite(xb.data(), 2, xb.size(), m->dump_moe);
     }
+    if (m->spec_pf > 0)
+        for (auto &kv : m->pf_jobs) {
+            PfJob &jb = *kv.second;
+            if (jb.layer != il || !jb.spec) continue;
+            jb.spec = false;
+            const int st = jb.state.load();
+            m->sp_use[routed(jb.e) ? (st == 2 ? 0 : 1) : (st == 0 ? 3 : 2)]++;
+        }
     if (m->prefetch > 0) {  // this layer's unrouted guesses: cancel the ones not started; forget landed older ones
         std::unique_lock<std::mutex> plk(m->pf_mu, std::defer_lock);
         if (m->pf_abandon) {
@@ -1279,7 +1486,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         std::vector<int> keep;
         const bool refine = m->pf_refine && ahead && m->pred_layer == il + 1;
         if (refine) {
-            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || !m->oracle.empty() || (n > 1 && m->pf_verify <= 0);
+            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0 || !m->oracle.empty() || (n > 1 && m->pf_verify <= 0);
             const int cap1 = all ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify;
             keep.assign(m->pred.begin(), m->pred.begin() + std::min<int>(cap1, (int)m->pred.size()));
         }
@@ -1392,12 +1599,24 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     mark(m, T_EXPERT);
     run_experts(false);
     if (m->spec && il + 1 < c.layers) spec_guess(m, il, n, sc, order, routed_all, missing);
+    auto read_ms = [&] {  // STBL_SPEC_WAIT: the reads this layer waits for at the device rate
+        size_t pcs = ps.size();
+        for (auto &jb : pending)
+            if (jb) pcs += jb->ps.size() - std::min<size_t>(jb->ps.size(), (size_t)jb->done.load());
+        return (double)pcs * (kPiece + kPiece / 16) / 12.3e6;
+    };
+    const bool spf = m->spec_pf > 0 && !m->spec && m->ur && il + 1 < c.layers &&
+                     std::count(missing.begin(), missing.end(), 1) >= m->spec_min && (m->spec_wait <= 0 || read_ms() >= m->spec_wait);
     auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
         for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
-            if (m->ec.where.count(key)) continue;
+            if (m->ec.where.count(key)) {  // STBL_PF2_BG: a background prefetch this guess also takes becomes a prefetch
+                if (auto jt = m->pf_jobs.find(key); !bg && jt != m->pf_jobs.end() && jt->second->bg) pf_promote(m, jt->second, false);
+                continue;
+            }
             auto jb = std::make_shared<PfJob>();
             jb->layer = layer, jb->e = guess[i], jb->bg = bg;
+            jb->urgent = i < m->pf_defer_from;  // STBL_PF_DEFER_FROM: the likeliest land at once
             const int slot = take_slot(m);
             jb->slot = slot;
             expert_pieces(m, layer, jb->e, m->ec.mem + (uint64_t)slot * m->ec.slot_bytes, jb->ps, m->pf_piece ? m->pf_piece : kPiece);
@@ -1412,18 +1631,20 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     auto prefetch_next = [&] {
         if (m->prefetch > 0 && m->pred_layer == il + 1) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
-            const bool thresh1 = m->pr[1].rank > 0 && m->pf_thresh > 0;
+            const bool thresh1 = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0;
             const int cap1 = thresh1 || !m->oracle.empty() || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size()
                              : n == 1 ? m->prefetch : m->pf_verify;
             issue(il + 1, m->pred, cap1);
             if (m->ur && m->pf_bgn > 0) issue(il + 1, m->pred, cap1 + m->pf_bgn, cap1, true);
-            if (ahead2) {
-                const bool thresh2 = learned2 && m->pf_thresh > 0;
+            if (ahead2 && m->prefetch2 > 0) {
+                const bool thresh2 = (learned2 && m->pf_thresh > 0) || m->pf2_prob > 0;
                 const std::vector<int> o3 =
                     !m->oracle.empty() ? oracle_set(m, il + 2, n)
-                    : thresh2 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
+                    : learned2 && m->pf_thresh > 0 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
+                    : m->pf2_prob > 0 ? prob_guess(m, 1, il + 2, s3, n, m->pf2_prob)
                               : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
-                issue(il + 2, o3, thresh2 || !m->oracle.empty() || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify);
+                issue(il + 2, o3, thresh2 || !m->oracle.empty() || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify, 0,
+                      m->ur && m->pf2_bg);
             }
             m->pf_cv.notify_all();
             if (m->ur) m->ur->cv.notify_all();
@@ -1431,8 +1652,65 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     mark(m, T_READ);
     trace_ev(m, 'W', il, 0);
-    const bool early = m->ur && m->pf_early;
-    if (early) {  // the demand pieces go first, the next layer's prefetches queue behind them
+    if (m->pf_defer) {  // the GPU is idle once the work queued so far is done, until the reads are in
+        CK(cudaEventRecord(m->idle_ev, m->st));
+        m->gpu_wait = 1;
+        m->ur->cv.notify_all();
+    }
+    const bool early = m->ur && m->pf_early && !spf;
+    bool sp_done = false;
+    auto spec_issue = [&] {  // the guess's B most likely uncached experts of il + 1, ahead of the stale ones
+        sp_done = true;
+        std::vector<int> g = spec_rank(m, il + 1, n);
+        g.resize(std::min<size_t>(g.size(), m->spec_pf));
+        std::lock_guard<std::mutex> lk(m->pf_mu);
+        if (!m->spec_stale)  // the stale-router guesses of il + 1 not started that this guess does not rank
+            for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
+                PfJob &jb = *it->second;
+                int state = 0;
+                if (jb.layer == il + 1 && !jb.spec && std::find(g.begin(), g.end(), jb.e) == g.end() &&
+                    jb.state.compare_exchange_strong(state, 3)) {
+                    auto w = m->ec.where.find(it->first);
+                    m->free_slots.push_back(w->second.first);
+                    m->ec.lru.erase(w->second.second);
+                    m->ec.where.erase(w);
+                    m->pf[3]++, m->sp_use[4]++;
+                    it = m->pf_jobs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        for (int e : g) {  // a stale-router prefetch of the same expert is adopted
+            const uint64_t key = (uint64_t)(il + 1) << 32 | (uint32_t)e;
+            if (auto jb = m->pf_jobs.find(key); jb != m->pf_jobs.end()) {
+                jb->second->spec = true;
+                continue;
+            }
+            if (m->ec.where.count(key)) continue;
+            issue(il + 1, std::vector<int>{e}, 1);
+            m->pf_jobs[key]->spec = true;
+            m->sp_pf[2]++;
+        }
+        m->pf_cv.notify_all();
+        m->ur->cv.notify_all();
+    };
+    if (spf) {  // the demand pieces first; the guess's prefetches as soon as its scores are in
+        UrWait w;
+        uring_submit(m, ps, w);
+        const auto q0 = std::chrono::steady_clock::now();
+        spec_launch(m, il, n, order, routed_all, missing);
+        trace_ev(m, 'S', il, (int)std::min<long>(32767, std::chrono::duration_cast<std::chrono::microseconds>(
+                                                               std::chrono::steady_clock::now() - q0).count()));
+        while (w.left.load()) {
+            if (!sp_done && cudaEventQuery(m->sp_t1) == cudaSuccess) {
+                m->sp_pf[0]++, spec_issue(), trace_ev(m, 'G', il, 1);
+                if (m->spec_wait_auto) m->spec_wait = std::max(0.5f, m->spec_wait - 0.025f);  // on time: a little lower
+            } else {
+                std::this_thread::yield();
+            }
+        }
+        if (!w.ok) throw std::runtime_error("expert read failed");
+    } else if (early) {  // the demand pieces go first, the next layer's prefetches queue behind them
         UrWait w;
         uring_submit(m, ps, w);
         prefetch_next();
@@ -1446,10 +1724,19 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
     trace_ev(m, 'X', il, 0);
-    if (!early) prefetch_next();
+    m->gpu_wait = 0;
+    if (!early && (!spf || m->spec_stale || !sp_done)) prefetch_next();
     mark(m, T_EXPERT);
     run_experts(true);
     stbl_moe_sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
+    if (spf) {  // the next layer's front half reuses the guess's scratch buffers
+        if (!sp_done) {
+            CK(cudaEventSynchronize(m->sp_t1));
+            m->sp_pf[1]++, spec_issue(), trace_ev(m, 'G', il, 0);
+            if (m->spec_wait_auto) m->spec_wait = std::min(12.f, m->spec_wait + 0.475f);  // late: higher (about 5% late)
+        }
+        CK(cudaStreamWaitEvent(m->st, m->sp_t1));
+    }
     if (m->spec && il + 1 < c.layers) spec_after(m, il, n, out);
     mark(m, T_HC);
 }
@@ -1850,6 +2137,11 @@ void spec_front(stbl_model *m, int t, int n) {
     router_gemv(l, m->sp_router, m->sp_xn, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->sp_router, n * E, m->st);
     CK(cudaMemcpyAsync(m->sp_rh, m->sp_router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    if (m->spec == 1 && t + 1 < c.layers) {
+        router_gemv(m->L[t + 1], m->sp_router2, m->sp_xn, E, c.dim, n, m->st);
+        stbl_sqrt_softplus(m->sp_router2, n * E, m->st);
+        CK(cudaMemcpyAsync(m->sp_rh2[(t + 1) & 1], m->sp_router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    }
     CK(cudaEventRecord(m->sp_t1, m->st));
     m->sp_ran = true;
 }
@@ -1883,12 +2175,56 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
     for (char x : missing) m->sp_nmiss += x;
     m->sp_layer = t, m->sp_ran = false, m->sp_err = 0.f;
     if (m->spec != 1) return;
+    if (const int t2 = t + 1; t2 < c.layers) {  // two ahead: uncached set now, its router on this layer's FFN input
+        std::vector<char> &cold2 = m->sp2_cold[t2 & 1];
+        cold2.assign(E, 0);
+        for (int e = 0; e < E; e++) cold2[e] = !m->ec.where.count((uint64_t)t2 << 32 | (uint32_t)e);
+        router_gemv(m->L[t2], m->sp_router2, m->xn, E, c.dim, n, m->st);
+        stbl_sqrt_softplus(m->sp_router2, n * E, m->st);
+        CK(cudaMemcpyAsync(m->sp_st2h[t2 & 1], m->sp_router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+        m->sp2_layer[t2 & 1] = t2, m->sp2_nmiss[t2 & 1] = m->sp_nmiss, m->sp2_wfrac[t2 & 1] = m->sp_wfrac;
+    }
     for (int j = 0; j < n; j++)
         for (int i = 0; i < K; i++)
             if (miss(order[j][i])) CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.dim, 0, (size_t)c.dim * 4, m->st));
     stbl_moe_sum(m->sp_sub0, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
     stbl_hc_post_n(m->sp_h, m->sp_sub0, m->b_in, m->post, m->comb, c.hc, c.dim, n, m->st);
     spec_front(m, t, n);
+}
+
+// STBL_SPEC_PF: the stream without layer il's missing experts on the main stream, then the guess for il + 1 on sp_st
+// (its kernels run beside the missing experts; it reads no buffer they write).
+void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int>> &order,
+                 const std::vector<int> &routed_all, const std::vector<char> &missing) {
+    const Cfg &c = m->c;
+    const int K = c.topk;
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < K; i++)
+            if (missing[std::find(routed_all.begin(), routed_all.end(), order[j][i]) - routed_all.begin()])
+                CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.dim, 0, (size_t)c.dim * 4, m->st));
+    stbl_moe_sum(m->sp_sub0, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
+    stbl_hc_post_n(m->sp_h, m->sp_sub0, m->b_in, m->post, m->comb, c.hc, c.dim, n, m->st);
+    CK(cudaEventRecord(m->sp_ready, m->st));
+    cudaStream_t main = m->st;
+    m->st = m->sp_st;
+    CK(cudaStreamWaitEvent(m->st, m->sp_ready));
+    spec_front(m, il + 1, n);
+    m->st = main;
+}
+
+// Layer t's uncached (or still being prefetched) experts among the positions' top kRankMax under the guess (sp_rh + bias),
+// in each position's rank among all experts, interleaved by rank (interleave_topk; a softmax over the uncached ones only
+// would put a position's 7th or 8th expert first whenever its top-k are all cached).
+std::vector<int> spec_rank(const stbl_model *m, int t, int n) {
+    const int E = m->c.experts;
+    const std::vector<float> s(m->sp_rh, m->sp_rh + (size_t)n * E);
+    std::vector<int> out;
+    for (int e : interleave_topk(s, m->L[t].bias_h, n, E, std::min(E, kRankMax))) {
+        const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
+        auto jb = m->pf_jobs.find(key);
+        if (!m->ec.where.count(key) || (jb != m->pf_jobs.end() && jb->second->state.load() < 2)) out.push_back(e);
+    }
+    return out;
 }
 
 // After layer il's sum (out): spec 1: the approximate sum's relative error; spec 2: the guess on the exact stream.
@@ -1907,6 +2243,24 @@ void spec_after(stbl_model *m, int il, int n, const float *out) {
 
 // At layer il's routing (sc, order): the record of the guess made for it.
 void spec_record(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order) {
+    if (m->spec_log && m->sp2_layer[il & 1] == il) {  // the two-ahead guess made two layers back (the stream is past it)
+        m->sp2_layer[il & 1] = -1;
+        const int E = m->c.experts, K = m->c.topk;
+        std::vector<float> st((size_t)n * E), gs((size_t)n * E);
+        for (int j = 0; j < n; j++)
+            for (int e = 0; e < E; e++) {
+                st[(size_t)j * E + e] = m->sp_st2h[il & 1][(size_t)j * E + e] + m->L[il].bias_h[e];
+                gs[(size_t)j * E + e] = m->sp_rh2[il & 1][(size_t)j * E + e] + m->L[il].bias_h[e];
+            }
+        const int hdr[6] = {il, n, m->pos, m->sp2_nmiss[il & 1], 0, 3};
+        const float f[2] = {m->sp2_wfrac[il & 1], 0.f};
+        fwrite(hdr, 4, 6, m->spec_log);
+        fwrite(f, 4, 2, m->spec_log);
+        for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->spec_log);
+        fwrite(m->sp2_cold[il & 1].data(), 1, E, m->spec_log);
+        fwrite(st.data(), 4, (size_t)n * E, m->spec_log);
+        fwrite(gs.data(), 4, (size_t)n * E, m->spec_log);
+    }
     if (m->sp_layer != il) return;
     m->sp_layer = -1;
     const Cfg &c = m->c;
@@ -2798,6 +3152,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
     if (const char *v = getenv("STBL_PF_ABANDON"); v && v[0]) m->pf_abandon = atoi(v);
     if (const char *v = getenv("STBL_PF_REFINE"); v && v[0]) m->pf_refine = atoi(v);
+    if (const char *v = getenv("STBL_PF2_BG"); v && v[0]) m->pf2_bg = atoi(v);
+    if (const char *v = getenv("STBL_PF_PROB"); v && v[0]) m->pf_prob = (float)atof(v);
+    if (const char *v = getenv("STBL_PF2_PROB"); v && v[0]) m->pf2_prob = (float)atof(v);
+    for (int src = 0; src < 2; src++) m->hr_cand[src].assign(c.layers, {}), m->hr_n[src].assign(c.layers, 1);
     if (const char *v = getenv("STBL_PF_PIECE"); v && v[0])
         m->pf_piece = std::max<uint64_t>(64, std::min<uint64_t>(kPiece >> 10, (uint64_t)atoi(v))) << 10;
     const char *pth = getenv("STBL_PF_THRESH");
@@ -2815,7 +3173,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH"), *up = getenv("STBL_URING_PF");
     if (!ur || !ur[0] || atoi(ur)) {
         const int depth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
-        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8));
+        if (const char *v = getenv("STBL_PF_DEFER"); v && v[0]) m->pf_defer = std::max(0, std::min(atoi(v), 512));
+        if (m->pf_defer) CK(cudaEventCreateWithFlags(&m->idle_ev, cudaEventDisableTiming));
+        if (const char *v = getenv("STBL_PF_DEFER_FROM"); v && v[0]) m->pf_defer_from = std::max(0, atoi(v));
+        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8), m->pf_defer);
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
@@ -2863,12 +3224,33 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
     if (const char *da = getenv("STBL_DUMP_ATTN"); da && da[0] && !(m->dump_attn = fopen(da, "wb")))
         throw std::runtime_error("cannot open STBL_DUMP_ATTN");
+    if (const char *gl = getenv("STBL_GUESS_LOG"); gl && gl[0]) {
+        if (!(m->guess_log = fopen(gl, "wb"))) throw std::runtime_error("cannot open STBL_GUESS_LOG");
+        const int hdr[3] = {c.layers, c.experts, c.topk};
+        fwrite(hdr, 4, 3, m->guess_log);
+        for (int il = 0; il < c.layers; il++) {
+            std::vector<float> b = m->L[il].bias_h;
+            b.resize(c.experts, 0.f);
+            fwrite(b.data(), 4, c.experts, m->guess_log);
+        }
+    }
     {
         const char *sl = getenv("STBL_SPEC_LOG"), *sk = getenv("STBL_SPEC_CHECK");
         if (sl && sl[0] && !(m->spec_log = fopen(sl, "wb"))) throw std::runtime_error("cannot open STBL_SPEC_LOG");
         m->spec = sk && sk[0] && atoi(sk) ? 2 : m->spec_log ? 1 : 0;
+        const char *sp = getenv("STBL_SPEC_PF"), *ss = getenv("STBL_SPEC_STALE");
+        m->spec_pf = sp && sp[0] ? std::max(0, atoi(sp)) : 4;
+        m->spec_stale = ss && ss[0] && atoi(ss) != 0;
+        if (const char *sm = getenv("STBL_SPEC_MIN"); sm && sm[0]) m->spec_min = std::max(1, atoi(sm));
+        const char *sw = getenv("STBL_SPEC_WAIT");
+        m->spec_wait_auto = !sw || !sw[0] || !strcmp(sw, "auto");
+        m->spec_wait = m->spec_wait_auto ? 3.f : (float)atof(sw);
     }
-    if (m->spec) {
+    if (m->spec || m->spec_pf) {
+        int lo, hi;
+        CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+        CK(cudaStreamCreateWithPriority(&m->sp_st, cudaStreamNonBlocking, lo));
+        CK(cudaEventCreateWithFlags(&m->sp_ready, cudaEventDisableTiming));
         int rmax = 1;
         for (int r : c.ratio) rmax = std::max(rmax, r);
         m->sp_h = dalloc(NP * n), m->sp_res = dalloc(NP * n);
@@ -2879,6 +3261,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->sp_save = dalloc(m->sp_cap);
         CK(cudaMalloc(&m->sp_picks, NP * c.index_topk * sizeof(int)));
         CK(cudaMallocHost(&m->sp_rh, NP * c.experts * sizeof(float)));
+        m->sp_router2 = dalloc(NP * c.experts);
+        for (int i = 0; i < 2; i++) {
+            CK(cudaMallocHost(&m->sp_rh2[i], NP * c.experts * sizeof(float)));
+            CK(cudaMallocHost(&m->sp_st2h[i], NP * c.experts * sizeof(float)));
+        }
         CK(cudaEventCreate(&m->sp_t0));
         CK(cudaEventCreate(&m->sp_t1));
         CK(cudaDeviceSynchronize());
@@ -3042,6 +3429,14 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump_attn) fclose(m->dump_attn);
     if (m && m->costlog) fclose(m->costlog);
     if (m && m->draft_topk) fclose(m->draft_topk);
+    if (m && m->guess_log) fclose(m->guess_log);
+    if (m && m->spec_pf && m->spec_wait > 0) fprintf(stderr, "stbl: spec wait threshold %.2f ms\n", m->spec_wait);
+    if (m && m->spec_pf)
+        fprintf(stderr, "stbl: spec prefetch: guesses on time %llu, late %llu, reads issued %llu; at their layer: routed and "
+                "landed %llu, routed not landed %llu, unrouted read %llu, unrouted cancelled %llu; stale cancelled %llu\n",
+                (unsigned long long)m->sp_pf[0], (unsigned long long)m->sp_pf[1], (unsigned long long)m->sp_pf[2],
+                (unsigned long long)m->sp_use[0], (unsigned long long)m->sp_use[1], (unsigned long long)m->sp_use[2],
+                (unsigned long long)m->sp_use[3], (unsigned long long)m->sp_use[4]);
     if (m && m->spec) {
         fprintf(stderr, "stbl: spec guesses %llu, GPU %.3f ms each\n", (unsigned long long)m->sp_runs,
                 m->sp_ms / std::max<uint64_t>(m->sp_runs, 1));
@@ -3051,8 +3446,20 @@ void stbl_close(stbl_model *m) {
         if (m->spec_log) fclose(m->spec_log);
     }
     if (m && (m->pf_abandon || m->pf_refine))
-        fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu\n", (unsigned long long)m->pf_abandoned,
-                (unsigned long long)m->pf_refined);
+        fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted from background %llu\n",
+                (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promoted);
+    if (m && m->pf_defer)
+        fprintf(stderr, "stbl: prefetch staging: staged pieces %llu, dropped unused %llu, copied while the GPU waited %llu\n",
+                (unsigned long long)m->pf_staged, (unsigned long long)m->pf_unused, (unsigned long long)m->pf_idle_copied);
+    if (m && (m->pf_prob > 0 || m->pf2_prob > 0))
+        for (int src = 0; src < 2; src++) {
+            fprintf(stderr, "stbl: prefetch hit rate %s (rank: 1 / 2 / 3 / 4+ positions):", src ? "after next" : "next layer");
+            for (int r = 0; r < 8; r++) {
+                fprintf(stderr, " r%d", r);
+                for (int b = 0; b < 4; b++) fprintf(stderr, "%s%.0f%%", b ? "/" : " ", 100.0 * hit_rate(m, src, r, b + 1));
+            }
+            fprintf(stderr, "\n");
+        }
     if (m && m->trace) {
         if (FILE *f = fopen(m->trace_path.c_str(), "w")) {
             std::lock_guard<std::mutex> lk(m->tr_mu);

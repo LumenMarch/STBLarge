@@ -176,6 +176,10 @@ void pf_settle(stbl_model *m) {
             m->ec.where.erase(w);
             m->pf[3]++;
         } else {
+            if (m->pf_defer) {  // its staged pieces land now
+                jb.urgent = true;
+                m->ur->cv.notify_all();
+            }
             while ((state = jb.state.load()) == 1) std::this_thread::yield();
             if (state == 4) {  // a failed read: the expert leaves the cache; its slot (pieces may still land) stays out of use
                 auto w = m->ec.where.find(it->first);
