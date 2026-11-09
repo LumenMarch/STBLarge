@@ -28,6 +28,8 @@
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
 // (pf9: the last position's logits differ), so it stays off.
+// STBL_PF_LAZY=1 (default 0): the pool takes its slots from the cache one per read that needs one, instead of all at the
+// start. STBL_PF_AHEAD=N (default 1): the read ahead only in passes of at least N positions (0: never).
 // STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
@@ -879,7 +881,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // read ahead: the next layer's experts that its router, on this layer's FFN input, puts in some position's top
             // K, by how many positions do (only while the pool has room for them besides this layer's); in a long pass every
             // uncached expert of the next two layers, while the pool has room
-            if (il + 1 < c.layers && p.ahead) {
+            if (il + 1 < c.layers && p.ahead > 0 && n >= p.ahead) {
                 std::vector<int> cnt(E, 0);
                 for (int j = 0; j < n; j++)
                     for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) cnt[e]++;
