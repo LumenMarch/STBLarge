@@ -8,7 +8,8 @@ forward and keeps the agreeing prefix; the greedy output is the same as without 
 while their confidence logit is >= T; --conf auto picks each pass's draft count that minimises the expected
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
 ~/research/stblarge/calib-2026-11-06, the same across kinds), and the verify time is fitted per run as
-a + s * positions (exponentially forgotten, with a fixed prior), so its expert reads are priced in.
+a + s * positions (exponentially forgotten, with a fixed prior), so its expert reads are priced in. With STBL_DRAFT_LAZY=1
+the engine applies that rule draft by draft (stbl_draft_auto) and skips the drafts it will not verify.
 """
 
 import argparse
@@ -103,6 +104,9 @@ def main():
     lib.stbl_rollback.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_alt.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.stbl_draft_lazy.argtypes = [ctypes.c_void_p]
+    lib.stbl_draft_auto.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
+                                    ctypes.c_double, ctypes.c_double]
     lib.stbl_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
 
     def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
@@ -148,6 +152,7 @@ def main():
     t0 = time.time()
     passes, t_draft, t_verify, pass_log = 0, 0.0, 0.0, []
     cost, draft_avg = VerifyCost(), 0.022
+    lazy = auto and lib.stbl_draft_lazy(m)
     while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
         if not out_ids:
             out_ids.append(nxt), all_logits.append(logits.clone())
@@ -155,13 +160,18 @@ def main():
             break
         d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
         t1 = time.time()
-        if lib.stbl_draft(m, out_ids[-1], d, conf) < 0:
+        if lazy:
+            n_d = lib.stbl_draft_auto(m, out_ids[-1], d, conf, *cost.fit(), draft_avg)
+            if n_d < 0:
+                sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+            draft_avg = 0.9 * draft_avg + 0.1 * (time.time() - t1)
+        elif lib.stbl_draft(m, out_ids[-1], d, conf) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         t2 = time.time()
-        if auto:
+        if auto and not lazy:
             draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
             n_d = drafts_to_verify(list(conf), cost, draft_avg)
-        else:
+        elif not auto:
             n_d = 1
             while n_d < 5 and conf[n_d] >= a.conf:
                 n_d += 1

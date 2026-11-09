@@ -30,6 +30,12 @@ void stbl_reset(stbl_model *m);
 // DSpark (STBL_DSPARK=1 at open: the checkpoint's mtp.* draft head): the 5 tokens drafted after `token`, the greedy token that
 // follows the last position; conf[k] is the draft head's confidence logit. Returns 5, or -1.
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
+// STBL_DRAFT_LAZY=1 at open (and no draft measurement on): 1, and stbl_draft_auto is the way to draft.
+int stbl_draft_lazy(const stbl_model *m);
+// stbl_draft with run.py's --conf auto rule decided inside (verify seconds ~ a + s * positions, draft_s seconds per draft):
+// computes the drafts up to the last one worth verifying (none: no output head) and returns their count 0..5; ids / conf
+// past them are -1 / NaN (conf is set up to the draft that decided).
+int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
 // STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's 5 positions.
 void stbl_draft_alt(const stbl_model *m, int *alt);
 // The draft head's expert cache lookups (0 with STBL_DRAFT_RESIDENT=1); not in stbl_stats.

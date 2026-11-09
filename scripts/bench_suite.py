@@ -191,6 +191,10 @@ def run(out_path, name, bench, lib_path):
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
     lib.stbl_close.argtypes = [ctypes.c_void_p]
+    if hasattr(lib, "stbl_draft_lazy"):  # STBL_DRAFT_LAZY：引擎内按同一规则逐个决定草稿（stbl_draft_auto）
+        lib.stbl_draft_lazy.argtypes = [ctypes.c_void_p]
+        lib.stbl_draft_auto.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_double,
+                                        ctypes.c_double, ctypes.c_double]
     layerwise = os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0")  # 逐层预填充（stbl_prefill；=0 关）
     if layerwise:
         lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
@@ -217,6 +221,7 @@ def run(out_path, name, bench, lib_path):
     if not m:
         sys.exit(f"stbl: {err.value.decode()}")
     vocab = lib.stbl_vocab(m)
+    lazy = hasattr(lib, "stbl_draft_lazy") and lib.stbl_draft_lazy(m)
     print(f"suite: {name} loaded in {time.time() - t0:.0f}s, ctx {ctx}, {len(turns)} turns, cap {cap}", flush=True)
 
     fed, gens, top2, stats, pending = [], [], [], [], []
@@ -240,10 +245,15 @@ def run(out_path, name, bench, lib_path):
         while len(out) < cap and out[-1] != eos:
             d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
             t1 = time.time()
-            check(lib.stbl_draft(m, out[-1], d, conf))
-            t2 = time.time()
-            draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-            n_d = drafts_to_verify(list(conf), cost, draft_avg)
+            if lazy:
+                n_d = check(lib.stbl_draft_auto(m, out[-1], d, conf, *cost.fit(), draft_avg))
+                t2 = time.time()
+                draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+            else:
+                check(lib.stbl_draft(m, out[-1], d, conf))
+                t2 = time.time()
+                draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+                n_d = drafts_to_verify(list(conf), cost, draft_avg)
             buf, g = step_n([out[-1]] + list(d)[:n_d])
             cost.add(n_d + 1, time.time() - t2)
             t_draft, t_verify, verified = t_draft + t2 - t1, t_verify + time.time() - t2, verified + n_d
