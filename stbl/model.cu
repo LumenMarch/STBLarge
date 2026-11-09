@@ -58,6 +58,10 @@
 // prefetch piece (default 2048), so that fewer bytes of prefetch are in flight ahead of a demand read. STBL_PF_REFINE=1
 // (with STBL_PREFETCH2): at a layer's routing, the next layer's prefetches from a layer earlier that are not in its new
 // guess are cancelled (not started) or, with STBL_PF_ABANDON, abandoned (partly read).
+// STBL_PF_DEFER=N (STBL_URING): N more pinned stages; a prefetch piece read before its layer routes it stays in its stage
+// instead of landing in the slot at once (the copy's memory traffic slows the GPU), and is copied when its layer routes
+// it, while the GPU waits for reads, or when fewer than STBL_URING_DEPTH stages are free; never when its job is abandoned
+// (trace C: a staged piece's copy queued, U: a staged piece dropped).
 // STBL_PF2_BG=1 (with STBL_URING and STBL_PREFETCH2): the layer-after-next prefetches go to the background class (started
 // only while no demand or prefetch piece is queued or busy); one the next layer's guess also takes moves to the prefetch
 // queue, and one still being read when its layer routes it moves to the front of that queue.
@@ -206,6 +210,7 @@ struct PfJob {
     bool bg = false;            // STBL_PF_BG: background class
     int inflight = 0, slot = -1;  // STBL_PF_ABANDON (under pf_mu): pieces being read or copied; the cache slot
     bool spec = false;          // STBL_SPEC_PF: issued from the stall-time guess
+    std::atomic<bool> urgent{false};  // STBL_PF_DEFER: its layer routed it, so its pieces land at once
 };
 
 // STBL_URING: a piece to read, for a read_pieces call (left / ok) or a prefetch job.
@@ -215,6 +220,7 @@ struct UrReq {
     std::atomic<bool> *ok = nullptr;
     std::shared_ptr<PfJob> job;
     bool bg = false;
+    bool counted = true;  // in pf_busy / bg_busy (not once staged)
 };
 
 // STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying); a piece is
@@ -243,6 +249,8 @@ struct Uring {
     int demand_busy = 0;  // demand pieces reading or copying
     int pf_busy = 0, pf_max = 0;  // prefetch pieces reading or copying (reader thread only), and the cap
     int bg_busy = 0, bg_max = 2, with_demand = 0;  // background pieces busy and cap; prefetch pieces allowed beside demand
+    int depth = 0;           // stages reading at most (STBL_PF_DEFER: the rest hold staged pieces, state 3)
+    std::deque<int> staged;  // STBL_PF_DEFER: stages holding a read prefetch piece not yet copied, oldest first
     bool stop = false;
     std::thread th;
 };
@@ -399,6 +407,10 @@ struct stbl_model {
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
     uint64_t pf_abandoned = 0;
     int pf2_bg = 0;                  // STBL_PF2_BG
+    int pf_defer = 0;                // STBL_PF_DEFER
+    std::atomic<int> gpu_wait{0};    // STBL_PF_DEFER: the host waits for reads; the GPU is idle once idle_ev has passed
+    cudaEvent_t idle_ev = nullptr;
+    uint64_t pf_staged = 0, pf_unused = 0, pf_idle_copied = 0;  // staged pieces, dropped unused, copied while the GPU waited
     uint64_t pf_promoted = 0;
     float pf_prob = 0.f, pf2_prob = 0.f;  // STBL_PF_PROB / STBL_PF2_PROB
     uint32_t hr[2][16][4][2] = {};   // hit counts of uncached guesses: source (next layer, after next), best rank, positions: routed, all
@@ -845,7 +857,7 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
         }
         rq.left->fetch_sub(1);
     } else {
-        (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
+        if (rq.counted) (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
         if (m->pf_abandon) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
             if (--rq.job->inflight == 0 && rq.job->state.load() == 6) m->pf_free.push_back(rq.job->slot);
@@ -877,10 +889,47 @@ void uring_loop(stbl_model *m) {
             uring_done(m, bf.rq, q == cudaSuccess);
             bf.state = 0;
         }
+        if (!u.staged.empty()) {  // STBL_PF_DEFER: drop the abandoned, copy the urgent (or all while the GPU waits)
+            const bool idle = m->gpu_wait.load() && cudaEventQuery(m->idle_ev) == cudaSuccess;
+            int short_ = u.depth;
+            for (const Uring::Buf &bf : u.b) short_ -= bf.state == 0;
+            for (auto it = u.staged.begin(); it != u.staged.end();) {
+                Uring::Buf &bf = u.b[*it];
+                const int st = bf.rq.job->state.load();
+                if (st == 6 || st == 3) {
+                    if (m->pf_abandon) {
+                        std::lock_guard<std::mutex> lk(m->pf_mu);
+                        if (--bf.rq.job->inflight == 0 && st == 6) m->pf_free.push_back(bf.rq.job->slot);
+                    }
+                    trace_ev(m, 'U', bf.rq.pc.layer, bf.rq.pc.e);
+                    m->pf_unused++;
+                    bf.rq = UrReq();
+                    bf.state = 0;
+                    it = u.staged.erase(it);
+                    continue;
+                }
+                const bool urgent = bf.rq.job->urgent.load();
+                if (!urgent && !idle && short_ <= 0) {
+                    ++it;
+                    continue;
+                }
+                if (!urgent && idle) m->pf_idle_copied++;
+                short_--;
+                trace_ev(m, 'C', bf.rq.pc.layer, bf.rq.pc.e);
+                if (land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 || cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+                    uring_done(m, bf.rq, false);
+                    bf.state = 0;
+                } else {
+                    bf.state = 2;
+                    copying = true;
+                }
+                it = u.staged.erase(it);
+            }
+        }
         unsigned tail = *u.sq_tail, queued = 0;
         for (int i = 0; i < (int)u.b.size(); i++) {
             Uring::Buf &bf = u.b[i];
-            if (bf.state || !uring_next(m, bf.rq)) continue;
+            if (bf.state || reading + (int)queued >= 2 * u.depth || !uring_next(m, bf.rq)) continue;
             const Piece &pc = bf.rq.pc;
             for (int r = 0; r < 2; r++) {  // codes, scales
                 const uint64_t off = r ? pc.soff : pc.off, start = m->direct ? off & ~(kAlign - 1) : off;
@@ -901,7 +950,7 @@ void uring_loop(stbl_model *m) {
         }
         __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
         reading += (int)queued;
-        if (!reading && !copying) {
+        if (!reading && !copying && !(m->gpu_wait.load() && !u.staged.empty())) {
             std::unique_lock<std::mutex> lk(u.mu);
             if (u.stop) break;
             if (u.demand.empty()) u.cv.wait_for(lk, std::chrono::milliseconds(1));
@@ -918,6 +967,14 @@ void uring_loop(stbl_model *m) {
             if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 2]) bf.bad = true;
             if (--bf.reads) continue;
             trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
+            if (!bf.bad && !bf.rq.left && m->pf_defer && !bf.rq.job->urgent.load()) {  // STBL_PF_DEFER: stays staged
+                (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
+                bf.rq.counted = false;
+                bf.state = 3;
+                u.staged.push_back((int)(c.user_data / 2));
+                m->pf_staged++;
+                continue;
+            }
             if (bf.bad || land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 ||
                 cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
                 uring_done(m, bf.rq, false);
@@ -927,7 +984,7 @@ void uring_loop(stbl_model *m) {
             bf.state = 2;
         }
         __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
-        if (!reaped && copying) std::this_thread::yield();
+        if (!reaped && (copying || !u.staged.empty())) std::this_thread::yield();
     }
 }
 
@@ -951,23 +1008,25 @@ void ring_setup(Uring &u, unsigned entries) {
     u.cq_mask = (unsigned *)(cq + pr.cq_off.ring_mask), u.cqes = (io_uring_cqe *)(cq + pr.cq_off.cqes);
 }
 
-void uring_open(stbl_model *m, int depth, int pf_max) {
+void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     auto u = std::make_unique<Uring>();
     u->pf_max = pf_max;
+    u->depth = depth;
     const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
     u->with_demand = wd && wd[0] ? atoi(wd) : 0;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     ring_setup(*u, 2 * depth);  // two reads per piece
-    u->b.resize(depth);
-    std::vector<iovec> iov(depth);
-    for (int i = 0; i < depth; i++) {
+    const int nb = depth + extra;
+    u->b.resize(nb);
+    std::vector<iovec> iov(nb);
+    for (int i = 0; i < nb; i++) {
         CK(cudaMallocHost(&u->b[i].stage, kStage));
         if ((uintptr_t)u->b[i].stage % kAlign) throw std::runtime_error("reader stage is not page aligned");
         CK(cudaStreamCreateWithFlags(&u->b[i].st, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&u->b[i].ev, cudaEventDisableTiming));
         iov[i] = {u->b[i].stage, kStage};
     }
-    u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), depth) == 0;
+    u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), nb) == 0;
     m->ur = std::move(u);
     m->ur->th = std::thread(uring_loop, m);
 }
@@ -1077,6 +1136,10 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         }
         m->pf[2]++;
         trace_ev(m, 'I', layer, e);
+        if (m->pf_defer) {
+            jb->urgent = true;
+            m->ur->cv.notify_all();
+        }
         if (jb->bg) {
             {
                 std::lock_guard<std::mutex> lk(m->pf_mu);
@@ -1584,6 +1647,11 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     mark(m, T_READ);
     trace_ev(m, 'W', il, 0);
+    if (m->pf_defer) {  // the GPU is idle once the work queued so far is done, until the reads are in
+        CK(cudaEventRecord(m->idle_ev, m->st));
+        m->gpu_wait = 1;
+        m->ur->cv.notify_all();
+    }
     const bool early = m->ur && m->pf_early && !spf;
     bool sp_done = false;
     auto spec_issue = [&] {  // the guess's B most likely uncached experts of il + 1, ahead of the stale ones
@@ -1647,6 +1715,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
     trace_ev(m, 'X', il, 0);
+    m->gpu_wait = 0;
     if (!early && (!spf || m->spec_stale || !sp_done)) prefetch_next();
     mark(m, T_EXPERT);
     run_experts(true);
@@ -3107,7 +3176,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH"), *up = getenv("STBL_URING_PF");
     if (!ur || !ur[0] || atoi(ur)) {
         const int depth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
-        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8));
+        if (const char *v = getenv("STBL_PF_DEFER"); v && v[0]) m->pf_defer = std::max(0, std::min(atoi(v), 512));
+        if (m->pf_defer) CK(cudaEventCreateWithFlags(&m->idle_ev, cudaEventDisableTiming));
+        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8), m->pf_defer);
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
@@ -3376,6 +3447,9 @@ void stbl_close(stbl_model *m) {
     if (m && (m->pf_abandon || m->pf_refine))
         fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted from background %llu\n",
                 (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promoted);
+    if (m && m->pf_defer)
+        fprintf(stderr, "stbl: prefetch staging: staged pieces %llu, dropped unused %llu, copied while the GPU waited %llu\n",
+                (unsigned long long)m->pf_staged, (unsigned long long)m->pf_unused, (unsigned long long)m->pf_idle_copied);
     if (m && (m->pf_prob > 0 || m->pf2_prob > 0))
         for (int src = 0; src < 2; src++) {
             fprintf(stderr, "stbl: prefetch hit rate %s (rank: 1 / 2 / 3 / 4+ positions):", src ? "after next" : "next layer");
