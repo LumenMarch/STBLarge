@@ -19,6 +19,7 @@
       （下标 113 167 24 165 180 84，共 117 个助手轮），共用同一个系统提示和工具表，按顺序接成一个连续会话（一个客服接连
       接待 6 位客户）。用户话语与工具结果按轨迹回放，助手每轮由模型贪心生成（每轮上限 512），模型的输出留在上下文里。
   故事：LongBench-Write 按文件行序，第一条要求 >= 10000 词的英文 Literature and Creative Writing（行 114），上限 32768 token。
+  补充故事（行 114 在 9.6k token 处自己停了，没到 16k 后加跑）：LongBench-Write 要求长度最大的一条（行 119，20000 字中文小说）。
 """
 import argparse
 import ctypes
@@ -57,8 +58,8 @@ BOOK_INTRO = ("Below is the complete text of a book from Project Gutenberg. Read
 CLOSED_INTRO = ("I will ask you questions about Jane Austen's novel Pride and Prejudice (the 1894 George Allen edition with "
                 "illustrations by Hugh Thomson). Answer each question briefly (one or two sentences), from memory.\n\n")
 TAU_PICK = 6
-LBW_ROW = 114
-TESTS = {"book-pp": 256, "book-closed": 256, "agent-tau6": 512, "story-lbw114": 32768}  # 名字 -> 每轮生成上限
+LBW_ROWS = [114, 119]
+TESTS = {"book-pp": 256, "book-closed": 256, "agent-tau6": 512, "story-lbw114": 32768, "story-lbw119": 32768}  # 名字 -> 每轮生成上限
 PROBE_CTX = [131072, 262144, 524288, 1048576]
 
 
@@ -125,9 +126,10 @@ def build(bench):
                 owner.append(n)
     specs["agent-tau6"] = (turns_of(msgs), {"episodes": picks, "task_ids": [ep_all[i]["task_id"] for i in picks],
                                             "trials": [ep_all[i]["trial"] for i in picks], "ref_tools": ref, "episode_of_turn": owner})
-    row = [json.loads(l) for l in open(f"{bench}/longbench-write/longbench_write.jsonl")][LBW_ROW]
-    specs["story-lbw114"] = ([enc([{"role": "user", "content": row["prompt"]}])], {"row": LBW_ROW, "type": row["type"], "length": row["length"],
-                                                                                  "prompt": row["prompt"]})
+    for r in LBW_ROWS:
+        row = [json.loads(l) for l in open(f"{bench}/longbench-write/longbench_write.jsonl")][r]
+        specs[f"story-lbw{r}"] = ([enc([{"role": "user", "content": row["prompt"]}])], {"row": r, "type": row["type"], "length": row["length"],
+                                                                                    "prompt": row["prompt"]})
     for name, (texts, meta) in specs.items():
         ids = [tok.encode(texts[0])] + [tok.encode(t, add_special_tokens=False) for t in texts[1:]]
         json.dump({"name": name, "cat": "stress", "tokens": TESTS[name], "meta": meta, "turns": [{"text": t, "ids": i} for t, i in zip(texts, ids)]},
