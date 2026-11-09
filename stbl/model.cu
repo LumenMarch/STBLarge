@@ -28,7 +28,8 @@
 // stale-router guesses, which then still follow (STBL_SPEC_STALE=0: only where the guess came too late, and the
 // queued stale-router guesses it does not rank are cancelled when it comes). The demand reads are submitted before
 // the guess is queued; its stream has the lowest priority. STBL_SPEC_MIN=K (default 1): only in layers with at
-// least K missing experts.
+// least K missing experts. STBL_SPEC_WAIT=MS: only in layers whose reads to wait for (the demand pieces and the rest of
+// the routed prefetches still being read, at 12.3 GB/s) take at least MS, so that the guess fits in the GPU's wait.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -378,6 +379,7 @@ struct stbl_model {
     cudaEvent_t sp_ready = nullptr;
     uint64_t sp_pf[3] = {};  // guesses on time, late, issued reads
     int spec_min = 1;        // STBL_SPEC_MIN
+    float spec_wait = 0.f;   // STBL_SPEC_WAIT
     // STBL_SPEC_LOG, two layers ahead (by target parity): guess and stale scores (pinned), uncached set, layer
     float *sp_router2 = nullptr, *sp_rh2[2] = {}, *sp_st2h[2] = {};
     std::vector<char> sp2_cold[2];
@@ -1530,8 +1532,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     mark(m, T_EXPERT);
     run_experts(false);
     if (m->spec && il + 1 < c.layers) spec_guess(m, il, n, sc, order, routed_all, missing);
+    auto read_ms = [&] {  // STBL_SPEC_WAIT: the reads this layer waits for at the device rate
+        size_t pcs = ps.size();
+        for (auto &jb : pending)
+            if (jb) pcs += jb->ps.size() - std::min<size_t>(jb->ps.size(), (size_t)jb->done.load());
+        return (double)pcs * (kPiece + kPiece / 16) / 12.3e6;
+    };
     const bool spf = m->spec_pf > 0 && !m->spec && m->ur && il + 1 < c.layers &&
-                     std::count(missing.begin(), missing.end(), 1) >= m->spec_min;
+                     std::count(missing.begin(), missing.end(), 1) >= m->spec_min && (m->spec_wait <= 0 || read_ms() >= m->spec_wait);
     auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
         for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
@@ -3165,6 +3173,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->spec_pf = sp && sp[0] ? std::max(0, atoi(sp)) : 0;
         if (ss && ss[0]) m->spec_stale = atoi(ss) != 0;
         if (const char *sm = getenv("STBL_SPEC_MIN"); sm && sm[0]) m->spec_min = std::max(1, atoi(sm));
+        if (const char *sw = getenv("STBL_SPEC_WAIT"); sw && sw[0]) m->spec_wait = (float)atof(sw);
     }
     if (m->spec || m->spec_pf) {
         int lo, hi;
