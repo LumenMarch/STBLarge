@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import stress as st  # noqa: E402
 
-SECT = ["hc/norm", "engram", "attention", "router", "expert read", "expert compute", "shared expert", "head"]
+SECT = ["hc/norm", "engram", "attention", "router", "expert read", "expert compute", "shared expert", "head", "attention per position"]
 
 
 def read_bytes():
