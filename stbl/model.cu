@@ -83,9 +83,10 @@
 // STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
-// STBL_DRAFT_EXT=1 (with STBL_DRAFT_LAZY): stbl_draft_auto drafts from a 7-position block (6 noise tokens; the head was
-// trained on 5) and may give up to 7 drafts (ids / conf need room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76
-// of the time given those before (~/research/stblarge/d7a-2026-11-10).
+// STBL_DRAFT_EXT=1 (with STBL_DRAFT_LAZY): after a round whose 5 or more drafts were all kept (stbl_rollback), stbl_draft_auto
+// drafts from a 7-position block (6 noise tokens; the head was trained on 5) and may give up to 7 drafts (ids / conf need
+// room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76 of the time given those before
+// (~/research/stblarge/d7a-2026-11-10). Other rounds keep the 5-position block, whose first drafts do better on prose.
 // STBL_DRAFT_EXT_LOG=FILE (measuring) appends per stbl_draft: int32 pos, token, the 5 drafts' ids and conf, then the drafts
 // of a 6- and a 7-position block (more noise tokens) and of a relay (5-position block on the 5th draft, 5 positions on),
 // ids and conf each (int32 / float [6], [6], [7], [7], [5], [5]), and the seconds of the four (float [4]).
@@ -479,7 +480,8 @@ struct stbl_model {
     std::vector<int> hs_counts;
     uint64_t hs_fallback = 0, hs_bad = 0;
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
-    bool draft_ext = false;  // STBL_DRAFT_EXT
+    bool draft_ext = false, ext_next = false;  // STBL_DRAFT_EXT; the next draft takes the long block
+    int ext_nv = 0;  // drafts the last stbl_draft_auto gave
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
     FILE *draft_ext_log = nullptr;  // STBL_DRAFT_EXT_LOG
@@ -2555,6 +2557,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
             std::copy(id, id + nv, ids);
         }
         trace_ev(m, 'e', 0, 0);
+        m->ext_nv = nv;
         return nv;
     }
     if (m->dsguess > 0 || m->costlog) {  // STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams
@@ -3445,6 +3448,8 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
 
 int stbl_rollback(stbl_model *m, int keep) {
     try {
+        m->ext_next = m->ext_nv >= kDsBlock && keep > m->ext_nv;  // the round's 5 or more drafts all kept
+        m->ext_nv = 0;
         rollback(m, keep);
         return 0;
     } catch (const std::exception &e) {
@@ -3458,6 +3463,7 @@ void stbl_reset(stbl_model *m) {
     m->history.clear();
     m->batch_n = 0;
     m->ds_pos = 0;
+    m->ext_next = false, m->ext_nv = 0;
 }
 
 void stbl_draft_alt(const stbl_model *m, int *alt) {
@@ -3508,7 +3514,7 @@ int stbl_draft_lazy(const stbl_model *m) { return m->ds && m->draft_lazy; }
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {
         const DraftRule rule{a, s, draft_s};
-        return ds_draft(m, token, ids, conf, &rule, m->draft_ext && m->pos + kDsExt <= m->ctx ? kDsExt : kDsBlock);
+        return ds_draft(m, token, ids, conf, &rule, m->draft_ext && m->ext_next && m->pos + kDsExt <= m->ctx ? kDsExt : kDsBlock);
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
