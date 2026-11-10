@@ -103,6 +103,12 @@ for seed in range(12):
         else: old.stbl_act_quant_fp8(p(B), I(n * xs), None)
         torch.cuda.synchronize()
         check(f"rope_quant {heads}x{width} fp4 {fp4} seed {seed}", [A], [B])
+        A = x0.clone(); B = x0.clone()  # the RoPE alone (the quantization hides most rounding differences)
+        new.stbl_rope_quant_n(p(A), Z(xs), p(cs), p(cpos), I(n), I(heads), I(width), I(rope), I(inv), I(-1), None)
+        old.stbl_rope_n(p(B), Z(xs), p(table if graph else cs), I(n), I(heads), I(width), I(rope), I(inv), None) if not graph else \
+            old.stbl_rope_n_at(p(B), Z(xs), p(table), p(pos_dev), I(n), I(heads), I(width), I(rope), I(inv), None)
+        torch.cuda.synchronize()
+        check(f"rope alone {heads}x{width} inv {inv} seed {seed}", [A], [B])
         T = x0.clone()
         timed(f"rope+quant {heads}x{width} n={n}", lambda: new.stbl_rope_quant_n(p(T), Z(xs), p(cs), p(cpos), I(n), I(heads), I(width), I(rope), I(inv), I(fp4), None))
         timed(f"  old rope+quant {heads}x{width} n={n}", lambda: (old.stbl_rope_n(p(T), Z(xs), p(cs), I(n), I(heads), I(width), I(rope), I(inv), None),

@@ -1738,12 +1738,13 @@ __device__ __forceinline__ float rope_lane(float v, int d, int width, int rope, 
     if (d < width - rope) return v;
     const int p = (d - (width - rope)) / 2;
     const float c = cs[2 * p], s = inverse ? -cs[2 * p + 1] : cs[2 * p + 1];
+    // k_rope's contractions spelled out (the compiler picks other ones here): fma(a, s, b c) and fma(a, c, -(b s))
     if (d & 1) {
         const float a = o, b = v;
-        return bf16r(a * s + b * c);
+        return bf16r(fmaf(a, s, __fmul_rn(b, c)));
     }
     const float a = v, b = o;
-    return bf16r(a * c - b * s);
+    return bf16r(fmaf(a, c, -__fmul_rn(b, s)));
 }
 
 // k_rms_norm on PER values per thread already in v[] (thread t: i = t + 256 k), 256 threads: returns r.
@@ -1835,7 +1836,7 @@ __global__ void __launch_bounds__(256) k_norm_q(float *out, float *q, const floa
 
 // RoPE (k_rope: last `rope` of each `width` columns, position (pos0 ? *pos0 : 0) + blockIdx.y of the table cs; rows of
 // position y at x + y xstride, heads * width values) then in place act_quant: fp4 = 0 FP8 (k_act_quant_fp8), 1 FP4 with
-// E8M0 scales per 32 (k_act_quant_fp4). width % 32 == 0.
+// E8M0 scales per 32 (k_act_quant_fp4), -1 none (the RoPE alone, for tests). width % 32 == 0.
 __global__ void k_rope_quant(float *x, size_t xstride, const float *cs, const int *pos0, int heads, int width, int rope,
                              int inverse, int fp4) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1843,7 +1844,7 @@ __global__ void k_rope_quant(float *x, size_t xstride, const float *cs, const in
     x += blockIdx.y * xstride;
     cs += ((pos0 ? (size_t)*pos0 : 0) + blockIdx.y) * rope;
     const float v = rope_lane(x[i], i % width, width, rope, cs, inverse);
-    x[i] = fp4 ? quant4_warp(v) : quant8_warp(v);
+    x[i] = fp4 < 0 ? v : fp4 ? quant4_warp(v) : quant8_warp(v);
 }
 
 // launches k2 / k5 / k20 by dim / 256 (the k_hc_pre_norm / k_norm_q instances); 0 when none fits
