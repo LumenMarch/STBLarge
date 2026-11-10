@@ -351,8 +351,11 @@ struct stbl_model {
     // come from next_slot (never used), free_slots (cancelled prefetches) or the LRU end
     int prefetch = 0, prefetch2 = 0, next_slot = 0, pf_verify = 0, pf_demote = 0;
     float pf_thresh = 0.f;
-    // STBL_EVICT_TAIL (default 1024): evict the lowest decayed use count among this many least recently used (0: LRU)
-    int ev_tail = 0, ev_pos0 = 0;
+    // STBL_EVICT_TAIL (default 1024): evict the lowest decayed use count among this many least recently used (0: LRU).
+    // The decay clock is ev_clock() = pos + ev_off: the position within one sequence, and it carries on across
+    // stbl_reset / stbl_state_load (ev_off grows by the positions left behind), so it never runs backwards between sequences
+    int ev_tail = 0;
+    int64_t ev_pos0 = 0, ev_off = 0;
     double ev_half = 128;
     std::vector<double> ev_freq;
     float *router3 = nullptr;
@@ -504,6 +507,9 @@ struct stbl_model {
     PfState *lwp = nullptr;  // layer-wise prefill, unless STBL_PREFILL_LAYERWISE=0 (prefill.cuh)
     bool mx_split = true;    // experts in the checkpoint's layout (STBL_MX_PACK=1: false, 17-byte blocks)
 };
+
+// The eviction decay clock (see ev_off).
+inline int64_t ev_clock(const stbl_model *m) { return m->pos + m->ev_off; }
 
 namespace {
 
@@ -1555,13 +1561,13 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
         if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
     }
-    if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((pos - ev_pos0) / ev_half)
-        if ((m->pos - m->ev_pos0) / m->ev_half > 600) {
-            const double f = exp(-(m->pos - m->ev_pos0) / m->ev_half);
+    if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((clock - ev_pos0) / ev_half)
+        if ((ev_clock(m) - m->ev_pos0) / m->ev_half > 600) {
+            const double f = exp(-(ev_clock(m) - m->ev_pos0) / m->ev_half);
             for (double &v : m->ev_freq) v *= f;
-            m->ev_pos0 = m->pos;
+            m->ev_pos0 = ev_clock(m);
         }
-        for (int e : routed_all) m->ev_freq[(size_t)il * E + e] += exp((m->pos - m->ev_pos0) / m->ev_half);
+        for (int e : routed_all) m->ev_freq[(size_t)il * E + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
     }
     std::vector<Piece> ps;
     const int U = (int)routed_all.size();
@@ -2398,7 +2404,7 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
             if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
-            if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((m->pos - m->ev_pos0) / m->ev_half);
+            if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
         }
         std::vector<Piece> ps;
         std::vector<std::shared_ptr<PfJob>> pending(us.size());
@@ -3435,6 +3441,7 @@ int stbl_rollback(stbl_model *m, int keep) {
 }
 
 void stbl_reset(stbl_model *m) {
+    m->ev_off += m->pos;  // the eviction clock carries on
     m->pos = 0;
     m->history.clear();
     m->batch_n = 0;
