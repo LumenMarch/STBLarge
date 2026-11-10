@@ -114,6 +114,10 @@ void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStr
 void stbl_embed_dev(float *h, const void *table, const int *token, int dim, cudaStream_t st);
 // *out = argmax of row + bias (lowest index among ties); pv, pi: 256-entry device scratch.
 void stbl_argmax_add(int *out, const float *row, const float *bias, int n, float *pv, int *pi, cudaStream_t st);
+// The same *out, and vals[0..1] (device) = the largest and the second-largest of row + bias (equal when tied); pv2:
+// 256-entry device scratch too.
+void stbl_argmax2_add(int *out, float *vals, const float *row, const float *bias, int n, float *pv, int *pi, float *pv2,
+                      cudaStream_t st);
 void stbl_hc_mean(float *out, const float *h, int hc, int dim, cudaStream_t st);
 void stbl_engram_rows(float *out, const void *rows, int n_rows, cudaStream_t st);
 void stbl_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,

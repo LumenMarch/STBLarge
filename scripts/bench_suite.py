@@ -7,7 +7,7 @@
 用法：
   bench_suite.py fetch [--bench DIR]                       下载钉死版本的基准文件（只取用到的样本）
   bench_suite.py build [--bench DIR]                       编码成 token id：DIR/inputs/<样本>.json
-  bench_suite.py run OUT NAME [--bench DIR] [--lib SO]     跑一个样本：OUT/NAME.pt（逐轮 token id）、OUT/NAME.json（统计）
+  bench_suite.py run OUT NAME [--bench DIR] [--lib SO] [--tokens N]  跑一个样本（N：每轮生成上限）：OUT/NAME.pt（逐轮 token id）、OUT/NAME.json（统计）
   bench_suite.py summary OUT [--bench DIR]                 汇总表与合并平均
 
 多轮会话（tau-*）：不用模拟用户，按数据集记录的轨迹回放——用户话语与工具结果取自轨迹，助手每一轮由模型贪心生成
@@ -167,7 +167,7 @@ def build(bench):
               f"(first {len(ids[0])}, later max {max(map(len, ids[1:]), default=0)})")
 
 
-def run(out_path, name, bench, lib_path):
+def run(out_path, name, bench, lib_path, tokens=0):
     import torch
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
     from run import VerifyCost, drafts_to_verify
@@ -176,6 +176,8 @@ def run(out_path, name, bench, lib_path):
     eos = tok.eos_token_id
     spec = json.load(open(f"{bench}/inputs/{name}.json"))
     turns, cap = [t["ids"] for t in spec["turns"]], spec["tokens"]
+    if tokens:  # --tokens：每轮生成上限再收紧（快速筛查；输出是完整跑法的前缀）
+        cap = min(cap, tokens)
     ctx = -(-(sum(map(len, turns)) + len(turns) * (cap + 2) + 64) // 256) * 256
     os.environ.setdefault("STBL_DSPARK", "1")
 
@@ -251,9 +253,10 @@ def run(out_path, name, bench, lib_path):
         dh0, dm0 = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh0), ctypes.byref(dm0))
         cost, draft_avg = VerifyCost(), 0.022
+        plog = []  # SUITE_PASSES=1：每轮（验证草稿数, 接受数, 草稿 ms, 验证 ms, 置信度）存进 json
         t0 = time.time()
         while len(out) < cap and out[-1] != eos:
-            d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
+            d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
             t1 = time.time()
             if lazy:
                 n_d = check(lib.stbl_draft_auto(m, out[-1], d, conf, *cost.fit(), draft_avg))
@@ -266,6 +269,8 @@ def run(out_path, name, bench, lib_path):
                 n_d = drafts_to_verify(list(conf), cost, draft_avg)
             buf, g = step_n([out[-1]] + list(d)[:n_d])
             cost.add(n_d + 1, time.time() - t2)
+            if os.environ.get("SUITE_PASSES"):
+                plog.append([n_d, 0, round((t2 - t1) * 1000, 2), round((time.time() - t2) * 1000, 2), [round(x, 3) for x in conf]])
             t_draft, t_verify, verified = t_draft + t2 - t1, t_verify + time.time() - t2, verified + n_d
             k = 0
             while k < n_d and d[k] == g[k]:
@@ -273,6 +278,8 @@ def run(out_path, name, bench, lib_path):
             keep = min(next((q + 1 for q in range(k + 1) if g[q] == eos), k + 1), cap - len(out))
             check(lib.stbl_rollback(m, keep))  # 引擎里只留下已输出 token 之前的位置（最后一个输出 token 尚未喂入）
             passes += 1
+            if plog:
+                plog[-1][1] = k
             out += g[:keep]
             tops += [top(buf[q]) for q in range(keep)]
         dec_s = time.time() - t0
@@ -285,7 +292,7 @@ def run(out_path, name, bench, lib_path):
               "drafts_verified_per_pass": round(verified / max(passes, 1), 3),
               "draft_ms": round(t_draft / max(passes, 1) * 1000, 1), "verify_ms": round(t_verify / max(passes, 1) * 1000, 1),
               "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
-              "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
+              **({"passes_log": plog} if plog else {}), "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
         stats.append(st)
         print(f"suite: turn {t} prefill {len(feed)} tokens {pre_s:.1f}s ({len(feed) / pre_s:.1f} tok/s); "
               f"decode {len(out)} tokens {dec_s:.1f}s ({st['decode_tok_s']} tok/s), {st['tokens_per_pass']} tokens/pass, "
@@ -338,13 +345,14 @@ def main():
     ap.add_argument("args", nargs="*")
     ap.add_argument("--bench", default=BENCH)
     ap.add_argument("--lib", default=os.path.join(APP, "stbl", "libstbl.so"))
+    ap.add_argument("--tokens", type=int, default=0, help="run：每轮生成上限（默认按套件定义）")
     a = ap.parse_args()
     if a.cmd == "fetch":
         fetch(a.bench)
     elif a.cmd == "build":
         build(a.bench)
     elif a.cmd == "run":
-        run(out_dir(a.args[0]), a.args[1], a.bench, a.lib)
+        run(out_dir(a.args[0]), a.args[1], a.bench, a.lib, a.tokens)
     else:
         print(summary(a.args[0]))
 
