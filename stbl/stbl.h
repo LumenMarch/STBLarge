@@ -41,7 +41,8 @@ int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
 int stbl_draft_lazy(const stbl_model *m);
 // stbl_draft with run.py's --conf auto rule decided inside (verify seconds ~ a + s * positions, draft_s seconds per draft):
 // computes the drafts up to the last one worth verifying (none: no output head) and returns their count 0..5; ids / conf
-// past them are -1 / NaN (conf is set up to the draft that decided).
+// past them are -1 / NaN (conf is set up to the draft that decided). STBL_CONF_PRICE / STBL_CONF_MARGIN (model.cu) change
+// the rule; with STBL_CONF_PRICE the engine prices the draft itself and draft_s is unused.
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
 // STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's 5 positions.
 void stbl_draft_alt(const stbl_model *m, int *alt);
