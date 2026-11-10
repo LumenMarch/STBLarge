@@ -253,7 +253,7 @@ def run(out_path, name, bench, lib_path):
         cost, draft_avg = VerifyCost(), 0.022
         t0 = time.time()
         while len(out) < cap and out[-1] != eos:
-            d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
+            d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
             t1 = time.time()
             if lazy:
                 n_d = check(lib.stbl_draft_auto(m, out[-1], d, conf, *cost.fit(), draft_avg))
