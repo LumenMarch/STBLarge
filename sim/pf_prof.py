@@ -11,7 +11,8 @@ import re
 import sys
 from collections import defaultdict
 
-ATTN = ("k_attn_scores", "k_pf_attn_out", "k_pf_index_score", "k_pf_index_topk", "k_pf_block_max", "k_pf_cand_set",
+EXPERT = ("k_pf_tree<1>", "k_pf_tree<2>", "k_pf_tree2<2>")
+ATTN = ("k_attn_scores", "k_pf_scores2", "k_pf_attn_out", "k_pf_index_score", "k_pf_index_topk", "k_pf_block_max", "k_pf_cand_set",
         "k_pf_cand_mask", "k_pf_compress_pool")
 
 
@@ -29,9 +30,9 @@ def short(k, rest):
 
 
 def cls(n):
-    if n in ("k_pf_tree<1>", "k_pf_tree<2>"):
+    if n in EXPERT:
         return "expert GEMM"
-    if n == "k_pf_tree<0>" or n.startswith("k_pf_strided"):
+    if n in ("k_pf_tree<0>", "k_pf_tree2<0>") or n.startswith("k_pf_strided"):
         return "dense GEMM"
     if n.startswith(ATTN):
         return "attention/indexer"
@@ -69,12 +70,11 @@ def main():
         by_k[n][1] += (e - s) / 1e9
         last = max(last, e)
     # expert parts: from a layer's first expert GEMM to its MoE sum; the routing gap: from its last dense-part event before
-    expert_ev = ("k_pf_tree<1>", "k_pf_tree<2>", "k_pf_swiglu", "k_act_quant_fp8", "memcpy")
     region = [0] * (len(ms) + 1)  # 0 dense, 1 routing, 2 expert
     i = 0
     nlayers = 0
     while i < len(ms):
-        if ms[i][3] in ("k_pf_tree<1>", "k_pf_tree<2>"):
+        if ms[i][3] in EXPERT:
             nlayers += 1
             j = i
             while j > 0 and ms[j - 1][3] in ("memcpy",):
