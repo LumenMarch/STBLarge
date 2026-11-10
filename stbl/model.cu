@@ -245,6 +245,7 @@ struct Uring {
     io_uring_sqe *sqes = nullptr;
     io_uring_cqe *cqes = nullptr;
     bool fixed = false;  // stages registered (IORING_OP_READ_FIXED)
+    int nur_buf = -1;    // STBL_NURSERY: the nursery chunks registered too, as buffers nur_buf.. (STBL_NURSERY_FIXED=0: not)
     struct Buf {
         uint8_t *stage = nullptr;
         cudaStream_t st = nullptr;
@@ -524,6 +525,7 @@ struct stbl_model {
     int nur_n = 0, nur_promote = 1, nur_keep = 0;
     bool nur_pf = true, nur_idle = true;
     uint64_t nur_slot_bytes = 0;
+    std::vector<std::pair<uint8_t *, size_t>> nur_chunk;  // the pinned chunks (16 slots each)
     std::vector<NurSlot> nur;
     std::unordered_map<uint64_t, int> nur_where;
     std::unordered_map<const void *, const uint8_t *> nur_sc;  // codes of a nursery expert's matrix -> its scales
@@ -998,10 +1000,16 @@ void uring_loop(stbl_model *m) {
                 bf.src[r] = buf + (off - start);
                 io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
                 memset(e, 0, sizeof *e);
-                e->opcode = u.fixed && !pc.nur ? IORING_OP_READ_FIXED : IORING_OP_READ;
+                int bi = i;  // STBL_NURSERY: the registered chunk holding buf, or a plain read
+                if (pc.nur) {
+                    bi = -1;
+                    for (int c = 0; u.nur_buf >= 0 && c < (int)m->nur_chunk.size(); c++)
+                        if (buf >= m->nur_chunk[c].first && buf < m->nur_chunk[c].first + m->nur_chunk[c].second) bi = u.nur_buf + c;
+                }
+                e->opcode = u.fixed && bi >= 0 ? IORING_OP_READ_FIXED : IORING_OP_READ;
                 e->fd = pc.fd, e->off = start, e->addr = (uint64_t)buf;
                 e->len = (unsigned)(m->direct ? (bf.need[r] + kAlign - 1) & ~(kAlign - 1) : bf.need[r]);
-                e->buf_index = (uint16_t)i, e->user_data = (uint64_t)i * 2 + r;
+                e->buf_index = (uint16_t)std::max(bi, 0), e->user_data = (uint64_t)i * 2 + r;
                 u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
                 tail++, queued++;
             }
@@ -1091,7 +1099,14 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
         CK(cudaEventCreateWithFlags(&u->b[i].ev, cudaEventDisableTiming));
         iov[i] = {u->b[i].stage, kStage};
     }
-    u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), nb) == 0;
+    const char *nf = getenv("STBL_NURSERY_FIXED");
+    if (!m->nur_chunk.empty() && (!nf || !nf[0] || atoi(nf))) {  // with the nursery chunks, else the stages alone
+        for (auto [p, n] : m->nur_chunk) iov.push_back({p, n});
+        u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), (unsigned)iov.size()) == 0;
+        if (u->fixed) u->nur_buf = nb;
+        fprintf(stderr, "stbl: nursery chunks %sregistered with io_uring\n", u->fixed ? "" : "not ");
+    }
+    if (!u->fixed) u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), nb) == 0;
     m->ur = std::move(u);
     m->ur->th = std::thread(uring_loop, m);
 }
@@ -3448,6 +3463,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 const int k = std::min(16, want - s0);
                 uint8_t *chunk;
                 CK(cudaMallocHost(&chunk, (size_t)k * m->nur_slot_bytes));
+                m->nur_chunk.emplace_back(chunk, (size_t)k * m->nur_slot_bytes);
                 if ((uintptr_t)chunk % kAlign) throw std::runtime_error("nursery chunk is not page aligned");
                 for (int i = 0; i < k; i++) m->nur[s0 + i].start = chunk + (size_t)i * m->nur_slot_bytes;
             }
