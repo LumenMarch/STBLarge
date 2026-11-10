@@ -556,6 +556,7 @@ def main():
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
     apply_mode(a.mode)
+    os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     eng = Handler.eng = Engine(a)
     httpd = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     httpd.daemon_threads = True

@@ -197,6 +197,7 @@ struct Layer {
 };
 
 constexpr int kMaxPos = 8;  // positions per forward
+constexpr double kTurboBaseGiB = 5.0, kHostPerPos = 128;  // the default expert cache headroom (see load)
 constexpr int kScreenCap = 4096;  // STBL_HEAD_SCREEN: candidate rows per position before the full head
 
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
@@ -3157,8 +3158,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 p.bytes / (double)(1 << 30));
     }
     if (slots <= 0) {
-        // MemAvailable less 5 GiB of headroom (STBL_CACHE_HEADROOM_GIB); on GB10 cudaMemGetInfo counts only MemFree, which leaves
-        // out the page cache Linux can give back
+        // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
+        // give back
         uint64_t avail_kb = 0;
         if (FILE *mi = fopen("/proc/meminfo", "r")) {
             char line[128];
@@ -3166,8 +3167,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 if (sscanf(line, "MemAvailable: %lu kB", &avail_kb) == 1) break;
             fclose(mi);
         }
-        const char *hr = getenv("STBL_CACHE_HEADROOM_GIB");  // default 5
-        const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)((hr && hr[0] ? atof(hr) : 5.0) * (1LL << 30));
+        // Headroom left to the rest of the process and the system: STBL_CACHE_HEADROOM_GIB, or by default (turbo: the machine
+        // is ours) kTurboBaseGiB plus the host memory that grows with the sequence (Engram history, the caller's token lists:
+        // kHostPerPos bytes per position of ctx); the KV buffers of ctx are allocated above, so MemAvailable already lacks them.
+        // STBL_CACHE_RESERVE_GIB more for host buffers the caller will fill later (serve.py: its saved sessions).
+        const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB");
+        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0);
+        const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
         if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && mx[0] && atof(mx) > 0)  // a fixed upper bound
             slots = (int)std::min<int64_t>(slots, (int64_t)(atof(mx) * (1LL << 30)) / (int64_t)expert_bytes);
