@@ -157,6 +157,14 @@ size_t stbl_pf_attn_scores_per_query(void);
 // stbl_rope_n with row y at table position p0 + y * pstep.
 void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,
                   int inverse, cudaStream_t st);
+// Output-head screening: cb[r] bounds |y_r - z_r| / |x| for the BF16 rows w and their FP8 copy q (stbl_quant_fp8_tiles).
+void stbl_head_bound(float *cb, const void *w, const void *q, const void *scale, int rows, int k, cudaStream_t st);
+// From the FP8 scores z [n][rows] (stbl_gemv_fp8w_n on x [n][k]) and cb: out [n][4] = {argmax of W x by stbl_gemv_bf16's
+// values (the lowest row on ties), candidate rows, the top value (float bits), 0}, exact, computing only the rows that can
+// be the top one; a position with more than cap candidates gets only its count.
+void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n,
+                      int cap, void *scratch, cudaStream_t st);
+size_t stbl_head_screen_scratch(int n, int cap);
 // bf16 copies of fp32 values that are bf16 values, and back (exact).
 void stbl_f32_to_bf16_async(void *out, const float *in, size_t n, cudaStream_t st);
 void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t st);

@@ -75,6 +75,14 @@
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
 // positions expected actual", actual = the uncached experts it routes that no earlier position does.
 // STBL_DRAFT_ALT=1 also finds each draft's runner-up token on the host (stbl_draft_alt; slow, for measuring).
+// STBL_HEAD_SCREEN=1 (default with the draft head's FP8 copy, which it reuses; 0: off): a forward asked for no logits gets
+// its greedy tokens by certified screening: the FP8 copy of the output head (the draft's, else its own) scores every row, a per-row bound (Cauchy-Schwarz plus the fp32 rounding) keeps
+// the rows that can be the top one, and only those are computed from the BF16 head in the full head's arithmetic, so the
+// tokens and the top logits (stbl_top1) are the full head's bit for bit; more than kScreenCap candidates at a
+// position: the full head. =2 (log only): screens next to the full head and checks them. Candidate counts at close.
+// STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
+// decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
+// draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
 // STBL_DRAFT_TOPK=FILE appends per draft (measuring, slow): int32 pos, token, then per draft position k the top 16 of
 // logits + markov bias (int32 ids[16], float values[16]) and the top 64 of the logits alone (int32 ids[64], float[64]).
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
@@ -189,6 +197,7 @@ struct Layer {
 };
 
 constexpr int kMaxPos = 8;  // positions per forward
+constexpr int kScreenCap = 4096;  // STBL_HEAD_SCREEN: candidate rows per position before the full head
 
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
 
@@ -452,7 +461,18 @@ struct stbl_model {
     float *ds_embs = nullptr, *ds_pv = nullptr;  // markov embeddings of the drafts; argmax scratch
     uint8_t *ds_head8 = nullptr, *ds_head8_s = nullptr;  // STBL_DS_HEAD8: FP8 copy of the output head for the drafts
     int *ds_ids = nullptr, *ds_pi = nullptr;
-    bool draft_alt = false;
+    // STBL_HEAD_SCREEN: the FP8 head copy (ds_head8's or its own), per-row bounds, scratch, results [kMaxPos][4]; the
+    // last screened forward's top logits (top1_n positions, -1: none); candidate counts per position, fallbacks, and
+    // (=2) positions where screening and the full head disagree
+    int head_screen = 0, top1_n = -1;
+    uint8_t *head8 = nullptr, *head8_s = nullptr;
+    float *hs_c = nullptr;
+    void *hs_scr = nullptr;
+    int *hs_dev = nullptr;
+    float top1[kMaxPos] = {};
+    std::vector<int> hs_counts;
+    uint64_t hs_fallback = 0, hs_bad = 0;
+    bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
     std::vector<float> ds_conf;
@@ -2451,9 +2471,15 @@ void ds_block(stbl_model *m, int L, int i) {
     std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
 }
 
+// run.py's --conf auto: verify seconds ~ a + s * positions, draft_s the draft's seconds.
+struct DraftRule {
+    double a, s, draft_s;
+};
+
 // Drafts the kDsBlock tokens after `token`, the greedy token following the last position. ids[k] is
-// the guess for the position k + 1 after `token`; conf[k] its confidence logit.
-void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
+// the guess for the position k + 1 after `token`; conf[k] its confidence logit. Returns kDsBlock; with a rule
+// (STBL_DRAFT_LAZY), only the drafts the rule verifies, their count (the rest: ids -1, conf NaN past the deciding one).
+int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr) {
     const Cfg &c = m->c;
     if (!m->ds) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
     if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
@@ -2473,14 +2499,50 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
-    if (m->ds_head8) {  // STBL_DS_HEAD8: drafts only steer the verification, so an FP8 head reading half the bytes will do
-        stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
-        stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, c.vocab, c.dim, 0, n, m->st);
-    } else {
-        stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
-    }
-    const std::vector<float> xk = to_host(m, m->t0, n * c.dim);  // also completes the blocks and the output head
+    auto head = [&] {
+        if (m->ds_head8) {  // STBL_DS_HEAD8: drafts only steer the verification, so an FP8 head reading half the bytes will do
+            stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
+            stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, c.vocab, c.dim, 0, n, m->st);
+        } else {
+            stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+        }
+    };
+    if (!rule) head();
+    const std::vector<float> xk = to_host(m, m->t0, n * c.dim);  // also completes the blocks (and the output head)
     trace_ev(m, 'h', 0, 0);
+    const int R = 256;
+    auto confidence = [&](int k, const float *emb) {  // draft k's: its block output and the markov embedding of the token before
+        double s = 0;
+        for (int d = 0; d < c.dim; d++) s += (double)m->ds_conf[d] * xk[(size_t)k * c.dim + d];
+        for (int d = 0; d < R; d++) s += (double)m->ds_conf[c.dim + d] * emb[d];
+        return (float)s;
+    };
+    if (rule) {  // drafts_to_verify step by step: its expected time per token falls to one minimum, so stop at the first rise
+        for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
+        stbl_embed(m->ds_emb, m->ds_mk_embd, token, R, 1, m->st);
+        double acc = 1, tokens = 1, best = (rule->draft_s + rule->a + rule->s * 1) / tokens;
+        int nv = 0;
+        for (int k = 0; k < n; k++) {
+            conf[k] = confidence(k, to_host(m, m->ds_emb, R).data());
+            acc *= 1 / (1 + exp(-(1.15 * conf[k] - 0.1)));
+            tokens += acc;
+            const double per_token = (rule->draft_s + rule->a + rule->s * (k + 2)) / tokens;
+            if (!(per_token < best)) break;
+            best = per_token, nv = k + 1;
+            if (k == 0) head();
+            stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
+            stbl_argmax_add(m->ds_ids + k, m->logits + (size_t)k * c.vocab, m->ds_bias, c.vocab, m->ds_pv, m->ds_pi, m->st);
+            if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
+        }
+        if (nv) {
+            int id[kDsBlock];
+            CK(cudaMemcpyAsync(id, m->ds_ids, nv * sizeof(int), cudaMemcpyDeviceToHost, m->st));
+            CK(cudaStreamSynchronize(m->st));
+            std::copy(id, id + nv, ids);
+        }
+        trace_ev(m, 'e', 0, 0);
+        return nv;
+    }
     if (m->dsguess > 0 || m->costlog) {  // STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams
         const int E = c.experts;
         m->dsg_pred.assign(c.layers, {});
@@ -2506,7 +2568,6 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
         m->cost_ready = m->costlog != nullptr;
         std::fill(m->cost_act, m->cost_act + kMaxPos, 0);
     }
-    const int R = 256;
     for (int k = 0; k < n; k++) {  // on the device: the markov bias of the previous token, then argmax
         if (k == 0) stbl_embed(m->ds_emb, m->ds_mk_embd, token, R, 1, m->st);
         else stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k - 1, R, m->st);
@@ -2547,14 +2608,9 @@ void ds_draft(stbl_model *m, int token, int *ids, float *conf) {
     std::vector<int> id(n);
     CK(cudaMemcpyAsync(id.data(), m->ds_ids, n * sizeof(int), cudaMemcpyDeviceToHost, m->st));
     const std::vector<float> emb = to_host(m, m->ds_embs, n * R);  // completes the copy above too
-    for (int k = 0; k < n; k++) {
-        ids[k] = id[k];
-        double s = 0;
-        for (int d = 0; d < c.dim; d++) s += (double)m->ds_conf[d] * xk[(size_t)k * c.dim + d];
-        for (int d = 0; d < R; d++) s += (double)m->ds_conf[c.dim + d] * emb[(size_t)k * R + d];
-        conf[k] = (float)s;
-    }
+    for (int k = 0; k < n; k++) ids[k] = id[k], conf[k] = confidence(k, emb.data() + (size_t)k * R);
     trace_ev(m, 'e', 0, 0);
+    return n;
 }
 
 void load_predictor(stbl_model *m, const std::string &path) {
@@ -2836,8 +2892,26 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     mark(m, T_HEAD);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
-    stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
-    std::vector<float> lg = to_host(m, m->logits, n * c.vocab);  // also completes the stream (one_hot)
+    const bool screen = m->head_screen == 2 || (m->head_screen == 1 && !logits_out);
+    int hs[kMaxPos][4];
+    bool full = !screen;
+    if (screen) {  // STBL_HEAD_SCREEN
+        stbl_gemv_fp8w_n(m->logits, m->head8, m->head8_s, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+        stbl_head_screen(m->hs_dev, m->logits, m->hs_c, m->head, m->xn, c.vocab, c.dim, n, kScreenCap, m->hs_scr, m->st);
+        CK(cudaMemcpyAsync(hs, m->hs_dev, sizeof(int) * 4 * n, cudaMemcpyDeviceToHost, m->st));
+        CK(cudaStreamSynchronize(m->st));  // also completes the stream (one_hot)
+        for (int j = 0; j < n; j++) {
+            m->hs_counts.push_back(hs[j][1]);
+            if (hs[j][1] < 1 || hs[j][1] > kScreenCap) full = true;
+        }
+        if (full) m->hs_fallback++;
+        if (m->head_screen == 2) full = true;
+    }
+    std::vector<float> lg;
+    if (full) {
+        stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+        lg = to_host(m, m->logits, n * c.vocab);  // also completes the stream (one_hot)
+    }
     mark(m, T_HC);
     if (m->timing == 2) {
         CK(cudaEventSynchronize(m->tev[m->tev_n - 1]));
@@ -2854,10 +2928,36 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     }
     m->pos += n;
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
+    m->top1_n = screen && m->head_screen == 1 ? n : -1;
     for (int j = 0; j < n; j++) {
+        if (!full) {
+            next[j] = hs[j][0];
+            memcpy(&m->top1[j], &hs[j][2], 4);
+            continue;
+        }
         const float *row = lg.data() + (size_t)j * c.vocab;
         next[j] = (int)(std::max_element(row, row + c.vocab) - row);
+        if (!screen) continue;
+        if (m->head_screen == 1) m->top1[j] = row[next[j]];
+        else if (hs[j][1] >= 1 && hs[j][1] <= kScreenCap && (hs[j][0] != next[j] || memcmp(&row[next[j]], &hs[j][2], 4))) m->hs_bad++;
     }
+}
+
+// STBL_HEAD_SCREEN: the FP8 copy of the output head (the draft's if loaded) and each row's bound.
+void head_screen_init(stbl_model *m) {
+    const Cfg &c = m->c;
+    if (m->ds_head8) {
+        m->head8 = m->ds_head8, m->head8_s = m->ds_head8_s;
+    } else {
+        CK(cudaMalloc(&m->head8, (size_t)c.vocab * c.dim));
+        CK(cudaMalloc(&m->head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
+        stbl_quant_fp8_tiles(m->head8, m->head8_s, m->head, c.vocab, c.dim, m->st);
+    }
+    m->hs_c = dalloc(c.vocab);
+    stbl_head_bound(m->hs_c, m->head, m->head8, m->head8_s, c.vocab, c.dim, m->st);
+    CK(cudaMalloc(&m->hs_scr, stbl_head_screen_scratch(kMaxPos, kScreenCap)));
+    CK(cudaMalloc(&m->hs_dev, kMaxPos * 4 * sizeof(int)));
+    CK(cudaStreamSynchronize(m->st));
 }
 
 // Keeps the first `keep` positions of the last forward and drops the rest.
@@ -3026,6 +3126,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
+    const char *hs = getenv("STBL_HEAD_SCREEN");
+    m->head_screen = hs && hs[0] ? atoi(hs) : m->ds_head8 ? 1 : 0;
+    if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
     if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
         m->lwp = new PfState();
         PfState &p = *m->lwp;
@@ -3221,6 +3324,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *da = getenv("STBL_DRAFT_ALT"); da && da[0] && atoi(da)) m->draft_alt = true;
     if (const char *dt = getenv("STBL_DRAFT_TOPK"); dt && dt[0] && !(m->draft_topk = fopen(dt, "wb")))
         throw std::runtime_error("cannot open STBL_DRAFT_TOPK");
+    const char *dl = getenv("STBL_DRAFT_LAZY");
+    m->draft_lazy = !dl || !dl[0] || atoi(dl);
+    if (m->draft_alt || m->draft_topk || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
@@ -3343,8 +3449,26 @@ void stbl_draft_alt(const stbl_model *m, int *alt) {
 
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
     try {
-        ds_draft(m, token, ids, conf);
-        return kDsBlock;
+        return ds_draft(m, token, ids, conf);
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+int stbl_head_screen_mode(const stbl_model *m) { return m->head_screen; }
+
+int stbl_top1(const stbl_model *m, float *out) {
+    std::copy(m->top1, m->top1 + std::max(m->top1_n, 0), out);
+    return m->top1_n;
+}
+
+int stbl_draft_lazy(const stbl_model *m) { return m->ds && m->draft_lazy; }
+
+int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
+    try {
+        const DraftRule rule{a, s, draft_s};
+        return ds_draft(m, token, ids, conf, &rule);
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
@@ -3425,6 +3549,20 @@ void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
 }
 
 void stbl_close(stbl_model *m) {
+    if (m && m->head_screen && !m->hs_counts.empty()) {
+        std::vector<int> v = m->hs_counts;
+        std::sort(v.begin(), v.end());
+        auto q = [&](double f) { return v[std::min(v.size() - 1, (size_t)(f * v.size()))]; };
+        std::string h;
+        for (int lo = 0, hi = 2; lo <= kScreenCap; lo = hi + 1, hi = hi * 2) {
+            const size_t k = std::upper_bound(v.begin(), v.end(), std::min(hi, kScreenCap)) - std::lower_bound(v.begin(), v.end(), lo);
+            if (k) h += " " + std::to_string(lo) + "-" + std::to_string(std::min(hi, kScreenCap)) + ":" + std::to_string(k);
+        }
+        const size_t over = v.end() - std::upper_bound(v.begin(), v.end(), kScreenCap);
+        fprintf(stderr, "stbl: head screen: %zu positions, candidates median %d p90 %d p99 %d max %d; histogram%s >%d:%zu; "
+                "full-head forwards %llu; mismatches %llu\n", v.size(), q(0.5), q(0.9), q(0.99), v.back(), h.c_str(), kScreenCap,
+                over, (unsigned long long)m->hs_fallback, (unsigned long long)m->hs_bad);
+    }
     if (m && m->dump) fclose(m->dump);
     if (m && m->dump_routes) fclose(m->dump_routes);
     if (m && m->dump_moe) fclose(m->dump_moe);
