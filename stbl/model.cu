@@ -375,7 +375,7 @@ struct stbl_model {
     // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward (not with
     // early fronts, which would overwrite moe_xq before the back half reads it); xq_attn: m->xq holds x's quantization
     // for attention part 0 (block_front); xq2: q_norm's quantization.
-    int fuse = 0;
+    int fuse = 0, fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm
     bool fuse_xq = false, xq_attn = false;
     float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
@@ -1895,10 +1895,10 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     if (!m->graph_now) cs += (size_t)m->pos * c.rope;
     if (part == 0) {
         gemv_n(m, l.wq_a, m->t0, x, n, true, m->xq_attn && l.wq_a.type == QT_STBL_E4M3);
-        const bool q2 = fz && stbl_norm_q(m->qr, m->xq2, m->t0, l.q_norm, n, c.q_rank, c.eps, nullptr, nullptr, 0, m->st);
+        const bool q2 = fz && !(m->fuse_skip & 2) && stbl_norm_q(m->qr, m->xq2, m->t0, l.q_norm, n, c.q_rank, c.eps, nullptr, nullptr, 0, m->st);
         if (!q2) stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
         gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);  // before wq_b, which requantizes m->xq
-        if (!fz || !stbl_norm_q(m->kvs, nullptr, m->t0, l.kv_norm, n, c.head_dim, c.eps, cs, cs_pos, c.rope, m->st)) {
+        if (!fz || (m->fuse_skip & 4) || !stbl_norm_q(m->kvs, nullptr, m->t0, l.kv_norm, n, c.head_dim, c.eps, cs, cs_pos, c.rope, m->st)) {
             stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
             rope_pos(m, ratio, m->kvs, c.head_dim, n, 1, c.head_dim, 0);
             stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
@@ -1915,7 +1915,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                 if (q2 && l.idx_wq_b.type == QT_STBL_E4M3)
                     stbl_gemv_fp8_n(m->idx_q, l.idx_wq_b.w, l.idx_wq_b.s, m->xq2, l.idx_wq_b.rows, l.idx_wq_b.k, 1, n, m->st);
                 else gemv_n(m, l.idx_wq_b, m->idx_q, m->qr, n, true);
-                if (!fz || !stbl_rope_quant_n(m->idx_q, (size_t)c.ih * c.idim, cs, cs_pos, n, c.ih, c.idim, c.rope, 0, 1, m->st)) {
+                if (!fz || (m->fuse_skip & 8) || !stbl_rope_quant_n(m->idx_q, (size_t)c.ih * c.idim, cs, cs_pos, n, c.ih, c.idim, c.rope, 0, 1, m->st)) {
                     rope_pos(m, ratio, m->idx_q, (size_t)c.ih * c.idim, n, c.ih, c.idim, 0);
                     stbl_act_quant_fp4(m->idx_q, n * c.ih * c.idim, 32, 0, m->st);
                 }
@@ -1938,7 +1938,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                            pd, (int)m->pos, n, c.head_dim, m->st);
         }
         mark(m, T_ATTN);
-        if (!fz || !stbl_rope_quant_n(m->o, qd, cs, cs_pos, n, c.heads, c.head_dim, c.rope, 1, 0, m->st)) {
+        if (!fz || (m->fuse_skip & 16) || !stbl_rope_quant_n(m->o, qd, cs, cs_pos, n, c.heads, c.head_dim, c.rope, 1, 0, m->st)) {
             rope_pos(m, ratio, m->o, qd, n, c.heads, c.head_dim, 1);
             stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
         }
@@ -2837,7 +2837,7 @@ void block_front(stbl_model *m, int il, int n) {
     graph_part(m, gkey(m, il, n, 0), [&] {
         stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                         c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-        const bool f0 = (m->fuse & 1) && !m->dump_attn && l.wq_a.type == QT_STBL_E4M3 &&
+        const bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == QT_STBL_E4M3 &&
                         stbl_hc_pre_norm(m->xn, m->xq, m->t0, m->h, m->pre_mix, l.norm[0], c.hc, c.dim, c.eps, n, m->st);
         if (!f0) stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
         if (m->dump_attn) {
@@ -2868,7 +2868,7 @@ void block_front(stbl_model *m, int il, int n) {
         stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
                         c.sinkhorn, c.eps, c.hc_eps, n, m->st);
         const bool xe = moe_xq_early(m, l);
-        if (!((m->fuse & 1) || xe) ||
+        if (!(((m->fuse & 1) && !(m->fuse_skip & 32)) || xe) ||
             !stbl_hc_pre_norm(m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, m->pre_attn, l.norm[1], c.hc, c.dim, c.eps, n, m->st)) {
             if (xe) throw std::runtime_error("STBL_FUSE: ffn norm shape not covered");
             stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
@@ -2954,7 +2954,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     m->graph_now = false;
     m->fuse_xq = false;
     mark(m, T_HEAD);
-    if (!(m->fuse & 1) || !stbl_hc_pre_norm(m->xn, nullptr, m->t0, m->h, m->pre_mix, m->out_norm, c.hc, c.dim, c.eps, n, m->st)) {
+    if (!(m->fuse & 1) || (m->fuse_skip & 32) || !stbl_hc_pre_norm(m->xn, nullptr, m->t0, m->h, m->pre_mix, m->out_norm, c.hc, c.dim, c.eps, n, m->st)) {
         stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
         stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
     }
@@ -3296,6 +3296,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *gr = getenv("STBL_GRAPH"); gr && gr[0]) m->graphs = atoi(gr) != 0;
     if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) m->attn_batch = atoi(ab) != 0;
     if (const char *fz = getenv("STBL_FUSE"); fz && fz[0]) m->fuse = atoi(fz) & 3;
+    if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->fuse_skip = atoi(fs);
     m->xq2 = dalloc(NP * c.q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
     m->pre_mix0 = m->pre_mix, m->h0 = m->h;
