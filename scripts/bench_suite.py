@@ -7,7 +7,7 @@
 用法：
   bench_suite.py fetch [--bench DIR]                       下载钉死版本的基准文件（只取用到的样本）
   bench_suite.py build [--bench DIR]                       编码成 token id：DIR/inputs/<样本>.json
-  bench_suite.py run OUT NAME [--bench DIR] [--lib SO]     跑一个样本：OUT/NAME.pt（逐轮 token id）、OUT/NAME.json（统计）
+  bench_suite.py run OUT NAME [--bench DIR] [--lib SO] [--cap N]  跑一个样本（--cap：每轮生成上限改小，快检用）：OUT/NAME.pt（逐轮 token id）、OUT/NAME.json（统计）
   bench_suite.py summary OUT [--bench DIR]                 汇总表与合并平均
 
 多轮会话（tau-*）：不用模拟用户，按数据集记录的轨迹回放——用户话语与工具结果取自轨迹，助手每一轮由模型贪心生成
@@ -167,7 +167,7 @@ def build(bench):
               f"(first {len(ids[0])}, later max {max(map(len, ids[1:]), default=0)})")
 
 
-def run(out_path, name, bench, lib_path):
+def run(out_path, name, bench, lib_path, cap=0):
     import torch
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
     from run import VerifyCost, drafts_to_verify
@@ -175,7 +175,7 @@ def run(out_path, name, bench, lib_path):
     tok = AutoTokenizer.from_pretrained(CKPT)
     eos = tok.eos_token_id
     spec = json.load(open(f"{bench}/inputs/{name}.json"))
-    turns, cap = [t["ids"] for t in spec["turns"]], spec["tokens"]
+    turns, cap = [t["ids"] for t in spec["turns"]], cap or spec["tokens"]  # --cap: a shorter per-turn limit (quick checks)
     ctx = -(-(sum(map(len, turns)) + len(turns) * (cap + 2) + 64) // 256) * 256
     os.environ.setdefault("STBL_DSPARK", "1")
 
@@ -338,13 +338,14 @@ def main():
     ap.add_argument("args", nargs="*")
     ap.add_argument("--bench", default=BENCH)
     ap.add_argument("--lib", default=os.path.join(APP, "stbl", "libstbl.so"))
+    ap.add_argument("--cap", type=int, default=0, help="run: generate at most this many tokens per turn")
     a = ap.parse_args()
     if a.cmd == "fetch":
         fetch(a.bench)
     elif a.cmd == "build":
         build(a.bench)
     elif a.cmd == "run":
-        run(out_dir(a.args[0]), a.args[1], a.bench, a.lib)
+        run(out_dir(a.args[0]), a.args[1], a.bench, a.lib, a.cap)
     else:
         print(summary(a.args[0]))
 
