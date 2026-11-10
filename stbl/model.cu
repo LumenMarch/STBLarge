@@ -1349,27 +1349,39 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     Layer &l = m->L[il];
     const int E = c.experts;
     mark(m, T_ROUTER);
-    router_gemv(l, m->router, x, E, c.dim, n, m->st);
-    stbl_sqrt_softplus(m->router, n * E, m->st);
     const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
+    const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
+    // STBL_FUSE bit 2: router, router2, router3 are consecutive [kMaxPos][E] blocks (as in route_h): the routers' scores
+    // in one sqrt_softplus and one copy to the host over the span from router to the last one's n rows (the rows past n
+    // of the blocks before are scratch nobody reads)
+    const int nr = 1 + ahead + ahead2;
+    const bool rjoin = (m->fuse & 2) && !learned1 && !learned2 && (nr == 1 || ahead) &&
+                       m->router2 == m->router + (size_t)kMaxPos * E && m->router3 == m->router2 + (size_t)kMaxPos * E;
+    const size_t rspan = (size_t)(nr - 1) * kMaxPos * E + (size_t)n * E;
+    router_gemv(l, m->router, x, E, c.dim, n, m->st);
+    if (!rjoin) stbl_sqrt_softplus(m->router, n * E, m->st);
     if (ahead) {
         router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
-        stbl_sqrt_softplus(m->router2, n * E, m->st);
+        if (!rjoin) stbl_sqrt_softplus(m->router2, n * E, m->st);
     }
     if (ahead2) {
         router_gemv(m->L[il + 2], m->router3, x, E, c.dim, n, m->st);
-        stbl_sqrt_softplus(m->router3, n * E, m->st);
+        if (!rjoin) stbl_sqrt_softplus(m->router3, n * E, m->st);
     }
-    const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
+    if (rjoin) stbl_sqrt_softplus(m->router, (int)rspan, m->st);
     if (learned1 || learned2) stbl_rms_norm(m->pr_xs, x, m->pr_one, n, c.dim, 1e-6f, m->st);
     if (learned1) learned_queue(m, m->pr[1], il + 1, n);
     if (learned2) learned_queue(m, m->pr[2], il + 2, n);
     // the router scores come back behind route_ev; the shared expert queued after it runs while the host routes
     float *rh = m->route_h;
     const size_t RS = (size_t)kMaxPos * E;
-    CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
-    if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
-    if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    if (rjoin) {
+        CK(cudaMemcpyAsync(rh, m->router, rspan * 4, cudaMemcpyDeviceToHost, m->st));
+    } else {
+        CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+        if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+        if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    }
     CK(m->capturing ? cudaEventRecordWithFlags(m->route_ev[il & 1], m->st, cudaEventRecordExternal)
                     : cudaEventRecord(m->route_ev[il & 1], m->st));
     mark(m, T_SHARED);
@@ -3264,14 +3276,14 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->kvs = dalloc(NP * c.head_dim); m->compk = dalloc(NP * c.head_dim); m->compg = dalloc(NP * c.head_dim);
     m->low = dalloc(NP * c.o_groups * c.o_rank);
     m->idx_q = dalloc(NP * c.ih * c.idim); m->idx_w = dalloc(NP * c.ih); m->idx_score = dalloc(ctx);
-    m->router = dalloc(NP * c.experts); m->moe_xq = dalloc(NP * c.dim);
+    m->router = dalloc(3 * NP * c.experts); m->moe_xq = dalloc(NP * c.dim);  // router, router2, router3 (moe_front)
     m->moe_g = dalloc(NP * c.topk * c.inter);  // one row per (position, rank) pair; also the shared expert's
     m->moe_u = dalloc(NP * c.topk * c.inter); m->moe_mid = dalloc(NP * c.topk * c.inter);
     m->moe_out = dalloc(NP * c.dim);
     m->moe_eo = dalloc(NP * c.topk * c.dim);
     if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
-    m->router2 = dalloc(NP * c.experts);
-    m->router3 = dalloc(NP * c.experts);
+    m->router2 = m->router + NP * c.experts;
+    m->router3 = m->router2 + NP * c.experts;
     CK(cudaMallocHost(&m->route_h, 3 * NP * c.experts * sizeof(float)));
     for (int i = 0; i < 2; i++) {
         CK(cudaEventCreateWithFlags(&m->route_ev[i], cudaEventDisableTiming));
