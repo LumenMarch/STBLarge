@@ -1,6 +1,7 @@
 // ---- layer-wise prefill (prefill_kernels.cuh) ------------------------------------------------------------------------
 
-// STBL_PF_TREE2=1: the tree GEMMs of FP8 and checkpoint-layout MXFP4 weights run as k_pf_tree2 (0: k_pf_tree);
+// STBL_PF_TREE2=1: the tree GEMMs of FP8 and checkpoint-layout MXFP4 weights run as k_pf_tree2 (2: with three weight
+// stages in flight; 0: k_pf_tree);
 // stbl_pf_tree_mode sets it (benchmarks).
 static int g_pf_tree2 = [] {
     const char *e = getenv("STBL_PF_TREE2");
@@ -31,15 +32,19 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
     if (g_pf_tree2 && fmt != 1 && occ != 2 && ku) {  // STBL_PF_TREE2: weights staged through shared memory
         static bool attr = false;
         if (!attr) {
-            cudaFuncSetAttribute(k_pf_tree2<0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(0, 1));
-            cudaFuncSetAttribute(k_pf_tree2<0, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(0, 2));
-            cudaFuncSetAttribute(k_pf_tree2<2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(2, 1));
-            cudaFuncSetAttribute(k_pf_tree2<2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(2, 2));
+#define PFA(F, T, N) cudaFuncSetAttribute(k_pf_tree2<F, T, N>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(F, T, N))
+            PFA(0, 1, 2), PFA(0, 2, 2), PFA(2, 1, 2), PFA(2, 2, 2), PFA(0, 1, 3), PFA(0, 2, 3), PFA(2, 1, 3), PFA(2, 2, 3);
+#undef PFA
             attr = true;
         }
-#define PFT2(F, T) k_pf_tree2<F, T><<<g, 256, pf_tree2_smem(F, T), st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
-        if (fmt == 0) tr == 1 ? PFT2(0, 1) : PFT2(0, 2);
-        else tr == 1 ? PFT2(2, 1) : PFT2(2, 2);
+#define PFT2(F, T, N) k_pf_tree2<F, T, N><<<g, 256, pf_tree2_smem(F, T, N), st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
+        if (g_pf_tree2 == 2) {
+            if (fmt == 0) tr == 1 ? PFT2(0, 1, 3) : PFT2(0, 2, 3);
+            else tr == 1 ? PFT2(2, 1, 3) : PFT2(2, 2, 3);
+        } else {
+            if (fmt == 0) tr == 1 ? PFT2(0, 1, 2) : PFT2(0, 2, 2);
+            else tr == 1 ? PFT2(2, 1, 2) : PFT2(2, 2, 2);
+        }
 #undef PFT2
     } else if (occ == 2) {
         const dim3 g1(GRID(max_cols, kPfBC), GRID(rows, 64), nmats);

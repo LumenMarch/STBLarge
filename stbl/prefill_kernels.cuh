@@ -194,17 +194,17 @@ __device__ __forceinline__ void pf_wait() { asm volatile("cp.async.wait_group %0
 // the current stage computes, and the column checks per four columns: the same products, tree and block order, so the
 // same values. Shared row s of a stage holds tile row (s % 64) * TR + s / 64 (a warp's lanes read consecutive rows; the
 // row pitch WB + 16 bytes keeps their 16-byte reads apart). Dynamic shared memory: pf_tree2_smem(FMT, TR).
-constexpr int pf_tree2_smem(int fmt, int tr) {
-    return kPfBC * (4 * 32 + 4) * 4 + 2 * 64 * tr * ((fmt == 0 ? 128 : 64) + 16) + (fmt == 0 ? 0 : 2 * 64 * tr * 4);
+constexpr int pf_tree2_smem(int fmt, int tr, int ns = 2) {
+    return kPfBC * (4 * 32 + 4) * 4 + ns * 64 * tr * ((fmt == 0 ? 128 : 64) + 16) + (fmt == 0 ? 0 : ns * 64 * tr * 4);
 }
-template <int FMT, int TR>
+template <int FMT, int TR, int NS = 2>  // NS: weight stages in flight (STBL_PF_TREE2=2: 3)
 __global__ void __launch_bounds__(256, 1) k_pf_tree2(const PfMat *mats, int rows, int k, int ldx, int ldy, int round_out,
                                                      int out_bf16) {
     constexpr int KB = 4, XP = KB * 32 + 4, RT = 64 * TR, WB = FMT == 0 ? 128 : 64, WP = WB + 16, CH = WB / 16;
     extern __shared__ __align__(16) uint8_t pf_sm[];
     float(*xs)[XP] = (float(*)[XP])pf_sm;
-    uint8_t *ws = pf_sm + kPfBC * XP * 4;   // [2][RT][WP]
-    uint32_t *ss = (uint32_t *)(ws + 2 * RT * WP);  // FMT 2: [2][RT], the 4 blocks' scales of each row
+    uint8_t *ws = pf_sm + kPfBC * XP * 4;   // [NS][RT][WP]
+    uint32_t *ss = (uint32_t *)(ws + NS * RT * WP);  // FMT 2: [NS][RT], the 4 blocks' scales of each row
     __shared__ float fp4[16];
     if (threadIdx.x < 16) fp4[threadIdx.x] = kFp4[threadIdx.x];
     const PfMat &M = mats[blockIdx.z];
@@ -251,21 +251,23 @@ __global__ void __launch_bounds__(256, 1) k_pf_tree2(const PfMat *mats, int rows
         pf_commit();
     };
     xload(0);
-    wload(0, 0);
-    for (int kb0 = 0, b = 0; kb0 < nblk; kb0 += KB, b ^= 1) {
-        __syncthreads();  // the previous stage's xs and buffer b ^ 1 are read
+#pragma unroll
+    for (int st = 0; st < NS - 1; st++) {
+        if (st * KB < nblk) wload(st * KB, st);
+        else pf_commit();
+    }
+    for (int kb0 = 0, b = 0; kb0 < nblk; kb0 += KB, b = b + 1 == NS ? 0 : b + 1) {
+        __syncthreads();  // the previous stage's xs and buffer (b + NS - 1) % NS are read
 #pragma unroll
         for (int u = 0; u < 8; u++) {
             const int i = threadIdx.x + 256 * u;
             *(float4 *)&xs[i / 32][(i % 32) * 4] = xn[u];
         }
-        if (kb0 + KB < nblk) {
-            wload(kb0 + KB, b ^ 1);
-            xload(kb0 + KB);
-            pf_wait<1>();
-        } else {
-            pf_wait<0>();
-        }
+        const int nx = kb0 + (NS - 1) * KB;  // the stage read now
+        if (nx < nblk) wload(nx, b == 0 ? NS - 1 : b - 1);
+        else pf_commit();
+        if (kb0 + KB < nblk) xload(kb0 + KB);
+        pf_wait<NS - 1>();
         __syncthreads();
         if (ncw <= 0) continue;
 #pragma unroll

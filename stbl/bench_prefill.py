@@ -191,7 +191,7 @@ for name, rows, k in (("wq_b", 32768, 1280), ("wo_b", 5120, 8192), ("shared w1",
     w, s = rand_fp8(rows, k)
     x = acts(300, k)
     ys = []
-    for mode in (0, 1):
+    for mode in (0, 1, 2):
         lib.stbl_pf_tree_mode(mode)
         y = torch.zeros(300, rows, device=dev)
         m = mats([(w, s, x, None, y, None, 300)])
@@ -203,8 +203,9 @@ for name, rows, k in (("wq_b", 32768, 1280), ("wo_b", 5120, 8192), ("shared w1",
             yy = torch.zeros(N, rows, device=dev)
             mm = mats([(w, s, xx, None, yy, None, N)])
             t = timed(lambda: lib.stbl_pf_tree(p(mm), 1, N, 0, 2, rows, k, k, rows, 1, 0, st), reps=3)
-            print(f"  FP8 {'tree2' if mode else 'tree '} {name} N={N}: {t * 1e3:.2f} ms, {rows * k * N / t / 1e12:.2f} T MAC/s", flush=True)
+            print(f"  FP8 {('tree ', 'tree2', 'tree2/3')[mode]} {name} N={N}: {t * 1e3:.2f} ms, {rows * k * N / t / 1e12:.2f} T MAC/s", flush=True)
     check(f"FP8 tree2 vs tree {name} (300 columns)", ys[1], ys[0])
+    check(f"FP8 tree2/3 vs tree {name} (300 columns)", ys[2], ys[0])
 for name, rows, k in (("expert gate", 2304, 5120), ("expert down", 5120, 2304)):
     E = 8
     ws = [rand_mx(rows, k) for _ in range(E)]
@@ -212,7 +213,7 @@ for name, rows, k in (("expert gate", 2304, 5120), ("expert down", 5120, 2304)):
     X = acts(512, k)
     idx = [torch.randint(0, 512, (n,), device=dev, dtype=torch.int32) for n in (1, 7, 33, 64, 65, 100, 130, 3)]
     res = []
-    for fmt, mode in ((1, 0), (2, 0), (2, 1)):
+    for fmt, mode in ((1, 0), (2, 0), (2, 1), (2, 2)):
         lib.stbl_pf_tree_mode(mode)
         outs = [torch.zeros(len(i), rows, device=dev) for i in idx]
         m = mats([((ws[e], None) if fmt == 1 else sp[e]) + (X, idx[e], outs[e], None, len(idx[e])) for e in range(E)])
@@ -221,16 +222,17 @@ for name, rows, k in (("expert gate", 2304, 5120), ("expert down", 5120, 2304)):
         res.append(torch.cat(outs))
     check(f"MXFP4 fmt 2 tree vs fmt 1 tree {name} (8 experts, 1..130 gathered columns)", res[1], res[0])
     check(f"MXFP4 fmt 2 tree2 vs fmt 1 tree {name} (8 experts, 1..130 gathered columns)", res[2], res[0])
+    check(f"MXFP4 fmt 2 tree2/3 vs fmt 1 tree {name} (8 experts, 1..130 gathered columns)", res[3], res[0])
     for per in (32, 64, 128, 512):
         E2 = 16
         sp2 = [split_mx(rand_mx(rows, k)) for _ in range(E2)]
         X2 = acts(per * E2, k)
         Y2 = torch.zeros(per * E2, rows, device=dev)
         m = mats([sp2[e] + (X2[e * per:], None, Y2[e * per:], None, per) for e in range(E2)])
-        for mode in (0, 1):
+        for mode in (0, 1, 2):
             lib.stbl_pf_tree_mode(mode)
             t = timed(lambda: lib.stbl_pf_tree(p(m), E2, per, 2, 2, rows, k, k, rows, 1, 0, st), reps=3)
-            print(f"  MXFP4 fmt 2 {'tree2' if mode else 'tree '} {name} 16 experts x {per} columns: {t * 1e3:.2f} ms, "
+            print(f"  MXFP4 fmt 2 {('tree ', 'tree2', 'tree2/3')[mode]} {name} 16 experts x {per} columns: {t * 1e3:.2f} ms, "
                   f"{E2 * per * rows * k / t / 1e12:.2f} T MAC/s", flush=True)
 lib.stbl_pf_tree_mode(0)
 
