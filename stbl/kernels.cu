@@ -1768,7 +1768,7 @@ __device__ __forceinline__ float norm_r(const float (&v)[PER], int dim, float ep
 
 // hc_pre (t0 = bf16(sum_j pre[j] x[j])) then RMSNorm (out) and, if q, act_quant_fp8 of out into q. One block of 256 per
 // position (blockIdx.x), dim <= 256 PER, dim % 256 == 0.
-template <int PER>
+template <int PER, int HC>
 __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre,
                                                      const float *weight, int hc, int dim, float eps) {
     const int p = blockIdx.x;
@@ -1781,11 +1781,14 @@ __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float
         v[k] = 0.f;
         if (d < dim) {
             float s = 0.f;
-            for (int j = 0; j < hc; j++) s = __fadd_rn(s, __fmul_rn(pre[j], x[(size_t)j * dim + d]));
+#pragma unroll
+            for (int j = 0; j < HC; j++) s = __fadd_rn(s, __fmul_rn(pre[j], x[(size_t)j * dim + d]));
             v[k] = bf16r(s);
-            t0[d] = v[k];
         }
     }
+#pragma unroll
+    for (int k = 0; k < PER; k++)
+        if (threadIdx.x + 256 * k < dim) t0[threadIdx.x + 256 * k] = v[k];
     const float r = norm_r<PER>(v, dim, eps);
 #pragma unroll
     for (int k = 0; k < PER; k++) {
@@ -2166,7 +2169,8 @@ void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, 
 // ---- fused small kernels (STBL_FUSE); each returns 0 (nothing queued) when the shape is not covered ----
 int stbl_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre, const float *weight, int hc, int dim,
                      float eps, int n, cudaStream_t st) {
-#define HPN(P) [&] { k_hc_pre_norm<P><<<n, 256, 0, st>>>(out, q, t0, x, pre, weight, hc, dim, eps); }
+#define HPN(P) [&] { k_hc_pre_norm<P, 4><<<n, 256, 0, st>>>(out, q, t0, x, pre, weight, hc, dim, eps); }
+    if (hc != 4) return 0;
     return per_launch(dim, HPN(2), HPN(5), HPN(20));
 #undef HPN
 }
