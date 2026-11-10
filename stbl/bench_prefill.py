@@ -236,6 +236,33 @@ for name, rows, k in (("expert gate", 2304, 5120), ("expert down", 5120, 2304)):
                   f"{E2 * per * rows * k / t / 1e12:.2f} T MAC/s", flush=True)
 lib.stbl_pf_tree_mode(0)
 
+# ---- prefill sparse attention: k_pf_scores2 / k_pf_attn_out 2 dims per thread (STBL_PF_SCORES2=1 / 2) against the defaults
+lib.stbl_pf_scores_mode.argtypes = [I]
+lib.stbl_pf_sparse_attn.argtypes = [P, P, P, I, P, P, P, I, I, I, I, I, I, I, P, I, I, F, P, P]
+heads, d, w, nq, P0, nkv2 = 64, 512, 128, 48, 4000, 1100
+qa = torch.randn(nq, heads * d, device=dev)
+win = torch.randn(w, d, device=dev)
+kvs = torch.randn(nq, d, device=dev)
+kv2 = torch.randn(nkv2, d, device=dev)
+picks = torch.randint(w, w + nkv2, (nq, 512), device=dev, dtype=torch.int32)
+picks[:, -7:] = -1
+sink = torch.randn(heads, device=dev)
+sc = torch.zeros(nq * 64 * 1024, device=dev)
+outs = []
+for mode in (0, 1, 2):
+    lib.stbl_pf_scores_mode(mode)
+    o = torch.zeros(nq, heads * d, device=dev)
+    lib.stbl_pf_sparse_attn(p(o), p(qa), p(win), w, p(kv2), p(kvs), p(picks), 512, 512, 4, P0, 0, nq, w + 512, p(sink), heads, d,
+                            1 / 512 ** 0.5, p(sc), st)
+    torch.cuda.synchronize()
+    outs.append(o)
+    t = timed(lambda: lib.stbl_pf_sparse_attn(p(o), p(qa), p(win), w, p(kv2), p(kvs), p(picks), 512, 512, 4, P0, 0, nq, w + 512, p(sink),
+                                              heads, d, 1 / 512 ** 0.5, p(sc), st), reps=3)
+    print(f"  sparse attention {nq} queries x {w + 512} picks, mode {mode}: {t * 1e3:.2f} ms", flush=True)
+check("sparse attention scores2 vs default (48 queries)", outs[1], outs[0])
+check("sparse attention scores2 + out 2 dims vs default (48 queries)", outs[2], outs[0])
+lib.stbl_pf_scores_mode(0)
+
 if not TREE_ONLY:
     # ---- strided GEMM: BF16 router, F32 compressor gate / hc_fn, FP8 wo_a grouped
     for name, rows, k, wt_, grp in (("router bf16", 384, 5120, 1, 0), ("comp gate f32", 512, 5120, 0, 0),
