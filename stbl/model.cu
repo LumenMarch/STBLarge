@@ -487,7 +487,7 @@ struct stbl_model {
     // and of a later markov step (moving averages), the rounds' tokens and seconds (decaying sums) and the open round's start
     int conf_price = 0, draft_vocab = 0;  // and STBL_DRAFT_VOCAB
     bool conf_margin = false;
-    double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004, rt_tok = 3.2, rt_sec = 0.22;
+    double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004, rt_tok = 3.2, rt_sec = 0.22, fit_a = 0, fit_s = 0;  // + the caller's last fit
     uint64_t conf_rounds = 0;
     bool round_open = false;
     std::chrono::steady_clock::time_point round_t0;
@@ -2543,7 +2543,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
     };
     if (rule) {  // drafts_to_verify step by step: its expected time per token falls to one minimum, so stop at the first rise
         m->dc_b = 0.9 * m->dc_b + 0.1 * since(t_start);
-        m->round_t0 = t_start, m->round_open = true;
+        m->round_t0 = t_start, m->round_open = true, m->fit_a = rule->a, m->fit_s = rule->s;
         for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
         stbl_embed(m->ds_emb, m->ds_mk_embd, token, R, 1, m->st);
         const bool mg = m->conf_margin;
@@ -3632,7 +3632,8 @@ void stbl_close(stbl_model *m) {
     if (m && m->guess_log) fclose(m->guess_log);
     if (m && m->conf_rounds)
         fprintf(stderr, "stbl: conf auto: draft blocks %.2f ms, first draft (output head + markov) %.2f ms, later markov step "
-                "%.2f ms; rate %.2f tok/s over the last rounds\n", m->dc_b * 1e3, m->dc_hm * 1e3, m->dc_m * 1e3, m->rt_tok / m->rt_sec);
+                "%.2f ms; rate %.2f tok/s over the last rounds; verify fit %.1f + %.1f ms x positions\n", m->dc_b * 1e3, m->dc_hm * 1e3,
+                m->dc_m * 1e3, m->rt_tok / m->rt_sec, m->fit_a * 1e3, m->fit_s * 1e3);
     if (m && m->spec_pf && m->spec_wait > 0) fprintf(stderr, "stbl: spec wait threshold %.2f ms\n", m->spec_wait);
     if (m && m->spec_pf)
         fprintf(stderr, "stbl: spec prefetch: guesses on time %llu, late %llu, reads issued %llu; at their layer: routed and "

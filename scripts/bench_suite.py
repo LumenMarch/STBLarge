@@ -253,6 +253,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         dh0, dm0 = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh0), ctypes.byref(dm0))
         cost, draft_avg = VerifyCost(), 0.022
+        plog = []  # SUITE_PASSES=1：每轮（验证草稿数, 接受数, 草稿 ms, 验证 ms, 置信度）存进 json
         t0 = time.time()
         while len(out) < cap and out[-1] != eos:
             d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
@@ -268,6 +269,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 n_d = drafts_to_verify(list(conf), cost, draft_avg)
             buf, g = step_n([out[-1]] + list(d)[:n_d])
             cost.add(n_d + 1, time.time() - t2)
+            if os.environ.get("SUITE_PASSES"):
+                plog.append([n_d, 0, round((t2 - t1) * 1000, 2), round((time.time() - t2) * 1000, 2), [round(x, 3) for x in conf]])
             t_draft, t_verify, verified = t_draft + t2 - t1, t_verify + time.time() - t2, verified + n_d
             k = 0
             while k < n_d and d[k] == g[k]:
@@ -275,6 +278,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
             keep = min(next((q + 1 for q in range(k + 1) if g[q] == eos), k + 1), cap - len(out))
             check(lib.stbl_rollback(m, keep))  # 引擎里只留下已输出 token 之前的位置（最后一个输出 token 尚未喂入）
             passes += 1
+            if plog:
+                plog[-1][1] = k
             out += g[:keep]
             tops += [top(buf[q]) for q in range(keep)]
         dec_s = time.time() - t0
@@ -287,7 +292,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
               "drafts_verified_per_pass": round(verified / max(passes, 1), 3),
               "draft_ms": round(t_draft / max(passes, 1) * 1000, 1), "verify_ms": round(t_verify / max(passes, 1) * 1000, 1),
               "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
-              "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
+              **({"passes_log": plog} if plog else {}), "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
         stats.append(st)
         print(f"suite: turn {t} prefill {len(feed)} tokens {pre_s:.1f}s ({len(feed) / pre_s:.1f} tok/s); "
               f"decode {len(out)} tokens {dec_s:.1f}s ({st['decode_tok_s']} tok/s), {st['tokens_per_pass']} tokens/pass, "
