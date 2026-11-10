@@ -89,7 +89,9 @@
 // recent stbl_draft_auto rounds, each ending at stbl_rollback) times the expected seconds, in place of the least
 // seconds per token. STBL_CONF_MARGIN=1: a draft's acceptance also from its margin (top 1 - top 2 of logits + markov
 // bias, the argmax kernel's runner-up), so its markov step comes before its choice; the output head is read for the
-// first draft unless even a margin of kMgGate would not verify it (sim/conf_price_eval.py).
+// first draft unless even a margin of kMgGate would not verify it (sim/conf_price_eval.py). STBL_DRAFT_VOCAB=V (with the FP8
+// draft head; default 0: all rows): that rule scores its drafts over the first V vocabulary rows only (BPE ids, roughly
+// by merge order), reading V / vocab of the output head.
 // STBL_DRAFT_TOPK=FILE appends per draft (measuring, slow): int32 pos, token, then per draft position k the top 16 of
 // logits + markov bias (int32 ids[16], float values[16]) and the top 64 of the logits alone (int32 ids[64], float[64]).
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
@@ -483,7 +485,7 @@ struct stbl_model {
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
     // STBL_CONF_PRICE / STBL_CONF_MARGIN: seconds of the draft's blocks, of the first draft's step (output head + markov)
     // and of a later markov step (moving averages), the rounds' tokens and seconds (decaying sums) and the open round's start
-    int conf_price = 0;
+    int conf_price = 0, draft_vocab = 0;  // and STBL_DRAFT_VOCAB
     bool conf_margin = false;
     double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004, rt_tok = 3.2, rt_sec = 0.22;
     uint64_t conf_rounds = 0;
@@ -2554,14 +2556,19 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         auto p_right = [&](float cf, double margin) {
             return mg ? 1 / (1 + exp(-(kMgW[0] * cf + kMgW[1] + kMgW[2] * margin))) : 1 / (1 + exp(-(1.15 * cf - 0.1)));
         };
+        const int V = m->draft_vocab > 0 && m->ds_head8 ? std::min(m->draft_vocab, c.vocab) : c.vocab;  // rows scored
         float hv[256 + 2];  // host: the markov embedding of the newest draft, then its top two values
         int id[kDsBlock];
         std::copy_n(to_host(m, m->ds_emb, R).data(), R, hv);
         auto step = [&](int k) {  // draft k: (with the first, the output head,) markov bias, argmax and the next embedding
             const auto t0 = clk::now();
-            if (k == 0) head();
+            if (k == 0 && V == c.vocab) head();
+            if (k == 0 && V < c.vocab) {  // STBL_DRAFT_VOCAB: logits [n][V]
+                stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
+                stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
+            }
             stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
-            stbl_argmax2_add(m->ds_ids + k, m->ds_top2 + 2 * k, m->logits + (size_t)k * c.vocab, m->ds_bias, c.vocab, m->ds_pv,
+            stbl_argmax2_add(m->ds_ids + k, m->ds_top2 + 2 * k, m->logits + (size_t)k * V, m->ds_bias, V, m->ds_pv,
                              m->ds_pi, m->ds_pv2, m->st);
             if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
             CK(cudaMemcpyAsync(hv, m->ds_emb, R * 4, cudaMemcpyDeviceToHost, m->st));
@@ -3373,6 +3380,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (m->draft_alt || m->draft_topk || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
     if (const char *cp = getenv("STBL_CONF_PRICE"); cp && cp[0]) m->conf_price = atoi(cp);
     if (const char *cm = getenv("STBL_CONF_MARGIN"); cm && cm[0]) m->conf_margin = atoi(cm);
+    if (const char *dv = getenv("STBL_DRAFT_VOCAB"); dv && dv[0]) m->draft_vocab = atoi(dv) / 32 * 32;
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
