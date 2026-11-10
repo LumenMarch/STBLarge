@@ -3176,6 +3176,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;
+    // The load read the resident weights through the page cache (about 5 GiB). Dropped here (STBL_LOAD_DROPCACHE=0: kept), so the
+    // cache allocation right below finds free memory instead of making the kernel reclaim in a hurry, which swaps out
+    // anonymous pages (0.6 - 0.9 GiB per load, serve3). Later buffered reads (Engram rows, embedding rows) read again as needed.
+    if (const char *dc = getenv("STBL_LOAD_DROPCACHE"); !dc || !dc[0] || atoi(dc))
+        for (int fd : f.fd) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
     if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
     const char *rt = getenv("STBL_READ_THREADS");
