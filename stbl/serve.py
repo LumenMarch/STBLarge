@@ -96,7 +96,7 @@ class Engine:
         self.lock = threading.Lock()
         self.waiting = 0                # requests waiting for the lock (the cache warm-up yields to them)
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
-                         "save_s": 0.0, "load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0}
+                         "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0}
         self.load_prefixes()
         log(f"loaded in {self.load_s:.0f}s, ctx {a.ctx}, lib md5 {self.lib_md5[:8]}, {len(self.prefixes)} prefix snapshots from disk")
 
@@ -114,14 +114,14 @@ class Engine:
         n = self.lib.stbl_state_size(self.m)
         buf = np.empty(n, np.uint8)
         self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))
-        self.counters["save_s"] += time.time() - t0
+        self.counters["state_save_s"] += time.time() - t0
         self.counters["saves"] += 1
         return buf
 
     def load_state(self, buf):
         t0 = time.time()
         self.check(self.lib.stbl_state_load(self.m, buf.ctypes.data, buf.nbytes))
-        self.counters["load_s"] += time.time() - t0
+        self.counters["state_load_s"] += time.time() - t0
         self.counters["loads"] += 1
 
     def prefill(self, ids):
