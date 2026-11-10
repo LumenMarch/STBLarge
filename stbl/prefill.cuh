@@ -80,6 +80,7 @@ struct PfState {
     uint8_t *mats_h = nullptr, *mats_d = nullptr;
     size_t bytes = 0;
     double t[8] = {};
+    double read_wait = 0;  // STBL_PF_TIMING: host time waiting for expert reads before a group's GEMMs
 };
 
 namespace {
@@ -909,6 +910,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         widest = std::max(widest, std::get<2>(items[a]));
                         grp.push_back(items[a++]);
                     }
+                    const auto tw = std::chrono::steady_clock::now();
                     for (auto &it : grp) {
                         const int e = std::get<0>(it);
                         if (wjob[e]) {
@@ -916,6 +918,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                             if (wjob[e]->done.load() == 2) throw std::runtime_error("expert read failed");
                         }
                     }
+                    if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
                     CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
                     p.mats_used = 0;
                     std::vector<PfMatH> gu, dn;
@@ -1005,7 +1008,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, w->second.second);
     }
     for (int s : pool_free) m->free_slots.push_back(s);
-    if (p.timing) fprintf(stderr, "stbl: prefill reads %lu experts\n", (unsigned long)rd.reads);
+    if (p.timing) {
+        fprintf(stderr, "stbl: prefill reads %lu experts (%.1f GB), host waits for them %.2fs\n", (unsigned long)rd.reads,
+                rd.reads * (double)(m->L[0].exp_bytes[0] + m->L[0].exp_bytes[1] + m->L[0].exp_bytes[2]) / 1e9, p.read_wait);
+        p.read_wait = 0;
+    }
     if (p.retain)
         fprintf(stderr, "stbl: prefill of %d positions keeps %ld of the %ld experts it read (%ld spare slots, %zu of them cold), "
                 "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());
