@@ -83,6 +83,9 @@
 // STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
+// STBL_DRAFT_EXT_LOG=FILE (measuring) appends per stbl_draft: int32 pos, token, the 5 drafts' ids and conf, then the drafts
+// of a 6- and a 7-position block (more noise tokens) and of a relay (5-position block on the 5th draft, 5 positions on),
+// ids and conf each (int32 / float [6], [6], [7], [7], [5], [5]), and the seconds of the four (float [4]).
 // STBL_DRAFT_TOPK=FILE appends per draft (measuring, slow): int32 pos, token, then per draft position k the top 16 of
 // logits + markov bias (int32 ids[16], float values[16]) and the top 64 of the logits alone (int32 ids[64], float[64]).
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
@@ -475,6 +478,7 @@ struct stbl_model {
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
+    FILE *draft_ext_log = nullptr;  // STBL_DRAFT_EXT_LOG
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
@@ -2336,13 +2340,12 @@ void ds_flush(stbl_model *m) {
     m->ds_pos = m->pos;
 }
 
-// Draft attention for the block at positions i + 1 .. i + kDsBlock: each query sees the window slots of
-// positions <= i and the whole block.
-void ds_attention(stbl_model *m, Layer &l, int i, const float *x, float *out) {
+// Draft attention for the n-position block at positions r0 .. r0 + n - 1 (r0 = i + 1, or later for a relay): each
+// query sees the window slots of positions <= i and the whole block.
+void ds_attention(stbl_model *m, Layer &l, int i, int n, int r0, const float *x, float *out) {
     const Cfg &c = m->c;
-    const int n = kDsBlock;
     const size_t qd = (size_t)c.heads * c.head_dim;
-    auto cs = [&](int j) { return m->rope_plain + (size_t)(i + 1 + j) * c.rope; };
+    auto cs = [&](int j) { return m->rope_plain + (size_t)(r0 + j) * c.rope; };
     gemv_n(m, l.wq_a, m->t0, x, n, true);
     stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
     gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);
@@ -2366,10 +2369,10 @@ void ds_attention(stbl_model *m, Layer &l, int i, const float *x, float *out) {
 }
 
 // Draft MoE: 128 experts, top 3, plus the shared expert.
-void ds_moe(stbl_model *m, int L, const float *x, float *out) {
+void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     const Cfg &c = m->c;
     Layer &l = m->D[L];
-    const int n = kDsBlock, E = kDsExperts, K = kDsTopk;
+    const int E = kDsExperts, K = kDsTopk;
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);
@@ -2450,22 +2453,21 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
     stbl_moe_sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
 }
 
-void ds_block(stbl_model *m, int L, int i) {
+void ds_block(stbl_model *m, int L, int i, int n, int r0) {
     const Cfg &c = m->c;
     Layer &l = m->D[L];
-    const int n = kDsBlock;
     stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
-    ds_attention(m, l, i, m->xn, m->sub);
+    ds_attention(m, l, i, n, r0, m->xn, m->sub);
     stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
     stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->h, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
-    ds_moe(m, L, m->xn, m->sub);
+    ds_moe(m, L, n, m->xn, m->sub);
     stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
     std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
@@ -2479,24 +2481,28 @@ struct DraftRule {
 // Drafts the kDsBlock tokens after `token`, the greedy token following the last position. ids[k] is
 // the guess for the position k + 1 after `token`; conf[k] its confidence logit. Returns kDsBlock; with a rule
 // (STBL_DRAFT_LAZY), only the drafts the rule verifies, their count (the rest: ids -1, conf NaN past the deciding one).
-int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr) {
+// n (<= kMaxPos) other than kDsBlock: a longer block (more noise tokens); shift > 0: a relay, `token` taken to sit
+// shift positions after the last position's successor (the window still ends at the last position).
+int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr, int n = kDsBlock,
+             int shift = 0) {
     const Cfg &c = m->c;
     if (!m->ds) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
     if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
     if (token < 0 || token >= c.vocab) throw std::runtime_error("token out of range");
     trace_ev(m, 'd', 0, 0);
     ds_flush(m);
-    const int i = m->pos - 1, n = kDsBlock;
+    const int i = m->pos - 1;
+    if (n < 1 || n > kMaxPos || shift < 0 || i + 1 + shift + n > m->ctx) throw std::runtime_error("bad draft block");
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
-    int toks[kDsBlock];
+    int toks[kMaxPos];
     for (int j = 0; j < n; j++) toks[j] = j == 0 ? token : kDsNoise;
     embed_rows(m, toks, n);
     for (int j = 0; j < n; j++) {
         stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : toks[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
-    for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i);
+    for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i, n, i + 1 + shift);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
     auto head = [&] {
@@ -2535,7 +2541,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
             if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
         }
         if (nv) {
-            int id[kDsBlock];
+            int id[kMaxPos];
             CK(cudaMemcpyAsync(id, m->ds_ids, nv * sizeof(int), cudaMemcpyDeviceToHost, m->st));
             CK(cudaStreamSynchronize(m->st));
             std::copy(id, id + nv, ids);
@@ -2732,7 +2738,7 @@ void load_dspark(stbl_model *m, uint64_t slot) {
     m->ds_mx = dalloc((size_t)kMaxPos * c.dim);
     m->ds_emb = dalloc(256);
     m->ds_bias = dalloc(c.vocab);
-    m->ds_embs = dalloc((size_t)kDsBlock * 256), m->ds_pv = dalloc(256);
+    m->ds_embs = dalloc((size_t)kMaxPos * 256), m->ds_pv = dalloc(256);
     CK(cudaMalloc(&m->ds_ids, kMaxPos * sizeof(int)));
     CK(cudaMalloc(&m->ds_pi, 256 * sizeof(int)));
     if (const char *h8 = getenv("STBL_DS_HEAD8"); !h8 || !h8[0] || atoi(h8)) {  // the draft's output head in FP8 (=0: BF16)
@@ -3324,7 +3330,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         throw std::runtime_error("cannot open STBL_DRAFT_TOPK");
     const char *dl = getenv("STBL_DRAFT_LAZY");
     m->draft_lazy = !dl || !dl[0] || atoi(dl);
-    if (m->draft_alt || m->draft_topk || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
+    if (const char *dx = getenv("STBL_DRAFT_EXT_LOG"); dx && dx[0] && !(m->draft_ext_log = fopen(dx, "wb")))
+        throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
+    if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
@@ -3447,7 +3455,30 @@ void stbl_draft_alt(const stbl_model *m, int *alt) {
 
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
     try {
-        return ds_draft(m, token, ids, conf);
+        using clk = std::chrono::steady_clock;
+        auto t = clk::now();
+        auto lap = [&] {
+            const auto t1 = clk::now();
+            const float d = (float)std::chrono::duration<double>(t1 - t).count();
+            t = t1;
+            return d;
+        };
+        const int r = ds_draft(m, token, ids, conf);
+        if (m->draft_ext_log && m->pos + 1 + 5 + kDsBlock <= m->ctx) {  // STBL_DRAFT_EXT_LOG: the longer blocks and the relay too
+            float sec[4] = {lap()}, c6[6], c7[7], cr[kDsBlock];
+            int i6[6], i7[7], ir[kDsBlock];
+            ds_draft(m, token, i6, c6, nullptr, 6), sec[1] = lap();
+            ds_draft(m, token, i7, c7, nullptr, 7), sec[2] = lap();
+            ds_draft(m, ids[kDsBlock - 1], ir, cr, nullptr, kDsBlock, kDsBlock), sec[3] = lap();
+            const int head[2] = {m->pos, token};
+            fwrite(head, 4, 2, m->draft_ext_log);
+            fwrite(ids, 4, kDsBlock, m->draft_ext_log), fwrite(conf, 4, kDsBlock, m->draft_ext_log);
+            fwrite(i6, 4, 6, m->draft_ext_log), fwrite(c6, 4, 6, m->draft_ext_log);
+            fwrite(i7, 4, 7, m->draft_ext_log), fwrite(c7, 4, 7, m->draft_ext_log);
+            fwrite(ir, 4, kDsBlock, m->draft_ext_log), fwrite(cr, 4, kDsBlock, m->draft_ext_log);
+            fwrite(sec, 4, 4, m->draft_ext_log);
+        }
+        return r;
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
@@ -3567,6 +3598,7 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump_attn) fclose(m->dump_attn);
     if (m && m->costlog) fclose(m->costlog);
     if (m && m->draft_topk) fclose(m->draft_topk);
+    if (m && m->draft_ext_log) fclose(m->draft_ext_log);
     if (m && m->guess_log) fclose(m->guess_log);
     if (m && m->spec_pf && m->spec_wait > 0) fprintf(stderr, "stbl: spec wait threshold %.2f ms\n", m->spec_wait);
     if (m && m->spec_pf)
