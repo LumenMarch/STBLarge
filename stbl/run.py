@@ -169,7 +169,7 @@ def main():
             out_ids.append(nxt), all_logits.append(logits.clone())
         if out_ids[-1] == tok.eos_token_id:
             break
-        d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
+        d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
         t1 = time.time()
         if lazy:
             n_d = lib.stbl_draft_auto(m, out_ids[-1], d, conf, *cost.fit(), draft_avg)
