@@ -14,7 +14,8 @@ static int g_pf_strided2 = [] {
     return e && e[0] ? atoi(e) : 0;
 }();
 void stbl_pf_strided_mode(int v) { g_pf_strided2 = v; }
-// STBL_PF_SCORES2=1: the sparse attention's scores of a prefill as k_pf_scores2 (0: k_attn_scores); stbl_pf_scores_mode sets it.
+// STBL_PF_SCORES2=1: the sparse attention's scores of a prefill as k_pf_scores2 (0: k_attn_scores); 2: also its output
+// with 2 dims per thread (k_pf_attn_out<.., 2>); stbl_pf_scores_mode sets it.
 static int g_pf_scores2 = [] {
     const char *e = getenv("STBL_PF_SCORES2");
     return e && e[0] ? atoi(e) : 0;
@@ -147,7 +148,14 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
         cudaFuncSetAttribute(k_pf_attn_out<AttnPf, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
         attr = true;
     }
-    if (hb == 16)
+    if (g_pf_scores2 >= 2 && hb == 8 && d % (2 * kAttnDims) == 0) {  // STBL_PF_SCORES2=2: the output 2 dims per thread too
+        static bool attr2 = false;
+        if (!attr2) {
+            cudaFuncSetAttribute(k_pf_attn_out<AttnPf, 8, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
+            attr2 = true;
+        }
+        k_pf_attn_out<AttnPf, 8, 2><<<dim3(heads / 8, d / (2 * kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
+    } else if (hb == 16)
         k_pf_attn_out<AttnPf, 16><<<dim3(heads / 16, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
     else
         k_pf_attn_out<AttnPf, 8><<<dim3(heads / 8, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);

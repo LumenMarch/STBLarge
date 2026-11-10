@@ -781,7 +781,7 @@ __global__ void __launch_bounds__(256) k_pf_scores2(R rows, const float *q, size
     }
 }
 
-template <class R, int HB>
+template <class R, int HB, int DPT = 1>  // DPT: output dims per thread (STBL_PF_ATTN2: 2, the same additions per dim)
 __global__ void __launch_bounds__(kAttnDims + 32) k_pf_attn_out(float *out, size_t ostride, R rows, const float *sink, int d) {
     extern __shared__ __align__(16) float sm[];
     rows.at(blockIdx.z);
@@ -829,8 +829,8 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_pf_attn_out(float *out, size
         pr[e] = bf16r(sc[hh * n_idx + tl[p]]);
     }
     __syncthreads();
-    const int i = blockIdx.y * kAttnDims + threadIdx.x;
-    float a[HB] = {};
+    const int i = (blockIdx.y * kAttnDims + threadIdx.x) * DPT;
+    float a[HB][DPT] = {};
     if (threadIdx.x >= kAttnDims) {  // the extra warp: the sums of exps
         if (lane < HB) {
             const float *s = sc + lane * n_idx;
@@ -839,29 +839,44 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_pf_attn_out(float *out, size
             red[lane][0] = sum + expf(sink[h0 + lane] - red[lane][1]);
         }
     } else if (i < d) {
+        auto ld = [&](int p, float *v) {
+            if constexpr (DPT == 2) {
+                const float2 t2 = *(const float2 *)(row[p] + i);
+                v[0] = t2.x, v[1] = t2.y;
+            } else {
+                v[0] = row[p][i];
+            }
+        };
         int p = 0;
         for (; p + 32 <= nl; p += 32) {
-            float v[32];
+            float v[32][DPT];
 #pragma unroll
-            for (int u = 0; u < 32; u++) v[u] = row[p + u][i];
+            for (int u = 0; u < 32; u++) ld(p + u, v[u]);
 #pragma unroll
             for (int u = 0; u < 32; u++) {
                 const float *q = pr + (size_t)(p + u) * HB;
 #pragma unroll
-                for (int hh = 0; hh < HB; hh++) a[hh] += q[hh] * v[u];
+                for (int hh = 0; hh < HB; hh++)
+#pragma unroll
+                    for (int e = 0; e < DPT; e++) a[hh][e] += q[hh] * v[u][e];
             }
         }
         for (; p < nl; p++) {
-            const float v = row[p][i];
+            float v[DPT];
+            ld(p, v);
             const float *q = pr + (size_t)p * HB;
 #pragma unroll
-            for (int hh = 0; hh < HB; hh++) a[hh] += q[hh] * v;
+            for (int hh = 0; hh < HB; hh++)
+#pragma unroll
+                for (int e = 0; e < DPT; e++) a[hh][e] += q[hh] * v[e];
         }
     }
     __syncthreads();
     if (threadIdx.x < kAttnDims && i < d)
 #pragma unroll
-        for (int hh = 0; hh < HB; hh++) out[(size_t)(h0 + hh) * d + i] = bf16r(a[hh] / red[hh][0]);
+        for (int hh = 0; hh < HB; hh++)
+#pragma unroll
+            for (int e = 0; e < DPT; e++) out[(size_t)(h0 + hh) * d + i + e] = bf16r(a[hh][e] / red[hh][0]);
 }
 
 // Embedding rows: h[j] = hc copies of row (tokens ? tokens[j] : j) of table (bf16).
