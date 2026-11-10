@@ -213,7 +213,7 @@ struct Layer {
 };
 
 constexpr int kMaxPos = 8;  // positions per forward
-constexpr double kTurboBaseGiB = 5.0, kHostPerPos = 128;  // the default expert cache headroom (see load)
+constexpr double kTurboBaseGiB = 5.0, kHostPerPos = 4096;  // the default expert cache headroom (see load; serve4 / serve5)
 constexpr int kScreenCap = 4096;  // STBL_HEAD_SCREEN: candidate rows per position before the full head
 
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
