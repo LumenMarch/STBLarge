@@ -1,5 +1,13 @@
 // ---- layer-wise prefill (prefill_kernels.cuh) ------------------------------------------------------------------------
 
+// STBL_PF_TREE2=1: the tree GEMMs of FP8 and checkpoint-layout MXFP4 weights run as k_pf_tree2 (0: k_pf_tree);
+// stbl_pf_tree_mode sets it (benchmarks).
+static int g_pf_tree2 = [] {
+    const char *e = getenv("STBL_PF_TREE2");
+    return e && e[0] ? atoi(e) : 0;
+}();
+void stbl_pf_tree_mode(int tree2) { g_pf_tree2 = tree2; }
+
 void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
                   int round_out, int out_bf16, cudaStream_t st) {
     const PfMat *m = (const PfMat *)mats;
@@ -13,7 +21,20 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
     }();
     const dim3 g(GRID(max_cols, kPfBC), GRID(rows, 64 * tr), nmats);
 #define PFT(F, T, U) k_pf_tree<F, T, U><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
-    if (occ == 2) {
+    if (g_pf_tree2 && fmt != 1 && occ != 2 && ku) {  // STBL_PF_TREE2: weights staged through shared memory
+        static bool attr = false;
+        if (!attr) {
+            cudaFuncSetAttribute(k_pf_tree2<0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(0, 1));
+            cudaFuncSetAttribute(k_pf_tree2<0, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(0, 2));
+            cudaFuncSetAttribute(k_pf_tree2<2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(2, 1));
+            cudaFuncSetAttribute(k_pf_tree2<2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(2, 2));
+            attr = true;
+        }
+#define PFT2(F, T) k_pf_tree2<F, T><<<g, 256, pf_tree2_smem(F, T), st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
+        if (fmt == 0) tr == 1 ? PFT2(0, 1) : PFT2(0, 2);
+        else tr == 1 ? PFT2(2, 1) : PFT2(2, 2);
+#undef PFT2
+    } else if (occ == 2) {
         const dim3 g1(GRID(max_cols, kPfBC), GRID(rows, 64), nmats);
         if (fmt == 0) k_pf_tree<0, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
         else if (fmt == 1) k_pf_tree<1, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);

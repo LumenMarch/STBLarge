@@ -177,6 +177,63 @@ for name, rows, k in (("expert gate", 2304, 5120), ("expert down", 5120, 2304)):
             print(f"  MXFP4 tree {name} 16 experts x {per} columns TR={tr_}: {t * 1e3:.2f} ms, "
                   f"{E2 * per * rows * k / t / 1e12:.2f} T MAC/s ({E2 * rows * k / 32 * 17 / t / 1e9:.0f} GB/s weights)", flush=True)
 
+# ---- tree GEMM, FP8 and MXFP4 in the checkpoint's layout (fmt 2): k_pf_tree2 (STBL_PF_TREE2) against k_pf_tree
+lib.stbl_pf_tree_mode.argtypes = [I]
+
+
+def split_mx(b):  # 17-byte blocks -> (codes [rows][k / 2], scales [rows][k / 32]): byte i holds values 2i (low), 2i + 1
+    v = torch.cat([b[:, :, 1:] & 15, b[:, :, 1:] >> 4], 2)  # values 0..31 of each block (fmt 1: byte j holds j - 1, j + 15)
+    codes = (v[:, :, 0::2] | (v[:, :, 1::2] << 4)).contiguous()
+    return codes.view(b.shape[0], -1).contiguous(), b[:, :, 0].contiguous()
+
+
+for name, rows, k in (("wq_b", 32768, 1280), ("wo_b", 5120, 8192), ("shared w1", 2304, 5120)):
+    w, s = rand_fp8(rows, k)
+    x = acts(300, k)
+    ys = []
+    for mode in (0, 1):
+        lib.stbl_pf_tree_mode(mode)
+        y = torch.zeros(300, rows, device=dev)
+        m = mats([(w, s, x, None, y, None, 300)])
+        lib.stbl_pf_tree(p(m), 1, 300, 0, 2, rows, k, k, rows, 1, 0, st)
+        torch.cuda.synchronize()
+        ys.append(y)
+        for N in (256, 2048):
+            xx = acts(N, k)
+            yy = torch.zeros(N, rows, device=dev)
+            mm = mats([(w, s, xx, None, yy, None, N)])
+            t = timed(lambda: lib.stbl_pf_tree(p(mm), 1, N, 0, 2, rows, k, k, rows, 1, 0, st), reps=3)
+            print(f"  FP8 {'tree2' if mode else 'tree '} {name} N={N}: {t * 1e3:.2f} ms, {rows * k * N / t / 1e12:.2f} T MAC/s", flush=True)
+    check(f"FP8 tree2 vs tree {name} (300 columns)", ys[1], ys[0])
+for name, rows, k in (("expert gate", 2304, 5120), ("expert down", 5120, 2304)):
+    E = 8
+    ws = [rand_mx(rows, k) for _ in range(E)]
+    sp = [split_mx(b) for b in ws]
+    X = acts(512, k)
+    idx = [torch.randint(0, 512, (n,), device=dev, dtype=torch.int32) for n in (1, 7, 33, 64, 65, 100, 130, 3)]
+    res = []
+    for fmt, mode in ((1, 0), (2, 0), (2, 1)):
+        lib.stbl_pf_tree_mode(mode)
+        outs = [torch.zeros(len(i), rows, device=dev) for i in idx]
+        m = mats([((ws[e], None) if fmt == 1 else sp[e]) + (X, idx[e], outs[e], None, len(idx[e])) for e in range(E)])
+        lib.stbl_pf_tree(p(m), E, 130, fmt, 2, rows, k, k, rows, 1, 0, st)
+        torch.cuda.synchronize()
+        res.append(torch.cat(outs))
+    check(f"MXFP4 fmt 2 tree vs fmt 1 tree {name} (8 experts, 1..130 gathered columns)", res[1], res[0])
+    check(f"MXFP4 fmt 2 tree2 vs fmt 1 tree {name} (8 experts, 1..130 gathered columns)", res[2], res[0])
+    for per in (32, 64, 128, 512):
+        E2 = 16
+        sp2 = [split_mx(rand_mx(rows, k)) for _ in range(E2)]
+        X2 = acts(per * E2, k)
+        Y2 = torch.zeros(per * E2, rows, device=dev)
+        m = mats([sp2[e] + (X2[e * per:], None, Y2[e * per:], None, per) for e in range(E2)])
+        for mode in (0, 1):
+            lib.stbl_pf_tree_mode(mode)
+            t = timed(lambda: lib.stbl_pf_tree(p(m), E2, per, 2, 2, rows, k, k, rows, 1, 0, st), reps=3)
+            print(f"  MXFP4 fmt 2 {'tree2' if mode else 'tree '} {name} 16 experts x {per} columns: {t * 1e3:.2f} ms, "
+                  f"{E2 * per * rows * k / t / 1e12:.2f} T MAC/s", flush=True)
+lib.stbl_pf_tree_mode(0)
+
 if not TREE_ONLY:
     # ---- strided GEMM: BF16 router, F32 compressor gate / hc_fn, FP8 wo_a grouped
     for name, rows, k, wt_, grp in (("router bf16", 384, 5120, 1, 0), ("comp gate f32", 512, 5120, 0, 0),

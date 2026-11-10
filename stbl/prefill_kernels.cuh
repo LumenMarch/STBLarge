@@ -180,6 +180,162 @@ __global__ void __launch_bounds__(256, MB) k_pf_tree(const PfMat *mats, int rows
     }
 }
 
+__device__ __forceinline__ void pf_cp16(void *dst, const void *src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void pf_cp4(void *dst, const void *src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
+}
+
+// k_pf_tree (FMT 0 and 2, KU) with the weights of the next stage copied into shared memory (cp.async, two buffers) while
+// the current stage computes, and the column checks per four columns: the same products, tree and block order, so the
+// same values. Shared row s of a stage holds tile row (s % 64) * TR + s / 64 (a warp's lanes read consecutive rows; the
+// row pitch WB + 16 bytes keeps their 16-byte reads apart). Dynamic shared memory: pf_tree2_smem(FMT, TR).
+constexpr int pf_tree2_smem(int fmt, int tr) {
+    return kPfBC * (4 * 32 + 4) * 4 + 2 * 64 * tr * ((fmt == 0 ? 128 : 64) + 16) + (fmt == 0 ? 0 : 2 * 64 * tr * 4);
+}
+template <int FMT, int TR>
+__global__ void __launch_bounds__(256, 1) k_pf_tree2(const PfMat *mats, int rows, int k, int ldx, int ldy, int round_out,
+                                                     int out_bf16) {
+    constexpr int KB = 4, XP = KB * 32 + 4, RT = 64 * TR, WB = FMT == 0 ? 128 : 64, WP = WB + 16, CH = WB / 16;
+    extern __shared__ __align__(16) uint8_t pf_sm[];
+    float(*xs)[XP] = (float(*)[XP])pf_sm;
+    uint8_t *ws = pf_sm + kPfBC * XP * 4;   // [2][RT][WP]
+    uint32_t *ss = (uint32_t *)(ws + 2 * RT * WP);  // FMT 2: [2][RT], the 4 blocks' scales of each row
+    __shared__ float fp4[16];
+    if (threadIdx.x < 16) fp4[threadIdx.x] = kFp4[threadIdx.x];
+    const PfMat &M = mats[blockIdx.z];
+    const int c0 = blockIdx.x * kPfBC;
+    if (c0 >= M.n) return;
+    const int nc = min(kPfBC, M.n - c0);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, wr = warp & 1, wc = warp >> 1;
+    const int row0 = blockIdx.y * RT, rb = row0 + (wr * 32 + lane) * TR;  // the thread's first row
+    const int nblk = k / 32;
+    const bool live = rb < rows;
+    const int rr = min(rb, rows - TR);
+    const int ncw = nc - wc * 16;  // this warp's columns (16 at most; <= 0: none)
+    float acc[TR][16];
+#pragma unroll
+    for (int r = 0; r < TR; r++)
+#pragma unroll
+        for (int c = 0; c < 16; c++) acc[r][c] = 0.f;
+    float4 xn[8];
+    auto xload = [&](int kb0) {
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            const int i = threadIdx.x + 256 * u, c = i / 32, q = i % 32;
+            if (c < nc) {
+                const int cg = c0 + c;
+                xn[u] = *(const float4 *)(M.x + (size_t)(M.xi ? M.xi[cg] : cg) * ldx + (size_t)kb0 * 32 + q * 4);
+            } else {
+                xn[u] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+    };
+    auto wload = [&](int kb0, int b) {
+#pragma unroll
+        for (int i = threadIdx.x; i < RT * CH; i += 256) {
+            const int s = i / CH, q = i % CH, g = min(row0 + (s % 64) * TR + s / 64, rows - 1);
+            const uint8_t *src = FMT == 0 ? M.w + (size_t)g * k + (size_t)kb0 * 32 + q * 16 : M.w + ((size_t)g * nblk + kb0) * 16 + q * 16;
+            pf_cp16(ws + ((size_t)b * RT + s) * WP + q * 16, src);
+        }
+        if constexpr (FMT == 2)
+            for (int s = threadIdx.x; s < RT; s += 256) {
+                const int g = min(row0 + (s % 64) * TR + s / 64, rows - 1);
+                pf_cp4(ss + b * RT + s, M.s + (size_t)g * nblk + kb0);
+            }
+        asm volatile("cp.async.commit_group;");
+    };
+    xload(0);
+    wload(0, 0);
+    for (int kb0 = 0, b = 0; kb0 < nblk; kb0 += KB, b ^= 1) {
+        __syncthreads();  // the previous stage's xs and buffer b ^ 1 are read
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            const int i = threadIdx.x + 256 * u;
+            *(float4 *)&xs[i / 32][(i % 32) * 4] = xn[u];
+        }
+        if (kb0 + KB < nblk) {
+            wload(kb0 + KB, b ^ 1);
+            xload(kb0 + KB);
+            asm volatile("cp.async.wait_group 1;");
+        } else {
+            asm volatile("cp.async.wait_group 0;");
+        }
+        __syncthreads();
+        if (ncw <= 0) continue;
+#pragma unroll
+        for (int kbl = 0; kbl < KB; kbl++) {
+            const int kb = kb0 + kbl;
+            float wf[TR][32], sc[TR];
+#pragma unroll
+            for (int r = 0; r < TR; r++) {
+                const int s = r * 64 + wr * 32 + lane;
+                const uint8_t *src = ws + ((size_t)b * RT + s) * WP + kbl * (WB / KB);
+                if constexpr (FMT == 0) {
+                    const uint4 w0 = *(const uint4 *)src, w1 = *(const uint4 *)(src + 16);
+                    const uint32_t wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+                    for (int q = 0; q < 8; q++) {
+                        const float2 lo = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(wv[q] & 0xffffu), __NV_E4M3)));
+                        const float2 hi = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(wv[q] >> 16), __NV_E4M3)));
+                        wf[r][q * 4] = lo.x, wf[r][q * 4 + 1] = lo.y, wf[r][q * 4 + 2] = hi.x, wf[r][q * 4 + 3] = hi.y;
+                    }
+                    sc[r] = e8m0(M.s[(size_t)((rr + r) / 32) * nblk + kb]);
+                } else {
+                    const uint4 v = *(const uint4 *)src;
+                    const uint32_t mv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int q = 0; q < 16; q++) {
+                        const uint32_t bt = (mv[q >> 2] >> ((q & 3) * 8)) & 0xffu;
+                        wf[r][2 * q] = fp4[bt & 15], wf[r][2 * q + 1] = fp4[bt >> 4];
+                    }
+                    sc[r] = e8m0((uint8_t)(ss[b * RT + s] >> (kbl * 8)));
+                }
+            }
+#pragma unroll
+            for (int c4 = 0; c4 < 16; c4 += 4) {
+                if (c4 >= ncw) break;
+#pragma unroll
+                for (int cc = c4; cc < c4 + 4; cc++) {
+                    const int c = wc * 16 + cc;
+                    float xv[32];
+#pragma unroll
+                    for (int q = 0; q < 8; q++) {
+                        const float4 v = *(const float4 *)&xs[c][kbl * 32 + q * 4];
+                        xv[q * 4] = v.x, xv[q * 4 + 1] = v.y, xv[q * 4 + 2] = v.z, xv[q * 4 + 3] = v.w;
+                    }
+#pragma unroll
+                    for (int r = 0; r < TR; r++) {
+                        float p[16];
+#pragma unroll
+                        for (int i = 0; i < 16; i++) p[i] = __fmaf_rn(xv[i], wf[r][i], __fmul_rn(xv[i + 16], wf[r][i + 16]));
+#pragma unroll
+                        for (int o = 8; o > 0; o >>= 1)
+#pragma unroll
+                            for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
+                        acc[r][cc] = __fadd_rn(acc[r][cc], __fmul_rn(p[0], sc[r]));
+                    }
+                }
+            }
+        }
+    }
+    if (!live) return;
+#pragma unroll
+    for (int cc = 0; cc < 16; cc++) {
+        const int c = wc * 16 + cc;
+        if (c >= nc) continue;
+        const int cg = c0 + c;
+        const size_t at = (size_t)(M.yi ? M.yi[cg] : cg) * ldy;
+#pragma unroll
+        for (int r = 0; r < TR; r++) {
+            const float v = round_out ? bf16r(acc[r][cc]) : acc[r][cc];
+            if (out_bf16) ((__nv_bfloat16 *)M.y)[at + rb + r] = __float2bfloat16_rn(v);
+            else ((float *)M.y)[at + rb + r] = v;
+        }
+    }
+}
+
 // Lane-strided GEMM, the arithmetic of k_gemv_bf16 / k_gemv_f32 / k_gemv_wide_n / k_gemv_fp8w_n / k_hc_dot per column:
 // lane l's FMA chain over the values l, l + 32, ... in order, then the warp's xor-butterfly. A warp computes 8 rows x 8
 // columns, its lanes the 32 chains of each; the block's 8 warps take 8 row groups of the same 8 columns. Weights: W =
