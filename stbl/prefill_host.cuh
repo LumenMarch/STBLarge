@@ -14,6 +14,12 @@ static int g_pf_strided2 = [] {
     return e && e[0] ? atoi(e) : 0;
 }();
 void stbl_pf_strided_mode(int v) { g_pf_strided2 = v; }
+// STBL_PF_SCORES2=1: the sparse attention's scores of a prefill as k_pf_scores2 (0: k_attn_scores); stbl_pf_scores_mode sets it.
+static int g_pf_scores2 = [] {
+    const char *e = getenv("STBL_PF_SCORES2");
+    return e && e[0] ? atoi(e) : 0;
+}();
+void stbl_pf_scores_mode(int v) { g_pf_scores2 = v; }
 
 void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
                   int round_out, int out_bf16, cudaStream_t st) {
@@ -128,8 +134,12 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
         const char *e = getenv("STBL_PF_HB");
         return e && e[0] && atoi(e) == 16 ? 16 : 8;
     }();
-    k_attn_scores<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
-        rows, q + z0 * qd, qd, d, scale);
+    if (g_pf_scores2 && d % 128 == 0 && d <= 512)  // STBL_PF_SCORES2
+        k_pf_scores2<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+            rows, q + z0 * qd, qd, d, scale);
+    else
+        k_attn_scores<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+            rows, q + z0 * qd, qd, d, scale);
     const size_t smem = (size_t)n_idx_max * (hb * 4 * 2 + 8 + 4);
     static bool attr = false;
     if (!attr) {

@@ -741,6 +741,46 @@ __global__ void k_pf_from_bf16(float *out, const __nv_bfloat16 *in, size_t n) {
 }
 
 // k_attn_out_list with HB heads per block (each kv value loaded serves them all): the same products, exps and sums per head.
+// k_attn_scores with each thread taking four neighbouring lanes' chains (STBL_PF_SCORES2): thread t of an 8-thread group
+// holds values 4t .. 4t + 3 of each 32 of the pick's row (one 16-byte load each), runs lanes 4t .. 4t + 3's FMA chains
+// over them in order for each head, then the warp butterfly's additions in its order (xor 16, 8, 4 across the group, xor
+// 2, 1 within the thread). The block's 32 groups take its picks in turn. Needs d % 128 == 0, d <= 512.
+template <class R, int PB>
+__global__ void __launch_bounds__(256) k_pf_scores2(R rows, const float *q, size_t qstride, int d, float scale) {
+    extern __shared__ __align__(16) float qs2[];  // [kScoreHeads][d]
+    rows.at(blockIdx.z);
+    const int n_idx = rows.count();
+    if ((int)blockIdx.y * PB >= n_idx) return;
+    q += blockIdx.z * qstride;
+    float *g_sc = rows.scores(blockIdx.z);
+    const int h0 = blockIdx.x * kScoreHeads, g = threadIdx.x >> 3, t = threadIdx.x & 7, nc = d / 32;
+    for (int i = threadIdx.x; i < kScoreHeads * d; i += blockDim.x) qs2[i] = q[(size_t)h0 * d + i];
+    __syncthreads();
+    const int t_end = min(n_idx, (int)(blockIdx.y + 1) * PB);
+    for (int p = blockIdx.y * PB + g; p < t_end; p += 32) {
+        const float *row = rows.row(p);
+        float4 v[16];
+#pragma unroll
+        for (int c = 0; c < 16; c++) v[c] = row && c < nc ? *(const float4 *)(row + c * 32 + 4 * t) : make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int hh = 0; hh < kScoreHeads; hh++) {
+            float a[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int c = 0; c < 16; c++)
+                if (c < nc) {
+                    const float4 qv = *(const float4 *)&qs2[hh * d + c * 32 + 4 * t];
+                    a[0] = fmaf(qv.x, v[c].x, a[0]), a[1] = fmaf(qv.y, v[c].y, a[1]);
+                    a[2] = fmaf(qv.z, v[c].z, a[2]), a[3] = fmaf(qv.w, v[c].w, a[3]);
+                }
+#pragma unroll
+            for (int u = 0; u < 4; u++)
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) a[u] += __shfl_xor_sync(0xffffffffu, a[u], o);
+            const float s = (a[0] + a[2]) + (a[1] + a[3]);
+            if (t == 0) g_sc[(size_t)(h0 + hh) * n_idx + p] = row ? s * scale : -INFINITY;
+        }
+    }
+}
+
 template <class R, int HB>
 __global__ void __launch_bounds__(kAttnDims + 32) k_pf_attn_out(float *out, size_t ostride, R rows, const float *sink, int d) {
     extern __shared__ __align__(16) float sm[];
