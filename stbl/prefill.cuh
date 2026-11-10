@@ -28,8 +28,9 @@
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
 // (pf9: the last position's logits differ), so it stays off.
-// STBL_PF_LAZY=1 (default 0): the pool takes its slots from the cache one per read that needs one, instead of all at the
-// start. STBL_PF_AHEAD=N (default 1): the read ahead only in passes of at least N positions (0: never).
+// STBL_PF_LAZY (default 1; 0: all at the start): the pool takes its slots from the cache one per read that needs one.
+// STBL_PF_AHEAD=N (default 512; 0: never): the read ahead only in passes of at least N positions (in shorter passes it
+// reads experts that the next layer does not route and evicts cached ones; spf3: 117-turn agent session prefill -4.5%).
 // STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
@@ -42,7 +43,7 @@
 #include <type_traits>
 
 struct PfState {
-    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 0, ahead = 1;
+    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 1, ahead = 512;
     int timing = 0;
     int ncap = 0;                  // positions the buffers of this prefill hold (min(prompt, cap))
     int slot0 = -1, nslots = 0;    // the borrowed cache slots holding the device buffers
