@@ -307,7 +307,8 @@ __device__ __forceinline__ void mx_cut(const uint4 &a, const uint4 &b, int o, ui
 // nibble, 2i + 1 in its high one; 16-byte aligned) and E8M0 scales s [rows][k / 32]. A lane loads its block's 16 code
 // bytes with one aligned 16-byte load and its scale byte; the decoded values, and so every product and addition, are the
 // same as from the 17-byte blocks that stbl_mxfp4_pack makes of them.
-// A8 (with S): codes only 8-byte aligned (an expert computed where it was read, STBL_NURSERY): two 8-byte loads per block.
+// A8 (with S): codes at 8 bytes past a 16-byte boundary (an expert computed where it was read, STBL_NURSERY): each lane loads
+// the aligned 16 bytes that start 8 before its block and takes the block's last 8 from the next lane (a group's last lane loads them).
 template <int G, int R, bool S = false, bool A8 = false>
 __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b, int rows, int k) {
     constexpr int NB = 32 / G, NA = (G * R * kCols + 31) / 32, XQ = R == 1 ? kCols * NB * 8 / 256 : 0;
@@ -330,15 +331,26 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     int no[R] = {};
     uint8_t ns[R] = {};  // S: the scale bytes
     auto load = [&](int kb0) {
+        if constexpr (S && A8) {  // the aligned 16 bytes from 8 before the block; its last 8 bytes come from the next lane's load
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const uint4 *q = (const uint4 *)(row[r] - 8 + (size_t)kb0 * 16);
+                const bool on = li < nblk - kb0, last = li == NB - 1 || li == nblk - kb0 - 1;
+                uint4 a = {};
+                if (on) a = __ldcs(q);
+                uint32_t hx = __shfl_down_sync(0xffffffffu, a.x, 1), hy = __shfl_down_sync(0xffffffffu, a.y, 1);
+                if (on && last) {
+                    const uint2 t = __ldcs((const uint2 *)(q + 1));
+                    hx = t.x, hy = t.y;
+                }
+                if (on) nx[r][0] = make_uint4(a.z, a.w, hx, hy), ns[r] = __ldcs(srow[r] + kb0);
+            }
+            return;
+        }
         if (li < nblk - kb0)
 #pragma unroll
             for (int r = 0; r < R; r++) {
-                if constexpr (S && A8) {
-                    const uint2 *q = (const uint2 *)(row[r] + (size_t)kb0 * 16);
-                    const uint2 lo = __ldcs(q), hi = __ldcs(q + 1);
-                    nx[r][0] = make_uint4(lo.x, lo.y, hi.x, hi.y);
-                    ns[r] = __ldcs(srow[r] + kb0);
-                } else if constexpr (S) {
+                if constexpr (S) {
                     nx[r][0] = __ldcs((const uint4 *)(row[r] + (size_t)kb0 * 16));
                     ns[r] = __ldcs(srow[r] + kb0);
                 } else {
