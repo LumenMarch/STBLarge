@@ -83,11 +83,11 @@
 // STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
-// STBL_CONF_PRICE (that rule's draft cost; default 0: the caller's draft_s for every count): 1: per count from the engine's own
+// STBL_CONF_PRICE (that rule's draft cost; 0: the caller's draft_s for every count): 1 (default): per count from the engine's own
 // fits, the blocks (spent before the choice) plus, from one draft on, the output head and a markov step per draft; 2: the
 // same costs, and the rule picks the count with the most expected tokens less the run's rate (tokens per second over the
 // recent stbl_draft_auto rounds, each ending at stbl_rollback) times the expected seconds, in place of the least
-// seconds per token. STBL_CONF_MARGIN=1: a draft's acceptance also from its margin (top 1 - top 2 of logits + markov
+// seconds per token. STBL_CONF_MARGIN=1 (default; 0: off): a draft's acceptance also from its margin (top 1 - top 2 of logits + markov
 // bias, the argmax kernel's runner-up), so its markov step comes before its choice; the output head is read for the
 // first draft unless even a margin of kMgGate would not verify it (sim/conf_price_eval.py). STBL_DRAFT_VOCAB=V (with the FP8
 // draft head; default 0: all rows): that rule scores its drafts over the first V vocabulary rows only (BPE ids, roughly
@@ -492,8 +492,8 @@ struct stbl_model {
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
     // STBL_CONF_PRICE / STBL_CONF_MARGIN: seconds of the draft's blocks, of the first draft's step (output head + markov)
     // and of a later markov step (moving averages), the rounds' tokens and seconds (decaying sums) and the open round's start
-    int conf_price = 0, draft_vocab = 0;  // and STBL_DRAFT_VOCAB
-    bool conf_margin = false;
+    int conf_price = 1, draft_vocab = 0;  // and STBL_DRAFT_VOCAB
+    bool conf_margin = true;
     double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004, rt_tok = 3.2, rt_sec = 0.22, fit_a = 0, fit_s = 0;  // + the caller's last fit
     uint64_t conf_rounds = 0;
     bool round_open = false;
