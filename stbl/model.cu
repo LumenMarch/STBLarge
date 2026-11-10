@@ -75,12 +75,12 @@
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
 // positions expected actual", actual = the uncached experts it routes that no earlier position does.
 // STBL_DRAFT_ALT=1 also finds each draft's runner-up token on the host (stbl_draft_alt; slow, for measuring).
-// STBL_HEAD_SCREEN=1: a forward asked for no logits gets its greedy tokens by certified screening: the FP8 copy of the
-// output head (the draft's, else its own) scores every row, a per-row bound (Cauchy-Schwarz plus the fp32 rounding) keeps
+// STBL_HEAD_SCREEN=1 (default with the draft head's FP8 copy, which it reuses; 0: off): a forward asked for no logits gets
+// its greedy tokens by certified screening: the FP8 copy of the output head (the draft's, else its own) scores every row, a per-row bound (Cauchy-Schwarz plus the fp32 rounding) keeps
 // the rows that can be the top one, and only those are computed from the BF16 head in the full head's arithmetic, so the
 // tokens and the top logits (stbl_top1) are the full head's bit for bit; more than kScreenCap candidates at a
 // position: the full head. =2 (log only): screens next to the full head and checks them. Candidate counts at close.
-// STBL_DRAFT_LAZY=1: stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
+// STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
 // STBL_DRAFT_TOPK=FILE appends per draft (measuring, slow): int32 pos, token, then per draft position k the top 16 of
@@ -3126,7 +3126,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
-    if (const char *hs = getenv("STBL_HEAD_SCREEN"); hs && hs[0]) m->head_screen = atoi(hs);
+    const char *hs = getenv("STBL_HEAD_SCREEN");
+    m->head_screen = hs && hs[0] ? atoi(hs) : m->ds_head8 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
     if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
         m->lwp = new PfState();
@@ -3321,7 +3322,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *da = getenv("STBL_DRAFT_ALT"); da && da[0] && atoi(da)) m->draft_alt = true;
     if (const char *dt = getenv("STBL_DRAFT_TOPK"); dt && dt[0] && !(m->draft_topk = fopen(dt, "wb")))
         throw std::runtime_error("cannot open STBL_DRAFT_TOPK");
-    if (const char *dl = getenv("STBL_DRAFT_LAZY"); dl && dl[0]) m->draft_lazy = atoi(dl) != 0;
+    const char *dl = getenv("STBL_DRAFT_LAZY");
+    m->draft_lazy = !dl || !dl[0] || atoi(dl);
     if (m->draft_alt || m->draft_topk || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");

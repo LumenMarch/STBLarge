@@ -23,7 +23,7 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 // bit for bit as stbl_step_n in chunks of 8; else through stbl_step_n. Writes the last position's logits when logits != NULL;
 // returns the greedy token after it, or -1. Afterwards stbl_rollback has nothing to drop.
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits);
-// STBL_HEAD_SCREEN at open (0 off, 1 screening, 2 log only). With 1, stbl_step / stbl_step_n without logits take the greedy
+// STBL_HEAD_SCREEN at open (0 off, 1 screening, 2 log only; default 1 with the draft head's FP8 output head, else 0). With 1, stbl_step / stbl_step_n without logits take the greedy
 // tokens from the certified screening of the output head (the same tokens, bit for bit the same top logit); full logits
 // (and so the top two) come with a logits buffer, from the full head.
 int stbl_head_screen_mode(const stbl_model *m);
@@ -37,7 +37,7 @@ void stbl_reset(stbl_model *m);
 // DSpark (STBL_DSPARK=1 at open: the checkpoint's mtp.* draft head): the 5 tokens drafted after `token`, the greedy token that
 // follows the last position; conf[k] is the draft head's confidence logit. Returns 5, or -1.
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
-// STBL_DRAFT_LAZY=1 at open (and no draft measurement on): 1, and stbl_draft_auto is the way to draft.
+// STBL_DRAFT_LAZY (default 1; 0 off) at open and no draft measurement on: 1, and stbl_draft_auto is the way to draft.
 int stbl_draft_lazy(const stbl_model *m);
 // stbl_draft with run.py's --conf auto rule decided inside (verify seconds ~ a + s * positions, draft_s seconds per draft):
 // computes the drafts up to the last one worth verifying (none: no output head) and returns their count 0..5; ids / conf

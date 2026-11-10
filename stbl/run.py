@@ -8,8 +8,8 @@ forward and keeps the agreeing prefix; the greedy output is the same as without 
 while their confidence logit is >= T; --conf auto picks each pass's draft count that minimises the expected
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
 ~/research/stblarge/calib-2026-11-06, the same across kinds), and the verify time is fitted per run as
-a + s * positions (exponentially forgotten, with a fixed prior), so its expert reads are priced in. With STBL_DRAFT_LAZY=1
-the engine applies that rule draft by draft (stbl_draft_auto) and skips the drafts it will not verify.
+a + s * positions (exponentially forgotten, with a fixed prior), so its expert reads are priced in. The engine applies that
+rule draft by draft (stbl_draft_auto; STBL_DRAFT_LAZY=0: here, after a full draft) and skips the drafts it will not verify.
 """
 
 import argparse
