@@ -28,6 +28,9 @@
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
 // (pf9: the last position's logits differ), so it stays off.
+// STBL_PF_LAZY (default 1; 0: all at the start): the pool takes its slots from the cache one per read that needs one.
+// STBL_PF_AHEAD=N (default 512; 0: never): the read ahead only in passes of at least N positions (in shorter passes it
+// reads experts that the next layer does not route and evicts cached ones; spf3: 117-turn agent session prefill -4.5%).
 // STBL_PF_PAR=T (default 1): the host's top-k routing of a layer's positions (and of the next layer's guess) on T threads.
 // STBL_PF_ARRIVE=1: a group of routed experts launches without the experts after it that are still being read (default:
 // up to 64 experts, after all of them have landed).
@@ -43,7 +46,7 @@
 #include <type_traits>
 
 struct PfState {
-    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1;
+    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 1, ahead = 512;
     int timing = 0;
     int par = 1;                   // STBL_PF_PAR: threads for the routing on the host
     int arrive = 0;                // STBL_PF_ARRIVE
@@ -518,7 +521,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     }
     // the expert pool: slots borrowed from the cache for the experts this prefill reads
     std::vector<int> pool_free;
-    for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
+    int pool_left = p.lazy ? p.pool_n : 0;  // STBL_PF_LAZY: slots still to take from the cache, one per read that needs it
+    if (!p.lazy)
+        for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
     // STBL_PF_RETAIN: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
     // after the empty ones, and the ones left at the end join the cache (its least recently used end)
     struct Stale {
@@ -527,7 +532,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         double use;  // its decayed use count over the pass (0: read ahead, not routed)
     };
     std::deque<Stale> stale;
-    auto avail = [&] { return pool_free.size() + stale.size(); };
+    auto avail = [&] { return pool_free.size() + stale.size() + (size_t)pool_left; };
     std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<PfReader::Job>>> pooled;  // key -> (slot, read)
     PfReader rd;
     rd.th = std::thread(pf_reader_loop, m, &rd);
@@ -539,6 +544,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (!pool_free.empty()) {
             slot = pool_free.back();
             pool_free.pop_back();
+        } else if (pool_left > 0) {
+            slot = take_slot(m);
+            pool_left--;
         } else {
             slot = stale.front().slot;
             stale.pop_front();
@@ -902,7 +910,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // read ahead: the next layer's experts that its router, on this layer's FFN input, puts in some position's top
             // K, by how many positions do (only while the pool has room for them besides this layer's); in a long pass every
             // uncached expert of the next two layers, while the pool has room
-            if (il + 1 < c.layers) {
+            if (il + 1 < c.layers && p.ahead > 0 && n >= p.ahead) {
                 std::vector<int> cnt(E, 0);
                 if (p.par > 1 && n >= 256) {
                     std::vector<std::atomic<int>> ac(E);
