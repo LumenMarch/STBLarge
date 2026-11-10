@@ -213,7 +213,7 @@ class Engine:
             emit(out)
         t0 = time.time()
         while len(out) < cap and out[-1] != self.eos:
-            d, conf = (ctypes.c_int * 5)(), (ctypes.c_float * 5)()
+            d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
             t1 = time.time()
             if self.lazy:
                 n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))

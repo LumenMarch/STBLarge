@@ -3,7 +3,7 @@
 //
 // A sequence's state is what later positions read: the position, the Engram history, every layer's window KV ring, the kv
 // source layers' compressed KV and index key rows up to the position and their compressor half-block state, and the draft
-// head's window rings (flushed first, so ds_pos = pos). The rollback log and the draft inputs of the last forward are not part
+// head's window rings (flushed first, so ds_pos = pos) and whether its next block is the long one. The rollback log and the draft inputs of the last forward are not part
 // of it: a save point is past the rollback, and after a load stbl_rollback has nothing to drop (as after stbl_prefill). The
 // values are copied as they are (fp32), so going on from a loaded state is bit for bit going on without the switch. The
 // buffers stay where they are: CUDA Graphs keep their addresses.
@@ -42,8 +42,9 @@ std::vector<StateBlk> state_blocks(stbl_model *m, int64_t pos) {
 
 void state_header(stbl_model *m, int64_t pos, int64_t *h) {
     const Cfg &c = m->c;
+    // the last word: whether the next draft takes the long block (STBL_DRAFT_EXT), as the sequence left it
     const int64_t v[kStateHdr] = {kStateMagic, 1, pos, c.layers, c.window, c.head_dim, c.idim, (int64_t)m->D.size(),
-                                  (int64_t)c.kv_source.size(), c.vocab, c.experts, 0};
+                                  (int64_t)c.kv_source.size(), c.vocab, c.experts, m->ext_next ? 1 : 0};
     std::copy(v, v + kStateHdr, h);
 }
 
@@ -77,7 +78,7 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     const int64_t pos = h[2];
     int64_t want[kStateHdr];
     state_header(m, pos, want);
-    if (!std::equal(want, want + kStateHdr, h)) throw std::runtime_error("state of another model or format");
+    if (!std::equal(want, want + kStateHdr - 1, h)) throw std::runtime_error("state of another model or format");
     if (pos < 0 || pos > m->ctx) throw std::runtime_error("state longer than the context");
     if (len != state_size(m, pos)) throw std::runtime_error("state size mismatch");
     const uint8_t *s = (const uint8_t *)src + kStateHdr * 8;
@@ -95,6 +96,8 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     m->undo.clear(), m->undo_used = 0;
     m->ds_pos = m->pos;  // saved flushed
     m->top1_n = -1;
+    m->round_open = false;  // saved after a rollback: no draft round open
+    m->ext_next = h[kStateHdr - 1] & 1, m->ext_nv = 0;
 }
 
 // The cached experts, the most used first (decayed use count; LRU order with STBL_EVICT_TAIL=0).
