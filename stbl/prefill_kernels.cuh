@@ -381,6 +381,77 @@ __global__ void __launch_bounds__(256) k_pf_strided(float *y, const W *w, const 
         }
 }
 
+// k_pf_strided with each thread taking four neighbouring lanes' chains (STBL_PF_STRIDED2): thread t of an 8-thread group
+// runs the chains of lanes 4t .. 4t + 3 (values 4t + q, 4t + q + 32, ... in order; one 4-value load per row and column),
+// then the warp butterfly's additions in its order (xor 16, 8, 4 across the group's threads, xor 2, 1 within the
+// thread). A thread: R rows x C columns; a warp's four groups: 4C columns; the block's 8 warps: 8R rows. Needs k % 32 == 0
+// and 16-byte aligned rows of x (ldx % 4 == 0).
+template <typename W, int R, int C>
+__global__ void __launch_bounds__(256) k_pf_strided2(float *y, const W *w, const uint8_t *scale, const float *x, int ldx,
+                                                     int ldy, int rows, int k, int n, int round_out, int group_rows) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, grp = lane >> 3, t = lane & 7;
+    const int r0 = (blockIdx.y * 8 + warp) * R, c0 = (blockIdx.x * 4 + grp) * C;
+    if (r0 >= rows) return;
+    float acc[R][C][4];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int c = 0; c < C; c++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) acc[r][c][q] = 0.f;
+    const float *xc[C];
+#pragma unroll
+    for (int c = 0; c < C; c++)
+        xc[c] = x + (size_t)min(c0 + c, n - 1) * ldx + (group_rows > 0 ? (size_t)(r0 / group_rows) * k : 0) + 4 * t;
+    const W *wr[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) wr[r] = w + (size_t)min(r0 + r, rows - 1) * k + 4 * t;
+    const uint8_t *sr = sizeof(W) == 1 ? scale + (size_t)(min(r0, rows - 1) / 32) * (k / 32) : nullptr;
+    for (int j = 0; j < k / 32; j++) {
+        float wv[R][4];
+        float s = 1.f;
+        if constexpr (sizeof(W) == 1) s = e8m0(sr[j]);
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if constexpr (sizeof(W) == 1) {
+                const uint32_t v = __ldg((const uint32_t *)(wr[r] + 32 * j));
+#pragma unroll
+                for (int q = 0; q < 4; q++) wv[r][q] = e4m3_value((uint8_t)(v >> (8 * q))) * s;
+            } else if constexpr (sizeof(W) == 2) {
+                const uint2 v = __ldg((const uint2 *)(wr[r] + 32 * j));
+                wv[r][0] = __uint_as_float(v.x << 16), wv[r][1] = __uint_as_float(v.x & 0xffff0000u);
+                wv[r][2] = __uint_as_float(v.y << 16), wv[r][3] = __uint_as_float(v.y & 0xffff0000u);
+            } else {
+                const float4 v = __ldg((const float4 *)(wr[r] + 32 * j));
+                wv[r][0] = v.x, wv[r][1] = v.y, wv[r][2] = v.z, wv[r][3] = v.w;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+            const float4 v = *(const float4 *)(xc[c] + 32 * j);
+            const float xv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int r = 0; r < R; r++)
+#pragma unroll
+                for (int q = 0; q < 4; q++) acc[r][c][q] = fmaf(xv[q], wv[r][q], acc[r][c][q]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int c = 0; c < C; c++) {
+            float v[4];
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                v[q] = acc[r][c][q];
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) v[q] += __shfl_xor_sync(0xffffffffu, v[q], o);
+            }
+            const float a = (v[0] + v[2]) + (v[1] + v[3]);
+            if (t == 0 && r0 + r < rows && c0 + c < n) y[(size_t)(c0 + c) * ldy + r0 + r] = round_out ? bf16r(a) : a;
+        }
+}
+
 // k_hc_dot_pos's sum of squares of position blockIdx.x (x [n_pos][n]) into part[p * 65 + mix].
 __global__ void __launch_bounds__(256) k_pf_hc_sq(float *part, const float *x, int n, int mix) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
