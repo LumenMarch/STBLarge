@@ -70,6 +70,13 @@ void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, cons
         return e && e[0] ? atoi(e) : 0;
     }();
     const int nc = snc == 8 || snc == 16 ? snc : wtype == 2 ? 8 : 16;
+    static bool carve = false;  // STBL_PF_TREE2: its large shared memory need not leave these L1-bound kernels a small L1
+    if (g_pf_tree2 && !carve) {
+#define PFC(W, NC) cudaFuncSetAttribute(k_pf_strided<W, NC>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1)
+        PFC(float, 8), PFC(__nv_bfloat16, 8), PFC(uint8_t, 8), PFC(float, 16), PFC(__nv_bfloat16, 16), PFC(uint8_t, 16);
+#undef PFC
+        carve = true;
+    }
 #define PFS(W, NC) k_pf_strided<W, NC><<<dim3(GRID(n, NC), GRID(rows, 64)), 256, 0, st>>>(y, (const W *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out, group_rows)
     if (nc == 8) {
         if (wtype == 0) PFS(float, 8);
