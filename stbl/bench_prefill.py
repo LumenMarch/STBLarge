@@ -236,37 +236,33 @@ lib.stbl_pf_tree_mode(0)
 
 if not TREE_ONLY:
     # ---- strided GEMM: BF16 router, F32 compressor gate / hc_fn, FP8 wo_a grouped
-    lib.stbl_pf_strided_mode.argtypes = [I]
-    for smode in (0, 1, 2, 3):  # STBL_PF_STRIDED2 modes
-      lib.stbl_pf_strided_mode(smode)
-      for name, rows, k, wt_, grp in (("router bf16", 384, 5120, 1, 0), ("comp gate f32", 512, 5120, 0, 0),
-                                      ("hc_fn f32", 24, 20480, 0, 0), ("wo_a fp8 grouped", 8192, 4096, 2, 1024)):
-          if wt_ == 2:
-              w, s = rand_fp8(rows, k)
-          else:
-              w = (torch.randn(rows, k, device=dev) * 0.02).to(torch.bfloat16 if wt_ == 1 else torch.float32)
-              s = None
-          ldx = k * (rows // grp if grp else 1)
-          x = acts(64, ldx)
-          ref = torch.zeros(24, rows, device=dev)
-          for c in range(24):
-              if wt_ == 2:
-                  lib.stbl_gemv_fp8w_n(p(ref[c]), p(w), p(s), p(x[c]), ldx, rows, k, 1, grp, 1, st)
-              elif wt_ == 1:
-                  lib.stbl_gemv_bf16(p(ref[c]), p(w), p(x[c]), rows, k, 1, grp, st)
-              else:
-                  lib.stbl_gemv_f32(p(ref[c]), p(w), p(x[c]), rows, k, 0, st)
-          y = torch.zeros(24, rows, device=dev)
-          lib.stbl_pf_strided(p(y), p(w), wt_, p(s), p(x), ldx, rows, rows, k, 24, int(wt_ != 0), grp, st)
-          torch.cuda.synchronize()
-          check(f"strided{smode} {name} (24 columns)", y, ref)
-          for N in (256, 2048):
-              xx = acts(N, ldx)
-              yy = torch.zeros(N, rows, device=dev)
-              t = timed(lambda: lib.stbl_pf_strided(p(yy), p(w), wt_, p(s), p(xx), ldx, rows, rows, k, N, 1, grp, st), reps=3)
-              print(f"  strided{smode} {name} N={N}: {t * 1e3:.2f} ms, {rows * k * N / t / 1e12:.2f} T MAC/s", flush=True)
+    for name, rows, k, wt_, grp in (("router bf16", 384, 5120, 1, 0), ("comp gate f32", 512, 5120, 0, 0),
+                                    ("hc_fn f32", 24, 20480, 0, 0), ("wo_a fp8 grouped", 8192, 4096, 2, 1024)):
+        if wt_ == 2:
+            w, s = rand_fp8(rows, k)
+        else:
+            w = (torch.randn(rows, k, device=dev) * 0.02).to(torch.bfloat16 if wt_ == 1 else torch.float32)
+            s = None
+        ldx = k * (rows // grp if grp else 1)
+        x = acts(64, ldx)
+        ref = torch.zeros(24, rows, device=dev)
+        for c in range(24):
+            if wt_ == 2:
+                lib.stbl_gemv_fp8w_n(p(ref[c]), p(w), p(s), p(x[c]), ldx, rows, k, 1, grp, 1, st)
+            elif wt_ == 1:
+                lib.stbl_gemv_bf16(p(ref[c]), p(w), p(x[c]), rows, k, 1, grp, st)
+            else:
+                lib.stbl_gemv_f32(p(ref[c]), p(w), p(x[c]), rows, k, 0, st)
+        y = torch.zeros(24, rows, device=dev)
+        lib.stbl_pf_strided(p(y), p(w), wt_, p(s), p(x), ldx, rows, rows, k, 24, int(wt_ != 0), grp, st)
+        torch.cuda.synchronize()
+        check(f"strided {name} (24 columns)", y, ref)
+        for N in (512, 2048):
+            xx = acts(N, ldx)
+            yy = torch.zeros(N, rows, device=dev)
+            t = timed(lambda: lib.stbl_pf_strided(p(yy), p(w), wt_, p(s), p(xx), ldx, rows, rows, k, N, 1, grp, st), reps=3)
+            print(f"  strided {name} N={N}: {t * 1e3:.2f} ms, {rows * k * N / t / 1e12:.2f} T MAC/s", flush=True)
 
-    lib.stbl_pf_strided_mode(0)
 
     # ---- hc mixes for many positions
     hc, dim = 4, 5120

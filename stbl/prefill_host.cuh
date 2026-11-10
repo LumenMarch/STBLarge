@@ -7,13 +7,6 @@ static int g_pf_tree2 = [] {
     return e && e[0] ? atoi(e) : 0;
 }();
 void stbl_pf_tree_mode(int tree2) { g_pf_tree2 = tree2; }
-// STBL_PF_STRIDED2=1: lane-strided GEMMs as k_pf_strided2 with 4 rows x 8 columns per thread (2: 4 x 4, 3: 2 x 8; 0:
-// k_pf_strided); stbl_pf_strided_mode sets it (benchmarks).
-static int g_pf_strided2 = [] {
-    const char *e = getenv("STBL_PF_STRIDED2");
-    return e && e[0] ? atoi(e) : 0;
-}();
-void stbl_pf_strided_mode(int v) { g_pf_strided2 = v; }
 // STBL_PF_SCORES2=1: the sparse attention's scores of a prefill as k_pf_scores2 (0: k_attn_scores); 2: also its output
 // with 2 dims per thread (k_pf_attn_out<.., 2>); stbl_pf_scores_mode sets it.
 static int g_pf_scores2 = [] {
@@ -72,16 +65,6 @@ void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, cons
         return e && e[0] ? atoi(e) : 0;
     }();
     const int nc = snc == 8 || snc == 16 ? snc : wtype == 2 ? 8 : 16;
-    if (g_pf_strided2 && k % 32 == 0 && ldx % 4 == 0 && ((uintptr_t)x & 15) == 0) {  // STBL_PF_STRIDED2
-#define PFS2(W, R, C) k_pf_strided2<W, R, C><<<dim3(GRID(n, 4 * C), GRID(rows, 8 * R)), 256, 0, st>>>(y, (const W *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out, group_rows)
-#define PFS2W(R, C) (wtype == 0 ? PFS2(float, R, C) : wtype == 1 ? PFS2(__nv_bfloat16, R, C) : PFS2(uint8_t, R, C))
-        if (g_pf_strided2 == 2) PFS2W(4, 4);
-        else if (g_pf_strided2 == 3) PFS2W(2, 8);
-        else PFS2W(4, 8);
-#undef PFS2W
-#undef PFS2
-        return;
-    }
 #define PFS(W, NC) k_pf_strided<W, NC><<<dim3(GRID(n, NC), GRID(rows, 64)), 256, 0, st>>>(y, (const W *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out, group_rows)
     if (nc == 8) {
         if (wtype == 0) PFS(float, 8);
