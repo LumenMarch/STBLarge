@@ -3169,6 +3169,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const char *hr = getenv("STBL_CACHE_HEADROOM_GIB");  // default 5
         const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)((hr && hr[0] ? atof(hr) : 5.0) * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
+        if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && mx[0] && atof(mx) > 0)  // a fixed upper bound
+            slots = (int)std::min<int64_t>(slots, (int64_t)(atof(mx) * (1LL << 30)) / (int64_t)expert_bytes);
         if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
         fprintf(stderr, "stbl: expert cache %d slots (%.1f GiB)\n", slots, slots * (double)expert_bytes / (1 << 30));
     }
@@ -3636,3 +3638,5 @@ void stbl_close(stbl_model *m) {
 }
 
 }  // extern "C"
+
+#include "session.cuh"
