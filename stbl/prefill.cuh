@@ -28,6 +28,9 @@
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
 // (pf9: the last position's logits differ), so it stays off.
+// STBL_PF_PAR=T (default 1): the host's top-k routing of a layer's positions (and of the next layer's guess) on T threads.
+// STBL_PF_ARRIVE=1: a group of routed experts launches without the experts after it that are still being read (default:
+// up to 64 experts, after all of them have landed).
 // STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
@@ -42,6 +45,8 @@
 struct PfState {
     int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1;
     int timing = 0;
+    int par = 1;                   // STBL_PF_PAR: threads for the routing on the host
+    int arrive = 0;                // STBL_PF_ARRIVE
     int ncap = 0;                  // positions the buffers of this prefill hold (min(prompt, cap))
     int slot0 = -1, nslots = 0;    // the borrowed cache slots holding the device buffers
     std::vector<void *> pinned;    // the pinned host buffers of this prefill
@@ -272,6 +277,18 @@ const void *pf_mats(stbl_model *m, PfState &p, const std::vector<PfMatH> &v) {
     CK(cudaMemcpyAsync(d, h, v.size() * mb, cudaMemcpyHostToDevice, m->st));
     p.mats_used += (int)v.size();
     return d;
+}
+
+// f(0) .. f(n - 1) on `threads` threads, in contiguous ranges.
+template <class F>
+void pf_par(int threads, int n, F f) {
+    std::vector<std::thread> th;
+    const int per = (n + threads - 1) / threads;
+    for (int a = 0; a < n; a += per)
+        th.emplace_back([&, a] {
+            for (int j = a; j < std::min(n, a + per); j++) f(j);
+        });
+    for (auto &t : th) t.join();
 }
 
 void pf_sync(stbl_model *m, PfState &p) {
@@ -764,9 +781,19 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::vector<float> wpair((size_t)n * K);
             keep_prev.swap(keep_cur);
             std::fill(keep_cur.begin(), keep_cur.end(), 0);
+            // STBL_PF_PAR: every position's top k first, on several threads (the same lists)
+            std::vector<int> tops;
+            if (p.par > 1 && n >= 256) {
+                tops.resize((size_t)n * K);
+                pf_par(p.par, n, [&](int j) {
+                    const std::vector<int> o = top_k(p.scores_h + (size_t)j * E, L.bias_h, E, K);
+                    std::copy(o.begin(), o.end(), tops.begin() + (size_t)j * K);
+                });
+            }
             for (int j = 0; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
-                const std::vector<int> order = top_k(sc, L.bias_h, E, K);
+                const std::vector<int> order = p.par > 1 && n >= 256 ? std::vector<int>(tops.begin() + (size_t)j * K, tops.begin() + (size_t)(j + 1) * K)
+                                                         : top_k(sc, L.bias_h, E, K);
                 if (j >= n - p.keep)
                     for (int e : order) keep_cur[e] = 1;
                 float sum = 0.f;
@@ -877,8 +904,16 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // uncached expert of the next two layers, while the pool has room
             if (il + 1 < c.layers) {
                 std::vector<int> cnt(E, 0);
-                for (int j = 0; j < n; j++)
-                    for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) cnt[e]++;
+                if (p.par > 1 && n >= 256) {
+                    std::vector<std::atomic<int>> ac(E);
+                    pf_par(p.par, n, [&](int j) {
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) ac[e].fetch_add(1, std::memory_order_relaxed);
+                    });
+                    for (int e = 0; e < E; e++) cnt[e] = ac[e].load();
+                } else {
+                    for (int j = 0; j < n; j++)
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) cnt[e]++;
+                }
                 std::vector<int> o(E);
                 std::iota(o.begin(), o.end(), 0);
                 std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
@@ -906,6 +941,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     std::vector<std::tuple<int, int, int>> grp;
                     int np = 0, widest = 0;
                     while (a < items.size() && grp.size() < 64 && np + std::get<2>(items[a]) <= p.pairs_cap) {
+                        if (p.arrive && !grp.empty()) {  // STBL_PF_ARRIVE: a group ends at an expert still being read
+                            const auto &jb = wjob[std::get<0>(items[a])];
+                            if (jb && jb->done.load() == 0) break;
+                        }
                         np += std::get<2>(items[a]);
                         widest = std::max(widest, std::get<2>(items[a]));
                         grp.push_back(items[a++]);
