@@ -307,7 +307,8 @@ __device__ __forceinline__ void mx_cut(const uint4 &a, const uint4 &b, int o, ui
 // nibble, 2i + 1 in its high one; 16-byte aligned) and E8M0 scales s [rows][k / 32]. A lane loads its block's 16 code
 // bytes with one aligned 16-byte load and its scale byte; the decoded values, and so every product and addition, are the
 // same as from the 17-byte blocks that stbl_mxfp4_pack makes of them.
-template <int G, int R, bool S = false>
+// A8 (with S): codes only 8-byte aligned (an expert computed where it was read, STBL_NURSERY): two 8-byte loads per block.
+template <int G, int R, bool S = false, bool A8 = false>
 __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b, int rows, int k) {
     constexpr int NB = 32 / G, NA = (G * R * kCols + 31) / 32, XQ = R == 1 ? kCols * NB * 8 / 256 : 0;
     __shared__ float fp4[16];
@@ -332,7 +333,12 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
         if (li < nblk - kb0)
 #pragma unroll
             for (int r = 0; r < R; r++) {
-                if constexpr (S) {
+                if constexpr (S && A8) {
+                    const uint2 *q = (const uint2 *)(row[r] + (size_t)kb0 * 16);
+                    const uint2 lo = __ldcs(q), hi = __ldcs(q + 1);
+                    nx[r][0] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                    ns[r] = __ldcs(srow[r] + kb0);
+                } else if constexpr (S) {
                     nx[r][0] = __ldcs((const uint4 *)(row[r] + (size_t)kb0 * 16));
                     ns[r] = __ldcs(srow[r] + kb0);
                 } else {
@@ -1587,14 +1593,14 @@ static void gemv_wv(float *y, const W *w, const uint8_t *s, const float *x, size
 }
 
 // k_gemv_mxfp4_cv with G groups of R rows per warp (dynamic shared memory: the widest matrix's input chunks).
-template <int G, int R, bool S = false>
+template <int G, int R, bool S = false, bool A8 = false>
 static void mx_cv(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
     static bool attr = false;
     if (!attr) {
-        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 / G * 36 * (int)sizeof(float));
+        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S, A8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 / G * 36 * (int)sizeof(float));
         attr = true;
     }
-    k_gemv_mxfp4_cv<G, R, S><<<dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float), st>>>(b, rows, k);
+    k_gemv_mxfp4_cv<G, R, S, A8><<<dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float), st>>>(b, rows, k);
 }
 
 // ---- certified output-head screening (model.cu, STBL_HEAD_SCREEN) -----------------------------------------------------
@@ -1802,6 +1808,16 @@ void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, cons
         const char *e = getenv("STBL_MX_G");
         return e && e[0] ? atoi(e) : 0;
     }();
+    bool a16 = true;  // codes 16-byte aligned (else the 8-byte loads: experts in STBL_NURSERY slots)
+    for (int j = 0; j < n; j++) a16 = a16 && !((uintptr_t)w[j] & 15);
+    if (!a16) {
+        if (k / 32 % 32 == 0) {
+            if (sum <= 2 * n) return mx_cv<1, 2, true, true>(b, n, rows, k, widest, st);
+            return mx_cv<4, 1, true, true>(b, n, rows, k, widest, st);
+        }
+        if (sum > n) return mx_cv<4, 1, true, true>(b, n, rows, k, widest, st);
+        return mx_cv<2, 1, true, true>(b, n, rows, k, widest, st);
+    }
     if (force == 41) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
     if (force == 21) return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
     if (force == 12) return mx_cv<1, 2, true>(b, n, rows, k, widest, st);
