@@ -1,18 +1,18 @@
 // ---- layer-wise prefill (prefill_kernels.cuh) ------------------------------------------------------------------------
 
-// STBL_PF_TREE2=1: the tree GEMMs of FP8 and checkpoint-layout MXFP4 weights run as k_pf_tree2 (2: with three weight
-// stages in flight; 0: k_pf_tree);
-// stbl_pf_tree_mode sets it (benchmarks).
+// STBL_PF_TREE2 (default 1; 0: k_pf_tree): the tree GEMMs of FP8 and checkpoint-layout MXFP4 weights run as k_pf_tree2
+// (pfg6: tau-bench first turn 3823 positions 24.7 -> 22.3 s, the same logits); stbl_pf_tree_mode sets it (benchmarks).
 static int g_pf_tree2 = [] {
     const char *e = getenv("STBL_PF_TREE2");
-    return e && e[0] ? atoi(e) : 0;
+    return e && e[0] ? atoi(e) : 1;
 }();
 void stbl_pf_tree_mode(int tree2) { g_pf_tree2 = tree2; }
-// STBL_PF_SCORES2=1: the sparse attention's scores of a prefill as k_pf_scores2 (0: k_attn_scores); 2: also its output
-// with 2 dims per thread (k_pf_attn_out<.., 2>); stbl_pf_scores_mode sets it.
+// STBL_PF_SCORES2 (default 2; 0: k_attn_scores and k_pf_attn_out as decode has them): 1 the prefill's sparse-attention
+// scores as k_pf_scores2, 2 also its output with 2 dims per thread (k_pf_attn_out<.., 2>), the same additions per value;
+// stbl_pf_scores_mode sets it (benchmarks).
 static int g_pf_scores2 = [] {
     const char *e = getenv("STBL_PF_SCORES2");
-    return e && e[0] ? atoi(e) : 0;
+    return e && e[0] ? atoi(e) : 2;
 }();
 void stbl_pf_scores_mode(int v) { g_pf_scores2 = v; }
 
@@ -32,19 +32,14 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
     if (g_pf_tree2 && fmt != 1 && occ != 2 && ku) {  // STBL_PF_TREE2: weights staged through shared memory
         static bool attr = false;
         if (!attr) {
-#define PFA(F, T, N) cudaFuncSetAttribute(k_pf_tree2<F, T, N>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(F, T, N))
-            PFA(0, 1, 2), PFA(0, 2, 2), PFA(2, 1, 2), PFA(2, 2, 2), PFA(0, 1, 3), PFA(0, 2, 3), PFA(2, 1, 3), PFA(2, 2, 3);
+#define PFA(F, T) cudaFuncSetAttribute(k_pf_tree2<F, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(F, T))
+            PFA(0, 1), PFA(0, 2), PFA(2, 1), PFA(2, 2);
 #undef PFA
             attr = true;
         }
-#define PFT2(F, T, N) k_pf_tree2<F, T, N><<<g, 256, pf_tree2_smem(F, T, N), st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
-        if (g_pf_tree2 == 2) {
-            if (fmt == 0) tr == 1 ? PFT2(0, 1, 3) : PFT2(0, 2, 3);
-            else tr == 1 ? PFT2(2, 1, 3) : PFT2(2, 2, 3);
-        } else {
-            if (fmt == 0) tr == 1 ? PFT2(0, 1, 2) : PFT2(0, 2, 2);
-            else tr == 1 ? PFT2(2, 1, 2) : PFT2(2, 2, 2);
-        }
+#define PFT2(F, T) k_pf_tree2<F, T><<<g, 256, pf_tree2_smem(F, T), st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
+        if (fmt == 0) tr == 1 ? PFT2(0, 1) : PFT2(0, 2);
+        else tr == 1 ? PFT2(2, 1) : PFT2(2, 2);
 #undef PFT2
     } else if (occ == 2) {
         const dim3 g1(GRID(max_cols, kPfBC), GRID(rows, 64), nmats);

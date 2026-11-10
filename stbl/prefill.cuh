@@ -31,9 +31,8 @@
 // STBL_PF_LAZY (default 1; 0: all at the start): the pool takes its slots from the cache one per read that needs one.
 // STBL_PF_AHEAD=N (default 512; 0: never): the read ahead only in passes of at least N positions (in shorter passes it
 // reads experts that the next layer does not route and evicts cached ones; spf3: 117-turn agent session prefill -4.5%).
-// STBL_PF_PAR=T (default 1): the host's top-k routing of a layer's positions (and of the next layer's guess) on T threads.
-// STBL_PF_ARRIVE=1: a group of routed experts launches without the experts after it that are still being read (default:
-// up to 64 experts, after all of them have landed).
+// STBL_PF_PAR=T (default 8; 1: one thread): the host's top-k routing of a layer's positions (and of the next layer's guess)
+// on T threads, in passes of at least 256 positions (the same lists).
 // STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
@@ -48,8 +47,7 @@
 struct PfState {
     int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 1, ahead = 512;
     int timing = 0;
-    int par = 1;                   // STBL_PF_PAR: threads for the routing on the host
-    int arrive = 0;                // STBL_PF_ARRIVE
+    int par = 8;                   // STBL_PF_PAR: threads for the routing on the host
     int ncap = 0;                  // positions the buffers of this prefill hold (min(prompt, cap))
     int slot0 = -1, nslots = 0;    // the borrowed cache slots holding the device buffers
     std::vector<void *> pinned;    // the pinned host buffers of this prefill
@@ -949,10 +947,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     std::vector<std::tuple<int, int, int>> grp;
                     int np = 0, widest = 0;
                     while (a < items.size() && grp.size() < 64 && np + std::get<2>(items[a]) <= p.pairs_cap) {
-                        if (p.arrive && !grp.empty()) {  // STBL_PF_ARRIVE: a group ends at an expert still being read
-                            const auto &jb = wjob[std::get<0>(items[a])];
-                            if (jb && jb->done.load() == 0) break;
-                        }
                         np += std::get<2>(items[a]);
                         widest = std::max(widest, std::get<2>(items[a]));
                         grp.push_back(items[a++]);

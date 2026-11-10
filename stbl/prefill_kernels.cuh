@@ -197,7 +197,7 @@ __device__ __forceinline__ void pf_wait() { asm volatile("cp.async.wait_group %0
 constexpr int pf_tree2_smem(int fmt, int tr, int ns = 2) {
     return kPfBC * (4 * 32 + 4) * 4 + ns * 64 * tr * ((fmt == 0 ? 128 : 64) + 16) + (fmt == 0 ? 0 : ns * 64 * tr * 4);
 }
-template <int FMT, int TR, int NS = 2>  // NS: weight stages in flight (STBL_PF_TREE2=2: 3)
+template <int FMT, int TR, int NS = 2>  // NS: weight stages in flight
 __global__ void __launch_bounds__(256, 1) k_pf_tree2(const PfMat *mats, int rows, int k, int ldx, int ldy, int round_out,
                                                      int out_bf16) {
     constexpr int KB = 4, XP = KB * 32 + 4, RT = 64 * TR, WB = FMT == 0 ? 128 : 64, WP = WB + 16, CH = WB / 16;
