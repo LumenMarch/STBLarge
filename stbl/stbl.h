@@ -42,7 +42,7 @@ int stbl_draft_lazy(const stbl_model *m);
 // stbl_draft with run.py's --conf auto rule decided inside (verify seconds ~ a + s * positions, draft_s seconds per draft):
 // computes the drafts up to the last one worth verifying (none: no output head) and returns their count 0..5; ids / conf
 // past them are -1 / NaN (conf is set up to the draft that decided).
-// STBL_DRAFT_EXT=A|B (model.cu): up to 7 drafts, so ids / conf need room for 7.
+// STBL_DRAFT_EXT=1 (model.cu): up to 7 drafts, so ids / conf need room for 7.
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
 // STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's 5 positions.
 void stbl_draft_alt(const stbl_model *m, int *alt);

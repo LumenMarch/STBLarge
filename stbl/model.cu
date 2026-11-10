@@ -83,9 +83,9 @@
 // STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
-// STBL_DRAFT_EXT=A|B (with STBL_DRAFT_LAZY): stbl_draft_auto may give up to 7 drafts (ids / conf need room for 7): A drafts
-// from a 7-position block (6 noise tokens), B after the 5 drafts a relay block on the 5th (5 positions on, the window still
-// ending at the last position) for drafts 6 and 7, run when they would pay at their usual acceptance (kDsRelayPrior).
+// STBL_DRAFT_EXT=1 (with STBL_DRAFT_LAZY): stbl_draft_auto drafts from a 7-position block (6 noise tokens; the head was
+// trained on 5) and may give up to 7 drafts (ids / conf need room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76
+// of the time given those before (~/research/stblarge/d7a-2026-11-10).
 // STBL_DRAFT_EXT_LOG=FILE (measuring) appends per stbl_draft: int32 pos, token, the 5 drafts' ids and conf, then the drafts
 // of a 6- and a 7-position block (more noise tokens) and of a relay (5-position block on the 5th draft, 5 positions on),
 // ids and conf each (int32 / float [6], [6], [7], [7], [5], [5]), and the seconds of the four (float [4]).
@@ -479,9 +479,7 @@ struct stbl_model {
     std::vector<int> hs_counts;
     uint64_t hs_fallback = 0, hs_bad = 0;
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
-    char draft_ext = 0;  // STBL_DRAFT_EXT: 'A' longer block, 'B' relay
-    double relay_s = 0.02;  // its seconds (moving average)
-    uint64_t relays = 0;
+    bool draft_ext = false;  // STBL_DRAFT_EXT
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
     FILE *draft_ext_log = nullptr;  // STBL_DRAFT_EXT_LOG
@@ -2324,11 +2322,10 @@ void spec_record(stbl_model *m, int il, int n, const std::vector<float> &sc, con
 // The window is filled lazily (ds_flush) so that positions a rollback drops never enter it.
 
 constexpr int kDsBlock = 5, kDsNoise = 128799, kDsExperts = 128, kDsTopk = 3;
-// STBL_DRAFT_EXT: drafts per round up to kDsExt (verify kDsExt + 1 <= kMaxPos positions); the acceptance of drafts 6, 7 is
-// sigmoid(1.15 conf - 0.1 + kDsExtBias), and the relay is run when drafts 6, 7 at kDsRelayPrior (given 1 .. 5) would pay
-// (stblarge-d7a).
+// STBL_DRAFT_EXT: a block of kDsExt positions (verify kDsExt + 1 <= kMaxPos); drafts past kDsBlock are accepted with
+// sigmoid(1.15 conf - 0.1 + kDsExtBias): their confidence runs high (~/research/stblarge/d7a-2026-11-10: 0.97 said, 0.89 right).
 constexpr int kDsExt = 7;
-constexpr double kDsExtBias[kDsExt - kDsBlock] = {0.0, 0.0}, kDsRelayPrior[kDsExt - kDsBlock] = {0.8, 0.8};
+constexpr double kDsExtBias = -0.5;
 constexpr int kDsTargets[3] = {37, 38, 39};
 
 // Writes the draft windows for positions ds_pos .. pos - 1, which belong to the last forward.
@@ -2503,7 +2500,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
     trace_ev(m, 'd', 0, 0);
     ds_flush(m);
     const int i = m->pos - 1;
-    if (n < 1 || n > kMaxPos || shift < 0 || i + 1 + shift + n > m->ctx) throw std::runtime_error("bad draft block");
+    if (n < 1 || n > kMaxPos || shift < 0) throw std::runtime_error("bad draft block");
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
     int toks[kMaxPos];
@@ -2535,51 +2532,26 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         return (float)s;
     };
     if (rule) {  // drafts_to_verify step by step: its expected time per token falls to one minimum, so stop at the first rise
-        const int nt = m->draft_ext ? kDsExt : n;  // STBL_DRAFT_EXT: drafts n .. kDsExt - 1 from the long block or the relay
-        for (int k = 0; k < nt; k++) ids[k] = -1, conf[k] = NAN;
+        for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
         stbl_embed(m->ds_emb, m->ds_mk_embd, token, R, 1, m->st);
-        double acc = 1, tokens = 1, best = (rule->draft_s + rule->a + rule->s * 1) / tokens, relay_s = 0;
-        int nv = 0, id[kMaxPos], rid[kDsBlock];
-        float rc[kDsBlock];
-        auto p_right = [&](int k) { return 1 / (1 + exp(-(1.15 * conf[k] - 0.1 + (k < kDsBlock ? 0.0 : kDsExtBias[k - kDsBlock])))); };
-        for (int k = 0; k < nt; k++) {
-            if (k == n) {  // STBL_DRAFT_EXT=B: the relay block on draft n, if drafts n + 1 .. at their usual acceptance would pay
-                double t = tokens, a = acc;
-                bool worth = false;
-                for (int j = 0; j < kDsExt - n && !worth; j++)
-                    a *= kDsRelayPrior[j], t += a, worth = (rule->draft_s + m->relay_s + rule->a + rule->s * (n + j + 2)) / t < best;
-                if (!worth) break;
-                CK(cudaMemcpyAsync(id, m->ds_ids, n * sizeof(int), cudaMemcpyDeviceToHost, m->st));
-                CK(cudaStreamSynchronize(m->st));
-                const auto t0 = std::chrono::steady_clock::now();
-                ds_draft(m, id[n - 1], rid, rc, nullptr, kDsBlock, n);
-                relay_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                m->relay_s = 0.9 * m->relay_s + 0.1 * relay_s;
-                m->relays++;
-            }
-            conf[k] = k < n ? confidence(k, to_host(m, m->ds_emb, R).data()) : rc[k - n];
-            acc *= p_right(k);
+        double acc = 1, tokens = 1, best = (rule->draft_s + rule->a + rule->s * 1) / tokens;
+        int nv = 0;
+        for (int k = 0; k < n; k++) {
+            conf[k] = confidence(k, to_host(m, m->ds_emb, R).data());
+            acc *= 1 / (1 + exp(-(1.15 * conf[k] - 0.1 + (k < kDsBlock ? 0.0 : kDsExtBias))));
             tokens += acc;
-            const double per_token = (rule->draft_s + relay_s + rule->a + rule->s * (k + 2)) / tokens;
-            if (!(per_token < best)) {
-                if (k >= n && k + 1 < nt) continue;  // the relay's first draft may not pay alone where two do
-                break;
-            }
+            const double per_token = (rule->draft_s + rule->a + rule->s * (k + 2)) / tokens;
+            if (!(per_token < best)) break;
             best = per_token, nv = k + 1;
-            if (k >= n) {
-                for (int j = n; j <= k; j++) id[j] = rid[j - n];
-                continue;
-            }
             if (k == 0) head();
             stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
             stbl_argmax_add(m->ds_ids + k, m->logits + (size_t)k * c.vocab, m->ds_bias, c.vocab, m->ds_pv, m->ds_pi, m->st);
             if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
         }
         if (nv) {
-            if (relay_s == 0) {  // the relay copied them already
-                CK(cudaMemcpyAsync(id, m->ds_ids, std::min(nv, n) * sizeof(int), cudaMemcpyDeviceToHost, m->st));
-                CK(cudaStreamSynchronize(m->st));
-            }
+            int id[kMaxPos];
+            CK(cudaMemcpyAsync(id, m->ds_ids, nv * sizeof(int), cudaMemcpyDeviceToHost, m->st));
+            CK(cudaStreamSynchronize(m->st));
             std::copy(id, id + nv, ids);
         }
         trace_ev(m, 'e', 0, 0);
@@ -3366,10 +3338,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         throw std::runtime_error("cannot open STBL_DRAFT_TOPK");
     const char *dl = getenv("STBL_DRAFT_LAZY");
     m->draft_lazy = !dl || !dl[0] || atoi(dl);
-    if (const char *de = getenv("STBL_DRAFT_EXT"); de && de[0] && de[0] != '0') {
-        if (de[0] != 'A' && de[0] != 'B') throw std::runtime_error("STBL_DRAFT_EXT is A or B");
-        m->draft_ext = de[0];
-    }
+    if (const char *de = getenv("STBL_DRAFT_EXT"); de && de[0]) m->draft_ext = atoi(de) != 0;
     if (const char *dx = getenv("STBL_DRAFT_EXT_LOG"); dx && dx[0] && !(m->draft_ext_log = fopen(dx, "wb")))
         throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
     if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
@@ -3537,7 +3506,7 @@ int stbl_draft_lazy(const stbl_model *m) { return m->ds && m->draft_lazy; }
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {
         const DraftRule rule{a, s, draft_s};
-        return ds_draft(m, token, ids, conf, &rule, m->draft_ext == 'A' ? kDsExt : kDsBlock);
+        return ds_draft(m, token, ids, conf, &rule, m->draft_ext && m->pos + kDsExt <= m->ctx ? kDsExt : kDsBlock);
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
