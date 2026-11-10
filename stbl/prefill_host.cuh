@@ -1,5 +1,21 @@
 // ---- layer-wise prefill (prefill_kernels.cuh) ------------------------------------------------------------------------
 
+// STBL_PF_TREE2 (default 1; 0: k_pf_tree): the tree GEMMs of FP8 and checkpoint-layout MXFP4 weights run as k_pf_tree2
+// (pfg6: tau-bench first turn 3823 positions 24.7 -> 22.3 s, the same logits); stbl_pf_tree_mode sets it (benchmarks).
+static int g_pf_tree2 = [] {
+    const char *e = getenv("STBL_PF_TREE2");
+    return e && e[0] ? atoi(e) : 1;
+}();
+void stbl_pf_tree_mode(int tree2) { g_pf_tree2 = tree2; }
+// STBL_PF_SCORES2 (default 2; 0: k_attn_scores and k_pf_attn_out as decode has them): 1 the prefill's sparse-attention
+// scores as k_pf_scores2, 2 also its output with 2 dims per thread (k_pf_attn_out<.., 2>), the same additions per value;
+// stbl_pf_scores_mode sets it (benchmarks).
+static int g_pf_scores2 = [] {
+    const char *e = getenv("STBL_PF_SCORES2");
+    return e && e[0] ? atoi(e) : 2;
+}();
+void stbl_pf_scores_mode(int v) { g_pf_scores2 = v; }
+
 void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
                   int round_out, int out_bf16, cudaStream_t st) {
     const PfMat *m = (const PfMat *)mats;
@@ -13,7 +29,19 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
     }();
     const dim3 g(GRID(max_cols, kPfBC), GRID(rows, 64 * tr), nmats);
 #define PFT(F, T, U) k_pf_tree<F, T, U><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
-    if (occ == 2) {
+    if (g_pf_tree2 && fmt != 1 && occ != 2 && ku) {  // STBL_PF_TREE2: weights staged through shared memory
+        static bool attr = false;
+        if (!attr) {
+#define PFA(F, T) cudaFuncSetAttribute(k_pf_tree2<F, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(F, T))
+            PFA(0, 1), PFA(0, 2), PFA(2, 1), PFA(2, 2);
+#undef PFA
+            attr = true;
+        }
+#define PFT2(F, T) k_pf_tree2<F, T><<<g, 256, pf_tree2_smem(F, T), st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
+        if (fmt == 0) tr == 1 ? PFT2(0, 1) : PFT2(0, 2);
+        else tr == 1 ? PFT2(2, 1) : PFT2(2, 2);
+#undef PFT2
+    } else if (occ == 2) {
         const dim3 g1(GRID(max_cols, kPfBC), GRID(rows, 64), nmats);
         if (fmt == 0) k_pf_tree<0, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
         else if (fmt == 1) k_pf_tree<1, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
@@ -37,6 +65,13 @@ void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, cons
         return e && e[0] ? atoi(e) : 0;
     }();
     const int nc = snc == 8 || snc == 16 ? snc : wtype == 2 ? 8 : 16;
+    static bool carve = false;  // STBL_PF_TREE2: its large shared memory need not leave these L1-bound kernels a small L1
+    if (g_pf_tree2 && !carve) {
+#define PFC(W, NC) cudaFuncSetAttribute(k_pf_strided<W, NC>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1)
+        PFC(float, 8), PFC(__nv_bfloat16, 8), PFC(uint8_t, 8), PFC(float, 16), PFC(__nv_bfloat16, 16), PFC(uint8_t, 16);
+#undef PFC
+        carve = true;
+    }
 #define PFS(W, NC) k_pf_strided<W, NC><<<dim3(GRID(n, NC), GRID(rows, 64)), 256, 0, st>>>(y, (const W *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out, group_rows)
     if (nc == 8) {
         if (wtype == 0) PFS(float, 8);
@@ -90,8 +125,12 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
         const char *e = getenv("STBL_PF_HB");
         return e && e[0] && atoi(e) == 16 ? 16 : 8;
     }();
-    k_attn_scores<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
-        rows, q + z0 * qd, qd, d, scale);
+    if (g_pf_scores2 && d % 128 == 0 && d <= 512)  // STBL_PF_SCORES2
+        k_pf_scores2<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+            rows, q + z0 * qd, qd, d, scale);
+    else
+        k_attn_scores<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+            rows, q + z0 * qd, qd, d, scale);
     const size_t smem = (size_t)n_idx_max * (hb * 4 * 2 + 8 + 4);
     static bool attr = false;
     if (!attr) {
@@ -99,7 +138,14 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
         cudaFuncSetAttribute(k_pf_attn_out<AttnPf, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
         attr = true;
     }
-    if (hb == 16)
+    if (g_pf_scores2 >= 2 && hb == 8 && d % (2 * kAttnDims) == 0) {  // STBL_PF_SCORES2=2: the output 2 dims per thread too
+        static bool attr2 = false;
+        if (!attr2) {
+            cudaFuncSetAttribute(k_pf_attn_out<AttnPf, 8, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
+            attr2 = true;
+        }
+        k_pf_attn_out<AttnPf, 8, 2><<<dim3(heads / 8, d / (2 * kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
+    } else if (hb == 16)
         k_pf_attn_out<AttnPf, 16><<<dim3(heads / 16, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
     else
         k_pf_attn_out<AttnPf, 8><<<dim3(heads / 8, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
