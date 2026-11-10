@@ -72,6 +72,8 @@ void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, con
 void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int n, int d,
                     cudaStream_t st);
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st);
+// sqrt_softplus of s written to h (host-mapped pinned memory, read by the host after an event behind the launch)
+void stbl_sqrt_softplus_to(float *h, const float *s, int n, cudaStream_t st);
 void stbl_swiglu(float *out, const float *g, const float *u, float weight, float limit, int n, cudaStream_t st);
 // count <= kMxBatch consecutive n-long segments, segment j scaled by weights[j].
 void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *weights, int count, float limit, int n,

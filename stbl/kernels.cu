@@ -1297,6 +1297,14 @@ __global__ void k_sqrt_softplus(float *s, int n) {
     s[i] = sqrtf(x > 20.f ? x : log1pf(expf(x)));
 }
 
+// k_sqrt_softplus of s into h (pinned host memory the host reads after the stream's event: no copy node).
+__global__ void k_sqrt_softplus_to(float *h, const float *s, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = s[i];
+    h[i] = sqrtf(x > 20.f ? x : log1pf(expf(x)));
+}
+
 // SwiGLU with the training clamps: out = bf16(silu(min(g, lim)) * clamp(u, -lim, lim) * w).
 struct Weights {
     float w[kMxBatch];
@@ -1790,12 +1798,15 @@ __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float
 #pragma unroll
     for (int k = 0; k < PER; k++)
         if (threadIdx.x + 256 * k < dim) t0[threadIdx.x + 256 * k] = v[k];
+    float wt[PER];  // the weights in flight during the reduction
+#pragma unroll
+    for (int k = 0; k < PER; k++) wt[k] = threadIdx.x + 256 * k < dim ? weight[threadIdx.x + 256 * k] : 0.f;
     const float r = norm_r<PER>(v, dim, eps);
 #pragma unroll
     for (int k = 0; k < PER; k++) {
         const int i = threadIdx.x + 256 * k;
         if (i < dim) {
-            const float o = bf16r(weight[i] * (v[k] * r));
+            const float o = bf16r(wt[k] * (v[k] * r));
             out[i] = o;
             if (q) q[i] = quant8_warp(o);
         }
@@ -1816,13 +1827,16 @@ __global__ void __launch_bounds__(256) k_norm_q(float *out, float *q, const floa
         const int i = threadIdx.x + 256 * k;
         v[k] = i < dim ? x[i] : 0.f;
     }
+    float wt[PER];
+#pragma unroll
+    for (int k = 0; k < PER; k++) wt[k] = threadIdx.x + 256 * k < dim ? weight[threadIdx.x + 256 * k] : 0.f;
     const float r = norm_r<PER>(v, dim, eps);
     if (cs) cs += ((pos0 ? (size_t)*pos0 : 0) + p) * rope;
 #pragma unroll
     for (int k = 0; k < PER; k++) {
         const int i = threadIdx.x + 256 * k;
         if (i < dim) {
-            float o = bf16r(weight[i] * (v[k] * r));
+            float o = bf16r(wt[k] * (v[k] * r));
             if (cs) {
                 o = quant8_warp(rope_lane(o, i, dim, rope, cs, 0));
                 out[i] = o;
@@ -2076,6 +2090,9 @@ void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int 
     k_win_write<<<dim3(GRID(d, 256), n), 256, 0, st>>>(win, w, kvs, undo, pos_dev, pos0, d);
 }
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st) { k_sqrt_softplus<<<GRID(n, 256), 256, 0, st>>>(s, n); }
+void stbl_sqrt_softplus_to(float *h, const float *s, int n, cudaStream_t st) {
+    k_sqrt_softplus_to<<<GRID(n, 256), 256, 0, st>>>(h, s, n);
+}
 void stbl_swiglu(float *out, const float *g, const float *u, float weight, float limit, int n, cudaStream_t st) {
     stbl_swiglu_batch(out, g, u, &weight, 1, limit, n, st);
 }

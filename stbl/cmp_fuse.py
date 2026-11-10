@@ -132,6 +132,16 @@ for seed in range(12):
             check(f"swiglu_q {count}x{seg} sep {sep} seed {seed}", [Aq] + ([A] if sep else []), [Bq] + ([B] if sep else []))
             if not sep:
                 timed(f"swiglu+quant {count}x{seg}", fn); timed(f"  old swiglu+quant {count}x{seg}", fo)
+# 7. router scores straight into pinned host memory
+for seed in range(4):
+    torch.manual_seed(seed)
+    s = torch.randn(2 * 8 * 384, device=dev) * 8
+    hp = torch.empty(s.numel()).pin_memory()
+    new.stbl_sqrt_softplus_to(P(hp.data_ptr()), p(s), I(s.numel()), None)
+    B = s.clone()
+    old.stbl_sqrt_softplus(p(B), I(B.numel()), None)
+    torch.cuda.synchronize()
+    check(f"sqrt_softplus_to seed {seed}", [hp], [B.cpu()])
 print("bitwise identical" if bad == 0 else f"{bad} differences")
 for k, v in times.items():
     print(f"{k:40s} {sum(v) / len(v):7.2f} us")

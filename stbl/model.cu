@@ -375,7 +375,7 @@ struct stbl_model {
     // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward (not with
     // early fronts, which would overwrite moe_xq before the back half reads it); xq_attn: m->xq holds x's quantization
     // for attention part 0 (block_front); xq2: q_norm's quantization.
-    int fuse = 0, fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm
+    int fuse = 0, fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm; 64: hc_pre on its own before the fused norm
     bool fuse_xq = false, xq_attn = false;
     float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
@@ -1368,16 +1368,15 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
         router_gemv(m->L[il + 2], m->router3, x, E, c.dim, n, m->st);
         if (!rjoin) stbl_sqrt_softplus(m->router3, n * E, m->st);
     }
-    if (rjoin) stbl_sqrt_softplus(m->router, (int)rspan, m->st);
+    // with rjoin the scores go straight into route_h (pinned, device-accessible): no copy node (its ~7 us seam on each side)
+    if (rjoin) stbl_sqrt_softplus_to(m->route_h, m->router, (int)rspan, m->st);
     if (learned1 || learned2) stbl_rms_norm(m->pr_xs, x, m->pr_one, n, c.dim, 1e-6f, m->st);
     if (learned1) learned_queue(m, m->pr[1], il + 1, n);
     if (learned2) learned_queue(m, m->pr[2], il + 2, n);
     // the router scores come back behind route_ev; the shared expert queued after it runs while the host routes
     float *rh = m->route_h;
     const size_t RS = (size_t)kMaxPos * E;
-    if (rjoin) {
-        CK(cudaMemcpyAsync(rh, m->router, rspan * 4, cudaMemcpyDeviceToHost, m->st));
-    } else {
+    if (!rjoin) {
         CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
         if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
         if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
@@ -2837,8 +2836,14 @@ void block_front(stbl_model *m, int il, int n) {
     graph_part(m, gkey(m, il, n, 0), [&] {
         stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                         c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-        const bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == QT_STBL_E4M3 &&
-                        stbl_hc_pre_norm(m->xn, m->xq, m->t0, m->h, m->pre_mix, l.norm[0], c.hc, c.dim, c.eps, n, m->st);
+        bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == QT_STBL_E4M3;
+        if (f0 && (m->fuse_skip & 64)) {  // (debug) hc_pre on its own, then norm + quantization
+            stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+            if (!stbl_norm_q(m->xn, m->xq, m->t0, l.norm[0], n, c.dim, c.eps, nullptr, nullptr, 0, m->st))
+                throw std::runtime_error("STBL_FUSE: norm shape not covered");
+        } else if (f0) {
+            f0 = stbl_hc_pre_norm(m->xn, m->xq, m->t0, m->h, m->pre_mix, l.norm[0], c.hc, c.dim, c.eps, n, m->st);
+        }
         if (!f0) stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
         if (m->dump_attn) {
             const int hdr[3] = {il, n, m->pos};
@@ -2868,8 +2873,10 @@ void block_front(stbl_model *m, int il, int n) {
         stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
                         c.sinkhorn, c.eps, c.hc_eps, n, m->st);
         const bool xe = moe_xq_early(m, l);
-        if (!(((m->fuse & 1) && !(m->fuse_skip & 32)) || xe) ||
-            !stbl_hc_pre_norm(m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, m->pre_attn, l.norm[1], c.hc, c.dim, c.eps, n, m->st)) {
+        const bool fn = ((m->fuse & 1) && !(m->fuse_skip & 32)) || xe;
+        if (fn && (m->fuse_skip & 64)) stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
+        if (!fn || ((m->fuse_skip & 64) ? !stbl_norm_q(m->xn, xe ? m->moe_xq : nullptr, m->t0, l.norm[1], n, c.dim, c.eps, nullptr, nullptr, 0, m->st)
+                                      : !stbl_hc_pre_norm(m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, m->pre_attn, l.norm[1], c.hc, c.dim, c.eps, n, m->st))) {
             if (xe) throw std::runtime_error("STBL_FUSE: ffn norm shape not covered");
             stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
             stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
