@@ -83,6 +83,22 @@
 // STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
+// STBL_CONF_PRICE (that rule's draft cost; 0: the caller's draft_s for every count): 1 (default): per count from the engine's own
+// fits, the blocks (spent before the choice) plus, from one draft on, the output head and a markov step per draft; 2: the
+// same costs, and the rule picks the count with the most expected tokens less the run's rate (tokens per second over the
+// recent stbl_draft_auto rounds, each ending at stbl_rollback) times the expected seconds, in place of the least
+// seconds per token. STBL_CONF_MARGIN=1 (default; 0: off): a draft's acceptance also from its margin (top 1 - top 2 of logits + markov
+// bias, the argmax kernel's runner-up), so its markov step comes before its choice; the output head is read for the
+// first draft unless even a margin of kMgGate would not verify it (sim/conf_price_eval.py). STBL_DRAFT_VOCAB=V (with the FP8
+// draft head; default 0: all rows): that rule scores its drafts over the first V vocabulary rows only (BPE ids, roughly
+// by merge order), reading V / vocab of the output head.
+// STBL_DRAFT_EXT=1 (default; 0: off; with STBL_DRAFT_LAZY): after a round whose 5 or more drafts were all kept (stbl_rollback), stbl_draft_auto
+// drafts from a 7-position block (6 noise tokens; the head was trained on 5) and may give up to 7 drafts (ids / conf need
+// room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76 of the time given those before
+// (~/research/stblarge/d7a-2026-11-10). Other rounds keep the 5-position block, whose first drafts do better on prose.
+// STBL_DRAFT_EXT_LOG=FILE (measuring) appends per stbl_draft: int32 pos, token, the 5 drafts' ids and conf, then the drafts
+// of a 6- and a 7-position block (more noise tokens) and of a relay (5-position block on the 5th draft, 5 positions on),
+// ids and conf each (int32 / float [6], [6], [7], [7], [5], [5]), and the seconds of the four (float [4]).
 // STBL_DRAFT_TOPK=FILE appends per draft (measuring, slow): int32 pos, token, then per draft position k the top 16 of
 // logits + markov bias (int32 ids[16], float values[16]) and the top 64 of the logits alone (int32 ids[64], float[64]).
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
@@ -197,6 +213,7 @@ struct Layer {
 };
 
 constexpr int kMaxPos = 8;  // positions per forward
+constexpr double kTurboBaseGiB = 5.0, kHostPerPos = 4096;  // the default expert cache headroom (see load; serve4 / serve5)
 constexpr int kScreenCap = 4096;  // STBL_HEAD_SCREEN: candidate rows per position before the full head
 
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
@@ -366,8 +383,11 @@ struct stbl_model {
     // come from next_slot (never used), free_slots (cancelled prefetches) or the LRU end
     int prefetch = 0, prefetch2 = 0, next_slot = 0, pf_verify = 0, pf_demote = 0;
     float pf_thresh = 0.f;
-    // STBL_EVICT_TAIL (default 1024): evict the lowest decayed use count among this many least recently used (0: LRU)
-    int ev_tail = 0, ev_pos0 = 0;
+    // STBL_EVICT_TAIL (default 1024): evict the lowest decayed use count among this many least recently used (0: LRU).
+    // The decay clock is ev_clock() = pos + ev_off: the position within one sequence, and it carries on across
+    // stbl_reset / stbl_state_load (ev_off grows by the positions left behind), so it never runs backwards between sequences
+    int ev_tail = 0;
+    int64_t ev_pos0 = 0, ev_off = 0;
     double ev_half = 128;
     std::vector<double> ev_freq;
     float *router3 = nullptr;
@@ -385,6 +405,14 @@ struct stbl_model {
     // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
     bool graphs = true, graph_now = false, capturing = false;
     bool attn_batch = true;  // STBL_ATTN_BATCH
+    // STBL_FUSE bits (default 3, =0 the plain kernels): 1 the attention side's small kernels fused (hc_pre + norm + quantization, q / kv norms with their
+    // quantization and RoPE, the output RoPE + quantization), 2 the FFN side's (the routed experts' input quantized by the
+    // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward (not with
+    // early fronts, which would overwrite moe_xq before the back half reads it); xq_attn: m->xq holds x's quantization
+    // for attention part 0 (block_front); xq2: q_norm's quantization.
+    int fuse = 3, fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm; 64: hc_pre on its own before the fused norm
+    bool fuse_xq = false, xq_attn = false;
+    float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
     float *pre_mix0 = nullptr, *h0 = nullptr;
     std::unordered_map<uint64_t, cudaGraphExec_t> gexec;
@@ -473,7 +501,8 @@ struct stbl_model {
     Linear ds_proj;
     float *ds_main_norm = nullptr, *ds_norm = nullptr, *mh = nullptr, *ds_mx = nullptr, *ds_emb = nullptr, *ds_bias = nullptr;
     void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
-    float *ds_embs = nullptr, *ds_pv = nullptr;  // markov embeddings of the drafts; argmax scratch
+    float *ds_embs = nullptr, *ds_pv = nullptr, *ds_pv2 = nullptr;  // markov embeddings of the drafts; argmax scratch
+    float *ds_top2 = nullptr;  // per draft: the top two of logits + markov bias
     uint8_t *ds_head8 = nullptr, *ds_head8_s = nullptr;  // STBL_DS_HEAD8: FP8 copy of the output head for the drafts
     int *ds_ids = nullptr, *ds_pi = nullptr;
     // STBL_HEAD_SCREEN: the FP8 head copy (ds_head8's or its own), per-row bounds, scratch, results [kMaxPos][4]; the
@@ -488,8 +517,19 @@ struct stbl_model {
     std::vector<int> hs_counts;
     uint64_t hs_fallback = 0, hs_bad = 0;
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
+    // STBL_CONF_PRICE / STBL_CONF_MARGIN: seconds of the draft's blocks, of the first draft's step (output head + markov)
+    // and of a later markov step (moving averages), the rounds' tokens and seconds (decaying sums) and the open round's start
+    int conf_price = 1, draft_vocab = 0;  // and STBL_DRAFT_VOCAB
+    bool conf_margin = true;
+    double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004, rt_tok = 3.2, rt_sec = 0.22, fit_a = 0, fit_s = 0;  // + the caller's last fit
+    uint64_t conf_rounds = 0;
+    bool round_open = false;
+    std::chrono::steady_clock::time_point round_t0;
+    bool draft_ext = true, ext_next = false;  // STBL_DRAFT_EXT; the next draft takes the long block
+    int ext_nv = 0;  // drafts the last stbl_draft_auto gave
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
+    FILE *draft_ext_log = nullptr;  // STBL_DRAFT_EXT_LOG
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
@@ -542,6 +582,9 @@ struct stbl_model {
     uint64_t nur_stat[8] = {};
     bool mx_split = true;    // experts in the checkpoint's layout (STBL_MX_PACK=1: false, 17-byte blocks)
 };
+
+// The eviction decay clock (see ev_off).
+inline int64_t ev_clock(const stbl_model *m) { return m->pos + m->ev_off; }
 
 namespace {
 
@@ -708,6 +751,11 @@ float *rope_table(int dim, int ctx, double orig, double base, double factor, dou
     float *d = dalloc(t.size());
     CK(cudaMemcpy(d, t.data(), t.size() * 4, cudaMemcpyHostToDevice));
     return d;
+}
+
+// STBL_FUSE bit 2: the ffn norm writes the experts' FP8 input moe_xq (in the front half's graph), the shared expert reads it.
+bool moe_xq_early(const stbl_model *m, const Layer &l) {
+    return m->fuse_xq && l.sh_w1.type == QT_STBL_E4M3 && l.sh_w3.type == QT_STBL_E4M3;
 }
 
 // official linear(): FP8 weights quantize their input to FP8 per 32 (power-of-two scales) first
@@ -1602,34 +1650,56 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     Layer &l = m->L[il];
     const int E = c.experts;
     mark(m, T_ROUTER);
-    router_gemv(l, m->router, x, E, c.dim, n, m->st);
-    stbl_sqrt_softplus(m->router, n * E, m->st);
     const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
+    const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
+    // STBL_FUSE bit 2: router, router2, router3 are consecutive [kMaxPos][E] blocks (as in route_h): the routers' scores
+    // in one sqrt_softplus and one copy to the host over the span from router to the last one's n rows (the rows past n
+    // of the blocks before are scratch nobody reads)
+    const int nr = 1 + ahead + ahead2;
+    const bool rjoin = (m->fuse & 2) && !learned1 && !learned2 && (nr == 1 || ahead) &&
+                       m->router2 == m->router + (size_t)kMaxPos * E && m->router3 == m->router2 + (size_t)kMaxPos * E;
+    const size_t rspan = (size_t)(nr - 1) * kMaxPos * E + (size_t)n * E;
+    router_gemv(l, m->router, x, E, c.dim, n, m->st);
+    if (!rjoin) stbl_sqrt_softplus(m->router, n * E, m->st);
     if (ahead) {
         router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
-        stbl_sqrt_softplus(m->router2, n * E, m->st);
+        if (!rjoin) stbl_sqrt_softplus(m->router2, n * E, m->st);
     }
     if (ahead2) {
         router_gemv(m->L[il + 2], m->router3, x, E, c.dim, n, m->st);
-        stbl_sqrt_softplus(m->router3, n * E, m->st);
+        if (!rjoin) stbl_sqrt_softplus(m->router3, n * E, m->st);
     }
-    const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
+    // with rjoin the scores go straight into route_h (pinned, device-accessible): no copy node (its ~7 us seam on each side)
+    if (rjoin) stbl_sqrt_softplus_to(m->route_h, m->router, (int)rspan, m->st);
     if (learned1 || learned2) stbl_rms_norm(m->pr_xs, x, m->pr_one, n, c.dim, 1e-6f, m->st);
     if (learned1) learned_queue(m, m->pr[1], il + 1, n);
     if (learned2) learned_queue(m, m->pr[2], il + 2, n);
     // the router scores come back behind route_ev; the shared expert queued after it runs while the host routes
     float *rh = m->route_h;
     const size_t RS = (size_t)kMaxPos * E;
-    CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
-    if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
-    if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    if (!rjoin) {
+        CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+        if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+        if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    }
     CK(m->capturing ? cudaEventRecordWithFlags(m->route_ev[il & 1], m->st, cudaEventRecordExternal)
                     : cudaEventRecord(m->route_ev[il & 1], m->st));
     mark(m, T_SHARED);
-    gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
-    gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
-    stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
-    gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
+    if (moe_xq_early(m, l)) {  // STBL_FUSE bit 2: x's quantization is in moe_xq
+        stbl_gemv_fp8_n(m->moe_g, l.sh_w1.w, l.sh_w1.s, m->moe_xq, l.sh_w1.rows, l.sh_w1.k, 1, n, m->st);
+        stbl_gemv_fp8_n(m->moe_u, l.sh_w3.w, l.sh_w3.s, m->moe_xq, l.sh_w3.rows, l.sh_w3.k, 1, n, m->st);
+    } else {
+        gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
+        gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
+    }
+    const float one = 1.f;
+    if ((m->fuse & 2) && l.sh_w2.type == QT_STBL_E4M3 &&
+        stbl_swiglu_q_batch(nullptr, m->xq, m->moe_g, m->moe_u, &one, 1, c.swiglu_limit, n * c.inter, m->st))
+        gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true, true);
+    else {
+        stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
+        gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
+    }
 }
 
 // STBL_SPEC (defined after engram()).
@@ -1830,13 +1900,13 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
         else if (auto nt = m->nur_where.find((uint64_t)il << 32 | (uint32_t)e); nt != m->nur_where.end()) m->nur[nt->second].tick = m->nur_tick;
     }
-    if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((pos - ev_pos0) / ev_half)
-        if ((m->pos - m->ev_pos0) / m->ev_half > 600) {
-            const double f = exp(-(m->pos - m->ev_pos0) / m->ev_half);
+    if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((clock - ev_pos0) / ev_half)
+        if ((ev_clock(m) - m->ev_pos0) / m->ev_half > 600) {
+            const double f = exp(-(ev_clock(m) - m->ev_pos0) / m->ev_half);
             for (double &v : m->ev_freq) v *= f;
-            m->ev_pos0 = m->pos;
+            m->ev_pos0 = ev_clock(m);
         }
-        for (int e : routed_all) m->ev_freq[(size_t)il * E + e] += exp((m->pos - m->ev_pos0) / m->ev_half);
+        for (int e : routed_all) m->ev_freq[(size_t)il * E + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
     }
     std::vector<Piece> ps;
     const int U = (int)routed_all.size();
@@ -1844,7 +1914,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     std::vector<char> missing(U);
     std::vector<std::shared_ptr<PfJob>> pending(U);
     for (int u = 0; u < U; u++) missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u], true) != 0;
-    stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
+    if (!moe_xq_early(m, l)) stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
     const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
     // the experts with missing == want, each taking its (position j, rank i) pairs as columns: gate and up
     // of up to kMxBatch / 2 experts per launch, then SwiGLU and quantization of their pairs, then down;
@@ -1882,12 +1952,15 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 nc[g] = nc[ne + g] = col;
             }
             expert_gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
+            const bool fq = (m->fuse & 2) && c.inter % 32 == 0;  // STBL_FUSE bit 2: SwiGLU and its quantization in one
             for (int q0 = 0; q0 < q; q0 += kMxBatch) {
                 const int cnt = std::min<int>(kMxBatch, q - q0);
-                stbl_swiglu_batch(m->moe_mid + (size_t)q0 * c.inter, m->moe_g + (size_t)q0 * c.inter,
-                                  m->moe_u + (size_t)q0 * c.inter, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+                float *mid = m->moe_mid + (size_t)q0 * c.inter;
+                const float *g = m->moe_g + (size_t)q0 * c.inter, *u = m->moe_u + (size_t)q0 * c.inter;
+                if (fq) stbl_swiglu_q_batch(nullptr, mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+                else stbl_swiglu_batch(mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
             }
-            stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
+            if (!fq) stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
             expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
         }
     };
@@ -2147,14 +2220,22 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     Layer &l = m->L[il];
     const int ratio = c.ratio[il];
     const size_t qd = (size_t)c.heads * c.head_dim;
+    const bool fz = m->fuse & 1;  // STBL_FUSE bit 1
+    const float *cs = ratio ? m->rope_comp : m->rope_plain;  // rope_pos's table and first position
+    const int *cs_pos = m->graph_now ? (const int *)m->d_pos : nullptr;
+    if (!m->graph_now) cs += (size_t)m->pos * c.rope;
     if (part == 0) {
-        gemv_n(m, l.wq_a, m->t0, x, n, true);
-        stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
+        gemv_n(m, l.wq_a, m->t0, x, n, true, m->xq_attn && l.wq_a.type == QT_STBL_E4M3);
+        const bool q2 = fz && !(m->fuse_skip & 2) && stbl_norm_q(m->qr, m->xq2, m->t0, l.q_norm, n, c.q_rank, c.eps, nullptr, nullptr, 0, m->st);
+        if (!q2) stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
         gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);  // before wq_b, which requantizes m->xq
-        stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
-        rope_pos(m, ratio, m->kvs, c.head_dim, n, 1, c.head_dim, 0);
-        stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
-        gemv_n(m, l.wq_b, m->q, m->qr, n, true);
+        if (!fz || (m->fuse_skip & 4) || !stbl_norm_q(m->kvs, nullptr, m->t0, l.kv_norm, n, c.head_dim, c.eps, cs, cs_pos, c.rope, m->st)) {
+            stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
+            rope_pos(m, ratio, m->kvs, c.head_dim, n, 1, c.head_dim, 0);
+            stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
+        }
+        if (q2 && l.wq_b.type == QT_STBL_E4M3) stbl_gemv_fp8_n(m->q, l.wq_b.w, l.wq_b.s, m->xq2, l.wq_b.rows, l.wq_b.k, 1, n, m->st);
+        else gemv_n(m, l.wq_b, m->q, m->qr, n, true);
         rope_pos(m, ratio, m->q, qd, n, c.heads, c.head_dim, 0);
         if (ratio) {
             if (l.kv_source) {
@@ -2162,9 +2243,13 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                 if (ratio > 1) gemv_n(m, l.comp_gate, m->compg, x, n, false);
             }
             if (l.index_source) {
-                gemv_n(m, l.idx_wq_b, m->idx_q, m->qr, n, true);
-                rope_pos(m, ratio, m->idx_q, (size_t)c.ih * c.idim, n, c.ih, c.idim, 0);
-                stbl_act_quant_fp4(m->idx_q, n * c.ih * c.idim, 32, 0, m->st);
+                if (q2 && l.idx_wq_b.type == QT_STBL_E4M3)
+                    stbl_gemv_fp8_n(m->idx_q, l.idx_wq_b.w, l.idx_wq_b.s, m->xq2, l.idx_wq_b.rows, l.idx_wq_b.k, 1, n, m->st);
+                else gemv_n(m, l.idx_wq_b, m->idx_q, m->qr, n, true);
+                if (!fz || (m->fuse_skip & 8) || !stbl_rope_quant_n(m->idx_q, (size_t)c.ih * c.idim, cs, cs_pos, n, c.ih, c.idim, c.rope, 0, 1, m->st)) {
+                    rope_pos(m, ratio, m->idx_q, (size_t)c.ih * c.idim, n, c.ih, c.idim, 0);
+                    stbl_act_quant_fp4(m->idx_q, n * c.ih * c.idim, 32, 0, m->st);
+                }
                 gemv_n(m, l.idx_proj, m->idx_w, x, n, true);
                 stbl_scale_bf16(m->idx_w, (float)(1.0 / sqrt((double)c.idim) * (1.0 / sqrt((double)c.ih))), n * c.ih, m->st);
             }
@@ -2184,8 +2269,10 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                            pd, (int)m->pos, n, c.head_dim, m->st);
         }
         mark(m, T_ATTN);
-        rope_pos(m, ratio, m->o, qd, n, c.heads, c.head_dim, 1);
-        stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
+        if (!fz || (m->fuse_skip & 16) || !stbl_rope_quant_n(m->o, qd, cs, cs_pos, n, c.heads, c.head_dim, c.rope, 1, 0, m->st)) {
+            rope_pos(m, ratio, m->o, qd, n, c.heads, c.head_dim, 1);
+            stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
+        }
         wo_a_gemv(m, l, n);
         gemv_n(m, l.wo_b, out, m->low, n, true);
         return;
@@ -2611,6 +2698,10 @@ void spec_record(stbl_model *m, int il, int n, const std::vector<float> &sc, con
 // The window is filled lazily (ds_flush) so that positions a rollback drops never enter it.
 
 constexpr int kDsBlock = 5, kDsNoise = 128799, kDsExperts = 128, kDsTopk = 3;
+// STBL_DRAFT_EXT: a block of kDsExt positions (verify kDsExt + 1 <= kMaxPos); drafts past kDsBlock are accepted with
+// sigmoid(1.15 conf - 0.1 + kDsExtBias): their confidence runs high (~/research/stblarge/d7a-2026-11-10: 0.97 said, 0.89 right).
+constexpr int kDsExt = 7;
+constexpr double kDsExtBias = -0.5;
 constexpr int kDsTargets[3] = {37, 38, 39};
 
 // Writes the draft windows for positions ds_pos .. pos - 1, which belong to the last forward.
@@ -2633,13 +2724,12 @@ void ds_flush(stbl_model *m) {
     m->ds_pos = m->pos;
 }
 
-// Draft attention for the block at positions i + 1 .. i + kDsBlock: each query sees the window slots of
-// positions <= i and the whole block.
-void ds_attention(stbl_model *m, Layer &l, int i, const float *x, float *out) {
+// Draft attention for the n-position block at positions r0 .. r0 + n - 1 (r0 = i + 1, or later for a relay): each
+// query sees the window slots of positions <= i and the whole block.
+void ds_attention(stbl_model *m, Layer &l, int i, int n, int r0, const float *x, float *out) {
     const Cfg &c = m->c;
-    const int n = kDsBlock;
     const size_t qd = (size_t)c.heads * c.head_dim;
-    auto cs = [&](int j) { return m->rope_plain + (size_t)(i + 1 + j) * c.rope; };
+    auto cs = [&](int j) { return m->rope_plain + (size_t)(r0 + j) * c.rope; };
     gemv_n(m, l.wq_a, m->t0, x, n, true);
     stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
     gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);
@@ -2663,10 +2753,10 @@ void ds_attention(stbl_model *m, Layer &l, int i, const float *x, float *out) {
 }
 
 // Draft MoE: 128 experts, top 3, plus the shared expert.
-void ds_moe(stbl_model *m, int L, const float *x, float *out) {
+void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     const Cfg &c = m->c;
     Layer &l = m->D[L];
-    const int n = kDsBlock, E = kDsExperts, K = kDsTopk;
+    const int E = kDsExperts, K = kDsTopk;
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);
@@ -2695,7 +2785,7 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
             if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
-            if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((m->pos - m->ev_pos0) / m->ev_half);
+            if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
         }
         std::vector<Piece> ps;
         std::vector<std::shared_ptr<PfJob>> pending(us.size());
@@ -2747,22 +2837,21 @@ void ds_moe(stbl_model *m, int L, const float *x, float *out) {
     stbl_moe_sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
 }
 
-void ds_block(stbl_model *m, int L, int i) {
+void ds_block(stbl_model *m, int L, int i, int n, int r0) {
     const Cfg &c = m->c;
     Layer &l = m->D[L];
-    const int n = kDsBlock;
     stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
-    ds_attention(m, l, i, m->xn, m->sub);
+    ds_attention(m, l, i, n, r0, m->xn, m->sub);
     stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
     stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->h, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
                     c.sinkhorn, c.eps, c.hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
-    ds_moe(m, L, m->xn, m->sub);
+    ds_moe(m, L, n, m->xn, m->sub);
     stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
     std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
@@ -2772,28 +2861,38 @@ void ds_block(stbl_model *m, int L, int i) {
 struct DraftRule {
     double a, s, draft_s;
 };
+// STBL_CONF_MARGIN: P(draft right | the drafts before it right) = sigmoid(w0 conf + w1 + w2 margin), fitted on the
+// rerank1 runs of en-essay, zh-story and en-chat (none in the speed suite; sim/conf_price_eval.py); kMgGate: see above.
+constexpr double kMgW[3] = {0.736, -0.837, 0.387}, kMgGate = 4.0;
 
 // Drafts the kDsBlock tokens after `token`, the greedy token following the last position. ids[k] is
 // the guess for the position k + 1 after `token`; conf[k] its confidence logit. Returns kDsBlock; with a rule
 // (STBL_DRAFT_LAZY), only the drafts the rule verifies, their count (the rest: ids -1, conf NaN past the deciding one).
-int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr) {
+// n (<= kMaxPos) other than kDsBlock: a longer block (more noise tokens); shift > 0: a relay, `token` taken to sit
+// shift positions after the last position's successor (the window still ends at the last position).
+int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr, int n = kDsBlock,
+             int shift = 0) {
     const Cfg &c = m->c;
     if (!m->ds) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
     if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
     if (token < 0 || token >= c.vocab) throw std::runtime_error("token out of range");
+    using clk = std::chrono::steady_clock;
+    const auto t_start = clk::now();
+    auto since = [](clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); };
     trace_ev(m, 'd', 0, 0);
     ds_flush(m);
-    const int i = m->pos - 1, n = kDsBlock;
+    const int i = m->pos - 1;
+    if (n < 1 || n > kMaxPos || shift < 0) throw std::runtime_error("bad draft block");
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
-    int toks[kDsBlock];
+    int toks[kMaxPos];
     for (int j = 0; j < n; j++) toks[j] = j == 0 ? token : kDsNoise;
     embed_rows(m, toks, n);
     for (int j = 0; j < n; j++) {
         stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : toks[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
-    for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i);
+    for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i, n, i + 1 + shift);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
     auto head = [&] {
@@ -2815,29 +2914,59 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         return (float)s;
     };
     if (rule) {  // drafts_to_verify step by step: its expected time per token falls to one minimum, so stop at the first rise
+        m->dc_b = 0.9 * m->dc_b + 0.1 * since(t_start);
+        m->round_t0 = t_start, m->round_open = true, m->fit_a = rule->a, m->fit_s = rule->s;
         for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
         stbl_embed(m->ds_emb, m->ds_mk_embd, token, R, 1, m->st);
-        double acc = 1, tokens = 1, best = (rule->draft_s + rule->a + rule->s * 1) / tokens;
+        const bool mg = m->conf_margin;
+        const double H = std::max(m->dc_hm - m->dc_m, 0.0), rate = m->rt_tok / m->rt_sec;
+        auto score = [&](int nv, double tokens) {  // the rule minimises this over the draft count nv
+            const double draft = m->conf_price ? m->dc_b + (nv ? H + nv * m->dc_m : 0.0) : rule->draft_s;
+            const double sec = draft + rule->a + rule->s * (nv + 1);
+            return m->conf_price == 2 ? rate * sec - tokens : sec / tokens;
+        };
+        auto p_right = [&](int k, float cf, double margin) {  // drafts past kDsBlock (STBL_DRAFT_EXT) with kDsExtBias
+            const double ext = k < kDsBlock ? 0.0 : kDsExtBias;
+            return 1 / (1 + exp(-((mg ? kMgW[0] * cf + kMgW[1] + kMgW[2] * margin : 1.15 * cf - 0.1) + ext)));
+        };
+        const int V = m->draft_vocab > 0 && m->ds_head8 ? std::min(m->draft_vocab, c.vocab) : c.vocab;  // rows scored
+        float hv[256 + 2];  // host: the markov embedding of the newest draft, then its top two values
+        int id[kMaxPos];
+        std::copy_n(to_host(m, m->ds_emb, R).data(), R, hv);
+        auto step = [&](int k) {  // draft k: (with the first, the output head,) markov bias, argmax and the next embedding
+            const auto t0 = clk::now();
+            if (k == 0 && V == c.vocab) head();
+            if (k == 0 && V < c.vocab) {  // STBL_DRAFT_VOCAB: logits [n][V]
+                stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
+                stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
+            }
+            stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
+            stbl_argmax2_add(m->ds_ids + k, m->ds_top2 + 2 * k, m->logits + (size_t)k * V, m->ds_bias, V, m->ds_pv,
+                             m->ds_pi, m->ds_pv2, m->st);
+            if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
+            CK(cudaMemcpyAsync(hv, m->ds_emb, R * 4, cudaMemcpyDeviceToHost, m->st));
+            CK(cudaMemcpyAsync(hv + R, m->ds_top2 + 2 * k, 2 * 4, cudaMemcpyDeviceToHost, m->st));
+            CK(cudaMemcpyAsync(id + k, m->ds_ids + k, 4, cudaMemcpyDeviceToHost, m->st));
+            CK(cudaStreamSynchronize(m->st));
+            double &avg = k == 0 ? m->dc_hm : m->dc_m;
+            avg = 0.9 * avg + 0.1 * since(t0);
+        };
+        double acc = 1, tokens = 1, best = score(0, tokens);
         int nv = 0;
         for (int k = 0; k < n; k++) {
-            conf[k] = confidence(k, to_host(m, m->ds_emb, R).data());
-            acc *= 1 / (1 + exp(-(1.15 * conf[k] - 0.1)));
+            conf[k] = confidence(k, hv);
+            if (mg && k == 0 && !(score(1, 1 + p_right(0, conf[0], kMgGate)) < best)) break;  // not even then: skip the head
+            if (mg) step(k);
+            acc *= p_right(k, conf[k], mg ? hv[R] - hv[R + 1] : 0.0);
             tokens += acc;
-            const double per_token = (rule->draft_s + rule->a + rule->s * (k + 2)) / tokens;
-            if (!(per_token < best)) break;
-            best = per_token, nv = k + 1;
-            if (k == 0) head();
-            stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
-            stbl_argmax_add(m->ds_ids + k, m->logits + (size_t)k * c.vocab, m->ds_bias, c.vocab, m->ds_pv, m->ds_pi, m->st);
-            if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
+            const double v = score(k + 1, tokens);
+            if (!(v < best)) break;
+            best = v, nv = k + 1;
+            if (!mg) step(k);
         }
-        if (nv) {
-            int id[kDsBlock];
-            CK(cudaMemcpyAsync(id, m->ds_ids, nv * sizeof(int), cudaMemcpyDeviceToHost, m->st));
-            CK(cudaStreamSynchronize(m->st));
-            std::copy(id, id + nv, ids);
-        }
+        std::copy(id, id + nv, ids);
         trace_ev(m, 'e', 0, 0);
+        m->ext_nv = nv;
         return nv;
     }
     if (m->dsguess > 0 || m->costlog) {  // STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams
@@ -3029,7 +3158,8 @@ void load_dspark(stbl_model *m, uint64_t slot) {
     m->ds_mx = dalloc((size_t)kMaxPos * c.dim);
     m->ds_emb = dalloc(256);
     m->ds_bias = dalloc(c.vocab);
-    m->ds_embs = dalloc((size_t)kDsBlock * 256), m->ds_pv = dalloc(256);
+    m->ds_embs = dalloc((size_t)kMaxPos * 256), m->ds_pv = dalloc(256), m->ds_pv2 = dalloc(256);
+    m->ds_top2 = dalloc(2 * kMaxPos);
     CK(cudaMalloc(&m->ds_ids, kMaxPos * sizeof(int)));
     CK(cudaMalloc(&m->ds_pi, 256 * sizeof(int)));
     if (const char *h8 = getenv("STBL_DS_HEAD8"); !h8 || !h8[0] || atoi(h8)) {  // the draft's output head in FP8 (=0: BF16)
@@ -3081,7 +3211,15 @@ void block_front(stbl_model *m, int il, int n) {
     graph_part(m, gkey(m, il, n, 0), [&] {
         stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                         c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-        stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+        bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == QT_STBL_E4M3;
+        if (f0 && (m->fuse_skip & 64)) {  // (debug) hc_pre on its own, then norm + quantization
+            stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+            if (!stbl_norm_q(m->xn, m->xq, m->t0, l.norm[0], n, c.dim, c.eps, nullptr, nullptr, 0, m->st))
+                throw std::runtime_error("STBL_FUSE: norm shape not covered");
+        } else if (f0) {
+            f0 = stbl_hc_pre_norm(m->xn, m->xq, m->t0, m->h, m->pre_mix, l.norm[0], c.hc, c.dim, c.eps, n, m->st);
+        }
+        if (!f0) stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
         if (m->dump_attn) {
             const int hdr[3] = {il, n, m->pos};
             fwrite(hdr, 4, 3, m->dump_attn);
@@ -3094,9 +3232,11 @@ void block_front(stbl_model *m, int il, int n) {
             }
             fwrite(tb.data(), 2, tb.size(), m->dump_attn);
         }
-        stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
+        if (!f0) stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
         mark(m, T_ATTN);
+        m->xq_attn = f0;
         attention(m, il, m->xn, m->sub, n, 0);
+        m->xq_attn = false;
     });
     attention(m, il, m->xn, m->sub, n, 1);
     if (il == 0) m->or_base = m->or_next, m->or_next += (size_t)c.layers * n * c.topk;
@@ -3107,8 +3247,15 @@ void block_front(stbl_model *m, int il, int n) {
         stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);
         stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
                         c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-        stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
-        stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
+        const bool xe = moe_xq_early(m, l);
+        const bool fn = ((m->fuse & 1) && !(m->fuse_skip & 32)) || xe;
+        if (fn && (m->fuse_skip & 64)) stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
+        if (!fn || ((m->fuse_skip & 64) ? !stbl_norm_q(m->xn, xe ? m->moe_xq : nullptr, m->t0, l.norm[1], n, c.dim, c.eps, nullptr, nullptr, 0, m->st)
+                                      : !stbl_hc_pre_norm(m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, m->pre_attn, l.norm[1], c.hc, c.dim, c.eps, n, m->st))) {
+            if (xe) throw std::runtime_error("STBL_FUSE: ffn norm shape not covered");
+            stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
+            stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
+        }
         moe_front(m, il, m->xn, n);
     });
     m->b_in = m->res, m->b_out = m->h;
@@ -3150,6 +3297,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !(c.cand_layer >= 0 && m->pos + n > (int64_t)c.cand_blocks * c.cand_block);
     cudaStream_t main = m->st, front = early ? m->s2 : m->st;
     m->graph_now = m->graphs && !early && !m->timing && !m->dump_attn;
+    m->fuse_xq = (m->fuse & 2) && !early && c.dim % 256 == 0;
     if (m->graph_now) CU(cuStreamWriteValue32((CUstream)m->st, m->d_pos, (uint32_t)m->pos, CU_STREAM_WRITE_VALUE_DEFAULT));
     if (early) {
         CK(cudaEventRecord(m->front_ev[1], main));
@@ -3186,9 +3334,12 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     }
     m->tick += c.layers;
     m->graph_now = false;
+    m->fuse_xq = false;
     mark(m, T_HEAD);
-    stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
+    if (!(m->fuse & 1) || (m->fuse_skip & 32) || !stbl_hc_pre_norm(m->xn, nullptr, m->t0, m->h, m->pre_mix, m->out_norm, c.hc, c.dim, c.eps, n, m->st)) {
+        stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+        stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
+    }
     const bool screen = m->head_screen == 2 || (m->head_screen == 1 && !logits_out);
     int hs[kMaxPos][4];
     bool full = !screen;
@@ -3436,11 +3587,14 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.cap = std::max(1, std::min(env("STBL_PREFILL_MAX", 16384), ctx));
         p.sub = std::max(8, std::min(env("STBL_PF_SUB", 256), p.cap));
         p.pool_n = env("STBL_PF_POOL", 1024);
+        p.lazy = env("STBL_PF_LAZY", 1);
+        p.ahead = env("STBL_PF_AHEAD", 512);
         p.tr = env("STBL_PF_TR", 2) == 1 ? 1 : 2;
         p.min_n = env("STBL_PF_MIN", 64);
         p.keep = env("STBL_PF_KEEP", 64);
         p.all_n = env("STBL_PF_ALL", 0);
         p.retain = env("STBL_PF_RETAIN", 1);
+        p.par = std::max(1, env("STBL_PF_PAR", 8));
         p.timing = env("STBL_PF_TIMING", 0);
         if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
         pf_alloc(m, p, p.cap, nullptr);  // counts only
@@ -3489,8 +3643,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
     }
     if (slots <= 0) {
-        // MemAvailable less 5 GiB of headroom (STBL_CACHE_HEADROOM_GIB); on GB10 cudaMemGetInfo counts only MemFree, which leaves
-        // out the page cache Linux can give back
+        // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
+        // give back
         uint64_t avail_kb = 0;
         if (FILE *mi = fopen("/proc/meminfo", "r")) {
             char line[128];
@@ -3498,14 +3652,30 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 if (sscanf(line, "MemAvailable: %lu kB", &avail_kb) == 1) break;
             fclose(mi);
         }
-        const char *hr = getenv("STBL_CACHE_HEADROOM_GIB");  // default 5
-        const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)((hr && hr[0] ? atof(hr) : 5.0) * (1LL << 30));
+        // Headroom left to the rest of the process and the system: STBL_CACHE_HEADROOM_GIB, or by default (turbo: the machine
+        // is ours) kTurboBaseGiB plus the host memory that grows with the sequence (Engram history, the caller's token lists:
+        // kHostPerPos bytes per position of ctx); the KV buffers of ctx are allocated above, so MemAvailable already lacks them.
+        // STBL_CACHE_RESERVE_GIB more for host buffers the caller will fill later (serve.py: its saved sessions).
+        const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB");
+        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0);
+        const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
+        if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && mx[0] && atof(mx) > 0)  // a fixed upper bound
+            slots = (int)std::min<int64_t>(slots, (int64_t)(atof(mx) * (1LL << 30)) / (int64_t)expert_bytes);
         if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
         fprintf(stderr, "stbl: expert cache %d slots (%.1f GiB)\n", slots, slots * (double)expert_bytes / (1 << 30));
     }
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;
+    // The load read the resident weights through the shards' mappings (about 10 GiB of mapped page cache, which reclaim can only
+    // take by unmapping). Dropped here (STBL_LOAD_DROPCACHE=0: kept): unmapped from the process, then out of the page cache, so the
+    // cache allocation right below finds free memory instead of making the kernel reclaim in a hurry, which swaps out anonymous
+    // pages (0.6 - 0.9 GiB per load, serve3 / serve4). Anything read from the mappings or files later faults in again.
+    if (const char *dc = getenv("STBL_LOAD_DROPCACHE"); !dc || !dc[0] || atoi(dc))
+        for (size_t i = 0; i < f.fd.size(); i++) {
+            if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
+            posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
+        }
     CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
     if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
     const char *rt = getenv("STBL_READ_THREADS");
@@ -3548,14 +3718,14 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->kvs = dalloc(NP * c.head_dim); m->compk = dalloc(NP * c.head_dim); m->compg = dalloc(NP * c.head_dim);
     m->low = dalloc(NP * c.o_groups * c.o_rank);
     m->idx_q = dalloc(NP * c.ih * c.idim); m->idx_w = dalloc(NP * c.ih); m->idx_score = dalloc(ctx);
-    m->router = dalloc(NP * c.experts); m->moe_xq = dalloc(NP * c.dim);
+    m->router = dalloc(3 * NP * c.experts); m->moe_xq = dalloc(NP * c.dim);  // router, router2, router3 (moe_front)
     m->moe_g = dalloc(NP * c.topk * c.inter);  // one row per (position, rank) pair; also the shared expert's
     m->moe_u = dalloc(NP * c.topk * c.inter); m->moe_mid = dalloc(NP * c.topk * c.inter);
     m->moe_out = dalloc(NP * c.dim);
     m->moe_eo = dalloc(NP * c.topk * c.dim);
     if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
-    m->router2 = dalloc(NP * c.experts);
-    m->router3 = dalloc(NP * c.experts);
+    m->router2 = m->router + NP * c.experts;
+    m->router3 = m->router2 + NP * c.experts;
     CK(cudaMallocHost(&m->route_h, 3 * NP * c.experts * sizeof(float)));
     for (int i = 0; i < 2; i++) {
         CK(cudaEventCreateWithFlags(&m->route_ev[i], cudaEventDisableTiming));
@@ -3567,6 +3737,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
     if (const char *gr = getenv("STBL_GRAPH"); gr && gr[0]) m->graphs = atoi(gr) != 0;
     if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) m->attn_batch = atoi(ab) != 0;
+    if (const char *fz = getenv("STBL_FUSE"); fz && fz[0]) m->fuse = atoi(fz) & 3;
+    if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->fuse_skip = atoi(fs);
+    m->xq2 = dalloc(NP * c.q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
     m->pre_mix0 = m->pre_mix, m->h0 = m->h;
     if (const char *et = getenv("STBL_EARLY_TRACE"); et && et[0]) m->etrace = atoi(et) != 0;
@@ -3662,7 +3835,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         throw std::runtime_error("cannot open STBL_DRAFT_TOPK");
     const char *dl = getenv("STBL_DRAFT_LAZY");
     m->draft_lazy = !dl || !dl[0] || atoi(dl);
-    if (m->draft_alt || m->draft_topk || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
+    if (const char *de = getenv("STBL_DRAFT_EXT"); de && de[0]) m->draft_ext = atoi(de) != 0;
+    if (const char *dx = getenv("STBL_DRAFT_EXT_LOG"); dx && dx[0] && !(m->draft_ext_log = fopen(dx, "wb")))
+        throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
+    if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
+    if (const char *cp = getenv("STBL_CONF_PRICE"); cp && cp[0]) m->conf_price = atoi(cp);
+    if (const char *cm = getenv("STBL_CONF_MARGIN"); cm && cm[0]) m->conf_margin = atoi(cm);
+    if (const char *dv = getenv("STBL_DRAFT_VOCAB"); dv && dv[0]) m->draft_vocab = atoi(dv) / 32 * 32;
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
     if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
@@ -3764,6 +3943,13 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
 
 int stbl_rollback(stbl_model *m, int keep) {
     try {
+        if (m->round_open) {  // a stbl_draft_auto round ends here: its tokens and seconds (draft + verify) for the rate
+            m->round_open = false, m->conf_rounds++;
+            m->rt_tok = 0.97 * m->rt_tok + keep;
+            m->rt_sec = 0.97 * m->rt_sec + std::chrono::duration<double>(std::chrono::steady_clock::now() - m->round_t0).count();
+        }
+        m->ext_next = m->ext_nv >= kDsBlock && keep > m->ext_nv;  // the round's 5 or more drafts all kept
+        m->ext_nv = 0;
         rollback(m, keep);
         return 0;
     } catch (const std::exception &e) {
@@ -3773,10 +3959,13 @@ int stbl_rollback(stbl_model *m, int keep) {
 }
 
 void stbl_reset(stbl_model *m) {
+    m->ev_off += m->pos;  // the eviction clock carries on
     m->pos = 0;
     m->history.clear();
     m->batch_n = 0;
     m->ds_pos = 0;
+    m->round_open = false;
+    m->ext_next = false, m->ext_nv = 0;
 }
 
 void stbl_draft_alt(const stbl_model *m, int *alt) {
@@ -3785,7 +3974,30 @@ void stbl_draft_alt(const stbl_model *m, int *alt) {
 
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
     try {
-        return ds_draft(m, token, ids, conf);
+        using clk = std::chrono::steady_clock;
+        auto t = clk::now();
+        auto lap = [&] {
+            const auto t1 = clk::now();
+            const float d = (float)std::chrono::duration<double>(t1 - t).count();
+            t = t1;
+            return d;
+        };
+        const int r = ds_draft(m, token, ids, conf);
+        if (m->draft_ext_log && m->pos + 1 + 5 + kDsBlock <= m->ctx) {  // STBL_DRAFT_EXT_LOG: the longer blocks and the relay too
+            float sec[4] = {lap()}, c6[6], c7[7], cr[kDsBlock];
+            int i6[6], i7[7], ir[kDsBlock];
+            ds_draft(m, token, i6, c6, nullptr, 6), sec[1] = lap();
+            ds_draft(m, token, i7, c7, nullptr, 7), sec[2] = lap();
+            ds_draft(m, ids[kDsBlock - 1], ir, cr, nullptr, kDsBlock, kDsBlock), sec[3] = lap();
+            const int head[2] = {m->pos, token};
+            fwrite(head, 4, 2, m->draft_ext_log);
+            fwrite(ids, 4, kDsBlock, m->draft_ext_log), fwrite(conf, 4, kDsBlock, m->draft_ext_log);
+            fwrite(i6, 4, 6, m->draft_ext_log), fwrite(c6, 4, 6, m->draft_ext_log);
+            fwrite(i7, 4, 7, m->draft_ext_log), fwrite(c7, 4, 7, m->draft_ext_log);
+            fwrite(ir, 4, kDsBlock, m->draft_ext_log), fwrite(cr, 4, kDsBlock, m->draft_ext_log);
+            fwrite(sec, 4, 4, m->draft_ext_log);
+        }
+        return r;
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
@@ -3804,7 +4016,7 @@ int stbl_draft_lazy(const stbl_model *m) { return m->ds && m->draft_lazy; }
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {
         const DraftRule rule{a, s, draft_s};
-        return ds_draft(m, token, ids, conf, &rule);
+        return ds_draft(m, token, ids, conf, &rule, m->draft_ext && m->ext_next && m->pos + kDsExt <= m->ctx ? kDsExt : kDsBlock);
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
@@ -3905,7 +4117,12 @@ void stbl_close(stbl_model *m) {
     if (m && m->dump_attn) fclose(m->dump_attn);
     if (m && m->costlog) fclose(m->costlog);
     if (m && m->draft_topk) fclose(m->draft_topk);
+    if (m && m->draft_ext_log) fclose(m->draft_ext_log);
     if (m && m->guess_log) fclose(m->guess_log);
+    if (m && m->conf_rounds)
+        fprintf(stderr, "stbl: conf auto: draft blocks %.2f ms, first draft (output head + markov) %.2f ms, later markov step "
+                "%.2f ms; rate %.2f tok/s over the last rounds; verify fit %.1f + %.1f ms x positions\n", m->dc_b * 1e3, m->dc_hm * 1e3,
+                m->dc_m * 1e3, m->rt_tok / m->rt_sec, m->fit_a * 1e3, m->fit_s * 1e3);
     if (m && m->spec_pf && m->spec_wait > 0) fprintf(stderr, "stbl: spec wait threshold %.2f ms\n", m->spec_wait);
     if (m && m->spec_pf)
         fprintf(stderr, "stbl: spec prefetch: guesses on time %llu, late %llu, reads issued %llu; at their layer: routed and "
@@ -3973,3 +4190,5 @@ void stbl_close(stbl_model *m) {
 }
 
 }  // extern "C"
+
+#include "session.cuh"

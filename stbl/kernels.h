@@ -73,10 +73,28 @@ void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, con
 void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int n, int d,
                     cudaStream_t st);
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st);
+// sqrt_softplus of s written to h (host-mapped pinned memory, read by the host after an event behind the launch)
+void stbl_sqrt_softplus_to(float *h, const float *s, int n, cudaStream_t st);
 void stbl_swiglu(float *out, const float *g, const float *u, float weight, float limit, int n, cudaStream_t st);
 // count <= kMxBatch consecutive n-long segments, segment j scaled by weights[j].
 void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *weights, int count, float limit, int n,
                        cudaStream_t st);
+
+// Fused small kernels (STBL_FUSE), bit for bit the sequences they replace; 0 = shape not covered, nothing queued.
+// hc_pre into t0, RMSNorm of it into out, and act_quant_fp8 of out into q (if q); n positions, dim % 256 == 0.
+int stbl_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre, const float *weight, int hc, int dim,
+                     float eps, int n, cudaStream_t st);
+// RMSNorm of rows x into out, then act_quant_fp8 of out into q (if q); with cs: instead RoPE of out's last `rope` columns
+// (row y at table cs, position (pos0 ? *pos0 : 0) + y) and act_quant_fp8 in place.
+int stbl_norm_q(float *out, float *q, const float *x, const float *weight, int rows, int dim, float eps, const float *cs,
+                const int *pos0, int rope, cudaStream_t st);
+// stbl_rope_n(_at) then in place act_quant_fp8 (fp4 = 0) or act_quant_fp4 with E8M0 scales per 32 (fp4 = 1).
+int stbl_rope_quant_n(float *x, size_t xstride, const float *cs, const int *pos0, int n, int heads, int width, int rope,
+                      int inverse, int fp4, cudaStream_t st);
+// stbl_swiglu_batch, then act_quant_fp8 of its outputs into q (may be out); out (if given) also gets them unquantized.
+int stbl_swiglu_q_batch(float *out, float *q, const float *g, const float *u, const float *weights, int count, float limit,
+                        int n, cudaStream_t st);
+
 void stbl_axpy(float *y, const float *x, float a, int n, cudaStream_t st);
 // FP8 copy (e4m3 [rows][k], e8m0 scale per 32 x 32 tile) of a BF16 matrix; rows, k multiples of 32.
 void stbl_quant_fp8_tiles(void *q, void *scale, const void *w, int rows, int k, cudaStream_t st);
@@ -97,6 +115,10 @@ void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStr
 void stbl_embed_dev(float *h, const void *table, const int *token, int dim, cudaStream_t st);
 // *out = argmax of row + bias (lowest index among ties); pv, pi: 256-entry device scratch.
 void stbl_argmax_add(int *out, const float *row, const float *bias, int n, float *pv, int *pi, cudaStream_t st);
+// The same *out, and vals[0..1] (device) = the largest and the second-largest of row + bias (equal when tied); pv2:
+// 256-entry device scratch too.
+void stbl_argmax2_add(int *out, float *vals, const float *row, const float *bias, int n, float *pv, int *pi, float *pv2,
+                      cudaStream_t st);
 void stbl_hc_mean(float *out, const float *h, int hc, int dim, cudaStream_t st);
 void stbl_engram_rows(float *out, const void *rows, int n_rows, cudaStream_t st);
 void stbl_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,

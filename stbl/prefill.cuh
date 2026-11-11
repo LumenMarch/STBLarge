@@ -28,6 +28,11 @@
 // layers ahead (slower in pf9: 3823 positions 41.7 s at N = 2048, 38.9 s off; the same logits).
 // STBL_PF_HB=16 (A/B only): 16 heads per sparse-attention output block instead of 8; not bit for bit with the decode path
 // (pf9: the last position's logits differ), so it stays off.
+// STBL_PF_LAZY (default 1; 0: all at the start): the pool takes its slots from the cache one per read that needs one.
+// STBL_PF_AHEAD=N (default 512; 0: never): the read ahead only in passes of at least N positions (in shorter passes it
+// reads experts that the next layer does not route and evicts cached ones; spf3: 117-turn agent session prefill -4.5%).
+// STBL_PF_PAR=T (default 8; 1: one thread): the host's top-k routing of a layer's positions (and of the next layer's guess)
+// on T threads, in passes of at least 256 positions (the same lists).
 // STBL_PF_TIMING=1 prints a per-stage breakdown (syncs the stream).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
@@ -40,8 +45,9 @@
 #include <type_traits>
 
 struct PfState {
-    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1;
+    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 1, ahead = 512;
     int timing = 0;
+    int par = 8;                   // STBL_PF_PAR: threads for the routing on the host
     int ncap = 0;                  // positions the buffers of this prefill hold (min(prompt, cap))
     int slot0 = -1, nslots = 0;    // the borrowed cache slots holding the device buffers
     std::vector<void *> pinned;    // the pinned host buffers of this prefill
@@ -80,6 +86,7 @@ struct PfState {
     uint8_t *mats_h = nullptr, *mats_d = nullptr;
     size_t bytes = 0;
     double t[8] = {};
+    double read_wait = 0;  // STBL_PF_TIMING: host time waiting for expert reads before a group's GEMMs
 };
 
 namespace {
@@ -208,7 +215,7 @@ void pf_borrow(stbl_model *m, PfState &p, int N) {
         const uint64_t key = kv.first;
         key_of[kv.second.first] = key;
         cost[kv.second.first] = 1 + (m->ev_tail > 0 ? m->ev_freq[(size_t)(key >> 32) * m->c.experts + (uint32_t)key] /
-                                                      exp((m->pos - m->ev_pos0) / m->ev_half) : 0.0);
+                                                      exp((ev_clock(m) - m->ev_pos0) / m->ev_half) : 0.0);
     }
     double run = 0, best = INFINITY;
     int a = -1, barred = 0;  // barred: slots of the window that cannot be taken
@@ -269,6 +276,18 @@ const void *pf_mats(stbl_model *m, PfState &p, const std::vector<PfMatH> &v) {
     CK(cudaMemcpyAsync(d, h, v.size() * mb, cudaMemcpyHostToDevice, m->st));
     p.mats_used += (int)v.size();
     return d;
+}
+
+// f(0) .. f(n - 1) on `threads` threads, in contiguous ranges.
+template <class F>
+void pf_par(int threads, int n, F f) {
+    std::vector<std::thread> th;
+    const int per = (n + threads - 1) / threads;
+    for (int a = 0; a < n; a += per)
+        th.emplace_back([&, a] {
+            for (int j = a; j < std::min(n, a + per); j++) f(j);
+        });
+    for (auto &t : th) t.join();
 }
 
 void pf_sync(stbl_model *m, PfState &p) {
@@ -498,7 +517,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     }
     // the expert pool: slots borrowed from the cache for the experts this prefill reads
     std::vector<int> pool_free;
-    for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
+    int pool_left = p.lazy ? p.pool_n : 0;  // STBL_PF_LAZY: slots still to take from the cache, one per read that needs it
+    if (!p.lazy)
+        for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
     // STBL_PF_RETAIN: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
     // after the empty ones, and the ones left at the end join the cache (its least recently used end)
     struct Stale {
@@ -507,7 +528,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         double use;  // its decayed use count over the pass (0: read ahead, not routed)
     };
     std::deque<Stale> stale;
-    auto avail = [&] { return pool_free.size() + stale.size(); };
+    auto avail = [&] { return pool_free.size() + stale.size() + (size_t)pool_left; };
     std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<PfReader::Job>>> pooled;  // key -> (slot, read)
     PfReader rd;
     rd.th = std::thread(pf_reader_loop, m, &rd);
@@ -519,6 +540,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (!pool_free.empty()) {
             slot = pool_free.back();
             pool_free.pop_back();
+        } else if (pool_left > 0) {
+            slot = take_slot(m);
+            pool_left--;
         } else {
             slot = stale.front().slot;
             stale.pop_front();
@@ -548,15 +572,16 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // STBL_PF_RETAIN: decayed use counts in ev_freq's units (each use weighted exp((pos - ev_pos0) / ev_half)), by expert of
     // the previous / this layer; the cold cached experts (below one use at the pass's first position), coldest first; the
     // slots left to share out; per routed (layer, expert) its last position, for the LRU order at the end
-    if (m->ev_tail > 0 && (P0 + n - m->ev_pos0) / m->ev_half > 600) {  // as moe() rebases
-        const double f = exp(-(P0 - m->ev_pos0) / m->ev_half);
+    const int64_t C0 = P0 + m->ev_off;  // the eviction clock at P0
+    if (m->ev_tail > 0 && (C0 + n - m->ev_pos0) / m->ev_half > 600) {  // as moe() rebases
+        const double f = exp(-(C0 - m->ev_pos0) / m->ev_half);
         for (double &v : m->ev_freq) v *= f;
-        m->ev_pos0 = P0;
+        m->ev_pos0 = C0;
     }
     std::vector<double> use_prev(E, 0.0), use_cur(E, 0.0);
     std::vector<std::pair<double, uint64_t>> cold;
     size_t cold_next = 0;
-    const double thr = exp((P0 - m->ev_pos0) / m->ev_half);
+    const double thr = exp((C0 - m->ev_pos0) / m->ev_half);
     if (p.retain && m->ev_tail > 0) {
         for (auto &kv : m->ec.where) {
             const double f = m->ev_freq[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first];
@@ -598,7 +623,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         m->ec.lru.push_front(key);
         m->ec.where[key] = {it->second.first, m->ec.lru.begin()};
         if (m->ev_tail > 0)
-            m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] += p.retain ? use : exp((m->pos + n - m->ev_pos0) / m->ev_half);
+            m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] += p.retain ? use : exp((ev_clock(m) + n - m->ev_pos0) / m->ev_half);
         pooled.erase(it);
         pool_free.push_back(s);
     };
@@ -761,9 +786,19 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::vector<float> wpair((size_t)n * K);
             keep_prev.swap(keep_cur);
             std::fill(keep_cur.begin(), keep_cur.end(), 0);
+            // STBL_PF_PAR: every position's top k first, on several threads (the same lists)
+            std::vector<int> tops;
+            if (p.par > 1 && n >= 256) {
+                tops.resize((size_t)n * K);
+                pf_par(p.par, n, [&](int j) {
+                    const std::vector<int> o = top_k(p.scores_h + (size_t)j * E, L.bias_h, E, K);
+                    std::copy(o.begin(), o.end(), tops.begin() + (size_t)j * K);
+                });
+            }
             for (int j = 0; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
-                const std::vector<int> order = top_k(sc, L.bias_h, E, K);
+                const std::vector<int> order = p.par > 1 && n >= 256 ? std::vector<int>(tops.begin() + (size_t)j * K, tops.begin() + (size_t)(j + 1) * K)
+                                                         : top_k(sc, L.bias_h, E, K);
                 if (j >= n - p.keep)
                     for (int e : order) keep_cur[e] = 1;
                 float sum = 0.f;
@@ -787,7 +822,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 for (size_t t = 0, f = ~(size_t)0; t < by[e].size(); t++)
                     if ((size_t)by[e][t].first / kMaxPos != f) {
                         f = by[e][t].first / kMaxPos;
-                        use_cur[e] += exp((P0 + (double)f * kMaxPos - m->ev_pos0) / m->ev_half);
+                        use_cur[e] += exp((C0 + (double)f * kMaxPos - m->ev_pos0) / m->ev_half);
                     }
                 if (p.retain && !by[e].empty()) last_use.push_back({by[e].back().first, (uint64_t)il << 32 | (uint32_t)e});
             }
@@ -872,10 +907,18 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // read ahead: the next layer's experts that its router, on this layer's FFN input, puts in some position's top
             // K, by how many positions do (only while the pool has room for them besides this layer's); in a long pass every
             // uncached expert of the next two layers, while the pool has room
-            if (il + 1 < c.layers) {
+            if (il + 1 < c.layers && p.ahead > 0 && n >= p.ahead) {
                 std::vector<int> cnt(E, 0);
-                for (int j = 0; j < n; j++)
-                    for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) cnt[e]++;
+                if (p.par > 1 && n >= 256) {
+                    std::vector<std::atomic<int>> ac(E);
+                    pf_par(p.par, n, [&](int j) {
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) ac[e].fetch_add(1, std::memory_order_relaxed);
+                    });
+                    for (int e = 0; e < E; e++) cnt[e] = ac[e].load();
+                } else {
+                    for (int j = 0; j < n; j++)
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) cnt[e]++;
+                }
                 std::vector<int> o(E);
                 std::iota(o.begin(), o.end(), 0);
                 std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
@@ -907,6 +950,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         widest = std::max(widest, std::get<2>(items[a]));
                         grp.push_back(items[a++]);
                     }
+                    const auto tw = std::chrono::steady_clock::now();
                     for (auto &it : grp) {
                         const int e = std::get<0>(it);
                         if (wjob[e]) {
@@ -914,6 +958,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                             if (wjob[e]->done.load() == 2) throw std::runtime_error("expert read failed");
                         }
                     }
+                    if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
                     CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
                     p.mats_used = 0;
                     std::vector<PfMatH> gu, dn;
@@ -1003,7 +1048,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, w->second.second);
     }
     for (int s : pool_free) m->free_slots.push_back(s);
-    if (p.timing) fprintf(stderr, "stbl: prefill reads %lu experts\n", (unsigned long)rd.reads);
+    if (p.timing) {
+        fprintf(stderr, "stbl: prefill reads %lu experts (%.1f GB), host waits for them %.2fs\n", (unsigned long)rd.reads,
+                rd.reads * (double)(m->L[0].exp_bytes[0] + m->L[0].exp_bytes[1] + m->L[0].exp_bytes[2]) / 1e9, p.read_wait);
+        p.read_wait = 0;
+    }
     if (p.retain)
         fprintf(stderr, "stbl: prefill of %d positions keeps %ld of the %ld experts it read (%ld spare slots, %zu of them cold), "
                 "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());
