@@ -35,6 +35,9 @@ STBL_OFFICIAL=/path/to/DeepSeek-V4.1-Flash-1017 python run.py out.pt --prompt "�
 - 预填充读进来的专家按用量留在缓存（只占空槽和冷槽），工作缓冲临时借缓存槽、用完归还
 - 逐层预填充的专家池按需从缓存取槽，短于 512 位置的遍不预读下一层：117 轮智能体会话的预填总时间少 4.5%（64～511 token 的段快 6～8%）
 - 预填充 GEMM 用 cp.async 把下一段权重预取进共享内存，稀疏注意力打分每线程算四条链、输出每线程两维，路由 top-k 8 线程，加法顺序不变、逐位相同；15.8k token 预填快 17%
+- 常驻服务（`stbl/serve.py`）：模型与专家缓存常驻进程；会话切换时把序列状态（滑窗 KV、压缩 KV 与索引键、压缩器半块、Engram 历史、草稿窗口，每位置 6.4 KB + 约 11 MiB）在设备与主机内存之间拷进拷出，CUDA Graph 记住的地址不变，续写与不切换逐位相同；系统提示 + 工具表的前缀状态只算一次存成快照，新会话拷入后只预填后缀（τ-bench 首轮 3823 token 预填约 25 s → 后缀 22 token 约 2 s）；退出时存专家缓存清单，重启后在请求间隙读回（约 5.7k 个专家 9 s）
+- 淘汰用的衰减计数改用跨会话单调的时钟（同一序列内与位置一致，切换会话或 `stbl_reset` 后接着走），换会话后新用到的专家照常计数
+- 载入后先解除权重分片的映射、丢掉页缓存，再分配专家缓存：载入时的换出从每次 0.6～0.9 GiB 降到多数几十 MiB，载入也快约 10 s；留白按上下文自动定（5 GiB + 每位置 4 KiB）
 
 ## 速度
 
@@ -60,4 +63,32 @@ STBL_OFFICIAL=/path/to/DeepSeek-V4.1-Flash-1017 python run.py out.pt --prompt "�
 - 上表测于小核融合之前；融合后原 5 提示词 × 512 token 同次 A/B：18.18 → 18.38 tok/s
 - 13 个样本平均：18.15 tok/s
 - 代码 / 散文 / 聊天 5 个提示词平均：18.68 tok/s
-- 内存：专家缓存按空闲内存自动定大小（约 103 GiB），运行时系统可用内存保留约 4 GiB；`STBL_CACHE_HEADROOM_GIB` 可多留：留 20 / 35 / 50 GiB 时 13 样本平均生成速度 -8% / -18% / -29%（代码与工具调用掉得最多，长篇散文最少），输出不变
+- 内存：专家缓存按空闲内存自动定大小（约 103 GiB），留白默认 5 GiB + 每位置 4 KiB（极速模式）；`STBL_CACHE_HEADROOM_GIB` 可多留：留 20 / 35 / 50 GiB 时 13 样本平均生成速度 -8% / -18% / -29%（代码与工具调用掉得最多，长篇散文最少），输出不变
+
+## 两种运行模式
+
+`run.py --mode turbo|agent`、`serve.py --mode turbo|agent`，模式自动带上全部设置，不用手调；两种模式输出相同。
+
+| 模式 | 专家缓存留白 | 用途 |
+| ---- | ------------ | ---- |
+| 极速模式（turbo，`run.py` 默认） | 5 GiB + 每位置 4 KiB（ctx 64k 约 5.3 GiB，1M 约 9 GiB） | 整机只跑 STBLarge，速度最快；上面的速度表就是这个模式 |
+| agent 模式（`serve.py` 默认） | 15 GiB（`--headroom` 可改，建议 10～15） | 作为 Sparky 主智能体常驻，给其他服务留出内存 |
+
+- 极速模式假定机器上没有别的大服务（vLLM、私信助手容器等不同时运行）；留白是实测的最小安全值：5 GiB 时运行中不换页（载入时多数只换出几十 MiB），3 GiB 起运行中也换页（2 GiB 时生成变慢）
+- agent 模式：原 5 提示词（每轮 256 token，每样本一个新进程）留 10 GiB 16.19 tok/s、留 15 GiB 16.04 tok/s（极速模式 16.34 tok/s）；运行中系统可用内存最低 8.4 / 13.6 GiB
+- `serve.py` 另把会话预算（`--session-budget-gib`，默认 2 GiB）留在留白之外，存下的会话不挤占留给别人的内存
+
+## 常驻服务
+
+```
+cd ~/apps/STBLarge/stbl
+~/venvs/qwen-asr/bin/python serve.py                      # agent 模式，127.0.0.1:8008，ctx 65536
+~/venvs/qwen-asr/bin/python serve.py --mode turbo --ctx 131072
+```
+
+- OpenAI 兼容 `POST /v1/chat/completions`（`stream`、`tools`、`max_tokens`），只做贪心；用官方 encoding 编码、按 DSML 解析工具调用；只监听 127.0.0.1，一次跑一个请求
+- 会话：请求里带 `conversation_id`（或 `X-Conversation-Id` 头；回复里带回用的 id）。下一次请求重复上一次的消息、加一条助手消息和新消息时只预填新增的一段，上下文里是模型自己生成的 token；不符合就从头算
+- 闲置会话存在主机内存里，超出 `--session-budget-gib` 先丢最久没用的；系统提示 + 工具表的前缀快照与专家缓存清单存在 `--state-dir`（默认 `~/.cache/stblarge`），重启后读回
+- 其他：`GET /health`、`/v1/models`、`/v1/stbl/stats`；`--headroom`、`--cache-max-gib` 可覆盖模式的缓存大小；SIGTERM 正常退出（先写清单）
+
+常驻进程的热缓存数字（单列，不进上面的主表；主表是每样本一个新进程的冷启动）：agent 模式，原 5 提示词每轮 256 token，同一服务进程接连跑两遍，生成 16.54 / 16.26 tok/s、预填 3.1～3.3 s，每样本一个新进程 16.04 tok/s、预填 4.5 s，另省每次 35～50 s 的载入；全部与已保存的输出逐 token 相同。服务重启后读回专家清单（约 5.7k 个专家 9 s），第一个请求 20.3 tok/s（c-hashtable；冷启动约 20.2）。

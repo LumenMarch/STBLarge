@@ -10,7 +10,7 @@ typedef struct stbl_model stbl_model;
 
 // Open the official checkpoint directory (safetensors; config.json and the Engram layout through ckpt_meta.py, run in
 // the calling Python process); ctx is the maximum sequence length, expert_slots the GPU expert cache size
-// (<= 0: as many as fit in MemAvailable less 12 GiB).
+// (<= 0: as many as fit in MemAvailable less STBL_CACHE_HEADROOM_GIB, default 5, and at most STBL_CACHE_MAX_GIB if set).
 // Returns NULL and fills err on failure.
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen);
 // Run one token at the next position. Writes fp32 logits when logits != NULL; returns the argmax
@@ -34,6 +34,22 @@ int stbl_top1(const stbl_model *m, float *out);
 int stbl_rollback(stbl_model *m, int keep);
 // Start over at position 0 (the caches are rewritten as positions are fed again).
 void stbl_reset(stbl_model *m);
+// Session state (session.cuh): the sequence so far, positions 0 .. pos - 1, as bytes in host memory: Engram history, window
+// KV rings, compressed KV and index keys, compressor state, the draft windows (6,400 bytes per position + about 11 MiB).
+// stbl_state_load of a saved state (this model, a context at least that long) goes on bit for bit as the saved sequence
+// would have; stbl_rollback then has nothing to drop. The expert cache is not part of it and stays as it is.
+size_t stbl_state_size(stbl_model *m);
+// Writes the state (flushing the draft windows first); returns its size, or -1 when cap is too small or on error.
+int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap);
+int stbl_state_load(stbl_model *m, const void *src, size_t len);
+// The next position (the sequence length).
+int stbl_pos(const stbl_model *m);
+// Expert cache manifest: keys (layer << 32 | expert; draft blocks after the layers) of the cached experts, the most used
+// first; writes up to cap and returns the count. stbl_cache_warm reads the listed experts that are not cached into free slots
+// (it never evicts) and returns how many it read (0 when the cache is full), or -1; the output does not depend on it.
+int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap);
+int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n);
+int stbl_cache_free_slots(const stbl_model *m);
 // DSpark (STBL_DSPARK=1 at open: the checkpoint's mtp.* draft head): the 5 tokens drafted after `token`, the greedy token that
 // follows the last position; conf[k] is the draft head's confidence logit. Returns 5, or -1.
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
