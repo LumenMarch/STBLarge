@@ -386,12 +386,12 @@ struct stbl_model {
     // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
     bool graphs = true, graph_now = false, capturing = false;
     bool attn_batch = true;  // STBL_ATTN_BATCH
-    // STBL_FUSE bits: 1 the attention side's small kernels fused (hc_pre + norm + quantization, q / kv norms with their
+    // STBL_FUSE bits (default 3, =0 the plain kernels): 1 the attention side's small kernels fused (hc_pre + norm + quantization, q / kv norms with their
     // quantization and RoPE, the output RoPE + quantization), 2 the FFN side's (the routed experts' input quantized by the
     // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward (not with
     // early fronts, which would overwrite moe_xq before the back half reads it); xq_attn: m->xq holds x's quantization
     // for attention part 0 (block_front); xq2: q_norm's quantization.
-    int fuse = 0, fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm; 64: hc_pre on its own before the fused norm
+    int fuse = 3, fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm; 64: hc_pre on its own before the fused norm
     bool fuse_xq = false, xq_attn = false;
     float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
