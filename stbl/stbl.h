@@ -8,8 +8,8 @@ extern "C" {
 
 typedef struct stbl_model stbl_model;
 
-// Open the official checkpoint directory (safetensors; config and Engram layout from tools/stbl_meta.py's file,
-// STBL_META); ctx is the maximum sequence length, expert_slots the GPU expert cache size
+// Open the official checkpoint directory (safetensors; config.json and the Engram layout through ckpt_meta.py, run in
+// the calling Python process); ctx is the maximum sequence length, expert_slots the GPU expert cache size
 // (<= 0: as many as fit in MemAvailable less 12 GiB).
 // Returns NULL and fills err on failure.
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen);

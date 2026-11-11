@@ -7,9 +7,12 @@
 #include <string>
 #include <vector>
 
+// StTensor::type: the safetensors dtypes the engine reads (~0u for others)
+enum : uint32_t { DT_F32, DT_BF16, DT_I8, DT_F8_E4M3, DT_F8_E8M0 };
+
 struct StTensor {
-    uint32_t type = 0;           // QT_F32, QT_BF16, QT_I8, QT_STBL_E4M3 (F8_E4M3) or QT_STBL_E8M0 (F8_E8M0)
-    std::vector<uint64_t> dims;  // GGUF order: dims[0] is the contiguous (last safetensors) dimension
+    uint32_t type = 0;           // DT_*
+    std::vector<uint64_t> dims;  // innermost first: dims[0] is the contiguous (last safetensors) dimension
     int shard = 0;
     uint64_t offset = 0;         // absolute offset of the data in the shard file
     uint64_t nbytes = 0;
@@ -27,4 +30,15 @@ struct StDir {
 
     const StTensor *tensor(const std::string &name) const;
     const uint8_t *data(const StTensor &t) const { return map[t.shard] + t.offset; }
+};
+
+// The numbers the engine needs from the checkpoint directory: its config.json (text_config) and the Engram hash layout,
+// as stbl/ckpt_meta.py (next to this library) writes them, run in the calling Python process through its C API.
+struct CkptMeta {
+    std::map<std::string, std::vector<std::string>> kv;  // key -> its values as written
+
+    bool open(const std::string &dir, std::string &err);
+    uint32_t u32(const std::string &key) const;
+    float f32(const std::string &key) const;  // the value's double, rounded to float
+    std::vector<uint64_t> uints(const std::string &key) const;
 };
