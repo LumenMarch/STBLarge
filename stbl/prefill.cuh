@@ -298,7 +298,7 @@ void pf_sync(stbl_model *m, PfState &p) {
 // gemv_n for n positions: FP8 weights quantize x (row stride l.k) into p.xqs unless xq_ready (then x is quantized).
 void pf_linear(stbl_model *m, PfState &p, const Linear &l, float *y, const float *x, int n, bool round_out,
                bool xq_ready = false) {
-    if (l.type == QT_STBL_E4M3) {
+    if (l.type == DT_F8_E4M3) {
         const float *xq = x;
         if (!xq_ready) {
             stbl_act_quant_fp8_to(p.xqs, x, n * l.k, m->st);
@@ -307,7 +307,7 @@ void pf_linear(stbl_model *m, PfState &p, const Linear &l, float *y, const float
         const void *mt = pf_mats(m, p, {{l.w, l.s, xq, nullptr, y, nullptr, n}});
         stbl_pf_tree(mt, 1, n, 0, p.tr, l.rows, l.k, l.k, l.rows, round_out, 0, m->st);
     } else {
-        stbl_pf_strided(y, l.w, l.type == QT_BF16 ? 1 : 0, nullptr, x, l.k, l.rows, l.rows, l.k, n, round_out, 0, m->st);
+        stbl_pf_strided(y, l.w, l.type == DT_BF16 ? 1 : 0, nullptr, x, l.k, l.rows, l.rows, l.k, n, round_out, 0, m->st);
     }
 }
 
@@ -673,7 +673,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 float *kvs = p.kvs + (size_t)j0 * hd;
                 pf_linear(m, p, l.wq_a, p.t0, p.xn, sn, true);
                 stbl_rms_norm(p.qr, p.t0, l.q_norm, sn, c.q_rank, c.eps, m->st);
-                pf_linear(m, p, l.wkv, p.t0, p.xqs, sn, true, l.wq_a.type == QT_STBL_E4M3);
+                pf_linear(m, p, l.wkv, p.t0, p.xqs, sn, true, l.wq_a.type == DT_F8_E4M3);
                 stbl_rms_norm(kvs, p.t0, l.kv_norm, sn, hd, c.eps, m->st);
                 stbl_rope_n(kvs, hd, rope_t + (size_t)pos0 * c.rope, sn, 1, hd, c.rope, 0, m->st);
                 stbl_act_quant_fp8(kvs, sn * hd, m->st);

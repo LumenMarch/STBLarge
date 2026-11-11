@@ -1,15 +1,17 @@
 #include "safetensors.h"
 
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <set>
+#include <sstream>
 #include <stdexcept>
-
-#include "gguf.h"
 
 namespace {
 
@@ -83,16 +85,26 @@ struct Json {
     }
 };
 
-uint32_t qtype(const std::string &d) {
-    if (d == "F32") return QT_F32;
-    if (d == "BF16") return QT_BF16;
-    if (d == "I8") return QT_I8;
-    if (d == "F8_E4M3") return QT_STBL_E4M3;
-    if (d == "F8_E8M0") return QT_STBL_E8M0;
+uint32_t dtype_id(const std::string &d) {
+    if (d == "F32") return DT_F32;
+    if (d == "BF16") return DT_BF16;
+    if (d == "I8") return DT_I8;
+    if (d == "F8_E4M3") return DT_F8_E4M3;
+    if (d == "F8_E8M0") return DT_F8_E8M0;
     return ~0u;  // other dtypes (not used by the engine)
 }
 
-uint64_t elem_bytes(uint32_t t) { return t == QT_F32 ? 4 : t == QT_BF16 ? 2 : 1; }
+uint64_t elem_bytes(uint32_t t) { return t == DT_F32 ? 4 : t == DT_BF16 ? 2 : 1; }
+
+// ckpt_meta.py's give() hands its text here
+void take_meta(const char *p, size_t n, void *out) { static_cast<std::string *>(out)->assign(p, n); }
+
+uint64_t whole(const std::string &key, const std::string &v) {
+    char *e;
+    const unsigned long long x = strtoull(v.c_str(), &e, 10);
+    if (v.empty() || v[0] == '-' || *e) throw std::runtime_error("config: " + key + " = " + v + " is not a whole number");
+    return x;
+}
 
 }  // namespace
 
@@ -141,7 +153,7 @@ bool StDir::open(const std::string &dir, std::string &err) {
                     else h.skip();
                 });
                 StTensor t;
-                t.type = qtype(dtype);
+                t.type = dtype_id(dtype);
                 t.dims.assign(shape.rbegin(), shape.rend());
                 t.shard = sh;
                 if (offs.size() != 2 || offs[1] < offs[0]) throw std::runtime_error("bad data_offsets for " + name);
@@ -169,4 +181,67 @@ StDir::~StDir() {
 const StTensor *StDir::tensor(const std::string &name) const {
     auto it = tensors.find(name);
     return it == tensors.end() ? nullptr : &it->second;
+}
+
+bool CkptMeta::open(const std::string &dir, std::string &err) {
+    try {
+        // the Python C API of the calling process (ctypes loads this library into it)
+        auto ensure = (int (*)())dlsym(RTLD_DEFAULT, "PyGILState_Ensure");
+        auto release = (void (*)(int))dlsym(RTLD_DEFAULT, "PyGILState_Release");
+        auto run = (int (*)(const char *))dlsym(RTLD_DEFAULT, "PyRun_SimpleString");
+        if (!ensure || !release || !run)
+            throw std::runtime_error("the checkpoint's config is read by ckpt_meta.py in the calling Python process: no Python here");
+        Dl_info info;
+        if (!dladdr((void *)&take_meta, &info) || !info.dli_fname) throw std::runtime_error("cannot locate libstbl.so");
+        const std::string lib = info.dli_fname;
+        const std::string here = lib.find('/') == std::string::npos ? "." : lib.substr(0, lib.rfind('/'));
+        for (const std::string *s : {&dir, &here})
+            if (s->find_first_of("'\\\n") != std::string::npos) throw std::runtime_error("unsupported path " + *s);
+        std::string text;
+        char args[64];
+        snprintf(args, sizeof args, "', %llu, %llu)", (unsigned long long)(uintptr_t)&take_meta,
+                 (unsigned long long)(uintptr_t)&text);
+        const std::string code = "__import__('runpy').run_path('" + here + "/ckpt_meta.py')['give']('" + dir + args;
+        const int g = ensure();
+        const int rc = run(code.c_str());
+        release(g);
+        if (rc != 0) throw std::runtime_error(here + "/ckpt_meta.py failed on " + dir + " (traceback above)");
+        std::istringstream in(text);
+        for (std::string line; std::getline(in, line);) {
+            std::istringstream ls(line);
+            std::string key;
+            if (!(ls >> key)) continue;
+            std::vector<std::string> &v = kv[key];
+            for (std::string x; ls >> x;) v.push_back(x);
+        }
+        return true;
+    } catch (const std::exception &e) {
+        err = e.what();
+        return false;
+    }
+}
+
+uint32_t CkptMeta::u32(const std::string &key) const {
+    auto it = kv.find(key);
+    if (it == kv.end() || it->second.size() != 1) throw std::runtime_error("config: missing " + key);
+    const uint64_t x = whole(key, it->second[0]);
+    if (x > UINT32_MAX) throw std::runtime_error("config: " + key + " does not fit 32 bits");
+    return (uint32_t)x;
+}
+
+float CkptMeta::f32(const std::string &key) const {
+    auto it = kv.find(key);
+    if (it == kv.end() || it->second.size() != 1) throw std::runtime_error("config: missing " + key);
+    char *e;
+    const double x = strtod(it->second[0].c_str(), &e);
+    if (*e) throw std::runtime_error("config: " + key + " = " + it->second[0] + " is not a number");
+    return (float)x;
+}
+
+std::vector<uint64_t> CkptMeta::uints(const std::string &key) const {
+    auto it = kv.find(key);
+    if (it == kv.end()) throw std::runtime_error("config: missing " + key);
+    std::vector<uint64_t> v;
+    for (const std::string &x : it->second) v.push_back(whole(key, x));
+    return v;
 }
