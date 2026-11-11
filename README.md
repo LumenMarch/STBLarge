@@ -2,6 +2,17 @@
 
 单台 DGX Spark（GB10，121 GiB 统一内存，一块 NVMe）原精度运行 DeepSeek-V4.1-Flash-1017：路由专家放 SSD 串流，输出与官方模型逐 token 相同（贪心解码）。
 
+## 用法
+
+下载官方检查点目录（safetensors 分片、`config.json`、`tokenizer.json`、`inference/`、`encoding/`），直接指给引擎，不转换、不生成中间文件：
+
+```bash
+cd stbl && PATH=/usr/local/cuda/bin:$PATH make
+STBL_OFFICIAL=/path/to/DeepSeek-V4.1-Flash-1017 python run.py out.pt --prompt "你好" --tokens 256
+```
+
+`stbl_open` 从这个目录读权重和 `config.json`；Engram 哈希布局由目录里官方的 `inference/engram.py` 现算（`stbl/ckpt_meta.py`，在调用方的 Python 进程里跑），所以 Python 环境要有官方推理代码的依赖（torch、transformers、tokenizers、numpy、sympy）。
+
 ## 优化点
 
 - 直读官方 safetensors，按原生 FP8 / BF16 / MXFP4 计算，不转格式、不压缩
