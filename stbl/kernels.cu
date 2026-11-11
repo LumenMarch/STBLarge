@@ -307,7 +307,9 @@ __device__ __forceinline__ void mx_cut(const uint4 &a, const uint4 &b, int o, ui
 // nibble, 2i + 1 in its high one; 16-byte aligned) and E8M0 scales s [rows][k / 32]. A lane loads its block's 16 code
 // bytes with one aligned 16-byte load and its scale byte; the decoded values, and so every product and addition, are the
 // same as from the 17-byte blocks that stbl_mxfp4_pack makes of them.
-template <int G, int R, bool S = false>
+// A8 (with S): codes at 8 bytes past a 16-byte boundary (an expert computed where it was read, STBL_NURSERY): each lane loads
+// the aligned 16 bytes that start 8 before its block and takes the block's last 8 from the next lane (a group's last lane loads them).
+template <int G, int R, bool S = false, bool A8 = false>
 __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b, int rows, int k) {
     constexpr int NB = 32 / G, NA = (G * R * kCols + 31) / 32, XQ = R == 1 ? kCols * NB * 8 / 256 : 0;
     __shared__ float fp4[16];
@@ -329,6 +331,22 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     int no[R] = {};
     uint8_t ns[R] = {};  // S: the scale bytes
     auto load = [&](int kb0) {
+        if constexpr (S && A8) {  // the aligned 16 bytes from 8 before the block; its last 8 bytes come from the next lane's load
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const uint4 *q = (const uint4 *)(row[r] - 8 + (size_t)kb0 * 16);
+                const bool on = li < nblk - kb0, last = li == NB - 1 || li == nblk - kb0 - 1;
+                uint4 a = {};
+                if (on) a = __ldg(q);  // cached: the line it shares with the next chunk is read again soon
+                uint32_t hx = __shfl_down_sync(0xffffffffu, a.x, 1), hy = __shfl_down_sync(0xffffffffu, a.y, 1);
+                if (on && last) {
+                    const uint2 t = __ldg((const uint2 *)(q + 1));
+                    hx = t.x, hy = t.y;
+                }
+                if (on) nx[r][0] = make_uint4(a.z, a.w, hx, hy), ns[r] = __ldcs(srow[r] + kb0);
+            }
+            return;
+        }
         if (li < nblk - kb0)
 #pragma unroll
             for (int r = 0; r < R; r++) {
@@ -1635,14 +1653,14 @@ static void gemv_wv(float *y, const W *w, const uint8_t *s, const float *x, size
 }
 
 // k_gemv_mxfp4_cv with G groups of R rows per warp (dynamic shared memory: the widest matrix's input chunks).
-template <int G, int R, bool S = false>
+template <int G, int R, bool S = false, bool A8 = false>
 static void mx_cv(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
     static bool attr = false;
     if (!attr) {
-        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 / G * 36 * (int)sizeof(float));
+        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S, A8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 / G * 36 * (int)sizeof(float));
         attr = true;
     }
-    k_gemv_mxfp4_cv<G, R, S><<<dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float), st>>>(b, rows, k);
+    k_gemv_mxfp4_cv<G, R, S, A8><<<dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float), st>>>(b, rows, k);
 }
 
 // ---- certified output-head screening (model.cu, STBL_HEAD_SCREEN) -----------------------------------------------------
@@ -2020,6 +2038,16 @@ void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, cons
         const char *e = getenv("STBL_MX_G");
         return e && e[0] ? atoi(e) : 0;
     }();
+    bool a16 = true;  // codes 16-byte aligned (else the 8-byte loads: experts in STBL_NURSERY slots)
+    for (int j = 0; j < n; j++) a16 = a16 && !((uintptr_t)w[j] & 15);
+    if (!a16) {
+        if (k / 32 % 32 == 0) {
+            if (sum <= 2 * n) return mx_cv<1, 2, true, true>(b, n, rows, k, widest, st);
+            return mx_cv<4, 1, true, true>(b, n, rows, k, widest, st);
+        }
+        if (sum > n) return mx_cv<4, 1, true, true>(b, n, rows, k, widest, st);
+        return mx_cv<2, 1, true, true>(b, n, rows, k, widest, st);
+    }
     if (force == 41) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
     if (force == 21) return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
     if (force == 12) return mx_cv<1, 2, true>(b, n, rows, k, widest, st);

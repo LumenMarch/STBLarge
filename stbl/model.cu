@@ -225,6 +225,7 @@ struct Piece {
     uint64_t off, bytes, soff;
     int16_t layer = -1, e = -1;  // the expert it belongs to (STBL_TRACE)
     uint8_t *sdst = nullptr;
+    bool nur = false;  // STBL_NURSERY: dst / sdst are in a nursery slot, at the file's offset within the 4 KiB page: read there
 };
 
 // STBL_PREFETCH: a background read of a guessed expert into its cache slot. Its pieces are spread over
@@ -238,6 +239,7 @@ struct PfJob {
     int inflight = 0, slot = -1;  // STBL_PF_ABANDON (under pf_mu): pieces being read or copied; the cache slot
     bool spec = false;          // STBL_SPEC_PF: issued from the stall-time guess
     std::atomic<bool> urgent{false};  // STBL_PF_DEFER: its layer routed it, so its pieces land at once
+    bool nur = false;           // STBL_NURSERY: slot is a nursery slot
 };
 
 // STBL_URING: a piece to read, for a read_pieces call (left / ok) or a prefetch job.
@@ -259,6 +261,7 @@ struct Uring {
     io_uring_sqe *sqes = nullptr;
     io_uring_cqe *cqes = nullptr;
     bool fixed = false;  // stages registered (IORING_OP_READ_FIXED)
+    int nur_buf = -1;    // STBL_NURSERY: the nursery chunks registered too, as buffers nur_buf.. (STBL_NURSERY_FIXED=0: not)
     struct Buf {
         uint8_t *stage = nullptr;
         cudaStream_t st = nullptr;
@@ -289,6 +292,18 @@ struct ExpertCache {
     std::unordered_map<uint64_t, std::pair<int, std::list<uint64_t>::iterator>> where;
     std::list<uint64_t> lru;
     uint64_t hits = 0, misses = 0;
+};
+
+// STBL_NURSERY: a pinned slot that an expert is read into and computed from. Its codes keep the cache slot's offsets (matrix
+// p at base + the codes' offset in a cache slot) with base at the file's offset within the 4 KiB page, so that O_DIRECT reads
+// land in place; the scales are in their own areas, likewise. key ~0: free (or held while abandoned reads land).
+struct NurSlot {
+    uint64_t key = ~0ull;
+    uint8_t *start = nullptr, *base = nullptr, *scale[3] = {};
+    int uses = 0;         // routed lookups (a prefetch starts at 0, a demand read at 1)
+    uint32_t tick = 0;    // the moe() call that last routed it (its kernels may still run while that call lasts)
+    uint32_t gen = 0;     // assignments (nur_age entries of an earlier one are stale)
+    int cslot = -1;       // being copied into this cache slot (promotion)
 };
 
 // A learned next-layer predictor (STBL_PREDICTOR) for target layers ahead..layers-1: V [rank][dim] and
@@ -540,6 +555,29 @@ struct stbl_model {
     double tsum[T_N] = {};
     std::chrono::steady_clock::time_point tlast;
     PfState *lwp = nullptr;  // layer-wise prefill, unless STBL_PREFILL_LAYERWISE=0 (prefill.cuh)
+    // STBL_NURSERY=<slots> (default 64, 0: off): experts read from the drive land in pinned nursery slots (cudaMallocHost in chunks, counted against
+    // the cache's memory) and the expert kernels read them there; while the host waits for reads with the GPU idle, the oldest
+    // nursery experts used at least nur_promote times are copied into cache slots (promoted) and the others dropped, so that
+    // nur_keep slots stay free. STBL_NURSERY_PF=0: demand reads only; STBL_NURSERY_PROMOTE (1), STBL_NURSERY_FREE (slots / 8),
+    // STBL_NURSERY_IDLE=0: promote without waiting for an idle GPU.
+    int nur_n = 0, nur_promote = 1, nur_keep = 0;
+    bool nur_pf = true, nur_idle = true;
+    uint64_t nur_slot_bytes = 0;
+    std::vector<std::pair<uint8_t *, size_t>> nur_chunk;  // the pinned chunks (16 slots each)
+    std::vector<NurSlot> nur;
+    std::unordered_map<uint64_t, int> nur_where;
+    std::unordered_map<const void *, const uint8_t *> nur_sc;  // codes of a nursery expert's matrix -> its scales
+    std::vector<int> nur_free;
+    std::deque<std::pair<int, uint32_t>> nur_age;  // (slot, gen) in the order filled
+    std::vector<int> nur_freed;  // pf_mu: slots of abandoned nursery prefetches whose last piece has landed
+    std::vector<int> nur_hold;   // promoted experts that this moe() call routed (its kernels may read them): free at the next
+    uint32_t nur_tick = 0;
+    int nur_copying = -1;  // the slot whose promotion copy is queued on nur_st (one at a time)
+    cudaStream_t nur_st = nullptr;
+    cudaEvent_t nur_ev = nullptr, nur_cev = nullptr;  // the GPU's work before a read wait; the promotion copy's end
+    // demand reads, prefetch reads into the nursery, nursery hits, promoted, dropped unused, dropped below nur_promote, reads
+    // that found no free slot (to the cache), promoted at a prefill's start
+    uint64_t nur_stat[8] = {};
     bool mx_split = true;    // experts in the checkpoint's layout (STBL_MX_PACK=1: false, 17-byte blocks)
 };
 
@@ -893,7 +931,7 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
         if (rq.counted) (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
         if (m->pf_abandon) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
-            if (--rq.job->inflight == 0 && rq.job->state.load() == 6) m->pf_free.push_back(rq.job->slot);
+            if (--rq.job->inflight == 0 && rq.job->state.load() == 6) (rq.job->nur ? m->nur_freed : m->pf_free).push_back(rq.job->slot);
         }
         if (!ok) {
             int st = rq.job->state.load();
@@ -932,7 +970,7 @@ void uring_loop(stbl_model *m) {
                 if (st == 6 || st == 3) {
                     if (m->pf_abandon) {
                         std::lock_guard<std::mutex> lk(m->pf_mu);
-                        if (--bf.rq.job->inflight == 0 && st == 6) m->pf_free.push_back(bf.rq.job->slot);
+                        if (--bf.rq.job->inflight == 0 && st == 6) (bf.rq.job->nur ? m->nur_freed : m->pf_free).push_back(bf.rq.job->slot);
                     }
                     trace_ev(m, 'U', bf.rq.pc.layer, bf.rq.pc.e);
                     m->pf_unused++;
@@ -966,15 +1004,21 @@ void uring_loop(stbl_model *m) {
             const Piece &pc = bf.rq.pc;
             for (int r = 0; r < 2; r++) {  // codes, scales
                 const uint64_t off = r ? pc.soff : pc.off, start = m->direct ? off & ~(kAlign - 1) : off;
-                uint8_t *buf = bf.stage + (r ? kScaleAt : 0);
+                uint8_t *buf = pc.nur ? (r ? pc.sdst : pc.dst) - (off - start) : bf.stage + (r ? kScaleAt : 0);  // STBL_NURSERY: in place
                 bf.need[r] = off - start + (r ? pc.bytes / 16 : pc.bytes);
                 bf.src[r] = buf + (off - start);
                 io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
                 memset(e, 0, sizeof *e);
-                e->opcode = u.fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
+                int bi = i;  // STBL_NURSERY: the registered chunk holding buf, or a plain read
+                if (pc.nur) {
+                    bi = -1;
+                    for (int c = 0; u.nur_buf >= 0 && c < (int)m->nur_chunk.size(); c++)
+                        if (buf >= m->nur_chunk[c].first && buf < m->nur_chunk[c].first + m->nur_chunk[c].second) bi = u.nur_buf + c;
+                }
+                e->opcode = u.fixed && bi >= 0 ? IORING_OP_READ_FIXED : IORING_OP_READ;
                 e->fd = pc.fd, e->off = start, e->addr = (uint64_t)buf;
                 e->len = (unsigned)(m->direct ? (bf.need[r] + kAlign - 1) & ~(kAlign - 1) : bf.need[r]);
-                e->buf_index = (uint16_t)i, e->user_data = (uint64_t)i * 2 + r;
+                e->buf_index = (uint16_t)std::max(bi, 0), e->user_data = (uint64_t)i * 2 + r;
                 u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
                 tail++, queued++;
             }
@@ -1000,6 +1044,11 @@ void uring_loop(stbl_model *m) {
             if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 2]) bf.bad = true;
             if (--bf.reads) continue;
             trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
+            if (bf.rq.pc.nur) {  // STBL_NURSERY: read in place, nothing to copy
+                uring_done(m, bf.rq, !bf.bad);
+                bf.state = 0;
+                continue;
+            }
             if (!bf.bad && !bf.rq.left && m->pf_defer && !bf.rq.job->urgent.load()) {  // STBL_PF_DEFER: stays staged
                 (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
                 bf.rq.counted = false;
@@ -1059,7 +1108,14 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
         CK(cudaEventCreateWithFlags(&u->b[i].ev, cudaEventDisableTiming));
         iov[i] = {u->b[i].stage, kStage};
     }
-    u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), nb) == 0;
+    const char *nf = getenv("STBL_NURSERY_FIXED");
+    if (!m->nur_chunk.empty() && (!nf || !nf[0] || atoi(nf))) {  // with the nursery chunks, else the stages alone
+        for (auto [p, n] : m->nur_chunk) iov.push_back({p, n});
+        u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), (unsigned)iov.size()) == 0;
+        if (u->fixed) u->nur_buf = nb;
+        fprintf(stderr, "stbl: nursery chunks %sregistered with io_uring\n", u->fixed ? "" : "not ");
+    }
+    if (!u->fixed) u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), nb) == 0;
     m->ur = std::move(u);
     m->ur->th = std::thread(uring_loop, m);
 }
@@ -1115,41 +1171,241 @@ int take_slot(stbl_model *m) {
 // Appends the reads of expert e of a layer (gate, up, down) to `ps`, landing at dst: runs of at most kPiece / 16
 // blocks of 32 values, each its FP4 codes and their scales. A matrix's region of the slot holds its codes, then its
 // scales (STBL_MX_PACK=1: its 17-byte blocks).
-void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece) {
+// STBL_NURSERY (ns): dst is ns->base, the scales go to ns->scale.
+void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece,
+                   const NurSlot *ns = nullptr) {
     const Layer &l = layer < m->c.layers ? m->L[layer] : m->D[layer - m->c.layers];  // the draft blocks follow the layers
     for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
         const Layer::ExpSrc &x = l.exp_src[p][e];
         const uint64_t blocks = l.exp_bytes[p] / 17;
         for (uint64_t b = 0; b < blocks; b += piece / 16)
             ps.push_back({dst + at + b * (m->mx_split ? 16 : 17), m->rfd[x.shard], x.w + b * 16, std::min(piece / 16, blocks - b) * 16,
-                          x.s + b, (int16_t)layer, (int16_t)e, m->mx_split ? dst + at + blocks * 16 + b : nullptr});
+                          x.s + b, (int16_t)layer, (int16_t)e,
+                          ns ? ns->scale[p] + b : m->mx_split ? dst + at + blocks * 16 + b : nullptr, ns != nullptr});
     }
 }
 
+// ---- STBL_NURSERY ---------------------------------------------------------------------------------
+// Slots are filled only from moe(), after its cudaEventSynchronize(route_ev): every kernel of the layers before has run, so
+// a slot whose expert this call has not routed (tick) is read by no queued kernel, except through a promotion copy (cslot).
+
+bool resident(const stbl_model *m, uint64_t key) { return m->ec.where.count(key) || m->nur_where.count(key); }
+
+// The expert leaves the nursery's map; its slot is free once nur_free has it.
+void nur_unmap(stbl_model *m, int s) {
+    NurSlot &x = m->nur[s];
+    if (x.key == ~0ull) return;
+    m->nur_where.erase(x.key);
+    for (int p = 0; p < 3; p++) m->nur_sc.erase(x.base + (p ? m->L[0].exp_bytes[0] + (p > 1 ? m->L[0].exp_bytes[1] : 0) : 0));
+    x.key = ~0ull, x.cslot = -1;
+}
+
+// A prefetch's expert leaves the cache or the nursery, its slot free now or (abandoned reads) once its pieces have landed.
+void job_unmap(stbl_model *m, uint64_t key, const PfJob &jb, bool now) {
+    if (jb.nur) {
+        nur_unmap(m, jb.slot);
+        if (now) m->nur_free.push_back(jb.slot);
+        return;
+    }
+    auto w = m->ec.where.find(key);
+    if (now) m->free_slots.push_back(w->second.first);
+    m->ec.lru.erase(w->second.second);
+    m->ec.where.erase(w);
+}
+
+// Expert e of a main layer goes into free nursery slot s (its three matrices' codes must share their place within a page).
+bool nur_fits(const stbl_model *m, int layer, int e) {
+    const Layer &l = m->L[layer];
+    const uint64_t ph = l.exp_src[0][e].w & (kAlign - 1);
+    return !(ph & 7) && (l.exp_src[1][e].w & (kAlign - 1)) == ph && (l.exp_src[2][e].w & (kAlign - 1)) == ph;
+}
+
+NurSlot &nur_assign(stbl_model *m, int s, int layer, int e, int uses) {
+    const Layer &l = m->L[layer];
+    NurSlot &x = m->nur[s];
+    x.key = (uint64_t)layer << 32 | (uint32_t)e, x.uses = uses, x.tick = m->nur_tick, x.gen++, x.cslot = -1;
+    x.base = x.start + (l.exp_src[0][e].w & (kAlign - 1));
+    uint8_t *area = x.start + l.exp_bytes[0] + l.exp_bytes[1] + l.exp_bytes[2] + kAlign;
+    for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
+        x.scale[p] = area + (l.exp_src[p][e].s & (kAlign - 1));
+        area += (l.exp_bytes[p] / 17 + 2 * kAlign - 1) & ~(kAlign - 1);
+        m->nur_sc[x.base + at] = x.scale[p];
+    }
+    m->nur_where[x.key] = s;
+    m->nur_age.emplace_back(s, x.gen);
+    return x;
+}
+
+// The oldest nursery expert that nothing reads or holds (no prefetch job, not routed by this call, not being copied).
+std::deque<std::pair<int, uint32_t>>::iterator nur_oldest(stbl_model *m, bool promotable) {
+    for (auto it = m->nur_age.begin(); it != m->nur_age.end();) {
+        const NurSlot &x = m->nur[it->first];
+        if (x.gen != it->second || x.key == ~0ull) {  // stale
+            it = m->nur_age.erase(it);
+            continue;
+        }
+        if (x.tick != m->nur_tick && x.cslot < 0 && !m->pf_jobs.count(x.key) && (promotable || x.uses < m->nur_promote)) return it;
+        ++it;
+    }
+    return m->nur_age.end();
+}
+
+// A slot for a read: a free one, else the oldest expert below the promotion count is dropped; -1: none (the read goes to the
+// cache, as without the nursery).
+int nur_take(stbl_model *m) {
+    if (m->nur_free.empty()) {
+        auto it = nur_oldest(m, false);
+        if (it == m->nur_age.end()) return -1;
+        const int s = it->first;
+        m->nur_stat[m->nur[s].uses ? 5 : 4]++;
+        trace_ev(m, 'd', (int)(m->nur[s].key >> 32), (int)(uint32_t)m->nur[s].key);
+        nur_unmap(m, s);
+        m->nur_age.erase(it);
+        return s;
+    }
+    const int s = m->nur_free.back();
+    m->nur_free.pop_back();
+    return s;
+}
+
+// Queues the copy of nursery slot s into a cache slot on nur_st.
+void nur_copy(stbl_model *m, int s) {
+    NurSlot &x = m->nur[s];
+    const Layer &l = m->L[x.key >> 32];
+    x.cslot = take_slot(m);
+    uint8_t *dst = m->ec.mem + (uint64_t)x.cslot * m->ec.slot_bytes;
+    for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
+        const uint64_t codes = l.exp_bytes[p] / 17 * 16;
+        CK(cudaMemcpyAsync(dst + at, x.base + at, codes, cudaMemcpyHostToDevice, m->nur_st));
+        CK(cudaMemcpyAsync(dst + at + codes, x.scale[p], codes / 16, cudaMemcpyHostToDevice, m->nur_st));
+    }
+    CK(cudaEventRecord(m->nur_cev, m->nur_st));
+    trace_ev(m, 'p', (int)(x.key >> 32), (int)(uint32_t)x.key);
+}
+
+// The copied expert joins the cache; its nursery slot is free.
+void nur_commit(stbl_model *m, int s) {
+    NurSlot &x = m->nur[s];
+    m->ec.lru.push_front(x.key);
+    m->ec.where[x.key] = {x.cslot, m->ec.lru.begin()};
+    m->nur_stat[3]++;
+    trace_ev(m, 'c', (int)(x.key >> 32), (int)(uint32_t)x.key);
+    (x.tick == m->nur_tick ? m->nur_hold : m->nur_free).push_back(s);
+    nur_unmap(m, s);
+}
+
+// While the host waits for reads: a finished promotion copy is committed; once the GPU is idle (event `idle` has passed; or
+// STBL_NURSERY_IDLE=0), the oldest experts are dropped (below the promotion count) or one is copied, until nur_keep slots are
+// free.
+void nur_service(stbl_model *m, cudaEvent_t idle) {
+    if (m->nur_copying >= 0) {
+        if (cudaEventQuery(m->nur_cev) != cudaSuccess) return;
+        nur_commit(m, m->nur_copying);
+        m->nur_copying = -1;
+    }
+    if ((int)m->nur_free.size() >= m->nur_keep || (m->nur_idle && (!idle || cudaEventQuery(idle) != cudaSuccess))) return;
+    while ((int)m->nur_free.size() < m->nur_keep) {
+        auto it = nur_oldest(m, true);
+        if (it == m->nur_age.end()) return;
+        const int s = it->first;
+        m->nur_age.erase(it);
+        if (m->nur[s].uses < m->nur_promote) {
+            m->nur_stat[m->nur[s].uses ? 5 : 4]++;
+            trace_ev(m, 'd', (int)(m->nur[s].key >> 32), (int)(uint32_t)m->nur[s].key);
+            nur_unmap(m, s);
+            m->nur_free.push_back(s);
+            continue;
+        }
+        nur_copy(m, s);
+        m->nur_copying = s;
+        return;
+    }
+}
+
+// Before a prefill: the nursery empties into the cache (the experts used at least nur_promote times, copied one after another
+// while the GPU is idle) or is dropped, so that the prefill and its retention see only the cache.
+void nur_flush(stbl_model *m) {
+    if (!m->nur_n) return;
+    if (m->nur_copying >= 0) {
+        CK(cudaEventSynchronize(m->nur_cev));
+        nur_commit(m, m->nur_copying);
+        m->nur_copying = -1;
+    }
+    m->nur_tick++;
+    m->nur_free.insert(m->nur_free.end(), m->nur_hold.begin(), m->nur_hold.end());
+    m->nur_hold.clear();
+    for (const auto &[s, gen] : std::vector<std::pair<int, uint32_t>>(m->nur_age.begin(), m->nur_age.end())) {
+        NurSlot &x = m->nur[s];
+        if (x.gen != gen || x.key == ~0ull) continue;
+        if (x.uses >= m->nur_promote) {
+            nur_copy(m, s);
+            CK(cudaEventSynchronize(m->nur_cev));
+            m->nur_stat[7]++;
+            nur_commit(m, s);
+        } else {
+            m->nur_stat[x.uses ? 5 : 4]++;
+            nur_unmap(m, s);
+            m->nur_free.push_back(s);
+        }
+    }
+    m->nur_age.clear();
+}
+
 // The routed experts' products of a launch: n matrices w[j] of rows x k (each its region of a cache slot), as
-// stbl_gemv_mxfp4_cols takes them, in the cache's layout.
+// stbl_gemv_mxfp4_cols takes them, in the cache's layout. STBL_NURSERY: a nursery expert's scales are elsewhere, and matrices
+// whose codes are not 16-byte aligned (the slower loads) get their own launch.
 void expert_gemv(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y,
                  int n, int rows, int k) {
     if (!m->mx_split) return stbl_gemv_mxfp4_cols(w.data(), nc, x, y, n, rows, k, m->st);
     std::vector<const void *> s(n);
-    for (int j = 0; j < n; j++) s[j] = (const uint8_t *)w[j] + (size_t)rows * k / 2;
-    stbl_gemv_mxfp4_cols_split(w.data(), s.data(), nc, x, y, n, rows, k, m->st);
+    int odd = 0;
+    for (int j = 0; j < n; j++) {
+        s[j] = (const uint8_t *)w[j] + (size_t)rows * k / 2;
+        if (!m->nur_n) continue;
+        if (auto f = m->nur_sc.find(w[j]); f != m->nur_sc.end()) s[j] = f->second;
+        odd += ((uintptr_t)w[j] & 15) != 0;
+    }
+    if (odd == 0 || odd == n) return stbl_gemv_mxfp4_cols_split(w.data(), s.data(), nc, x, y, n, rows, k, m->st);
+    for (int a = 0; a < 2; a++) {  // the aligned ones, then the others
+        std::vector<const void *> w2, s2;
+        std::vector<int> nc2;
+        std::vector<const float *> x2;
+        std::vector<float *> y2;
+        for (int j = 0; j < n; j++) {
+            if ((((uintptr_t)w[j] & 15) != 0) != (a == 1)) continue;
+            w2.push_back(w[j]), s2.push_back(s[j]), nc2.push_back(nc[j]);
+            x2.insert(x2.end(), x + (size_t)j * 8, x + (size_t)j * 8 + 8);
+            y2.insert(y2.end(), y + (size_t)j * 8, y + (size_t)j * 8 + 8);
+        }
+        stbl_gemv_mxfp4_cols_split(w2.data(), s2.data(), nc2.data(), x2.data(), y2.data(), (int)w2.size(), rows, k, m->st);
+    }
 }
 
 // Cache slot of expert e of a layer, in *ptr. Returns 0 when its bytes are there; 1 when they were
 // appended to `ps` (the caller reads them before the slot is used); 2 when a prefetch is still reading
-// them (the caller waits for *job, and reads job->ps itself if that read failed).
-int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_t **ptr, std::shared_ptr<PfJob> *job) {
+// them (the caller waits for *job, and reads job->ps itself if that read failed). STBL_NURSERY: or its nursery slot (a miss
+// with `nursery` goes there when one can be had).
+int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_t **ptr, std::shared_ptr<PfJob> *job,
+           bool nursery = false) {
     ExpertCache &ec = m->ec;
     const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
     auto it = ec.where.find(key);
-    if (it != ec.where.end()) {
-        ec.lru.splice(ec.lru.begin(), ec.lru, it->second.second);
-        *ptr = ec.mem + (uint64_t)it->second.first * ec.slot_bytes;
+    NurSlot *ns = nullptr;
+    if (it == ec.where.end() && m->nur_n)
+        if (auto nt = m->nur_where.find(key); nt != m->nur_where.end()) ns = &m->nur[nt->second];
+    if (it != ec.where.end() || ns) {
+        if (ns) {
+            ns->uses++, ns->tick = m->nur_tick;
+            *ptr = ns->base;
+        } else {
+            ec.lru.splice(ec.lru.begin(), ec.lru, it->second.second);
+            *ptr = ec.mem + (uint64_t)it->second.first * ec.slot_bytes;
+        }
         auto jt = m->pf_jobs.find(key);
         if (jt == m->pf_jobs.end()) {
             ec.hits++;
-            trace_ev(m, 'H', layer, e);
+            m->nur_stat[2] += ns != nullptr;
+            trace_ev(m, ns ? 'N' : 'H', layer, e);
             return 0;
         }
         std::shared_ptr<PfJob> jb = jt->second;
@@ -1185,6 +1441,16 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
     }
     ec.misses++;
     trace_ev(m, 'M', layer, e);
+    if (nursery && m->nur_n && nur_fits(m, layer, e)) {
+        if (const int s = nur_take(m); s >= 0) {
+            NurSlot &x = nur_assign(m, s, layer, e, 1);
+            expert_pieces(m, layer, e, x.base, ps, kPiece, &x);
+            m->nur_stat[0]++;
+            *ptr = x.base;
+            return 1;
+        }
+        m->nur_stat[6]++;
+    }
     uint8_t *dst = ec.mem + (uint64_t)take_slot(m) * ec.slot_bytes;
     expert_pieces(m, layer, e, dst, ps);
     ec.lru.push_front(key);
@@ -1262,7 +1528,7 @@ void learned_scores(stbl_model *m, const Predictor &p, int t, int n, std::vector
 // p(e) = 1 - prod_j (1 - p_j(e)), z the learned scores (bias in).
 std::vector<int> likely(const stbl_model *m, int t, const std::vector<float> &z, int n, int E, int topk, float T) {
     std::vector<char> cold(E);
-    for (int e = 0; e < E; e++) cold[e] = !m->ec.where.count((uint64_t)t << 32 | (uint32_t)e);
+    for (int e = 0; e < E; e++) cold[e] = !resident(m, (uint64_t)t << 32 | (uint32_t)e);
     std::vector<double> miss(E, 1.0);
     for (int j = 0; j < n; j++) {
         const float *r = z.data() + (size_t)j * E;
@@ -1304,7 +1570,7 @@ std::vector<std::pair<int, int>> best_ranks(const stbl_model *m, int t, const st
     std::vector<std::pair<int, int>> out;
     for (int e = 0; e < E; e++) {
         const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
-        if (best[e] < kRankMax && (!m->ec.where.count(key) || m->pf_jobs.count(key))) out.push_back({e, best[e]});
+        if (best[e] < kRankMax && (!resident(m, key) || m->pf_jobs.count(key))) out.push_back({e, best[e]});
     }
     return out;
 }
@@ -1417,6 +1683,15 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const size_t RS = (size_t)kMaxPos * E;
     CK(cudaEventSynchronize(m->route_ev[il & 1]));
     if (m->etrace) fprintf(stderr, "early: routed %d\n", il);
+    if (m->nur_n) {  // the experts the layers before routed are no longer read (STBL_NURSERY)
+        m->nur_tick++;
+        m->nur_free.insert(m->nur_free.end(), m->nur_hold.begin(), m->nur_hold.end());
+        m->nur_hold.clear();
+        nur_service(m, nullptr);
+        std::lock_guard<std::mutex> lk(m->pf_mu);
+        m->nur_free.insert(m->nur_free.end(), m->nur_freed.begin(), m->nur_freed.end());
+        m->nur_freed.clear();
+    }
     const std::vector<float> sc(rh, rh + (size_t)n * E);
     trace_ev(m, 'R', il, n);
     std::vector<float> s3 = ahead2 ? std::vector<float>(rh + 2 * RS, rh + 2 * RS + (size_t)n * E) : std::vector<float>();
@@ -1439,7 +1714,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             for (int e : order[j]) {
                 if (std::find(seen.begin(), seen.end(), e) != seen.end()) continue;
                 seen.push_back(e);
-                if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)e)) m->cost_act[j]++;
+                if (!resident(m, (uint64_t)il << 32 | (uint32_t)e)) m->cost_act[j]++;
             }
     }
     auto routed = [&](int e) { return std::find(routed_all.begin(), routed_all.end(), e) != routed_all.end(); };
@@ -1465,7 +1740,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         for (size_t i = 0; i < m->pred.size(); i++)
             if (m->pred_cold[i]) m->la[0]++, m->la[1] += routed(m->pred[i]);
         for (int i = 0; i < K; i++)
-            if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)order[0][i]))
+            if (!resident(m, (uint64_t)il << 32 | (uint32_t)order[0][i]))
                 m->la[2]++, m->la[3] += std::find(m->pred.begin(), m->pred.end(), order[0][i]) != m->pred.end();
     }
     for (int src = 0; src < 2; src++) {  // STBL_PF_PROB / STBL_PF2_PROB: this layer's guesses' hits
@@ -1486,7 +1761,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (!m->oracle.empty()) m->pred = oracle_set(m, il + 1, n);
         m->pred_cold.assign(m->pred.size(), 0);
         for (size_t i = 0; i < m->pred.size(); i++)
-            m->pred_cold[i] = !m->ec.where.count((uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
+            m->pred_cold[i] = !resident(m, (uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
         m->pred_layer = il + 1;
     }
     if (m->guess_log) {  // STBL_GUESS_LOG
@@ -1496,7 +1771,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         std::vector<uint8_t> cold(2 * E, 0);
         for (int d = 1; d <= 2; d++)
             for (int e = 0; e < E && il + d < c.layers; e++)
-                cold[(d - 1) * E + e] = !m->ec.where.count((uint64_t)(il + d) << 32 | (uint32_t)e);
+                cold[(d - 1) * E + e] = !resident(m, (uint64_t)(il + d) << 32 | (uint32_t)e);
         fwrite(cold.data(), 1, cold.size(), m->guess_log);
         const std::vector<float> z((size_t)n * E, 0.f);
         fwrite(ahead ? rh + RS : z.data(), 4, (size_t)n * E, m->guess_log);
@@ -1550,10 +1825,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             int state = 0;
             if (m->pf_abandon && drop(jb) && (state = 1, jb.state.compare_exchange_strong(state, 6))) {
                 // partly read: its other pieces are skipped; the slot is freed once the pieces being read have landed
-                auto w = m->ec.where.find(it->first);
-                m->ec.lru.erase(w->second.second);
-                m->ec.where.erase(w);
-                if (jb.inflight == 0) m->free_slots.push_back(jb.slot);
+                job_unmap(m, it->first, jb, jb.inflight == 0);
                 m->pf_abandoned++;
                 m->pf_refined += jb.layer != il;
                 trace_ev(m, 'K', jb.layer, jb.e);
@@ -1562,14 +1834,16 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
             state = 0;
             if (drop(jb) && jb.state.compare_exchange_strong(state, 3)) {
-                auto w = m->ec.where.find(it->first);
-                m->free_slots.push_back(w->second.first);
-                m->ec.lru.erase(w->second.second);
-                m->ec.where.erase(w);
+                job_unmap(m, it->first, jb, true);
                 m->pf[3]++;
                 m->pf_refined += jb.layer != il;
                 it = m->pf_jobs.erase(it);
-            } else if (m->pf_demote && jb.layer == il && !routed(jb.e) && (state == 1 || state == 2)) {
+            } else if (jb.nur && jb.layer == il && !routed(jb.e) && state == 2) {  // landed unused: dropped, never copied
+                m->nur_stat[4]++;
+                trace_ev(m, 'd', jb.layer, jb.e);
+                job_unmap(m, it->first, jb, true);
+                it = m->pf_jobs.erase(it);
+            } else if (m->pf_demote && !jb.nur && jb.layer == il && !routed(jb.e) && (state == 1 || state == 2)) {
                 m->ec.lru.splice(m->ec.lru.end(), m->ec.lru, m->ec.where.find(it->first)->second.second);
                 ++it;
             } else if (jb.layer < il && jb.state.load() == 2) {
@@ -1585,6 +1859,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     for (int e : routed_all) {
         auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
         if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+        else if (auto nt = m->nur_where.find((uint64_t)il << 32 | (uint32_t)e); nt != m->nur_where.end()) m->nur[nt->second].tick = m->nur_tick;
     }
     if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((clock - ev_pos0) / ev_half)
         if ((ev_clock(m) - m->ev_pos0) / m->ev_half > 600) {
@@ -1599,7 +1874,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     std::vector<const uint8_t *> ew(U);
     std::vector<char> missing(U);
     std::vector<std::shared_ptr<PfJob>> pending(U);
-    for (int u = 0; u < U; u++) missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u]) != 0;
+    for (int u = 0; u < U; u++) missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u], true) != 0;
     if (!moe_xq_early(m, l)) stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
     const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
     // the experts with missing == want, each taking its (position j, rank i) pairs as columns: gate and up
@@ -1664,18 +1939,27 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
         for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
-            if (m->ec.where.count(key)) {  // STBL_PF2_BG: a background prefetch this guess also takes becomes a prefetch
+            if (resident(m, key)) {  // STBL_PF2_BG: a background prefetch this guess also takes becomes a prefetch
                 if (auto jt = m->pf_jobs.find(key); !bg && jt != m->pf_jobs.end() && jt->second->bg) pf_promote(m, jt->second, false);
                 continue;
             }
             auto jb = std::make_shared<PfJob>();
             jb->layer = layer, jb->e = guess[i], jb->bg = bg;
             jb->urgent = i < m->pf_defer_from;  // STBL_PF_DEFER_FROM: the likeliest land at once
-            const int slot = take_slot(m);
-            jb->slot = slot;
-            expert_pieces(m, layer, jb->e, m->ec.mem + (uint64_t)slot * m->ec.slot_bytes, jb->ps, m->pf_piece ? m->pf_piece : kPiece);
-            m->ec.lru.push_front(key);
-            m->ec.where[key] = {slot, m->ec.lru.begin()};
+            const int ns = m->nur_n && m->nur_pf && nur_fits(m, layer, jb->e) ? nur_take(m) : -1;
+            if (ns >= 0) {  // STBL_NURSERY
+                jb->nur = true, jb->slot = ns;
+                NurSlot &x = nur_assign(m, ns, layer, jb->e, 0);
+                expert_pieces(m, layer, jb->e, x.base, jb->ps, m->pf_piece ? m->pf_piece : kPiece, &x);
+                m->nur_stat[1]++;
+            } else {
+                if (m->nur_n && m->nur_pf) m->nur_stat[6]++;
+                const int slot = take_slot(m);
+                jb->slot = slot;
+                expert_pieces(m, layer, jb->e, m->ec.mem + (uint64_t)slot * m->ec.slot_bytes, jb->ps, m->pf_piece ? m->pf_piece : kPiece);
+                m->ec.lru.push_front(key);
+                m->ec.where[key] = {slot, m->ec.lru.begin()};
+            }
             m->pf_jobs[key] = jb;
             for (int pc = 0; pc < (int)jb->ps.size(); pc++) (bg ? m->pf_bg : m->pf_queue).emplace_back(jb, pc);
             m->pf[0]++;
@@ -1713,6 +1997,17 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     const bool early = m->ur && m->pf_early && !spf;
     bool sp_done = false;
+    if (m->nur_n) CK(cudaEventRecord(m->nur_ev, m->st));  // the GPU is idle once it has passed
+    auto svc = [&] {  // STBL_NURSERY: promotions while the host waits (not while the guess runs)
+        if (m->nur_n) nur_service(m, !spf || sp_done ? m->nur_ev : nullptr);
+    };
+    auto wait_reads = [&](UrWait &w) {
+        while (w.left.load()) {
+            svc();
+            std::this_thread::yield();
+        }
+        if (!w.ok) throw std::runtime_error("expert read failed");
+    };
     auto spec_issue = [&] {  // the guess's B most likely uncached experts of il + 1, ahead of the stale ones
         sp_done = true;
         std::vector<int> g = spec_rank(m, il + 1, n);
@@ -1724,10 +2019,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 int state = 0;
                 if (jb.layer == il + 1 && !jb.spec && std::find(g.begin(), g.end(), jb.e) == g.end() &&
                     jb.state.compare_exchange_strong(state, 3)) {
-                    auto w = m->ec.where.find(it->first);
-                    m->free_slots.push_back(w->second.first);
-                    m->ec.lru.erase(w->second.second);
-                    m->ec.where.erase(w);
+                    job_unmap(m, it->first, jb, true);
                     m->pf[3]++, m->sp_use[4]++;
                     it = m->pf_jobs.erase(it);
                 } else {
@@ -1740,7 +2032,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 jb->second->spec = true;
                 continue;
             }
-            if (m->ec.where.count(key)) continue;
+            if (resident(m, key)) continue;
             issue(il + 1, std::vector<int>{e}, 1);
             m->pf_jobs[key]->spec = true;
             m->sp_pf[2]++;
@@ -1760,6 +2052,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 m->sp_pf[0]++, spec_issue(), trace_ev(m, 'G', il, 1);
                 if (m->spec_wait_auto) m->spec_wait = std::max(0.5f, m->spec_wait - 0.025f);  // on time: a little lower
             } else {
+                svc();
                 std::this_thread::yield();
             }
         }
@@ -1768,13 +2061,17 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         UrWait w;
         uring_submit(m, ps, w);
         prefetch_next();
-        uring_wait(w);
+        wait_reads(w);
+    } else if (m->nur_n) {
+        UrWait w;
+        uring_submit(m, ps, w);
+        wait_reads(w);
     } else {
         read_pieces(m, ps);  // the GPU runs the kernels queued above meanwhile
     }
     for (auto &jb : pending) {
         if (!jb) continue;
-        while (jb->state.load() == 1) std::this_thread::yield();
+        while (jb->state.load() == 1) svc(), std::this_thread::yield();
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
     trace_ev(m, 'X', il, 0);
@@ -2222,7 +2519,7 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
     const Cfg &c = m->c;
     const int E = c.experts, K = c.topk, t = il + 1;
     m->sp_cold.assign(E, 0);
-    for (int e = 0; e < E; e++) m->sp_cold[e] = !m->ec.where.count((uint64_t)t << 32 | (uint32_t)e);
+    for (int e = 0; e < E; e++) m->sp_cold[e] = !resident(m, (uint64_t)t << 32 | (uint32_t)e);
     m->sp_stale.assign((size_t)n * E, 0.f);
     if (m->ahead > 0)
         for (int j = 0; j < n; j++)
@@ -2246,7 +2543,7 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
     if (const int t2 = t + 1; t2 < c.layers) {  // two ahead: uncached set now, its router on this layer's FFN input
         std::vector<char> &cold2 = m->sp2_cold[t2 & 1];
         cold2.assign(E, 0);
-        for (int e = 0; e < E; e++) cold2[e] = !m->ec.where.count((uint64_t)t2 << 32 | (uint32_t)e);
+        for (int e = 0; e < E; e++) cold2[e] = !resident(m, (uint64_t)t2 << 32 | (uint32_t)e);
         router_gemv(m->L[t2], m->sp_router2, m->xn, E, c.dim, n, m->st);
         stbl_sqrt_softplus(m->sp_router2, n * E, m->st);
         CK(cudaMemcpyAsync(m->sp_st2h[t2 & 1], m->sp_router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
@@ -2290,7 +2587,7 @@ std::vector<int> spec_rank(const stbl_model *m, int t, int n) {
     for (int e : interleave_topk(s, m->L[t].bias_h, n, E, std::min(E, kRankMax))) {
         const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
         auto jb = m->pf_jobs.find(key);
-        if (!m->ec.where.count(key) || (jb != m->pf_jobs.end() && jb->second->state.load() < 2)) out.push_back(e);
+        if (!resident(m, key) || (jb != m->pf_jobs.end() && jb->second->state.load() < 2)) out.push_back(e);
     }
     return out;
 }
@@ -2651,7 +2948,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
                 std::vector<double> w(E);
                 for (int e = 0; e < E; e++) sum += w[e] = exp(4.0 * (r[e] + m->L[il].bias_h[e]) - mx);
                 for (int e = 0; e < E; e++)
-                    if (!m->ec.where.count((uint64_t)il << 32 | (uint32_t)e)) exp_cold += std::min(1.0, 6 * w[e] / sum);
+                    if (!resident(m, (uint64_t)il << 32 | (uint32_t)e)) exp_cold += std::min(1.0, 6 * w[e] / sum);
                 m->cost_pred[j] += (float)exp_cold;
             }
         }
@@ -3258,6 +3555,47 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
                 p.bytes / (double)(1 << 30));
     }
+    {  // STBL_NURSERY: pinned slots in chunks of 16 (large pinned blocks can stall on GB10), before the cache takes the rest
+        const char *nv = getenv("STBL_NURSERY"), *ur = getenv("STBL_URING");
+        const int want = nv && nv[0] ? std::max(0, atoi(nv)) : 64;  // default 64 (nurs4 / nurs5); 0: off
+        bool same = m->mx_split && (!ur || !ur[0] || atoi(ur));
+        for (int il = 1; il < c.layers; il++)
+            for (int p = 0; p < 3; p++) same = same && m->L[il].exp_bytes[p] == m->L[0].exp_bytes[p];
+        if (want > 0 && !same && nv && nv[0]) fprintf(stderr, "stbl: STBL_NURSERY needs io_uring, the checkpoint layout and equal experts: off\n");
+        if (want > 0 && same) {
+            const uint64_t *eb = m->L[0].exp_bytes;
+            m->nur_slot_bytes = eb[0] + eb[1] + eb[2] + kAlign;
+            for (int p = 0; p < 3; p++) m->nur_slot_bytes += (eb[p] / 17 + 2 * kAlign - 1) & ~(kAlign - 1);
+            m->nur.resize(want);
+            for (int s0 = 0; s0 < want; s0 += 16) {
+                const int k = std::min(16, want - s0);
+                uint8_t *chunk;
+                CK(cudaMallocHost(&chunk, (size_t)k * m->nur_slot_bytes));
+                m->nur_chunk.emplace_back(chunk, (size_t)k * m->nur_slot_bytes);
+                if ((uintptr_t)chunk % kAlign) throw std::runtime_error("nursery chunk is not page aligned");
+                for (int i = 0; i < k; i++) m->nur[s0 + i].start = chunk + (size_t)i * m->nur_slot_bytes;
+            }
+            for (int s0 = want - 1; s0 >= 0; s0--) m->nur_free.push_back(s0);
+            m->nur_n = want;
+            auto env = [](const char *k, int d) {
+                const char *v = getenv(k);
+                return v && v[0] ? atoi(v) : d;
+            };
+            m->nur_pf = env("STBL_NURSERY_PF", 1) != 0;
+            m->nur_promote = std::max(1, env("STBL_NURSERY_PROMOTE", 1));
+            m->nur_keep = std::max(1, std::min(env("STBL_NURSERY_FREE", std::max(8, want / 8)), want));
+            m->nur_idle = env("STBL_NURSERY_IDLE", 1) != 0;
+            int lo, hi;
+            CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+            CK(cudaStreamCreateWithPriority(&m->nur_st, cudaStreamNonBlocking, lo));
+            CK(cudaEventCreateWithFlags(&m->nur_ev, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&m->nur_cev, cudaEventDisableTiming));
+            if (slots > 0) slots = std::max(c.topk, slots - (int)((uint64_t)want * m->nur_slot_bytes / expert_bytes));
+            fprintf(stderr, "stbl: nursery %d slots (%.1f GiB pinned), promote at %d uses, %d kept free%s%s\n", want,
+                    want * (double)m->nur_slot_bytes / (1 << 30), m->nur_promote, m->nur_keep, m->nur_pf ? "" : ", demand reads only",
+                    m->nur_idle ? "" : ", copies without waiting for an idle GPU");
+        }
+    }
     if (slots <= 0) {
         // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
         // give back
@@ -3757,6 +4095,12 @@ void stbl_close(stbl_model *m) {
     if (m && (m->pf_abandon || m->pf_refine))
         fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted from background %llu\n",
                 (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promoted);
+    if (m && m->nur_n)
+        fprintf(stderr, "stbl: nursery: demand reads %llu, prefetch reads %llu, hits %llu, promoted %llu (%llu at prefills), dropped "
+                "unused %llu, dropped below %d uses %llu, reads to the cache (no free slot) %llu\n", (unsigned long long)m->nur_stat[0],
+                (unsigned long long)m->nur_stat[1], (unsigned long long)m->nur_stat[2], (unsigned long long)m->nur_stat[3],
+                (unsigned long long)m->nur_stat[7], (unsigned long long)m->nur_stat[4], m->nur_promote,
+                (unsigned long long)m->nur_stat[5], (unsigned long long)m->nur_stat[6]);
     if (m && m->pf_defer)
         fprintf(stderr, "stbl: prefetch staging: staged pieces %llu, dropped unused %llu, copied while the GPU waited %llu\n",
                 (unsigned long long)m->pf_staged, (unsigned long long)m->pf_unused, (unsigned long long)m->pf_idle_copied);

@@ -25,8 +25,9 @@ void stbl_gemv_mxfp4_batch(float *const *y, const void *const *w, const float *c
 // column bit for bit as stbl_gemv_mxfp4.
 void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *const *x, float *const *y, int n,
                           int rows, int k, cudaStream_t st);
-// stbl_gemv_mxfp4_cols on the checkpoint's layout: codes w[j] [rows][k / 2] (16-byte aligned; byte i of a block: value 2i
-// low nibble, 2i + 1 high) and E8M0 scales s[j] [rows][k / 32]; bit for bit the same outputs as on their 17-byte blocks.
+// stbl_gemv_mxfp4_cols on the checkpoint's layout: codes w[j] [rows][k / 2] (all 16-byte aligned, or all 8 past it; byte i
+// of a block: value 2i low nibble, 2i + 1 high) and E8M0 scales s[j] [rows][k / 32]; bit for bit the same outputs as on their
+// 17-byte blocks.
 void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, const int *ncol, const float *const *x,
                                 float *const *y, int n, int rows, int k, cudaStream_t st);
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,

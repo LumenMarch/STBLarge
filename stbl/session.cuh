@@ -103,6 +103,7 @@ void state_load(stbl_model *m, const void *src, size_t len) {
 // The cached experts, the most used first (decayed use count; LRU order with STBL_EVICT_TAIL=0).
 std::vector<uint64_t> cache_keys(const stbl_model *m) {
     std::vector<uint64_t> k(m->ec.lru.begin(), m->ec.lru.end());
+    for (const auto &kv : m->nur_where) k.push_back(kv.first);  // STBL_NURSERY: resident there
     if (m->ev_tail > 0) {
         auto f = [&](uint64_t key) { return m->ev_freq[(size_t)(key >> 32) * m->c.experts + (uint32_t)key]; };
         std::stable_sort(k.begin(), k.end(), [&](uint64_t a, uint64_t b) { return f(a) > f(b); });
@@ -123,7 +124,7 @@ int cache_warm(stbl_model *m, const uint64_t *keys, int n) {
         const int il = (int)(key >> 32), e = (int)(uint32_t)key;
         if (il < 0 || il >= layers || e < 0 || e >= (il < m->c.layers ? m->c.experts : kDsExperts)) continue;
         if (il >= m->c.layers && m->ds_exp) continue;  // STBL_DRAFT_RESIDENT
-        if (ec.where.count(key) || m->pf_jobs.count(key)) continue;
+        if (resident(m, key) || m->pf_jobs.count(key)) continue;
         if (std::any_of(got.begin(), got.end(), [&](const auto &g) { return g.first == key; })) continue;
         int s;
         if (!m->free_slots.empty()) s = m->free_slots.back(), m->free_slots.pop_back();

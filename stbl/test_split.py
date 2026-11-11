@@ -1,7 +1,7 @@
 """The expert kernels on the checkpoint's MXFP4 layout (codes [rows][k / 2] + scales [rows][k / 32], as read from the
 safetensors) against the same experts repacked into 17-byte blocks by stbl_mxfp4_pack (the earlier landing): bit for bit,
 for the decode kernels (stbl_gemv_mxfp4_cols_split vs stbl_gemv_mxfp4_cols, 1..16 matrices x 1..8 columns, plus the
-one-column stbl_gemv_mxfp4) and the prefill tree GEMM (stbl_pf_tree fmt 2 vs 1, both row counts per thread), on the real
+one-column stbl_gemv_mxfp4; and with the experts in pinned host memory, codes at an 8-byte offset or aligned) and the prefill tree GEMM (stbl_pf_tree fmt 2 vs 1, both row counts per thread), on the real
 expert shapes (gate / up 2304 x 5120, down 5120 x 2304); then the time per call of both layouts.
 
 usage: test_split.py LIB.so   (uses the GPU: run as an stb task)
@@ -110,6 +110,51 @@ for name, rows, k in SHAPES:
         gb = len(cols2) * rows * k * 17 / 32 / 1e3
         print(f"  time {name} {label} ({len(cols2)} matrices): 17-byte {ta:.1f} us ({gb / ta:.0f} GB/s), "
               f"split {tb:.1f} us ({gb / tb:.0f} GB/s)", flush=True)
+
+# ---- decode with the experts in pinned host memory (STBL_NURSERY: computed where the drive wrote them): codes at an 8-byte
+# offset (the checkpoint's alignment) and 16-byte aligned, bit for bit against device memory; then the time per call
+for name, rows, k in SHAPES:
+    ex = [expert(rows, k) for _ in range(POOL)]
+    nb = rows * k // 32
+    host = {}
+    for o in (8, 0):
+        hb = [torch.empty(nb * 17 + 64, dtype=torch.uint8, pin_memory=True) for _ in range(POOL)]
+        for j in range(POOL): hb[j][o:o + nb * 17].copy_(ex[j][0].cpu())
+        host[o] = hb
+    xs = [[acts(1, k)[0] for _ in range(8)] for _ in range(POOL)]
+    yd = [[torch.empty(rows, device=dev) for _ in range(8)] for _ in range(POOL)]
+    yh = [[torch.empty(rows, device=dev) for _ in range(8)] for _ in range(POOL)]
+
+    def hargs(cols, o, ys):
+        nm = len(cols)
+        base = [host[o][j].data_ptr() + o for j in range(nm)] if o is not None else [ex[j][0].data_ptr() for j in range(nm)]
+        W = (P * nm)(*base)
+        S = (P * nm)(*[b + nb * 16 for b in base])
+        X = (P * (nm * 8))(*[xs[j][c].data_ptr() for j in range(nm) for c in range(8)])
+        Y = (P * (nm * 8))(*[ys[j][c].data_ptr() for j in range(nm) for c in range(8)])
+        return W, S, (I * nm)(*cols), X, Y, I(nm)
+
+    cases = [[c] * n for n in range(1, POOL + 1) for c in range(1, 9)]
+    cases += [[random.randint(1, 8) for _ in range(n)] for n in range(1, POOL + 1) for _ in range(4)]
+    diffs = {8: 0, 0: 0}
+    for cols in cases:
+        lib.stbl_gemv_mxfp4_cols_split(*hargs(cols, None, yd), I(rows), I(k), None)
+        for o in (8, 0):
+            lib.stbl_gemv_mxfp4_cols_split(*hargs(cols, o, yh), I(rows), I(k), None)
+            torch.cuda.synchronize()
+            diffs[o] += check("", [yd[j][c] for j in range(len(cols)) for c in range(cols[j])],
+                              [yh[j][c] for j in range(len(cols)) for c in range(cols[j])])
+    print(f"pinned {name} {rows}x{k}: {len(cases)} launches: codes at +8 {'bit for bit' if diffs[8] == 0 else f'DIFF {diffs[8]}'}, "
+          f"16-byte aligned {'bit for bit' if diffs[0] == 0 else f'DIFF {diffs[0]}'} (against device memory)", flush=True)
+    for label, cols in (("1 col", [1] * 8), ("verify", [3, 1, 2, 5, 1, 1, 2, 4])):
+        cols2 = cols * 2 if name == "gate/up" else cols
+        gb = len(cols2) * rows * k * 17 / 32 / 1e3
+        t = {}
+        for o in (None, 0, 8):
+            A = hargs(cols2, o, yh)
+            t[o] = timed(lambda: lib.stbl_gemv_mxfp4_cols_split(*A, I(rows), I(k), None))
+        print(f"  time pinned {name} {label} ({len(cols2)} matrices): device {t[None]:.1f} us ({gb / t[None]:.0f} GB/s), "
+              f"pinned 16-byte {t[0]:.1f} us ({gb / t[0]:.0f} GB/s), pinned +8 {t[8]:.1f} us ({gb / t[8]:.0f} GB/s)", flush=True)
 
 # ---- prefill: tree GEMM fmt 1 (17-byte) vs fmt 2 (split)
 MB = lib.stbl_pf_mat_bytes()
