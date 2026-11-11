@@ -23,7 +23,7 @@ import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
-# Run modes (--mode): turbo takes all the memory it can for the expert cache (the engine's default headroom: 5 GiB plus
+# Run modes (--mode): turbo takes all the memory it can for the expert cache (the engine's default headroom: 4 GiB plus
 # 4 KiB per position of ctx; assumes the machine runs nothing else big); agent leaves room for other services next to a
 # long-running agent (serve.py's default). Same output either way.
 MODES = {"turbo": {}, "agent": {"STBL_CACHE_HEADROOM_GIB": "15"}}
