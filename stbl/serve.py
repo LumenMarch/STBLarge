@@ -1,0 +1,584 @@
+"""STBLarge persistent server: the model and its expert cache stay loaded across requests.
+
+usage: serve.py [--mode agent|turbo] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
+                [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO]
+
+OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens), greedy only, one request at a
+time (the others wait). Prompts use the checkpoint's own encoding (encoding/encode_messages, chat mode; "thinking_mode":
+"thinking" in the body for thinking mode) and tool calls are parsed from its DSML format; a top-level `tools` list goes on
+the system message (an empty one is added when there is none), as bench_suite.py builds its tool prompts.
+
+Sessions: a request's "conversation_id" (or the X-Conversation-Id header; the response carries the id it used) keeps that
+conversation's engine state. When the next request repeats the previous request's messages, then one assistant message,
+then new messages, only the new part is fed: the text that the encoding puts after that assistant message, with the model's
+own last tokens in the context (as bench_suite.py's multi-turn replay; the assistant text sent back is not re-read). Any other
+request starts over. Idle sessions are saved to host memory (stbl_state_save) and the least recently used are dropped past
+--session-budget-gib. Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
+saved state of exactly that prefix (made the first time it is seen, kept across restarts in --state-dir), so only the rest is
+prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output.
+
+Modes (run.py MODES): agent (default) leaves memory for other services; turbo gives the expert cache all it can. --headroom
+and --cache-max-gib override the cache size. On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the
+cached experts, most used first) to --state-dir; on start it reads them back into free cache slots between requests.
+
+Also: GET /health, GET /v1/models, GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
+feeds token ids as a turn (for tests: the same turn loop as bench_suite.py), POST /v1/stbl/drop {"conversation_id"}.
+Binds 127.0.0.1 only.
+"""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from run import CKPT, MODES, VerifyCost, apply_mode, drafts_to_verify  # noqa: E402
+
+GiB = 1 << 30
+MODEL = os.path.basename(CKPT.rstrip("/"))
+
+
+class Session:
+    def __init__(self, sid):
+        self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
+        self.pending, self.state, self.turns = [], None, 0
+
+
+class Engine:
+    def __init__(self, a):
+        sys.path.insert(0, os.path.join(CKPT, "encoding"))
+        import encoding
+        from transformers import AutoTokenizer
+        self.E, self.tok = encoding, AutoTokenizer.from_pretrained(CKPT)
+        self.eos = self.tok.eos_token_id
+        os.environ.setdefault("STBL_DSPARK", "1")
+        self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
+        lib = self.lib = ctypes.CDLL(a.lib)
+        V, I, P, U64 = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER, ctypes.c_uint64
+        sig = {"stbl_open": ([ctypes.c_char_p, I, I, ctypes.c_char_p, I], V), "stbl_vocab": ([V], I),
+               "stbl_error": ([V], ctypes.c_char_p), "stbl_stats": ([V, P(U64), P(U64)], None),
+               "stbl_step_n": ([V, V, I, V, V], I), "stbl_rollback": ([V, I], I), "stbl_draft": ([V, I, V, V], I),
+               "stbl_draft_lazy": ([V], I), "stbl_draft_auto": ([V, I, V, V, ctypes.c_double, ctypes.c_double, ctypes.c_double], I),
+               "stbl_head_screen_mode": ([V], I), "stbl_prefill": ([V, V, I, V], I), "stbl_reset": ([V], None),
+               "stbl_close": ([V], None), "stbl_state_size": ([V], ctypes.c_size_t),
+               "stbl_state_save": ([V, V, ctypes.c_size_t], ctypes.c_int64), "stbl_state_load": ([V, V, ctypes.c_size_t], I),
+               "stbl_pos": ([V], I), "stbl_cache_keys": ([V, V, I], I), "stbl_cache_warm": ([V, V, I], I),
+               "stbl_cache_free_slots": ([V], I)}
+        for name, (args, res) in sig.items():
+            f = getattr(lib, name)
+            f.argtypes, f.restype = args, res
+        self.ctx, self.state_dir = a.ctx, a.state_dir
+        self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
+        err = ctypes.create_string_buffer(512)
+        t0 = time.time()
+        self.m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
+        if not self.m:
+            sys.exit(f"stbl: {err.value.decode()}")
+        self.load_s = time.time() - t0
+        self.vocab = lib.stbl_vocab(self.m)
+        self.lazy = bool(lib.stbl_draft_lazy(self.m))
+        self.screen = lib.stbl_head_screen_mode(self.m) == 1
+        self.logits = np.empty(self.vocab, np.float32)
+        self.cur = None                 # the Session whose sequence is in the engine
+        self.sessions = OrderedDict()   # id -> Session, least recently used first
+        self.prefixes = OrderedDict()   # key -> saved state of a system prompt prefix
+        self.lock = threading.Lock()
+        self.waiting = 0                # requests waiting for the lock (the cache warm-up yields to them)
+        self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
+                         "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0}
+        self.load_prefixes()
+        log(f"loaded in {self.load_s:.0f}s, ctx {a.ctx}, lib md5 {self.lib_md5[:8]}, {len(self.prefixes)} prefix snapshots from disk")
+
+    # ---- engine calls
+    def check(self, r):
+        if r < 0:
+            raise RuntimeError(f"stbl: {self.lib.stbl_error(self.m).decode()}")
+        return r
+
+    def pos(self):
+        return self.lib.stbl_pos(self.m)
+
+    def save_state(self):
+        t0 = time.time()
+        n = self.lib.stbl_state_size(self.m)
+        buf = np.empty(n, np.uint8)
+        self.check(self.lib.stbl_state_save(self.m, buf.ctypes.data, n))
+        self.counters["state_save_s"] += time.time() - t0
+        self.counters["saves"] += 1
+        return buf
+
+    def load_state(self, buf):
+        t0 = time.time()
+        self.check(self.lib.stbl_state_load(self.m, buf.ctypes.data, buf.nbytes))
+        self.counters["state_load_s"] += time.time() - t0
+        self.counters["loads"] += 1
+
+    def prefill(self, ids):
+        arr = (ctypes.c_int * len(ids))(*ids)
+        return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data))
+
+    def step_n(self, toks):
+        arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
+        buf = None if self.screen else np.empty((len(toks), self.vocab), np.float32)
+        self.check(self.lib.stbl_step_n(self.m, arr, len(toks), None if buf is None else buf.ctypes.data, nx))
+        return list(nx)
+
+    def misses(self):
+        h, mi = ctypes.c_uint64(), ctypes.c_uint64()
+        self.lib.stbl_stats(self.m, ctypes.byref(h), ctypes.byref(mi))
+        return h.value, mi.value
+
+    # ---- sessions
+    def stored_bytes(self):
+        return sum(s.state.nbytes for s in self.sessions.values() if s.state is not None) + sum(p.nbytes for p in self.prefixes.values())
+
+    def trim(self):
+        while len(self.prefixes) > self.max_prefixes:
+            self.prefixes.popitem(last=False)
+        while self.stored_bytes() > self.budget:
+            old = next((s for s in self.sessions.values() if s is not self.cur), None)
+            if old is not None:
+                del self.sessions[old.sid]
+                self.counters["dropped"] += 1
+            elif self.prefixes:
+                self.prefixes.popitem(last=False)
+            else:
+                break
+
+    def switch_to(self, sess):
+        """Makes sess's sequence the engine's (saving the current one first); a session without saved state starts empty."""
+        if self.cur is sess:
+            return
+        if self.cur is not None and self.sessions.get(self.cur.sid) is self.cur:
+            self.cur.state = self.save_state()
+        self.cur = None
+        if sess.state is not None:
+            self.load_state(sess.state)
+            sess.state = None
+        else:
+            self.lib.stbl_reset(self.m)
+        self.cur = sess
+        self.trim()
+
+    def session(self, sid, fresh):
+        """The session to use for sid (a new one with fresh), most recently used."""
+        if fresh or sid not in self.sessions:
+            old = self.sessions.pop(sid, None)
+            if old is self.cur:
+                self.cur = None
+            self.sessions[sid] = Session(sid)
+        self.sessions.move_to_end(sid)
+        return self.sessions[sid]
+
+    def start(self, sess, ids, prefix):
+        """sess (new) becomes the engine's, at a saved prefix state when ids start with the prefix; returns the ids to feed."""
+        self.switch_to(sess)
+        if not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
+            return ids, None
+        key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()).hexdigest()[:32]
+        if key in self.prefixes:
+            self.prefixes.move_to_end(key)
+            self.load_state(self.prefixes[key])
+            self.counters["prefix_hits"] += 1
+            return ids[len(prefix):], "hit"
+        self.prefill(prefix)
+        self.prefixes[key] = self.save_state()
+        self.counters["prefix_new"] += 1
+        self.trim()
+        return ids[len(prefix):], "new"
+
+    # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
+    def turn(self, sess, ids, cap, emit=None):
+        feed = sess.pending + ids
+        if self.pos() + len(feed) + cap + 8 > self.ctx:
+            raise ValueError(f"context full: {self.pos()} + {len(feed)} + {cap} > ctx {self.ctx}")
+        t0 = time.time()
+        out = [self.prefill(feed)]
+        pre_s = time.time() - t0
+        sess.pending = []  # fed; if the decode fails the session is dropped by the caller
+        h0, m0 = self.misses()
+        passes, cost, draft_avg = 0, VerifyCost(), 0.022
+        if emit:
+            emit(out)
+        t0 = time.time()
+        while len(out) < cap and out[-1] != self.eos:
+            d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
+            t1 = time.time()
+            if self.lazy:
+                n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
+                t2 = time.time()
+                draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+            else:
+                self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))
+                t2 = time.time()
+                draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+                n_d = drafts_to_verify(list(conf), cost, draft_avg)
+            g = self.step_n([out[-1]] + list(d)[:n_d])
+            cost.add(n_d + 1, time.time() - t2)
+            k = 0
+            while k < n_d and d[k] == g[k]:
+                k += 1
+            keep = min(next((q + 1 for q in range(k + 1) if g[q] == self.eos), k + 1), cap - len(out))
+            self.check(self.lib.stbl_rollback(self.m, keep))
+            passes += 1
+            out += g[:keep]
+            if emit:
+                emit(out)
+        dec_s = time.time() - t0
+        h1, m1 = self.misses()
+        sess.pending = [out[-1]] + ([] if out[-1] == self.eos else [self.eos])  # as bench_suite.py: a cut turn ends with EOS
+        sess.turns += 1
+        return out, {"prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "gen_tokens": len(out), "decode_s": round(dec_s, 3),
+                     "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None, "passes": passes,
+                     "misses_per_token": round((m1 - m0) / max(len(out) - 1, 1), 2), "eos": out[-1] == self.eos,
+                     "pos": self.pos() + len(sess.pending)}
+
+    # ---- chat
+    def enc(self, msgs, think):
+        return self.E.encode_messages(msgs, thinking_mode=think)
+
+    @staticmethod
+    def with_tools(msgs, tools):
+        if not tools:
+            return msgs, 0
+        if msgs and msgs[0].get("role") == "system":
+            return [{**msgs[0], "tools": tools}] + msgs[1:], 0
+        return [{"role": "system", "content": "", "tools": tools}] + msgs, 1
+
+    def chat(self, req, sid, emit):
+        msgs, tools = req["messages"], req.get("tools") or None
+        think = req.get("thinking_mode") or "chat"
+        cap = int(req.get("max_tokens") or req.get("max_completion_tokens") or 4096)
+        M, off = self.with_tools(msgs, tools)
+        old = self.sessions.get(sid)
+        k = len(old.msgs) if old and old.msgs is not None else -1
+        ids, how = None, None
+        if (k > 0 and old.think == think and old.tools == tools and old.pending and len(msgs) > k + 1
+                and msgs[:k] == old.msgs and msgs[k].get("role") == "assistant"):
+            full, head = self.enc(M, think), self.enc(M[:k + 1 + off], think)
+            if full.startswith(head):
+                sess = self.session(sid, False)
+                self.switch_to(sess)
+                ids, how = self.tok.encode(full[len(head):], add_special_tokens=False), "resumed"
+        if ids is None:
+            sess = self.session(sid, True)
+            full = self.tok.encode(self.enc(M, think))
+            prefix = self.tok.encode(self.enc(M[:1], think)) if M and M[0].get("role") == "system" else None
+            ids, pre = self.start(sess, full, prefix)
+            how = "fresh" + (f", prefix {pre}" if pre else "")
+        self.counters["resumed" if how == "resumed" else "fresh"] += 1
+        out, st = self.turn(sess, ids, cap, emit)
+        sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
+        st["how"] = how
+        return out, st
+
+    def parse(self, out, think):
+        text = self.tok.decode(out)
+        eos = self.E.eos_token
+        try:
+            msg = self.E.parse_message_from_completion_text(text if out[-1] == self.eos else text + eos, think)
+        except Exception:  # noqa: BLE001  (not the DSML format: the raw text)
+            msg = {"role": "assistant", "content": text[:-len(eos)] if text.endswith(eos) else text, "reasoning_content": "", "tool_calls": []}
+        for i, c in enumerate(msg.get("tool_calls") or []):
+            c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", i
+            if not isinstance(c["function"].get("arguments"), str):
+                c["function"]["arguments"] = json.dumps(c["function"]["arguments"], ensure_ascii=False)
+        return msg
+
+    # ---- cache manifest, prefix snapshots on disk
+    def manifest_path(self):
+        return os.path.join(self.state_dir, "cache-manifest.json")
+
+    def save_manifest(self):
+        n = self.lib.stbl_cache_keys(self.m, None, 0)
+        keys = (ctypes.c_uint64 * n)()
+        n = self.lib.stbl_cache_keys(self.m, keys, n)
+        write_json(self.manifest_path(), {"model": MODEL, "time": time.time(), "keys": list(keys[:n])})
+        return n
+
+    def save_prefixes(self):
+        d = os.path.join(self.state_dir, "prefixes", self.lib_md5[:12])  # a state belongs to its engine build
+        os.makedirs(d, exist_ok=True)
+        for key, buf in self.prefixes.items():
+            p = os.path.join(d, f"{key}.bin")
+            if not os.path.exists(p):
+                buf.tofile(p + ".part")
+                os.replace(p + ".part", p)
+
+    def load_prefixes(self):
+        d = os.path.join(self.state_dir, "prefixes", self.lib_md5[:12])
+        if not os.path.isdir(d):
+            return
+        for f in sorted(os.listdir(d), key=lambda f: os.path.getmtime(os.path.join(d, f))):
+            if f.endswith(".bin") and len(self.prefixes) < self.max_prefixes:
+                buf = np.fromfile(os.path.join(d, f), np.uint8)
+                try:  # longer than ctx: the load refuses
+                    self.load_state(buf)
+                    self.prefixes[f[:-4]] = buf
+                except RuntimeError:
+                    pass
+        self.lib.stbl_reset(self.m)
+
+    def warm(self, stop):
+        """Reads the manifest's experts into free cache slots, 32 at a time, yielding to requests."""
+        try:
+            keys = json.load(open(self.manifest_path()))["keys"]
+        except (OSError, ValueError, KeyError):
+            return
+        t0, done, i = time.time(), 0, 0
+        while i < len(keys) and not stop.is_set():
+            if self.waiting:
+                time.sleep(0.05)
+                continue
+            with self.lock:
+                if self.lib.stbl_cache_free_slots(self.m) <= 0:
+                    break
+                chunk = keys[i:i + 32]
+                n = self.lib.stbl_cache_warm(self.m, (ctypes.c_uint64 * len(chunk))(*chunk), len(chunk))
+            if n < 0:
+                log(f"warm: {self.lib.stbl_error(self.m).decode()}")
+                break
+            done, i = done + n, i + 32
+        self.counters["warmed"] = done
+        log(f"warm: read {done} experts of the manifest's {len(keys)} in {time.time() - t0:.1f}s")
+
+    def stats(self):
+        h, mi = self.misses()
+        return {"model": MODEL, "ctx": self.ctx, "load_s": round(self.load_s, 1), "pos": self.pos(), "current": self.cur.sid if self.cur else None,
+                "sessions": len(self.sessions), "prefixes": len(self.prefixes), "stored_mib": round(self.stored_bytes() / 2**20, 1),
+                "budget_mib": round(self.budget / 2**20), "expert_hits": h, "expert_misses": mi,
+                "free_cache_slots": self.lib.stbl_cache_free_slots(self.m), "rss_gib": round(rss() / GiB, 2),
+                **{k: round(v, 3) if isinstance(v, float) else v for k, v in self.counters.items()}}
+
+
+def rss():
+    for line in open("/proc/self/status"):
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    return 0
+
+
+def write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".part", "w") as f:
+        json.dump(obj, f)
+    os.replace(path + ".part", path)
+
+
+def log(msg):
+    print(f"serve: {time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+
+
+class Streamer:
+    """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the DSML tool calls
+    block, a special token or an unfinished character."""
+
+    def __init__(self, eng, think):
+        self.eng, self.think, self.sent = eng, think, {"reasoning_content": 0, "content": 0}
+        E = eng.E
+        self.calls = f"\n\n<{E.dsml_token}{E.tool_calls_block_name}"
+        self.stops = [self.calls, E.eos_token]
+
+    @staticmethod
+    def hold(text, stops):
+        cut = min([text.find(s) for s in stops if s in text] or [len(text)])
+        text = text[:cut]
+        for s in stops:
+            for n in range(min(len(s) - 1, len(text)), 0, -1):
+                if text.endswith(s[:n]):
+                    return text[:-n]
+        return text.rstrip("�")
+
+    def deltas(self, out):
+        text = self.eng.tok.decode(out)
+        parts = {"content": text}
+        if self.think == "thinking":
+            end = self.eng.E.thinking_end_token
+            r, sep, c = text.partition(end)
+            parts = {"reasoning_content": self.hold(r, [end]) if not sep else r, "content": c if sep else ""}
+        res = []
+        for k, v in parts.items():
+            v = self.hold(v, self.stops)
+            if len(v) > self.sent[k]:
+                res.append((k, v[self.sent[k]:]))
+                self.sent[k] = len(v)
+        return res
+
+
+class Handler(BaseHTTPRequestHandler):
+    eng: Engine = None
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.reply(200, {"ok": True})
+        if self.path == "/v1/models":
+            return self.reply(200, {"object": "list", "data": [{"id": MODEL, "object": "model", "owned_by": "stblarge"}]})
+        if self.path == "/v1/stbl/stats":
+            with self.eng.lock:
+                return self.reply(200, self.eng.stats())
+        self.reply(404, {"error": {"message": "not found"}})
+
+    def do_POST(self):
+        try:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        except ValueError:
+            return self.reply(400, {"error": {"message": "bad JSON"}})
+        eng = self.eng
+        sid = str(req.get("conversation_id") or self.headers.get("X-Conversation-Id") or f"conv-{uuid.uuid4().hex[:16]}")
+        if self.path not in ("/v1/chat/completions", "/v1/stbl/turn", "/v1/stbl/drop"):
+            return self.reply(404, {"error": {"message": "not found"}})
+        if self.path == "/v1/chat/completions" and not isinstance(req.get("messages"), list):
+            return self.reply(400, {"error": {"message": "messages required"}})
+        stream = bool(req.get("stream")) and self.path == "/v1/chat/completions"
+        eng.waiting += 1
+        with eng.lock:
+            eng.waiting -= 1
+            eng.counters["requests"] += 1
+            try:
+                if self.path == "/v1/stbl/drop":
+                    s = eng.sessions.pop(sid, None)
+                    if s is eng.cur:
+                        eng.cur = None
+                    return self.reply(200, {"dropped": s is not None})
+                if self.path == "/v1/stbl/turn":
+                    sess = eng.session(sid, bool(req.get("new")))
+                    eng.switch_to(sess)
+                    out, st = eng.turn(sess, [int(x) for x in req["ids"]], int(req.get("max_tokens") or 512))
+                    log(f"{sid} turn {sess.turns}: {json.dumps(st)}")
+                    return self.reply(200, {"conversation_id": sid, "ids": out, "stats": st})
+                return self.chat(req, sid, stream)
+            except Exception as e:  # noqa: BLE001
+                s = eng.sessions.pop(sid, None)  # its engine state may be half way: start it over next time
+                if s is eng.cur:
+                    eng.cur = None
+                log(f"{sid} error: {e!r}")
+                try:
+                    if stream and self.headers_sent:
+                        self.wfile.write(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n".encode())
+                    else:
+                        self.reply(400 if isinstance(e, ValueError) else 500, {"error": {"message": str(e)}})
+                except OSError:
+                    pass
+
+    headers_sent = False
+
+    def sse(self, obj):
+        if self.dead:
+            return
+        try:
+            self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()
+        except OSError:  # the client left: the turn still finishes so the session stays consistent
+            self.dead = True
+
+    def chat(self, req, sid, stream):
+        eng, think = self.eng, req.get("thinking_mode") or "chat"
+        cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
+        base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL, "conversation_id": sid}
+        emit = None
+        if stream:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.headers_sent, self.dead = True, False
+            self.sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
+            sm = Streamer(eng, think)
+
+            def emit(out):
+                for k, v in sm.deltas(out):
+                    self.sse({**base, "choices": [{"index": 0, "delta": {k: v}, "finish_reason": None}]})
+        out, st = eng.chat(req, sid, emit)
+        msg = eng.parse(out, think)
+        finish = "tool_calls" if msg.get("tool_calls") else ("stop" if st["eos"] else "length")
+        usage = {"prompt_tokens": st["prefill_tokens"], "completion_tokens": len(out), "total_tokens": st["prefill_tokens"] + len(out)}
+        log(f"{sid} {st['how']}: {json.dumps(st)}")
+        extra = {"stbl": {**st, **({"ids": out} if req.get("stbl_ids") else {})}}
+        if not stream:
+            m = {"role": "assistant", "content": msg.get("content") or (None if msg.get("tool_calls") else "")}
+            if msg.get("reasoning_content"):
+                m["reasoning_content"] = msg["reasoning_content"]
+            if msg.get("tool_calls"):
+                m["tool_calls"] = msg["tool_calls"]
+            return self.reply(200, {"id": cid, "object": "chat.completion", "created": created, "model": MODEL, "conversation_id": sid,
+                                    "choices": [{"index": 0, "message": m, "finish_reason": finish}], "usage": usage, **extra})
+        for k, v in sm.deltas(out + ([] if out[-1] == eng.eos else [eng.eos])):  # what was held back, now final
+            self.sse({**base, "choices": [{"index": 0, "delta": {k: v}, "finish_reason": None}]})
+        if msg.get("tool_calls"):
+            self.sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": msg["tool_calls"]}, "finish_reason": None}]})
+        self.sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage, **extra})
+        if not self.dead:
+            try:
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=list(MODES), default="agent")
+    ap.add_argument("--port", type=int, default=8008)
+    ap.add_argument("--ctx", type=int, default=65536)
+    ap.add_argument("--headroom", type=float, help="GiB of memory left free when sizing the expert cache (overrides the mode)")
+    ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")
+    ap.add_argument("--session-budget-gib", type=float, default=2.0, help="host memory for saved sessions and prefix snapshots")
+    ap.add_argument("--max-prefixes", type=int, default=8)
+    ap.add_argument("--prefix-min", type=int, default=64, help="shortest system prompt prefix (tokens) worth a snapshot")
+    ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
+    ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
+    ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+    a = ap.parse_args()
+    if a.headroom is not None:
+        os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
+    if a.cache_max_gib is not None:
+        os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
+    apply_mode(a.mode)
+    os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
+    eng = Handler.eng = Engine(a)
+    httpd = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    httpd.daemon_threads = True
+    stop = threading.Event()
+
+    def on_signal(signum, frame):
+        if not stop.is_set():
+            stop.set()
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    if not a.no_warm:
+        threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
+    log(f"listening on 127.0.0.1:{a.port}, mode {a.mode}")
+    httpd.serve_forever()
+    with eng.lock:  # the request in progress finishes first
+        n = eng.save_manifest()
+        eng.save_prefixes()
+        log(f"exit: cache manifest {n} experts, {len(eng.prefixes)} prefix snapshots in {a.state_dir}")
+        eng.lib.stbl_close(eng.m)
+        os._exit(0)  # still holding the lock: no waiting request reaches the closed engine
+
+
+if __name__ == "__main__":
+    main()

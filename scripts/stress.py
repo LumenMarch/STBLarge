@@ -7,7 +7,7 @@
 用法：
   stress.py fetch [--bench DIR]                    下载古登堡《傲慢与偏见》（只这一本）
   stress.py build [--bench DIR]                    编码成 token id：DIR/stress/inputs/<名字>.json
-  stress.py run OUT NAME [--bench DIR] [--lib SO]  跑一个测试：OUT/NAME.{log,json,pt,turns.jsonl,events.jsonl,samples.csv}
+  stress.py run OUT NAME [--bench DIR] [--lib SO] [--ctx N]  跑一个测试（--ctx：按更大的上下文打开）：OUT/NAME.{log,json,pt,turns.jsonl,events.jsonl,samples.csv}
   stress.py probe OUT [--lib SO]                   按几个 ctx 打开引擎再关掉，记录各项分配（不预填）
   stress.py report OUT [--bench DIR]               汇总：OUT/summary.txt
 
@@ -154,7 +154,7 @@ def open_lib(lib_path):
     return lib
 
 
-def worker(out_path, name, bench, lib_path):
+def worker(out_path, name, bench, lib_path, ctx=0):
     """bench_suite.run 的解码循环，加：阶段事件、每次验证的时间戳与累计缺失（算每 1k token 窗口）、每轮结果即时落盘。"""
     import torch
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]
@@ -164,7 +164,7 @@ def worker(out_path, name, bench, lib_path):
     eos = tok.eos_token_id
     spec = json.load(open(f"{bench}/stress/inputs/{name}.json"))
     turns, cap = [t["ids"] for t in spec["turns"]], spec["tokens"]
-    ctx = -(-(sum(map(len, turns)) + len(turns) * (cap + 2) + 64) // 256) * 256
+    ctx = ctx or -(-(sum(map(len, turns)) + len(turns) * (cap + 2) + 64) // 256) * 256  # --ctx: a larger context
     os.environ.setdefault("STBL_DSPARK", "1")
     evf = open(f"{out_path}/{name}.events.jsonl", "w")
     tf = open(f"{out_path}/{name}.turns.jsonl", "w")
@@ -390,9 +390,9 @@ def supervise(cmd, log_path, samples_path, timeout):
     return rc
 
 
-def run(out, name, bench, lib, timeout=4 * 3600):
+def run(out, name, bench, lib, timeout=4 * 3600, ctx=0):
     os.makedirs(out, exist_ok=True)
-    cmd = [sys.executable, os.path.abspath(__file__), "_worker", out, name, "--bench", bench, "--lib", lib]
+    cmd = [sys.executable, os.path.abspath(__file__), "_worker", out, name, "--bench", bench, "--lib", lib] + (["--ctx", str(ctx)] if ctx else [])
     rc = supervise(cmd, f"{out}/{name}.log", f"{out}/{name}.samples.csv", timeout)
     open(f"{out}/{name}.exit", "w").write(f"{rc}\n")
     return rc
@@ -596,19 +596,20 @@ def main():
     ap.add_argument("args", nargs="*")
     ap.add_argument("--bench", default=bs.BENCH)
     ap.add_argument("--lib", default=os.path.join(APP, "stbl", "libstbl.so"))
+    ap.add_argument("--ctx", type=int, default=0, help="run: open the engine with this context instead of the test's own")
     a = ap.parse_args()
     if a.cmd == "fetch":
         fetch(a.bench)
     elif a.cmd == "build":
         build(a.bench)
     elif a.cmd == "run":
-        sys.exit(run(a.args[0], a.args[1], a.bench, a.lib))
+        sys.exit(run(a.args[0], a.args[1], a.bench, a.lib, ctx=a.ctx))
     elif a.cmd == "probe":
         probe(a.args[0], a.lib)
     elif a.cmd == "report":
         report(a.args[0], a.bench)
     elif a.cmd == "_worker":
-        worker(a.args[0], a.args[1], a.bench, a.lib)
+        worker(a.args[0], a.args[1], a.bench, a.lib, a.ctx)
     else:
         probe_worker(a.args[0], int(a.args[1]), a.lib)
 

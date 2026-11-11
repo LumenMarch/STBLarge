@@ -213,6 +213,7 @@ struct Layer {
 };
 
 constexpr int kMaxPos = 8;  // positions per forward
+constexpr double kTurboBaseGiB = 5.0, kHostPerPos = 4096;  // the default expert cache headroom (see load; serve4 / serve5)
 constexpr int kScreenCap = 4096;  // STBL_HEAD_SCREEN: candidate rows per position before the full head
 
 enum TimeCat { T_HC, T_ENGRAM, T_ATTN, T_ROUTER, T_READ, T_EXPERT, T_SHARED, T_HEAD, T_ATTN_POS, T_N };
@@ -367,8 +368,11 @@ struct stbl_model {
     // come from next_slot (never used), free_slots (cancelled prefetches) or the LRU end
     int prefetch = 0, prefetch2 = 0, next_slot = 0, pf_verify = 0, pf_demote = 0;
     float pf_thresh = 0.f;
-    // STBL_EVICT_TAIL (default 1024): evict the lowest decayed use count among this many least recently used (0: LRU)
-    int ev_tail = 0, ev_pos0 = 0;
+    // STBL_EVICT_TAIL (default 1024): evict the lowest decayed use count among this many least recently used (0: LRU).
+    // The decay clock is ev_clock() = pos + ev_off: the position within one sequence, and it carries on across
+    // stbl_reset / stbl_state_load (ev_off grows by the positions left behind), so it never runs backwards between sequences
+    int ev_tail = 0;
+    int64_t ev_pos0 = 0, ev_off = 0;
     double ev_half = 128;
     std::vector<double> ev_freq;
     float *router3 = nullptr;
@@ -540,6 +544,9 @@ struct stbl_model {
     PfState *lwp = nullptr;  // layer-wise prefill, unless STBL_PREFILL_LAYERWISE=0 (prefill.cuh)
     bool mx_split = true;    // experts in the checkpoint's layout (STBL_MX_PACK=1: false, 17-byte blocks)
 };
+
+// The eviction decay clock (see ev_off).
+inline int64_t ev_clock(const stbl_model *m) { return m->pos + m->ev_off; }
 
 namespace {
 
@@ -1618,13 +1625,13 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
         if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
     }
-    if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((pos - ev_pos0) / ev_half)
-        if ((m->pos - m->ev_pos0) / m->ev_half > 600) {
-            const double f = exp(-(m->pos - m->ev_pos0) / m->ev_half);
+    if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((clock - ev_pos0) / ev_half)
+        if ((ev_clock(m) - m->ev_pos0) / m->ev_half > 600) {
+            const double f = exp(-(ev_clock(m) - m->ev_pos0) / m->ev_half);
             for (double &v : m->ev_freq) v *= f;
-            m->ev_pos0 = m->pos;
+            m->ev_pos0 = ev_clock(m);
         }
-        for (int e : routed_all) m->ev_freq[(size_t)il * E + e] += exp((m->pos - m->ev_pos0) / m->ev_half);
+        for (int e : routed_all) m->ev_freq[(size_t)il * E + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
     }
     std::vector<Piece> ps;
     const int U = (int)routed_all.size();
@@ -2481,7 +2488,7 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
             if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
-            if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((m->pos - m->ev_pos0) / m->ev_half);
+            if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
         }
         std::vector<Piece> ps;
         std::vector<std::shared_ptr<PfJob>> pending(us.size());
@@ -3298,8 +3305,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 p.bytes / (double)(1 << 30));
     }
     if (slots <= 0) {
-        // MemAvailable less 5 GiB of headroom (STBL_CACHE_HEADROOM_GIB); on GB10 cudaMemGetInfo counts only MemFree, which leaves
-        // out the page cache Linux can give back
+        // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
+        // give back
         uint64_t avail_kb = 0;
         if (FILE *mi = fopen("/proc/meminfo", "r")) {
             char line[128];
@@ -3307,14 +3314,30 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 if (sscanf(line, "MemAvailable: %lu kB", &avail_kb) == 1) break;
             fclose(mi);
         }
-        const char *hr = getenv("STBL_CACHE_HEADROOM_GIB");  // default 5
-        const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)((hr && hr[0] ? atof(hr) : 5.0) * (1LL << 30));
+        // Headroom left to the rest of the process and the system: STBL_CACHE_HEADROOM_GIB, or by default (turbo: the machine
+        // is ours) kTurboBaseGiB plus the host memory that grows with the sequence (Engram history, the caller's token lists:
+        // kHostPerPos bytes per position of ctx); the KV buffers of ctx are allocated above, so MemAvailable already lacks them.
+        // STBL_CACHE_RESERVE_GIB more for host buffers the caller will fill later (serve.py: its saved sessions).
+        const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB");
+        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0);
+        const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
+        if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && mx[0] && atof(mx) > 0)  // a fixed upper bound
+            slots = (int)std::min<int64_t>(slots, (int64_t)(atof(mx) * (1LL << 30)) / (int64_t)expert_bytes);
         if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
         fprintf(stderr, "stbl: expert cache %d slots (%.1f GiB)\n", slots, slots * (double)expert_bytes / (1 << 30));
     }
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;
+    // The load read the resident weights through the shards' mappings (about 10 GiB of mapped page cache, which reclaim can only
+    // take by unmapping). Dropped here (STBL_LOAD_DROPCACHE=0: kept): unmapped from the process, then out of the page cache, so the
+    // cache allocation right below finds free memory instead of making the kernel reclaim in a hurry, which swaps out anonymous
+    // pages (0.6 - 0.9 GiB per load, serve3 / serve4). Anything read from the mappings or files later faults in again.
+    if (const char *dc = getenv("STBL_LOAD_DROPCACHE"); !dc || !dc[0] || atoi(dc))
+        for (size_t i = 0; i < f.fd.size(); i++) {
+            if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
+            posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
+        }
     CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
     if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
     const char *rt = getenv("STBL_READ_THREADS");
@@ -3598,6 +3621,7 @@ int stbl_rollback(stbl_model *m, int keep) {
 }
 
 void stbl_reset(stbl_model *m) {
+    m->ev_off += m->pos;  // the eviction clock carries on
     m->pos = 0;
     m->history.clear();
     m->batch_n = 0;
@@ -3822,3 +3846,5 @@ void stbl_close(stbl_model *m) {
 }
 
 }  // extern "C"
+
+#include "session.cuh"

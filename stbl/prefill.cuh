@@ -217,7 +217,7 @@ void pf_borrow(stbl_model *m, PfState &p, int N) {
         const uint64_t key = kv.first;
         key_of[kv.second.first] = key;
         cost[kv.second.first] = 1 + (m->ev_tail > 0 ? m->ev_freq[(size_t)(key >> 32) * m->c.experts + (uint32_t)key] /
-                                                      exp((m->pos - m->ev_pos0) / m->ev_half) : 0.0);
+                                                      exp((ev_clock(m) - m->ev_pos0) / m->ev_half) : 0.0);
     }
     double run = 0, best = INFINITY;
     int a = -1, barred = 0;  // barred: slots of the window that cannot be taken
@@ -574,15 +574,16 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // STBL_PF_RETAIN: decayed use counts in ev_freq's units (each use weighted exp((pos - ev_pos0) / ev_half)), by expert of
     // the previous / this layer; the cold cached experts (below one use at the pass's first position), coldest first; the
     // slots left to share out; per routed (layer, expert) its last position, for the LRU order at the end
-    if (m->ev_tail > 0 && (P0 + n - m->ev_pos0) / m->ev_half > 600) {  // as moe() rebases
-        const double f = exp(-(P0 - m->ev_pos0) / m->ev_half);
+    const int64_t C0 = P0 + m->ev_off;  // the eviction clock at P0
+    if (m->ev_tail > 0 && (C0 + n - m->ev_pos0) / m->ev_half > 600) {  // as moe() rebases
+        const double f = exp(-(C0 - m->ev_pos0) / m->ev_half);
         for (double &v : m->ev_freq) v *= f;
-        m->ev_pos0 = P0;
+        m->ev_pos0 = C0;
     }
     std::vector<double> use_prev(E, 0.0), use_cur(E, 0.0);
     std::vector<std::pair<double, uint64_t>> cold;
     size_t cold_next = 0;
-    const double thr = exp((P0 - m->ev_pos0) / m->ev_half);
+    const double thr = exp((C0 - m->ev_pos0) / m->ev_half);
     if (p.retain && m->ev_tail > 0) {
         for (auto &kv : m->ec.where) {
             const double f = m->ev_freq[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first];
@@ -624,7 +625,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         m->ec.lru.push_front(key);
         m->ec.where[key] = {it->second.first, m->ec.lru.begin()};
         if (m->ev_tail > 0)
-            m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] += p.retain ? use : exp((m->pos + n - m->ev_pos0) / m->ev_half);
+            m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] += p.retain ? use : exp((ev_clock(m) + n - m->ev_pos0) / m->ev_half);
         pooled.erase(it);
         pool_free.push_back(s);
     };
@@ -823,7 +824,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 for (size_t t = 0, f = ~(size_t)0; t < by[e].size(); t++)
                     if ((size_t)by[e][t].first / kMaxPos != f) {
                         f = by[e][t].first / kMaxPos;
-                        use_cur[e] += exp((P0 + (double)f * kMaxPos - m->ev_pos0) / m->ev_half);
+                        use_cur[e] += exp((C0 + (double)f * kMaxPos - m->ev_pos0) / m->ev_half);
                     }
                 if (p.retain && !by[e].empty()) last_use.push_back({by[e].back().first, (uint64_t)il << 32 | (uint32_t)e});
             }
