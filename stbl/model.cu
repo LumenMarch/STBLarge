@@ -131,6 +131,10 @@
 // STBL_ATTN_BATCH=1 (default; 0: position by position) runs the sparse attention of all of a forward's positions in one
 // launch each (scores, outputs) and then writes their window KV slots in one more, at the start of the second stretch
 // (so inside its CUDA graph); the per-position loop keeps only the compressor and indexer work of the layers that have it.
+// STBL_IDX_BATCH=1 (default; 0: position by position; needs STBL_ATTN_BATCH): an index source layer's loop builds every
+// position's compressor rows and index keys, then the indexer scores, candidate blocks and top-k of all positions run on
+// the device in one launch each (the layer-wise prefill's kernels), each query over its own (pos + 1) / ratio keys, so
+// past cand_blocks * cand_block positions no forward waits for the host.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -403,6 +407,13 @@ struct stbl_model {
     // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
     bool graphs = true, graph_now = false, capturing = false;
     bool attn_batch = true;  // STBL_ATTN_BATCH
+    // STBL_IDX_BATCH: scores [kMaxPos][ctx + 8]; key / candidate counts per index source layer [layers][2][kMaxPos]
+    // (pinned, and on the device); candidate blocks kept per query [kMaxPos][ib_ldk] and stbl_pf_cand's scratch
+    bool idx_batch = true;
+    float *ib_score = nullptr, *ib_bs = nullptr;
+    int *ib_nh = nullptr, *ib_nd = nullptr, *ib_nb = nullptr, *ib_cpicks = nullptr;
+    uint8_t *ib_keep = nullptr;
+    size_t ib_ldk = 0;
     // STBL_FUSE bits (default 3, =0 the plain kernels): 1 the attention side's small kernels fused (hc_pre + norm + quantization, q / kv norms with their
     // quantization and RoPE, the output RoPE + quantization), 2 the FFN side's (the routed experts' input quantized by the
     // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward (not with
@@ -2160,6 +2171,41 @@ void index_pick(stbl_model *m, int il, int j, int comp_len) {
     CK(cudaStreamSynchronize(m->st));
 }
 
+// STBL_IDX_BATCH: index_pick for positions 0 .. n - 1 of the forward at index source layer il (its keys and every
+// position's idx_q / idx_w in place), as pf_index does it: position j's query reads its (pos + 1) / ratio keys, past
+// cand_blocks * cand_block positions with the candidate blocks (chosen at the candidate layer, applied after it).
+// The counts' pinned row is the layer's own; a forward ends with a sync before the next one rewrites it.
+void index_batch(stbl_model *m, int il, int n) {
+    const Cfg &c = m->c;
+    const Layer &owner = m->L[owner_of(c, il)];
+    const int ratio = c.ratio[il];
+    int *nh = m->ib_nh + (size_t)il * 2 * kMaxPos, *mh = nh + kMaxPos;
+    int *nd = m->ib_nd + (size_t)il * 2 * kMaxPos, *md = nd + kMaxPos;
+    int maxn = 0, maxm = 0;
+    for (int j = 0; j < n; j++) {
+        const int64_t pos = m->pos + j;
+        nh[j] = (int)((pos + 1) / ratio);
+        m->npick[j] = std::min(c.index_topk, nh[j]);
+        maxn = std::max(maxn, nh[j]);
+        const bool cand = c.cand_layer >= 0 && il >= c.cand_layer && pos + 1 > (int64_t)c.cand_blocks * c.cand_block;
+        mh[j] = cand ? nh[j] : 0;
+        maxm = std::max(maxm, mh[j]);
+    }
+    CK(cudaMemcpyAsync(nd, nh, 2 * kMaxPos * sizeof(int), cudaMemcpyHostToDevice, m->st));
+    const size_t lds = (size_t)m->ctx + 8;
+    if (maxn > c.index_topk)
+        stbl_pf_index_score(m->ib_score, lds, m->idx_q, owner.idx_k, m->idx_w, nd, maxn, c.ih, n, m->st);
+    if (maxm > 0) {
+        if (!m->ib_keep) throw std::runtime_error("no candidate buffers");
+        if (il == c.cand_layer)
+            stbl_pf_cand(m->ib_keep, m->ib_ldk, m->ib_bs, m->ib_ldk, m->ib_nb, m->ib_cpicks, m->ib_score, lds, md, maxm, n,
+                         c.cand_block, c.cand_blocks, m->st);
+        else
+            stbl_pf_cand_mask(m->ib_score, lds, m->ib_keep, m->ib_ldk, md, maxm, n, c.cand_block, m->st);
+    }
+    stbl_pf_index_topk(m->picks, c.index_topk, m->ib_score, lds, nd, n, c.index_topk, c.window, m->st);
+}
+
 // low = wo_a o, grouped (block-diagonal over the o_groups); the exact FP8 copy when there is one.
 void wo_a_gemv(stbl_model *m, const Layer &l, int n) {
     const Cfg &c = m->c;
@@ -2239,6 +2285,8 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
         return;
     }
     const float *comp_kv = ratio ? m->L[owner_of(c, il)].comp_kv : nullptr;
+    // STBL_IDX_BATCH: the keys of all positions first (a query reads none of the later ones), then index_batch
+    const bool ib = ratio && l.index_source && m->idx_batch && m->attn_batch;
     mark(m, T_ATTN_POS);
     for (int j = 0; j < n; j++) {
         const int pos = m->pos + j;
@@ -2282,7 +2330,8 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                     stbl_rope(key, lat_cs, 1, c.idim, c.rope, 0, m->st);
                     stbl_act_quant_fp4(key, c.idim, 32, 0, m->st);
                 }
-                if (comp_len == 0) m->npick[j] = 0;
+                if (ib) m->npick[j] = std::min(c.index_topk, comp_len);  // the picks after the loop
+                else if (comp_len == 0) m->npick[j] = 0;
                 else index_pick(m, il, j, comp_len);
             }
             if (have_latent) {
@@ -2301,6 +2350,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                          aidx, nwin + npick, l.sinks, c.heads, c.head_dim, (float)(1.0 / sqrt((double)c.head_dim)),
                          m->st);
     }
+    if (ib) index_batch(m, il, n);
 }
 
 // With the embedding table on SSD, reads the rows of tokens[0..n) into embed[0..n), so that token j is row j there
@@ -3252,10 +3302,11 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
-    // Early fronts (not with timing, dumps or the host candidate path, which sync the stream): layer il + 1's
-    // front half is queued on s2 before layer il's back half, so its launches overlap the host's waits for
-    // routing and reads; the flag keeps the GPU order of the plain sequence.
-    const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !(c.cand_layer >= 0 && m->pos + n > (int64_t)c.cand_blocks * c.cand_block);
+    // Early fronts (not with timing, dumps or the host candidate path, which sync the stream; STBL_IDX_BATCH has none):
+    // layer il + 1's front half is queued on s2 before layer il's back half, so its launches overlap the host's waits
+    // for routing and reads; the flag keeps the GPU order of the plain sequence.
+    const bool host_cand = !(m->idx_batch && m->attn_batch) && c.cand_layer >= 0 && m->pos + n > (int64_t)c.cand_blocks * c.cand_block;
+    const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !host_cand;
     cudaStream_t main = m->st, front = early ? m->s2 : m->st;
     m->graph_now = m->graphs && !early && !m->timing && !m->dump_attn;
     m->fuse_xq = (m->fuse & 2) && !early && c.dim % 256 == 0;
@@ -3752,6 +3803,20 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->logits = dalloc(NP * c.vocab);
     CK(cudaMalloc(&m->attn_idx, NP * (c.window + c.index_topk + 8) * sizeof(int)));
     CK(cudaMalloc(&m->picks, NP * c.index_topk * sizeof(int)));
+    if (const char *v = getenv("STBL_IDX_BATCH"); v && v[0]) m->idx_batch = atoi(v) != 0;
+    if (c.idim != 128) m->idx_batch = false;  // stbl_pf_index_score's width
+    if (m->idx_batch && m->attn_batch) {
+        m->ib_score = dalloc(NP * ((size_t)m->ctx + 8));
+        CK(cudaMalloc(&m->ib_nd, (size_t)c.layers * 2 * NP * sizeof(int)));
+        CK(cudaMallocHost(&m->ib_nh, (size_t)c.layers * 2 * NP * sizeof(int)));
+        if (c.cand_layer >= 0 && m->ctx > (int64_t)c.cand_blocks * c.cand_block) {
+            m->ib_ldk = (size_t)m->ctx / c.cand_block + 8;
+            CK(cudaMalloc(&m->ib_keep, NP * m->ib_ldk));
+            m->ib_bs = dalloc(NP * m->ib_ldk);
+            CK(cudaMalloc(&m->ib_nb, NP * sizeof(int)));
+            CK(cudaMalloc(&m->ib_cpicks, NP * c.cand_blocks * sizeof(int)));
+        }
+    }
     CK(cudaDeviceSynchronize());  // the uploads and memsets above ran on the legacy stream, which m->st does not wait for
     const char *timing = getenv("STBL_TIMING");
     m->timing = timing && timing[0] ? atoi(timing) : 0;
