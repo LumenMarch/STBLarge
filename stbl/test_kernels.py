@@ -106,7 +106,7 @@ def test_gemv_mxfp4():
     w.scale = scales.view(torch.float8_e8m0fnu)
     x = bf((1, k))
     want = M.linear(x, w)
-    # GGUF MXFP4 blocks: scale byte, then values 0..15 low nibbles / 16..31 high nibbles
+    # packed MXFP4 blocks: scale byte, then values 0..15 low nibbles / 16..31 high nibbles
     c = codes.view(n, k // 32, 16)
     vals = torch.stack([c & 15, c >> 4], -1).view(n, k // 32, 32)
     packed = torch.cat([scales.view(n, k // 32, 1), (vals[..., :16] | (vals[..., 16:] << 4))], -1).contiguous()
