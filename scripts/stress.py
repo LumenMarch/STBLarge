@@ -7,6 +7,7 @@
 用法：
   stress.py fetch [--bench DIR]                    下载古登堡《傲慢与偏见》（只这一本）
   stress.py build [--bench DIR]                    编码成 token id：DIR/stress/inputs/<名字>.json
+  stress.py build-self [--bench DIR] [--rev REV] [--research DIR]  用本仓库自己填满 1M 上下文：DIR/stress/inputs/self-1m.json
   stress.py run OUT NAME [--bench DIR] [--lib SO] [--ctx N]  跑一个测试（--ctx：按更大的上下文打开）：OUT/NAME.{log,json,pt,turns.jsonl,events.jsonl,samples.csv}
   stress.py probe OUT [--lib SO]                   按几个 ctx 打开引擎再关掉，记录各项分配（不预填）
   stress.py report OUT [--bench DIR]               汇总：OUT/summary.txt
@@ -20,6 +21,10 @@
       接待 6 位客户）。用户话语与工具结果按轨迹回放，助手每轮由模型贪心生成（每轮上限 512），模型的输出留在上下文里。
   故事：LongBench-Write 按文件行序，第一条要求 >= 10000 词的英文 Literature and Creative Writing（行 114），上限 32768 token。
   补充故事（行 114 在 9.6k token 处自己停了，没到 16k 后加跑）：LongBench-Write 要求长度最大的一条（行 119，20000 字中文小说）。
+  自身 1M（self-1m）：上下文用 STBLarge 自己按顺序填：① REV（默认 main）的全部源码文件，② notes 分支的 .md（roadmap 在前），
+      ③ REV 的 git log -p（新的在前，只留提交号、日期、说明与改动），④ 还有空间时 --research 目录下各实验的 summary.txt；
+      截断到第一轮输入正好 SELF_TOKENS（1,000,000）个 token（模型分词器计）。先问优化建议，再问 5 个要在上下文里找具体事实的
+      细节题（期望答案在运行前从源码 / 笔记 / 历史里核对，见 SELF_QUESTIONS）。
 """
 import argparse
 import ctypes
@@ -59,7 +64,29 @@ CLOSED_INTRO = ("I will ask you questions about Jane Austen's novel Pride and Pr
                 "illustrations by Hugh Thomson). Answer each question briefly (one or two sentences), from memory.\n\n")
 TAU_PICK = 6
 LBW_ROWS = [114, 119]
-TESTS = {"book-pp": 256, "book-closed": 256, "agent-tau6": 512, "story-lbw114": 32768, "story-lbw119": 32768}  # 名字 -> 每轮生成上限
+SELF_TOKENS = 1_000_000
+SELF_INTRO = ("Below is the STBLarge project itself: an inference engine for DeepSeek-V4.1-Flash on one DGX Spark. It contains, in order, "
+              "the full source code, the project's design notes and research reports, and the git history with diffs (newest commit "
+              "first), cut to fit the context. Read it carefully; afterwards I will ask you questions about it. Answer from the material."
+              "\n\n<project>\n{body}\n</project>\n\n")
+# (问题, 期望答案, 判对的关键词组, 出处)；第一题是开放题（不判对）
+SELF_QUESTIONS = [
+    ("What would you suggest to further optimize this engine? Give your most promising suggestions first, each with the evidence "
+     "from the material behind it and the gain you expect.", "（开放题）", [], "全部"),
+    ("In stbl/model.cu, what are the two constants that set the default turbo-mode expert cache headroom (the base in GiB and the "
+     "bytes per context position)?", "kTurboBaseGiB = 4.0 GiB and kHostPerPos = 4096 bytes (4 KiB) per position",
+     [["4096", "4 KiB", "4KiB"], ["4.0", "4 GiB", "4GiB"]], "源码 stbl/model.cu（kTurboBaseGiB / kHostPerPos）"),
+    ("Which commit (short hash) turned the segmented CUDA Graph on by default (so that STBL_GRAPH=0 turns it off)?", "51b84c4",
+     [["51b84c4"]], "提交历史 51b84c4（第 1M 上下文的后段）"),
+    ("In stbl/kernels.cu, the MXFP4 GEMV kernels keep the old kernel's addition order. How are the products inside a block "
+     "added, and in what order does the warp add the block sums?", "an xor-butterfly tree (warp shuffles); the block sums in block order",
+     [["butterfly"], ["block order"]], "源码 stbl/kernels.cu（MXFP4 GEMV 注释）"),
+    ("According to the roadmap, what pure-read bandwidth ceiling did the bandwidth probe measure on the GB10, in GB/s?",
+     "about 240-245 GB/s (88-90% of the nominal 273)", [["240", "245"]], "notes roadmap.md（带宽上限探针）"),
+    ("Which token id does the DSpark draft block use as its noise token?", "128799", [["128799"]], "源码 stbl/model.cu（kDsNoise）与 roadmap"),
+]
+TESTS = {"book-pp": 256, "book-closed": 256, "agent-tau6": 512, "story-lbw114": 32768, "story-lbw119": 32768,
+         "self-1m": 2048}  # 名字 -> 每轮生成上限
 PROBE_CTX = [131072, 262144, 524288, 1048576]
 
 
@@ -135,6 +162,74 @@ def build(bench):
         json.dump({"name": name, "cat": "stress", "tokens": TESTS[name], "meta": meta, "turns": [{"text": t, "ids": i} for t, i in zip(texts, ids)]},
                   open(f"{out}/{name}.json", "w"), ensure_ascii=False)
         print(f"{name}: {len(ids)} turns, input {sum(map(len, ids))} tokens (first {len(ids[0])}, later max {max(map(len, ids[1:]), default=0)})")
+
+
+def build_self(bench, rev="main", research=None):
+    """self-1m：用本仓库自己（源码、notes 笔记、提交历史，再有空间加实验总结）填满 SELF_TOKENS 个 token 的第一轮输入。"""
+    sys.path.insert(0, os.path.join(CKPT, "encoding"))
+    from encoding import encode_messages
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(CKPT)
+
+    def git(*a):
+        return subprocess.run(["git", "-C", APP, *a], capture_output=True, check=True).stdout
+
+    def files(r):
+        return [f for f in git("ls-tree", "-r", "-z", "--name-only", r).decode().split("\0") if f]
+
+    def show(r, f):
+        try:
+            return f"===== {f} =====\n" + git("show", f"{r}:{f}").decode("utf-8")
+        except UnicodeDecodeError:  # 二进制文件跳过
+            return None
+
+    sha = git("rev-parse", rev).decode().strip()
+    parts = [("source", f"##### Part 1: source code ({rev} {sha[:7]}) #####\n\n" + "\n".join(filter(None, (show(sha, f) for f in files(sha)))))]
+    try:
+        md = sorted((f for f in files("notes") if f.endswith(".md")), key=lambda f: (f != "roadmap.md", f))
+        parts.append(("notes", "##### Part 2: design notes and research reports (notes branch) #####\n\n" + "\n".join(filter(None, (show("notes", f) for f in md)))))
+    except subprocess.CalledProcessError:  # 没有 notes 分支（公开仓库）
+        pass
+    parts.append(("history", f"##### Part 3: git history of {rev} with diffs, newest first #####\n\n" +
+                  git("log", "-p", "--no-color", "--format=commit %h%nDate: %ad%n%n%B", sha).decode("utf-8", "replace")))
+    if research:
+        import glob
+        parts.append(("research", "##### Part 4: experiment summaries #####\n\n" + "\n".join(
+            f"===== {os.path.relpath(f, research)} =====\n" + open(f, encoding="utf-8", errors="replace").read()
+            for f in sorted(glob.glob(f"{research}/*/summary.txt")))))
+    body = "\n\n".join(t for _, t in parts)
+    starts, k = {}, 0
+    for n, t in parts:
+        starts[n], k = k, k + len(t) + 2
+    msgs = []
+    for k, (q, *_) in enumerate(SELF_QUESTIONS):
+        msgs += [{"role": "user", "content": f"Question {k + 1}: {q}"}, {"role": "assistant", "content": "X"}]
+
+    def first(c):  # 第一轮的文本与 token 数（正文截到 c 个字符）
+        t = encode_messages([{"role": "user", "content": SELF_INTRO.format(body=body[:c]) + msgs[0]["content"]}], thinking_mode="chat")
+        return t, len(tok.encode(t))
+
+    lo, hi = 0, len(body)  # 最长的、第一轮不超过 SELF_TOKENS 的截断
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if first(mid)[1] <= SELF_TOKENS else (lo, mid - 1)
+    text0, n0 = first(lo)
+    msgs[0]["content"] = SELF_INTRO.format(body=body[:lo]) + msgs[0]["content"]
+    texts, prev = [], ""
+    for i in range(1, len(msgs), 2):
+        full = encode_messages(msgs[:i], thinking_mode="chat")
+        assert full.startswith(prev)
+        texts.append(full[len(prev):])
+        prev = encode_messages(msgs[:i + 1], thinking_mode="chat")
+    assert texts[0] == text0
+    ids = [tok.encode(texts[0])] + [tok.encode(t, add_special_tokens=False) for t in texts[1:]]
+    meta = {"rev": rev, "sha": sha, "body_chars": lo, "body_chars_all": len(body), "first_turn_tokens": len(ids[0]),
+            "parts": {n: {"chars_kept": max(0, min(lo - starts[n], len(t))), "chars": len(t)} for n, t in parts},
+            "questions": [{"q": q, "expect": e, "keys": kk, "where": w} for q, e, kk, w in SELF_QUESTIONS]}
+    os.makedirs(f"{bench}/stress/inputs", exist_ok=True)
+    json.dump({"name": "self-1m", "cat": "stress", "tokens": TESTS["self-1m"], "meta": meta,
+               "turns": [{"text": t, "ids": i} for t, i in zip(texts, ids)]}, open(f"{bench}/stress/inputs/self-1m.json", "w"), ensure_ascii=False)
+    print(f"self-1m: {len(ids)} turns, first {len(ids[0])} tokens (body {lo} of {len(body)} chars); parts {meta['parts']}")
 
 
 def open_lib(lib_path):
@@ -519,15 +614,16 @@ def report(out, bench):
                      f"解码 {res['decode_s']} s（{res['decode_tok_s']} tok/s），{res['tokens_per_pass']} token/次验证，{res['misses_per_token']} 缺失/token；"
                      f"上下文最终 {res['context_end']} token")
         L.append("")
-        if name.startswith("book") and turns:
+        if name.startswith(("book", "self")) and turns:
             L += ["| 问 | 出处 | 起始上下文 | 预填 token | 预填 s | 预填 tok/s | 生成 token | 解码 tok/s | 判对 | 期望 | 模型回答 |", "|---|---|---|---|---|---|---|---|---|---|---|"]
             for t in turns:
                 q = spec["meta"]["questions"][t["turn"]]
                 a = t["text"].replace("<｜end▁of▁sentence｜>", "").replace("\n", " ").replace("|", "/").strip()
                 L.append(f"| Q{t['turn'] + 1} | {q['where']} | {t['context_start']} | {t['prefill_tokens']} | {t['prefill_s']:.1f} | "
-                         f"{t['prefill_tokens'] / t['prefill_s']:.1f} | {t['gen_tokens']} | {t['decode_tok_s']} | {'对' if grade(a, q['keys']) else '错'} | "
+                         f"{t['prefill_tokens'] / t['prefill_s']:.1f} | {t['gen_tokens']} | {t['decode_tok_s']} | {('对' if grade(a, q['keys']) else '错') if q['keys'] else '—'} | "
                          f"{q['expect']} | {a[:300]} |")
-            L.append(f"自动判对 {sum(grade(t['text'], spec['meta']['questions'][t['turn']]['keys']) for t in turns)}/{len(turns)}"
+            graded = [t for t in turns if spec["meta"]["questions"][t["turn"]]["keys"]]
+            L.append(f"自动判对 {sum(grade(t['text'], spec['meta']['questions'][t['turn']]['keys']) for t in graded)}/{len(graded)}"
                      "（关键词判定，回答全文见 turns.jsonl，已人工复核见 summary 结论）")
             L.append("")
         if name.startswith("agent") and turns:
@@ -592,18 +688,23 @@ def kv_gib(ctx):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["fetch", "build", "run", "probe", "report", "_worker", "_probe"])
+    ap.add_argument("cmd", choices=["fetch", "build", "build-self", "run", "probe", "report", "_worker", "_probe"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--bench", default=bs.BENCH)
     ap.add_argument("--lib", default=os.path.join(APP, "stbl", "libstbl.so"))
     ap.add_argument("--ctx", type=int, default=0, help="run: open the engine with this context instead of the test's own")
+    ap.add_argument("--timeout", type=float, default=4 * 3600, help="run: seconds before the test is stopped")
+    ap.add_argument("--rev", default="main", help="build-self: the commit whose source and history fill the context")
+    ap.add_argument("--research", help="build-self: a directory of experiment folders (their summary.txt fill what space is left)")
     a = ap.parse_args()
     if a.cmd == "fetch":
         fetch(a.bench)
     elif a.cmd == "build":
         build(a.bench)
+    elif a.cmd == "build-self":
+        build_self(a.bench, a.rev, a.research)
     elif a.cmd == "run":
-        sys.exit(run(a.args[0], a.args[1], a.bench, a.lib, ctx=a.ctx))
+        sys.exit(run(a.args[0], a.args[1], a.bench, a.lib, timeout=a.timeout, ctx=a.ctx))
     elif a.cmd == "probe":
         probe(a.args[0], a.lib)
     elif a.cmd == "report":
