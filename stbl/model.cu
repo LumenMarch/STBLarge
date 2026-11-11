@@ -555,7 +555,7 @@ struct stbl_model {
     double tsum[T_N] = {};
     std::chrono::steady_clock::time_point tlast;
     PfState *lwp = nullptr;  // layer-wise prefill, unless STBL_PREFILL_LAYERWISE=0 (prefill.cuh)
-    // STBL_NURSERY=<slots>: experts read from the drive land in pinned nursery slots (cudaMallocHost in chunks, counted against
+    // STBL_NURSERY=<slots> (default 64, 0: off): experts read from the drive land in pinned nursery slots (cudaMallocHost in chunks, counted against
     // the cache's memory) and the expert kernels read them there; while the host waits for reads with the GPU idle, the oldest
     // nursery experts used at least nur_promote times are copied into cache slots (promoted) and the others dropped, so that
     // nur_keep slots stay free. STBL_NURSERY_PF=0: demand reads only; STBL_NURSERY_PROMOTE (1), STBL_NURSERY_FREE (slots / 8),
@@ -3557,11 +3557,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     {  // STBL_NURSERY: pinned slots in chunks of 16 (large pinned blocks can stall on GB10), before the cache takes the rest
         const char *nv = getenv("STBL_NURSERY"), *ur = getenv("STBL_URING");
-        const int want = nv && nv[0] ? std::max(0, atoi(nv)) : 0;
+        const int want = nv && nv[0] ? std::max(0, atoi(nv)) : 64;  // default 64 (nurs4 / nurs5); 0: off
         bool same = m->mx_split && (!ur || !ur[0] || atoi(ur));
         for (int il = 1; il < c.layers; il++)
             for (int p = 0; p < 3; p++) same = same && m->L[il].exp_bytes[p] == m->L[0].exp_bytes[p];
-        if (want > 0 && !same) fprintf(stderr, "stbl: STBL_NURSERY needs io_uring, the checkpoint layout and equal experts: off\n");
+        if (want > 0 && !same && nv && nv[0]) fprintf(stderr, "stbl: STBL_NURSERY needs io_uring, the checkpoint layout and equal experts: off\n");
         if (want > 0 && same) {
             const uint64_t *eb = m->L[0].exp_bytes;
             m->nur_slot_bytes = eb[0] + eb[1] + eb[2] + kAlign;
