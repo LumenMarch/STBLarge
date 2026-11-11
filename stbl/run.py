@@ -16,7 +16,6 @@ import argparse
 import ctypes
 import math
 import os
-import subprocess
 import sys
 import time
 
@@ -134,10 +133,6 @@ def main():
         hits, misses = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_stats(m, ctypes.byref(hits), ctypes.byref(misses))
         return list(sec[:n]), hits.value, misses.value
-    ck = CKPT.rstrip("/")
-    meta = os.path.join(os.path.dirname(ck), "stbl", os.path.basename(ck) + "-meta.gguf")
-    if not os.environ.get("STBL_META") and not os.path.exists(meta):  # first run: write the metadata file
-        subprocess.run([sys.executable, os.path.join(HERE, "..", "tools", "stbl_meta.py"), "--hf", ck], check=True)
     err = ctypes.create_string_buffer(512)
     t0 = time.time()
     m = lib.stbl_open(CKPT.encode(), a.ctx, a.experts, err, 512)

@@ -134,7 +134,7 @@ __global__ void k_gemv_fp8(float *y, const uint8_t *w, const uint8_t *scale, con
     if (lane == 0) y[r] = round_out ? bf16r(acc) : acc;
 }
 
-// MXFP4 rows as GGUF blocks of 17 bytes: E8M0 scale, then 16 bytes holding values 0..15 in the low
+// MXFP4 rows as packed blocks of 17 bytes: E8M0 scale, then 16 bytes holding values 0..15 in the low
 // nibbles and 16..31 in the high nibbles. One warp per row: the warp stages 32 blocks (544 bytes) at a
 // time in shared memory with 8-byte loads, then each lane sums one block. The additions are those of
 // one warp per block (products added by the xor-butterfly tree, block sums added in block order), so
@@ -796,7 +796,7 @@ __global__ void __launch_bounds__(256, 2) k_gemv_wv(float *y, const W *w, const 
 // out = bf16(in); counts the values that BF16 does not hold exactly.
 // The checkpoint's routed-expert FP4 (16 bytes of codes, value 2i in the low nibble of byte i, value 2i + 1 in the
 // high one, and an E8M0 scale per 32 values) as 17-byte MXFP4 blocks: the scale byte, then byte j = value j | value
-// 16 + j << 4 (tools/convert_official.py encode_expert). One thread per output byte; w and s may be pinned host memory.
+// 16 + j << 4. One thread per output byte; w and s may be pinned host memory.
 __global__ void k_mxfp4_pack(uint8_t *dst, const uint8_t *w, const uint8_t *s, size_t blocks) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= blocks * 17) return;

@@ -30,6 +30,13 @@ APP = os.path.dirname(HERE)
 CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
 BENCH = "/home/joyzhang14/research/stblarge/bench"
 SYSTEM = "You are a helpful assistant"  # 原 5 提示词沿用的系统提示
+PROMPTS = {  # 原 5 提示词
+    "c-hashtable": "Write a complete C hash table implementation with string keys, insert, find, delete, and a test main. Output only C code.",
+    "py-lru": "用 Python 实现一个线程安全的 LRU 缓存，带过期时间，并写单元测试。",
+    "zh-essay": "写一篇八百字的散文，题目是《凌晨三点的实验室》。",
+    "en-story": "Write a short story about a lighthouse keeper who finds a message in a bottle from the future.",
+    "chat": "我最近总是熬夜，第二天上课很困，有什么实际可行的办法帮我调整作息？",
+}
 
 BFCL = "https://raw.githubusercontent.com/ShishirPatil/gorilla/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/data/"
 TAU = "https://raw.githubusercontent.com/sierra-research/tau-bench/59a200c6d575d595120f1cb70fea53cef0632f6b/"
@@ -118,10 +125,8 @@ def tau_tool(path):
 
 def build(bench):
     sys.path.insert(0, os.path.join(CKPT, "encoding"))
-    sys.path.insert(0, HERE)
     from encoding import encode_messages
     from transformers import AutoTokenizer
-    from collect_traces import PROMPTS
     tok = AutoTokenizer.from_pretrained(CKPT)
 
     def enc(msgs):

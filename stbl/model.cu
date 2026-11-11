@@ -1,6 +1,6 @@
 // STBLarge DeepSeek-V4.1 decode engine: the official inference/model.py forward, for one position or a
-// few consecutive positions at a time (bit for bit the same), on the official safetensors checkpoint directory (the
-// config and Engram layout from tools/stbl_meta.py's file, STBL_META). Routed experts stay on SSD and are read into a
+// few consecutive positions at a time (bit for bit the same), on the official safetensors checkpoint directory (its
+// config.json and Engram layout read through ckpt_meta.py). Routed experts stay on SSD and are read into a
 // GPU LRU cache, each matrix in the checkpoint's layout (its FP4 codes, then its E8M0 scales; the expert kernels decode
 // that layout; STBL_MX_PACK=1: repacked on the GPU into 17-byte MXFP4 blocks instead, as before); Engram rows are read from the files on lookup;
 // the token embedding rows are read from the file when a token is embedded (STBL_EMBED_RESIDENT=1 keeps the table on
@@ -161,7 +161,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "gguf.h"
 #include "kernels.h"
 #include "safetensors.h"
 #include "stbl.h"
@@ -306,7 +305,6 @@ struct PfState;  // prefill.cuh
 
 struct stbl_model {
     StDir f;        // the checkpoint's shards
-    GgufFile meta;  // config and Engram layout (tools/stbl_meta.py)
     Cfg c;
     std::vector<Layer> L;
     void *embed = nullptr, *head = nullptr;  // embed: the table, or with emb_fd >= 0 the rows of this forward [kMaxPos][dim]
@@ -550,46 +548,9 @@ inline int64_t ev_clock(const stbl_model *m) { return m->pos + m->ev_off; }
 
 namespace {
 
-// The checkpoint name of an engine tensor. The engine names them as the converted GGUF did (tools/convert_official.py):
-// blk.L.<name> is layers.L.<checkpoint name>, mtp.S.<name> (draft head stage S) keeps its prefix, dspark.* are in mtp.0 / mtp.2.
-std::string official(const std::string &n) {
-    static const std::map<std::string, std::string> top = {
-        {"token_embd.weight", "embed.weight"}, {"output_norm.weight", "norm.weight"}, {"output.weight", "head.weight"},
-        {"dspark.main_proj.weight", "mtp.0.main_proj.weight"}, {"dspark.main_proj.scale", "mtp.0.main_proj.scale"},
-        {"dspark.main_norm.weight", "mtp.0.main_norm.weight"}, {"dspark.norm.weight", "mtp.2.norm.weight"},
-        {"dspark.markov_embd.weight", "mtp.2.markov_head.embed.weight"},
-        {"dspark.markov_head.weight", "mtp.2.markov_head.head.weight"},
-        {"dspark.confidence.weight", "mtp.2.confidence_head.proj.weight"}};
-    static const std::map<std::string, std::string> full = {  // no .weight suffix in the checkpoint
-        {"hc_attn_fn.weight", "hc_attn_fn"}, {"hc_attn_base.weight", "hc_attn_base"}, {"hc_attn_scale.weight", "hc_attn_scale"},
-        {"hc_ffn_fn.weight", "hc_ffn_fn"}, {"hc_ffn_base.weight", "hc_ffn_base"}, {"hc_ffn_scale.weight", "hc_ffn_scale"},
-        {"attn_sinks.weight", "attn.attn_sink"}, {"engram_q_norm.weight", "engram.q_weight"},
-        {"engram_k_norm.weight", "engram.k_weight"}};
-    static const std::map<std::string, std::string> stem = {  // the .weight / .scale / .bias suffix carries over
-        {"attn_q_a", "attn.wq_a"}, {"attn_q_b", "attn.wq_b"}, {"attn_kv", "attn.wkv"}, {"attn_output_a", "attn.wo_a"},
-        {"attn_output_b", "attn.wo_b"}, {"attn_q_a_norm", "attn.q_norm"}, {"attn_kv_a_norm", "attn.kv_norm"},
-        {"attn_compressor_kv", "attn.compressor.wkv"}, {"attn_compressor_norm", "attn.compressor.norm"},
-        {"attn_compressor_gate", "attn.compressor.wgate"}, {"indexer.attn_k", "attn.indexer.wk"},
-        {"indexer.k_norm", "attn.indexer.k_norm"}, {"indexer.attn_q_b", "attn.indexer.wq_b"},
-        {"indexer.proj", "attn.indexer.weights_proj"}, {"ffn_gate_inp", "ffn.gate"}, {"exp_probs_b", "ffn.gate"},
-        {"ffn_gate_shexp", "ffn.shared_experts.w1"}, {"ffn_up_shexp", "ffn.shared_experts.w3"},
-        {"ffn_down_shexp", "ffn.shared_experts.w2"}, {"engram_kv", "engram.wkv"}, {"engram_embd", "engram.embed"}};
-    if (auto it = top.find(n); it != top.end()) return it->second;
-    const size_t p = n.find('.', n.find('.') + 1);  // the end of blk.L / mtp.S
-    if (p == std::string::npos) return n;
-    std::string pre = n.substr(0, p + 1);
-    const std::string rest = n.substr(p + 1);
-    if (pre.compare(0, 4, "blk.") == 0) pre = "layers." + pre.substr(4);
-    if (auto it = full.find(rest); it != full.end()) return pre + it->second;
-    const size_t dot = rest.rfind('.');
-    if (auto it = stem.find(rest.substr(0, dot)); dot != std::string::npos && it != stem.end())
-        return pre + it->second + rest.substr(dot);
-    return pre + rest;  // attn_norm.weight, ffn_norm.weight
-}
-
 const StTensor &need(const StDir &f, const std::string &name) {
-    const StTensor *t = f.tensor(official(name));
-    if (!t) throw std::runtime_error("missing tensor " + name + " (" + official(name) + ")");
+    const StTensor *t = f.tensor(name);
+    if (!t) throw std::runtime_error("missing tensor " + name);
     return *t;
 }
 
@@ -603,11 +564,11 @@ void *upload(const StDir &f, const StTensor &t) {
 // An F32 tensor, or a BF16 one widened to F32 (exact), on the host.
 std::vector<float> host_f32(const StDir &f, const std::string &name) {
     const StTensor &t = need(f, name);
-    if (t.type == QT_F32) {
+    if (t.type == DT_F32) {
         const float *p = (const float *)f.data(t);
         return std::vector<float>(p, p + t.nbytes / 4);
     }
-    if (t.type != QT_BF16) throw std::runtime_error(name + " is not F32 or BF16");
+    if (t.type != DT_BF16) throw std::runtime_error(name + " is not F32 or BF16");
     const uint16_t *p = (const uint16_t *)f.data(t);
     std::vector<float> v(t.nbytes / 2);
     for (size_t i = 0; i < v.size(); i++) {
@@ -629,7 +590,7 @@ float *upload_f32(const StDir &f, const std::string &name) {
 // widening (the GEMVs add in the same order), reading half the bytes.
 void gate_bf16(Layer &l, const StDir &f, const std::string &name, int rows, int k) {
     const StTensor &t = need(f, name);
-    if (t.type != QT_BF16 || t.nbytes != (uint64_t)rows * k * 2) throw std::runtime_error(name + ": unexpected router");
+    if (t.type != DT_BF16 || t.nbytes != (uint64_t)rows * k * 2) throw std::runtime_error(name + ": unexpected router");
     l.gate16 = upload(f, t);
 }
 
@@ -645,8 +606,8 @@ Linear load_linear(const StDir &f, const std::string &name) {
     l.k = (int)t.dims[0];
     l.rows = (int)t.dims[1];
     l.w = upload(f, t);
-    if (t.type == QT_STBL_E4M3) l.s = upload(f, need(f, name + ".scale"));
-    else if (t.type != QT_BF16 && t.type != QT_F32) throw std::runtime_error(name + ": unexpected type");
+    if (t.type == DT_F8_E4M3) l.s = upload(f, need(f, name + ".scale"));
+    else if (t.type != DT_BF16 && t.type != DT_F32) throw std::runtime_error(name + ": unexpected type");
     return l;
 }
 
@@ -654,7 +615,7 @@ Linear load_linear(const StDir &f, const std::string &name) {
 // GEMV on its exact BF16 values). STBL_WOA8=0 widens it to that BF16 copy instead (every e4m3 * 2^s fits BF16).
 void load_wo_a(Layer &l, const StDir &f, const std::string &name) {
     l.wo_a = load_linear(f, name);
-    if (l.wo_a.type != QT_STBL_E4M3 || l.wo_a.rows % 32 || l.wo_a.k % 32)
+    if (l.wo_a.type != DT_F8_E4M3 || l.wo_a.rows % 32 || l.wo_a.k % 32)
         throw std::runtime_error(name + ": expected FP8 in 32 x 32 blocks");
     if (const char *e = getenv("STBL_WOA8"); e && e[0] && !atoi(e)) {
         const int rows = l.wo_a.rows, k = l.wo_a.k;
@@ -675,7 +636,7 @@ void load_wo_a(Layer &l, const StDir &f, const std::string &name) {
         CK(cudaMalloc(&l.wo_a.w, b.size() * 2));
         CK(cudaMemcpy(l.wo_a.w, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
         l.wo_a.s = nullptr;
-        l.wo_a.type = QT_BF16;
+        l.wo_a.type = DT_BF16;
         return;
     }
     l.wo_a8 = l.wo_a.w, l.wo_a8s = l.wo_a.s;
@@ -717,18 +678,18 @@ float *rope_table(int dim, int ctx, double orig, double base, double factor, dou
 
 // STBL_FUSE bit 2: the ffn norm writes the experts' FP8 input moe_xq (in the front half's graph), the shared expert reads it.
 bool moe_xq_early(const stbl_model *m, const Layer &l) {
-    return m->fuse_xq && l.sh_w1.type == QT_STBL_E4M3 && l.sh_w3.type == QT_STBL_E4M3;
+    return m->fuse_xq && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3;
 }
 
 // official linear(): FP8 weights quantize their input to FP8 per 32 (power-of-two scales) first
 // xq_ready: m->xq already holds the FP8 quantization of x (an FP8 gemv of the same x just ran).
 void gemv(stbl_model *m, const Linear &l, float *y, const float *x, bool round_out, bool xq_ready = false) {
-    if (l.type == QT_STBL_E4M3) {
+    if (l.type == DT_F8_E4M3) {
         if (!xq_ready) {
             stbl_act_quant_fp8_to(m->xq, x, l.k, m->st);
         }
         stbl_gemv_fp8(y, l.w, l.s, m->xq, l.rows, l.k, round_out, m->st);
-    } else if (l.type == QT_BF16) {
+    } else if (l.type == DT_BF16) {
         stbl_gemv_bf16(y, l.w, x, l.rows, l.k, round_out, 0, m->st);
     } else {
         stbl_gemv_f32(y, (const float *)l.w, x, l.rows, l.k, round_out, m->st);
@@ -1250,12 +1211,12 @@ void undo_save(stbl_model *m, float *dst, size_t n, int j) {
 
 // y[n][rows] = W x[n][k]; FP8 weights quantize the inputs to FP8 per 32 first (into m->xq).
 void gemv_n(stbl_model *m, const Linear &l, float *y, const float *x, int n, bool round_out, bool xq_ready = false) {
-    if (l.type == QT_STBL_E4M3) {
+    if (l.type == DT_F8_E4M3) {
         if (!xq_ready) {
             stbl_act_quant_fp8_to(m->xq, x, n * l.k, m->st);
         }
         stbl_gemv_fp8_n(y, l.w, l.s, m->xq, l.rows, l.k, round_out, n, m->st);
-    } else if (l.type == QT_BF16) {
+    } else if (l.type == DT_BF16) {
         stbl_gemv_bf16_n(y, l.w, x, (size_t)l.k, l.rows, l.k, round_out, 0, n, m->st);
     } else {
         stbl_gemv_f32_n(y, (const float *)l.w, x, l.rows, l.k, round_out, n, m->st);
@@ -1424,10 +1385,10 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
         stbl_gemv_fp8_n(m->moe_u, l.sh_w3.w, l.sh_w3.s, m->moe_xq, l.sh_w3.rows, l.sh_w3.k, 1, n, m->st);
     } else {
         gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
-        gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
+        gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == DT_F8_E4M3);
     }
     const float one = 1.f;
-    if ((m->fuse & 2) && l.sh_w2.type == QT_STBL_E4M3 &&
+    if ((m->fuse & 2) && l.sh_w2.type == DT_F8_E4M3 &&
         stbl_swiglu_q_batch(nullptr, m->xq, m->moe_g, m->moe_u, &one, 1, c.swiglu_limit, n * c.inter, m->st))
         gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true, true);
     else {
@@ -1928,16 +1889,16 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     const int *cs_pos = m->graph_now ? (const int *)m->d_pos : nullptr;
     if (!m->graph_now) cs += (size_t)m->pos * c.rope;
     if (part == 0) {
-        gemv_n(m, l.wq_a, m->t0, x, n, true, m->xq_attn && l.wq_a.type == QT_STBL_E4M3);
+        gemv_n(m, l.wq_a, m->t0, x, n, true, m->xq_attn && l.wq_a.type == DT_F8_E4M3);
         const bool q2 = fz && !(m->fuse_skip & 2) && stbl_norm_q(m->qr, m->xq2, m->t0, l.q_norm, n, c.q_rank, c.eps, nullptr, nullptr, 0, m->st);
         if (!q2) stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
-        gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);  // before wq_b, which requantizes m->xq
+        gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == DT_F8_E4M3);  // before wq_b, which requantizes m->xq
         if (!fz || (m->fuse_skip & 4) || !stbl_norm_q(m->kvs, nullptr, m->t0, l.kv_norm, n, c.head_dim, c.eps, cs, cs_pos, c.rope, m->st)) {
             stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
             rope_pos(m, ratio, m->kvs, c.head_dim, n, 1, c.head_dim, 0);
             stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
         }
-        if (q2 && l.wq_b.type == QT_STBL_E4M3) stbl_gemv_fp8_n(m->q, l.wq_b.w, l.wq_b.s, m->xq2, l.wq_b.rows, l.wq_b.k, 1, n, m->st);
+        if (q2 && l.wq_b.type == DT_F8_E4M3) stbl_gemv_fp8_n(m->q, l.wq_b.w, l.wq_b.s, m->xq2, l.wq_b.rows, l.wq_b.k, 1, n, m->st);
         else gemv_n(m, l.wq_b, m->q, m->qr, n, true);
         rope_pos(m, ratio, m->q, qd, n, c.heads, c.head_dim, 0);
         if (ratio) {
@@ -1946,7 +1907,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                 if (ratio > 1) gemv_n(m, l.comp_gate, m->compg, x, n, false);
             }
             if (l.index_source) {
-                if (q2 && l.idx_wq_b.type == QT_STBL_E4M3)
+                if (q2 && l.idx_wq_b.type == DT_F8_E4M3)
                     stbl_gemv_fp8_n(m->idx_q, l.idx_wq_b.w, l.idx_wq_b.s, m->xq2, l.idx_wq_b.rows, l.idx_wq_b.k, 1, n, m->st);
                 else gemv_n(m, l.idx_wq_b, m->idx_q, m->qr, n, true);
                 if (!fz || (m->fuse_skip & 8) || !stbl_rope_quant_n(m->idx_q, (size_t)c.ih * c.idim, cs, cs_pos, n, c.ih, c.idim, c.rope, 0, 1, m->st)) {
@@ -2435,7 +2396,7 @@ void ds_attention(stbl_model *m, Layer &l, int i, int n, int r0, const float *x,
     auto cs = [&](int j) { return m->rope_plain + (size_t)(r0 + j) * c.rope; };
     gemv_n(m, l.wq_a, m->t0, x, n, true);
     stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
-    gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == QT_STBL_E4M3);
+    gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == DT_F8_E4M3);
     stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
     stbl_rope_n(m->kvs, c.head_dim, cs(0), n, 1, c.head_dim, c.rope, 0, m->st);
     stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
@@ -2534,7 +2495,7 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
     }
     gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
-    gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == QT_STBL_E4M3);
+    gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == DT_F8_E4M3);
     stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
     gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
     stbl_moe_sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
@@ -2782,7 +2743,7 @@ uint64_t expert_srcs(const StDir &f, Layer &l, const std::string &pre, int exper
         for (int e = 0; e < experts; e++) {
             const std::string n = pre + "ffn.experts." + std::to_string(e) + "." + w[p];
             const StTensor *t = f.tensor(n + ".weight"), *s = f.tensor(n + ".scale");
-            if (!t || !s || t->type != QT_I8 || s->type != QT_STBL_E8M0 || t->nbytes != s->nbytes * 16 ||
+            if (!t || !s || t->type != DT_I8 || s->type != DT_F8_E8M0 || t->nbytes != s->nbytes * 16 ||
                 t->shard != s->shard || (e && s->nbytes * 17 != l.exp_bytes[p]))
                 throw std::runtime_error("unexpected expert tensor " + n);
             l.exp_src[p][e] = {t->shard, t->offset, s->offset};
@@ -2803,25 +2764,25 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         const std::string b = "mtp." + std::to_string(s) + ".";
         const char *site[2] = {"attn", "ffn"};
         for (int k = 0; k < 2; k++) {
-            l.hc_fn[k] = upload_f32(f, b + "hc_" + site[k] + "_fn.weight");
-            l.hc_scale[k] = upload_f32(f, b + "hc_" + site[k] + "_scale.weight");
-            l.hc_base[k] = upload_f32(f, b + "hc_" + site[k] + "_base.weight");
+            l.hc_fn[k] = upload_f32(f, b + "hc_" + site[k] + "_fn");
+            l.hc_scale[k] = upload_f32(f, b + "hc_" + site[k] + "_scale");
+            l.hc_base[k] = upload_f32(f, b + "hc_" + site[k] + "_base");
             l.norm[k] = upload_f32(f, b + site[k] + "_norm.weight");
         }
-        l.sinks = upload_f32(f, b + "attn_sinks.weight");
-        l.q_norm = upload_f32(f, b + "attn_q_a_norm.weight");
-        l.kv_norm = upload_f32(f, b + "attn_kv_a_norm.weight");
-        l.wq_a = load_linear(f, b + "attn_q_a");
-        l.wq_b = load_linear(f, b + "attn_q_b");
-        l.wkv = load_linear(f, b + "attn_kv");
-        load_wo_a(l, f, b + "attn_output_a");
-        l.wo_b = load_linear(f, b + "attn_output_b");
-        gate_bf16(l, f, b + "ffn_gate_inp.weight", kDsExperts, c.dim);
-        l.bias_h = host_f32(f, b + "exp_probs_b.bias");
+        l.sinks = upload_f32(f, b + "attn.attn_sink");
+        l.q_norm = upload_f32(f, b + "attn.q_norm.weight");
+        l.kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
+        l.wq_a = load_linear(f, b + "attn.wq_a");
+        l.wq_b = load_linear(f, b + "attn.wq_b");
+        l.wkv = load_linear(f, b + "attn.wkv");
+        load_wo_a(l, f, b + "attn.wo_a");
+        l.wo_b = load_linear(f, b + "attn.wo_b");
+        gate_bf16(l, f, b + "ffn.gate.weight", kDsExperts, c.dim);
+        l.bias_h = host_f32(f, b + "ffn.gate.bias");
         if ((int)l.bias_h.size() != kDsExperts) throw std::runtime_error("unexpected draft expert count");
-        l.sh_w1 = load_linear(f, b + "ffn_gate_shexp");
-        l.sh_w3 = load_linear(f, b + "ffn_up_shexp");
-        l.sh_w2 = load_linear(f, b + "ffn_down_shexp");
+        l.sh_w1 = load_linear(f, b + "ffn.shared_experts.w1");
+        l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
+        l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
         expert_srcs(f, l, b, kDsExperts);
         for (int p = 0; p < 3; p++)
             if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
@@ -2850,12 +2811,12 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         CK(cudaDeviceSynchronize());
         CK(cudaFree(raw));
     }
-    m->ds_proj = load_linear(f, "dspark.main_proj");
-    m->ds_main_norm = upload_f32(f, "dspark.main_norm.weight");
-    m->ds_norm = upload_f32(f, "dspark.norm.weight");
-    m->ds_mk_embd = upload(f, need(f, "dspark.markov_embd.weight"));
-    m->ds_mk_head = upload(f, need(f, "dspark.markov_head.weight"));
-    m->ds_conf = host_f32(f, "dspark.confidence.weight");
+    m->ds_proj = load_linear(f, "mtp.0.main_proj");
+    m->ds_main_norm = upload_f32(f, "mtp.0.main_norm.weight");
+    m->ds_norm = upload_f32(f, "mtp.2.norm.weight");
+    m->ds_mk_embd = upload(f, need(f, "mtp.2.markov_head.embed.weight"));
+    m->ds_mk_head = upload(f, need(f, "mtp.2.markov_head.head.weight"));
+    m->ds_conf = host_f32(f, "mtp.2.confidence_head.proj.weight");
     if (m->ds_conf.size() != (size_t)c.dim + 256) throw std::runtime_error("unexpected draft confidence head");
     m->mh = dalloc((size_t)kMaxPos * 3 * c.dim);
     m->ds_mx = dalloc((size_t)kMaxPos * c.dim);
@@ -2914,7 +2875,7 @@ void block_front(stbl_model *m, int il, int n) {
     graph_part(m, gkey(m, il, n, 0), [&] {
         stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                         c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-        bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == QT_STBL_E4M3;
+        bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == DT_F8_E4M3;
         if (f0 && (m->fuse_skip & 64)) {  // (debug) hc_pre on its own, then norm + quantization
             stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
             if (!stbl_norm_q(m->xn, m->xq, m->t0, l.norm[0], n, c.dim, c.eps, nullptr, nullptr, 0, m->st))
@@ -3139,45 +3100,38 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
     if (!m->f.open(dir, e)) throw std::runtime_error(e);
     const StDir &f = m->f;
-    // the records tools/stbl_meta.py writes, by default to <parent of dir>/stbl/<dir name>-meta.gguf
-    const size_t cut = dir.rfind('/');
-    const char *mp = getenv("STBL_META");
-    const std::string meta = mp && mp[0] ? std::string(mp)
-                                         : (cut == std::string::npos ? std::string(".") : dir.substr(0, cut)) + "/stbl/" +
-                                               dir.substr(cut + 1) + "-meta.gguf";
-    if (!m->meta.open(meta.c_str(), e)) throw std::runtime_error(e + " (write it with tools/stbl_meta.py --hf " + dir + ")");
-    const GgufFile &g = m->meta;
+    CkptMeta g;  // config.json and the Engram layout (ckpt_meta.py)
+    if (!g.open(dir, e)) throw std::runtime_error(e);
     Cfg &c = m->c;
     if (const char *mp = getenv("STBL_MX_PACK"); mp && mp[0]) m->mx_split = !atoi(mp);
-    const std::string P = "deepseek41.";
-    c.vocab = g.u32(P + "vocab_size");
-    c.dim = g.u32(P + "hidden_size");
-    c.inter = g.u32(P + "moe_intermediate_size");
-    c.layers = g.u32(P + "num_hidden_layers");
-    c.heads = g.u32(P + "num_attention_heads");
-    c.head_dim = g.u32(P + "head_dim");
-    c.rope = g.u32(P + "qk_rope_head_dim");
-    c.q_rank = g.u32(P + "q_lora_rank");
-    c.o_rank = g.u32(P + "o_lora_rank");
-    c.o_groups = g.u32(P + "o_groups");
-    c.experts = g.u32(P + "n_routed_experts");
-    c.topk = g.u32(P + "num_experts_per_tok");
-    c.window = g.u32(P + "sliding_window");
-    c.ih = g.u32(P + "index_n_heads");
-    c.idim = g.u32(P + "index_head_dim");
-    c.index_topk = g.u32(P + "index_topk");
-    c.cand_layer = (int)g.u32(P + "candidate_source_layer_id");
-    c.cand_blocks = g.u32(P + "candidate_topk_blocks");
-    c.cand_block = g.u32(P + "candidate_block_size");
-    c.hc = g.u32(P + "hc_mult");
-    c.sinkhorn = g.u32(P + "hc_sinkhorn_iters");
-    c.eps = g.f32(P + "rms_norm_eps");
-    c.hc_eps = g.f32(P + "hc_eps");
-    c.swiglu_limit = g.f32(P + "swiglu_limit");
-    c.route_scale = g.f32(P + "routed_scaling_factor");
-    for (uint64_t v : g.uints(P + "compress_ratios")) c.ratio.push_back((int)v);
-    for (uint64_t v : g.uints(P + "kv_source_layer_ids")) c.kv_source.push_back((int)v);
-    for (uint64_t v : g.uints(P + "index_source_layer_ids")) c.index_source.push_back((int)v);
+    c.vocab = g.u32("vocab_size");
+    c.dim = g.u32("hidden_size");
+    c.inter = g.u32("moe_intermediate_size");
+    c.layers = g.u32("num_hidden_layers");
+    c.heads = g.u32("num_attention_heads");
+    c.head_dim = g.u32("head_dim");
+    c.rope = g.u32("qk_rope_head_dim");
+    c.q_rank = g.u32("q_lora_rank");
+    c.o_rank = g.u32("o_lora_rank");
+    c.o_groups = g.u32("o_groups");
+    c.experts = g.u32("n_routed_experts");
+    c.topk = g.u32("num_experts_per_tok");
+    c.window = g.u32("sliding_window");
+    c.ih = g.u32("index_n_heads");
+    c.idim = g.u32("index_head_dim");
+    c.index_topk = g.u32("index_topk");
+    c.cand_layer = (int)g.u32("candidate_source_layer_id");
+    c.cand_blocks = g.u32("candidate_topk_blocks");
+    c.cand_block = g.u32("candidate_block_size");
+    c.hc = g.u32("hc_mult");
+    c.sinkhorn = g.u32("hc_sinkhorn_iters");
+    c.eps = g.f32("rms_norm_eps");
+    c.hc_eps = g.f32("hc_eps");
+    c.swiglu_limit = g.f32("swiglu_limit");
+    c.route_scale = g.f32("routed_scaling_factor");
+    for (uint64_t v : g.uints("compress_ratios")) c.ratio.push_back((int)v);
+    for (uint64_t v : g.uints("kv_source_layer_ids")) c.kv_source.push_back((int)v);
+    for (uint64_t v : g.uints("index_source_layer_ids")) c.index_source.push_back((int)v);
     if (c.hc != 4) throw std::runtime_error("hc_mult must be 4");
     m->ctx = ctx;
     // the compute stream at the highest priority: the expert reads' repacking kernels (STBL_MX_PACK=1: stbl_mxfp4_pack, on
@@ -3186,21 +3140,21 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
     CK(cudaStreamCreateWithPriority(&m->st, cudaStreamNonBlocking, prio_hi));
 
-    m->rope_plain = rope_table(c.rope, ctx, 0, g.u32(P + "rope_theta"), 1, 0, 0);
-    m->rope_comp = rope_table(c.rope, ctx, g.f32(P + "rope_scaling.original_max_position_embeddings"),
-                              g.u32(P + "compress_rope_theta"), g.f32(P + "rope_scaling.factor"),
-                              g.f32(P + "rope_scaling.beta_fast"), g.f32(P + "rope_scaling.beta_slow"));
+    m->rope_plain = rope_table(c.rope, ctx, 0, g.u32("rope_theta"), 1, 0, 0);
+    m->rope_comp = rope_table(c.rope, ctx, g.f32("rope_scaling.original_max_position_embeddings"),
+                              g.u32("compress_rope_theta"), g.f32("rope_scaling.factor"),
+                              g.f32("rope_scaling.beta_fast"), g.f32("rope_scaling.beta_slow"));
 
-    for (uint64_t v : g.uints(P + "engram.layer_ids")) m->eng_layers.push_back((int)v);
-    m->token_map = g.uints(P + "engram.token_map");
-    m->primes = g.uints(P + "engram.primes");
-    m->mult = g.uints(P + "engram.multipliers");
-    m->eng_pad = g.u32(P + "engram.pad_id");
+    for (uint64_t v : g.uints("engram.layer_ids")) m->eng_layers.push_back((int)v);
+    m->token_map = g.uints("engram.token_map");
+    m->primes = g.uints("engram.primes");
+    m->mult = g.uints("engram.multipliers");
+    m->eng_pad = g.u32("engram.pad_id");
     m->eng_ngram = (int)(m->mult.size() / m->eng_layers.size());
     m->eng_heads = (int)(m->primes.size() / m->eng_layers.size() / (m->eng_ngram - 1));
 
-    const StTensor &emb = need(f, "token_embd.weight");
-    if (emb.type != QT_BF16 || emb.dims[0] != (uint64_t)c.dim) throw std::runtime_error("unexpected token embedding");
+    const StTensor &emb = need(f, "embed.weight");
+    if (emb.type != DT_BF16 || emb.dims[0] != (uint64_t)c.dim) throw std::runtime_error("unexpected token embedding");
     const char *er = getenv("STBL_EMBED_RESIDENT");  // set and not 0: the whole table on the GPU
     if (er && er[0] && strcmp(er, "0")) {
         m->embed = upload(f, emb);
@@ -3209,38 +3163,38 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         CK(cudaMalloc(&m->embed, (size_t)kMaxPos * c.dim * 2));
         CK(cudaMallocHost(&m->emb_stage, (size_t)kMaxPos * c.dim * 2));
     }
-    m->head = upload(f, need(f, "output.weight"));
-    m->out_norm = upload_f32(f, "output_norm.weight");
+    m->head = upload(f, need(f, "head.weight"));
+    m->out_norm = upload_f32(f, "norm.weight");
     m->L.resize(c.layers);
     uint64_t expert_bytes = 0;
     for (int il = 0; il < c.layers; il++) {
         Layer &l = m->L[il];
-        const std::string b = "blk." + std::to_string(il) + ".";
+        const std::string b = "layers." + std::to_string(il) + ".";
         const char *site[2] = {"attn", "ffn"};
         for (int s = 0; s < 2; s++) {
-            l.hc_fn[s] = upload_f32(f, b + "hc_" + site[s] + "_fn.weight");
-            l.hc_scale[s] = upload_f32(f, b + "hc_" + site[s] + "_scale.weight");
-            l.hc_base[s] = upload_f32(f, b + "hc_" + site[s] + "_base.weight");
+            l.hc_fn[s] = upload_f32(f, b + "hc_" + site[s] + "_fn");
+            l.hc_scale[s] = upload_f32(f, b + "hc_" + site[s] + "_scale");
+            l.hc_base[s] = upload_f32(f, b + "hc_" + site[s] + "_base");
             l.norm[s] = upload_f32(f, b + site[s] + "_norm.weight");
         }
-        l.sinks = upload_f32(f, b + "attn_sinks.weight");
-        l.q_norm = upload_f32(f, b + "attn_q_a_norm.weight");
-        l.kv_norm = upload_f32(f, b + "attn_kv_a_norm.weight");
-        l.wq_a = load_linear(f, b + "attn_q_a");
-        l.wq_b = load_linear(f, b + "attn_q_b");
-        l.wkv = load_linear(f, b + "attn_kv");
-        load_wo_a(l, f, b + "attn_output_a");
-        l.wo_b = load_linear(f, b + "attn_output_b");
+        l.sinks = upload_f32(f, b + "attn.attn_sink");
+        l.q_norm = upload_f32(f, b + "attn.q_norm.weight");
+        l.kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
+        l.wq_a = load_linear(f, b + "attn.wq_a");
+        l.wq_b = load_linear(f, b + "attn.wq_b");
+        l.wkv = load_linear(f, b + "attn.wkv");
+        load_wo_a(l, f, b + "attn.wo_a");
+        l.wo_b = load_linear(f, b + "attn.wo_b");
         l.kv_source = std::find(c.kv_source.begin(), c.kv_source.end(), il) != c.kv_source.end();
         l.index_source = std::find(c.index_source.begin(), c.index_source.end(), il) != c.index_source.end();
         const int ratio = c.ratio[il];
         if (l.kv_source) {
-            l.comp_wkv = load_linear(f, b + "attn_compressor_kv");
-            l.comp_norm = upload_f32(f, b + "attn_compressor_norm.weight");
-            l.idx_wk = load_linear(f, b + "indexer.attn_k");
-            l.idx_k_norm = upload_f32(f, b + "indexer.k_norm.weight");
+            l.comp_wkv = load_linear(f, b + "attn.compressor.wkv");
+            l.comp_norm = upload_f32(f, b + "attn.compressor.norm.weight");
+            l.idx_wk = load_linear(f, b + "attn.indexer.wk");
+            l.idx_k_norm = upload_f32(f, b + "attn.indexer.k_norm.weight");
             if (ratio > 1) {
-                l.comp_gate = load_linear(f, b + "attn_compressor_gate");
+                l.comp_gate = load_linear(f, b + "attn.compressor.wgate");
                 l.comp_state_kv = dalloc((size_t)ratio * c.head_dim);
                 l.comp_state_sc = dalloc((size_t)ratio * c.head_dim);
                 std::vector<float> ninf((size_t)ratio * c.head_dim, -INFINITY);
@@ -3250,24 +3204,24 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             l.idx_k = dalloc((size_t)(ctx / ratio + 1) * c.idim);
         }
         if (l.index_source) {
-            l.idx_wq_b = load_linear(f, b + "indexer.attn_q_b");
-            l.idx_proj = load_linear(f, b + "indexer.proj");
+            l.idx_wq_b = load_linear(f, b + "attn.indexer.wq_b");
+            l.idx_proj = load_linear(f, b + "attn.indexer.weights_proj");
         }
-        gate_bf16(l, f, b + "ffn_gate_inp.weight", c.experts, c.dim);
-        l.gate_b = upload_f32(f, b + "exp_probs_b.bias");
-        l.bias_h = host_f32(f, b + "exp_probs_b.bias");
-        l.sh_w1 = load_linear(f, b + "ffn_gate_shexp");
-        l.sh_w3 = load_linear(f, b + "ffn_up_shexp");
-        l.sh_w2 = load_linear(f, b + "ffn_down_shexp");
+        gate_bf16(l, f, b + "ffn.gate.weight", c.experts, c.dim);
+        l.gate_b = upload_f32(f, b + "ffn.gate.bias");
+        l.bias_h = host_f32(f, b + "ffn.gate.bias");
+        l.sh_w1 = load_linear(f, b + "ffn.shared_experts.w1");
+        l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
+        l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
         expert_bytes = std::max(expert_bytes, expert_srcs(f, l, "layers." + std::to_string(il) + ".", c.experts));
         auto eit = std::find(m->eng_layers.begin(), m->eng_layers.end(), il);
         if (eit != m->eng_layers.end()) {
             l.engram = (int)(eit - m->eng_layers.begin());
-            l.eng_kv = load_linear(f, b + "engram_kv");
-            l.eng_q = upload_f32(f, b + "engram_q_norm.weight");
-            l.eng_k = upload_f32(f, b + "engram_k_norm.weight");
-            const StTensor &ew = need(f, b + "engram_embd.weight"), &es = need(f, b + "engram_embd.scale");
-            if (ew.type != QT_STBL_E4M3 || es.type != QT_STBL_E8M0 || ew.dims[0] != 256 || es.dims[0] != 8 ||
+            l.eng_kv = load_linear(f, b + "engram.wkv");
+            l.eng_q = upload_f32(f, b + "engram.q_weight");
+            l.eng_k = upload_f32(f, b + "engram.k_weight");
+            const StTensor &ew = need(f, b + "engram.embed.weight"), &es = need(f, b + "engram.embed.scale");
+            if (ew.type != DT_F8_E4M3 || es.type != DT_F8_E8M0 || ew.dims[0] != 256 || es.dims[0] != 8 ||
                 ew.dims[1] != es.dims[1])
                 throw std::runtime_error("unexpected Engram table in layer " + std::to_string(il));
             l.eng_rows_off = ew.offset, l.eng_scale_off = es.offset;
