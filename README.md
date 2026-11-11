@@ -82,7 +82,7 @@ STBL_OFFICIAL=/path/to/DeepSeek-V4.1-Flash-1017 python run.py out.pt --prompt "�
 | 极速模式（turbo，`run.py` 默认） | 4 GiB + 每位置 4 KiB（ctx 64k 约 4.3 GiB，1M 约 8 GiB） | 整机只跑 STBLarge，速度最快；上面的速度表就是这个模式 |
 | agent 模式（`serve.py` 默认） | 15 GiB（`--headroom` 可改，建议 10～15） | 可作为常驻服务运行，给其他服务留出内存 |
 
-- 极速模式假定机器上没有别的大服务（vLLM、私信助手容器等不同时运行）；留白取实测最快的一档：c-hashtable / en-story / lbv2-66f39aa7 同次对照，留 5 / 4 / 3 / 2 GiB 平均生成 16.77 / 17.05 / 16.87 / 15.77 tok/s（4 GiB 比 5 GiB 快 1.7%，偶有少量换页；2 GiB 运行中频繁换页、慢 6%）；每位置 4 KiB 给上下文与会话缓冲留量
+- 极速模式假定机器上没有别的大服务（vLLM 等其他大模型服务不同时运行）；留白取实测最快的一档：c-hashtable / en-story / lbv2-66f39aa7 同次对照，留 5 / 4 / 3 / 2 GiB 平均生成 16.77 / 17.05 / 16.87 / 15.77 tok/s（4 GiB 比 5 GiB 快 1.7%，偶有少量换页；2 GiB 运行中频繁换页、慢 6%）；每位置 4 KiB 给上下文与会话缓冲留量
 - agent 模式：原 5 提示词（每轮 256 token，每样本一个新进程）留 10 GiB 16.19 tok/s、留 15 GiB 16.04 tok/s（极速模式 16.34 tok/s）；运行中系统可用内存最低 8.4 / 13.6 GiB
 - `serve.py` 另把会话预算（`--session-budget-gib`，默认 2 GiB）留在留白之外，存下的会话不挤占留给别人的内存
 
