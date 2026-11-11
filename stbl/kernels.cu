@@ -337,10 +337,10 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
                 const uint4 *q = (const uint4 *)(row[r] - 8 + (size_t)kb0 * 16);
                 const bool on = li < nblk - kb0, last = li == NB - 1 || li == nblk - kb0 - 1;
                 uint4 a = {};
-                if (on) a = __ldcs(q);
+                if (on) a = __ldg(q);  // cached: the line it shares with the next chunk is read again soon
                 uint32_t hx = __shfl_down_sync(0xffffffffu, a.x, 1), hy = __shfl_down_sync(0xffffffffu, a.y, 1);
                 if (on && last) {
-                    const uint2 t = __ldcs((const uint2 *)(q + 1));
+                    const uint2 t = __ldg((const uint2 *)(q + 1));
                     hx = t.x, hy = t.y;
                 }
                 if (on) nx[r][0] = make_uint4(a.z, a.w, hx, hy), ns[r] = __ldcs(srow[r] + kb0);
