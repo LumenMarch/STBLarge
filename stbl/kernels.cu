@@ -1767,11 +1767,11 @@ __global__ void k_win_write(float *win, int w, const float *kvs, float *undo, co
 
 // STBL_PDL=1 launches every kernel of this file with programmatic stream serialization (Programmatic Dependent Launch):
 // it may start while the kernel before it on the stream is still running and waits for it in pdl_wait(); in a CUDA
-// graph captured from such launches the kernel-to-kernel edges are programmatic. 0 (default): plain launches.
+// graph captured from such launches the kernel-to-kernel edges are programmatic. Default on; STBL_PDL=0: plain launches.
 static bool pdl_on() {
     static const bool v = [] {
         const char *e = getenv("STBL_PDL");
-        return e && e[0] && atoi(e) != 0;
+        return !e || !e[0] || atoi(e) != 0;
     }();
     return v;
 }
