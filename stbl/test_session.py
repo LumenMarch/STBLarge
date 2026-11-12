@@ -15,6 +15,7 @@ import ctypes
 import json
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -80,14 +81,20 @@ def main():
             t = nx[k]
         return rec, t
 
+    times = {"save": [], "load": []}
+
     def save():
+        t0 = time.perf_counter()
         n = lib.stbl_state_size(m)
         buf = np.empty(n, np.uint8)
         check(lib.stbl_state_save(m, buf.ctypes.data, n))
+        times["save"].append(time.perf_counter() - t0)
         return buf
 
     def load(buf):
+        t0 = time.perf_counter()
         check(lib.stbl_state_load(m, buf.ctypes.data, buf.nbytes))
+        times["load"].append(time.perf_counter() - t0)
 
     def same(r1, r2, drafts=True):
         bad = []
@@ -130,6 +137,7 @@ def main():
     dsame = sum(x[0] == y[0] and x[1].tobytes() == y[1].tobytes() for x, y in zip(ref, r3))
     print(f"test_session: pass 3 (prefix {a.prefix} of {len(ids)} ids, {snap.nbytes / 2**20:.1f} MiB): "
           + ("bit for bit" if not bad else "DIFFER " + "; ".join(bad[:5])) + f"; drafts identical in {dsame}/{half} passes", flush=True)
+    print("test_session: " + ", ".join(f"{k} {' / '.join(f'{x * 1e3:.1f}' for x in v)} ms" for k, v in times.items()), flush=True)
     lib.stbl_close(m)
 
 
