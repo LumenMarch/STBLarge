@@ -2258,7 +2258,7 @@ __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float
 }
 
 // STBL_HC_FUSE: k_hc_dot_pos<NP> + k_hc_mixes + k_hc_pre_norm<PER, 4> in one launch, each value computed by the same code
-// as there. Blocks 0 .. mix + NP - 1: k_hc_dot_pos's blocks (fn's row prefetched into L2 before pdl_wait: weights only);
+// as there. Blocks 0 .. mix + NP - 1: k_hc_dot_pos's blocks (pf: fn's row prefetched into L2 before pdl_wait: weights only);
 // the last of them to finish runs the Sinkhorn of position p in warp p from g_hc_part (k_hc_mixes). Blocks mix + NP + p:
 // hc_pre_norm of position p, from pre_in (written before this launch; it reads none of this launch's outputs).
 __device__ unsigned g_hc_done;  // k_hc_fused's dot blocks finished; the last one sets it back to 0
@@ -2266,10 +2266,10 @@ __device__ unsigned g_hc_done;  // k_hc_fused's dot blocks finished; the last on
 template <int NP, int PER>
 __global__ void __launch_bounds__(256) k_hc_fused(float *pre, float *post, float *comb, const float *scale, const float *base,
                                                   int iters, float hc_eps, float *out, float *q, float *t0, const float *pre_in,
-                                                  const float *weight, float eps, const float *x, const float *fn, int dim) {
+                                                  const float *weight, float eps, const float *x, const float *fn, int dim, int pf) {
     constexpr int HC = 4, mix = (2 + HC) * HC;
     const int n = HC * dim, b = blockIdx.x;
-    if (b < mix)
+    if (pf && b < mix)
         for (int i = threadIdx.x * 32; i < n; i += 256 * 32) pdl_prefetch(fn + (size_t)b * n + i);
     pdl_wait();
     if (b >= mix + NP) {
@@ -2759,10 +2759,10 @@ int stbl_hc_pre_norm(float *out, float *q, float *t0, const float *x, const floa
 // stbl_hc_mixes_n (norm_eps = eps) then stbl_hc_pre_norm(out, q, t0, x, pre_in, weight, ...) in one launch (k_hc_fused)
 int stbl_hc_fused(float *pre, float *post, float *comb, float *out, float *q, float *t0, const float *x, const float *fn,
                   const float *scale, const float *base, const float *pre_in, const float *weight, int hc, int dim, int iters,
-                  float eps, float hc_eps, int n, cudaStream_t st) {
+                  float eps, float hc_eps, int n, int pf, cudaStream_t st) {
     if (kernels_old() || hc != 4 || dim != 20 * 256 || n < 1 || n > 8 || (((uintptr_t)x | (uintptr_t)fn) & 15)) return 0;
     switch (n) {
-#define HF(c) case c: launch(k_hc_fused<c, 20>, 24 + 2 * c, 256, 0, st, pre, post, comb, scale, base, iters, hc_eps, out, q, t0, pre_in, weight, eps, x, fn, dim); break;
+#define HF(c) case c: launch(k_hc_fused<c, 20>, 24 + 2 * c, 256, 0, st, pre, post, comb, scale, base, iters, hc_eps, out, q, t0, pre_in, weight, eps, x, fn, dim, pf); break;
         HF(1) HF(2) HF(3) HF(4) HF(5) HF(6) HF(7) HF(8)
 #undef HF
     }
