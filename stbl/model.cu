@@ -432,7 +432,7 @@ struct stbl_model {
     bool fuse_xq = false, xq_attn = false;
     // STBL_GEMV_MERGE bits: GEMVs that read the same input in one launch (stbl_gemv_multi, bit for bit the separate ones):
     // 1 the router with the look-ahead routers, 2 the shared expert's w1 + w3, 4 wq_a + wkv, 8 the compressor's wkv + wgate
-    int gmerge = 0;
+    int gmerge = 15;
     float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
     float *pre_mix0 = nullptr, *h0 = nullptr;
