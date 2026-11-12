@@ -59,6 +59,9 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
     const size_t need = state_size(m, m->pos);
     if (cap < need) throw std::runtime_error("state buffer too small");
     uint8_t *o = (uint8_t *)dst;
+    // One write per 4 KiB page first: pages of a fresh buffer that the copy engine faults in itself cost about 10 us each
+    // (a 30 MiB state 0.26 s, 157 MiB 1.2 s); faulted in here, 0.1 ms per 4 MiB and the copies run at full speed.
+    for (size_t i = 0; i < need; i += 4096) o[i] = 0;
     state_header(m, m->pos, (int64_t *)o);
     o += kStateHdr * 8;
     if ((int64_t)m->history.size() != m->pos) throw std::runtime_error("history out of step");
