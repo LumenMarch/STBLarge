@@ -539,6 +539,7 @@ struct stbl_model {
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
     FILE *draft_ext_log = nullptr;  // STBL_DRAFT_EXT_LOG
+    FILE *hd_draft = nullptr, *hd_main = nullptr;  // STBL_HEAD_DUMP: output head inputs of the drafts / screened forwards
     std::vector<float> ds_conf;
     int ds_pos = 0;
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
@@ -2944,8 +2945,10 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         float hv[256 + 2];  // host: the markov embedding of the newest draft, then its top two values
         int id[kMaxPos];
         std::copy_n(to_host(m, m->ds_emb, R).data(), R, hv);
+        int steps = 0;  // STBL_HEAD_DUMP: drafts whose argmax ran
         auto step = [&](int k) {  // draft k: (with the first, the output head,) markov bias, argmax and the next embedding
             const auto t0 = clk::now();
+            steps++;
             if (k == 0 && V == c.vocab) head();
             if (k == 0 && V < c.vocab) {  // STBL_DRAFT_VOCAB: logits [n][V]
                 stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
@@ -2976,6 +2979,16 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
             if (!mg) step(k);
         }
         std::copy(id, id + nv, ids);
+        if (m->hd_draft) {  // STBL_HEAD_DUMP: {pos, token, n, nv, steps, ids[kMaxPos]}, xq [n][dim], xn [n][dim]
+            int hdr[5 + kMaxPos] = {m->pos, token, n, nv, steps};
+            for (int k = 0; k < kMaxPos; k++) hdr[5 + k] = k < n && k < steps ? id[k] : -1;
+            stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
+            const std::vector<float> q = to_host(m, m->xq, n * c.dim), x = to_host(m, m->xn, n * c.dim);
+            fwrite(hdr, 4, 5 + kMaxPos, m->hd_draft);
+            fwrite(q.data(), 4, q.size(), m->hd_draft);
+            fwrite(x.data(), 4, x.size(), m->hd_draft);
+            fflush(m->hd_draft);
+        }
         trace_ev(m, 'e', 0, 0);
         m->ext_nv = nv;
         return nv;
@@ -3366,6 +3379,14 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         }
         if (full) m->hs_fallback++;
         if (m->head_screen == 2) full = true;
+        if (m->hd_main) {  // STBL_HEAD_DUMP: {pos, n, (row, count) [kMaxPos]}, xn [n][dim]
+            int hdr[2 + 2 * kMaxPos] = {m->pos, n};
+            for (int j = 0; j < n; j++) hdr[2 + 2 * j] = hs[j][0], hdr[3 + 2 * j] = hs[j][1];
+            const std::vector<float> x = to_host(m, m->xn, n * c.dim);
+            fwrite(hdr, 4, 2 + 2 * kMaxPos, m->hd_main);
+            fwrite(x.data(), 4, x.size(), m->hd_main);
+            fflush(m->hd_main);
+        }
     }
     std::vector<float> lg;
     if (full) {
@@ -3785,6 +3806,22 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->ev_freq.assign((size_t)(c.layers + 3) * c.experts, 0.0);  // the draft blocks' too
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_COSTLOG");
+    // STBL_HEAD_DUMP=<dir>: the draft's FP8 head copy (head8.bin, head8_s.bin) and, per draft round with a rule
+    // (draft.bin) and per screened forward (main.bin), the output head's inputs, for sim/head_screen4.py
+    if (const char *hd = getenv("STBL_HEAD_DUMP"); hd && hd[0] && m->ds_head8) {
+        const std::string d = hd;
+        auto put = [&](const char *name, const void *p, size_t bytes) {
+            std::vector<uint8_t> h(bytes);
+            CK(cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
+            FILE *f = fopen((d + name).c_str(), "wb");
+            if (!f || fwrite(h.data(), 1, bytes, f) != bytes) throw std::runtime_error("cannot write STBL_HEAD_DUMP");
+            fclose(f);
+        };
+        put("/head8.bin", m->ds_head8, (size_t)c.vocab * c.dim);
+        put("/head8_s.bin", m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32));
+        m->hd_draft = fopen((d + "/draft.bin").c_str(), "wb"), m->hd_main = fopen((d + "/main.bin").c_str(), "wb");
+        if (!m->hd_draft || !m->hd_main) throw std::runtime_error("cannot open STBL_HEAD_DUMP");
+    }
     const char *dg = getenv("STBL_DSGUESS");
     m->dsguess = dg && dg[0] ? atoi(dg) : 0;
     m->dsg.assign((size_t)c.layers * 6, 0);
