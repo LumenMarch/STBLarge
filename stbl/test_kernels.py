@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
+CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
 sys.path[:0] = [os.path.join(HERE, "..", "ref"), os.path.join(CKPT, "inference")]
 import kernel as K  # noqa: E402  (reference kernels)
 import model as M  # noqa: E402  (official model.py)

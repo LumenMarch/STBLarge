@@ -19,7 +19,7 @@ ap.add_argument("--max", type=int, default=0, help="only the first N tokens of e
 a = ap.parse_args()
 os.environ.setdefault("STBL_PREFILL_LAYERWISE", "1")
 os.environ.setdefault("STBL_DSPARK", "1")
-CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
+CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
 spec = json.load(open(a.ids))
 segs = [t["ids"] for t in spec["turns"][:a.segments]]
 if a.max:

@@ -11,7 +11,7 @@ lib_path, ids_path, N, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.arg
 os.makedirs(out, exist_ok=True)
 os.environ.update(STBL_PREFILL_LAYERWISE="1", STBL_DUMP=f"{out}/dec.h", STBL_DUMP_ATTN=f"{out}/attn.bin",
                   STBL_DUMP_MOE=f"{out}/moe.bin", STBL_PF_DUMP=f"{out}/pf.h", STBL_GRAPH="0")
-CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
+CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
 toks = json.load(open(ids_path))["turns"][0]["ids"][:N]
 lib = ctypes.CDLL(lib_path)
 P, I = ctypes.c_void_p, ctypes.c_int

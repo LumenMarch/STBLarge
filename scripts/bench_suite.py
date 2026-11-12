@@ -4,7 +4,7 @@
 （专家缓存冷启动，同 run.py）。速度指标：每样本 decode tok/s =（生成 token 数 - 每轮 1）/ 解码秒数（不含预填）；
 合并平均 = 全部样本 decode tok/s 的算术平均（每样本一票）。
 
-用法：
+用法（DIR 默认 STBL_BENCH，否则仓库内 bench/；模型目录 --model DIR，默认 STBL_OFFICIAL，否则 ~/models/DeepSeek-V4.1-Flash-1017）：
   bench_suite.py fetch [--bench DIR]                       下载钉死版本的基准文件（只取用到的样本）
   bench_suite.py build [--bench DIR]                       编码成 token id：DIR/inputs/<样本>.json
   bench_suite.py run OUT NAME [--bench DIR] [--lib SO] [--tokens N]  跑一个样本（N：每轮生成上限）：OUT/NAME.pt（逐轮 token id）、OUT/NAME.json（统计）
@@ -27,8 +27,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
-CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
-BENCH = "/home/joyzhang14/research/stblarge/bench"
+CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
+BENCH = os.path.expanduser(os.environ.get("STBL_BENCH", os.path.join(APP, "bench")))  # --bench 优先
 SYSTEM = "You are a helpful assistant"  # 原 5 提示词沿用的系统提示
 PROMPTS = {  # 原 5 提示词
     "c-hashtable": "Write a complete C hash table implementation with string keys, insert, find, delete, and a test main. Output only C code.",
@@ -345,13 +345,18 @@ def summary(out):
 
 
 def main():
+    global CKPT
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["fetch", "build", "run", "summary"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--bench", default=BENCH)
     ap.add_argument("--lib", default=os.path.join(APP, "stbl", "libstbl.so"))
     ap.add_argument("--tokens", type=int, default=0, help="run：每轮生成上限（默认按套件定义）")
+    ap.add_argument("--model", default=CKPT, help="官方检查点目录")
     a = ap.parse_args()
+    CKPT = os.path.expanduser(a.model)
+    if a.cmd in ("build", "run") and not os.path.isfile(os.path.join(CKPT, "config.json")):
+        sys.exit(f"{CKPT} 里没有官方检查点（缺 config.json）：按 README「快速开始」下载，或用 --model DIR / STBL_OFFICIAL=DIR 指定")
     if a.cmd == "fetch":
         fetch(a.bench)
     elif a.cmd == "build":

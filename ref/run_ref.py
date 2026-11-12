@@ -25,7 +25,7 @@ import numpy as np
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
+CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
 sys.path[:0] = [HERE, os.path.join(CKPT, "inference"), os.path.join(CKPT, "encoding")]
 
 import model as M  # noqa: E402  (official inference/model.py)

@@ -5,7 +5,7 @@ usage: prof_prefill.py LIB.so IDS.json [N [LOGITS.f32]]   (uses the GPU: run as 
 import ctypes, json, os, sys, time
 
 os.environ.setdefault("STBL_PREFILL_LAYERWISE", "1")
-CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
+CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
 ids = json.load(open(sys.argv[2]))["turns"][0]["ids"]
 if len(sys.argv) > 3:
     ids = ids[:int(sys.argv[3])]

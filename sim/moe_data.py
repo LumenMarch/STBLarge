@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 L, K, DIM, E = 40, 6, 5120, 384
-CKPT = os.environ.get("STBL_OFFICIAL", "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017")
+CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
 
 
 def read_part(path, with_x=True):

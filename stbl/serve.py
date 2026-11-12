@@ -1,7 +1,7 @@
 """STBLarge persistent server: the model and its expert cache stay loaded across requests.
 
 usage: serve.py [--mode agent|turbo] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
-                [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO]
+                [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--model DIR]
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens), greedy only, one request at a
 time (the others wait). Prompts use the checkpoint's own encoding (encoding/encode_messages, chat mode; "thinking_mode":
@@ -43,7 +43,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from run import CKPT, MODES, VerifyCost, apply_mode, drafts_to_verify  # noqa: E402
+from run import CKPT, MODES, VerifyCost, apply_mode, drafts_to_verify, use_model  # noqa: E402
 
 GiB = 1 << 30
 MODEL = os.path.basename(CKPT.rstrip("/"))
@@ -538,6 +538,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global CKPT, MODEL
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=list(MODES), default="agent")
     ap.add_argument("--port", type=int, default=8008)
@@ -550,7 +551,10 @@ def main():
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
     ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+    ap.add_argument("--model", default=CKPT, help="official checkpoint directory (default: STBL_OFFICIAL or ~/models/DeepSeek-V4.1-Flash-1017)")
     a = ap.parse_args()
+    CKPT = use_model(a.model)
+    MODEL = os.path.basename(CKPT.rstrip("/"))
     if a.headroom is not None:
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:

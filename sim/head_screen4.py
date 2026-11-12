@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-CK = "/home/joyzhang14/models/DeepSeek-V4.1-Flash-1017"
+CK = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
 V, D, R, KMAX = 129280, 5120, 256, 8
 dev = "cuda"
 torch.backends.cuda.matmul.allow_tf32 = False
