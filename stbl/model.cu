@@ -397,9 +397,9 @@ struct stbl_model {
     int64_t ev_pos0 = 0, ev_off = 0;
     double ev_half = 128;
     std::vector<double> ev_freq;
-    // STBL_HEAT_SOFT=RHO[,K] (off when unset or 0): in decoding, the unrouted experts at rank r = 7..K (default 12) of a
+    // STBL_HEAT_SOFT=RHO[,K] (default 0.5,12; =0 off): in decoding, the unrouted experts at rank r = 7..K (default 12) of a
     // position's ranking also add RHO^(r - 6) uses to the decayed use counts (the largest over the forward's positions)
-    double ev_soft = 0;
+    double ev_soft = 0.5;
     int ev_soft_k = 12;
     float *router3 = nullptr;
     float *route_h = nullptr;  // pinned: router, router2, router3 scores ([kMaxPos][experts] each)
