@@ -1,6 +1,6 @@
 """One layer-wise prefill of a bench input's first turn (first N tokens), timed; for profiling (nsys) and quick timings.
 
-usage: prof_prefill.py LIB.so IDS.json [N [LOGITS.f32]]   (uses the GPU: run as an stb task; LOGITS: the last position's logits)
+usage: prof_prefill.py LIB.so IDS.json [N [LOGITS.f32]]   (uses the GPU: run alone on the machine; LOGITS: the last position's logits)
 """
 import ctypes, json, os, sys, time
 

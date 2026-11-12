@@ -1,6 +1,6 @@
 """stbl_sparse_attn_n + stbl_win_write (all positions of a forward at once) against the position-by-position sequence
 (window slot copy, stbl_attn_idx, stbl_sparse_attn), bit for bit: outputs, window cache and saved slots.
-Run as an stb task (uses the GPU): python test_attn_batch.py
+Run alone on the machine (uses the GPU): python test_attn_batch.py
 """
 
 import ctypes

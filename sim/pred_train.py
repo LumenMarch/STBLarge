@@ -1,7 +1,7 @@
 """Learned next-layer expert predictor vs the stale router (train on one collect_moe.py set, test on another).
 
 usage: pred_train.py TRAIN_DIR TEST_DIR [--ahead 1] [--rank 64] [--epochs 30] [--loss ce|bce] [--lr 3e-4]
-(GPU, as an stb task)
+(GPU, alone on the machine)
 For layer L+a (a = --ahead), from layer L of the same forward: base = sqrtsoftplus(W[L+a] x[L]) + b[L+a]
 (the stale-router score the engine ranks by). Models, each per target layer, trained with BCE on the
 positions' routed experts (bce: per expert; ce: softmax over the 384 against the routed set, 1/6 each);

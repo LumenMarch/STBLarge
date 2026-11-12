@@ -1,4 +1,4 @@
-"""Router inputs and routes of speculative decoding, for predictor work (run as an stb task).
+"""Router inputs and routes of speculative decoding, for predictor work (run alone on the machine).
 
 usage: collect_moe.py OUTDIR [--prompts scripts/prompts_train.json] [--tokens 64] [--conf 1]
 Loads the engine once and decodes every prompt as run.py --spec does (8-position prefill, DSpark drafts

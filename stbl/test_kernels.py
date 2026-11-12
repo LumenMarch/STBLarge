@@ -2,7 +2,7 @@
 
 Each test feeds the same random bf16-valued inputs to the official code (with the reference kernels)
 and to the STBLarge kernel, and requires agreement within float summation-order noise.
-Run as an stb task (uses the GPU): python test_kernels.py
+Run alone on the machine (uses the GPU): python test_kernels.py
 """
 
 import ctypes

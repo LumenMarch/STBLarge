@@ -7,7 +7,7 @@
 // paced to a rate (GB/s of codes + scales) or back to back (4 in flight). SSD modes read FILE with O_DIRECT on 4 threads
 // into pinned stages (and copy each piece as it comes). Every kernel and copy is timed by events against one origin,
 // so each kernel's overlap with the copies (the union of copy intervals) is known.
-// usage: bench_landbw FILE [seconds per mode = 1.5]   (uses the GPU and reads FILE: run as an stb task)
+// usage: bench_landbw FILE [seconds per mode = 1.5]   (uses the GPU and reads FILE: run alone on the machine)
 // Build: nvcc -O2 -std=c++17 -arch=sm_121 -o bench_landbw bench_landbw.cu -I../stbl -L../stbl -lstbl -Xlinker -rpath=../stbl
 #include <cuda_runtime.h>
 #include <fcntl.h>

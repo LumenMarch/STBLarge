@@ -1,6 +1,6 @@
 """Engine DSpark drafts against the official reference's (ref/run_ref.py --dspark), on the real model.
 
-usage: test_draft.py REF.pt   (REF has prompt_ids, ids, drafts; run as an stb task)
+usage: test_draft.py REF.pt   (REF has prompt_ids, ids, drafts; run alone on the machine)
 Feeds prompt + the reference's tokens one position at a time; before feeding ids[s] (s >= 1) it drafts
 after ids[s] and compares with the reference's drafts[s - 1]. Prints how many of the 5 draft tokens
 match the reference's, and the accepted length of each against the reference's greedy tokens.

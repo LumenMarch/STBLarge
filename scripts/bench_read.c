@@ -1,6 +1,6 @@
 // Aggregate O_DIRECT read throughput for expert-sized random regions: threads x pread vs one io_uring.
 //
-// usage: bench_read FILE [seconds]   (reads only; run as an stb task so nothing else uses the SSD)
+// usage: bench_read FILE [seconds]   (reads only; run alone on the machine so nothing else uses the SSD)
 // Each read job is a random 4 KiB-aligned region of 6,266,880 bytes (one expert part: gate, up or down)
 // read in pieces of P bytes. pread: T threads each read pieces back to back. io_uring: one thread keeps
 // QD pieces in flight with registered buffers (IORING_OP_READ_FIXED). Prints GB/s per configuration.

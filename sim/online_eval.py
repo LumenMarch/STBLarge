@@ -1,7 +1,7 @@
 """Online (test-time) adaptation of the expert predictor: does learning from the routes the current
 generation has just produced predict the uncached experts better than the stale router?
 
-usage: online_eval.py TESTDIR [--ahead 1] [--rank 16] [--lr 1e-2] [--slots 4929]   (GPU, an stb task)
+usage: online_eval.py TESTDIR [--ahead 1] [--rank 16] [--lr 1e-2] [--slots 4929]   (GPU, alone on the machine)
 Per prompt (from an empty LRU cache, as pred_cold.py), per target layer t = L + ahead, the forwards are
 taken in generation order: rank layer t's uncached experts from layer L's FFN input, score the ranking
 (B uncached reads per layer: precision and coverage of the uncached routed experts), then take one

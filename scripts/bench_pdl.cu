@@ -8,7 +8,7 @@
 // Each variant's final output is compared bit for bit with the plain stream's; a graph captured from PDL launches
 // lists its kernel-to-kernel edges by type. Reference: one GEMV over all layers' 8192 x 5120 weights at once (steady
 // bandwidth), so a chain's loss over its bytes at that bandwidth is the seams plus the kernels' ramp-up and tails.
-// usage: bench_pdl [layers = 8] [reps = 40]   (uses the GPU: run as an stb task)
+// usage: bench_pdl [layers = 8] [reps = 40]   (uses the GPU: run alone on the machine)
 // Build: nvcc -O3 -std=c++17 -arch=sm_121 -o bench_pdl bench_pdl.cu
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>

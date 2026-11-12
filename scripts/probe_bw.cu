@@ -1,6 +1,6 @@
 // Read bandwidth ceiling of the GPU on data much larger than L2, and how the memory is mapped (huge pages).
 //
-// usage: probe_bw FILE [GiB per buffer = 2]   (run as an stb task: it uses the GPU and, for the traffic rows, reads the SSD)
+// usage: probe_bw FILE [GiB per buffer = 2]   (run alone on the machine: it uses the GPU and, for the traffic rows, reads the SSD)
 // 3 buffers per memory kind, rotated between launches. Sweeps: threads per block x blocks, bytes per load (4 / 8 / 16),
 // __ldcs against plain loads, access pattern (strided: thread t reads element t, t + T, ...: a warp's loads are
 // consecutive, as the GEMV kernels read; chunk: each thread its own contiguous range; block: each block its own range,

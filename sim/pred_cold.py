@@ -1,4 +1,4 @@
-"""Miss-aware predictor: train and rank only over experts not in the cache (offline, GPU as an stb task).
+"""Miss-aware predictor: train and rank only over experts not in the cache (offline, GPU, alone on the machine).
 
 usage: pred_cold.py TRAIN_DIR TEST_DIR [--ahead 1] [--rank 64] [--epochs 30] [--lr 3e-4] [--slots 4929] [--save FILE]
 Each prompt replays an LRU cache of SLOTS experts from empty (every routed expert enters; prefetches are not

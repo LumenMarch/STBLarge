@@ -3,7 +3,7 @@
 hc_mixes dot products (positions 1..8), sparse attention, the routed experts' MXFP4 GEMVs (column counts 1..8, random shapes
 bitwise), the FP8 GEMVs of the attention and shared expert (n = 2..8) and the BF16 router and output head GEMVs (n >= 2).
 
-usage: bench_kern.py REF.so [OTHER.so ...]   (uses the GPU: run as an stb task)
+usage: bench_kern.py REF.so [OTHER.so ...]   (uses the GPU: run alone on the machine)
 """
 import ctypes, random, re, sys
 import torch

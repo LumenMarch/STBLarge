@@ -2,7 +2,7 @@
 sequence one token at a time while hooks record, for chosen layers, each step's input residual stream
 (before Engram where the layer has one), incoming pre_mix, output stream and outgoing pre_mix. The same
 inputs go through the engine's stbl_block_test for that layer alone; per-step errors should stay at the
-bf16 rounding level. Loads the model: run as an stb task.
+bf16 rounding level. Loads the model: run alone on the machine.
 
 usage: test_layers.py REF_RESULT.pt [layers, default 0,1,2,14,20] [stages]
 REF_RESULT.pt is a run_ref.py output; its prompt_ids + ids form the sequence (teacher forcing).

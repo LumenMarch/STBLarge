@@ -1,6 +1,6 @@
 """Bandwidth of the libstbl.so GEMV kernels at the decode shapes (random weights, no model).
 
-Seconds of GPU time and well under 1 GB, so it may run outside an stb task: python bench_gemv.py
+Seconds of GPU time and well under 1 GB, so it may run next to other work: python bench_gemv.py
 """
 
 import ctypes

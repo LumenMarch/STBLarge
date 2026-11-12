@@ -1,6 +1,6 @@
 """Multi-column GEMVs (stbl_gemv_*_n) against n one-column calls: bitwise, plus time per call.
 
-usage: test_ncol.py   (seconds, under 1 GB: may run outside an stb task)
+usage: test_ncol.py   (seconds, under 1 GB: may run next to other work)
 """
 import ctypes, os
 import torch

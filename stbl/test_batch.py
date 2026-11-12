@@ -1,4 +1,4 @@
-"""Several-position forwards against one-position forwards, on the real model (run as an stb task).
+"""Several-position forwards against one-position forwards, on the real model (run alone on the machine).
 
 usage: test_batch.py REF.pt [--extra N]
 REF.pt is a run.py output (prompt_ids, ids, logits). Pass 1 feeds prompt + generated ids one position

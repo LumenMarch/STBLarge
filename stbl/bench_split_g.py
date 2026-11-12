@@ -1,7 +1,7 @@
 """Groupings of the expert GEMV on the checkpoint layout (STBL_MX_G = 41 / 21 / 12, set by the caller) against the 17-byte
 blocks' default, for column patterns of decode (verify forwards: about 1..2 columns per expert) on the real shapes.
 
-usage: STBL_MX_G=21 bench_split_g.py LIB.so   (uses the GPU: run as an stb task)
+usage: STBL_MX_G=21 bench_split_g.py LIB.so   (uses the GPU: run alone on the machine)
 """
 import ctypes, os, random, sys
 import torch

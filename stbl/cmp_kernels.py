@@ -1,6 +1,6 @@
 """Bitwise comparison of kernels in two builds of libstbl.so (MXFP4 / FP8 GEMV, hc_mixes, sparse_attn), random inputs.
 
-usage: cmp_kernels.py NEW.so OLD.so   (seconds, under 1 GB: may run outside an stb task)
+usage: cmp_kernels.py NEW.so OLD.so   (seconds, under 1 GB: may run next to other work)
 """
 import ctypes, sys
 import torch

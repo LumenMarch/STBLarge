@@ -1,7 +1,7 @@
 """Prefill kernels (prefill_kernels.cuh): bitwise checks against the decode GEMVs and throughput, plus the FP8 tensor-core
 comparison (how often an m16n8k32 e4m3 MMA's block sum differs from the GEMV tree's) and peak rates.
 
-usage: bench_prefill.py LIB.so [tree]   (uses the GPU: run as an stb task; `tree`: only the tree GEMMs)
+usage: bench_prefill.py LIB.so [tree]   (uses the GPU: run alone on the machine; `tree`: only the tree GEMMs)
 """
 import ctypes, struct, sys, time
 import torch

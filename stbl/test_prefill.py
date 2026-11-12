@@ -1,7 +1,7 @@
 """Layer-wise prefill (stbl_prefill) against the decode path (stbl_step_n, 8 positions per forward) in one process: the
 logits of the prompt's last position and of the steps after it, and the DSpark drafts after it, compared bit for bit.
 
-usage: test_prefill.py LIB.so IDS.json [--ctx N] [--steps N]   (uses the GPU: run as an stb task)
+usage: test_prefill.py LIB.so IDS.json [--ctx N] [--steps N]   (uses the GPU: run alone on the machine)
 IDS.json: a bench_suite.py input (turns[0].ids is the prompt; with --segments the first turns are fed as segments with a
 few decode steps between them). Opens the engine with STBL_PREFILL_LAYERWISE=1 and STBL_DSPARK=1 (the caller's other
 STBL_PF_* settings apply).

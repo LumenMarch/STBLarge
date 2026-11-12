@@ -1,7 +1,7 @@
 """stbl_gemv_mxfp4_cols as moe() calls it: 8 experts per call (gate+up 16 matrices, then down 8),
 rotating over 64 experts (1.2 GB, far beyond L2).
 
-usage: bench_cols.py [LIBSTBL.so] [--host | --malloc | --managed]   (seconds, no model: may run outside an stb task)
+usage: bench_cols.py [LIBSTBL.so] [--host | --malloc | --managed]   (seconds, no model: may run next to other work)
 --host puts the expert weights in pinned host memory that the kernels read directly (zero copy); --malloc in
 pageable memory from malloc (read through ATS); --huge in anonymous mmap memory advised to transparent huge
 pages; --managed in cudaMallocManaged memory.

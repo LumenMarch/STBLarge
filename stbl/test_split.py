@@ -4,7 +4,7 @@ for the decode kernels (stbl_gemv_mxfp4_cols_split vs stbl_gemv_mxfp4_cols, 1..1
 one-column stbl_gemv_mxfp4; and with the experts in pinned host memory, codes at an 8-byte offset or aligned) and the prefill tree GEMM (stbl_pf_tree fmt 2 vs 1, both row counts per thread), on the real
 expert shapes (gate / up 2304 x 5120, down 5120 x 2304); then the time per call of both layouts.
 
-usage: test_split.py LIB.so   (uses the GPU: run as an stb task)
+usage: test_split.py LIB.so   (uses the GPU: run alone on the machine)
 """
 import ctypes, random, struct, sys
 import torch

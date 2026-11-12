@@ -1,4 +1,4 @@
-"""Session state save / restore against an unswitched run, on the real model (run as an stb task).
+"""Session state save / restore against an unswitched run, on the real model (run alone on the machine).
 
 usage: test_session.py INPUT.json OTHER.json [--prefix N] [--passes P] [--ctx C]
 INPUT / OTHER are bench_suite.py inputs (their first turn's ids). Pass 1 prefills INPUT and decodes P passes (DSpark drafts,

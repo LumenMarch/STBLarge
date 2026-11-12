@@ -2,7 +2,7 @@
 attention, i.e. as soon as layer t - 1 is done), against the stale router (layer t's router on layer t - 1's
 FFN input, known one sublayer earlier). For the uncached experts that the reads are about.
 
-usage: attn_eval.py DATADIR [--slots 4929]   (GPU, an stb task; collect_moe.py output with attn-<k>.bin)
+usage: attn_eval.py DATADIR [--slots 4929]   (GPU, alone on the machine; collect_moe.py output with attn-<k>.bin)
 The attention input a_t (hc_pre before attn_norm) goes through layer t's ffn_norm (rms * weight) in place of
 the FFN input it misses (the attention's own output). Every prompt replays an LRU cache from empty (as
 pred_cold.py); per verify forward and target layer, the uncached experts are ranked by the probability that

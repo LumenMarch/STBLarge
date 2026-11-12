@@ -1,7 +1,7 @@
 // CPU MXFP4 GEMV throughput on expert-sized matrices: how many GB/s of expert weights the cores can
 // multiply while the GPU is idle (or busy with its own kernels, started separately).
 //
-// usage: bench_cpu_mxfp4 [threads ...]   (run as an stb task; allocates about 1.6 GB)
+// usage: bench_cpu_mxfp4 [threads ...]   (run alone on the machine; allocates about 1.6 GB)
 // Weights: 128 experts of gate + up (4608 rows x 5120) as e2m1 nibbles (rows x 2560 bytes) plus one
 // e8m0 scale per 32 (rows x 160 bytes), rotated so nothing stays in cache. Each thread takes a share of
 // an expert's rows: per 32-block, NEON table lookup of the nibbles to int8 (2 x e2m1), widened to f32

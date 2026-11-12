@@ -4,7 +4,7 @@ on copy streams, as the engine lands them: repacked into 17-byte blocks (stbl_mx
 read (cudaMemcpyAsync, the checkpoint's layout). Prints the GEMVs' time alone and with the landings, the extra GPU time
 per landed expert, and how long the landings themselves took.
 
-usage: bench_land.py LIB.so   (uses the GPU: run as an stb task)
+usage: bench_land.py LIB.so   (uses the GPU: run alone on the machine)
 """
 import ctypes, sys
 import torch

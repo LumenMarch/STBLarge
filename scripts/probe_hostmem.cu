@@ -1,6 +1,6 @@
 // Which memory can an expert read land in directly (O_DIRECT, no staging copy), and how fast do GPU kernels read it?
 //
-// usage: probe_hostmem FILE [GiB]   (run as an stb task: it uses the GPU and reads the SSD)
+// usage: probe_hostmem FILE [GiB]   (run alone on the machine: it uses the GPU and reads the SSD)
 // For each allocation kind (cudaMalloc, cudaMallocHost, aligned_alloc + cudaHostRegister, plain pageable mmap,
 // cudaMallocManaged): allocation time, an O_DIRECT pread of 64 MiB from FILE into it (ok / errno, GB/s), and the GPU's
 // streaming read bandwidth over the whole buffer (16-byte loads, as the expert GEMVs do), best of 5.

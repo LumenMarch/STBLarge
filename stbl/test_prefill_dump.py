@@ -2,7 +2,7 @@
 stbl_step with STBL_DUMP (residual stream after every layer), STBL_DUMP_ATTN (attention inputs) and STBL_DUMP_MOE (routes,
 router inputs), then the same tokens through stbl_prefill with STBL_PF_DUMP and the same dumps, and compares them.
 
-usage: test_prefill_dump.py LIB.so IDS.json N OUTDIR   (uses the GPU: run as an stb task)
+usage: test_prefill_dump.py LIB.so IDS.json N OUTDIR   (uses the GPU: run alone on the machine)
 """
 import ctypes, json, os, sys
 import numpy as np

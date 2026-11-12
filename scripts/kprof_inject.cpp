@@ -1,4 +1,4 @@
-// GPU timeline without nsys (which the stb sandbox cannot run): a CUPTI injection library. With
+// GPU timeline without nsys (which a sandboxed run cannot use): a CUPTI injection library. With
 // CUDA_INJECTION64_PATH=libkprof.so and KPROF_OUT=FILE, every kernel, memcpy and memset of the process is
 // written to FILE as "K|C|S start_ns end_ns stream name-or-bytes" lines when the process exits. KPROF_API=1 also writes
 // every CUDA runtime call as "R start_ns end_ns thread correlation cbid" and each kernel / copy / memset again as
