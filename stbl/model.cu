@@ -430,6 +430,9 @@ struct stbl_model {
     // for attention part 0 (block_front); xq2: q_norm's quantization.
     int fuse = 3, fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm; 64: hc_pre on its own before the fused norm
     bool fuse_xq = false, xq_attn = false;
+    // STBL_GEMV_MERGE bits: GEMVs that read the same input in one launch (stbl_gemv_multi, bit for bit the separate ones):
+    // 1 the router with the look-ahead routers, 2 the shared expert's w1 + w3, 4 wq_a + wkv, 8 the compressor's wkv + wgate
+    int gmerge = 0;
     float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
     float *pre_mix0 = nullptr, *h0 = nullptr;
@@ -1651,14 +1654,26 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     const bool rjoin = (m->fuse & 2) && !learned1 && !learned2 && (nr == 1 || ahead) &&
                        m->router2 == m->router + (size_t)kMaxPos * E && m->router3 == m->router2 + (size_t)kMaxPos * E;
     const size_t rspan = (size_t)(nr - 1) * kMaxPos * E + (size_t)n * E;
-    router_gemv(l, m->router, x, E, c.dim, n, m->st);
+    bool rm = false;  // STBL_GEMV_MERGE bit 1: the routers in one launch
+    if ((m->gmerge & 1) && nr > 1) {
+        float *ry[3];
+        const void *rw[3];
+        const int rr[3] = {E, E, E}, r0[3] = {0, 0, 0};
+        int nm = 0;
+        ry[nm] = m->router, rw[nm++] = l.gate16;
+        if (ahead) ry[nm] = m->router2, rw[nm++] = m->L[il + 1].gate16;
+        if (ahead2) ry[nm] = m->router3, rw[nm++] = m->L[il + 2].gate16;
+        rm = std::all_of(rw, rw + nm, [](const void *p) { return p != nullptr; }) &&
+             stbl_gemv_multi(0, nm, ry, rw, nullptr, rr, r0, x, (size_t)c.dim, c.dim, n, m->st);
+    }
+    if (!rm) router_gemv(l, m->router, x, E, c.dim, n, m->st);
     if (!rjoin) stbl_sqrt_softplus(m->router, n * E, m->st);
     if (ahead) {
-        router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
+        if (!rm) router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
         if (!rjoin) stbl_sqrt_softplus(m->router2, n * E, m->st);
     }
     if (ahead2) {
-        router_gemv(m->L[il + 2], m->router3, x, E, c.dim, n, m->st);
+        if (!rm) router_gemv(m->L[il + 2], m->router3, x, E, c.dim, n, m->st);
         if (!rjoin) stbl_sqrt_softplus(m->router3, n * E, m->st);
     }
     // with rjoin the scores go straight into route_h (pinned, device-accessible): no copy node (its ~7 us seam on each side)
@@ -1677,9 +1692,21 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     CK(m->capturing ? cudaEventRecordWithFlags(m->route_ev[il & 1], m->st, cudaEventRecordExternal)
                     : cudaEventRecord(m->route_ev[il & 1], m->st));
     mark(m, T_SHARED);
-    if (moe_xq_early(m, l)) {  // STBL_FUSE bit 2: x's quantization is in moe_xq
-        stbl_gemv_fp8_n(m->moe_g, l.sh_w1.w, l.sh_w1.s, m->moe_xq, l.sh_w1.rows, l.sh_w1.k, 1, n, m->st);
-        stbl_gemv_fp8_n(m->moe_u, l.sh_w3.w, l.sh_w3.s, m->moe_xq, l.sh_w3.rows, l.sh_w3.k, 1, n, m->st);
+    // STBL_GEMV_MERGE bit 2: w1 and w3 in one launch (x quantized first, as gemv_n would)
+    const bool sm = (m->gmerge & 2) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3 && l.sh_w1.k == l.sh_w3.k;
+    const float *sxq = moe_xq_early(m, l) ? m->moe_xq : nullptr;  // STBL_FUSE bit 2: x's quantization is in moe_xq
+    if (!sxq && sm) {
+        stbl_act_quant_fp8_to(m->xq, x, n * l.sh_w1.k, m->st);
+        sxq = m->xq;
+    }
+    if (sxq) {
+        float *sy[2] = {m->moe_g, m->moe_u};
+        const void *sw[2] = {l.sh_w1.w, l.sh_w3.w}, *ss[2] = {l.sh_w1.s, l.sh_w3.s};
+        const int sr[2] = {l.sh_w1.rows, l.sh_w3.rows}, s1[2] = {1, 1};
+        if (!sm || !stbl_gemv_multi(1, 2, sy, sw, ss, sr, s1, sxq, 0, l.sh_w1.k, n, m->st)) {
+            stbl_gemv_fp8_n(m->moe_g, l.sh_w1.w, l.sh_w1.s, sxq, l.sh_w1.rows, l.sh_w1.k, 1, n, m->st);
+            stbl_gemv_fp8_n(m->moe_u, l.sh_w3.w, l.sh_w3.s, sxq, l.sh_w3.rows, l.sh_w3.k, 1, n, m->st);
+        }
     } else {
         gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
         gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == DT_F8_E4M3);
@@ -2268,12 +2295,24 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     const int *cs_pos = m->graph_now ? (const int *)m->d_pos : nullptr;
     if (!m->graph_now) cs += (size_t)m->pos * c.rope;
     if (part == 0) {
-        gemv_n(m, l.wq_a, m->t0, x, n, true, m->xq_attn && l.wq_a.type == DT_F8_E4M3);
+        // STBL_GEMV_MERGE bit 4: wq_a and wkv in one launch, wkv's output in t0 past wq_a's kMaxPos rows
+        const bool am = (m->gmerge & 4) && l.wq_a.type == DT_F8_E4M3 && l.wkv.type == DT_F8_E4M3 && l.wq_a.k == l.wkv.k;
+        float *kvt = m->t0;
+        bool amd = false;
+        if (am) {
+            if (!m->xq_attn) stbl_act_quant_fp8_to(m->xq, x, n * l.wq_a.k, m->st);
+            float *ay[2] = {m->t0, m->t0 + (size_t)kMaxPos * l.wq_a.rows};
+            const void *aw[2] = {l.wq_a.w, l.wkv.w}, *as[2] = {l.wq_a.s, l.wkv.s};
+            const int ar[2] = {l.wq_a.rows, l.wkv.rows}, a1[2] = {1, 1};
+            amd = stbl_gemv_multi(1, 2, ay, aw, as, ar, a1, m->xq, 0, l.wq_a.k, n, m->st);
+            if (amd) kvt = ay[1];
+        }
+        if (!amd) gemv_n(m, l.wq_a, m->t0, x, n, true, (am || m->xq_attn) && l.wq_a.type == DT_F8_E4M3);
         const bool q2 = fz && !(m->fuse_skip & 2) && stbl_norm_q(m->qr, m->xq2, m->t0, l.q_norm, n, c.q_rank, c.eps, nullptr, nullptr, 0, m->st);
         if (!q2) stbl_rms_norm(m->qr, m->t0, l.q_norm, n, c.q_rank, c.eps, m->st);
-        gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == DT_F8_E4M3);  // before wq_b, which requantizes m->xq
-        if (!fz || (m->fuse_skip & 4) || !stbl_norm_q(m->kvs, nullptr, m->t0, l.kv_norm, n, c.head_dim, c.eps, cs, cs_pos, c.rope, m->st)) {
-            stbl_rms_norm(m->kvs, m->t0, l.kv_norm, n, c.head_dim, c.eps, m->st);
+        if (!amd) gemv_n(m, l.wkv, m->t0, x, n, true, l.wq_a.type == DT_F8_E4M3);  // before wq_b, which requantizes m->xq
+        if (!fz || (m->fuse_skip & 4) || !stbl_norm_q(m->kvs, nullptr, kvt, l.kv_norm, n, c.head_dim, c.eps, cs, cs_pos, c.rope, m->st)) {
+            stbl_rms_norm(m->kvs, kvt, l.kv_norm, n, c.head_dim, c.eps, m->st);
             rope_pos(m, ratio, m->kvs, c.head_dim, n, 1, c.head_dim, 0);
             stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
         }
@@ -2281,9 +2320,16 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
         else gemv_n(m, l.wq_b, m->q, m->qr, n, true);
         rope_pos(m, ratio, m->q, qd, n, c.heads, c.head_dim, 0);
         if (ratio) {
-            if (l.kv_source) {
-                gemv_n(m, l.comp_wkv, m->compk, x, n, ratio == 1);
-                if (ratio > 1) gemv_n(m, l.comp_gate, m->compg, x, n, false);
+            if (l.kv_source) {  // STBL_GEMV_MERGE bit 8: wkv and wgate in one launch
+                const bool cm = (m->gmerge & 8) && ratio > 1 && l.comp_wkv.type == DT_BF16 && l.comp_gate.type == DT_BF16 &&
+                                l.comp_wkv.k == l.comp_gate.k;
+                float *cy[2] = {m->compk, m->compg};
+                const void *cw[2] = {l.comp_wkv.w, l.comp_gate.w};
+                const int cr[2] = {l.comp_wkv.rows, l.comp_gate.rows}, c0[2] = {0, 0};
+                if (!cm || !stbl_gemv_multi(0, 2, cy, cw, nullptr, cr, c0, x, (size_t)l.comp_wkv.k, l.comp_wkv.k, n, m->st)) {
+                    gemv_n(m, l.comp_wkv, m->compk, x, n, ratio == 1);
+                    if (ratio > 1) gemv_n(m, l.comp_gate, m->compg, x, n, false);
+                }
             }
             if (l.index_source) {
                 if (q2 && l.idx_wq_b.type == DT_F8_E4M3)
@@ -3863,6 +3909,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) m->attn_batch = atoi(ab) != 0;
     if (const char *fz = getenv("STBL_FUSE"); fz && fz[0]) m->fuse = atoi(fz) & 3;
     if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->fuse_skip = atoi(fs);
+    if (const char *gm = getenv("STBL_GEMV_MERGE"); gm && gm[0]) m->gmerge = atoi(gm) & 15;
     m->xq2 = dalloc(NP * c.q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
     m->pre_mix0 = m->pre_mix, m->h0 = m->h;

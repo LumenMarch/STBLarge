@@ -40,6 +40,11 @@ void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x,
 void stbl_gemv_bf16_n(float *y, const void *w, const float *x, size_t xs, int rows, int k, int round_out, int group_rows,
                       int n, cudaStream_t st);
 void stbl_gemv_f32_n(float *y, const float *w, const float *x, int rows, int k, int round_out, int n, cudaStream_t st);
+// nm = 2 or 3 matrices of one type (fp8: FP8 with scales s[i], x the quantized input; else BF16, column stride xs) and
+// one k that read the same x, in one launch: y[i] = W_i x, each matrix bit for bit as its own stbl_gemv_fp8_n /
+// stbl_gemv_bf16_n (round_out[i], group_rows 0). Returns 0 and launches nothing for shapes it does not cover.
+int stbl_gemv_multi(int fp8, int nm, float *const *y, const void *const *w, const void *const *s, const int *rows,
+                    const int *round_out, const float *x, size_t xs, int k, int n, cudaStream_t st);
 
 void stbl_rms_norm(float *out, const float *x, const float *weight, int rows, int dim, float eps, cudaStream_t st);
 void stbl_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, cudaStream_t st);
