@@ -2,6 +2,7 @@
 
 usage: serve.py [--mode agent|turbo] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
                 [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--model DIR]
+                [--host 127.0.0.1] [--served-model-name NAME]
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens), greedy only, one request at a
 time (the others wait). Prompts use the checkpoint's own encoding (encoding/encode_messages, chat mode; "thinking_mode":
@@ -21,9 +22,12 @@ Modes (run.py MODES): agent (default) leaves memory for other services; turbo gi
 and --cache-max-gib override the cache size. On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the
 cached experts, most used first) to --state-dir; on start it reads them back into free cache slots between requests.
 
+POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each request, stream or not.
+Decoding is always greedy: temperature / top_p are accepted and not used; n must be 1.
+
 Also: GET /health, GET /v1/models, GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
 feeds token ids as a turn (for tests: the same turn loop as bench_suite.py), POST /v1/stbl/drop {"conversation_id"}.
-Binds 127.0.0.1 only.
+Binds 127.0.0.1 unless --host says otherwise.
 """
 
 import argparse
@@ -376,6 +380,11 @@ def write_json(path, obj):
     os.replace(path + ".part", path)
 
 
+def error(code, msg):
+    """An OpenAI-style error body."""
+    return {"error": {"message": msg, "type": "invalid_request_error" if code < 500 else "server_error", "code": code}}
+
+
 def log(msg):
     print(f"serve: {time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
@@ -432,26 +441,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self.reply(200, {"ok": True})
+            return self.reply(200, {"status": "ok", "ok": True})
         if self.path == "/v1/models":
-            return self.reply(200, {"object": "list", "data": [{"id": MODEL, "object": "model", "owned_by": "stblarge"}]})
+            return self.reply(200, {"object": "list", "data": [{"id": MODEL, "object": "model", "created": int(self.eng.t_start),
+                                                                    "owned_by": "stblarge", "max_model_len": self.eng.ctx}]})
         if self.path == "/v1/stbl/stats":
             with self.eng.lock:
                 return self.reply(200, self.eng.stats())
-        self.reply(404, {"error": {"message": "not found"}})
+        self.reply(404, error(404, "not found"))
 
     def do_POST(self):
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except ValueError:
-            return self.reply(400, {"error": {"message": "bad JSON"}})
+            return self.reply(400, error(400, "bad JSON"))
         eng = self.eng
         sid = str(req.get("conversation_id") or self.headers.get("X-Conversation-Id") or f"conv-{uuid.uuid4().hex[:16]}")
-        if self.path not in ("/v1/chat/completions", "/v1/stbl/turn", "/v1/stbl/drop"):
-            return self.reply(404, {"error": {"message": "not found"}})
+        if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/stbl/turn", "/v1/stbl/drop"):
+            return self.reply(404, error(404, "not found"))
         if self.path == "/v1/chat/completions" and not isinstance(req.get("messages"), list):
-            return self.reply(400, {"error": {"message": "messages required"}})
-        stream = bool(req.get("stream")) and self.path == "/v1/chat/completions"
+            return self.reply(400, error(400, "messages required"))
+        if self.path == "/v1/completions" and not isinstance(req.get("prompt"), str):
+            return self.reply(400, error(400, "prompt (one string) required"))
+        if int(req.get("n") or 1) != 1:
+            return self.reply(400, error(400, "n must be 1: decoding is greedy, so every choice would be the same"))
+        stream = bool(req.get("stream")) and self.path in ("/v1/chat/completions", "/v1/completions")
         eng.waiting += 1
         with eng.lock:
             eng.waiting -= 1
@@ -468,6 +482,8 @@ class Handler(BaseHTTPRequestHandler):
                     out, st = eng.turn(sess, [int(x) for x in req["ids"]], int(req.get("max_tokens") or 512))
                     log(f"{sid} turn {sess.turns}: {json.dumps(st)}")
                     return self.reply(200, {"conversation_id": sid, "ids": out, "stats": st})
+                if self.path == "/v1/completions":
+                    return self.completion(req, sid, stream)
                 return self.chat(req, sid, stream)
             except Exception as e:  # noqa: BLE001
                 s = eng.sessions.pop(sid, None)  # its engine state may be half way: start it over next time
@@ -476,9 +492,9 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"{sid} error: {e!r}")
                 try:
                     if stream and self.headers_sent:
-                        self.wfile.write(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n".encode())
+                        self.wfile.write(f"data: {json.dumps(error(500, str(e)))}\n\n".encode())
                     else:
-                        self.reply(400 if isinstance(e, ValueError) else 500, {"error": {"message": str(e)}})
+                        self.reply(400 if isinstance(e, ValueError) else 500, error(400 if isinstance(e, ValueError) else 500, str(e)))
                 except OSError:
                     pass
 
@@ -537,10 +553,51 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
+    def completion(self, req, sid, stream):
+        """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat."""
+        eng = self.eng
+        cid, created = f"cmpl-{uuid.uuid4().hex[:24]}", int(time.time())
+        base = {"id": cid, "object": "text_completion", "created": created, "model": MODEL}
+        sent, emit = [0], None
+
+        def text(out):
+            return eng.tok.decode(out[:-1] if out and out[-1] == eng.eos else out)
+        if stream:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.headers_sent, self.dead = True, False
+
+            def emit(out, final=False):
+                t = text(out) if final else text(out).rstrip("\ufffd")  # an unfinished character waits
+                if len(t) > sent[0]:
+                    self.sse({**base, "choices": [{"index": 0, "text": t[sent[0]:], "logprobs": None, "finish_reason": None}]})
+                    sent[0] = len(t)
+        sess = eng.session(sid, True)
+        ids, _ = eng.start(sess, eng.tok.encode(req["prompt"]), None)
+        out, st = eng.turn(sess, ids, int(req.get("max_tokens") or 4096), emit)
+        finish = "stop" if st["eos"] else "length"
+        usage = {"prompt_tokens": st["prefill_tokens"], "completion_tokens": len(out), "total_tokens": st["prefill_tokens"] + len(out)}
+        log(f"{sid} completion: {json.dumps(st)}")
+        if not stream:
+            return self.reply(200, {**base, "choices": [{"index": 0, "text": text(out), "logprobs": None, "finish_reason": finish}],
+                                    "usage": usage, "stbl": st})
+        emit(out, final=True)
+        self.sse({**base, "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": finish}], "usage": usage, "stbl": st})
+        if not self.dead:
+            try:
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+
+
 def main():
     global CKPT, MODEL
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=list(MODES), default="agent")
+    ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
     ap.add_argument("--headroom", type=float, help="GiB of memory left free when sizing the expert cache (overrides the mode)")
@@ -552,9 +609,10 @@ def main():
     ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
     ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
     ap.add_argument("--model", default=CKPT, help="official checkpoint directory (default: STBL_OFFICIAL or ~/models/DeepSeek-V4.1-Flash-1017)")
+    ap.add_argument("--served-model-name", help="model id in /v1/models and responses (default: the directory name)")
     a = ap.parse_args()
     CKPT = use_model(a.model)
-    MODEL = os.path.basename(CKPT.rstrip("/"))
+    MODEL = a.served_model_name or os.path.basename(CKPT.rstrip("/"))
     if a.headroom is not None:
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:
@@ -562,7 +620,8 @@ def main():
     apply_mode(a.mode)
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     eng = Handler.eng = Engine(a)
-    httpd = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    eng.t_start = time.time()
+    httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     httpd.daemon_threads = True
     stop = threading.Event()
 
@@ -574,7 +633,7 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
     if not a.no_warm:
         threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
-    log(f"listening on 127.0.0.1:{a.port}, mode {a.mode}")
+    log(f"listening on {a.host}:{a.port}, mode {a.mode}")
     httpd.serve_forever()
     with eng.lock:  # the request in progress finishes first
         n = eng.save_manifest()
