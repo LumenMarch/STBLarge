@@ -2,7 +2,7 @@
 
 usage: serve.py [--mode agent|turbo] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
                 [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--model DIR]
-                [--host 127.0.0.1] [--served-model-name NAME]
+                [--host 127.0.0.1] [--served-model-name NAME] [--api-key KEY]
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens), greedy only, one request at a
 time (the others wait). Prompts use the checkpoint's own encoding (encoding/encode_messages, chat mode; "thinking_mode":
@@ -23,11 +23,17 @@ and --cache-max-gib override the cache size. On exit (SIGTERM / SIGINT) the serv
 cached experts, most used first) to --state-dir; on start it reads them back into free cache slots between requests.
 
 POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each request, stream or not.
-Decoding is always greedy: temperature / top_p are accepted and not used; n must be 1.
+POST /v1/messages (Anthropic Messages API: system, messages with text / tool_use / tool_result blocks, tools, thinking,
+stream) and /v1/messages/count_tokens go through the same chat path. Decoding is always greedy: temperature / top_p are
+accepted and not used; n must be 1. Streams carry usage only with "stream_options": {"include_usage": true}, in a last
+chunk with no choices (OpenAI's rule).
 
-Also: GET /health, GET /v1/models, GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
+Also: GET /health, GET /v1/models, GET /metrics (Prometheus text), POST /tokenize and /detokenize (llama.cpp's "content"
+or vLLM's "prompt" / "messages"), GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
 feeds token ids as a turn (for tests: the same turn loop as bench_suite.py), POST /v1/stbl/drop {"conversation_id"}.
-Binds 127.0.0.1 unless --host says otherwise.
+The port opens before the model loads: until then every endpoint answers 503 "Loading model" (as llama-server), and
+"listening on" is logged once it is ready. --api-key KEY: every endpoint but /health wants "Authorization: Bearer KEY"
+(or "x-api-key: KEY", as Anthropic clients send). Binds 127.0.0.1 unless --host says otherwise.
 """
 
 import argparse
@@ -100,7 +106,9 @@ class Engine:
         self.lock = threading.Lock()
         self.waiting = 0                # requests waiting for the lock (the cache warm-up yields to them)
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
-                         "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0}
+                         "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0,
+                         "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
+        self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
         self.load_prefixes()
         log(f"loaded in {self.load_s:.0f}s, ctx {a.ctx}, lib md5 {self.lib_md5[:8]}, {len(self.prefixes)} prefix snapshots from disk")
 
@@ -241,6 +249,12 @@ class Engine:
                 emit(out)
         dec_s = time.time() - t0
         h1, m1 = self.misses()
+        c = self.counters  # for /metrics
+        c["prompt_tokens"] += len(feed)
+        c["gen_tokens"] += len(out)
+        c["prefill_s"] += pre_s
+        c["decode_s"] += dec_s
+        self.hits_misses, self.last_tok_s = (h1, m1), (len(out) - 1) / dec_s if dec_s > 0 else 0.0
         sess.pending = [out[-1]] + ([] if out[-1] == self.eos else [self.eos])  # as bench_suite.py: a cut turn ends with EOS
         sess.turns += 1
         return out, {"prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "gen_tokens": len(out), "decode_s": round(dec_s, 3),
@@ -380,9 +394,44 @@ def write_json(path, obj):
     os.replace(path + ".part", path)
 
 
+ERROR_TYPES = {401: "authentication_error", 503: "unavailable_error"}
+ANTHROPIC_ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 404: "not_found_error", 503: "overloaded_error"}
+
+
 def error(code, msg):
     """An OpenAI-style error body."""
-    return {"error": {"message": msg, "type": "invalid_request_error" if code < 500 else "server_error", "code": code}}
+    return {"error": {"message": msg, "type": ERROR_TYPES.get(code, "invalid_request_error" if code < 500 else "server_error"),
+                      "code": code}}
+
+
+def anthropic_error(code, msg):
+    return {"type": "error", "error": {"type": ANTHROPIC_ERROR_TYPES.get(code, "api_error"), "message": msg}}
+
+
+def from_anthropic(req):
+    """An Anthropic Messages request as the chat path takes it: (OpenAI-style messages, tools or None). User content blocks
+    (text, tool_result) go to the encoding as they are; assistant text / thinking / tool_use blocks become content,
+    reasoning_content and tool_calls."""
+    def text(c):
+        return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
+    msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
+    for m in req["messages"]:
+        c = m.get("content")
+        if m.get("role") != "assistant" or isinstance(c, str):
+            msgs.append({"role": m.get("role"), "content": c})
+            continue
+        a = {"role": "assistant", "content": text(c)}
+        r = "".join(b.get("thinking", "") for b in c if b.get("type") == "thinking")
+        if r:
+            a["reasoning_content"] = r
+        calls = [{"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False)}}
+                 for b in c if b.get("type") == "tool_use"]
+        if calls:
+            a["tool_calls"] = calls
+        msgs.append(a)
+    tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t["input_schema"]}}
+             for t in req.get("tools") or [] if "input_schema" in t]
+    return msgs, tools or None
 
 
 def log(msg):
@@ -426,79 +475,163 @@ class Streamer:
 
 
 class Handler(BaseHTTPRequestHandler):
-    eng: Engine = None
+    eng: Engine = None  # None while the model loads
+    api_key = None
 
     def log_message(self, fmt, *args):
         pass
 
-    def reply(self, code, obj):
-        body = json.dumps(obj, ensure_ascii=False).encode()
+    def reply(self, code, obj, ctype="application/json"):
+        body = obj.encode() if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def fail(self, code, msg):
+        """An error reply in the format of the endpoint's API (Anthropic for /v1/messages, OpenAI otherwise)."""
+        anthropic = self.path.split("?")[0].startswith("/v1/messages")
+        return self.reply(code, anthropic_error(code, msg) if anthropic else error(code, msg))
+
+    def gate(self):
+        """The API key, then the model: False (after the error reply) when the request cannot go on."""
+        key = self.api_key
+        if key and self.headers.get("Authorization") != f"Bearer {key}" and self.headers.get("x-api-key") != key:
+            self.fail(401, "invalid or missing API key")
+            return False
+        if self.eng is None:
+            self.fail(503, "Loading model")
+            return False
+        return True
+
     def do_GET(self):
-        if self.path == "/health":
-            return self.reply(200, {"status": "ok", "ok": True})
-        if self.path == "/v1/models":
+        path = self.path.split("?")[0]
+        if path == "/health":
+            return self.fail(503, "Loading model") if self.eng is None else self.reply(200, {"status": "ok", "ok": True})
+        if not self.gate():
+            return
+        if path == "/v1/models":
             return self.reply(200, {"object": "list", "data": [{"id": MODEL, "object": "model", "created": int(self.eng.t_start),
                                                                     "owned_by": "stblarge", "max_model_len": self.eng.ctx}]})
-        if self.path == "/v1/stbl/stats":
+        if path == "/metrics":
+            return self.reply(200, self.metrics(), "text/plain; version=0.0.4")
+        if path == "/v1/stbl/stats":
             with self.eng.lock:
                 return self.reply(200, self.eng.stats())
-        self.reply(404, error(404, "not found"))
+        self.fail(404, "not found")
+
+    def metrics(self):
+        """Prometheus text format, from counters kept by the turns (no engine call, so no waiting for the lock)."""
+        e, c = self.eng, self.eng.counters
+        rows = [("requests_total", "counter", "POST requests taken", c["requests"]),
+                ("prompt_tokens_total", "counter", "prompt tokens prefilled (after session and prefix reuse)", c["prompt_tokens"]),
+                ("generation_tokens_total", "counter", "tokens generated", c["gen_tokens"]),
+                ("prefill_seconds_total", "counter", "seconds spent prefilling", round(c["prefill_s"], 3)),
+                ("decode_seconds_total", "counter", "seconds spent decoding", round(c["decode_s"], 3)),
+                ("last_decode_tokens_per_second", "gauge", "decode speed of the last request", round(e.last_tok_s, 3)),
+                ("expert_cache_hits_total", "counter", "routed experts found in the expert cache", e.hits_misses[0]),
+                ("expert_cache_misses_total", "counter", "routed experts read from the SSD", e.hits_misses[1]),
+                ("prefix_hits_total", "counter", "new conversations that restored a saved system prompt prefix", c["prefix_hits"]),
+                ("sessions_resumed_total", "counter", "requests that continued a saved conversation", c["resumed"]),
+                ("requests_waiting", "gauge", "requests waiting for the engine", e.waiting),
+                ("sessions", "gauge", "conversations kept in host memory", len(e.sessions)),
+                ("load_seconds", "gauge", "model load time", round(e.load_s, 1)),
+                ("resident_memory_bytes", "gauge", "resident memory of the server", rss())]
+        return "".join(f"# HELP stblarge_{n} {h}\n# TYPE stblarge_{n} {t}\nstblarge_{n}{{model=\"{MODEL}\"}} {v}\n"
+                       for n, t, h, v in rows)
 
     def do_POST(self):
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         except ValueError:
-            return self.reply(400, error(400, "bad JSON"))
-        eng = self.eng
+            return self.fail(400, "bad JSON")
+        if not self.gate():
+            return
+        eng, path = self.eng, self.path.split("?")[0]
         sid = str(req.get("conversation_id") or self.headers.get("X-Conversation-Id") or f"conv-{uuid.uuid4().hex[:16]}")
-        if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/stbl/turn", "/v1/stbl/drop"):
-            return self.reply(404, error(404, "not found"))
-        if self.path == "/v1/chat/completions" and not isinstance(req.get("messages"), list):
-            return self.reply(400, error(400, "messages required"))
-        if self.path == "/v1/completions" and not isinstance(req.get("prompt"), str):
-            return self.reply(400, error(400, "prompt (one string) required"))
+        if path in ("/tokenize", "/detokenize", "/v1/messages/count_tokens"):
+            with eng.lock:  # the tokenizer is not shared across threads
+                return self.tokenize(req, path)
+        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/stbl/turn", "/v1/stbl/drop"):
+            return self.fail(404, "not found")
+        if path in ("/v1/chat/completions", "/v1/messages") and not isinstance(req.get("messages"), list):
+            return self.fail(400, "messages required")
+        if path == "/v1/completions" and not isinstance(req.get("prompt"), str):
+            return self.fail(400, "prompt (one string) required")
         if int(req.get("n") or 1) != 1:
-            return self.reply(400, error(400, "n must be 1: decoding is greedy, so every choice would be the same"))
-        stream = bool(req.get("stream")) and self.path in ("/v1/chat/completions", "/v1/completions")
+            return self.fail(400, "n must be 1: decoding is greedy, so every choice would be the same")
+        stream = bool(req.get("stream")) and path in ("/v1/chat/completions", "/v1/completions", "/v1/messages")
         eng.waiting += 1
         with eng.lock:
             eng.waiting -= 1
             eng.counters["requests"] += 1
             try:
-                if self.path == "/v1/stbl/drop":
+                if path == "/v1/stbl/drop":
                     s = eng.sessions.pop(sid, None)
                     if s is eng.cur:
                         eng.cur = None
                     return self.reply(200, {"dropped": s is not None})
-                if self.path == "/v1/stbl/turn":
+                if path == "/v1/stbl/turn":
                     sess = eng.session(sid, bool(req.get("new")))
                     eng.switch_to(sess)
                     out, st = eng.turn(sess, [int(x) for x in req["ids"]], int(req.get("max_tokens") or 512))
                     log(f"{sid} turn {sess.turns}: {json.dumps(st)}")
                     return self.reply(200, {"conversation_id": sid, "ids": out, "stats": st})
-                if self.path == "/v1/completions":
+                if path == "/v1/completions":
                     return self.completion(req, sid, stream)
+                if path == "/v1/messages":
+                    return self.messages(req, sid, stream)
                 return self.chat(req, sid, stream)
             except Exception as e:  # noqa: BLE001
                 s = eng.sessions.pop(sid, None)  # its engine state may be half way: start it over next time
                 if s is eng.cur:
                     eng.cur = None
                 log(f"{sid} error: {e!r}")
+                code = 400 if isinstance(e, ValueError) else 500
                 try:
                     if stream and self.headers_sent:
-                        self.wfile.write(f"data: {json.dumps(error(500, str(e)))}\n\n".encode())
+                        if path == "/v1/messages":
+                            self.event("error", anthropic_error(500, str(e)))
+                        else:
+                            self.wfile.write(f"data: {json.dumps(error(500, str(e)))}\n\n".encode())
                     else:
-                        self.reply(400 if isinstance(e, ValueError) else 500, error(400 if isinstance(e, ValueError) else 500, str(e)))
+                        self.fail(code, str(e))
                 except OSError:
                     pass
 
+    def tokenize(self, req, path):
+        """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
+        (default true)} or {"messages", "tools"} (encoded as the chat path does); /detokenize: {"tokens"};
+        /v1/messages/count_tokens: an Anthropic request -> {"input_tokens"}."""
+        e, tok = self.eng, self.eng.tok
+        if path == "/detokenize":
+            if not isinstance(req.get("tokens"), list):
+                return self.fail(400, "tokens (a list of token ids) required")
+            text = tok.decode([int(t) for t in req["tokens"]])
+            return self.reply(200, {"content": text, "prompt": text})
+        if path == "/v1/messages/count_tokens" or isinstance(req.get("messages"), list):
+            msgs, tools = from_anthropic(req) if path == "/v1/messages/count_tokens" else (req["messages"], req.get("tools") or None)
+            think = "thinking" if (req.get("thinking") or {}).get("type") == "enabled" else req.get("thinking_mode") or "chat"
+            ids = tok.encode(e.enc(e.with_tools(msgs, tools)[0], think))
+            if path == "/v1/messages/count_tokens":
+                return self.reply(200, {"input_tokens": len(ids)})
+        else:
+            text = req.get("content", req.get("prompt"))
+            if not isinstance(text, str):
+                return self.fail(400, "content (or prompt, or messages) required")
+            special = req.get("add_special", req.get("add_special_tokens", "content" not in req))
+            ids = tok.encode(text, add_special_tokens=bool(special))
+        return self.reply(200, {"tokens": ids, "count": len(ids), "max_model_len": e.ctx})
+
     headers_sent = False
+
+    def start_stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.headers_sent, self.dead = True, False
 
     def sse(self, obj):
         if self.dead:
@@ -509,17 +642,34 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:  # the client left: the turn still finishes so the session stays consistent
             self.dead = True
 
+    def event(self, name, obj):
+        """An Anthropic stream event."""
+        if self.dead:
+            return
+        try:
+            self.wfile.write(f"event: {name}\ndata: ".encode() + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()
+        except OSError:
+            self.dead = True
+
+    def done(self, base, usage, req):
+        """End of an OpenAI stream: the usage chunk when asked for, then [DONE]."""
+        if (req.get("stream_options") or {}).get("include_usage"):
+            self.sse({**base, "choices": [], "usage": usage})
+        if not self.dead:
+            try:
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+
     def chat(self, req, sid, stream):
         eng, think = self.eng, req.get("thinking_mode") or "chat"
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
         base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL, "conversation_id": sid}
         emit = None
         if stream:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.headers_sent, self.dead = True, False
+            self.start_stream()
             self.sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
             sm = Streamer(eng, think)
 
@@ -544,14 +694,8 @@ class Handler(BaseHTTPRequestHandler):
             self.sse({**base, "choices": [{"index": 0, "delta": {k: v}, "finish_reason": None}]})
         if msg.get("tool_calls"):
             self.sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": msg["tool_calls"]}, "finish_reason": None}]})
-        self.sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage, **extra})
-        if not self.dead:
-            try:
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except OSError:
-                pass
-
+        self.sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], **extra})
+        self.done(base, usage, req)
 
     def completion(self, req, sid, stream):
         """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat."""
@@ -563,14 +707,10 @@ class Handler(BaseHTTPRequestHandler):
         def text(out):
             return eng.tok.decode(out[:-1] if out and out[-1] == eng.eos else out)
         if stream:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.headers_sent, self.dead = True, False
+            self.start_stream()
 
             def emit(out, final=False):
-                t = text(out) if final else text(out).rstrip("\ufffd")  # an unfinished character waits
+                t = text(out) if final else text(out).rstrip("�")  # an unfinished character waits
                 if len(t) > sent[0]:
                     self.sse({**base, "choices": [{"index": 0, "text": t[sent[0]:], "logprobs": None, "finish_reason": None}]})
                     sent[0] = len(t)
@@ -584,13 +724,65 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {**base, "choices": [{"index": 0, "text": text(out), "logprobs": None, "finish_reason": finish}],
                                     "usage": usage, "stbl": st})
         emit(out, final=True)
-        self.sse({**base, "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": finish}], "usage": usage, "stbl": st})
-        if not self.dead:
+        self.sse({**base, "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": finish}], "stbl": st})
+        self.done(base, usage, req)
+
+    def messages(self, req, sid, stream):
+        """POST /v1/messages (Anthropic Messages API) on the chat path; tool calls come back as tool_use blocks."""
+        eng = self.eng
+        think = "thinking" if (req.get("thinking") or {}).get("type") == "enabled" else "chat"
+        msgs, tools = from_anthropic(req)
+        mid = f"msg_{uuid.uuid4().hex[:24]}"
+        head = {"id": mid, "type": "message", "role": "assistant", "model": MODEL}
+        emit, cur = None, [None, -1]  # the open content block: type, index
+        kinds = {"reasoning_content": ("thinking", "thinking_delta", "thinking"), "content": ("text", "text_delta", "text")}
+
+        def close():
+            if cur[0] is not None:
+                self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
+                cur[0] = None
+        if stream:
+            self.start_stream()
+            self.event("message_start", {"type": "message_start", "message": {**head, "content": [], "stop_reason": None,
+                                                                             "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
+            sm = Streamer(eng, think)
+
+            def emit(out):
+                for k, v in sm.deltas(out):
+                    block, delta, field = kinds[k]
+                    if cur[0] != block:
+                        close()
+                        cur[0], cur[1] = block, cur[1] + 1
+                        self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
+                                                           "content_block": {"type": block, field: ""}})
+                    self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": delta, field: v}})
+        out, st = eng.chat({"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think}, sid, emit)
+        msg = eng.parse(out, think)
+        log(f"{sid} messages {st['how']}: {json.dumps(st)}")
+        calls = []
+        for c in msg.get("tool_calls") or []:
             try:
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except OSError:
-                pass
+                args = json.loads(c["function"]["arguments"] or "{}")
+            except ValueError:
+                args = {"arguments": c["function"]["arguments"]}
+            calls.append({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": args})
+        stop = "tool_use" if calls else ("end_turn" if st["eos"] else "max_tokens")
+        usage = {"input_tokens": st["prefill_tokens"], "output_tokens": len(out)}
+        if not stream:
+            content = ([{"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""}] if msg.get("reasoning_content") else []) + \
+                      ([{"type": "text", "text": msg["content"]}] if msg.get("content") else []) + calls
+            return self.reply(200, {**head, "content": content, "stop_reason": stop, "stop_sequence": None, "usage": usage, "stbl": st})
+        emit(out + ([] if out[-1] == eng.eos else [eng.eos]))  # what was held back, now final
+        close()
+        for c in calls:
+            cur[1] += 1
+            self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
+                                               "content_block": {"type": "tool_use", "id": c["id"], "name": c["name"], "input": {}}})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1],
+                                               "delta": {"type": "input_json_delta", "partial_json": json.dumps(c["input"], ensure_ascii=False)}})
+            self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
+        self.event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": usage, "stbl": st})
+        self.event("message_stop", {"type": "message_stop"})
 
 
 def main():
@@ -610,6 +802,7 @@ def main():
     ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
     ap.add_argument("--model", default=CKPT, help="official checkpoint directory (default: STBL_OFFICIAL or ~/models/DeepSeek-V4.1-Flash-1017)")
     ap.add_argument("--served-model-name", help="model id in /v1/models and responses (default: the directory name)")
+    ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     a = ap.parse_args()
     CKPT = use_model(a.model)
     MODEL = a.served_model_name or os.path.basename(CKPT.rstrip("/"))
@@ -619,8 +812,7 @@ def main():
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
     apply_mode(a.mode)
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
-    eng = Handler.eng = Engine(a)
-    eng.t_start = time.time()
+    Handler.api_key = a.api_key
     httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     httpd.daemon_threads = True
     stop = threading.Event()
@@ -631,10 +823,25 @@ def main():
             threading.Thread(target=httpd.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    if not a.no_warm:
-        threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
-    log(f"listening on {a.host}:{a.port}, mode {a.mode}")
+
+    def load():  # requests get 503 until Handler.eng is set
+        try:
+            eng = Engine(a)
+        except BaseException as e:  # noqa: BLE001  (stbl_open failing exits with its reason)
+            log(f"load failed: {e}")
+            os._exit(1)
+        eng.t_start = time.time()
+        Handler.eng = eng
+        if not a.no_warm:
+            threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
+        log(f"listening on {a.host}:{a.port}, mode {a.mode}")
+    threading.Thread(target=load, daemon=True).start()
+    log(f"port {a.host}:{a.port} open, loading the model (503 until it is ready)")
     httpd.serve_forever()
+    eng = Handler.eng
+    if eng is None:
+        log("exit before the model was loaded")
+        os._exit(0)
     with eng.lock:  # the request in progress finishes first
         n = eng.save_manifest()
         eng.save_prefixes()
