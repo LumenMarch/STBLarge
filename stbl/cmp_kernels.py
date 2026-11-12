@@ -64,7 +64,7 @@ for seed in range(20):
 # STBL_GEMV_MERGE: NEW's stbl_gemv_multi (2 or 3 matrices in one launch) against OLD's separate calls, n = 1..8 columns
 if hasattr(new, "stbl_gemv_multi"):
     cases = ((1, (2304, 2304), (1, 1)), (1, (1280, 512), (1, 1)), (1, (1280, 512), (0, 1)),
-             (0, (384, 384), (0, 0)), (0, (384, 384, 384), (0, 0)), (0, (512, 512), (0, 0)), (0, (512, 512), (1, 0)))
+             (0, (384, 384), (0, 0)), (0, (384, 384, 384), (0, 0, 0)), (0, (512, 512), (0, 0)), (0, (512, 512), (1, 0)))
     k, nmul = 5120, 0
     for seed in range(4):
         torch.manual_seed(100 + seed)
