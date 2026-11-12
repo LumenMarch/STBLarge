@@ -433,6 +433,8 @@ struct stbl_model {
     // STBL_GEMV_MERGE bits: GEMVs that read the same input in one launch (stbl_gemv_multi, bit for bit the separate ones):
     // 1 the router with the look-ahead routers, 2 the shared expert's w1 + w3, 4 wq_a + wkv, 8 the compressor's wkv + wgate
     int gmerge = 15;
+    // STBL_HC_FUSE (default 1, =0 off): a layer half's hc_dot_pos + hc_mixes + hc_pre_norm in one launch (stbl_hc_fused, bit for bit)
+    bool hc_fuse = true;
     float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
     float *pre_mix0 = nullptr, *h0 = nullptr;
@@ -3377,10 +3379,15 @@ void block_front(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     graph_part(m, gkey(m, il, n, 0), [&] {
-        stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
-                        c.sinkhorn, c.eps, c.hc_eps, n, m->st);
         bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == DT_F8_E4M3;
-        if (f0 && (m->fuse_skip & 64)) {  // (debug) hc_pre on its own, then norm + quantization
+        const bool hf = f0 && m->hc_fuse && !(m->fuse_skip & 64) &&
+                        stbl_hc_fused(m->pre_attn, m->post, m->comb, m->xn, m->xq, m->t0, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0],
+                                      m->pre_mix, l.norm[0], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+        if (!hf)
+            stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
+                            c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+        if (hf) {
+        } else if (f0 && (m->fuse_skip & 64)) {  // (debug) hc_pre on its own, then norm + quantization
             stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
             if (!stbl_norm_q(m->xn, m->xq, m->t0, l.norm[0], n, c.dim, c.eps, nullptr, nullptr, 0, m->st))
                 throw std::runtime_error("STBL_FUSE: norm shape not covered");
@@ -3413,12 +3420,17 @@ void block_front(stbl_model *m, int il, int n) {
         attention(m, il, m->xn, m->sub, n, 2);
         mark(m, T_HC);
         stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);
-        stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
-                        c.sinkhorn, c.eps, c.hc_eps, n, m->st);
         const bool xe = moe_xq_early(m, l);
         const bool fn = ((m->fuse & 1) && !(m->fuse_skip & 32)) || xe;
+        const bool hf = fn && m->hc_fuse && !(m->fuse_skip & 64) &&
+                        stbl_hc_fused(m->pre_ffn, m->post, m->comb, m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, l.hc_fn[1],
+                                      l.hc_scale[1], l.hc_base[1], m->pre_attn, l.norm[1], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+        if (!hf)
+            stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
+                            c.sinkhorn, c.eps, c.hc_eps, n, m->st);
         if (fn && (m->fuse_skip & 64)) stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
-        if (!fn || ((m->fuse_skip & 64) ? !stbl_norm_q(m->xn, xe ? m->moe_xq : nullptr, m->t0, l.norm[1], n, c.dim, c.eps, nullptr, nullptr, 0, m->st)
+        if (hf) {
+        } else if (!fn || ((m->fuse_skip & 64) ? !stbl_norm_q(m->xn, xe ? m->moe_xq : nullptr, m->t0, l.norm[1], n, c.dim, c.eps, nullptr, nullptr, 0, m->st)
                                       : !stbl_hc_pre_norm(m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, m->pre_attn, l.norm[1], c.hc, c.dim, c.eps, n, m->st))) {
             if (xe) throw std::runtime_error("STBL_FUSE: ffn norm shape not covered");
             stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
@@ -3910,6 +3922,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *fz = getenv("STBL_FUSE"); fz && fz[0]) m->fuse = atoi(fz) & 3;
     if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->fuse_skip = atoi(fs);
     if (const char *gm = getenv("STBL_GEMV_MERGE"); gm && gm[0]) m->gmerge = atoi(gm) & 15;
+    if (const char *hf = getenv("STBL_HC_FUSE"); hf && hf[0]) m->hc_fuse = atoi(hf) != 0;
     m->xq2 = dalloc(NP * c.q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
     m->pre_mix0 = m->pre_mix, m->h0 = m->h;

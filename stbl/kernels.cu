@@ -1039,13 +1039,13 @@ __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
 // 16-byte aligned fn and x.
 constexpr int kHcChunk = 1024;
 
+// block b of k_hc_dot_pos (also block b of k_hc_fused)
 template <int NP>
-__global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float *fn, int n, int mix) {
-    pdl_wait();
+__device__ __forceinline__ void hc_dot_block(const float *x, const float *fn, int n, int mix, int b) {
     constexpr int A = 12 / (1 + NP) > 2 ? 12 / (1 + NP) : 2;  // chunks in flight
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    if ((int)blockIdx.x >= mix) {
-        const int p = blockIdx.x - mix;
+    if (b >= mix) {
+        const int p = b - mix;
         __shared__ float part[8];
         x += (size_t)p * n;
         float s = 0.f;
@@ -1061,7 +1061,7 @@ __global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float 
         }
         return;
     }
-    const int m = blockIdx.x;
+    const int m = b;
     __shared__ float4 sf[kHcChunk / 4], sx[NP][kHcChunk / 4];
     const float4 *f4 = (const float4 *)(fn + (size_t)m * n), *x4 = (const float4 *)x;
     const int n4 = n / 4;
@@ -1102,18 +1102,20 @@ __global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float 
     }
 }
 
-__global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *scale, const float *base, int hc,
-                           int dim, int iters, float norm_eps, float hc_eps) {
+template <int NP>
+__global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float *fn, int n, int mix) {
     pdl_wait();
-    pre += blockIdx.x * hc, post += blockIdx.x * hc, comb += blockIdx.x * hc * hc;
-    const int n = hc * dim, mix = (2 + hc) * hc;
-    __shared__ float mixes[65];
-    if ((int)threadIdx.x <= mix) mixes[threadIdx.x] = g_hc_part[blockIdx.x * 65 + threadIdx.x];
-    __syncthreads();
-    // One warp from here: lane j * hc + k holds comb[j][k] and gathers its row or column by shuffles,
-    // adding in index order like the serial loops of the reference.
-    if (threadIdx.x >= 32) return;
-    const int lane = threadIdx.x, j = lane / hc, k = lane % hc;
+    hc_dot_block<NP>(x, fn, n, mix, blockIdx.x);
+}
+
+// k_hc_mixes's arithmetic for one position by one warp from mixes (its dot products and sum of squares): lane j * hc + k
+// holds comb[j][k] and gathers its row or column by shuffles, adding in index order like the serial loops of the
+// reference. HC: hc known at compile time (0: hc_rt), so the shuffles of a sum go out together.
+template <int HC>
+__device__ __forceinline__ void hc_sinkhorn_warp(float *pre, float *post, float *comb, const float *mixes, const float *scale,
+                                                 const float *base, int hc_rt, int dim, int iters, float norm_eps, float hc_eps) {
+    const int hc = HC ? HC : hc_rt, n = hc * dim, mix = (2 + hc) * hc;
+    const int lane = threadIdx.x & 31, j = lane / hc, k = lane % hc;
     const float sq = rsqrtf(mixes[mix] / n + norm_eps);
     if (lane < hc) {
         pre[lane] = 1.f / (1.f + expf(-__fadd_rn(__fmul_rn(mixes[lane] * sq, scale[0]), base[lane]))) + hc_eps;
@@ -1138,6 +1140,18 @@ __global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *sc
         c /= sum + hc_eps;
     }
     if (on) comb[lane] = c;
+}
+
+__global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *scale, const float *base, int hc,
+                           int dim, int iters, float norm_eps, float hc_eps) {
+    pdl_wait();
+    pre += blockIdx.x * hc, post += blockIdx.x * hc, comb += blockIdx.x * hc * hc;
+    const int mix = (2 + hc) * hc;
+    __shared__ float mixes[65];
+    if ((int)threadIdx.x <= mix) mixes[threadIdx.x] = g_hc_part[blockIdx.x * 65 + threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x >= 32) return;  // one warp from here
+    hc_sinkhorn_warp<0>(pre, post, comb, mixes, scale, base, hc, dim, iters, norm_eps, hc_eps);
 }
 
 // hc_pre: out[d] = bf16(sum_j pre[j] * x[j][d]). Like torch: each product rounded, summed in j order
@@ -2202,10 +2216,8 @@ __device__ __forceinline__ float norm_r(const float (&v)[PER], int dim, float ep
 // hc_pre (t0 = bf16(sum_j pre[j] x[j])) then RMSNorm (out) and, if q, act_quant_fp8 of out into q. One block of 256 per
 // position (blockIdx.x), dim <= 256 PER, dim % 256 == 0.
 template <int PER, int HC>
-__global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre,
-                                                     const float *weight, int hc, int dim, float eps) {
-    pdl_wait();
-    const int p = blockIdx.x;
+__device__ __forceinline__ void hc_pre_norm_block(int p, float *out, float *q, float *t0, const float *x, const float *pre,
+                                                  const float *weight, int hc, int dim, float eps) {
     out += (size_t)p * dim, t0 += (size_t)p * dim, x += (size_t)p * hc * dim, pre += p * hc;
     if (q) q += (size_t)p * dim;
     float v[PER];
@@ -2236,6 +2248,49 @@ __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float
             if (q) q[i] = quant8_warp(o);
         }
     }
+}
+
+template <int PER, int HC>
+__global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre,
+                                                     const float *weight, int hc, int dim, float eps) {
+    pdl_wait();
+    hc_pre_norm_block<PER, HC>(blockIdx.x, out, q, t0, x, pre, weight, hc, dim, eps);
+}
+
+// STBL_HC_FUSE: k_hc_dot_pos<NP> + k_hc_mixes + k_hc_pre_norm<PER, 4> in one launch, each value computed by the same code
+// as there. Blocks 0 .. mix + NP - 1: k_hc_dot_pos's blocks (fn's row prefetched into L2 before pdl_wait: weights only);
+// the last of them to finish runs the Sinkhorn of position p in warp p from g_hc_part (k_hc_mixes). Blocks mix + NP + p:
+// hc_pre_norm of position p, from pre_in (written before this launch; it reads none of this launch's outputs).
+__device__ unsigned g_hc_done;  // k_hc_fused's dot blocks finished; the last one sets it back to 0
+
+template <int NP, int PER>
+__global__ void __launch_bounds__(256) k_hc_fused(float *pre, float *post, float *comb, const float *scale, const float *base,
+                                                  int iters, float hc_eps, float *out, float *q, float *t0, const float *pre_in,
+                                                  const float *weight, float eps, const float *x, const float *fn, int dim) {
+    constexpr int HC = 4, mix = (2 + HC) * HC;
+    const int n = HC * dim, b = blockIdx.x;
+    if (b < mix)
+        for (int i = threadIdx.x * 32; i < n; i += 256 * 32) pdl_prefetch(fn + (size_t)b * n + i);
+    pdl_wait();
+    if (b >= mix + NP) {
+        hc_pre_norm_block<PER, HC>(b - mix - NP, out, q, t0, x, pre_in, weight, HC, dim, eps);
+        return;
+    }
+    hc_dot_block<NP>(x, fn, n, mix, b);
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(&g_hc_done, 1u) == mix + NP - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    __shared__ float mixes[NP][65];
+    const int w = threadIdx.x / 32;
+    if (threadIdx.x == 0) g_hc_done = 0;
+    if (w >= NP) return;
+    for (int i = threadIdx.x & 31; i <= mix; i += 32) mixes[w][i] = __ldcg(g_hc_part + w * 65 + i);
+    __syncwarp();
+    hc_sinkhorn_warp<HC>(pre + w * HC, post + w * HC, comb + w * HC * HC, mixes[w], scale, base, HC, dim, iters, eps, hc_eps);
 }
 
 // RMSNorm of row blockIdx.x (out), then: q != null: act_quant_fp8 of out into q; cs != null: RoPE of out's last `rope`
@@ -2700,6 +2755,18 @@ int stbl_hc_pre_norm(float *out, float *q, float *t0, const float *x, const floa
     if (hc != 4) return 0;
     return per_launch(dim, HPN(2), HPN(5), HPN(20));
 #undef HPN
+}
+// stbl_hc_mixes_n (norm_eps = eps) then stbl_hc_pre_norm(out, q, t0, x, pre_in, weight, ...) in one launch (k_hc_fused)
+int stbl_hc_fused(float *pre, float *post, float *comb, float *out, float *q, float *t0, const float *x, const float *fn,
+                  const float *scale, const float *base, const float *pre_in, const float *weight, int hc, int dim, int iters,
+                  float eps, float hc_eps, int n, cudaStream_t st) {
+    if (kernels_old() || hc != 4 || dim != 20 * 256 || n < 1 || n > 8 || (((uintptr_t)x | (uintptr_t)fn) & 15)) return 0;
+    switch (n) {
+#define HF(c) case c: launch(k_hc_fused<c, 20>, 24 + 2 * c, 256, 0, st, pre, post, comb, scale, base, iters, hc_eps, out, q, t0, pre_in, weight, eps, x, fn, dim); break;
+        HF(1) HF(2) HF(3) HF(4) HF(5) HF(6) HF(7) HF(8)
+#undef HF
+    }
+    return 1;
 }
 int stbl_norm_q(float *out, float *q, const float *x, const float *weight, int rows, int dim, float eps, const float *cs,
                 const int *pos0, int rope, cudaStream_t st) {

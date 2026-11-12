@@ -142,6 +142,35 @@ for seed in range(4):
     old.stbl_sqrt_softplus(p(B), I(B.numel()), None)
     torch.cuda.synchronize()
     check(f"sqrt_softplus_to seed {seed}", [hp], [B.cpu()])
+# 8. STBL_HC_FUSE: hc_mixes_n + hc_pre_norm in one launch (called 3 times in a row: the done counter resets itself)
+if hasattr(new, "stbl_hc_fused"):
+    mix = (2 + hc) * hc
+    for seed in range(16):
+        torch.manual_seed(200 + seed)
+        n = seed % 8 + 1
+        x = act((n, hc, dim)) * 3; fnw = torch.randn(mix, hc * dim, device=dev) * 0.02
+        scale = torch.rand(3, device=dev); base = torch.randn(mix, device=dev)
+        pin = torch.rand(n, hc, device=dev); w = torch.randn(dim, device=dev).bfloat16().float()
+        for withq in (True, False):
+            def outs():
+                return [torch.full((n, k), float("nan"), device=dev) for k in (hc, hc, hc * hc, dim, dim, dim)]
+            B = outs()
+            old.stbl_hc_mixes_n(*(p(t) for t in (B[0], B[1], B[2], x, fnw, scale, base)), I(hc), I(dim), I(20), F(eps), F(1e-6), I(n), None)
+            assert old.stbl_hc_pre_norm(p(B[3]), p(B[4]) if withq else None, p(B[5]), p(x), p(pin), p(w), I(hc), I(dim), F(eps), I(n), None) == 1
+            torch.cuda.synchronize()
+            for rep in range(3):
+                A = outs()
+                fn = lambda: new.stbl_hc_fused(*(p(t) for t in (A[0], A[1], A[2], A[3])), p(A[4]) if withq else None, p(A[5]), p(x), p(fnw),
+                                               p(scale), p(base), p(pin), p(w), I(hc), I(dim), I(20), F(eps), F(1e-6), I(n), None)
+                assert fn() == 1
+                torch.cuda.synchronize()
+                sel = [0, 1, 2, 3, 5] + ([4] if withq else [])
+                check(f"hc_fused seed {seed} n {n} q {withq} rep {rep}", [A[i] for i in sel], [B[i] for i in sel])
+            if withq:
+                def fo():
+                    old.stbl_hc_mixes_n(*(p(t) for t in (B[0], B[1], B[2], x, fnw, scale, base)), I(hc), I(dim), I(20), F(eps), F(1e-6), I(n), None)
+                    old.stbl_hc_pre_norm(p(B[3]), p(B[4]), p(B[5]), p(x), p(pin), p(w), I(hc), I(dim), F(eps), I(n), None)
+                timed(f"hc_fused n={n}", fn); timed(f"  old hc_mixes_n+hc_pre_norm n={n}", fo)
 print("bitwise identical" if bad == 0 else f"{bad} differences")
 for k, v in times.items():
     print(f"{k:40s} {sum(v) / len(v):7.2f} us")
