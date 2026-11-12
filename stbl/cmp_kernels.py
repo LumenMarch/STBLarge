@@ -61,4 +61,44 @@ for seed in range(20):
             torch.cuda.synchronize(); outs.append(o)
         dd = (outs[0] != outs[1]).sum().item(); bad += dd
         if dd: print(f"sparse_attn seed {seed} n_idx {n_idx}: {dd} values differ")
+# STBL_GEMV_MERGE: NEW's stbl_gemv_multi (2 or 3 matrices in one launch) against OLD's separate calls, n = 1..8 columns
+if hasattr(new, "stbl_gemv_multi"):
+    cases = ((1, (2304, 2304), (1, 1)), (1, (1280, 512), (1, 1)), (1, (1280, 512), (0, 1)),
+             (0, (384, 384), (0, 0)), (0, (384, 384, 384), (0, 0)), (0, (512, 512), (0, 0)), (0, (512, 512), (1, 0)))
+    k, nmul = 5120, 0
+    for seed in range(4):
+        torch.manual_seed(100 + seed)
+        for fp8, rows, rnd in cases:
+            ws, ss = [], []
+            for r in rows:
+                if fp8:
+                    w = torch.randint(0, 256, (r, k), device=dev, dtype=torch.uint8)
+                    w[(w & 0x7f) == 0x7f] = 0
+                    ss.append(torch.randint(110, 130, ((r + 31) // 32, k // 32), device=dev, dtype=torch.uint8))
+                else:
+                    w = (torch.randn(r, k, device=dev) * 0.02).bfloat16()
+                ws.append(w)
+            for n in range(1, 9):
+                x = torch.randn(n * k, device=dev).bfloat16().float() * (10 ** torch.empty(n * k, device=dev).uniform_(-2, 1))
+                if fp8:
+                    new.stbl_act_quant_fp8(p(x), I(n * k), None)
+                nm = len(rows)
+                ya = [torch.full((n * r,), float("nan"), device=dev) for r in rows]
+                yb = [torch.full((n * r,), float("nan"), device=dev) for r in rows]
+                arr = lambda T, v: (T * nm)(*v)
+                ok = new.stbl_gemv_multi(I(fp8), I(nm), arr(P, [y.data_ptr() for y in ya]), arr(P, [w.data_ptr() for w in ws]),
+                                         arr(P, [t.data_ptr() for t in ss]) if fp8 else None, arr(I, rows), arr(I, rnd), p(x),
+                                         ctypes.c_size_t(k), I(k), I(n), None)
+                for i in range(nm):
+                    if fp8:
+                        old.stbl_gemv_fp8_n(p(yb[i]), p(ws[i]), p(ss[i]), p(x), I(rows[i]), I(k), I(rnd[i]), I(n), None)
+                    else:
+                        old.stbl_gemv_bf16_n(p(yb[i]), p(ws[i]), p(x), ctypes.c_size_t(k), I(rows[i]), I(k), I(rnd[i]), I(0), I(n), None)
+                torch.cuda.synchronize()
+                if not ok:
+                    print(f"multi fp8={fp8} rows {rows} n {n}: not covered"); bad += 1; continue
+                nmul += 1
+                dd = sum((a.view(torch.int32) != b.view(torch.int32)).sum().item() for a, b in zip(ya, yb)); bad += dd
+                if dd: print(f"multi seed {seed} fp8={fp8} rows {rows} round {rnd} n {n}: {dd} values differ")
+    print(f"multi: {nmul} merged launches compared")
 print("bitwise identical" if bad == 0 else f"{bad} differences")
