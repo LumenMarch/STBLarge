@@ -1164,6 +1164,82 @@ __global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, flo
     }
 }
 
+// warp_sum of eight values at once: each xor step adds the pairs warp_sum adds, a lane keeping half of its values and
+// handing the other half to its partner; at the end lane l holds the sum of a[l >> 2] in a[0].
+__device__ __forceinline__ void warp_sum8(float (&a)[8], int lane) {
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const bool hi = lane & 16;
+        const float send = hi ? a[j] : a[4 + j], keep = hi ? a[4 + j] : a[j];
+        a[j] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+    }
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        const bool hi = lane & 8;
+        const float send = hi ? a[j] : a[2 + j], keep = hi ? a[2 + j] : a[j];
+        a[j] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+    }
+    const bool hi = lane & 4;
+    const float send = hi ? a[0] : a[1], keep = hi ? a[1] : a[0];
+    a[0] = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+    a[0] += __shfl_xor_sync(0xffffffffu, a[0], 2);
+    a[0] += __shfl_xor_sync(0xffffffffu, a[0], 1);
+}
+
+// k_attn_scores for d == 512 with HB heads x PB picks per block: each lane's 16 q values of a head side by side in shared
+// memory (four 16-byte reads; rows padded to kScQ floats, no bank conflicts), two picks per warp at a time and the trees
+// of 8 heads by warp_sum8: every (head, pick) is the same chain of 16 products from 0 and the same tree as before.
+constexpr int kScQ = 20, kScHB = 16, kScPB = 32, kScSmem = kScHB * 32 * kScQ * 4;
+template <class R, int HB, int PB>
+__global__ void __launch_bounds__(256) k_attn_scores_t(R rows, const float *q, size_t qstride, float scale) {
+    extern __shared__ __align__(16) float qt[];  // [HB][lane][kScQ]: q[h][lane + 32c] at c
+    rows.at(blockIdx.z);
+    const int n_idx = rows.count();
+    if ((int)blockIdx.y * PB >= n_idx) return;
+    q += blockIdx.z * qstride + (size_t)blockIdx.x * HB * 512;
+    float *g_sc = rows.scores(blockIdx.z);
+    const int h0 = blockIdx.x * HB, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+#pragma unroll
+    for (int i = threadIdx.x; i < HB * 128; i += 256) {  // (head h, lane l, quarter j): c = 4j .. 4j + 3
+        const int l = i & 31, j = (i >> 5) & 3, h = i >> 7;
+        const float *src = q + h * 512 + l + 128 * j;
+        *(float4 *)(qt + (h * 32 + l) * kScQ + 4 * j) = make_float4(src[0], src[32], src[64], src[96]);
+    }
+    __syncthreads();
+    const int t_end = min(n_idx, (int)(blockIdx.y + 1) * PB);
+    for (int t = blockIdx.y * PB + 2 * warp; t < t_end; t += 16) {
+        const float *r0 = rows.row(t), *r1 = t + 1 < t_end ? rows.row(t + 1) : nullptr;
+        float v0[16], v1[16];
+#pragma unroll
+        for (int c = 0; c < 16; c++) v0[c] = r0 ? r0[lane + 32 * c] : 0.f, v1[c] = r1 ? r1[lane + 32 * c] : 0.f;
+#pragma unroll 1
+        for (int hb = 0; hb < HB; hb += 8) {
+            float a0[8], a1[8];
+#pragma unroll
+            for (int hh = 0; hh < 8; hh++) {
+                const float4 *qp = (const float4 *)(qt + ((hb + hh) * 32 + lane) * kScQ);
+                float x0 = 0.f, x1 = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const float4 w = qp[j];
+                    x0 += w.x * v0[4 * j], x1 += w.x * v1[4 * j];
+                    x0 += w.y * v0[4 * j + 1], x1 += w.y * v1[4 * j + 1];
+                    x0 += w.z * v0[4 * j + 2], x1 += w.z * v1[4 * j + 2];
+                    x0 += w.w * v0[4 * j + 3], x1 += w.w * v1[4 * j + 3];
+                }
+                a0[hh] = x0, a1[hh] = x1;
+            }
+            warp_sum8(a0, lane);
+            warp_sum8(a1, lane);
+            if ((lane & 3) == 0) {
+                const size_t h = h0 + hb + (lane >> 2);
+                g_sc[h * n_idx + t] = r0 ? a0[0] * scale : -INFINITY;
+                if (t + 1 < t_end) g_sc[h * n_idx + t + 1] = r1 ? a1[0] * scale : -INFINITY;
+            }
+        }
+    }
+}
+
 __global__ void k_attn_out(float *out, const float *kv1, int n1, const float *kv2, const int *idx, int n_idx,
                            const float *sink, int d) {
     extern __shared__ float sm[];
@@ -2133,8 +2209,11 @@ void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, cons
     // heads * n_idx <= kAttnMax (64 heads, at most window + index_topk + 8 picks)
     // heads % kScoreHeads == 0, d <= 512
     const AttnList rows{idx, n_idx, n1, d, kv1, kv2};
-    k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
-        rows, q, 0, d, scale);
+    if (!kernels_old() && d == 512 && heads % kScHB == 0)
+        k_attn_scores_t<AttnList, kScHB, kScPB><<<dim3(heads / kScHB, GRID(n_idx, kScPB)), 256, kScSmem, st>>>(rows, q, 0, scale);
+    else
+        k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+            rows, q, 0, d, scale);
     // heads % kAttnHeads == 0
     if (kernels_old())
         k_attn_out<<<dim3(heads / kAttnHeads, GRID(d, 256)), 256, (size_t)(2 * kAttnHeads + 1) * n_idx * sizeof(float), st>>>(
@@ -2148,8 +2227,12 @@ void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, con
                         int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
     const AttnBatch rows{win, kv2, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
     const size_t qd = (size_t)heads * d;
-    k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
-        rows, q, qd, d, scale);
+    if (!kernels_old() && d == 512 && heads % kScHB == 0)
+        k_attn_scores_t<AttnBatch, kScHB, kScPB><<<dim3(heads / kScHB, GRID(n_idx_max, kScPB), n), 256, kScSmem, st>>>(
+            rows, q, qd, scale);
+    else
+        k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+            rows, q, qd, d, scale);
     k_attn_out_list<<<dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
                       (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out, qd, rows, sink, d);
 }
