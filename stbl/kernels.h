@@ -90,11 +90,10 @@ void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *
 int stbl_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre, const float *weight, int hc, int dim,
                      float eps, int n, cudaStream_t st);
 // STBL_HC_FUSE: stbl_hc_mixes_n(pre, post, comb, x, fn, scale, base, hc, dim, iters, eps, hc_eps, n) then
-// stbl_hc_pre_norm(out, q, t0, x, pre_in, weight, hc, dim, eps, n) in one launch (pre_in must not be pre); hc 4, dim 5120, n <= 8;
-// pf: fn prefetched into L2 before waiting for the previous kernel.
+// stbl_hc_pre_norm(out, q, t0, x, pre_in, weight, hc, dim, eps, n) in one launch (pre_in must not be pre); hc 4, dim 5120, n <= 8.
 int stbl_hc_fused(float *pre, float *post, float *comb, float *out, float *q, float *t0, const float *x, const float *fn,
                   const float *scale, const float *base, const float *pre_in, const float *weight, int hc, int dim, int iters,
-                  float eps, float hc_eps, int n, int pf, cudaStream_t st);
+                  float eps, float hc_eps, int n, cudaStream_t st);
 // RMSNorm of rows x into out, then act_quant_fp8 of out into q (if q); with cs: instead RoPE of out's last `rope` columns
 // (row y at table cs, position (pos0 ? *pos0 : 0) + y) and act_quant_fp8 in place.
 int stbl_norm_q(float *out, float *q, const float *x, const float *weight, int rows, int dim, float eps, const float *cs,

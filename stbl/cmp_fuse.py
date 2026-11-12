@@ -161,7 +161,7 @@ if hasattr(new, "stbl_hc_fused"):
             for rep in range(3):
                 A = outs()
                 fn = lambda: new.stbl_hc_fused(*(p(t) for t in (A[0], A[1], A[2], A[3])), p(A[4]) if withq else None, p(A[5]), p(x), p(fnw),
-                                               p(scale), p(base), p(pin), p(w), I(hc), I(dim), I(20), F(eps), F(1e-6), I(n), I(rep % 2), None)
+                                               p(scale), p(base), p(pin), p(w), I(hc), I(dim), I(20), F(eps), F(1e-6), I(n), None)
                 assert fn() == 1
                 torch.cuda.synchronize()
                 sel = [0, 1, 2, 3, 5] + ([4] if withq else [])
