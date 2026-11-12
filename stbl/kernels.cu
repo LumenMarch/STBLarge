@@ -2258,7 +2258,7 @@ __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float
 }
 
 // STBL_HC_FUSE: k_hc_dot_pos<NP> + k_hc_mixes + k_hc_pre_norm<PER, 4> in one launch, each value computed by the same code
-// as there. Blocks 0 .. mix + NP - 1: k_hc_dot_pos's blocks (fn's row prefetched into L2 before pdl_wait: weights only);
+// as there. Blocks 0 .. mix + NP - 1: k_hc_dot_pos's blocks;
 // the last of them to finish runs the Sinkhorn of position p in warp p from g_hc_part (k_hc_mixes). Blocks mix + NP + p:
 // hc_pre_norm of position p, from pre_in (written before this launch; it reads none of this launch's outputs).
 __device__ unsigned g_hc_done;  // k_hc_fused's dot blocks finished; the last one sets it back to 0
@@ -2269,8 +2269,6 @@ __global__ void __launch_bounds__(256) k_hc_fused(float *pre, float *post, float
                                                   const float *weight, float eps, const float *x, const float *fn, int dim) {
     constexpr int HC = 4, mix = (2 + HC) * HC;
     const int n = HC * dim, b = blockIdx.x;
-    if (b < mix)
-        for (int i = threadIdx.x * 32; i < n; i += 256 * 32) pdl_prefetch(fn + (size_t)b * n + i);
     pdl_wait();
     if (b >= mix + NP) {
         hc_pre_norm_block<PER, HC>(b - mix - NP, out, q, t0, x, pre_in, weight, HC, dim, eps);
