@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stblarge"
+version = "0.1.0"
+description = "DeepSeek-V4.1-Flash-1017 at full precision on one DGX Spark, routed experts streamed from SSD"
+readme = "README.md"
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+
+[project.scripts]
+stblarge = "stbl.cli:main"
+
+[tool.setuptools]
+packages = ["stbl"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }

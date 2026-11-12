@@ -1,0 +1,118 @@
+"""stblarge: one command for the server and for chatting in the terminal (installed by `pip install -e .`).
+
+  stblarge serve [MODEL] [--host H] [--port P] [--mode agent|turbo] [--ctx N] [other serve.py options]
+  stblarge run   [MODEL] [-p PROMPT] [-n N] [--mode turbo|agent] [--ctx N] [--system TEXT] [--think]
+
+MODEL is a local checkpoint directory or a Hugging Face repo id (downloaded into the Hugging Face cache on first use, as
+`vllm serve` does); without it, STBL_OFFICIAL or ~/models/DeepSeek-V4.1-Flash-1017. `run` without -p is an interactive
+chat (/quit or Ctrl+D ends it). Both use the engine as serve.py does: greedy, with the DSpark draft head.
+"""
+
+import argparse
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+
+def resolve(model, revision=None):
+    """(checkpoint directory, served name): a local directory as is; a repo id is fetched into the Hugging Face cache."""
+    import run
+    if model is None:
+        return run.CKPT, None
+    path = os.path.expanduser(model)
+    if os.path.isdir(path) or model.startswith((".", "/", "~")) or model.count("/") != 1:
+        return path, None
+    from huggingface_hub import snapshot_download
+    print(f"stblarge: fetching {model} from Hugging Face (about 476 GB the first time; a rerun resumes)", file=sys.stderr, flush=True)
+    return snapshot_download(model, revision=revision), model
+
+
+def serve(argv):
+    ap = argparse.ArgumentParser(prog="stblarge serve", add_help=False)
+    ap.add_argument("model", nargs="?")
+    ap.add_argument("--revision")
+    a, rest = ap.parse_known_args(argv)
+    if "-h" in rest or "--help" in rest:
+        print("usage: stblarge serve [MODEL] [--revision REV] [the serve.py options below]\n")
+    path, name = resolve(a.model, a.revision)
+    import serve as srv
+    sys.argv = ["stblarge serve", "--model", path, *(["--served-model-name", name] if name else []), *rest]
+    srv.main()
+
+
+def chat(argv):
+    ap = argparse.ArgumentParser(prog="stblarge run")
+    ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
+    ap.add_argument("--revision")
+    ap.add_argument("-p", "--prompt", help="one prompt, print the answer and exit (default: interactive chat)")
+    ap.add_argument("-n", "--max-tokens", type=int, default=4096, help="tokens per answer at most")
+    ap.add_argument("--mode", choices=["turbo", "agent"], default="turbo")
+    ap.add_argument("--ctx", type=int, default=32768)
+    ap.add_argument("--system", default="", help="system prompt")
+    ap.add_argument("--think", action="store_true", help="thinking mode (the reasoning is printed too)")
+    ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+    ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
+    a = ap.parse_args(argv)
+    path, _ = resolve(a.model, a.revision)
+    import run
+    import serve as srv
+    srv.CKPT = run.use_model(path)
+    srv.MODEL = os.path.basename(srv.CKPT.rstrip("/"))
+    run.apply_mode(a.mode)
+    os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2")
+    eng = srv.Engine(argparse.Namespace(lib=a.lib, ctx=a.ctx, state_dir=a.state_dir, session_budget_gib=2.0,
+                                        max_prefixes=8, prefix_min=64))
+    think = "thinking" if a.think else "chat"
+    msgs = [{"role": "system", "content": a.system}] if a.system else []
+
+    def answer(text):
+        msgs.append({"role": "user", "content": text})
+        sm, shown = srv.Streamer(eng, think), set()
+
+        def emit(out):
+            for k, v in sm.deltas(out):
+                if k == "reasoning_content" and k not in shown:
+                    shown.add(k)
+                    print("[thinking] ", end="")
+                if k == "content" and "reasoning_content" in shown and k not in shown:
+                    shown.add(k)
+                    print("\n[answer] ", end="")
+                print(v, end="", flush=True)
+        out, st = eng.chat({"messages": msgs, "max_tokens": a.max_tokens, "thinking_mode": think}, "cli", emit)
+        emit(out + ([] if out[-1] == eng.eos else [eng.eos]))
+        msg = eng.parse(out, think)
+        print()
+        print(f"stblarge: {st['gen_tokens']} tokens, {st['decode_tok_s'] or 0} tok/s, prefill {st['prefill_tokens']} tokens "
+              f"{st['prefill_s']} s", file=sys.stderr, flush=True)
+        msgs.append({"role": "assistant", "content": msg.get("content") or "", **({"reasoning_content": msg["reasoning_content"]}
+                                                                                  if msg.get("reasoning_content") else {})})
+
+    if a.prompt is not None:
+        answer(a.prompt)
+    else:
+        print("stblarge: chat (/quit or Ctrl+D to end)", file=sys.stderr)
+        while True:
+            try:
+                text = input("> ")
+            except EOFError:
+                print()
+                break
+            if text.strip() == "/quit":
+                break
+            if text.strip():
+                answer(text)
+    eng.lib.stbl_close(eng.m)
+
+
+def main():
+    cmds = {"serve": serve, "run": chat}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
+    cmds[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

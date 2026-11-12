@@ -37,8 +37,9 @@ def use_model(path):
     CKPT = os.path.expanduser(path)
     if not os.path.isfile(os.path.join(CKPT, "config.json")):
         sys.exit(f"no official checkpoint in {CKPT} (config.json missing). Download it (README, Quick start):\n"
-                 f"  hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir {CKPT}\n"
-                 "or point to where it is with --model DIR or STBL_OFFICIAL=DIR")
+                 "  hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n"
+                 "and give the repo id or the directory: stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1017 (or DIR), "
+                 "--model DIR or STBL_OFFICIAL=DIR")
     return CKPT
 
 
