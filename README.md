@@ -7,51 +7,64 @@
 前置条件：
 
 - DGX Spark（GB10，`sm_121`），CUDA 13 工具包（`nvcc`；不在 `PATH` 时自动用 `/usr/local/cuda/bin/nvcc`）
-- Python 3.12（依赖见 `requirements.txt`：torch、transformers、tokenizers、numpy、sympy、safetensors）
+- Python 3.12
 - 约 500 GB 磁盘放官方权重（476 GB，放在 NVMe 上）
 
-以下命令都在仓库根目录执行（`git clone` 本仓库后 `cd STBLarge`）。
+以下命令在仓库根目录执行（`git clone` 本仓库后 `cd STBLarge`）。
 
-1. 装 Python 依赖（虚拟环境，CUDA 版 torch）：
-
-   ```bash
-   python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
-   ```
-
-2. 下载官方权重（Hugging Face 原版，钉在测过的版本；`hf` 命令随上一步的依赖装好）：
+1. 安装 `stblarge` 命令和 Python 依赖（虚拟环境，torch 用 CUDA 13 版）：
 
    ```bash
-   hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --local-dir ~/models/DeepSeek-V4.1-Flash-1017
+   python3 -m venv .venv && . .venv/bin/activate && pip install -e . --extra-index-url https://download.pytorch.org/whl/cu130
    ```
 
-   这是默认目录；放在别处时，后面的命令加 `--model 目录`，或设环境变量 `STBL_OFFICIAL=目录`。
-
-3. 编译引擎（生成 `stbl/libstbl.so`）：
+2. 编译引擎（生成 `stbl/libstbl.so`）：
 
    ```bash
    make -C stbl
    ```
 
-4. 生成一句话（贪心解码 + 草稿头投机解码；载入约 1 分钟，逐 token 打印，最后一行 `stbl: text` 是全文）：
+3. 下载官方权重（Hugging Face 原版，存进 Hugging Face 缓存，和 vLLM 一样；中断后重跑接着下）：
 
    ```bash
-   python stbl/run.py out.pt --prompt "用一句话介绍你自己。" --tokens 64 --spec
+   hf download deepseek-ai/DeepSeek-V4.1-Flash-1017
    ```
 
-5. 起 OpenAI 兼容服务（`127.0.0.1:8008`，日志出现 `listening on` 后可用）。两种模式输出相同，二选一：
+   这步可以跳过：下一步第一次用仓库名时会自动下载。
+
+4. 起 OpenAI 兼容服务（默认 `127.0.0.1:8008`、agent 模式；载入约 1 分钟，日志出现 `listening on` 后可用）：
 
    ```bash
-   python stbl/serve.py                 # agent 模式：给其他服务留 15 GiB 内存
-   python stbl/serve.py --mode turbo    # 极速模式：整机只跑 STBLarge 时最快
+   stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1017
    ```
 
-6. 另开一个终端发请求：
+   整机只跑 STBLarge 时加 `--mode turbo` 最快；`--host`、`--port`、`--ctx`（默认 65536）同 vLLM / llama-server 的用法。
+
+5. 另开一个终端，看服务里的模型：
+
+   ```bash
+   curl -s http://127.0.0.1:8008/v1/models
+   ```
+
+6. 发一个对话请求：
 
    ```bash
    curl -s http://127.0.0.1:8008/v1/chat/completions -H "Content-Type: application/json" -d '{"messages": [{"role": "user", "content": "你好"}], "max_tokens": 64}'
    ```
 
-   回复是标准的 chat completion JSON（`choices[0].message.content`）。停服务按 Ctrl+C（或发 SIGTERM），退出前会存专家缓存清单，下次启动读回。
+7. 不起服务，直接在终端里对话（带 `-p` 时只答这一句就退出）：
+
+   ```bash
+   stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自己。"
+   ```
+
+说明：
+
+- 模型参数可以是 Hugging Face 仓库名（下载到缓存），也可以是本地目录（例如 `stblarge serve ~/models/DeepSeek-V4.1-Flash-1017`）；不写时用环境变量 `STBL_OFFICIAL`，再没有就用 `~/models/DeepSeek-V4.1-Flash-1017`。测过的权重版本是 `1bae0e1`（之后的版本只多了 `chat_template.jinja`，权重相同），要钉住就加 `--revision 1bae0e1088993b9b82de08f59de5be5a34e42170`。
+- 专家缓存大小按空闲内存自动定，不用设任何环境变量；两种模式的区别见下面「两种运行模式」。
+- 服务端点：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream`、`tools`）、`POST /v1/completions`（文本原样作提示）。OpenAI SDK 用 `base_url="http://127.0.0.1:8008/v1"`，`api_key` 随便填。
+- 只做贪心解码（输出与官方模型逐 token 相同）：`temperature`、`top_p` 收下但不起作用，`n` 只能是 1。
+- 停服务按 Ctrl+C（或发 SIGTERM），退出前存专家缓存清单，下次启动读回。
 
 ## 用法
 
@@ -150,7 +163,7 @@ python serve.py                      # agent 模式，127.0.0.1:8008，ctx 65536
 python serve.py --mode turbo --ctx 131072
 ```
 
-- OpenAI 兼容 `POST /v1/chat/completions`（`stream`、`tools`、`max_tokens`），只做贪心；用官方 encoding 编码、按 DSML 解析工具调用；只监听 127.0.0.1，一次跑一个请求
+- OpenAI 兼容 `POST /v1/chat/completions`（`stream`、`tools`、`max_tokens`），只做贪心；用官方 encoding 编码、按 DSML 解析工具调用；另有 `POST /v1/completions`（文本原样作提示）；默认只监听 127.0.0.1（`--host` 可改），一次跑一个请求
 - 会话：请求里带 `conversation_id`（或 `X-Conversation-Id` 头；回复里带回用的 id）。下一次请求重复上一次的消息、加一条助手消息和新消息时只预填新增的一段，上下文里是模型自己生成的 token；不符合就从头算
 - 闲置会话存在主机内存里，超出 `--session-budget-gib` 先丢最久没用的；系统提示 + 工具表的前缀快照与专家缓存清单存在 `--state-dir`（默认 `~/.cache/stblarge`），重启后读回
 - 其他：`GET /health`、`/v1/models`、`/v1/stbl/stats`；`--headroom`、`--cache-max-gib` 可覆盖模式的缓存大小；SIGTERM 正常退出（先写清单）
