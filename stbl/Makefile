@@ -1,4 +1,4 @@
-NVCC ?= nvcc
+NVCC ?= $(if $(shell command -v nvcc),nvcc,/usr/local/cuda/bin/nvcc)
 ARCH ?= sm_121
 FLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC
 
