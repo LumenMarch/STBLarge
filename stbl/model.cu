@@ -513,6 +513,16 @@ struct stbl_model {
     float *ds_embs = nullptr, *ds_pv = nullptr, *ds_pv2 = nullptr;  // markov embeddings of the drafts; argmax scratch
     float *ds_top2 = nullptr;  // per draft: the top two of logits + markov bias
     uint8_t *ds_head8 = nullptr, *ds_head8_s = nullptr;  // STBL_DS_HEAD8: FP8 copy of the output head for the drafts
+    // STBL_DS_SCREEN: MXFP4 copy of ds_head8 (codes, scales), its row bounds, the drafts' input norms, scratch, candidate
+    // counts per position (device), and per screened draft its count
+    uint8_t *ds_q4 = nullptr, *ds_q4_s = nullptr;
+    float *ds_cb = nullptr, *ds_xnorm = nullptr;
+    void *ds_scr = nullptr;
+    int *ds_cnt = nullptr;
+    std::vector<int> dss_counts;
+    uint64_t dss_full = 0, dss_bad = 0;
+    float *ds_chk = nullptr;  // =2: the full head's logits [kMaxPos][vocab], its pick {id, -, top, second}
+    int *ds_chk_id = nullptr;
     int *ds_ids = nullptr, *ds_pi = nullptr;
     // STBL_HEAD_SCREEN: the FP8 head copy (ds_head8's or its own), per-row bounds, scratch, results [kMaxPos][4]; the
     // last screened forward's top logits (top1_n positions, -1: none); candidate counts per position, fallbacks, and
@@ -2946,22 +2956,66 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         int id[kMaxPos];
         std::copy_n(to_host(m, m->ds_emb, R).data(), R, hv);
         int steps = 0;  // STBL_HEAD_DUMP: drafts whose argmax ran
+        // STBL_DS_SCREEN: logits hold the MXFP4 copy's scores until a position has too many candidates (then the full head)
+        bool exact = !(m->ds_q4 && V == c.vocab);
         auto step = [&](int k) {  // draft k: (with the first, the output head,) markov bias, argmax and the next embedding
             const auto t0 = clk::now();
             steps++;
-            if (k == 0 && V == c.vocab) head();
+            if (k == 0 && V == c.vocab) {
+                if (exact) head();
+                else {
+                    stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
+                    const uint8_t *w4 = m->ds_q4, *s4 = m->ds_q4_s;
+                    const float *xs[kMaxPos];
+                    float *ys[kMaxPos];
+                    for (int j = 0; j < n; j++) xs[j] = m->xq + (size_t)j * c.dim, ys[j] = m->logits + (size_t)j * V;
+                    const void *wp = w4, *sp = s4;
+                    stbl_gemv_mxfp4_cols_split(&wp, &sp, &n, xs, ys, 1, V, c.dim, m->st);
+                    stbl_norm_ru(m->ds_xnorm, m->xq, n, c.dim, m->st);
+                    if (m->ds_chk)  // STBL_DS_SCREEN=2: the full head too, to check every screened draft against
+                        stbl_gemv_fp8_n(m->ds_chk, m->ds_head8, m->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
+                }
+            }
             if (k == 0 && V < c.vocab) {  // STBL_DRAFT_VOCAB: logits [n][V]
                 stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
                 stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
             }
             stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
-            stbl_argmax2_add(m->ds_ids + k, m->ds_top2 + 2 * k, m->logits + (size_t)k * V, m->ds_bias, V, m->ds_pv,
-                             m->ds_pi, m->ds_pv2, m->st);
-            if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
-            CK(cudaMemcpyAsync(hv, m->ds_emb, R * 4, cudaMemcpyDeviceToHost, m->st));
-            CK(cudaMemcpyAsync(hv + R, m->ds_top2 + 2 * k, 2 * 4, cudaMemcpyDeviceToHost, m->st));
-            CK(cudaMemcpyAsync(id + k, m->ds_ids + k, 4, cudaMemcpyDeviceToHost, m->st));
+            auto pick = [&] {
+                if (exact)
+                    stbl_argmax2_add(m->ds_ids + k, m->ds_top2 + 2 * k, m->logits + (size_t)k * V, m->ds_bias, V, m->ds_pv,
+                                     m->ds_pi, m->ds_pv2, m->st);
+                else
+                    stbl_ds_screen(m->ds_ids + k, m->ds_top2 + 2 * k, m->ds_cnt + k, m->logits + (size_t)k * V, m->ds_bias,
+                                   m->ds_cb, m->ds_head8, m->ds_head8_s, m->xq + (size_t)k * c.dim, m->ds_xnorm + k, V,
+                                   c.dim, kScreenCap, m->ds_scr, m->st);
+                if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
+                CK(cudaMemcpyAsync(hv, m->ds_emb, R * 4, cudaMemcpyDeviceToHost, m->st));
+                CK(cudaMemcpyAsync(hv + R, m->ds_top2 + 2 * k, 2 * 4, cudaMemcpyDeviceToHost, m->st));
+                CK(cudaMemcpyAsync(id + k, m->ds_ids + k, 4, cudaMemcpyDeviceToHost, m->st));
+            };
+            pick();
+            int cnt = 0, cid = 0;
+            float cv[2];
+            if (!exact) CK(cudaMemcpyAsync(&cnt, m->ds_cnt + k, 4, cudaMemcpyDeviceToHost, m->st));
+            if (!exact && m->ds_chk) {
+                stbl_argmax2_add(m->ds_chk_id, (float *)(m->ds_chk_id + 2), m->ds_chk + (size_t)k * V, m->ds_bias, V, m->ds_pv, m->ds_pi,
+                                 m->ds_pv2, m->st);
+                CK(cudaMemcpyAsync(&cid, m->ds_chk_id, 4, cudaMemcpyDeviceToHost, m->st));
+                CK(cudaMemcpyAsync(cv, m->ds_chk_id + 2, 8, cudaMemcpyDeviceToHost, m->st));
+            }
             CK(cudaStreamSynchronize(m->st));
+            if (!exact) {
+                m->dss_counts.push_back(cnt);
+                if (m->ds_chk && cnt <= kScreenCap && (cid != id[k] || memcmp(cv, hv + R, 8))) m->dss_bad++;
+                if (cnt > kScreenCap) {  // too many candidates: the full head from here on
+                    m->dss_full++;
+                    exact = true;
+                    head();
+                    pick();  // the bias is still that of draft k; the next embedding comes from the new id
+                    CK(cudaStreamSynchronize(m->st));
+                }
+            }
             double &avg = k == 0 ? m->dc_hm : m->dc_m;
             avg = 0.9 * avg + 0.1 * since(t0);
         };
@@ -3191,6 +3245,22 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         CK(cudaMalloc(&m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
         stbl_quant_fp8_tiles(m->ds_head8, m->ds_head8_s, m->head, c.vocab, c.dim, m->st);
         CK(cudaStreamSynchronize(m->st));
+        // STBL_DS_SCREEN=1: the drafts' head scored by an MXFP4 copy of the FP8 copy, exact on the rows that can be the
+        // top two (the same drafts and margins as the FP8 copy's full head)
+        if (const char *e = getenv("STBL_DS_SCREEN"); e && e[0] && atoi(e)) {
+            CK(cudaMalloc(&m->ds_q4, (size_t)c.vocab * c.dim / 2));
+            CK(cudaMalloc(&m->ds_q4_s, (size_t)c.vocab * (c.dim / 32)));
+            m->ds_cb = dalloc(c.vocab), m->ds_xnorm = dalloc(kMaxPos);
+            CK(cudaMalloc(&m->ds_scr, stbl_ds_screen_scratch(kScreenCap)));
+            CK(cudaMalloc(&m->ds_cnt, kMaxPos * sizeof(int)));
+            stbl_quant_mx4(m->ds_q4, m->ds_q4_s, m->ds_head8, m->ds_head8_s, c.vocab, c.dim, m->st);
+            stbl_ds_bound(m->ds_cb, m->ds_head8, m->ds_head8_s, m->ds_q4, m->ds_q4_s, c.vocab, c.dim, m->st);
+            if (atoi(e) == 2) {
+                m->ds_chk = dalloc((size_t)kMaxPos * c.vocab);
+                CK(cudaMalloc(&m->ds_chk_id, 4 * sizeof(int)));
+            }
+            CK(cudaStreamSynchronize(m->st));
+        }
     }
     m->ds = true;
 }
@@ -4166,6 +4236,14 @@ void stbl_close(stbl_model *m) {
         fprintf(stderr, "stbl: head screen: %zu positions, candidates median %d p90 %d p99 %d max %d; histogram%s >%d:%zu; "
                 "full-head forwards %llu; mismatches %llu\n", v.size(), q(0.5), q(0.9), q(0.99), v.back(), h.c_str(), kScreenCap,
                 over, (unsigned long long)m->hs_fallback, (unsigned long long)m->hs_bad);
+    }
+    if (m && !m->dss_counts.empty()) {  // STBL_DS_SCREEN
+        std::vector<int> v = m->dss_counts;
+        std::sort(v.begin(), v.end());
+        auto q = [&](double f) { return v[std::min(v.size() - 1, (size_t)(f * v.size()))]; };
+        fprintf(stderr, "stbl: draft screen: %zu drafts, candidates median %d p90 %d p99 %d max %d; full-head fallbacks %llu; "
+                "mismatches %llu%s\n", v.size(), q(0.5), q(0.9), q(0.99), v.back(), (unsigned long long)m->dss_full,
+                (unsigned long long)m->dss_bad, m->ds_chk ? "" : " (unchecked)");
     }
     if (m && m->dump) fclose(m->dump);
     if (m && m->dump_routes) fclose(m->dump_routes);
