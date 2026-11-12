@@ -92,6 +92,11 @@
 // first draft unless even a margin of kMgGate would not verify it (sim/conf_price_eval.py). STBL_DRAFT_VOCAB=V (with the FP8
 // draft head; default 0: all rows): that rule scores its drafts over the first V vocabulary rows only (BPE ids, roughly
 // by merge order), reading V / vocab of the output head.
+// STBL_DS_SCREEN=1 (with the FP8 draft head and that rule; default 0: off): the rule's output head reads an MXFP4 copy of
+// the FP8 copy (half the bytes) and computes in FP8 only the rows within STBL_DS_SCREEN_C (default 0.1) times their error
+// bound of the top two, so a draft and its margin are the full FP8 head's unless its pick lies outside (not a proof; the
+// drafts only steer the verification); more than kScreenCap rows: the full FP8 head. =2: also checks every draft against
+// the full head. Window sizes, fallbacks and (=2) disagreements at close. STBL_HEAD_DUMP=<dir>: see stbl_open.
 // STBL_DRAFT_EXT=1 (default; 0: off; with STBL_DRAFT_LAZY): after a round whose 5 or more drafts were all kept (stbl_rollback), stbl_draft_auto
 // drafts from a 7-position block (6 noise tokens; the head was trained on 5) and may give up to 7 drafts (ids / conf need
 // room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76 of the time given those before
@@ -516,7 +521,7 @@ struct stbl_model {
     // STBL_DS_SCREEN: MXFP4 copy of ds_head8 (codes, scales), its row bounds, the drafts' input norms, scratch, candidate
     // counts per position (device), and per screened draft its count
     uint8_t *ds_q4 = nullptr, *ds_q4_s = nullptr;
-    float *ds_cb = nullptr, *ds_xnorm = nullptr;
+    float *ds_cb = nullptr, *ds_xnorm = nullptr, ds_screen_c = 0.1f;  // and STBL_DS_SCREEN_C, the window factor
     void *ds_scr = nullptr;
     int *ds_cnt = nullptr;
     std::vector<int> dss_counts;
@@ -2987,8 +2992,8 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
                                      m->ds_pi, m->ds_pv2, m->st);
                 else
                     stbl_ds_screen(m->ds_ids + k, m->ds_top2 + 2 * k, m->ds_cnt + k, m->logits + (size_t)k * V, m->ds_bias,
-                                   m->ds_cb, m->ds_head8, m->ds_head8_s, m->xq + (size_t)k * c.dim, m->ds_xnorm + k, V,
-                                   c.dim, kScreenCap, m->ds_scr, m->st);
+                                   m->ds_cb, m->ds_head8, m->ds_head8_s, m->xq + (size_t)k * c.dim, m->ds_xnorm + k,
+                                   m->ds_screen_c, V, c.dim, kScreenCap, m->ds_scr, m->st);
                 if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
                 CK(cudaMemcpyAsync(hv, m->ds_emb, R * 4, cudaMemcpyDeviceToHost, m->st));
                 CK(cudaMemcpyAsync(hv + R, m->ds_top2 + 2 * k, 2 * 4, cudaMemcpyDeviceToHost, m->st));
@@ -3245,9 +3250,11 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         CK(cudaMalloc(&m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
         stbl_quant_fp8_tiles(m->ds_head8, m->ds_head8_s, m->head, c.vocab, c.dim, m->st);
         CK(cudaStreamSynchronize(m->st));
-        // STBL_DS_SCREEN=1: the drafts' head scored by an MXFP4 copy of the FP8 copy, exact on the rows that can be the
-        // top two (the same drafts and margins as the FP8 copy's full head)
+        // STBL_DS_SCREEN=1: the drafts' head scored by an MXFP4 copy of the FP8 copy, exact (FP8) on the rows within
+        // STBL_DS_SCREEN_C (default 0.1) times their error bound of the top two; =2 also counts the drafts where the full
+        // FP8 head picks otherwise
         if (const char *e = getenv("STBL_DS_SCREEN"); e && e[0] && atoi(e)) {
+            if (const char *sc = getenv("STBL_DS_SCREEN_C"); sc && sc[0]) m->ds_screen_c = (float)atof(sc);
             CK(cudaMalloc(&m->ds_q4, (size_t)c.vocab * c.dim / 2));
             CK(cudaMalloc(&m->ds_q4_s, (size_t)c.vocab * (c.dim / 32)));
             m->ds_cb = dalloc(c.vocab), m->ds_xnorm = dalloc(kMaxPos);

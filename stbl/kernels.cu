@@ -1854,11 +1854,11 @@ __global__ void k_screen_reduce(int *out, const float *val, const int *cand, con
 
 // ---- the drafts' output head screened by an MXFP4 copy of the FP8 copy (model.cu, STBL_DS_SCREEN) ----------------
 // The draft's score of row r is S_r = L_r + B_r: L_r the FP8 copy's computed value (k_gemv_fp8_n / _cv arithmetic on the
-// FP8-quantized input xq), B_r the markov bias. The MXFP4 copy's value A_r (k_gemv_mxfp4_cv, rounded to BF16) is within
-// cb[r] |xq| + 2^-8 |A_r| of L_r: |q8.x - q4.x| <= |q8 - q4| |x| (Cauchy-Schwarz), each computed dot product within
-// gamma |w| |x| of the exact one (a product goes through at most k / 32 + 6 roundings; n = k / 32 + 8 below), and the
-// BF16 rounding of A within 2^-9 |A_r| (1 + 2^-8). Every row whose upper bound reaches the second-largest lower bound is a
-// candidate, so the candidates hold the top two of S (the draft and its runner-up), computed exactly as the full head.
+// FP8-quantized input xq), B_r the markov bias; A_r is the MXFP4 copy's value (k_gemv_mxfp4_cv). cb[r] |xq| bounds
+// |L_r - A_r| (Cauchy-Schwarz on |q8 - q4| plus the fp32 roundings), but that bound takes in most rows, so the window is
+// c cb[r] |xq| (c < 1, not a proof): the rows whose A + B + c cb |xq| reaches the second-largest A + B - c cb |xq| are the
+// candidates, computed exactly as the full head. The drafts only steer the verification; STBL_DS_SCREEN=2 counts the
+// drafts where the full head disagrees (sim/head_screen4.py --window: c = 0.05 already kept every top two).
 
 // The FP8 copy (q, its 32 x 32 tile scales) as MXFP4 in the checkpoint layout: codes [rows][k / 2] (byte i of a block:
 // value 2i in the low nibble, 2i + 1 in the high one), E8M0 scales [rows][k / 32]. One warp per 32-value block.
@@ -1878,7 +1878,7 @@ __global__ void k_quant_mx4(uint8_t *codes, uint8_t *s4, const uint8_t *q, const
     if (lane == 0) s4[b] = (uint8_t)(__float_as_uint(sc) >> 23);
 }
 
-// cb[r] >= |q8_r - q4_r| + gamma (|q8_r| + |q4_r|), in double, rounded up. One warp per row.
+// cb[r] >= |q8_r - q4_r| + gamma (|q8_r| + |q4_r|) (n = k / 32 + 8 roundings), in double, rounded up. One warp per row.
 __global__ void k_ds_bound(float *cb, const uint8_t *q, const uint8_t *scale, const uint8_t *codes, const uint8_t *s4,
                            int rows, int k) {
     const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, nblk = k / 32;
@@ -1901,21 +1901,19 @@ __global__ void k_ds_bound(float *cb, const uint8_t *q, const uint8_t *scale, co
     }
 }
 
-__device__ __forceinline__ float ds_err(float cb, float X, float a) {  // the bound on |L - A| (rounded up)
-    return __fadd_ru(__fadd_ru(__fmul_ru(cb, X), __fmul_ru(fabsf(a), 0x1p-8f)), kScreenTiny);
-}
+__device__ __forceinline__ float ds_err(float cb, float X) { return cb * X; }  // X = c |xq|
 
 __device__ __forceinline__ void top2_merge(float &v1, float &v2, float w1, float w2) {
     const float lo = fminf(v1, w1);
     v1 = fmaxf(v1, w1), v2 = fmaxf(lo, fmaxf(v2, w2));
 }
 
-// Per block the two largest lower bounds rd(rd(A + B) - err) of its rows: part[2 block], part[2 block + 1].
-__global__ void k_ds_lo(float *part, const float *a, const float *bias, const float *cb, const float *xn, int rows) {
-    const float X = *xn;
+// Per block the two largest window bottoms A + B - err of its rows: part[2 block], part[2 block + 1].
+__global__ void k_ds_lo(float *part, const float *a, const float *bias, const float *cb, const float *xn, float c, int rows) {
+    const float X = c * *xn;
     float v1 = -INFINITY, v2 = -INFINITY;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x)
-        top2_merge(v1, v2, __fadd_rd(__fadd_rd(a[r], bias[r]), -ds_err(cb[r], X, a[r])), -INFINITY);
+        top2_merge(v1, v2, a[r] + bias[r] - ds_err(cb[r], X), -INFINITY);
     for (int o = 16; o > 0; o >>= 1) top2_merge(v1, v2, __shfl_xor_sync(0xffffffffu, v1, o), __shfl_xor_sync(0xffffffffu, v2, o));
     __shared__ float s1[8], s2[8];
     if ((threadIdx.x & 31) == 0) s1[threadIdx.x / 32] = v1, s2[threadIdx.x / 32] = v2;
@@ -1926,9 +1924,9 @@ __global__ void k_ds_lo(float *part, const float *a, const float *bias, const fl
     }
 }
 
-// The candidates: rows whose upper bound ru(ru(A + B) + err) reaches the second-largest lower bound. cand[< cap], *count.
+// The candidates: rows whose window top A + B + err reaches the second-largest bottom. cand[< cap], *count.
 __global__ void k_ds_select(int *cand, int *count, const float *part, int nparts, const float *a, const float *bias,
-                            const float *cb, const float *xn, int rows, int cap) {
+                            const float *cb, const float *xn, float c, int rows, int cap) {
     __shared__ float T;
     if (threadIdx.x == 0) {
         float v1 = -INFINITY, v2 = -INFINITY;
@@ -1936,9 +1934,9 @@ __global__ void k_ds_select(int *cand, int *count, const float *part, int nparts
         T = v2;
     }
     __syncthreads();
-    const float X = *xn, t = T;
+    const float X = c * *xn, t = T;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x)
-        if (__fadd_ru(__fadd_ru(a[r], bias[r]), ds_err(cb[r], X, a[r])) >= t) {
+        if (a[r] + bias[r] + ds_err(cb[r], X) >= t) {
             const int i = atomicAdd(count, 1);
             if (i < cap) cand[i] = r;
         }
@@ -2492,13 +2490,13 @@ void stbl_ds_bound(float *cb, const void *q, const void *scale, const void *code
 void stbl_norm_ru(float *out, const float *x, int n, int k, cudaStream_t st) { k_norm_ru<<<n, 256, 0, st>>>(out, x, k); }
 size_t stbl_ds_screen_scratch(int cap) { return (size_t)(2 * kScreenParts + 2 * cap) * 4 + 256; }
 void stbl_ds_screen(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *w,
-                    const void *scale, const float *x, const float *xnorm, int rows, int k, int cap, void *scratch,
+                    const void *scale, const float *x, const float *xnorm, float c, int rows, int k, int cap, void *scratch,
                     cudaStream_t st) {
     float *part = (float *)scratch, *val = part + 2 * kScreenParts;
     int *cand = (int *)(val + cap);
     cudaMemsetAsync(count, 0, sizeof(int), st);
-    k_ds_lo<<<kScreenParts, 256, 0, st>>>(part, a, bias, cb, xnorm, rows);
-    k_ds_select<<<kScreenParts, 256, 0, st>>>(cand, count, part, kScreenParts, a, bias, cb, xnorm, rows, cap);
+    k_ds_lo<<<kScreenParts, 256, 0, st>>>(part, a, bias, cb, xnorm, c, rows);
+    k_ds_select<<<kScreenParts, 256, 0, st>>>(cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, cap);
     k_ds_rows<<<32, 256, 0, st>>>(val, (const uint8_t *)w, (const uint8_t *)scale, x, bias, k, cand, count, cap);
     k_ds_reduce<<<1, 256, 0, st>>>(out, vals, val, cand, count, cap);
 }

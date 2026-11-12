@@ -189,17 +189,17 @@ void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, 
                       int cap, void *scratch, cudaStream_t st);
 size_t stbl_head_screen_scratch(int n, int cap);
 // Draft output head screening (STBL_DS_SCREEN): the FP8 copy (q, tile scales) as MXFP4 codes [rows][k / 2] and E8M0
-// scales [rows][k / 32]; cb[r] bounds |L_r - A_r| / |x| for their computed values (+ 2^-8 |A_r| for A's BF16 rounding).
+// scales [rows][k / 32]; cb[r] bounds |L_r - A_r| / |x| for their computed values (before A's BF16 rounding).
 void stbl_quant_mx4(void *codes, void *s4, const void *q, const void *scale, int rows, int k, cudaStream_t st);
 void stbl_ds_bound(float *cb, const void *q, const void *scale, const void *codes, const void *s4, int rows, int k,
                    cudaStream_t st);
 // out[j] >= |x_j| (n rows of k).
 void stbl_norm_ru(float *out, const float *x, int n, int k, cudaStream_t st);
 // One draft position: from the MXFP4 scores a [rows] (of x, the FP8-quantized input, norm *xnorm) and the bias, *out and
-// vals[0..1] exactly as stbl_argmax2_add on the FP8 copy's logits (w, scale) + bias gives them, computing only the rows
-// that can be the top two; *count = the candidates (more than cap: out / vals undefined).
+// vals[0..1] as stbl_argmax2_add on the FP8 copy's logits (w, scale) + bias, over the rows within c cb |x| of the top two
+// (exact values; not a proof: the full head's pick can lie outside); *count = the candidates (more than cap: undefined).
 void stbl_ds_screen(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *w,
-                    const void *scale, const float *x, const float *xnorm, int rows, int k, int cap, void *scratch,
+                    const void *scale, const float *x, const float *xnorm, float c, int rows, int k, int cap, void *scratch,
                     cudaStream_t st);
 size_t stbl_ds_screen_scratch(int cap);
 // bf16 copies of fp32 values that are bf16 values, and back (exact).
