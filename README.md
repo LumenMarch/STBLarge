@@ -2,6 +2,57 @@
 
 单台 DGX Spark（GB10，121 GiB 统一内存，一块 NVMe）原精度运行 DeepSeek-V4.1-Flash-1017：路由专家放 SSD 串流，输出与官方模型逐 token 相同（贪心解码）。
 
+## 快速开始
+
+前置条件：
+
+- DGX Spark（GB10，`sm_121`），CUDA 13 工具包（`nvcc`；不在 `PATH` 时自动用 `/usr/local/cuda/bin/nvcc`）
+- Python 3.12（依赖见 `requirements.txt`：torch、transformers、tokenizers、numpy、sympy、safetensors）
+- 约 500 GB 磁盘放官方权重（476 GB，放在 NVMe 上）
+
+以下命令都在仓库根目录执行（`git clone` 本仓库后 `cd STBLarge`）。
+
+1. 装 Python 依赖（虚拟环境，CUDA 版 torch）：
+
+   ```bash
+   python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+   ```
+
+2. 下载官方权重（Hugging Face 原版，钉在测过的版本；`hf` 命令随上一步的依赖装好）：
+
+   ```bash
+   hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --local-dir ~/models/DeepSeek-V4.1-Flash-1017
+   ```
+
+   这是默认目录；放在别处时，后面的命令加 `--model 目录`，或设环境变量 `STBL_OFFICIAL=目录`。
+
+3. 编译引擎（生成 `stbl/libstbl.so`）：
+
+   ```bash
+   make -C stbl
+   ```
+
+4. 生成一句话（贪心解码 + 草稿头投机解码；载入约 1 分钟，逐 token 打印，最后一行 `stbl: text` 是全文）：
+
+   ```bash
+   python stbl/run.py out.pt --prompt "用一句话介绍你自己。" --tokens 64 --spec
+   ```
+
+5. 起 OpenAI 兼容服务（`127.0.0.1:8008`，日志出现 `listening on` 后可用）。两种模式输出相同，二选一：
+
+   ```bash
+   python stbl/serve.py                 # agent 模式：给其他服务留 15 GiB 内存
+   python stbl/serve.py --mode turbo    # 极速模式：整机只跑 STBLarge 时最快
+   ```
+
+6. 另开一个终端发请求：
+
+   ```bash
+   curl -s http://127.0.0.1:8008/v1/chat/completions -H "Content-Type: application/json" -d '{"messages": [{"role": "user", "content": "你好"}], "max_tokens": 64}'
+   ```
+
+   回复是标准的 chat completion JSON（`choices[0].message.content`）。停服务按 Ctrl+C（或发 SIGTERM），退出前会存专家缓存清单，下次启动读回。
+
 ## 用法
 
 下载官方检查点目录（safetensors 分片、`config.json`、`tokenizer.json`、`inference/`、`encoding/`），直接指给引擎，不转换、不生成中间文件：
