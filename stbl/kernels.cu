@@ -11,6 +11,19 @@
 
 namespace {
 
+// STBL_PDL (Programmatic Dependent Launch): a kernel may be launched while the one before it on the stream is still
+// running. Every kernel here calls pdl_wait() before it reads anything an earlier kernel wrote or writes anything:
+// it returns once the previous kernel has completed and its writes are visible (a no-op for a plain launch), and then
+// lets the next kernel launch. Before it a kernel only reads weights (the GEMVs load their first weight chunk), so
+// the arithmetic and its order are those of a plain launch.
+__device__ __forceinline__ void pdl_wait() {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+}
+
+// L2 prefetch of the 128-byte line holding p (weights a kernel reads first, before pdl_wait()).
+__device__ __forceinline__ void pdl_prefetch(const void *p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
+
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -57,6 +70,7 @@ __device__ __forceinline__ float fp4_round(float v) {  // v within [-6, 6], ties
 // act_quant(x, 32, ue8m0, inplace): per 32 values, scale = 2^ceil(log2(max(amax,1e-4)/448)),
 // value -> e4m3(x/scale)*scale. One warp per block of 32.
 __global__ void k_act_quant_fp8(float *x, const float *src, int n_blocks) {  // src may be x
+    pdl_wait();
     const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (b >= n_blocks) return;
     float v = src[b * 32 + lane];
@@ -68,6 +82,7 @@ __global__ void k_act_quant_fp8(float *x, const float *src, int n_blocks) {  // 
 // fp4_act_quant(x, block, inplace): E8M0 scales (block 32, indexer) or E4M3 scales (block 16,
 // compressed KV). Output rounded to bf16 like the in-place official kernel. One warp per 32 values.
 __global__ void k_act_quant_fp4(float *x, int n, int block, int e4m3_scale) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int lane = threadIdx.x & 31;
     float v = i < n ? x[i] : 0.f;
@@ -87,6 +102,7 @@ __global__ void k_act_quant_fp4(float *x, int n, int block, int e4m3_scale) {
 }
 
 __global__ void k_round_bf16(float *x, int n) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = bf16r(x[i]);
 }
@@ -101,6 +117,8 @@ __global__ void k_round_bf16(float *x, int n) {
 __global__ void k_gemv_fp8(float *y, const uint8_t *w, const uint8_t *scale, const float *x,
                            int rows, int k, int round_out) {
     const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (r < rows && lane < k / 32) pdl_prefetch(w + (size_t)r * k + (size_t)lane * 32);
+    pdl_wait();
     if (r >= rows) return;
     const uint8_t *wr = w + (size_t)r * k;
     const uint8_t *sr = scale + (size_t)(r / 32) * (k / 32);
@@ -149,6 +167,7 @@ struct MxBatch {
 };
 
 __global__ void k_gemv_mxfp4(MxBatch b, int rows, int k) {
+    pdl_wait();
     __shared__ uint2 stage[8][68];
     __shared__ float fp4[16];
     if (threadIdx.x < 16) fp4[threadIdx.x] = kFp4[threadIdx.x];
@@ -211,6 +230,7 @@ struct MxCols {
 // as the one-column kernel's shuffle loop, without every lane repeating them for every column). The
 // staged inputs take dynamic shared memory sized for the launch's widest matrix.
 __global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
+    pdl_wait();
     __shared__ uint2 stage[8][68];
     __shared__ float fp4[16];
     __shared__ float ps[8][kCols][33];  // each warp's block sums by column, padded so lanes hit distinct banks
@@ -371,8 +391,9 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
         }
     };
     float acc[NA] = {};  // lane l + 32 a = (g R + r) ncol + c < G R ncol: row rb + g R + r, column c
+    load(0);  // weights only: before the previous kernel completes (STBL_PDL)
+    pdl_wait();
     xload(0);
-    load(0);
     for (int kb0 = 0; kb0 < nblk; kb0 += NB) {
         const int nb = min(NB, nblk - kb0);
         uint32_t cw[R][5];  // the lane's block of each row from its first byte: scale, then the 16 code bytes (S: the
@@ -494,8 +515,9 @@ __global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv(float *y, const uint8_t 
         }
     };
     float acc = 0.f;  // lane h NC + c < 2 NC: row rb + h, column c
+    load(0);  // weights only: before the previous kernel completes (STBL_PDL)
+    pdl_wait();
     xload(0);
-    load(0);
     for (int kb0 = 0; kb0 < nblk; kb0 += NB) {
         const int nb = min(NB, nblk - kb0);
         const uint32_t wv[8] = {nx[0].x, nx[0].y, nx[0].z, nx[0].w, nx[1].x, nx[1].y, nx[1].z, nx[1].w};
@@ -549,6 +571,7 @@ __global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv(float *y, const uint8_t 
 template <int NC>
 __global__ void k_gemv_fp8_n(float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k,
                              int round_out) {
+    pdl_wait();
     __shared__ __align__(16) float xs[NC][32 * 36];
     const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
     const bool live = r < rows;
@@ -606,6 +629,7 @@ __global__ void k_gemv_fp8_n(float *y, const uint8_t *w, const uint8_t *scale, c
 template <typename W>
 __global__ void k_gemv_wide_n(float *y, const W *w, const float *x, size_t xs, int rows, int k, int round_out,
                               int group_rows, int n) {
+    pdl_wait();
     const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (r >= rows) return;
     const W *wr = w + (size_t)r * k;
@@ -665,6 +689,7 @@ __global__ void k_gemv_wide_n(float *y, const W *w, const float *x, size_t xs, i
 // the next chunk loaded ahead into registers). Needs k % 2048 == 0 or k % 16 == 0 with 16-byte aligned rows.
 __global__ void k_gemv_fp8w_n(float *y, const uint8_t *w, const uint8_t *scale, const float *x, size_t xs, int rows,
                               int k, int round_out, int group_rows, int n) {
+    pdl_wait();
     __shared__ float lut[256];  // e4m3 byte -> value
     lut[threadIdx.x] = e4m3_value((uint8_t)threadIdx.x);
     __syncthreads();
@@ -753,7 +778,8 @@ __global__ void __launch_bounds__(256, 2) k_gemv_wv(float *y, const W *w, const 
                 nx[q][i] = __ldcs((const uint4 *)(w0 + ((size_t)q * k + t0 * 32) * WT) + lane + 32 * i);
     };
     float acc[NC][4] = {};
-    load(0);
+    load(0);  // weights only: before the previous kernel completes (STBL_PDL)
+    pdl_wait();
     for (int t0 = 0; t0 < k / 32; t0 += T) {
         __syncwarp();
 #pragma unroll
@@ -816,6 +842,7 @@ __global__ void __launch_bounds__(256, 2) k_gemv_wv(float *y, const W *w, const 
 // high one, and an E8M0 scale per 32 values) as 17-byte MXFP4 blocks: the scale byte, then byte j = value j | value
 // 16 + j << 4. One thread per output byte; w and s may be pinned host memory.
 __global__ void k_mxfp4_pack(uint8_t *dst, const uint8_t *w, const uint8_t *s, size_t blocks) {
+    pdl_wait();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= blocks * 17) return;
     const size_t b = i / 17;
@@ -829,6 +856,7 @@ __global__ void k_mxfp4_pack(uint8_t *dst, const uint8_t *w, const uint8_t *s, s
 }
 
 __global__ void k_f32_to_bf16(__nv_bfloat16 *out, const float *in, size_t n, unsigned *bad) {
+    pdl_wait();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     out[i] = __float2bfloat16(in[i]);
@@ -838,6 +866,7 @@ __global__ void k_f32_to_bf16(__nv_bfloat16 *out, const float *in, size_t n, uns
 // Counts the values whose FP8 copy (k_quant_fp8_tiles) does not give back the BF16 value exactly.
 __global__ void k_fp8_mismatch(const uint8_t *q, const uint8_t *scale, const __nv_bfloat16 *w, int rows, int k,
                                unsigned *bad) {
+    pdl_wait();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * k) return;
     const int r = (int)(i / k), c = (int)(i % k);
@@ -847,6 +876,7 @@ __global__ void k_fp8_mismatch(const uint8_t *q, const uint8_t *scale, const __n
 // group_rows > 0: row r reads x + (r / group_rows) * k (the block-diagonal wo_a einsum).
 __global__ void k_gemv_bf16(float *y, const __nv_bfloat16 *w, const float *x, int rows, int k, int round_out,
                             int group_rows) {
+    pdl_wait();
     const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (r >= rows) return;
     const __nv_bfloat16 *wr = w + (size_t)r * k;
@@ -859,6 +889,7 @@ __global__ void k_gemv_bf16(float *y, const __nv_bfloat16 *w, const float *x, in
 }
 
 __global__ void k_gemv_f32(float *y, const float *w, const float *x, int rows, int k, int round_out) {
+    pdl_wait();
     const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (r >= rows) return;
     const float *wr = w + (size_t)r * k;
@@ -873,6 +904,7 @@ __global__ void k_gemv_f32(float *y, const float *w, const float *x, int rows, i
 
 // RMSNorm over `dim` for `rows` rows: out = bf16(weight * x * rsqrt(mean(x^2) + eps)). One block per row.
 __global__ void k_rms_norm(float *out, const float *x, const float *weight, int dim, float eps) {
+    pdl_wait();
     const float *xr = x + (size_t)blockIdx.x * dim;
     float *outr = out + (size_t)blockIdx.x * dim;
     __shared__ float part[32];
@@ -897,6 +929,7 @@ __global__ void k_rms_norm(float *out, const float *x, const float *weight, int 
 // the first position is read from *pos0 (so a CUDA graph can replay the launch at later positions).
 __global__ void k_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, size_t xstride,
                        const int *pos0) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;  // pair index
     const int pairs = rope / 2;
     if (i >= heads * pairs) return;
@@ -917,6 +950,7 @@ __global__ void k_rope(float *x, const float *cos_sin, int heads, int width, int
 __device__ float g_hc_part[8 * 65];  // [position][row]; blockIdx.y / blockIdx.x of the kernels below
 
 __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
+    pdl_wait();
     x += (size_t)blockIdx.y * n;
     float *part_out = g_hc_part + blockIdx.y * 65;
     __shared__ float part[8];
@@ -951,6 +985,7 @@ constexpr int kHcChunk = 1024;
 
 template <int NP>
 __global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float *fn, int n, int mix) {
+    pdl_wait();
     constexpr int A = 12 / (1 + NP) > 2 ? 12 / (1 + NP) : 2;  // chunks in flight
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     if ((int)blockIdx.x >= mix) {
@@ -1013,6 +1048,7 @@ __global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float 
 
 __global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *scale, const float *base, int hc,
                            int dim, int iters, float norm_eps, float hc_eps) {
+    pdl_wait();
     pre += blockIdx.x * hc, post += blockIdx.x * hc, comb += blockIdx.x * hc * hc;
     const int n = hc * dim, mix = (2 + hc) * hc;
     __shared__ float mixes[65];
@@ -1051,6 +1087,7 @@ __global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *sc
 // hc_pre: out[d] = bf16(sum_j pre[j] * x[j][d]). Like torch: each product rounded, summed in j order
 // (no FMA contraction), so the result matches the reference bit for bit.
 __global__ void k_hc_pre(float *out, const float *x, const float *pre, int hc, int dim) {
+    pdl_wait();
     out += (size_t)blockIdx.y * dim, x += (size_t)blockIdx.y * hc * dim, pre += blockIdx.y * hc;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= dim) return;
@@ -1063,6 +1100,7 @@ __global__ void k_hc_pre(float *out, const float *x, const float *pre, int hc, i
 // torch (see hc_pre).
 __global__ void k_hc_post(float *out, const float *x, const float *res, const float *post, const float *comb,
                           int hc, int dim) {
+    pdl_wait();
     const size_t p = blockIdx.y;
     out += p * hc * dim, x += p * dim, res += p * hc * dim, post += p * hc, comb += p * hc * hc;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1136,6 +1174,7 @@ constexpr int kScoreHeads = 8;
 // Query blockIdx.z (q + z * qstride; scores at rows.scores(z)) reads the rows `rows` gives for it.
 template <class R, int PB = 16>  // PB picks per block
 __global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, float scale) {
+    pdl_wait();
     extern __shared__ float qs[];  // [kScoreHeads][d]
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
@@ -1192,6 +1231,7 @@ __device__ __forceinline__ void warp_sum8(float (&a)[8], int lane) {
 constexpr int kScQ = 20, kScHB = 16, kScPB = 32, kScSmem = kScHB * 32 * kScQ * 4;
 template <class R, int HB, int PB>
 __global__ void __launch_bounds__(256) k_attn_scores_t(R rows, const float *q, size_t qstride, float scale) {
+    pdl_wait();
     extern __shared__ __align__(16) float qt[];  // [HB][lane][kScQ]: q[h][lane + 32c] at c
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
@@ -1242,6 +1282,7 @@ __global__ void __launch_bounds__(256) k_attn_scores_t(R rows, const float *q, s
 
 __global__ void k_attn_out(float *out, const float *kv1, int n1, const float *kv2, const int *idx, int n_idx,
                            const float *sink, int d) {
+    pdl_wait();
     extern __shared__ float sm[];
     float *sc = sm, *pr = sc + kAttnHeads * n_idx;  // [head][pick]: exps, bf16(exp)
     int *ids = (int *)(pr + kAttnHeads * n_idx);
@@ -1306,6 +1347,7 @@ constexpr int kAttnDims = 256;  // output dims per block (blockDim.x = kAttnDims
 template <class R>
 __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, size_t ostride, R rows, const float *sink,
                                                                int d) {
+    pdl_wait();
     extern __shared__ __align__(16) float sm[];
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
@@ -1385,6 +1427,7 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, si
 
 // Router scores: s = sqrt(softplus(logit)) (softplus threshold 20 as torch).
 __global__ void k_sqrt_softplus(float *s, int n) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float x = s[i];
@@ -1393,6 +1436,7 @@ __global__ void k_sqrt_softplus(float *s, int n) {
 
 // k_sqrt_softplus of s into h (pinned host memory the host reads after the stream's event: no copy node).
 __global__ void k_sqrt_softplus_to(float *h, const float *s, int n) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float x = s[i];
@@ -1406,6 +1450,7 @@ struct Weights {
 
 // Segment blockIdx.y of `count` consecutive n-long segments, scaled by weights.w[blockIdx.y].
 __global__ void k_swiglu(float *out, const float *g, const float *u, Weights weights, float limit, int n) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float weight = weights.w[blockIdx.y];
@@ -1417,12 +1462,14 @@ __global__ void k_swiglu(float *out, const float *g, const float *u, Weights wei
 }
 
 __global__ void k_axpy(float *y, const float *x, float a, int n) {  // y += a*x (fp32)
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += a * x[i];
 }
 
 // out[j] = bf16(((0 + eo[j][0]) + ... + eo[j][K-1]) + shared[j]): the additions of the per-expert axpy calls.
 __global__ void k_moe_sum(float *out, const float *eo, const float *shared, int n, int K, int dim) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * dim) return;
     const int j = i / dim, d = i % dim;
@@ -1434,6 +1481,7 @@ __global__ void k_moe_sum(float *out, const float *eo, const float *shared, int 
 // FP8 copy of a BF16 matrix in the model's FP8 layout: e4m3 values [rows][k] and an e8m0 scale per 32 x 32
 // tile [rows / 32][k / 32] (scale = 2^ceil(log2(amax / 448)), as the activation quantization). One block per tile.
 __global__ void k_quant_fp8_tiles(uint8_t *q, uint8_t *scale, const __nv_bfloat16 *w, int k) {
+    pdl_wait();
     const int tr = blockIdx.y, tc = blockIdx.x, nt = k / 32;
     __shared__ float part[8];
     float v[4], amax = 0.f;
@@ -1456,12 +1504,14 @@ __global__ void k_quant_fp8_tiles(uint8_t *q, uint8_t *scale, const __nv_bfloat1
 }
 
 __global__ void k_scale_bf16(float *x, float a, int n) {  // x = bf16(x * a)
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = bf16r(x[i] * a);
 }
 
 // Engram rows as stored: 256 E4M3 bytes then 8 E8M0 scales (one per 32); out = bf16(value * scale).
 __global__ void k_engram_rows(float *out, const uint8_t *rows, int n_rows) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_rows * 256) return;
     const uint8_t *r = rows + (size_t)(i / 256) * 264;
@@ -1474,6 +1524,7 @@ __global__ void k_engram_rows(float *out, const uint8_t *rows, int n_rows) {
 // gate = sigmoid(sign(dot)*sqrt(max(|dot|,1e-6))); h = bf16(h + gate*value).
 __global__ void k_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc,
                               float eps, float inv_sqrt_dim) {
+    pdl_wait();
     const int j = blockIdx.x;
     float *hj = h + (size_t)j * dim;
     const float *key = kv + (size_t)j * dim, *value = kv + (size_t)hc * dim;
@@ -1502,6 +1553,7 @@ __global__ void k_engram_gate(float *h, const float *kv, const float *qw, const 
 
 // Indexer scores: score[t] = bf16(sum_h bf16(relu(bf16(q_h . k_t)) * w_h)), one warp per position t.
 __global__ void k_index_score(float *score, const float *q, const float *k, const float *w, int n, int heads, int d) {
+    pdl_wait();
     const int t = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (t >= n) return;
     float acc = 0.f;
@@ -1516,6 +1568,7 @@ __global__ void k_index_score(float *score, const float *q, const float *k, cons
 
 // Compressor pooling over a completed group: out[c] = bf16(sum_r kv[r][c] * softmax_r(score[.][c])).
 __global__ void k_compress_pool(float *out, const float *kv, const float *score, int ratio, int width) {
+    pdl_wait();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= width) return;
     float mx = -INFINITY;
@@ -1528,6 +1581,7 @@ __global__ void k_compress_pool(float *out, const float *kv, const float *score,
 
 // bf16(mean of the hc copies), the official h.mean(dim=2) of the bf16 residual stream.
 __global__ void k_hc_mean(float *out, const float *h, int hc, int dim) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) return;
     float s = 0.f;
@@ -1536,6 +1590,7 @@ __global__ void k_hc_mean(float *out, const float *h, int hc, int dim) {
 }
 
 __global__ void k_embed(float *h, const __nv_bfloat16 *table, int token, int dim, int hc) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) return;
     const float v = __bfloat162float(table[(size_t)token * dim + i]);
@@ -1544,6 +1599,7 @@ __global__ void k_embed(float *h, const __nv_bfloat16 *table, int token, int dim
 
 // Token from device memory (one copy of the row).
 __global__ void k_embed_dev(float *h, const __nv_bfloat16 *table, const int *token, int dim) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < dim) h[i] = __bfloat162float(table[(size_t)*token * dim + i]);
 }
@@ -1555,6 +1611,7 @@ __device__ inline void amax_merge(float &v, int &i, float v2, int i2) {
 }
 
 __global__ void k_argmax_add(const float *row, const float *bias, int n, float *pv, int *pi) {
+    pdl_wait();
     __shared__ float sv[256];
     __shared__ int si[256];
     float v = -INFINITY;
@@ -1570,6 +1627,7 @@ __global__ void k_argmax_add(const float *row, const float *bias, int n, float *
 }
 
 __global__ void k_argmax_final(const float *pv, const int *pi, int nb, int *out) {
+    pdl_wait();
     __shared__ float sv[256];
     __shared__ int si[256];
     float v = -INFINITY;
@@ -1592,6 +1650,7 @@ __device__ inline void amax2_merge(float &v, int &i, float &v2, float b, int bi,
 }
 
 __global__ void k_argmax2_add(const float *row, const float *bias, int n, float *pv, int *pi, float *pv2) {
+    pdl_wait();
     __shared__ float sv[256], s2[256];
     __shared__ int si[256];
     float v = -INFINITY, v2 = -INFINITY;
@@ -1609,6 +1668,7 @@ __global__ void k_argmax2_add(const float *row, const float *bias, int n, float 
 }
 
 __global__ void k_argmax2_final(const float *pv, const int *pi, const float *pv2, int nb, int *out, float *vals) {
+    pdl_wait();
     __shared__ float sv[256], s2[256];
     __shared__ int si[256];
     float v = -INFINITY, v2 = -INFINITY;
@@ -1634,6 +1694,7 @@ __device__ inline unsigned fkey(float f) {
 // ascending order. One block of 1024 threads: a 4-pass radix select finds the k-th largest key, then one ordered
 // pass places each kept index after the larger keys and the earlier equal keys before it.
 __global__ void k_index_topk(int *picks, const float *s, int n, int k, int offset) {
+    pdl_wait();
     if (n <= k) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) picks[i] = offset + i;
         return;
@@ -1679,6 +1740,7 @@ __global__ void k_index_topk(int *picks, const float *s, int n, int k, int offse
 }
 
 __global__ void k_attn_idx(int *aidx, int nwin, const int *picks, int npick) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < nwin) aidx[i] = i;
     else if (i < nwin + npick) aidx[i] = picks[i - nwin];
@@ -1686,6 +1748,7 @@ __global__ void k_attn_idx(int *aidx, int nwin, const int *picks, int npick) {
 
 // Row blockIdx.y of kvs into window slot (first + y) % w (first as AttnBatch), the slot's old row to undo first.
 __global__ void k_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int d) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= d) return;
     const int s = ((pos_dev ? *pos_dev : pos0) + blockIdx.y) % w;
@@ -1701,6 +1764,27 @@ __global__ void k_win_write(float *win, int w, const float *kvs, float *undo, co
 // ---- host wrappers --------------------------------------------------------------------------------
 
 #define GRID(n, b) (((n) + (b) - 1) / (b))
+
+// STBL_PDL=1 launches every kernel of this file with programmatic stream serialization (Programmatic Dependent Launch):
+// it may start while the kernel before it on the stream is still running and waits for it in pdl_wait(); in a CUDA
+// graph captured from such launches the kernel-to-kernel edges are programmatic. 0 (default): plain launches.
+static bool pdl_on() {
+    static const bool v = [] {
+        const char *e = getenv("STBL_PDL");
+        return e && e[0] && atoi(e) != 0;
+    }();
+    return v;
+}
+template <typename... E, typename... A>
+static void launch(void (*k)(E...), dim3 grid, dim3 block, size_t smem, cudaStream_t st, A &&...a) {
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid, cfg.blockDim = block, cfg.dynamicSmemBytes = smem, cfg.stream = st;
+    cfg.attrs = at, cfg.numAttrs = pdl_on() ? 1 : 0;
+    cudaLaunchKernelEx(&cfg, k, static_cast<A &&>(a)...);
+}
 
 // STBL_KOLD=1: the earlier kernels where a faster one with the same arithmetic replaced them (A/B runs); STBL_KOLD=2:
 // only those of the latest round (k_gemv_mxfp4_cv, k_gemv_fp8_cv), which kernels_old(2) asks for.
@@ -1722,7 +1806,7 @@ static void gemv_wv(float *y, const W *w, const uint8_t *s, const float *x, size
                     int group_rows, int n, cudaStream_t st) {
     const int threads = rows >= 4096 ? 256 : 64, smem = wv_smem<W>(threads);
     switch (n) {
-#define WV(c) case c: k_gemv_wv<c, W><<<GRID(rows, threads / 8), threads, smem, st>>>(y, w, s, x, xs, rows, k, round_out, group_rows); break;
+#define WV(c) case c: launch(k_gemv_wv<c, W>, GRID(rows, threads / 8), threads, smem, st, y, w, s, x, xs, rows, k, round_out, group_rows); break;
         WV(1) WV(2) WV(3) WV(4) WV(5) WV(6) WV(7) WV(8)
 #undef WV
     }
@@ -1736,7 +1820,7 @@ static void mx_cv(const MxCols &b, int n, int rows, int k, int widest, cudaStrea
         cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S, A8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 / G * 36 * (int)sizeof(float));
         attr = true;
     }
-    k_gemv_mxfp4_cv<G, R, S, A8><<<dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float), st>>>(b, rows, k);
+    launch(k_gemv_mxfp4_cv<G, R, S, A8>, dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float), st, b, rows, k);
 }
 
 // ---- certified output-head screening (model.cu, STBL_HEAD_SCREEN) -----------------------------------------------------
@@ -1745,6 +1829,7 @@ static void mx_cv(const MxCols &b, int n, int rows, int k, int widest, cudaStrea
 // each computed dot product is within gamma sum |w_i x_i| <= gamma |w| |x| of the exact one (every product goes through
 // at most k / 32 FMAs and 5 additions: gamma = n u / (1 - n u), n = k / 32 + 5). All in double, rounded up.
 __global__ void k_head_bound(float *cb, const __nv_bfloat16 *w, const uint8_t *q, const uint8_t *scale, int rows, int k) {
+    pdl_wait();
     const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (r >= rows) return;
     double d2 = 0, w2 = 0, q2 = 0;
@@ -1766,6 +1851,7 @@ __global__ void k_head_bound(float *cb, const __nv_bfloat16 *w, const uint8_t *q
 
 // out[j] >= |x_j|, the 2-norm of row j (k values). One block of 256 per row.
 __global__ void k_norm_ru(float *out, const float *x, int k) {
+    pdl_wait();
     const float *xr = x + (size_t)blockIdx.x * k;
     __shared__ double part[8];
     double s = 0;
@@ -1784,6 +1870,7 @@ constexpr float kScreenTiny = 1e-37f;  // covers the underflow of the dot produc
 
 // Position blockIdx.y: per block the largest lower bound z - cb |x| (rounded down) of its rows.
 __global__ void k_screen_lo(float *part, const float *z, const float *cb, const float *xn, int rows) {
+    pdl_wait();
     const int j = blockIdx.y;
     const float X = xn[j], *zr = z + (size_t)j * rows;
     float a = -INFINITY;
@@ -1803,6 +1890,7 @@ __global__ void k_screen_lo(float *part, const float *z, const float *cb, const 
 // One row is worth at least L, so every other row is below the top value. cand[j][< cap], count[j].
 __global__ void k_screen_select(int *cand, int *count, const float *part, int nparts, const float *z, const float *cb,
                                 const float *xn, int rows, int cap) {
+    pdl_wait();
     const int j = blockIdx.y;
     __shared__ float L;
     if (threadIdx.x == 0) {
@@ -1823,6 +1911,7 @@ __global__ void k_screen_select(int *cand, int *count, const float *part, int np
 // one warp per row, position blockIdx.y; nothing for a position with more than cap candidates.
 __global__ void k_screen_rows(float *val, const __nv_bfloat16 *w, const float *x, int k, const int *cand, const int *count,
                               int cap) {
+    pdl_wait();
     const int j = blockIdx.y, lane = threadIdx.x & 31, cnt = count[j] > cap ? 0 : count[j];
     const float *xr = x + (size_t)j * k;
     for (int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < cnt; i += gridDim.x * blockDim.x / 32) {
@@ -1837,6 +1926,7 @@ __global__ void k_screen_rows(float *val, const __nv_bfloat16 *w, const float *x
 
 // Block j: out[j] = {greatest candidate value's row (the lowest on ties), candidate count, that value (bits), 0}.
 __global__ void k_screen_reduce(int *out, const float *val, const int *cand, const int *count, int cap) {
+    pdl_wait();
     const int j = blockIdx.x, cnt = count[j] > cap ? 0 : count[j];
     float v1 = -INFINITY;
     int i1 = 0x7fffffff;
@@ -1863,6 +1953,7 @@ __global__ void k_screen_reduce(int *out, const float *val, const int *cand, con
 // The FP8 copy (q, its 32 x 32 tile scales) as MXFP4 in the checkpoint layout: codes [rows][k / 2] (byte i of a block:
 // value 2i in the low nibble, 2i + 1 in the high one), E8M0 scales [rows][k / 32]. One warp per 32-value block.
 __global__ void k_quant_mx4(uint8_t *codes, uint8_t *s4, const uint8_t *q, const uint8_t *scale, int rows, int k) {
+    pdl_wait();
     const size_t b = (size_t)blockIdx.x * 8 + threadIdx.x / 32;
     const int lane = threadIdx.x & 31, nblk = k / 32;
     if (b >= (size_t)rows * nblk) return;
@@ -1881,6 +1972,7 @@ __global__ void k_quant_mx4(uint8_t *codes, uint8_t *s4, const uint8_t *q, const
 // cb[r] >= |q8_r - q4_r| + gamma (|q8_r| + |q4_r|) (n = k / 32 + 8 roundings), in double, rounded up. One warp per row.
 __global__ void k_ds_bound(float *cb, const uint8_t *q, const uint8_t *scale, const uint8_t *codes, const uint8_t *s4,
                            int rows, int k) {
+    pdl_wait();
     const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, nblk = k / 32;
     if (r >= rows) return;
     double d2 = 0, a2 = 0, b2 = 0;
@@ -1910,6 +2002,7 @@ __device__ __forceinline__ void top2_merge(float &v1, float &v2, float w1, float
 
 // Per block the two largest window bottoms A + B - err of its rows: part[2 block], part[2 block + 1].
 __global__ void k_ds_lo(float *part, const float *a, const float *bias, const float *cb, const float *xn, float c, int rows) {
+    pdl_wait();
     const float X = c * *xn;
     float v1 = -INFINITY, v2 = -INFINITY;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x)
@@ -1927,6 +2020,7 @@ __global__ void k_ds_lo(float *part, const float *a, const float *bias, const fl
 // The candidates: rows whose window top A + B + err reaches the second-largest bottom. cand[< cap], *count.
 __global__ void k_ds_select(int *cand, int *count, const float *part, int nparts, const float *a, const float *bias,
                             const float *cb, const float *xn, float c, int rows, int cap) {
+    pdl_wait();
     __shared__ float T;
     if (threadIdx.x == 0) {
         float v1 = -INFINITY, v2 = -INFINITY;
@@ -1946,6 +2040,7 @@ __global__ void k_ds_select(int *cand, int *count, const float *part, int nparts
 // added in block order), bit for bit the full head's value. One warp per candidate.
 __global__ void k_ds_rows(float *val, const uint8_t *w, const uint8_t *scale, const float *x, const float *bias, int k,
                           const int *cand, const int *count, int cap) {
+    pdl_wait();
     const int lane = threadIdx.x & 31, cnt = min(*count, cap), nblk = k / 32;
     for (int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < cnt; i += gridDim.x * blockDim.x / 32) {
         const int r = cand[i];
@@ -1974,6 +2069,7 @@ __global__ void k_ds_rows(float *val, const uint8_t *w, const uint8_t *scale, co
 
 // k_argmax2_final over the candidates: *out = the top row (the lowest on ties), vals = {top, the largest of the others}.
 __global__ void k_ds_reduce(int *out, float *vals, const float *val, const int *cand, const int *count, int cap) {
+    pdl_wait();
     const int cnt = min(*count, cap);
     float v = -INFINITY, v2 = -INFINITY;
     int idx = 0x7fffffff;
@@ -2052,6 +2148,7 @@ __device__ __forceinline__ float norm_r(const float (&v)[PER], int dim, float ep
 template <int PER, int HC>
 __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre,
                                                      const float *weight, int hc, int dim, float eps) {
+    pdl_wait();
     const int p = blockIdx.x;
     out += (size_t)p * dim, t0 += (size_t)p * dim, x += (size_t)p * hc * dim, pre += p * hc;
     if (q) q += (size_t)p * dim;
@@ -2090,6 +2187,7 @@ __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float
 template <int PER>
 __global__ void __launch_bounds__(256) k_norm_q(float *out, float *q, const float *x, const float *weight, int dim, float eps,
                                                 const float *cs, const int *pos0, int rope) {
+    pdl_wait();
     const int p = blockIdx.x;
     out += (size_t)p * dim, x += (size_t)p * dim;
     if (q) q += (size_t)p * dim;
@@ -2125,6 +2223,7 @@ __global__ void __launch_bounds__(256) k_norm_q(float *out, float *q, const floa
 // E8M0 scales per 32 (k_act_quant_fp4), -1 none (the RoPE alone, for tests). width % 32 == 0.
 __global__ void k_rope_quant(float *x, size_t xstride, const float *cs, const int *pos0, int heads, int width, int rope,
                              int inverse, int fp4) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= heads * width) return;  // whole warps: heads * width % 32 == 0
     x += blockIdx.y * xstride;
@@ -2148,6 +2247,7 @@ static int per_launch(int dim, K2 k2, K5 k5, K20 k20) {
 // k_swiglu then act_quant_fp8 of the outputs (segments of n % 32 == 0 values) into q (may be g or u's segment space of
 // out); out (if given) also gets the unquantized values.
 __global__ void k_swiglu_q(float *out, float *q, const float *g, const float *u, Weights weights, float limit, int n) {
+    pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;  // whole warps: n % 32 == 0
     const float weight = weights.w[blockIdx.y];
@@ -2164,18 +2264,18 @@ __global__ void k_swiglu_q(float *out, float *q, const float *g, const float *u,
 extern "C" {
 
 void stbl_act_quant_fp8(float *x, int n, cudaStream_t st) {
-    k_act_quant_fp8<<<GRID(n / 32, 8), 256, 0, st>>>(x, x, n / 32);
+    launch(k_act_quant_fp8, GRID(n / 32, 8), 256, 0, st, x, x, n / 32);
 }
 void stbl_act_quant_fp8_to(float *dst, const float *src, int n, cudaStream_t st) {
-    k_act_quant_fp8<<<GRID(n / 32, 8), 256, 0, st>>>(dst, src, n / 32);
+    launch(k_act_quant_fp8, GRID(n / 32, 8), 256, 0, st, dst, src, n / 32);
 }
 void stbl_act_quant_fp4(float *x, int n, int block, int e4m3_scale, cudaStream_t st) {
-    k_act_quant_fp4<<<GRID(n, 256), 256, 0, st>>>(x, n, block, e4m3_scale);
+    launch(k_act_quant_fp4, GRID(n, 256), 256, 0, st, x, n, block, e4m3_scale);
 }
-void stbl_round_bf16(float *x, int n, cudaStream_t st) { k_round_bf16<<<GRID(n, 256), 256, 0, st>>>(x, n); }
+void stbl_round_bf16(float *x, int n, cudaStream_t st) { launch(k_round_bf16, GRID(n, 256), 256, 0, st, x, n); }
 void stbl_gemv_fp8(float *y, const void *w, const void *scale, const float *x, int rows, int k, int round_out,
                    cudaStream_t st) {
-    k_gemv_fp8<<<GRID(rows, 8), 256, 0, st>>>(y, (const uint8_t *)w, (const uint8_t *)scale, x, rows, k, round_out);
+    launch(k_gemv_fp8, GRID(rows, 8), 256, 0, st, y, (const uint8_t *)w, (const uint8_t *)scale, x, rows, k, round_out);
 }
 void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x, int rows, int k, int round_out, int n,
                      cudaStream_t st) {
@@ -2183,14 +2283,14 @@ void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x,
     const uint8_t *wb = (const uint8_t *)w, *sb = (const uint8_t *)scale;
     if (!kernels_old(2)) {
         switch (n) {
-#define FP8C(c) case c: k_gemv_fp8_cv<c><<<GRID(rows, 16), 256, 0, st>>>(y, wb, sb, x, rows, k, round_out); break;
+#define FP8C(c) case c: launch(k_gemv_fp8_cv<c>, GRID(rows, 16), 256, 0, st, y, wb, sb, x, rows, k, round_out); break;
             FP8C(2) FP8C(3) FP8C(4) FP8C(5) FP8C(6) FP8C(7) FP8C(8)
 #undef FP8C
         }
         return;
     }
     switch (n) {
-#define FP8N(c) case c: k_gemv_fp8_n<c><<<GRID(rows, 8), 256, 0, st>>>(y, wb, sb, x, rows, k, round_out); break;
+#define FP8N(c) case c: launch(k_gemv_fp8_n<c>, GRID(rows, 8), 256, 0, st, y, wb, sb, x, rows, k, round_out); break;
         FP8N(2) FP8N(3) FP8N(4) FP8N(5) FP8N(6) FP8N(7) FP8N(8)
 #undef FP8N
     }
@@ -2200,11 +2300,11 @@ void stbl_gemv_bf16_n(float *y, const void *w, const float *x, size_t xs, int ro
     if (n == 1) return stbl_gemv_bf16(y, w, x, rows, k, round_out, group_rows, st);
     if (wv_ok(w, nullptr, x, xs, rows, k, n))
         return gemv_wv(y, (const __nv_bfloat16 *)w, nullptr, x, xs, rows, k, round_out, group_rows, n, st);
-    k_gemv_wide_n<<<GRID(rows, 8), 256, 0, st>>>(y, (const __nv_bfloat16 *)w, x, xs, rows, k, round_out, group_rows, n);
+    launch(k_gemv_wide_n<__nv_bfloat16>, GRID(rows, 8), 256, 0, st, y, (const __nv_bfloat16 *)w, x, xs, rows, k, round_out, group_rows, n);
 }
 void stbl_gemv_f32_n(float *y, const float *w, const float *x, int rows, int k, int round_out, int n, cudaStream_t st) {
     if (n == 1) return stbl_gemv_f32(y, w, x, rows, k, round_out, st);
-    k_gemv_wide_n<<<GRID(rows, 8), 256, 0, st>>>(y, w, x, (size_t)k, rows, k, round_out, 0, n);
+    launch(k_gemv_wide_n<float>, GRID(rows, 8), 256, 0, st, y, w, x, (size_t)k, rows, k, round_out, 0, n);
 }
 void stbl_gemv_mxfp4(float *y, const void *w, const float *x, int rows, int k, cudaStream_t st) {
     stbl_gemv_mxfp4_batch(&y, &w, &x, 1, rows, k, st);
@@ -2213,7 +2313,7 @@ void stbl_gemv_mxfp4_batch(float *const *y, const void *const *w, const float *c
                            cudaStream_t st) {
     MxBatch b;
     for (int j = 0; j < n; j++) b.y[j] = y[j], b.w[j] = (const uint8_t *)w[j], b.x[j] = x[j];
-    k_gemv_mxfp4<<<dim3(GRID(rows, 8), n), 256, 0, st>>>(b, rows, k);
+    launch(k_gemv_mxfp4, dim3(GRID(rows, 8), n), 256, 0, st, b, rows, k);
 }
 void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *const *x, float *const *y, int n,
                           int rows, int k, cudaStream_t st) {
@@ -2237,7 +2337,7 @@ void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *co
         cudaFuncSetAttribute(k_gemv_mxfp4_c, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 * 36 * (int)sizeof(float));
         attr = true;
     }
-    k_gemv_mxfp4_c<<<dim3(GRID(rows, 8), n), 256, smem, st>>>(b, rows, k);
+    launch(k_gemv_mxfp4_c, dim3(GRID(rows, 8), n), 256, smem, st, b, rows, k);
 }
 void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, const int *ncol, const float *const *x,
                                 float *const *y, int n, int rows, int k, cudaStream_t st) {
@@ -2276,39 +2376,39 @@ void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, cons
 }
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
                     cudaStream_t st) {
-    k_gemv_bf16<<<GRID(rows, 8), 256, 0, st>>>(y, (const __nv_bfloat16 *)w, x, rows, k, round_out, group_rows);
+    launch(k_gemv_bf16, GRID(rows, 8), 256, 0, st, y, (const __nv_bfloat16 *)w, x, rows, k, round_out, group_rows);
 }
-void stbl_scale_bf16(float *x, float a, int n, cudaStream_t st) { k_scale_bf16<<<GRID(n, 256), 256, 0, st>>>(x, a, n); }
+void stbl_scale_bf16(float *x, float a, int n, cudaStream_t st) { launch(k_scale_bf16, GRID(n, 256), 256, 0, st, x, a, n); }
 void stbl_engram_rows(float *out, const void *rows, int n_rows, cudaStream_t st) {
-    k_engram_rows<<<GRID(n_rows * 256, 256), 256, 0, st>>>(out, (const uint8_t *)rows, n_rows);
+    launch(k_engram_rows, GRID(n_rows * 256, 256), 256, 0, st, out, (const uint8_t *)rows, n_rows);
 }
 void stbl_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,
                       cudaStream_t st) {
-    k_engram_gate<<<hc, 256, 0, st>>>(h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)));
+    launch(k_engram_gate, hc, 256, 0, st, h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)));
 }
 void stbl_index_score(float *score, const float *q, const float *k, const float *w, int n, int heads, int d,
                       cudaStream_t st) {
-    k_index_score<<<GRID(n, 8), 256, 0, st>>>(score, q, k, w, n, heads, d);
+    launch(k_index_score, GRID(n, 8), 256, 0, st, score, q, k, w, n, heads, d);
 }
 void stbl_compress_pool(float *out, const float *kv, const float *score, int ratio, int width, cudaStream_t st) {
-    k_compress_pool<<<GRID(width, 256), 256, 0, st>>>(out, kv, score, ratio, width);
+    launch(k_compress_pool, GRID(width, 256), 256, 0, st, out, kv, score, ratio, width);
 }
 void stbl_gemv_f32(float *y, const float *w, const float *x, int rows, int k, int round_out, cudaStream_t st) {
-    k_gemv_f32<<<GRID(rows, 8), 256, 0, st>>>(y, w, x, rows, k, round_out);
+    launch(k_gemv_f32, GRID(rows, 8), 256, 0, st, y, w, x, rows, k, round_out);
 }
 void stbl_rms_norm(float *out, const float *x, const float *weight, int rows, int dim, float eps, cudaStream_t st) {
-    k_rms_norm<<<rows, 256, 0, st>>>(out, x, weight, dim, eps);
+    launch(k_rms_norm, rows, 256, 0, st, out, x, weight, dim, eps);
 }
 void stbl_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, cudaStream_t st) {
-    k_rope<<<GRID(heads * rope / 2, 256), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse, 0, nullptr);
+    launch(k_rope, GRID(heads * rope / 2, 256), 256, 0, st, x, cos_sin, heads, width, rope, inverse, 0, nullptr);
 }
 void stbl_rope_n(float *x, size_t xstride, const float *cos_sin, int n, int heads, int width, int rope, int inverse,
                  cudaStream_t st) {
-    k_rope<<<dim3(GRID(heads * rope / 2, 256), n), 256, 0, st>>>(x, cos_sin, heads, width, rope, inverse, xstride, nullptr);
+    launch(k_rope, dim3(GRID(heads * rope / 2, 256), n), 256, 0, st, x, cos_sin, heads, width, rope, inverse, xstride, nullptr);
 }
 void stbl_rope_n_at(float *x, size_t xstride, const float *table, const int *pos0, int n, int heads, int width, int rope,
                     int inverse, cudaStream_t st) {
-    k_rope<<<dim3(GRID(heads * rope / 2, 256), n), 256, 0, st>>>(x, table, heads, width, rope, inverse, xstride, pos0);
+    launch(k_rope, dim3(GRID(heads * rope / 2, 256), n), 256, 0, st, x, table, heads, width, rope, inverse, xstride, pos0);
 }
 // n_pos <= 8 positions, each [hc][dim] in x, [hc] / [hc][hc] in pre, post, comb (bit for bit as one at a time).
 void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
@@ -2316,27 +2416,27 @@ void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const
     const int n = hc * dim, mix = (2 + hc) * hc;  // mix <= 64
     if (!kernels_old() && n % 4 == 0 && !(((uintptr_t)x | (uintptr_t)fn) & 15))
         switch (n_pos) {
-#define HCP(c) case c: k_hc_dot_pos<c><<<mix + c, 256, 0, st>>>(x, fn, n, mix); break;
+#define HCP(c) case c: launch(k_hc_dot_pos<c>, mix + c, 256, 0, st, x, fn, n, mix); break;
             HCP(1) HCP(2) HCP(3) HCP(4) HCP(5) HCP(6) HCP(7) HCP(8)
 #undef HCP
         }
     else
-        k_hc_dot<<<dim3(mix + 1, n_pos), 256, 0, st>>>(x, fn, n, mix);
-    k_hc_mixes<<<n_pos, 96, 0, st>>>(pre, post, comb, scale, base, hc, dim, iters, norm_eps, hc_eps);
+        launch(k_hc_dot, dim3(mix + 1, n_pos), 256, 0, st, x, fn, n, mix);
+    launch(k_hc_mixes, n_pos, 96, 0, st, pre, post, comb, scale, base, hc, dim, iters, norm_eps, hc_eps);
 }
 void stbl_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                    const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, cudaStream_t st) {
     stbl_hc_mixes_n(pre, post, comb, x, fn, scale, base, hc, dim, iters, norm_eps, hc_eps, 1, st);
 }
 void stbl_hc_pre_n(float *out, const float *x, const float *pre, int hc, int dim, int n_pos, cudaStream_t st) {
-    k_hc_pre<<<dim3(GRID(dim, 256), n_pos), 256, 0, st>>>(out, x, pre, hc, dim);
+    launch(k_hc_pre, dim3(GRID(dim, 256), n_pos), 256, 0, st, out, x, pre, hc, dim);
 }
 void stbl_hc_pre(float *out, const float *x, const float *pre, int hc, int dim, cudaStream_t st) {
     stbl_hc_pre_n(out, x, pre, hc, dim, 1, st);
 }
 void stbl_hc_post_n(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
                     int dim, int n_pos, cudaStream_t st) {
-    k_hc_post<<<dim3(GRID(hc * dim, 256), n_pos), 256, 0, st>>>(out, x, res, post, comb, hc, dim);
+    launch(k_hc_post, dim3(GRID(hc * dim, 256), n_pos), 256, 0, st, out, x, res, post, comb, hc, dim);
 }
 void stbl_hc_post(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
                   int dim, cudaStream_t st) {
@@ -2348,17 +2448,17 @@ void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, cons
     // heads % kScoreHeads == 0, d <= 512
     const AttnList rows{idx, n_idx, n1, d, kv1, kv2};
     if (!kernels_old() && d == 512 && heads % kScHB == 0)
-        k_attn_scores_t<AttnList, kScHB, kScPB><<<dim3(heads / kScHB, GRID(n_idx, kScPB)), 256, kScSmem, st>>>(rows, q, 0, scale);
+        launch(k_attn_scores_t<AttnList, kScHB, kScPB>, dim3(heads / kScHB, GRID(n_idx, kScPB)), 256, kScSmem, st, rows, q, 0, scale);
     else
-        k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+        launch(k_attn_scores<AttnList>, dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st,
             rows, q, 0, d, scale);
     // heads % kAttnHeads == 0
     if (kernels_old())
-        k_attn_out<<<dim3(heads / kAttnHeads, GRID(d, 256)), 256, (size_t)(2 * kAttnHeads + 1) * n_idx * sizeof(float), st>>>(
+        launch(k_attn_out, dim3(heads / kAttnHeads, GRID(d, 256)), 256, (size_t)(2 * kAttnHeads + 1) * n_idx * sizeof(float), st,
             out, kv1, n1, kv2, idx, n_idx, sink, d);
     else  // smem: scores [4][n_idx], then per listed pick 4 bf16(exp), a row pointer and its index
-        k_attn_out_list<<<dim3(heads / kAttnHeads, GRID(d, kAttnDims)), kAttnDims + 32,
-                      (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out, 0, rows, sink, d);
+        launch(k_attn_out_list<AttnList>, dim3(heads / kAttnHeads, GRID(d, kAttnDims)), kAttnDims + 32,
+                      (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st, out, 0, rows, sink, d);
 }
 void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                         const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
@@ -2366,21 +2466,21 @@ void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, con
     const AttnBatch rows{win, kv2, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
     const size_t qd = (size_t)heads * d;
     if (!kernels_old() && d == 512 && heads % kScHB == 0)
-        k_attn_scores_t<AttnBatch, kScHB, kScPB><<<dim3(heads / kScHB, GRID(n_idx_max, kScPB), n), 256, kScSmem, st>>>(
+        launch(k_attn_scores_t<AttnBatch, kScHB, kScPB>, dim3(heads / kScHB, GRID(n_idx_max, kScPB), n), 256, kScSmem, st,
             rows, q, qd, scale);
     else
-        k_attn_scores<<<dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+        launch(k_attn_scores<AttnBatch>, dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st,
             rows, q, qd, d, scale);
-    k_attn_out_list<<<dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
-                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st>>>(out, qd, rows, sink, d);
+    launch(k_attn_out_list<AttnBatch>, dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
+                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st, out, qd, rows, sink, d);
 }
 void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int n, int d,
                     cudaStream_t st) {
-    k_win_write<<<dim3(GRID(d, 256), n), 256, 0, st>>>(win, w, kvs, undo, pos_dev, pos0, d);
+    launch(k_win_write, dim3(GRID(d, 256), n), 256, 0, st, win, w, kvs, undo, pos_dev, pos0, d);
 }
-void stbl_sqrt_softplus(float *s, int n, cudaStream_t st) { k_sqrt_softplus<<<GRID(n, 256), 256, 0, st>>>(s, n); }
+void stbl_sqrt_softplus(float *s, int n, cudaStream_t st) { launch(k_sqrt_softplus, GRID(n, 256), 256, 0, st, s, n); }
 void stbl_sqrt_softplus_to(float *h, const float *s, int n, cudaStream_t st) {
-    k_sqrt_softplus_to<<<GRID(n, 256), 256, 0, st>>>(h, s, n);
+    launch(k_sqrt_softplus_to, GRID(n, 256), 256, 0, st, h, s, n);
 }
 void stbl_swiglu(float *out, const float *g, const float *u, float weight, float limit, int n, cudaStream_t st) {
     stbl_swiglu_batch(out, g, u, &weight, 1, limit, n, st);
@@ -2389,20 +2489,20 @@ void stbl_swiglu_batch(float *out, const float *g, const float *u, const float *
                        cudaStream_t st) {
     Weights ws;
     for (int j = 0; j < count; j++) ws.w[j] = weights[j];
-    k_swiglu<<<dim3(GRID(n, 256), count), 256, 0, st>>>(out, g, u, ws, limit, n);
+    launch(k_swiglu, dim3(GRID(n, 256), count), 256, 0, st, out, g, u, ws, limit, n);
 }
 void stbl_gemv_fp8w_n(float *y, const void *w, const void *scale, const float *x, size_t xs, int rows, int k,
                       int round_out, int group_rows, int n, cudaStream_t st) {
     if (wv_ok(w, scale, x, xs, rows, k, n))
         return gemv_wv(y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out, group_rows, n, st);
-    k_gemv_fp8w_n<<<GRID(rows, 8), 256, 0, st>>>(y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out,
+    launch(k_gemv_fp8w_n, GRID(rows, 8), 256, 0, st, y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out,
                                                  group_rows, n);
 }
 unsigned stbl_f32_to_bf16(void *out, const float *in, size_t n, cudaStream_t st) {
     unsigned *bad, h = 0;
     cudaMalloc(&bad, 4);
     cudaMemsetAsync(bad, 0, 4, st);
-    k_f32_to_bf16<<<(unsigned)((n + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)out, in, n, bad);
+    launch(k_f32_to_bf16, (unsigned)((n + 255) / 256), 256, 0, st, (__nv_bfloat16 *)out, in, n, bad);
     cudaMemcpyAsync(&h, bad, 4, cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
     cudaFree(bad);
@@ -2412,7 +2512,7 @@ unsigned stbl_fp8_mismatch(const void *q, const void *scale, const void *w, int 
     unsigned *bad, h = 0;
     cudaMalloc(&bad, 4);
     cudaMemsetAsync(bad, 0, 4, st);
-    k_fp8_mismatch<<<(unsigned)(((size_t)rows * k + 255) / 256), 256, 0, st>>>((const uint8_t *)q, (const uint8_t *)scale,
+    launch(k_fp8_mismatch, (unsigned)(((size_t)rows * k + 255) / 256), 256, 0, st, (const uint8_t *)q, (const uint8_t *)scale,
                                                                              (const __nv_bfloat16 *)w, rows, k, bad);
     cudaMemcpyAsync(&h, bad, 4, cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
@@ -2420,46 +2520,46 @@ unsigned stbl_fp8_mismatch(const void *q, const void *scale, const void *w, int 
     return h;
 }
 int stbl_mxfp4_pack(void *dst, const void *w, const void *s, size_t blocks, cudaStream_t st) {
-    k_mxfp4_pack<<<(unsigned)GRID(blocks * 17, 256), 256, 0, st>>>((uint8_t *)dst, (const uint8_t *)w, (const uint8_t *)s,
+    launch(k_mxfp4_pack, (unsigned)GRID(blocks * 17, 256), 256, 0, st, (uint8_t *)dst, (const uint8_t *)w, (const uint8_t *)s,
                                                                  blocks);
     return (int)cudaGetLastError();
 }
 void stbl_quant_fp8_tiles(void *q, void *scale, const void *w, int rows, int k, cudaStream_t st) {
-    k_quant_fp8_tiles<<<dim3(k / 32, rows / 32), 256, 0, st>>>((uint8_t *)q, (uint8_t *)scale, (const __nv_bfloat16 *)w, k);
+    launch(k_quant_fp8_tiles, dim3(k / 32, rows / 32), 256, 0, st, (uint8_t *)q, (uint8_t *)scale, (const __nv_bfloat16 *)w, k);
 }
 void stbl_moe_sum(float *out, const float *eo, const float *shared, int n, int K, int dim, cudaStream_t st) {
-    k_moe_sum<<<GRID(n * dim, 256), 256, 0, st>>>(out, eo, shared, n, K, dim);
+    launch(k_moe_sum, GRID(n * dim, 256), 256, 0, st, out, eo, shared, n, K, dim);
 }
 void stbl_axpy(float *y, const float *x, float a, int n, cudaStream_t st) {
-    k_axpy<<<GRID(n, 256), 256, 0, st>>>(y, x, a, n);
+    launch(k_axpy, GRID(n, 256), 256, 0, st, y, x, a, n);
 }
 void stbl_hc_mean(float *out, const float *h, int hc, int dim, cudaStream_t st) {
-    k_hc_mean<<<GRID(dim, 256), 256, 0, st>>>(out, h, hc, dim);
+    launch(k_hc_mean, GRID(dim, 256), 256, 0, st, out, h, hc, dim);
 }
 void stbl_embed_dev(float *h, const void *table, const int *token, int dim, cudaStream_t st) {
-    k_embed_dev<<<GRID(dim, 256), 256, 0, st>>>(h, (const __nv_bfloat16 *)table, token, dim);
+    launch(k_embed_dev, GRID(dim, 256), 256, 0, st, h, (const __nv_bfloat16 *)table, token, dim);
 }
 void stbl_argmax_add(int *out, const float *row, const float *bias, int n, float *pv, int *pi, cudaStream_t st) {
-    k_argmax_add<<<256, 256, 0, st>>>(row, bias, n, pv, pi);
-    k_argmax_final<<<1, 256, 0, st>>>(pv, pi, 256, out);
+    launch(k_argmax_add, 256, 256, 0, st, row, bias, n, pv, pi);
+    launch(k_argmax_final, 1, 256, 0, st, pv, pi, 256, out);
 }
 void stbl_argmax2_add(int *out, float *vals, const float *row, const float *bias, int n, float *pv, int *pi, float *pv2,
                       cudaStream_t st) {
-    k_argmax2_add<<<256, 256, 0, st>>>(row, bias, n, pv, pi, pv2);
-    k_argmax2_final<<<1, 256, 0, st>>>(pv, pi, pv2, 256, out, vals);
+    launch(k_argmax2_add, 256, 256, 0, st, row, bias, n, pv, pi, pv2);
+    launch(k_argmax2_final, 1, 256, 0, st, pv, pi, pv2, 256, out, vals);
 }
 void stbl_index_topk(int *picks, const float *s, int n, int k, int offset, cudaStream_t st) {
-    k_index_topk<<<1, 1024, 0, st>>>(picks, s, n, k, offset);
+    launch(k_index_topk, 1, 1024, 0, st, picks, s, n, k, offset);
 }
 void stbl_attn_idx(int *aidx, int nwin, const int *picks, int npick, cudaStream_t st) {
-    k_attn_idx<<<GRID(nwin + npick, 256), 256, 0, st>>>(aidx, nwin, picks, npick);
+    launch(k_attn_idx, GRID(nwin + npick, 256), 256, 0, st, aidx, nwin, picks, npick);
 }
 void stbl_embed(float *h, const void *table, int token, int dim, int hc, cudaStream_t st) {
-    k_embed<<<GRID(dim, 256), 256, 0, st>>>(h, (const __nv_bfloat16 *)table, token, dim, hc);
+    launch(k_embed, GRID(dim, 256), 256, 0, st, h, (const __nv_bfloat16 *)table, token, dim, hc);
 }
 
 void stbl_head_bound(float *cb, const void *w, const void *q, const void *scale, int rows, int k, cudaStream_t st) {
-    k_head_bound<<<GRID(rows, 8), 256, 0, st>>>(cb, (const __nv_bfloat16 *)w, (const uint8_t *)q, (const uint8_t *)scale, rows, k);
+    launch(k_head_bound, GRID(rows, 8), 256, 0, st, cb, (const __nv_bfloat16 *)w, (const uint8_t *)q, (const uint8_t *)scale, rows, k);
 }
 static constexpr int kScreenParts = 64;
 size_t stbl_head_screen_scratch(int n, int cap) {
@@ -2471,23 +2571,23 @@ void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, 
     float *xn = (float *)(part + (size_t)n * kScreenParts), *val = xn + n;
     int *count = (int *)(val + (size_t)n * cap), *cand = count + n;
     cudaMemsetAsync(count, 0, n * sizeof(int), st);
-    k_norm_ru<<<n, 256, 0, st>>>(xn, x, k);
-    k_screen_lo<<<dim3(kScreenParts, n), 256, 0, st>>>(part, z, cb, xn, rows);
-    k_screen_select<<<dim3(kScreenParts, n), 256, 0, st>>>(cand, count, part, kScreenParts, z, cb, xn, rows, cap);
-    k_screen_rows<<<dim3(32, n), 256, 0, st>>>(val, (const __nv_bfloat16 *)w, x, k, cand, count, cap);
-    k_screen_reduce<<<n, 256, 0, st>>>(out, val, cand, count, cap);
+    launch(k_norm_ru, n, 256, 0, st, xn, x, k);
+    launch(k_screen_lo, dim3(kScreenParts, n), 256, 0, st, part, z, cb, xn, rows);
+    launch(k_screen_select, dim3(kScreenParts, n), 256, 0, st, cand, count, part, kScreenParts, z, cb, xn, rows, cap);
+    launch(k_screen_rows, dim3(32, n), 256, 0, st, val, (const __nv_bfloat16 *)w, x, k, cand, count, cap);
+    launch(k_screen_reduce, n, 256, 0, st, out, val, cand, count, cap);
 }
 
 void stbl_quant_mx4(void *codes, void *s4, const void *q, const void *scale, int rows, int k, cudaStream_t st) {
-    k_quant_mx4<<<(unsigned)GRID((size_t)rows * (k / 32), 8), 256, 0, st>>>((uint8_t *)codes, (uint8_t *)s4, (const uint8_t *)q,
+    launch(k_quant_mx4, (unsigned)GRID((size_t)rows * (k / 32), 8), 256, 0, st, (uint8_t *)codes, (uint8_t *)s4, (const uint8_t *)q,
                                                                          (const uint8_t *)scale, rows, k);
 }
 void stbl_ds_bound(float *cb, const void *q, const void *scale, const void *codes, const void *s4, int rows, int k,
                    cudaStream_t st) {
-    k_ds_bound<<<GRID(rows, 8), 256, 0, st>>>(cb, (const uint8_t *)q, (const uint8_t *)scale, (const uint8_t *)codes,
+    launch(k_ds_bound, GRID(rows, 8), 256, 0, st, cb, (const uint8_t *)q, (const uint8_t *)scale, (const uint8_t *)codes,
                                               (const uint8_t *)s4, rows, k);
 }
-void stbl_norm_ru(float *out, const float *x, int n, int k, cudaStream_t st) { k_norm_ru<<<n, 256, 0, st>>>(out, x, k); }
+void stbl_norm_ru(float *out, const float *x, int n, int k, cudaStream_t st) { launch(k_norm_ru, n, 256, 0, st, out, x, k); }
 size_t stbl_ds_screen_scratch(int cap) { return (size_t)(2 * kScreenParts + 2 * cap) * 4 + 256; }
 void stbl_ds_screen(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *w,
                     const void *scale, const float *x, const float *xnorm, float c, int rows, int k, int cap, void *scratch,
@@ -2495,30 +2595,30 @@ void stbl_ds_screen(int *out, float *vals, int *count, const float *a, const flo
     float *part = (float *)scratch, *val = part + 2 * kScreenParts;
     int *cand = (int *)(val + cap);
     cudaMemsetAsync(count, 0, sizeof(int), st);
-    k_ds_lo<<<kScreenParts, 256, 0, st>>>(part, a, bias, cb, xnorm, c, rows);
-    k_ds_select<<<kScreenParts, 256, 0, st>>>(cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, cap);
-    k_ds_rows<<<32, 256, 0, st>>>(val, (const uint8_t *)w, (const uint8_t *)scale, x, bias, k, cand, count, cap);
-    k_ds_reduce<<<1, 256, 0, st>>>(out, vals, val, cand, count, cap);
+    launch(k_ds_lo, kScreenParts, 256, 0, st, part, a, bias, cb, xnorm, c, rows);
+    launch(k_ds_select, kScreenParts, 256, 0, st, cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, cap);
+    launch(k_ds_rows, 32, 256, 0, st, val, (const uint8_t *)w, (const uint8_t *)scale, x, bias, k, cand, count, cap);
+    launch(k_ds_reduce, 1, 256, 0, st, out, vals, val, cand, count, cap);
 }
 
 // ---- fused small kernels (STBL_FUSE); each returns 0 (nothing queued) when the shape is not covered ----
 int stbl_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre, const float *weight, int hc, int dim,
                      float eps, int n, cudaStream_t st) {
-#define HPN(P) [&] { k_hc_pre_norm<P, 4><<<n, 256, 0, st>>>(out, q, t0, x, pre, weight, hc, dim, eps); }
+#define HPN(P) [&] { launch(k_hc_pre_norm<P, 4>, n, 256, 0, st, out, q, t0, x, pre, weight, hc, dim, eps); }
     if (hc != 4) return 0;
     return per_launch(dim, HPN(2), HPN(5), HPN(20));
 #undef HPN
 }
 int stbl_norm_q(float *out, float *q, const float *x, const float *weight, int rows, int dim, float eps, const float *cs,
                 const int *pos0, int rope, cudaStream_t st) {
-#define NQ(P) [&] { k_norm_q<P><<<rows, 256, 0, st>>>(out, q, x, weight, dim, eps, cs, pos0, rope); }
+#define NQ(P) [&] { launch(k_norm_q<P>, rows, 256, 0, st, out, q, x, weight, dim, eps, cs, pos0, rope); }
     return per_launch(dim, NQ(2), NQ(5), NQ(20));
 #undef NQ
 }
 int stbl_rope_quant_n(float *x, size_t xstride, const float *cs, const int *pos0, int n, int heads, int width, int rope,
                       int inverse, int fp4, cudaStream_t st) {
     if (width % 32 || rope % 2 || rope > width) return 0;
-    k_rope_quant<<<dim3(GRID(heads * width, 256), n), 256, 0, st>>>(x, xstride, cs, pos0, heads, width, rope, inverse, fp4);
+    launch(k_rope_quant, dim3(GRID(heads * width, 256), n), 256, 0, st, x, xstride, cs, pos0, heads, width, rope, inverse, fp4);
     return 1;
 }
 int stbl_swiglu_q_batch(float *out, float *q, const float *g, const float *u, const float *weights, int count, float limit,
@@ -2526,7 +2626,7 @@ int stbl_swiglu_q_batch(float *out, float *q, const float *g, const float *u, co
     if (n % 32) return 0;
     Weights ws;
     for (int j = 0; j < count; j++) ws.w[j] = weights[j];
-    k_swiglu_q<<<dim3(GRID(n, 256), count), 256, 0, st>>>(out, q, g, u, ws, limit, n);
+    launch(k_swiglu_q, dim3(GRID(n, 256), count), 256, 0, st, out, q, g, u, ws, limit, n);
     return 1;
 }
 
