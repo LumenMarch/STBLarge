@@ -228,5 +228,54 @@ def main():
         torch.cuda.empty_cache()
 
 
+def window_scan(root, prompts):
+    """Draft side, MXFP4 / int4g32 copy: the window rows A + B + c e X >= max(A + B - c e X) (c < 1: not certified) and
+    the top-K of A + B: how often the FP8 top two fall outside, and the window sizes."""
+    W8 = load_w8(f"{root}/{prompts[0]}")
+    mkE = tensor("mtp.2.markov_head.embed.weight", 46).to(dev).float()
+    mkH = tensor("mtp.2.markov_head.head.weight", 46).to(dev).float()
+    cs = [0.01, 0.02, 0.05, 0.1, 0.2]
+    for kind in ["mxfp4", "int4g32"]:
+        Q, by = quant(W8, kind)
+        e = row_err(W8, Q)
+        print(f"\n-- window scan {kind}")
+        for p in prompts:
+            dr = read_draft(f"{root}/{p}/draft.bin")
+            Xq, prev = [], []
+            for h, xq, _ in dr:
+                for k in range(int(h[4])):
+                    Xq.append(xq[k]); prev.append(int(h[1]) if k == 0 else int(h[5 + k - 1]))
+            Xq = torch.tensor(np.array(Xq), device=dev); prev = torch.tensor(prev, device=dev)
+            miss = {c: 0 for c in cs}; cnt = {c: [] for c in cs}; r2 = []
+            for c0 in range(0, len(prev), 256):
+                xq = Xq[c0:c0 + 256]
+                B = mkE[prev[c0:c0 + 256]] @ mkH.T
+                S = xq @ W8.T + B
+                A = xq @ Q.T + B
+                top = S.topk(2, dim=1).indices
+                av = A.gather(1, top)
+                r2.append((A[:, :, None] > av[:, None, :]).sum(1).max(1).values)
+                eX = e[None, :] * xq.norm(dim=1, keepdim=True)
+                for c in cs:
+                    lo, hi = A - c * eX, A + c * eX
+                    t = lo.topk(2, dim=1).values[:, 1:2]
+                    inw = hi >= t
+                    cnt[c].append(inw.sum(1))
+                    miss[c] += (~inw.gather(1, top)).any(1).sum().item()
+            r2 = torch.cat(r2).cpu().numpy()
+            N = len(prev)
+            print(f"  {p}: {N} drafts; worst rank of the top two in A + B: p50 {np.percentile(r2, 50):.0f} p99 "
+                  f"{np.percentile(r2, 99):.0f} max {r2.max()}; outside top-16 {(r2 >= 16).sum()} top-32 {(r2 >= 32).sum()}")
+            for c in cs:
+                cc = torch.cat(cnt[c]).cpu().numpy()
+                print(f"    c {c}: window {dist(cc)}; top two outside {miss[c]}")
+        del Q
+        torch.cuda.empty_cache()
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1] == "--window":
+        a = sys.argv[3:] or sorted(p for p in os.listdir(sys.argv[2]) if os.path.exists(f"{sys.argv[2]}/{p}/draft.bin"))
+        window_scan(sys.argv[2], a)
+    else:
+        main()
