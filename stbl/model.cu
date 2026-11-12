@@ -92,7 +92,7 @@
 // first draft unless even a margin of kMgGate would not verify it (sim/conf_price_eval.py). STBL_DRAFT_VOCAB=V (with the FP8
 // draft head; default 0: all rows): that rule scores its drafts over the first V vocabulary rows only (BPE ids, roughly
 // by merge order), reading V / vocab of the output head.
-// STBL_DS_SCREEN=1 (with the FP8 draft head and that rule; default 0: off): the rule's output head reads an MXFP4 copy of
+// STBL_DS_SCREEN=1 (with the FP8 draft head and that rule; default 1: on, =0 off): the rule's output head reads an MXFP4 copy of
 // the FP8 copy (half the bytes) and computes in FP8 only the rows within STBL_DS_SCREEN_C (default 0.1) times their error
 // bound of the top two, so a draft and its margin are the full FP8 head's unless its pick lies outside (not a proof; the
 // drafts only steer the verification); more than kScreenCap rows: the full FP8 head. =2: also checks every draft against
@@ -3253,7 +3253,8 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         // STBL_DS_SCREEN=1: the drafts' head scored by an MXFP4 copy of the FP8 copy, exact (FP8) on the rows within
         // STBL_DS_SCREEN_C (default 0.1) times their error bound of the top two; =2 also counts the drafts where the full
         // FP8 head picks otherwise
-        if (const char *e = getenv("STBL_DS_SCREEN"); e && e[0] && atoi(e)) {
+        const char *dse = getenv("STBL_DS_SCREEN");
+        if (const int ds = dse && dse[0] ? atoi(dse) : 1; ds) {
             if (const char *sc = getenv("STBL_DS_SCREEN_C"); sc && sc[0]) m->ds_screen_c = (float)atof(sc);
             CK(cudaMalloc(&m->ds_q4, (size_t)c.vocab * c.dim / 2));
             CK(cudaMalloc(&m->ds_q4_s, (size_t)c.vocab * (c.dim / 32)));
@@ -3262,7 +3263,7 @@ void load_dspark(stbl_model *m, uint64_t slot) {
             CK(cudaMalloc(&m->ds_cnt, kMaxPos * sizeof(int)));
             stbl_quant_mx4(m->ds_q4, m->ds_q4_s, m->ds_head8, m->ds_head8_s, c.vocab, c.dim, m->st);
             stbl_ds_bound(m->ds_cb, m->ds_head8, m->ds_head8_s, m->ds_q4, m->ds_q4_s, c.vocab, c.dim, m->st);
-            if (atoi(e) == 2) {
+            if (ds == 2) {
                 m->ds_chk = dalloc((size_t)kMaxPos * c.vocab);
                 CK(cudaMalloc(&m->ds_chk_id, 4 * sizeof(int)));
             }
