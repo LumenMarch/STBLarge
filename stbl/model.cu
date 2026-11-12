@@ -397,6 +397,10 @@ struct stbl_model {
     int64_t ev_pos0 = 0, ev_off = 0;
     double ev_half = 128;
     std::vector<double> ev_freq;
+    // STBL_HEAT_SOFT=RHO[,K] (off when unset or 0): in decoding, the unrouted experts at rank r = 7..K (default 12) of a
+    // position's ranking also add RHO^(r - 6) uses to the decayed use counts (the largest over the forward's positions)
+    double ev_soft = 0;
+    int ev_soft_k = 12;
     float *router3 = nullptr;
     float *route_h = nullptr;  // pinned: router, router2, router3 scores ([kMaxPos][experts] each)
     cudaEvent_t route_ev[2] = {};  // by layer parity: the next layer's front half may be queued before this one is read
@@ -1895,6 +1899,22 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             m->ev_pos0 = ev_clock(m);
         }
         for (int e : routed_all) m->ev_freq[(size_t)il * E + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
+        if (m->ev_soft > 0 && m->ev_soft_k > K) {  // STBL_HEAT_SOFT
+            std::vector<std::pair<int, double>> soft;
+            for (int j = 0; j < n; j++) {
+                const std::vector<int> o = top_k(sc.data() + (size_t)j * E, l.bias_h, E, m->ev_soft_k);
+                double v = 1;
+                for (int i = K; i < m->ev_soft_k; i++) {
+                    v *= m->ev_soft;
+                    if (routed(o[i])) continue;
+                    auto it = std::find_if(soft.begin(), soft.end(), [&](const std::pair<int, double> &q) { return q.first == o[i]; });
+                    if (it == soft.end()) soft.emplace_back(o[i], v);
+                    else it->second = std::max(it->second, v);
+                }
+            }
+            const double w = exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
+            for (auto [e, v] : soft) m->ev_freq[(size_t)il * E + e] += v * w;
+        }
     }
     std::vector<Piece> ps;
     const int U = (int)routed_all.size();
@@ -3881,6 +3901,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *evt = getenv("STBL_EVICT_TAIL"), *evh = getenv("STBL_EVICT_HALF");
     m->ev_tail = evt && evt[0] ? atoi(evt) : 1024;
     if (evh && evh[0]) m->ev_half = atof(evh);
+    if (const char *hs = getenv("STBL_HEAT_SOFT"); hs && hs[0]) {
+        m->ev_soft = atof(hs);
+        if (const char *k2 = strchr(hs, ',')) m->ev_soft_k = std::max(c.topk, std::min(atoi(k2 + 1), c.experts));
+        if (m->ev_soft > 0) fprintf(stderr, "stbl: heat soft counts %g^(rank - %d) to rank %d\n", m->ev_soft, c.topk, m->ev_soft_k);
+    }
     m->ev_freq.assign((size_t)(c.layers + 3) * c.experts, 0.0);  // the draft blocks' too
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_COSTLOG");
