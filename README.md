@@ -12,10 +12,10 @@
 
 以下命令在仓库根目录执行（`git clone` 本仓库后 `cd STBLarge`）。
 
-1. 安装 `stblarge` 命令和 Python 依赖（虚拟环境，torch 用 CUDA 13 版）：
+1. 安装 `stblarge` 命令和 Python 依赖（虚拟环境；PyPI 上 ARM64 的 torch 自带 CUDA）：
 
    ```bash
-   python3 -m venv .venv && . .venv/bin/activate && pip install -e . --extra-index-url https://download.pytorch.org/whl/cu130
+   python3 -m venv .venv && . .venv/bin/activate && pip install -e .
    ```
 
 2. 编译引擎（生成 `stbl/libstbl.so`）：

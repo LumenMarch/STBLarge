@@ -1,6 +1,6 @@
 # Python packages for stbl/run.py, stbl/serve.py, stbl/cli.py, scripts/bench_suite.py and the checkpoint's own encoding/
 # and inference/engram.py code. Lower bounds are the versions this is tested with (Python 3.12, DGX Spark).
-# torch must be a CUDA 13 build: install with --extra-index-url https://download.pytorch.org/whl/cu130 (README).
+# On ARM64 Linux the PyPI torch wheels are CUDA builds (2.15.0+cu132 runs on GB10).
 torch>=2.14.0
 transformers>=4.57.6
 tokenizers>=0.22.2
