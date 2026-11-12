@@ -10,7 +10,11 @@
 - Python 3.12
 - 约 500 GB 磁盘放官方权重（476 GB，放在 NVMe 上）
 
-以下命令在仓库根目录执行（`git clone` 本仓库后 `cd STBLarge`）。
+先取代码，以下命令都在仓库根目录执行：
+
+```bash
+git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
+```
 
 1. 安装 `stblarge` 命令和 Python 依赖（虚拟环境；PyPI 上 ARM64 的 torch 自带 CUDA）：
 
@@ -32,7 +36,7 @@
 
    这步可以跳过：下一步第一次用仓库名时会自动下载。
 
-4. 起 OpenAI 兼容服务（默认 `127.0.0.1:8008`、agent 模式；载入约 1 分钟，日志出现 `listening on` 后可用）：
+4. 起 OpenAI 兼容服务（默认 `127.0.0.1:8008`、agent 模式；载入约 1 分钟，期间请求返回 503「Loading model」，日志出现 `listening on` 后可用）：
 
    ```bash
    stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1017
@@ -62,7 +66,9 @@
 
 - 模型参数可以是 Hugging Face 仓库名（下载到缓存），也可以是本地目录（例如 `stblarge serve ~/models/DeepSeek-V4.1-Flash-1017`）；不写时用环境变量 `STBL_OFFICIAL`，再没有就用 `~/models/DeepSeek-V4.1-Flash-1017`。测过的权重版本是 `1bae0e1`（之后的版本只多了 `chat_template.jinja`，权重相同），要钉住就加 `--revision 1bae0e1088993b9b82de08f59de5be5a34e42170`。
 - 专家缓存大小按空闲内存自动定，不用设任何环境变量；两种模式的区别见下面「两种运行模式」。
-- 服务端点：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream`、`tools`）、`POST /v1/completions`（文本原样作提示）。OpenAI SDK 用 `base_url="http://127.0.0.1:8008/v1"`，`api_key` 随便填。
+- 服务端点：OpenAI 兼容 `POST /v1/chat/completions`（`stream`、`tools`）、`POST /v1/completions`（文本原样作提示）；Anthropic 兼容 `POST /v1/messages`（`stream`、`tools`、`thinking`）与 `POST /v1/messages/count_tokens`；另有 `GET /health`、`GET /v1/models`、`GET /metrics`（Prometheus 文本格式）、`POST /tokenize`、`POST /detokenize`。OpenAI SDK 用 `base_url="http://127.0.0.1:8008/v1"`，Anthropic SDK 用 `base_url="http://127.0.0.1:8008"`。
+- `--api-key KEY`（默认不开，不开时 key 随便填）：除 `/health` 外都要带 `Authorization: Bearer KEY`（Anthropic 客户端的 `x-api-key` 也认）；用 `--host 0.0.0.0` 对外监听时建议开。
+- 流式响应只在请求带 `"stream_options": {"include_usage": true}` 时，最后单独发一块 `choices` 为空的 usage（OpenAI 的规则）。
 - 只做贪心解码（输出与官方模型逐 token 相同）：`temperature`、`top_p` 收下但不起作用，`n` 只能是 1。
 - 停服务按 Ctrl+C（或发 SIGTERM），退出前存专家缓存清单，下次启动读回。
 
@@ -164,9 +170,9 @@ python serve.py                      # agent 模式，127.0.0.1:8008，ctx 65536
 python serve.py --mode turbo --ctx 131072
 ```
 
-- OpenAI 兼容 `POST /v1/chat/completions`（`stream`、`tools`、`max_tokens`），只做贪心；用官方 encoding 编码、按 DSML 解析工具调用；另有 `POST /v1/completions`（文本原样作提示）；默认只监听 127.0.0.1（`--host` 可改），一次跑一个请求
+- OpenAI 兼容 `POST /v1/chat/completions`（`stream`、`tools`、`max_tokens`），只做贪心；用官方 encoding 编码、按 DSML 解析工具调用；另有 `POST /v1/completions`（文本原样作提示）与 Anthropic 兼容 `POST /v1/messages`；默认只监听 127.0.0.1（`--host` 可改），一次跑一个请求
 - 会话：请求里带 `conversation_id`（或 `X-Conversation-Id` 头；回复里带回用的 id）。下一次请求重复上一次的消息、加一条助手消息和新消息时只预填新增的一段，上下文里是模型自己生成的 token；不符合就从头算
 - 闲置会话存在主机内存里，超出 `--session-budget-gib` 先丢最久没用的；系统提示 + 工具表的前缀快照与专家缓存清单存在 `--state-dir`（默认 `~/.cache/stblarge`），重启后读回
-- 其他：`GET /health`、`/v1/models`、`/v1/stbl/stats`；`--headroom`、`--cache-max-gib` 可覆盖模式的缓存大小；SIGTERM 正常退出（先写清单）
+- 其他：`GET /health`、`/v1/models`、`/metrics`、`/v1/stbl/stats`，`POST /tokenize`、`/detokenize`；先开端口再载入，载入完之前都返回 503；`--api-key` 开鉴权；`--headroom`、`--cache-max-gib` 可覆盖模式的缓存大小；SIGTERM 正常退出（先写清单）
 
 常驻进程的热缓存数字（单列，不进上面的主表；主表是每样本一个新进程的冷启动）：agent 模式，原 5 提示词每轮 256 token，同一服务进程接连跑两遍，生成 16.54 / 16.26 tok/s、预填 3.1～3.3 s，每样本一个新进程 16.04 tok/s、预填 4.5 s，另省每次 35～50 s 的载入；全部与已保存的输出逐 token 相同。服务重启后读回专家清单（约 5.7k 个专家 9 s），第一个请求 20.3 tok/s（c-hashtable；冷启动约 20.2）。
