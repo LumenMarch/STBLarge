@@ -31,6 +31,8 @@
 // least K missing experts. STBL_SPEC_WAIT=MS: only in layers whose reads to wait for (the demand pieces and the rest of
 // the routed prefetches still being read, at 12.3 GB/s) take at least MS, so that the guess fits in the GPU's wait;
 // STBL_SPEC_WAIT=auto (default): MS starts at 3 and is tuned online so that about 5% of the guesses come after the reads.
+// STBL_SPEC_RULE=1 (default 0): the guess prefetches instead every uncached expert in some position's top STBL_SPEC_TOPK
+// (default 6) under it, at most kSpecCap of them, whatever B is (B = 0 still turns the guess off).
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -460,6 +462,7 @@ struct stbl_model {
     double sp_ms = 0;
     uint64_t sp_runs = 0, sp_check[2] = {};
     int spec_pf = 4, spec_stale = 0;  // STBL_SPEC_PF, STBL_SPEC_STALE
+    int spec_rule = 0, spec_topk = 6;  // STBL_SPEC_RULE, STBL_SPEC_TOPK
     cudaStream_t sp_st = nullptr;
     cudaEvent_t sp_ready = nullptr;
     uint64_t sp_pf[3] = {};  // guesses on time, late, issued reads
@@ -1599,6 +1602,7 @@ std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<
 // STBL_PF_PROB: the experts of layer t not cached (or only being prefetched) among some position's top kRankMax of s
 // (+ bias), with their best rank.
 constexpr int kRankMax = 16;
+constexpr int kSpecCap = 32;  // STBL_SPEC_RULE: reads per guess at most
 std::vector<std::pair<int, int>> best_ranks(const stbl_model *m, int t, const std::vector<float> &s, int n) {
     const int E = m->c.experts;
     std::vector<int> best(E, kRankMax);
@@ -2090,7 +2094,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     auto spec_issue = [&] {  // the guess's B most likely uncached experts of il + 1, ahead of the stale ones
         sp_done = true;
         std::vector<int> g = spec_rank(m, il + 1, n);
-        g.resize(std::min<size_t>(g.size(), m->spec_pf));
+        g.resize(std::min<size_t>(g.size(), m->spec_rule ? kSpecCap : m->spec_pf));
         std::lock_guard<std::mutex> lk(m->pf_mu);
         if (!m->spec_stale)  // the stale-router guesses of il + 1 not started that this guess does not rank
             for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
@@ -2721,7 +2725,7 @@ std::vector<int> spec_rank(const stbl_model *m, int t, int n) {
     const int E = m->c.experts;
     const std::vector<float> s(m->sp_rh, m->sp_rh + (size_t)n * E);
     std::vector<int> out;
-    for (int e : interleave_topk(s, m->L[t].bias_h, n, E, std::min(E, kRankMax))) {
+    for (int e : interleave_topk(s, m->L[t].bias_h, n, E, std::min(E, m->spec_rule ? m->spec_topk : kRankMax))) {
         const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
         auto jb = m->pf_jobs.find(key);
         if (!resident(m, key) || (jb != m->pf_jobs.end() && jb->second->state.load() < 2)) out.push_back(e);
@@ -4086,6 +4090,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const char *sp = getenv("STBL_SPEC_PF"), *ss = getenv("STBL_SPEC_STALE");
         m->spec_pf = sp && sp[0] ? std::max(0, atoi(sp)) : 4;
         m->spec_stale = ss && ss[0] && atoi(ss) != 0;
+        if (const char *v = getenv("STBL_SPEC_RULE"); v && v[0]) m->spec_rule = atoi(v) != 0;
+        if (const char *v = getenv("STBL_SPEC_TOPK"); v && v[0]) m->spec_topk = std::max(1, atoi(v));
         if (const char *sm = getenv("STBL_SPEC_MIN"); sm && sm[0]) m->spec_min = std::max(1, atoi(sm));
         const char *sw = getenv("STBL_SPEC_WAIT");
         m->spec_wait_auto = !sw || !sw[0] || !strcmp(sw, "auto");
