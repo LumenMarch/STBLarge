@@ -721,6 +721,9 @@ float *dalloc(size_t n) {
     float *p;
     CK(cudaMalloc(&p, n * sizeof(float)));
     CK(cudaMemset(p, 0, n * sizeof(float)));
+    // cudaMemset returns before the zeroing has run (default stream): it must not land on what a kernel of the compute
+    // stream, which does not wait for it, writes next (the output-head screen's row bounds: stbl_head_bound)
+    CK(cudaDeviceSynchronize());
     return p;
 }
 
