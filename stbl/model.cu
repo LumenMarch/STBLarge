@@ -31,12 +31,12 @@
 // least K missing experts. STBL_SPEC_WAIT=MS: only in layers whose reads to wait for (the demand pieces and the rest of
 // the routed prefetches still being read, at 12.3 GB/s) take at least MS, so that the guess fits in the GPU's wait;
 // STBL_SPEC_WAIT=auto (default): MS starts at 3 and is tuned online so that about 5% of the guesses come after the reads.
-// STBL_SPEC_RULE=1 (default 0): the guess prefetches instead every uncached expert in some position's top STBL_SPEC_TOPK
+// STBL_SPEC_RULE=1 (default; 0: off): the guess prefetches instead every uncached expert in some position's top STBL_SPEC_TOPK
 // (default 6) under it, at most STBL_SPEC_CAP (default 32) of them, whatever B is (B = 0 still turns the guess off).
-// STBL_SPEC_POLL=1 (default 0): the guess's scores are also polled while the layer waits for its routed prefetches still
+// STBL_SPEC_POLL=1 (default; 0: off): the guess's scores are also polled while the layer waits for its routed prefetches still
 // being read (after its demand reads are in). STBL_SPEC_LATE=0 (default 1): a guess whose scores are not in when the
 // layer's sum is queued is dropped (the stream still waits for it) instead of waited for and issued.
-// STBL_SPEC_HOLD=1 (default 0): while a guess is running, the stale-router guesses are not issued when the reads are in;
+// STBL_SPEC_HOLD=1 (default; 0: off): while a guess is running, the stale-router guesses are not issued when the reads are in;
 // only the guess's prefetches follow (a dropped guess: the stale ones then). STBL_SPEC_STATS=1: at close, per reason
 // the layers without a guess, their waits (W -> X), the guesses' GPU and host times.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
@@ -58,7 +58,7 @@
 // being routed by some position reaches T (sim/miss_eval.py), most likely first, without the caps; the
 // probabilities are taken over the target layer's uncached experts only (sim/pred_cold.py models).
 // Read timing (STBL_URING): STBL_PF_EARLY=1 (default; 0: off) queues a layer's demand reads, then issues the next layer's
-// prefetches, then waits (instead of issuing them once the reads are in); STBL_PF_WITH_DEMAND=K lets K
+// prefetches, then waits (instead of issuing them once the reads are in); STBL_PF_WITH_DEMAND=K (default 8; 0: none) lets K
 // prefetch pieces be in flight while demand pieces are; STBL_PF_BG=N also issues the next N guesses after
 // the capped ones as background prefetches, started only when no demand or prefetch piece is queued or
 // busy, STBL_PF_BG_INFLIGHT (default 2) at a time.
@@ -468,14 +468,14 @@ struct stbl_model {
     double sp_ms = 0;
     uint64_t sp_runs = 0, sp_check[2] = {};
     int spec_pf = 4, spec_stale = 0;  // STBL_SPEC_PF, STBL_SPEC_STALE
-    int spec_rule = 0, spec_topk = 6;  // STBL_SPEC_RULE, STBL_SPEC_TOPK
+    int spec_rule = 1, spec_topk = 6;  // STBL_SPEC_RULE, STBL_SPEC_TOPK
     cudaStream_t sp_st = nullptr;
     cudaEvent_t sp_ready = nullptr;
     uint64_t sp_pf[3] = {};  // guesses on time, late, issued reads
     int spec_min = 1;        // STBL_SPEC_MIN
     float spec_wait = 0.f;   // STBL_SPEC_WAIT
     bool spec_wait_auto = false;
-    int spec_cap = 32, spec_late = 1, spec_poll = 0, spec_hold = 0, spec_stats = 0;  // STBL_SPEC_CAP / LATE / POLL / HOLD / STATS
+    int spec_cap = 32, spec_late = 1, spec_poll = 1, spec_hold = 1, spec_stats = 0;  // STBL_SPEC_CAP / LATE / POLL / HOLD / STATS
     // STBL_SPEC_STATS, by n > 1 and gate (0 last layer, 1 nothing to read, 2 under STBL_SPEC_MIN, 3 under STBL_SPEC_WAIT,
     // 4 guessed): layers, those whose wait (W -> X) took over 0.05 ms, the waits in ms
     uint64_t sp_gate[2][5] = {}, sp_gstall[2][5] = {}, sp_drop = 0, sp_gpu_n = 0;
@@ -1148,7 +1148,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     u->pf_max = pf_max;
     u->depth = depth;
     const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
-    u->with_demand = wd && wd[0] ? atoi(wd) : 0;
+    u->with_demand = wd && wd[0] ? atoi(wd) : 8;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     ring_setup(*u, 2 * depth);  // two reads per piece
     const int nb = depth + extra;
