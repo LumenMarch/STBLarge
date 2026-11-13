@@ -32,7 +32,13 @@
 // the routed prefetches still being read, at 12.3 GB/s) take at least MS, so that the guess fits in the GPU's wait;
 // STBL_SPEC_WAIT=auto (default): MS starts at 3 and is tuned online so that about 5% of the guesses come after the reads.
 // STBL_SPEC_RULE=1 (default 0): the guess prefetches instead every uncached expert in some position's top STBL_SPEC_TOPK
-// (default 6) under it, at most kSpecCap of them, whatever B is (B = 0 still turns the guess off).
+// (default 6) under it, at most STBL_SPEC_CAP (default 32) of them, whatever B is (B = 0 still turns the guess off).
+// STBL_SPEC_POLL=1 (default 0): the guess's scores are also polled while the layer waits for its routed prefetches still
+// being read (after its demand reads are in). STBL_SPEC_LATE=0 (default 1): a guess whose scores are not in when the
+// layer's sum is queued is dropped (the stream still waits for it) instead of waited for and issued.
+// STBL_SPEC_HOLD=1 (default 0): while a guess is running, the stale-router guesses are not issued when the reads are in;
+// only the guess's prefetches follow (a dropped guess: the stale ones then). STBL_SPEC_STATS=1: at close, per reason
+// the layers without a guess, their waits (W -> X), the guesses' GPU and host times.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
@@ -469,6 +475,11 @@ struct stbl_model {
     int spec_min = 1;        // STBL_SPEC_MIN
     float spec_wait = 0.f;   // STBL_SPEC_WAIT
     bool spec_wait_auto = false;
+    int spec_cap = 32, spec_late = 1, spec_poll = 0, spec_hold = 0, spec_stats = 0;  // STBL_SPEC_CAP / LATE / POLL / HOLD / STATS
+    // STBL_SPEC_STATS, by n > 1 and gate (0 last layer, 1 nothing to read, 2 under STBL_SPEC_MIN, 3 under STBL_SPEC_WAIT,
+    // 4 guessed): layers, those whose wait (W -> X) took over 0.05 ms, the waits in ms
+    uint64_t sp_gate[2][5] = {}, sp_gstall[2][5] = {}, sp_drop = 0, sp_gpu_n = 0;
+    double sp_gms[2][5] = {}, sp_host_ms = 0, sp_gpu_ms = 0;  // on-time guesses: queued -> issued (host); all: sp_t0 -> sp_t1
     // STBL_SPEC_LOG, two layers ahead (by target parity): guess and stale scores (pinned), uncached set, layer
     float *sp_router2 = nullptr, *sp_rh2[2] = {}, *sp_st2h[2] = {};
     std::vector<char> sp2_cold[2];
@@ -1602,7 +1613,6 @@ std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<
 // STBL_PF_PROB: the experts of layer t not cached (or only being prefetched) among some position's top kRankMax of s
 // (+ bias), with their best rank.
 constexpr int kRankMax = 16;
-constexpr int kSpecCap = 32;  // STBL_SPEC_RULE: reads per guess at most
 std::vector<std::pair<int, int>> best_ranks(const stbl_model *m, int t, const std::vector<float> &s, int n) {
     const int E = m->c.experts;
     std::vector<int> best(E, kRankMax);
@@ -2017,8 +2027,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             if (jb) pcs += jb->ps.size() - std::min<size_t>(jb->ps.size(), (size_t)jb->done.load());
         return (double)pcs * (kPiece + kPiece / 16) / 12.3e6;
     };
-    const bool spf = m->spec_pf > 0 && !m->spec && m->ur && il + 1 < c.layers &&
-                     std::count(missing.begin(), missing.end(), 1) >= m->spec_min && (m->spec_wait <= 0 || read_ms() >= m->spec_wait);
+    const int nmiss = (int)std::count(missing.begin(), missing.end(), 1);
+    const int gate = il + 1 >= c.layers ? 0 : !nmiss ? 1 : nmiss < m->spec_min ? 2 : m->spec_wait > 0 && read_ms() < m->spec_wait ? 3 : 4;
+    const bool spf = m->spec_pf > 0 && !m->spec && m->ur && gate == 4;
     auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
         for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
@@ -2073,6 +2084,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     mark(m, T_READ);
     trace_ev(m, 'W', il, 0);
+    const auto tw = std::chrono::steady_clock::now();
     if (m->pf_defer) {  // the GPU is idle once the work queued so far is done, until the reads are in
         CK(cudaEventRecord(m->idle_ev, m->st));
         m->gpu_wait = 1;
@@ -2093,8 +2105,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     auto spec_issue = [&] {  // the guess's B most likely uncached experts of il + 1, ahead of the stale ones
         sp_done = true;
+        if (float ms = 0; m->spec_stats && cudaEventElapsedTime(&ms, m->sp_t0, m->sp_t1) == cudaSuccess) m->sp_gpu_ms += ms, m->sp_gpu_n++;
         std::vector<int> g = spec_rank(m, il + 1, n);
-        g.resize(std::min<size_t>(g.size(), m->spec_rule ? kSpecCap : m->spec_pf));
+        g.resize(std::min<size_t>(g.size(), m->spec_rule ? m->spec_cap : m->spec_pf));
         std::lock_guard<std::mutex> lk(m->pf_mu);
         if (!m->spec_stale)  // the stale-router guesses of il + 1 not started that this guess does not rank
             for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
@@ -2123,18 +2136,23 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         m->pf_cv.notify_all();
         m->ur->cv.notify_all();
     };
+    std::chrono::steady_clock::time_point q0;
+    auto on_time = [&] {  // the guess's scores are in: its prefetches
+        if (sp_done || cudaEventQuery(m->sp_t1) != cudaSuccess) return false;
+        m->sp_pf[0]++, spec_issue(), trace_ev(m, 'G', il, 1);
+        if (m->spec_stats) m->sp_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - q0).count();
+        if (m->spec_wait_auto) m->spec_wait = std::max(0.5f, m->spec_wait - 0.025f);  // on time: a little lower
+        return true;
+    };
     if (spf) {  // the demand pieces first; the guess's prefetches as soon as its scores are in
         UrWait w;
         uring_submit(m, ps, w);
-        const auto q0 = std::chrono::steady_clock::now();
+        q0 = std::chrono::steady_clock::now();
         spec_launch(m, il, n, order, routed_all, missing);
         trace_ev(m, 'S', il, (int)std::min<long>(32767, std::chrono::duration_cast<std::chrono::microseconds>(
                                                                std::chrono::steady_clock::now() - q0).count()));
         while (w.left.load()) {
-            if (!sp_done && cudaEventQuery(m->sp_t1) == cudaSuccess) {
-                m->sp_pf[0]++, spec_issue(), trace_ev(m, 'G', il, 1);
-                if (m->spec_wait_auto) m->spec_wait = std::max(0.5f, m->spec_wait - 0.025f);  // on time: a little lower
-            } else {
+            if (!on_time()) {
                 svc();
                 std::this_thread::yield();
             }
@@ -2154,19 +2172,30 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     for (auto &jb : pending) {
         if (!jb) continue;
-        while (jb->state.load() == 1) svc(), std::this_thread::yield();
+        while (jb->state.load() == 1)
+            if (!(spf && m->spec_poll && on_time())) svc(), std::this_thread::yield();
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
     trace_ev(m, 'X', il, 0);
+    if (m->spec_stats && m->spec_pf > 0 && !m->spec && m->ur) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+        m->sp_gate[n > 1][gate]++, m->sp_gstall[n > 1][gate] += ms > 0.05, m->sp_gms[n > 1][gate] += ms;
+    }
     m->gpu_wait = 0;
-    if (!early && (!spf || m->spec_stale || !sp_done)) prefetch_next();
+    const bool hold = spf && !sp_done && m->spec_hold && !m->spec_stale;  // STBL_SPEC_HOLD: the guess's prefetches only
+    if (!early && (!spf || m->spec_stale || !sp_done) && !hold) prefetch_next();
     mark(m, T_EXPERT);
     run_experts(true);
     stbl_moe_sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
     if (spf) {  // the next layer's front half reuses the guess's scratch buffers
         if (!sp_done) {
-            CK(cudaEventSynchronize(m->sp_t1));
-            m->sp_pf[1]++, spec_issue(), trace_ev(m, 'G', il, 0);
+            if (m->spec_late) {
+                CK(cudaEventSynchronize(m->sp_t1));
+                m->sp_pf[1]++, spec_issue(), trace_ev(m, 'G', il, 0);
+            } else {  // STBL_SPEC_LATE=0
+                m->sp_drop++;
+                if (hold) prefetch_next();
+            }
             if (m->spec_wait_auto) m->spec_wait = std::min(12.f, m->spec_wait + 0.475f);  // late: higher (about 5% late)
         }
         CK(cudaStreamWaitEvent(m->st, m->sp_t1));
@@ -4092,6 +4121,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->spec_stale = ss && ss[0] && atoi(ss) != 0;
         if (const char *v = getenv("STBL_SPEC_RULE"); v && v[0]) m->spec_rule = atoi(v) != 0;
         if (const char *v = getenv("STBL_SPEC_TOPK"); v && v[0]) m->spec_topk = std::max(1, atoi(v));
+        if (const char *v = getenv("STBL_SPEC_CAP"); v && v[0]) m->spec_cap = std::max(1, atoi(v));
+        if (const char *v = getenv("STBL_SPEC_LATE"); v && v[0]) m->spec_late = atoi(v) != 0;
+        if (const char *v = getenv("STBL_SPEC_POLL"); v && v[0]) m->spec_poll = atoi(v) != 0;
+        if (const char *v = getenv("STBL_SPEC_HOLD"); v && v[0]) m->spec_hold = atoi(v) != 0;
+        if (const char *v = getenv("STBL_SPEC_STATS"); v && v[0]) m->spec_stats = atoi(v) != 0;
         if (const char *sm = getenv("STBL_SPEC_MIN"); sm && sm[0]) m->spec_min = std::max(1, atoi(sm));
         const char *sw = getenv("STBL_SPEC_WAIT");
         m->spec_wait_auto = !sw || !sw[0] || !strcmp(sw, "auto");
@@ -4366,6 +4400,16 @@ void stbl_close(stbl_model *m) {
                 (unsigned long long)m->sp_pf[0], (unsigned long long)m->sp_pf[1], (unsigned long long)m->sp_pf[2],
                 (unsigned long long)m->sp_use[0], (unsigned long long)m->sp_use[1], (unsigned long long)m->sp_use[2],
                 (unsigned long long)m->sp_use[3], (unsigned long long)m->sp_use[4]);
+    if (m && m->spec_pf && m->spec_stats) {
+        static const char *const gn[5] = {"last layer", "nothing to read", "under STBL_SPEC_MIN", "under STBL_SPEC_WAIT", "guessed"};
+        for (int k = 0; k < 2; k++)
+            for (int g = 0; g < 5; g++)
+                fprintf(stderr, "stbl: spec gate: %s, %s: layers %llu, stalled %llu, wait %.1f ms\n", k ? "several positions" : "one position",
+                        gn[g], (unsigned long long)m->sp_gate[k][g], (unsigned long long)m->sp_gstall[k][g], m->sp_gms[k][g]);
+        fprintf(stderr, "stbl: spec guess: GPU %.3f ms each over %llu; on time: queued to issued %.3f ms each; late dropped %llu\n",
+                m->sp_gpu_ms / std::max<uint64_t>(m->sp_gpu_n, 1), (unsigned long long)m->sp_gpu_n,
+                m->sp_host_ms / std::max<uint64_t>(m->sp_pf[0], 1), (unsigned long long)m->sp_drop);
+    }
     if (m && m->spec) {
         fprintf(stderr, "stbl: spec guesses %llu, GPU %.3f ms each\n", (unsigned long long)m->sp_runs,
                 m->sp_ms / std::max<uint64_t>(m->sp_runs, 1));
