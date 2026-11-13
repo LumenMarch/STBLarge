@@ -111,7 +111,8 @@
 // (~/research/stblarge/d7a-2026-11-10). Other rounds keep the 5-position block, whose first drafts do better on prose.
 // STBL_CONF_LOG=FILE (measuring) writes each stbl_draft_auto round as text: "R round pos block a s dc_b head dc_m score0", per
 // draft looked at "k idx conf margin p tokens score", "N nv", and at its stbl_rollback "K keep seconds". STBL_CONF_FORCE=i:n,...
-// (measuring) makes round i (from 0 at open) verify n drafts whatever the rule says (n <= the block).
+// (measuring) makes round i (from 0 at open) verify n drafts whatever the rule says (n <= the block); i:n/b also drafts
+// round i from a b-position block (5 or 7) whatever the last round kept.
 // STBL_DRAFT_EXT_LOG=FILE (measuring) appends per stbl_draft: int32 pos, token, the 5 drafts' ids and conf, then the drafts
 // of a 6- and a 7-position block (more noise tokens) and of a relay (5-position block on the 5th draft, 5 positions on),
 // ids and conf each (int32 / float [6], [6], [7], [7], [5], [5]), and the seconds of the four (float [4]).
@@ -578,7 +579,7 @@ struct stbl_model {
     bool draft_ext = true, ext_next = false;  // STBL_DRAFT_EXT; the next draft takes the long block
     int ext_nv = 0;  // drafts the last stbl_draft_auto gave
     FILE *conf_log = nullptr;  // STBL_CONF_LOG
-    std::vector<int> conf_force;  // STBL_CONF_FORCE: the draft count of round i (-1: the rule)
+    std::vector<int> conf_force, conf_force_blk;  // STBL_CONF_FORCE: the draft count and block of round i (-1 / 0: the rule's)
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
     FILE *draft_ext_log = nullptr;  // STBL_DRAFT_EXT_LOG
@@ -4115,8 +4116,14 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             const int i = atoi(q);
             const char *c2 = strchr(q, ':');
             if (!c2 || i < 0) throw std::runtime_error("bad STBL_CONF_FORCE");
-            if ((int)m->conf_force.size() <= i) m->conf_force.resize(i + 1, -1);
+            if ((int)m->conf_force.size() <= i) m->conf_force.resize(i + 1, -1), m->conf_force_blk.resize(i + 1, 0);
             m->conf_force[i] = atoi(c2 + 1);
+            const char *sl = strchr(c2, '/'), *cm = strchr(c2, ',');
+            if (sl && (!cm || sl < cm)) {
+                const int b = atoi(sl + 1);
+                if (b != kDsBlock && b != kDsExt) throw std::runtime_error("bad STBL_CONF_FORCE block");
+                m->conf_force_blk[i] = b;
+            }
             const char *nx = strchr(c2, ',');
             q = nx ? nx + 1 : c2 + strlen(c2);
         }
@@ -4305,7 +4312,10 @@ int stbl_draft_lazy(const stbl_model *m) { return m->ds && m->draft_lazy; }
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {
         const DraftRule rule{a, s, draft_s};
-        return ds_draft(m, token, ids, conf, &rule, m->draft_ext && m->ext_next && m->pos + kDsExt <= m->ctx ? kDsExt : kDsBlock);
+        int n = m->draft_ext && m->ext_next && m->pos + kDsExt <= m->ctx ? kDsExt : kDsBlock;
+        if (m->conf_rounds < m->conf_force_blk.size() && m->conf_force_blk[m->conf_rounds] > 0 && m->pos + kDsExt <= m->ctx)
+            n = m->conf_force_blk[m->conf_rounds];
+        return ds_draft(m, token, ids, conf, &rule, n);
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;

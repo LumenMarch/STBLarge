@@ -226,6 +226,21 @@ def run(out_path, name, bench, lib_path, tokens=0):
         lib.stbl_stats(m, ctypes.byref(h), ctypes.byref(mi))
         return mi.value
 
+    # SUITE_REPLAY=<STBL_CONF_LOG of an earlier run>（测量用）：每轮的草稿块与验证草稿数照它来（STBL_CONF_FORCE），
+    # SUITE_EXTRA=k 每轮多验 k 个草稿（不超过草稿块），但留下的 token 不超过那次的，走的轮次与那次完全相同
+    ref_keep = []
+    if os.environ.get("SUITE_REPLAY"):
+        extra, force, blk = int(os.environ.get("SUITE_EXTRA", "0")), [], 5
+        for ln in open(os.environ["SUITE_REPLAY"]):
+            f = ln.split()
+            if f[0] == "R":
+                blk = int(f[3])
+            elif f[0] == "N":
+                force.append(f"{len(force)}:{min(int(f[1]) + extra, blk)}/{blk}")
+            elif f[0] == "K":
+                ref_keep.append(int(f[1]))
+        os.environ["STBL_CONF_FORCE"] = ",".join(force)
+    rnd = 0
     err = ctypes.create_string_buffer(512)
     t0 = time.time()
     m = lib.stbl_open(CKPT.encode(), ctx, 0, err, 512)
@@ -281,6 +296,11 @@ def run(out_path, name, bench, lib_path, tokens=0):
             while k < n_d and d[k] == g[k]:
                 k += 1
             keep = min(next((q + 1 for q in range(k + 1) if g[q] == eos), k + 1), cap - len(out))
+            if ref_keep:  # SUITE_REPLAY
+                if rnd >= len(ref_keep) or keep < ref_keep[rnd]:
+                    sys.exit(f"suite: replay left its rounds at {rnd}")
+                keep = ref_keep[rnd]
+            rnd += 1
             check(lib.stbl_rollback(m, keep))  # 引擎里只留下已输出 token 之前的位置（最后一个输出 token 尚未喂入）
             passes += 1
             if plog:
