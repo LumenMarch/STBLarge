@@ -1,4 +1,4 @@
-"""Bitwise comparison of kernels in two builds of libstbl.so (MXFP4 / FP8 GEMV, hc_mixes, sparse_attn), random inputs.
+"""Bitwise comparison of kernels in two builds of libstbl.so (MXFP4 / FP8 GEMV, the experts on the checkpoint layout, hc_mixes, sparse_attn), random inputs.
 
 usage: cmp_kernels.py NEW.so OLD.so   (seconds, under 1 GB: may run next to other work)
 """
@@ -101,4 +101,34 @@ if hasattr(new, "stbl_gemv_multi"):
                 dd = sum((a.view(torch.int32) != b.view(torch.int32)).sum().item() for a, b in zip(ya, yb)); bad += dd
                 if dd: print(f"multi seed {seed} fp8={fp8} rows {rows} round {rnd} n {n}: {dd} values differ")
     print(f"multi: {nmul} merged launches compared")
+# The routed experts' kernels on the checkpoint layout (stbl_gemv_mxfp4_cols_split): NEW against OLD, n matrices of the
+# expert shapes with random columns per matrix (1..8), in one buffer per matrix as in a cache slot
+nsp = 0
+for seed in range(6):
+    torch.manual_seed(200 + seed)
+    for rows, k, ns in ((2304, 5120, (1, 2, 4, 8, 12, 16)), (5120, 2304, (1, 2, 3, 4, 6, 8))):
+        nb = rows * k // 32
+        for n in ns:
+            mats = []
+            for j in range(n):
+                t = torch.empty(nb * 17, device=dev, dtype=torch.uint8)
+                t[: nb * 16] = torch.randint(0, 256, (nb * 16,), device=dev, dtype=torch.uint8)
+                t[nb * 16:] = torch.randint(118, 131, (nb,), device=dev, dtype=torch.uint8)
+                mats.append(t)
+            hi = (1, 2, 3, 8)[(seed + n) % 4]
+            nc = [int(v) for v in torch.randint(1, hi + 1, (n,))]
+            xs = torch.randn(n * 8, k, device=dev).bfloat16().float() * (10 ** torch.empty(n * 8, k, device=dev).uniform_(-2, 1))
+            new.stbl_act_quant_fp8(p(xs), I(n * 8 * k), None)
+            W = (P * n)(*[m.data_ptr() for m in mats]); S = (P * n)(*[m.data_ptr() + nb * 16 for m in mats]); NC = (I * n)(*nc)
+            X = (P * (n * 8))(*[xs[i].data_ptr() for i in range(n * 8)])
+            outs = []
+            for lib in (new, old):
+                ys = torch.full((n * 8, rows), float("nan"), device=dev)
+                Y = (P * (n * 8))(*[ys[i].data_ptr() for i in range(n * 8)])
+                lib.stbl_gemv_mxfp4_cols_split(W, S, NC, X, Y, I(n), I(rows), I(k), None)
+                torch.cuda.synchronize(); outs.append(ys)
+            mask = torch.tensor([c < nc[j] for j in range(n) for c in range(8)], device=dev)
+            dd = (outs[0][mask].view(torch.int32) != outs[1][mask].view(torch.int32)).sum().item(); bad += dd; nsp += 1
+            if dd: print(f"mxfp4 split seed {seed} {rows}x{k} n {n} cols {nc}: {dd} values differ")
+print(f"mxfp4 split: {nsp} launches compared")
 print("bitwise identical" if bad == 0 else f"{bad} differences")
