@@ -109,6 +109,9 @@
 // drafts from a 7-position block (6 noise tokens; the head was trained on 5) and may give up to 7 drafts (ids / conf need
 // room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76 of the time given those before
 // (~/research/stblarge/d7a-2026-11-10). Other rounds keep the 5-position block, whose first drafts do better on prose.
+// STBL_CONF_LOG=FILE (measuring) writes each stbl_draft_auto round as text: "R round pos block a s dc_b head dc_m score0", per
+// draft looked at "k idx conf margin p tokens score", "N nv", and at its stbl_rollback "K keep seconds". STBL_CONF_FORCE=i:n,...
+// (measuring) makes round i (from 0 at open) verify n drafts whatever the rule says (n <= the block).
 // STBL_DRAFT_EXT_LOG=FILE (measuring) appends per stbl_draft: int32 pos, token, the 5 drafts' ids and conf, then the drafts
 // of a 6- and a 7-position block (more noise tokens) and of a relay (5-position block on the 5th draft, 5 positions on),
 // ids and conf each (int32 / float [6], [6], [7], [7], [5], [5]), and the seconds of the four (float [4]).
@@ -574,6 +577,8 @@ struct stbl_model {
     std::chrono::steady_clock::time_point round_t0;
     bool draft_ext = true, ext_next = false;  // STBL_DRAFT_EXT; the next draft takes the long block
     int ext_nv = 0;  // drafts the last stbl_draft_auto gave
+    FILE *conf_log = nullptr;  // STBL_CONF_LOG
+    std::vector<int> conf_force;  // STBL_CONF_FORCE: the draft count of round i (-1: the rule)
     int alt[kMaxPos] = {};  // STBL_DRAFT_ALT: runner-up of each draft
     FILE *draft_topk = nullptr;  // STBL_DRAFT_TOPK
     FILE *draft_ext_log = nullptr;  // STBL_DRAFT_EXT_LOG
@@ -3130,17 +3135,25 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         };
         double acc = 1, tokens = 1, best = score(0, tokens);
         int nv = 0;
+        const uint64_t rd = m->conf_rounds;
+        const int force = rd < m->conf_force.size() ? m->conf_force[rd] : -1;
+        if (m->conf_log)
+            fprintf(m->conf_log, "R %llu %d %d %.6f %.6f %.6f %.6f %.6f %.6f\n", (unsigned long long)rd, m->pos, n, rule->a, rule->s,
+                    m->dc_b, H, m->dc_m, best);
         for (int k = 0; k < n; k++) {
             conf[k] = confidence(k, hv);
-            if (mg && k == 0 && !(score(1, 1 + p_right(0, conf[0], kMgGate)) < best)) break;  // not even then: skip the head
+            if (force >= 0 ? k >= force : mg && k == 0 && !(score(1, 1 + p_right(0, conf[0], kMgGate)) < best)) break;  // not even then: skip the head
             if (mg) step(k);
-            acc *= p_right(k, conf[k], mg ? hv[R] - hv[R + 1] : 0.0);
+            const double mgn = mg ? hv[R] - hv[R + 1] : 0.0, p = p_right(k, conf[k], mgn);
+            acc *= p;
             tokens += acc;
             const double v = score(k + 1, tokens);
-            if (!(v < best)) break;
+            if (m->conf_log) fprintf(m->conf_log, "k %d %.4f %.4f %.5f %.5f %.6f\n", k, conf[k], mgn, p, tokens, v);
+            if (force < 0 && !(v < best)) break;
             best = v, nv = k + 1;
             if (!mg) step(k);
         }
+        if (m->conf_log) fprintf(m->conf_log, "N %d\n", nv);
         std::copy(id, id + nv, ids);
         if (m->hd_draft) {  // STBL_HEAD_DUMP: {pos, token, n, nv, steps, ids[kMaxPos]}, xq [n][dim], xn [n][dim]
             int hdr[5 + kMaxPos] = {m->pos, token, n, nv, steps};
@@ -4095,6 +4108,18 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
     if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
     if (const char *cp = getenv("STBL_CONF_PRICE"); cp && cp[0]) m->conf_price = atoi(cp);
+    if (const char *cl = getenv("STBL_CONF_LOG"); cl && cl[0] && !(m->conf_log = fopen(cl, "w")))
+        throw std::runtime_error("cannot open STBL_CONF_LOG");
+    if (const char *cf = getenv("STBL_CONF_FORCE"); cf && cf[0])
+        for (const char *q = cf; *q;) {
+            const int i = atoi(q);
+            const char *c2 = strchr(q, ':');
+            if (!c2 || i < 0) throw std::runtime_error("bad STBL_CONF_FORCE");
+            if ((int)m->conf_force.size() <= i) m->conf_force.resize(i + 1, -1);
+            m->conf_force[i] = atoi(c2 + 1);
+            const char *nx = strchr(c2, ',');
+            q = nx ? nx + 1 : c2 + strlen(c2);
+        }
     if (const char *cm = getenv("STBL_CONF_MARGIN"); cm && cm[0]) m->conf_margin = atoi(cm);
     if (const char *dv = getenv("STBL_DRAFT_VOCAB"); dv && dv[0]) m->draft_vocab = atoi(dv) / 32 * 32;
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
@@ -4209,6 +4234,8 @@ int stbl_rollback(stbl_model *m, int keep) {
             m->round_open = false, m->conf_rounds++;
             m->rt_tok = 0.97 * m->rt_tok + keep;
             m->rt_sec = 0.97 * m->rt_sec + std::chrono::duration<double>(std::chrono::steady_clock::now() - m->round_t0).count();
+            if (m->conf_log)
+                fprintf(m->conf_log, "K %d %.6f\n", keep, std::chrono::duration<double>(std::chrono::steady_clock::now() - m->round_t0).count());
         }
         m->ext_next = m->ext_nv >= kDsBlock && keep > m->ext_nv;  // the round's 5 or more drafts all kept
         m->ext_nv = 0;
@@ -4388,6 +4415,7 @@ void stbl_close(stbl_model *m) {
     if (m && m->costlog) fclose(m->costlog);
     if (m && m->draft_topk) fclose(m->draft_topk);
     if (m && m->draft_ext_log) fclose(m->draft_ext_log);
+    if (m && m->conf_log) fclose(m->conf_log);
     if (m && m->guess_log) fclose(m->guess_log);
     if (m && m->conf_rounds)
         fprintf(stderr, "stbl: conf auto: draft blocks %.2f ms, first draft (output head + markov) %.2f ms, later markov step "
