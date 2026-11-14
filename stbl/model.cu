@@ -81,6 +81,8 @@
 // STBL_PF2_BG=1 (with STBL_URING and STBL_PREFETCH2): the layer-after-next prefetches go to the background class (started
 // only while no demand or prefetch piece is queued or busy); one the next layer's guess also takes moves to the prefetch
 // queue, and one still being read when its layer routes it moves to the front of that queue.
+// STBL_PF_PROMOTE=1 (with STBL_URING; default 0): a prefetch still being read when its layer routes it has its pieces not
+// yet started moved to the demand queue (read with the layer's demand pieces instead of after them).
 // STBL_PF_PROB=T / STBL_PF2_PROB=T2: the next layer's (layer after next's) prefetches read instead the uncached experts in some
 // position's top 16 whose hit rate reaches T (T2), most likely first, without caps; the hit rate is counted online over the
 // run by guess source, best rank over the positions and position count (1, 2, 3, 4+), with 1 / (1 + rank) until 32 samples.
@@ -285,6 +287,7 @@ struct UrReq {
     bool counted = true;  // in pf_busy / bg_busy (not once staged)
     std::atomic<int> *left2 = nullptr;  // STBL_EXPERT_EARLY: its expert's pieces not yet landed
     std::atomic<int> *left3 = nullptr;  // STBL_EXPERT_EARLY: its expert's gate / up pieces not yet landed
+    bool dem = false;     // STBL_PF_PROMOTE: a prefetch piece in the demand class (in demand_busy)
 };
 
 // STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying); a piece is
@@ -523,6 +526,7 @@ struct stbl_model {
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
     uint64_t pf_abandoned = 0;
     int pf2_bg = 0;                  // STBL_PF2_BG
+    int pf_dem = 0;                  // STBL_PF_PROMOTE
     int pf_defer = 0;                // STBL_PF_DEFER
     int pf_defer_from = 0;           // STBL_PF_DEFER_FROM
     std::atomic<int> gpu_wait{0};    // STBL_PF_DEFER: the host waits for reads; the GPU is idle once idle_ev has passed
@@ -1015,7 +1019,10 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
         if (rq.left2) rq.left2->fetch_sub(1);  // before the total, so that a zero total implies every expert's zero
         rq.left->fetch_sub(1);
     } else {
-        if (rq.counted) (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
+        if (rq.dem) {
+            std::lock_guard<std::mutex> lk(m->ur->mu);
+            m->ur->demand_busy--;
+        } else if (rq.counted) (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
         if (m->pf_abandon) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
             if (--rq.job->inflight == 0 && rq.job->state.load() == 6) (rq.job->nur ? m->nur_freed : m->pf_free).push_back(rq.job->slot);
@@ -1225,6 +1232,31 @@ void pf_promote(stbl_model *m, const std::shared_ptr<PfJob> &jb, bool front) {
     jb->bg = false;
     m->pf_promoted++;
     m->pf_queue.insert(front ? m->pf_queue.begin() : m->pf_queue.end(), mv.begin(), mv.end());
+}
+
+// STBL_PF_PROMOTE: the queued pieces of a prefetch its layer has routed move to the demand queue.
+void pf_demand(stbl_model *m, const std::shared_ptr<PfJob> &jb) {
+    std::vector<UrReq> mv;
+    {
+        std::lock_guard<std::mutex> lk(m->pf_mu);
+        for (auto *q : {&m->pf_queue, &m->pf_bg})
+            for (auto it = q->begin(); it != q->end();) {
+                if (it->first == jb) {
+                    mv.push_back({jb->ps[it->second], nullptr, nullptr, jb, false, true, nullptr, nullptr, true});
+                    it = q->erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        jb->inflight += (int)mv.size();
+    }
+    if (mv.empty()) return;
+    m->pf_promoted++;
+    {
+        std::lock_guard<std::mutex> lk(m->ur->mu);
+        m->ur->demand.insert(m->ur->demand.end(), mv.begin(), mv.end());
+    }
+    m->ur->cv.notify_all();
 }
 
 // A slot to fill: never used, freed by a cancelled prefetch, or the least recently used one that no
@@ -1524,7 +1556,9 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
             jb->urgent = true;
             m->ur->cv.notify_all();
         }
-        if (jb->bg) {
+        if (m->pf_dem && m->ur) {
+            pf_demand(m, jb);
+        } else if (jb->bg) {
             {
                 std::lock_guard<std::mutex> lk(m->pf_mu);
                 pf_promote(m, jb, true);
@@ -4169,6 +4203,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *v = getenv("STBL_PF_ABANDON"); v && v[0]) m->pf_abandon = atoi(v);
     if (const char *v = getenv("STBL_PF_REFINE"); v && v[0]) m->pf_refine = atoi(v);
     if (const char *v = getenv("STBL_PF2_BG"); v && v[0]) m->pf2_bg = atoi(v);
+    if (const char *v = getenv("STBL_PF_PROMOTE"); v && v[0]) m->pf_dem = atoi(v);
     if (const char *v = getenv("STBL_PF_PROB"); v && v[0]) m->pf_prob = (float)atof(v);
     if (const char *v = getenv("STBL_PF2_PROB"); v && v[0]) m->pf2_prob = (float)atof(v);
     for (int src = 0; src < 2; src++) m->hr_cand[src].assign(c.layers, {}), m->hr_n[src].assign(c.layers, 1);
