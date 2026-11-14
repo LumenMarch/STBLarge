@@ -62,6 +62,10 @@ void stbl_hc_post(float *out, const float *x, const float *res, const float *pos
 void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                      const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st);
 void stbl_hc_pre_n(float *out, const float *x, const float *pre, int hc, int dim, int n_pos, cudaStream_t st);
+// STBL_LENS: the pre coefficients of stbl_hc_mixes_n alone (its rows 0 .. hc - 1 and sum of squares, each split over column
+// chunks; not bit for bit). hc <= 4, n_pos <= 8; 0 = shape not covered, nothing queued.
+int stbl_lens_pre(float *pre, const float *x, const float *fn, const float *scale, const float *base, int hc, int dim,
+                  float norm_eps, float hc_eps, int n_pos, cudaStream_t st);
 void stbl_hc_post_n(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
                     int dim, int n_pos, cudaStream_t st);
 void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, const float *kv2, const int *idx,

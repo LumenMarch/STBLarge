@@ -1108,6 +1108,50 @@ __global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float 
     hc_dot_block<NP>(x, fn, n, mix, blockIdx.x);
 }
 
+// stbl_lens_pre: rows 0 .. hc - 1 of fn (row hc: the sum of squares) dotted with each position's x, block (c, r) over column
+// chunk c of kLensCh, into g_lens_part[position][r][c].
+constexpr int kLensCh = 32;
+__device__ float g_lens_part[8 * 5 * kLensCh];
+__global__ void __launch_bounds__(256) k_lens_dot(const float *x, const float *fn, int n, int hc, int np) {
+    pdl_wait();
+    const int r = blockIdx.y, len = n / kLensCh, c0 = blockIdx.x * len, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    const float *f = fn + (size_t)r * n;
+    float a[8] = {};
+    for (int i = c0 + threadIdx.x; i < c0 + len; i += blockDim.x) {
+        const float w = r < hc ? f[i] : 0.f;
+#pragma unroll
+        for (int p = 0; p < 8; p++)
+            if (p < np) {
+                const float v = x[(size_t)p * n + i];
+                a[p] = fmaf(r < hc ? w : v, v, a[p]);
+            }
+    }
+    __shared__ float part[8][8];
+#pragma unroll
+    for (int p = 0; p < 8; p++) {
+        const float s = warp_sum(a[p]);
+        if (lane == 0) part[warp][p] = s;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < np) {
+        float t = 0.f;
+        for (int w = 0; w < 8; w++) t += part[w][threadIdx.x];
+        g_lens_part[(threadIdx.x * 5 + r) * kLensCh + blockIdx.x] = t;
+    }
+}
+__global__ void k_lens_pre(float *pre, const float *scale, const float *base, int n, int hc, int np, float norm_eps,
+                           float hc_eps) {
+    pdl_wait();
+    const int t = threadIdx.x;
+    if (t >= np * hc) return;
+    const int p = t / hc, k = t % hc;
+    const float *d = g_lens_part + (size_t)(p * 5 + k) * kLensCh, *q = g_lens_part + (size_t)(p * 5 + hc) * kLensCh;
+    float a = 0.f, s = 0.f;
+    for (int c = 0; c < kLensCh; c++) a += d[c], s += q[c];
+    const float sq = rsqrtf(s / n + norm_eps);
+    pre[p * hc + k] = 1.f / (1.f + expf(-(a * sq * scale[0] + base[k]))) + hc_eps;
+}
+
 // k_hc_mixes's arithmetic for one position by one warp from mixes (its dot products and sum of squares): lane j * hc + k
 // holds comb[j][k] and gathers its row or column by shuffles, adding in index order like the serial loops of the
 // reference. HC: hc known at compile time (0: hc_rt), so the shuffles of a sum go out together.
@@ -2568,6 +2612,14 @@ void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const
     else
         launch(k_hc_dot, dim3(mix + 1, n_pos), 256, 0, st, x, fn, n, mix);
     launch(k_hc_mixes, n_pos, 96, 0, st, pre, post, comb, scale, base, hc, dim, iters, norm_eps, hc_eps);
+}
+int stbl_lens_pre(float *pre, const float *x, const float *fn, const float *scale, const float *base, int hc, int dim,
+                  float norm_eps, float hc_eps, int n_pos, cudaStream_t st) {
+    const int n = hc * dim;
+    if (hc > 4 || n_pos < 1 || n_pos > 8 || n % kLensCh) return 0;
+    launch(k_lens_dot, dim3(kLensCh, hc + 1), 256, 0, st, x, fn, n, hc, n_pos);
+    launch(k_lens_pre, 1, 32, 0, st, pre, scale, base, n, hc, n_pos, norm_eps, hc_eps);
+    return 1;
 }
 void stbl_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                    const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, cudaStream_t st) {

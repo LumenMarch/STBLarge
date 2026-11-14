@@ -41,6 +41,12 @@
 // the layers without a guess, their waits (W -> X), the guesses' GPU and host times.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
+// STBL_LENS=1 (default 0: off): the stale-router guess scores the next layer's router on a lens instead of this layer's FFN
+// input: the stream after this layer's attention, read through the next layer's attention-side mHC coefficients recomputed on
+// it (the next layer's FFN reads its stream with those) and the next layer's FFN norm (sim/interp_lens.py V4). Its work
+// (lens, router, scores into the pinned lens_h by layer parity) is queued after route_ev, behind its own route2_ev, and the
+// host makes that guess once it needs it (when this layer's demand reads are submitted), so the layer's own routing is not
+// held up.
 // STBL_PREFETCH=M (default 5, 0: off) reads the uncached ones of that guess's top M into cache slots in the background, so
 // the next layer finds them, with STBL_PREFETCH_THREADS (default 8) readers; reads the current layer is
 // waiting for go first. Implies STBL_LOOKAHEAD >= M. STBL_PREFETCH2=M2 also reads the top M2 of the
@@ -394,6 +400,12 @@ struct stbl_model {
     // la = {uncached guesses, of them routed, misses at guessed layers, of them guessed}
     int ahead = 0, pred_layer = -1;
     float *router2 = nullptr;
+    // STBL_LENS: the lens's mHC coefficients (post / comb unused), hc_pre and its normed row (router2's input)
+    bool lens = false;
+    cudaEvent_t route2_ev[2] = {};  // by layer parity: the lens scores are in lens_h[parity]
+    float *lens_h[2] = {};           // pinned: the lens scores [kMaxPos][experts] by layer parity
+    bool lens_now[2] = {};           // by layer parity: moe_front queued the lens (block_front; not stbl_block_test)
+    float *lens_pre = nullptr, *lens_post = nullptr, *lens_comb = nullptr, *lens_t0 = nullptr, *lens_xn = nullptr;
     std::vector<int> pred;
     std::vector<char> pred_cold;
     uint64_t la[4] = {};
@@ -1688,19 +1700,36 @@ std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
     return s;
 }
 
+// STBL_LENS: layer il + 1's router input from res, the stream after layer il's attention, into lens_xn.
+void lens_input(stbl_model *m, int il, const float *res, int n) {
+    const Cfg &c = m->c;
+    const Layer &t = m->L[il + 1];
+    if (!stbl_lens_pre(m->lens_pre, res, t.hc_fn[0], t.hc_scale[0], t.hc_base[0], c.hc, c.dim, c.eps, c.hc_eps, n, m->st))
+        stbl_hc_mixes_n(m->lens_pre, m->lens_post, m->lens_comb, res, t.hc_fn[0], t.hc_scale[0], t.hc_base[0], c.hc, c.dim,
+                        c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+    if (!stbl_hc_pre_norm(m->lens_xn, nullptr, m->lens_t0, res, m->lens_pre, t.norm[1], c.hc, c.dim, c.eps, n, m->st)) {
+        stbl_hc_pre_n(m->lens_t0, res, m->lens_pre, c.hc, c.dim, n, m->st);
+        stbl_rms_norm(m->lens_xn, m->lens_t0, t.norm[1], n, c.dim, c.eps, m->st);
+    }
+}
+
 // The front half of the MoE: the routers, their scores to the host behind route_ev[il & 1], the shared expert.
-void moe_front(stbl_model *m, int il, const float *x, int n) {
+// res (STBL_LENS): the stream after layer il's attention, for the next layer's router.
+void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = nullptr) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     const int E = c.experts;
     mark(m, T_ROUTER);
     const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
     const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
+    const bool lens = ahead && res && m->lens;
+    const bool a1 = ahead && !lens;  // router2 with the others (STBL_LENS: after route_ev, on the lens)
+    if (!res) m->lens_now[il & 1] = false;  // stbl_block_test (block_front sets it, outside its graph)
     // STBL_FUSE bit 2: router, router2, router3 are consecutive [kMaxPos][E] blocks (as in route_h): the routers' scores
     // in one sqrt_softplus and one copy to the host over the span from router to the last one's n rows (the rows past n
     // of the blocks before are scratch nobody reads)
-    const int nr = 1 + ahead + ahead2;
-    const bool rjoin = (m->fuse & 2) && !learned1 && !learned2 && (nr == 1 || ahead) &&
+    const int nr = 1 + a1 + ahead2;
+    const bool rjoin = (m->fuse & 2) && !learned1 && !learned2 && (nr == 1 || a1) &&
                        m->router2 == m->router + (size_t)kMaxPos * E && m->router3 == m->router2 + (size_t)kMaxPos * E;
     const size_t rspan = (size_t)(nr - 1) * kMaxPos * E + (size_t)n * E;
     bool rm = false;  // STBL_GEMV_MERGE bit 1: the routers in one launch
@@ -1710,14 +1739,14 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
         const int rr[3] = {E, E, E}, r0[3] = {0, 0, 0};
         int nm = 0;
         ry[nm] = m->router, rw[nm++] = l.gate16;
-        if (ahead) ry[nm] = m->router2, rw[nm++] = m->L[il + 1].gate16;
+        if (a1) ry[nm] = m->router2, rw[nm++] = m->L[il + 1].gate16;
         if (ahead2) ry[nm] = m->router3, rw[nm++] = m->L[il + 2].gate16;
         rm = std::all_of(rw, rw + nm, [](const void *p) { return p != nullptr; }) &&
              stbl_gemv_multi(0, nm, ry, rw, nullptr, rr, r0, x, (size_t)c.dim, c.dim, n, m->st);
     }
     if (!rm) router_gemv(l, m->router, x, E, c.dim, n, m->st);
     if (!rjoin) stbl_sqrt_softplus(m->router, n * E, m->st);
-    if (ahead) {
+    if (a1) {
         if (!rm) router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
         if (!rjoin) stbl_sqrt_softplus(m->router2, n * E, m->st);
     }
@@ -1735,11 +1764,18 @@ void moe_front(stbl_model *m, int il, const float *x, int n) {
     const size_t RS = (size_t)kMaxPos * E;
     if (!rjoin) {
         CK(cudaMemcpyAsync(rh, m->router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
-        if (ahead) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+        if (a1) CK(cudaMemcpyAsync(rh + RS, m->router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
         if (ahead2) CK(cudaMemcpyAsync(rh + 2 * RS, m->router3, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
     }
     CK(m->capturing ? cudaEventRecordWithFlags(m->route_ev[il & 1], m->st, cudaEventRecordExternal)
                     : cudaEventRecord(m->route_ev[il & 1], m->st));
+    if (lens) {
+        lens_input(m, il, res, n);
+        router_gemv(m->L[il + 1], m->router2, m->lens_xn, E, c.dim, n, m->st);
+        stbl_sqrt_softplus_to(m->lens_h[il & 1], m->router2, n * E, m->st);
+        CK(m->capturing ? cudaEventRecordWithFlags(m->route2_ev[il & 1], m->st, cudaEventRecordExternal)
+                        : cudaEventRecord(m->route2_ev[il & 1], m->st));
+    }
     mark(m, T_SHARED);
     // STBL_GEMV_MERGE bit 2: w1 and w3 in one launch (x quantized first, as gemv_n would)
     const bool sm = (m->gmerge & 2) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3 && l.sh_w1.k == l.sh_w3.k;
@@ -1859,8 +1895,13 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         }
         m->hr_cand[src][il].clear();
     }
-    if (ahead) {  // the guesses of every position, interleaved by rank
-        std::vector<float> s2(rh + RS, rh + RS + (size_t)n * E);
+    // STBL_LENS: the guess is made when first needed (its scores come behind route2_ev)
+    bool pred_due = ahead && m->lens_now[il & 1];
+    const float *s2h = pred_due ? m->lens_h[il & 1] : rh + RS;
+    auto make_pred = [&] {  // the guesses of every position, interleaved by rank
+        if (pred_due) CK(cudaEventSynchronize(m->route2_ev[il & 1]));
+        pred_due = false;
+        std::vector<float> s2(s2h, s2h + (size_t)n * E);
         if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
         m->pred = learned1 && m->pf_thresh > 0 ? likely(m, il + 1, s2, n, E, K, m->pf_thresh)
                   : m->pf_prob > 0             ? prob_guess(m, 0, il + 1, s2, n, m->pf_prob)
@@ -1870,8 +1911,10 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         for (size_t i = 0; i < m->pred.size(); i++)
             m->pred_cold[i] = !resident(m, (uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
         m->pred_layer = il + 1;
-    }
+    };
+    if (ahead && !pred_due) make_pred();
     if (m->guess_log) {  // STBL_GUESS_LOG
+        if (pred_due) make_pred();
         const int hdr[3] = {il, n, m->pos};
         fwrite(hdr, 4, 3, m->guess_log);
         for (int j = 0; j < n; j++) fwrite(order[j].data(), 4, K, m->guess_log);
@@ -1881,7 +1924,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 cold[(d - 1) * E + e] = !resident(m, (uint64_t)(il + d) << 32 | (uint32_t)e);
         fwrite(cold.data(), 1, cold.size(), m->guess_log);
         const std::vector<float> z((size_t)n * E, 0.f);
-        fwrite(ahead ? rh + RS : z.data(), 4, (size_t)n * E, m->guess_log);
+        fwrite(ahead ? s2h : z.data(), 4, (size_t)n * E, m->guess_log);
         fwrite(ahead2 ? rh + 2 * RS : z.data(), 4, (size_t)n * E, m->guess_log);
     }
     if (m->dump_routes)
@@ -1917,6 +1960,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         // STBL_PF_REFINE: the next layer's prefetches issued a layer earlier (STBL_PREFETCH2) that its guess made now
         // leaves out are dropped like a routed layer's unrouted ones
         std::vector<int> keep;
+        if (pred_due && m->pf_refine) make_pred();
         const bool refine = m->pf_refine && ahead && m->pred_layer == il + 1;
         if (refine) {
             const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0 || !m->oracle.empty() || (n > 1 && m->pf_verify <= 0);
@@ -2134,7 +2178,10 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     mark(m, T_EXPERT);
     run_experts(false);
-    if (m->spec && il + 1 < c.layers) spec_guess(m, il, n, sc, order, routed_all, missing);
+    if (m->spec && il + 1 < c.layers) {
+        if (pred_due) make_pred();
+        spec_guess(m, il, n, sc, order, routed_all, missing);
+    }
     auto read_ms = [&] {  // STBL_SPEC_WAIT: the reads this layer waits for at the device rate
         size_t pcs = ps.size();
         for (auto &jb : pending)
@@ -2175,6 +2222,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         }
     };
     auto prefetch_next = [&] {
+        if (pred_due) make_pred();
         if (m->prefetch > 0 && m->pred_layer == il + 1) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
             const bool thresh1 = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0;
@@ -2317,6 +2365,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         CK(cudaStreamWaitEvent(m->st, m->sp_t1));
     }
     if (m->spec && il + 1 < c.layers) spec_after(m, il, n, out);
+    if (pred_due) make_pred();  // a layer that issued only the stall-time guess's prefetches
     mark(m, T_HC);
 }
 
@@ -2807,10 +2856,10 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
     m->sp_cold.assign(E, 0);
     for (int e = 0; e < E; e++) m->sp_cold[e] = !resident(m, (uint64_t)t << 32 | (uint32_t)e);
     m->sp_stale.assign((size_t)n * E, 0.f);
+    const float *st = m->lens_now[il & 1] ? m->lens_h[il & 1] : m->route_h + (size_t)kMaxPos * E;  // STBL_LENS: the lens
     if (m->ahead > 0)
         for (int j = 0; j < n; j++)
-            for (int e = 0; e < E; e++)
-                m->sp_stale[(size_t)j * E + e] = m->route_h[(size_t)kMaxPos * E + (size_t)j * E + e] + m->L[t].bias_h[e];
+            for (int e = 0; e < E; e++) m->sp_stale[(size_t)j * E + e] = st[(size_t)j * E + e] + m->L[t].bias_h[e];
     auto miss = [&](int e) { return (bool)missing[std::find(routed_all.begin(), routed_all.end(), e) - routed_all.begin()]; };
     double wf = 0;
     for (int j = 0; j < n; j++) {
@@ -3576,6 +3625,7 @@ void block_front(stbl_model *m, int il, int n) {
     attention(m, il, m->xn, m->sub, n, 1);
     if (il == 0) m->or_base = m->or_next, m->or_next += (size_t)c.layers * n * c.topk;
     // the new stream goes into res (the back half's input), the back half's output into h
+    m->lens_now[il & 1] = m->lens && m->ahead > 0 && il + 1 < c.layers;  // STBL_LENS: moe_front queues the lens
     graph_part(m, gkey(m, il, n, 1), [&] {
         attention(m, il, m->xn, m->sub, n, 2);
         mark(m, T_HC);
@@ -3596,7 +3646,7 @@ void block_front(stbl_model *m, int il, int n) {
             stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
             stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
         }
-        moe_front(m, il, m->xn, n);
+        moe_front(m, il, m->xn, n, m->res);
     });
     m->b_in = m->res, m->b_out = m->h;
     std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
@@ -4071,6 +4121,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CK(cudaMallocHost(&m->route_h, 3 * NP * c.experts * sizeof(float)));
     for (int i = 0; i < 2; i++) {
         CK(cudaEventCreateWithFlags(&m->route_ev[i], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&m->route2_ev[i], cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&m->front_ev[i], cudaEventDisableTiming));
     }
     CK(cudaStreamCreateWithFlags(&m->s2, cudaStreamNonBlocking));
@@ -4102,6 +4153,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *pf2 = getenv("STBL_PREFETCH2");
     m->prefetch2 = m->prefetch > 0 && pf2 && pf2[0] ? atoi(pf2) : 0;
     m->ahead = std::max(m->ahead, m->prefetch);
+    if (const char *ln = getenv("STBL_LENS"); ln && ln[0]) m->lens = atoi(ln) != 0;
+    if (m->lens) {
+        m->lens_pre = dalloc(NP * c.hc), m->lens_post = dalloc(NP * c.hc), m->lens_comb = dalloc(NP * c.hc * c.hc);
+        m->lens_t0 = dalloc(NP * c.dim), m->lens_xn = dalloc(NP * c.dim);
+        CK(cudaMallocHost(&m->lens_h[0], 2 * NP * c.experts * sizeof(float)));
+        m->lens_h[1] = m->lens_h[0] + NP * c.experts;
+    }
     const char *pfv = getenv("STBL_PREFETCH_VERIFY"), *pfd = getenv("STBL_PF_DEMOTE");
     m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 12;
     m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 1;
