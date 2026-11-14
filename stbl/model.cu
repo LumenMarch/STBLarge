@@ -118,6 +118,10 @@
 // ids and conf each (int32 / float [6], [6], [7], [7], [5], [5]), and the seconds of the four (float [4]).
 // STBL_DRAFT_TOPK=FILE appends per draft (measuring, slow): int32 pos, token, then per draft position k the top 16 of
 // logits + markov bias (int32 ids[16], float values[16]) and the top 64 of the logits alone (int32 ids[64], float[64]).
+// STBL_EXPERT_EARLY=2 (default; 1: per expert, 0: off; STBL_URING): while a layer waits for its reads, each missing expert's gate /
+// up launch (with SwiGLU) is queued as soon as their pieces have landed, its down launch once the rest have (=1: the whole expert
+// once all its pieces have; a prefetch still being read: once it has landed), instead of all of them after the last read. The
+// outputs land in the same moe_eo slots and are summed in top-k order as before, so the results do not change.
 // STBL_TRACE=FILE writes a timeline (ms since open, event, layer, expert) at close: F forward (layer = n,
 // expert = first position), R routing known (expert = n), H cached, A prefetched and landed, I prefetch
 // still reading, T queued prefetch taken by the demand read, M missed, P prefetch issued, L prefetch
@@ -126,7 +130,7 @@
 // draft head: d start, h blocks and output head done (logits on the host), e drafts done. With STBL_URING, per
 // expert piece (layer, expert): D / Q / B a demand / prefetch / background piece's reads submitted, Y / Z / b its
 // codes and scales read (sim/ssd_idle.py). V an expert evicted from the cache, K a partly read prefetch abandoned
-// (STBL_PF_ABANDON).
+// (STBL_PF_ABANDON), O a missing expert's kernels queued before the layer's reads are all in (STBL_EXPERT_EARLY).
 // The draft head's routed experts share the expert cache (keys: layer c.layers + block), read when a draft routes them
 // and not cached; STBL_DRAFT_RESIDENT=1 keeps all 3 x 128 of them resident instead (7.2 GB less for the cache).
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
@@ -247,6 +251,7 @@ struct Piece {
     int16_t layer = -1, e = -1;  // the expert it belongs to (STBL_TRACE)
     uint8_t *sdst = nullptr;
     bool nur = false;  // STBL_NURSERY: dst / sdst are in a nursery slot, at the file's offset within the 4 KiB page: read there
+    int8_t mat = 0;    // its matrix: 0 gate, 1 up, 2 down (STBL_EXPERT_EARLY)
 };
 
 // STBL_PREFETCH: a background read of a guessed expert into its cache slot. Its pieces are spread over
@@ -261,6 +266,7 @@ struct PfJob {
     bool spec = false;          // STBL_SPEC_PF: issued from the stall-time guess
     std::atomic<bool> urgent{false};  // STBL_PF_DEFER: its layer routed it, so its pieces land at once
     bool nur = false;           // STBL_NURSERY: slot is a nursery slot
+    std::atomic<int> gu_done{0};  // STBL_EXPERT_EARLY: gate / up pieces landed
 };
 
 // STBL_URING: a piece to read, for a read_pieces call (left / ok) or a prefetch job.
@@ -271,6 +277,8 @@ struct UrReq {
     std::shared_ptr<PfJob> job;
     bool bg = false;
     bool counted = true;  // in pf_busy / bg_busy (not once staged)
+    std::atomic<int> *left2 = nullptr;  // STBL_EXPERT_EARLY: its expert's pieces not yet landed
+    std::atomic<int> *left3 = nullptr;  // STBL_EXPERT_EARLY: its expert's gate / up pieces not yet landed
 };
 
 // STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying); a piece is
@@ -618,6 +626,7 @@ struct stbl_model {
     // STBL_NURSERY_IDLE=0: promote without waiting for an idle GPU.
     int nur_n = 0, nur_promote = 1, nur_keep = 0;
     bool nur_pf = true, nur_idle = true;
+    int expert_early = 2;  // STBL_EXPERT_EARLY
     uint64_t nur_slot_bytes = 0;
     std::vector<std::pair<uint8_t *, size_t>> nur_chunk;  // the pinned chunks (16 slots each)
     std::vector<NurSlot> nur;
@@ -867,12 +876,17 @@ struct UrWait {
     std::atomic<bool> ok{true};
 };
 
-void uring_submit(stbl_model *m, const std::vector<Piece> &ps, UrWait &w) {
+void uring_submit(stbl_model *m, const std::vector<Piece> &ps, UrWait &w, const std::vector<std::atomic<int> *> *per = nullptr,
+                  const std::vector<std::atomic<int> *> *per3 = nullptr) {
     if (ps.empty()) return;
     w.left = (int)ps.size();
     {
         std::lock_guard<std::mutex> lk(m->ur->mu);
-        for (const Piece &pc : ps) m->ur->demand.push_back({pc, &w.left, &w.ok, nullptr});
+        for (size_t i = 0; i < ps.size(); i++) {
+            m->ur->demand.push_back({ps[i], &w.left, &w.ok, nullptr});
+            if (per) m->ur->demand.back().left2 = (*per)[i];
+            if (per3) m->ur->demand.back().left3 = (*per3)[i];
+        }
     }
     m->ur->cv.notify_all();
 }
@@ -985,6 +999,8 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
             std::lock_guard<std::mutex> lk(m->ur->mu);
             m->ur->demand_busy--;
         }
+        if (rq.left3) rq.left3->fetch_sub(1);
+        if (rq.left2) rq.left2->fetch_sub(1);  // before the total, so that a zero total implies every expert's zero
         rq.left->fetch_sub(1);
     } else {
         if (rq.counted) (rq.bg ? m->ur->bg_busy : m->ur->pf_busy)--;
@@ -995,9 +1011,12 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
         if (!ok) {
             int st = rq.job->state.load();
             while (st != 6 && !rq.job->state.compare_exchange_weak(st, 4)) {}
-        } else if (++rq.job->done == (int)rq.job->ps.size()) {
-            int state = 1;
-            if (rq.job->state.compare_exchange_strong(state, 2)) trace_ev(m, 'L', rq.job->layer, rq.job->e);
+        } else {
+            if (rq.pc.mat < 2) rq.job->gu_done++;
+            if (++rq.job->done == (int)rq.job->ps.size()) {
+                int state = 1;
+                if (rq.job->state.compare_exchange_strong(state, 2)) trace_ev(m, 'L', rq.job->layer, rq.job->e);
+            }
         }
     }
     rq = UrReq();
@@ -1234,6 +1253,7 @@ int take_slot(stbl_model *m) {
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece,
                    const NurSlot *ns = nullptr) {
     const Layer &l = layer < m->c.layers ? m->L[layer] : m->D[layer - m->c.layers];  // the draft blocks follow the layers
+    const size_t first = ps.size();
     for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
         const Layer::ExpSrc &x = l.exp_src[p][e];
         const uint64_t blocks = l.exp_bytes[p] / 17;
@@ -1241,6 +1261,10 @@ void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vec
             ps.push_back({dst + at + b * (m->mx_split ? 16 : 17), m->rfd[x.shard], x.w + b * 16, std::min(piece / 16, blocks - b) * 16,
                           x.s + b, (int16_t)layer, (int16_t)e,
                           ns ? ns->scale[p] + b : m->mx_split ? dst + at + blocks * 16 + b : nullptr, ns != nullptr});
+    }
+    for (size_t i = first, p = 0, at = 0; i < ps.size(); i++) {  // the matrix of each piece (STBL_EXPERT_EARLY)
+        while (p < 2 && ps[i].dst >= dst + at + l.exp_bytes[p]) at += l.exp_bytes[p++];
+        ps[i].mat = (int8_t)p;
     }
 }
 
@@ -1973,17 +1997,21 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     std::vector<const uint8_t *> ew(U);
     std::vector<char> missing(U);
     std::vector<std::shared_ptr<PfJob>> pending(U);
-    for (int u = 0; u < U; u++) missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u], true) != 0;
+    std::vector<size_t> pfrom(U + 1, 0);  // STBL_EXPERT_EARLY: expert u's demand pieces are ps[pfrom[u] .. pfrom[u + 1])
+    for (int u = 0; u < U; u++) {
+        pfrom[u] = ps.size();
+        missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u], true) != 0;
+    }
+    pfrom[U] = ps.size();
     if (!moe_xq_early(m, l)) stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
     const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
     // the experts with missing == want, each taking its (position j, rank i) pairs as columns: gate and up
     // of up to kMxBatch / 2 experts per launch, then SwiGLU and quantization of their pairs, then down;
     // pair (j, i) lands in moe_eo[j][i] and the outputs are added in top-k order at the end, so the
     // grouping does not change the sums (each column is computed as a one-position call would)
-    auto run_experts = [&](bool want) {
-        std::vector<int> us;
-        for (int u = 0; u < U; u++)
-            if ((bool)missing[u] == want) us.push_back(u);
+    // phase 1: gate + up, SwiGLU and its quantization; 2: down. qb (STBL_EXPERT_EARLY): expert u's pairs at qb[u] (fixed, so that
+    // its SwiGLU outputs wait for its down launch untouched), else from 0 in each launch
+    auto run_set = [&](const std::vector<int> &us, int phase = 3, const std::vector<int> *qb = nullptr) {
         for (size_t u0 = 0; u0 < us.size(); u0 += kMxBatch / 2) {
             const int ne = (int)std::min<size_t>(kMxBatch / 2, us.size() - u0);
             std::vector<const void *> w(2 * ne), wd(ne);
@@ -1991,9 +2019,12 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             std::vector<const float *> x(2 * ne * 8), xd(ne * 8);
             std::vector<float *> y(2 * ne * 8), yd(ne * 8);
             std::vector<float> ws;
+            std::vector<std::pair<int, int>> seg;  // qb: each expert's first pair and its pairs
             int q = 0;
             for (int g = 0; g < ne; g++) {
                 const int u = us[u0 + g];
+                if (qb) q = (*qb)[u];
+                seg.emplace_back(q, 0);
                 const uint8_t *we = ew[u];
                 w[g] = we, w[ne + g] = we + up, wd[g] = we + down;
                 int col = 0;
@@ -2010,18 +2041,95 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                         col++, q++;
                     }
                 nc[g] = nc[ne + g] = col;
+                seg.back().second = col;
             }
-            expert_gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
             const bool fq = (m->fuse & 2) && c.inter % 32 == 0;  // STBL_FUSE bit 2: SwiGLU and its quantization in one
-            for (int q0 = 0; q0 < q; q0 += kMxBatch) {
-                const int cnt = std::min<int>(kMxBatch, q - q0);
-                float *mid = m->moe_mid + (size_t)q0 * c.inter;
-                const float *g = m->moe_g + (size_t)q0 * c.inter, *u = m->moe_u + (size_t)q0 * c.inter;
-                if (fq) stbl_swiglu_q_batch(nullptr, mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
-                else stbl_swiglu_batch(mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+            if (phase & 1) {
+                expert_gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
+                if (!qb) {
+                    for (int q0 = 0; q0 < q; q0 += kMxBatch) {
+                        const int cnt = std::min<int>(kMxBatch, q - q0);
+                        float *mid = m->moe_mid + (size_t)q0 * c.inter;
+                        const float *g = m->moe_g + (size_t)q0 * c.inter, *u = m->moe_u + (size_t)q0 * c.inter;
+                        if (fq) stbl_swiglu_q_batch(nullptr, mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+                        else stbl_swiglu_batch(mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+                    }
+                    if (!fq) stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
+                } else {
+                    for (size_t g = 0, wi = 0; g < seg.size(); wi += seg[g++].second) {  // each expert's pairs (at most 8 <= kMxBatch)
+                        const auto [q0, cnt] = seg[g];
+                        float *mid = m->moe_mid + (size_t)q0 * c.inter;
+                        const float *gg = m->moe_g + (size_t)q0 * c.inter, *uu = m->moe_u + (size_t)q0 * c.inter;
+                        if (fq) stbl_swiglu_q_batch(nullptr, mid, gg, uu, ws.data() + wi, cnt, c.swiglu_limit, c.inter, m->st);
+                        else stbl_swiglu_batch(mid, gg, uu, ws.data() + wi, cnt, c.swiglu_limit, c.inter, m->st);
+                        if (!fq) stbl_act_quant_fp8(mid, cnt * c.inter, m->st);
+                    }
+                }
             }
-            if (!fq) stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
-            expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
+            if (phase & 2) expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
+        }
+    };
+    std::vector<char> launched(U, 0);  // STBL_EXPERT_EARLY: missing experts' phases queued (bit 1 gate / up, bit 2 down)
+    const int xe = m->ur ? m->expert_early : 0;
+    std::vector<int> qb(U, 0);  // STBL_EXPERT_EARLY: each missing expert's first (position, rank) pair
+    for (int u = 0, q = 0; u < U; u++) {
+        qb[u] = q;
+        if (!missing[u]) continue;
+        for (int j = 0; j < n; j++) q += (int)std::count(order[j].begin(), order[j].end(), routed_all[u]);
+    }
+    auto run_experts = [&](bool want) {
+        if (want && xe) {  // the rest of the missing experts, at their fixed pairs
+            std::vector<int> both, dn;
+            for (int u = 0; u < U; u++)
+                if (missing[u] && launched[u] != 3) (launched[u] & 1 ? dn : both).push_back(u);
+            run_set(dn, 2, &qb);
+            run_set(both, 3, &qb);
+            return;
+        }
+        std::vector<int> us;
+        for (int u = 0; u < U; u++)
+            if ((bool)missing[u] == want) us.push_back(u);
+        run_set(us);
+    };
+    std::unique_ptr<std::atomic<int>[]> eleft(xe ? new std::atomic<int>[2 * U] : nullptr);  // pieces, gate / up pieces not landed
+    std::vector<std::atomic<int> *> per, per3;
+    if (xe) {
+        per.resize(ps.size()), per3.resize(ps.size(), nullptr);
+        for (int u = 0; u < U; u++) {
+            eleft[u] = (int)(pfrom[u + 1] - pfrom[u]);
+            eleft[U + u] = 0;
+            for (size_t i = pfrom[u]; i < pfrom[u + 1]; i++) {
+                per[i] = &eleft[u];
+                if (ps[i].mat < 2) per3[i] = &eleft[U + u], eleft[U + u]++;
+            }
+        }
+    }
+    auto launch_ready = [&] {  // STBL_EXPERT_EARLY: the missing experts (=2: their gate / up, then down) whose pieces have landed
+        if (!xe) return;
+        for (int u = 0; u < U; u++) {
+            if (!missing[u] || launched[u] == 3) continue;
+            const PfJob *jb = pending[u].get();
+            const bool all = jb ? jb->state.load() == 2 : eleft[u].load() == 0;
+            if (xe == 1) {
+                if (!all) continue;
+                launched[u] = 3;
+                trace_ev(m, 'O', il, routed_all[u]);
+                run_set(std::vector<int>{u}, 3, &qb);
+                continue;
+            }
+            if (!(launched[u] & 1)) {
+                int gu = 0;
+                if (jb)
+                    for (const Piece &pc : jb->ps) gu += pc.mat < 2;
+                if (!(all || (jb ? jb->state.load() == 1 && jb->gu_done.load() >= gu : eleft[U + u].load() == 0))) continue;
+                launched[u] |= 1;
+                trace_ev(m, 'O', il, routed_all[u]);
+                run_set(std::vector<int>{u}, 1, &qb);
+            }
+            if (all && !(launched[u] & 2)) {
+                launched[u] |= 2;
+                run_set(std::vector<int>{u}, 2, &qb);
+            }
         }
     };
     mark(m, T_EXPERT);
@@ -2104,6 +2212,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     auto wait_reads = [&](UrWait &w) {
         while (w.left.load()) {
+            launch_ready();
             svc();
             std::this_thread::yield();
         }
@@ -2152,13 +2261,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     if (spf) {  // the demand pieces first; the guess's prefetches as soon as its scores are in
         UrWait w;
-        uring_submit(m, ps, w);
+        uring_submit(m, ps, w, xe ? &per : nullptr, xe ? &per3 : nullptr);
         q0 = std::chrono::steady_clock::now();
         spec_launch(m, il, n, order, routed_all, missing);
         trace_ev(m, 'S', il, (int)std::min<long>(32767, std::chrono::duration_cast<std::chrono::microseconds>(
                                                                std::chrono::steady_clock::now() - q0).count()));
         while (w.left.load()) {
             if (!on_time()) {
+                launch_ready();
                 svc();
                 std::this_thread::yield();
             }
@@ -2166,12 +2276,12 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (!w.ok) throw std::runtime_error("expert read failed");
     } else if (early) {  // the demand pieces go first, the next layer's prefetches queue behind them
         UrWait w;
-        uring_submit(m, ps, w);
+        uring_submit(m, ps, w, xe ? &per : nullptr, xe ? &per3 : nullptr);
         prefetch_next();
         wait_reads(w);
     } else if (m->nur_n) {
         UrWait w;
-        uring_submit(m, ps, w);
+        uring_submit(m, ps, w, xe ? &per : nullptr, xe ? &per3 : nullptr);
         wait_reads(w);
     } else {
         read_pieces(m, ps);  // the GPU runs the kernels queued above meanwhile
@@ -2179,7 +2289,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     for (auto &jb : pending) {
         if (!jb) continue;
         while (jb->state.load() == 1)
-            if (!(spf && m->spec_poll && on_time())) svc(), std::this_thread::yield();
+            if (!(spf && m->spec_poll && on_time())) launch_ready(), svc(), std::this_thread::yield();
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
     trace_ev(m, 'X', il, 0);
@@ -4156,6 +4266,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (const char *v = getenv("STBL_SPEC_CAP"); v && v[0]) m->spec_cap = std::max(1, atoi(v));
         if (const char *v = getenv("STBL_SPEC_LATE"); v && v[0]) m->spec_late = atoi(v) != 0;
         if (const char *v = getenv("STBL_SPEC_POLL"); v && v[0]) m->spec_poll = atoi(v) != 0;
+        if (const char *v = getenv("STBL_EXPERT_EARLY"); v && v[0]) m->expert_early = std::max(0, std::min(2, atoi(v)));
         if (const char *v = getenv("STBL_SPEC_HOLD"); v && v[0]) m->spec_hold = atoi(v) != 0;
         if (const char *v = getenv("STBL_SPEC_STATS"); v && v[0]) m->spec_stats = atoi(v) != 0;
         if (const char *sm = getenv("STBL_SPEC_MIN"); sm && sm[0]) m->spec_min = std::max(1, atoi(sm));
