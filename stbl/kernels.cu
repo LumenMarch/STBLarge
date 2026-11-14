@@ -1934,11 +1934,11 @@ static void gemv_wv(float *y, const W *w, const uint8_t *s, const float *x, size
     }
 }
 
-// STBL_MX_FMA=1: k_gemv_mxfp4_cv<..., F = true> (A/B; the same outputs for inputs of at most 22 significant bits).
+// STBL_MX_FMA (default 1; 0: off): k_gemv_mxfp4_cv<..., F = true> (the same outputs for inputs of at most 22 significant bits).
 static bool mx_fma() {
     static const bool v = [] {
         const char *e = getenv("STBL_MX_FMA");
-        return e && e[0] && atoi(e) != 0;
+        return !(e && e[0]) || atoi(e) != 0;
     }();
     return v;
 }
@@ -2559,9 +2559,9 @@ void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, cons
     }
     int widest = 1, sum = 0;
     for (int j = 0; j < n; j++) widest = std::max(widest, ncol[j]), sum += ncol[j];
-    static const int force = [] {  // STBL_MX_G=41 / 21 / 12 (A/B): always that grouping (G, R); 2: the mx3 table below
-        const char *e = getenv("STBL_MX_G");
-        return e && e[0] ? atoi(e) : 0;
+    static const int force = [] {  // STBL_MX_G=41 / 21 / 12 (A/B): always that grouping (G, R); 2 (default): the mx3 table
+        const char *e = getenv("STBL_MX_G");  // below; 0: the table after it
+        return e && e[0] ? atoi(e) : 2;
     }();
     bool a16 = true;  // codes 16-byte aligned (else the 8-byte loads: experts in STBL_NURSERY slots)
     for (int j = 0; j < n; j++) a16 = a16 && !((uintptr_t)w[j] & 15);

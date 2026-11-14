@@ -41,8 +41,8 @@
 // the layers without a guess, their waits (W -> X), the guesses' GPU and host times.
 // STBL_LOOKAHEAD=M scores the next layer's router on this layer's FFN input (the stale-router guess) and
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
-// STBL_LENS=1 (default 0: off): the stale-router guess scores the next layer's router on a lens instead of this layer's FFN
-// input: the stream after this layer's attention, read through the next layer's attention-side mHC coefficients recomputed on
+// STBL_LENS (default 1; 0: this layer's FFN input): the stale-router guess scores the next layer's router on a lens instead of
+// this layer's FFN input: the stream after this layer's attention, read through the next layer's attention-side mHC coefficients recomputed on
 // it (the next layer's FFN reads its stream with those) and the next layer's FFN norm (sim/interp_lens.py V4). Its work
 // (lens, router, scores into the pinned lens_h by layer parity) is queued after route_ev, behind its own route2_ev, and the
 // host makes that guess once it needs it (when this layer's demand reads are submitted), so the layer's own routing is not
@@ -81,7 +81,7 @@
 // STBL_PF2_BG=1 (with STBL_URING and STBL_PREFETCH2): the layer-after-next prefetches go to the background class (started
 // only while no demand or prefetch piece is queued or busy); one the next layer's guess also takes moves to the prefetch
 // queue, and one still being read when its layer routes it moves to the front of that queue.
-// STBL_PF_PROMOTE=1 (with STBL_URING; default 0): a prefetch still being read when its layer routes it has its pieces not
+// STBL_PF_PROMOTE (with STBL_URING; default 1, 0: off): a prefetch still being read when its layer routes it has its pieces not
 // yet started moved to the demand queue (read with the layer's demand pieces instead of after them).
 // STBL_PF_PROB=T / STBL_PF2_PROB=T2: the next layer's (layer after next's) prefetches read instead the uncached experts in some
 // position's top 16 whose hit rate reaches T (T2), most likely first, without caps; the hit rate is counted online over the
@@ -404,7 +404,7 @@ struct stbl_model {
     int ahead = 0, pred_layer = -1;
     float *router2 = nullptr;
     // STBL_LENS: the lens's mHC coefficients (post / comb unused), hc_pre and its normed row (router2's input)
-    bool lens = false;
+    bool lens = true;
     cudaEvent_t route2_ev[2] = {};  // by layer parity: the lens scores are in lens_h[parity]
     float *lens_h[2] = {};           // pinned: the lens scores [kMaxPos][experts] by layer parity
     bool lens_now[2] = {};           // by layer parity: moe_front queued the lens (block_front; not stbl_block_test)
@@ -526,7 +526,7 @@ struct stbl_model {
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
     uint64_t pf_abandoned = 0;
     int pf2_bg = 0;                  // STBL_PF2_BG
-    int pf_dem = 0;                  // STBL_PF_PROMOTE
+    int pf_dem = 1;                  // STBL_PF_PROMOTE
     int pf_defer = 0;                // STBL_PF_DEFER
     int pf_defer_from = 0;           // STBL_PF_DEFER_FROM
     std::atomic<int> gpu_wait{0};    // STBL_PF_DEFER: the host waits for reads; the GPU is idle once idle_ev has passed
