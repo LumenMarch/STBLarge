@@ -431,6 +431,8 @@ struct stbl_model {
     int ev_tail = 0;
     int64_t ev_pos0 = 0, ev_off = 0;
     double ev_half = 128;
+    double ev_scan_ms = 0;               // take_slot: host time in the tail scan, scans, slots looked at
+    uint64_t ev_scans = 0, ev_seen = 0;
     std::vector<double> ev_freq;
     // STBL_HEAT_SOFT=RHO[,K] (default 0.5,12; =0 off): in decoding, the unrouted experts at rank r = 7..K (default 12) of a
     // position's ranking also add RHO^(r - 6) uses to the decayed use counts (the largest over the forward's positions)
@@ -1272,6 +1274,7 @@ int take_slot(stbl_model *m) {
     auto best = ec.lru.end();  // STBL_EVICT_TAIL: the lowest decayed use count of the tail (never used: at once)
     double best_f = 0;
     int seen = 0;
+    const auto t0 = std::chrono::steady_clock::now();
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
         auto job = m->pf_jobs.find(*it);
@@ -1280,6 +1283,8 @@ int take_slot(stbl_model *m) {
         if (best == ec.lru.end() || f < best_f) best = it, best_f = f;
         if (++seen >= m->ev_tail || f == 0.0) break;
     }
+    m->ev_scan_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    m->ev_scans++, m->ev_seen += seen;
     if (best == ec.lru.end()) throw std::runtime_error("every expert cache slot is being read into");
     const uint64_t key = *best;
     trace_ev(m, 'V', (int)(key >> 32), (int)(uint32_t)key);
@@ -4660,6 +4665,9 @@ void stbl_close(stbl_model *m) {
                     (unsigned long long)m->sp_check[0]);
         if (m->spec_log) fclose(m->spec_log);
     }
+    if (m && m->ev_scans)
+        fprintf(stderr, "stbl: evict scans %llu, %.1f ms in all (%.2f us each), %.0f slots looked at each\n",
+                (unsigned long long)m->ev_scans, m->ev_scan_ms, 1e3 * m->ev_scan_ms / m->ev_scans, (double)m->ev_seen / m->ev_scans);
     if (m && (m->pf_abandon || m->pf_refine))
         fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted from background %llu\n",
                 (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promoted);
