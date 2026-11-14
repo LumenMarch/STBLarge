@@ -89,9 +89,11 @@
 // STBL_PF_ADAPT=1 (default 0: off): each guess source (the next layer's router / lens guess, the stall-time guess) and rank
 // bucket (place in the guess list / positions: 0, 1, 2, 3+) counts at its layer's routing, decayed: the pieces started for the
 // guesses it routes (on time or late; a taken one, none) and for those it leaves out (white), and the misses on experts evicted
-// for its slots (pollution). A bucket reads its guesses while its early pieces reach half its white pieces plus nine per such
-// miss (a white piece costs about half the GPU wait an early useful one saves; ~/research/stblarge/gaps-2026-11-13 §0, §3),
-// else one guess in 8, so that it keeps being measured. Counts at close.
+// for its slots within 8 more evictions (pollution: without the prefetch such an expert would have left the cache at about the
+// next eviction; unrouted prefetches are demoted to the eviction end, so later misses are not theirs). A bucket reads its
+// guesses while its early pieces reach half its white pieces plus nine per polluting miss (a white piece costs about half the
+// GPU wait an early useful one saves; ~/research/stblarge/gaps-2026-11-13 §0, §3), else one guess in 8, so that it keeps
+// being measured. Counts at close.
 // STBL_COSTLOG=FILE: after each draft, every layer's router on the draft positions' streams (each layer's
 // FFN norm) gives each position's expected uncached experts, sum over layers and experts of uncached(e) *
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
@@ -615,7 +617,8 @@ struct stbl_model {
     uint64_t pa_cnt[2][4][7] = {};   // issued, routed on time, late, taken, unrouted read, polluting misses, held back
     uint32_t pa_tick[2][4] = {};
     int pa_by = -1;                  // the bucket (source * 4 + rank) whose prefetch is taking a slot
-    std::unordered_map<uint64_t, int> pa_evicted;  // experts evicted for a prefetch's slot -> its bucket
+    std::unordered_map<uint64_t, std::pair<int, uint64_t>> pa_evicted;  // experts evicted for a prefetch's slot -> its bucket, pa_evn then
+    uint64_t pa_evn = 0;             // evictions so far
     float pf_prob = 0.f, pf2_prob = 0.f;  // STBL_PF_PROB / STBL_PF2_PROB
     uint32_t hr[2][16][4][2] = {};   // hit counts of uncached guesses: source (next layer, after next), best rank, positions: routed, all
     std::vector<std::vector<std::pair<int, int>>> hr_cand[2];  // per target layer: its uncached guesses (expert, best rank)
@@ -1599,9 +1602,9 @@ int take_slot(stbl_model *m) {
     if (best == ec.lru.end()) throw std::runtime_error("every expert cache slot is being read into");
     const uint64_t key = *best;
     trace_ev(m, 'V', (int)(key >> 32), (int)(uint32_t)key);
-    if (m->pf_adapt && m->pa_by >= 0) {  // STBL_PF_ADAPT: evicted for a prefetch
+    if (m->pf_adapt && ++m->pa_evn && m->pa_by >= 0) {  // STBL_PF_ADAPT: evicted for a prefetch
         if (m->pa_evicted.size() >= 8192) m->pa_evicted.clear();
-        m->pa_evicted[key] = m->pa_by;
+        m->pa_evicted[key] = {m->pa_by, m->pa_evn};
     }
     if (auto job = m->pf_jobs.find(key); job != m->pf_jobs.end()) m->pf_jobs.erase(job);
     const int s = ec.where[key].first;
@@ -1909,8 +1912,11 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
     ec.misses++;
     if (m->pf_adapt)  // STBL_PF_ADAPT: a miss on an expert evicted for a prefetch's slot
         if (auto pt = m->pa_evicted.find(key); pt != m->pa_evicted.end()) {
-            m->pa_cnt[pt->second / 4][pt->second % 4][5]++;
-            pa_note(m, pt->second / 4, pt->second % 4, 0, 0, 1);
+            const int bb = pt->second.first;
+            if (m->pa_evn - pt->second.second <= 8) {
+                m->pa_cnt[bb / 4][bb % 4][5]++;
+                pa_note(m, bb / 4, bb % 4, 0, 0, 1);
+            }
             m->pa_evicted.erase(pt);
         }
     trace_ev(m, 'M', layer, e);
