@@ -86,6 +86,12 @@
 // STBL_PF_PROB=T / STBL_PF2_PROB=T2: the next layer's (layer after next's) prefetches read instead the uncached experts in some
 // position's top 16 whose hit rate reaches T (T2), most likely first, without caps; the hit rate is counted online over the
 // run by guess source, best rank over the positions and position count (1, 2, 3, 4+), with 1 / (1 + rank) until 32 samples.
+// STBL_PF_ADAPT=1 (default 0: off): each guess source (the next layer's router / lens guess, the stall-time guess) and rank
+// bucket (place in the guess list / positions: 0, 1, 2, 3+) counts at its layer's routing, decayed: the pieces started for the
+// guesses it routes (on time or late; a taken one, none) and for those it leaves out (white), and the misses on experts evicted
+// for its slots (pollution). A bucket reads its guesses while its early pieces reach half its white pieces plus nine per such
+// miss (a white piece costs about half the GPU wait an early useful one saves; ~/research/stblarge/gaps-2026-11-13 §0, §3),
+// else one guess in 8, so that it keeps being measured. Counts at close.
 // STBL_COSTLOG=FILE: after each draft, every layer's router on the draft positions' streams (each layer's
 // FFN norm) gives each position's expected uncached experts, sum over layers and experts of uncached(e) *
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
@@ -298,6 +304,8 @@ struct PfJob {
     std::atomic<bool> urgent{false};  // STBL_PF_DEFER: its layer routed it, so its pieces land at once
     bool nur = false;           // STBL_NURSERY: slot is a nursery slot
     std::atomic<int> gu_done{0};  // STBL_EXPERT_EARLY: gate / up pieces landed
+    int8_t cls = 0, bk = 0;     // STBL_PF_ADAPT: guess source (0 router / lens, 1 stall-time), rank bucket
+    bool seen = false;          // STBL_PF_ADAPT: counted at its layer's routing
 };
 
 // STBL_URING: a piece to read, for a read_pieces call (left / ok) or a prefetch job.
@@ -602,6 +610,12 @@ struct stbl_model {
     cudaEvent_t idle_ev = nullptr;
     uint64_t pf_staged = 0, pf_unused = 0, pf_idle_copied = 0;  // staged pieces, dropped unused, copied while the GPU waited
     uint64_t pf_promoted = 0;
+    int pf_adapt = 0;                // STBL_PF_ADAPT
+    double pa_use[2][4] = {}, pa_white[2][4] = {}, pa_poll[2][4] = {};  // decayed: early useful pieces, white pieces, polluting misses
+    uint64_t pa_cnt[2][4][7] = {};   // issued, routed on time, late, taken, unrouted read, polluting misses, held back
+    uint32_t pa_tick[2][4] = {};
+    int pa_by = -1;                  // the bucket (source * 4 + rank) whose prefetch is taking a slot
+    std::unordered_map<uint64_t, int> pa_evicted;  // experts evicted for a prefetch's slot -> its bucket
     float pf_prob = 0.f, pf2_prob = 0.f;  // STBL_PF_PROB / STBL_PF2_PROB
     uint32_t hr[2][16][4][2] = {};   // hit counts of uncached guesses: source (next layer, after next), best rank, positions: routed, all
     std::vector<std::vector<std::pair<int, int>>> hr_cand[2];  // per target layer: its uncached guesses (expert, best rank)
@@ -1585,6 +1599,10 @@ int take_slot(stbl_model *m) {
     if (best == ec.lru.end()) throw std::runtime_error("every expert cache slot is being read into");
     const uint64_t key = *best;
     trace_ev(m, 'V', (int)(key >> 32), (int)(uint32_t)key);
+    if (m->pf_adapt && m->pa_by >= 0) {  // STBL_PF_ADAPT: evicted for a prefetch
+        if (m->pa_evicted.size() >= 8192) m->pa_evicted.clear();
+        m->pa_evicted[key] = m->pa_by;
+    }
     if (auto job = m->pf_jobs.find(key); job != m->pf_jobs.end()) m->pf_jobs.erase(job);
     const int s = ec.where[key].first;
     ec.where.erase(key);
@@ -1811,6 +1829,23 @@ void expert_gemv(const stbl_model *m, const std::vector<const void *> &w, const 
     }
 }
 
+// STBL_PF_ADAPT: a bucket's decayed counts take one more observation.
+void pa_note(stbl_model *m, int c, int b, double use, double white, double poll) {
+    constexpr double d = 0.99;  // about 70 observations' half-life
+    m->pa_use[c][b] = m->pa_use[c][b] * d + use;
+    m->pa_white[c][b] = m->pa_white[c][b] * d + white;
+    m->pa_poll[c][b] = m->pa_poll[c][b] * d + poll;
+}
+
+bool pa_on(const stbl_model *m, int c, int b) { return m->pa_use[c][b] >= 0.5 * m->pa_white[c][b] + 9.0 * m->pa_poll[c][b]; }
+
+// STBL_PF_ADAPT: whether a guess of source c and rank bucket b is read (a bucket held back still reads one guess in 8).
+bool pa_admit(stbl_model *m, int c, int b) {
+    if (pa_on(m, c, b) || ++m->pa_tick[c][b] % 8 == 0) return true;
+    m->pa_cnt[c][b][6]++;
+    return false;
+}
+
 // Cache slot of expert e of a layer, in *ptr. Returns 0 when its bytes are there; 1 when they were
 // appended to `ps` (the caller reads them before the slot is used); 2 when a prefetch is still reading
 // them (the caller waits for *job, and reads job->ps itself if that read failed). STBL_NURSERY: or its nursery slot (a miss
@@ -1872,6 +1907,12 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         return 2;
     }
     ec.misses++;
+    if (m->pf_adapt)  // STBL_PF_ADAPT: a miss on an expert evicted for a prefetch's slot
+        if (auto pt = m->pa_evicted.find(key); pt != m->pa_evicted.end()) {
+            m->pa_cnt[pt->second / 4][pt->second % 4][5]++;
+            pa_note(m, pt->second / 4, pt->second % 4, 0, 0, 1);
+            m->pa_evicted.erase(pt);
+        }
     trace_ev(m, 'M', layer, e);
     if (nursery && m->nur_n && nur_fits(m, layer, e)) {
         if (const int s = nur_take(m); s >= 0) {
@@ -2422,6 +2463,18 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             m->free_slots.insert(m->free_slots.end(), m->pf_free.begin(), m->pf_free.end());
             m->pf_free.clear();
         }
+        if (m->pf_adapt)  // STBL_PF_ADAPT: this layer's guesses, each counted once, at its routing
+            for (auto &kv : m->pf_jobs) {
+                PfJob &jb = *kv.second;
+                if (jb.layer != il || jb.seen || jb.bg) continue;
+                jb.seen = true;
+                const int st = jb.state.load(), go = jb.done.load() + (m->pf_abandon ? jb.inflight : 0);  // pieces started
+                const bool r = routed(jb.e);
+                uint64_t *k = m->pa_cnt[jb.cls][jb.bk];
+                if (r && st <= 2) k[st == 2 ? 1 : st == 1 ? 2 : 3]++;
+                else if (!r && (st == 1 || st == 2)) k[4]++;
+                pa_note(m, jb.cls, jb.bk, r && st <= 2 ? go : 0, !r && (st == 1 || st == 2) ? go : 0, 0);
+            }
         // STBL_PF_REFINE: the next layer's prefetches issued a layer earlier (STBL_PREFETCH2) that its guess made now
         // leaves out are dropped like a routed layer's unrouted ones
         std::vector<int> keep;
@@ -2696,15 +2749,20 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const int nmiss = (int)std::count(missing.begin(), missing.end(), 1);
     const int gate = il + 1 >= c.layers ? 0 : !nmiss ? 1 : nmiss < m->spec_min ? 2 : m->spec_wait > 0 && read_ms() < m->spec_wait ? 3 : 4;
     const bool spf = m->spec_pf > 0 && !m->spec && m->ur && gate == 4;
-    auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false) {  // under pf_mu
+    // under pf_mu; cls / bk: STBL_PF_ADAPT's guess source and rank bucket (bk < 0: the place in guess / positions)
+    auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false, int cls = 0, int bk = -1) {
         for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
             if (resident(m, key)) {  // STBL_PF2_BG: a background prefetch this guess also takes becomes a prefetch
                 if (auto jt = m->pf_jobs.find(key); !bg && jt != m->pf_jobs.end() && jt->second->bg) pf_promote(m, jt->second, false);
                 continue;
             }
+            const int b = bk >= 0 ? bk : std::min(i / std::max(n, 1), 3);
+            if (m->pf_adapt && !bg && !pa_admit(m, cls, b)) continue;
             auto jb = std::make_shared<PfJob>();
             jb->layer = layer, jb->e = guess[i], jb->bg = bg;
+            jb->cls = (int8_t)cls, jb->bk = (int8_t)b;
+            if (m->pf_adapt) m->pa_cnt[cls][b][0]++, m->pa_evicted.erase(key), m->pa_by = cls * 4 + b;
             jb->urgent = i < m->pf_defer_from;  // STBL_PF_DEFER_FROM: the likeliest land at once
             const int ns = m->nur_n && m->nur_pf && nur_fits(m, layer, jb->e) ? nur_take(m) : -1;
             if (ns >= 0) {  // STBL_NURSERY
@@ -2720,6 +2778,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 m->ec.lru.push_front(key);
                 m->ec.where[key] = {slot, m->ec.lru.begin()};
             }
+            m->pa_by = -1;
             m->pf_jobs[key] = jb;
             for (int pc = 0; pc < (int)jb->ps.size(); pc++) (bg ? m->pf_bg : m->pf_queue).emplace_back(jb, pc);
             m->pf[0]++;
@@ -2790,16 +2849,16 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                     ++it;
                 }
             }
-        for (int e : g) {  // a stale-router prefetch of the same expert is adopted
+        for (size_t gi = 0; gi < g.size(); gi++) {  // a stale-router prefetch of the same expert is adopted
+            const int e = g[gi];
             const uint64_t key = (uint64_t)(il + 1) << 32 | (uint32_t)e;
             if (auto jb = m->pf_jobs.find(key); jb != m->pf_jobs.end()) {
                 jb->second->spec = true;
                 continue;
             }
             if (resident(m, key)) continue;
-            issue(il + 1, std::vector<int>{e}, 1);
-            m->pf_jobs[key]->spec = true;
-            m->sp_pf[2]++;
+            issue(il + 1, std::vector<int>{e}, 1, 0, false, 1, std::min((int)gi / std::max(n, 1), 3));
+            if (auto jt = m->pf_jobs.find(key); jt != m->pf_jobs.end()) jt->second->spec = true, m->sp_pf[2]++;  // not held back
         }
         m->pf_cv.notify_all();
         m->ur->cv.notify_all();
@@ -4809,6 +4868,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *v = getenv("STBL_PF_REFINE"); v && v[0]) m->pf_refine = atoi(v);
     if (const char *v = getenv("STBL_PF2_BG"); v && v[0]) m->pf2_bg = atoi(v);
     if (const char *v = getenv("STBL_PF_PROMOTE"); v && v[0]) m->pf_dem = atoi(v);
+    if (const char *v = getenv("STBL_PF_ADAPT"); v && v[0]) m->pf_adapt = atoi(v);
     if (const char *v = getenv("STBL_PF_PROB"); v && v[0]) m->pf_prob = (float)atof(v);
     if (const char *v = getenv("STBL_PF2_PROB"); v && v[0]) m->pf2_prob = (float)atof(v);
     for (int src = 0; src < 2; src++) m->hr_cand[src].assign(c.layers, {}), m->hr_n[src].assign(c.layers, 1);
@@ -5306,6 +5366,17 @@ void stbl_close(stbl_model *m) {
     if (m && m->ev_scans)
         fprintf(stderr, "stbl: evict scans %llu, %.1f ms in all (%.2f us each), %.0f slots looked at each\n",
                 (unsigned long long)m->ev_scans, m->ev_scan_ms, 1e3 * m->ev_scan_ms / m->ev_scans, (double)m->ev_seen / m->ev_scans);
+    if (m && m->pf_adapt)
+        for (int c = 0; c < 2; c++)
+            for (int b = 0; b < 4; b++) {
+                const uint64_t *k = m->pa_cnt[c][b];
+                if (!k[0] && !k[6]) continue;
+                fprintf(stderr, "stbl: pf adapt %s guess rank %d%s: issued %llu, routed on time %llu, late %llu, taken %llu, unrouted read %llu, "
+                        "polluting misses %llu, held back %llu; early useful / white pieces (decayed) %.1f / %.1f, now %s\n",
+                        c ? "stall" : "router", b, b == 3 ? "+" : "", (unsigned long long)k[0], (unsigned long long)k[1],
+                        (unsigned long long)k[2], (unsigned long long)k[3], (unsigned long long)k[4], (unsigned long long)k[5],
+                        (unsigned long long)k[6], m->pa_use[c][b], m->pa_white[c][b], pa_on(m, c, b) ? "on" : "held back");
+            }
     if (m && (m->pf_abandon || m->pf_refine))
         fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted from background %llu\n",
                 (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promoted);
