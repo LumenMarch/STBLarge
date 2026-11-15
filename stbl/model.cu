@@ -626,7 +626,13 @@ struct stbl_model {
     double pa_dec[kPaB][5] = {};     // decayed: issued, useful pieces, white pieces, white in flight, polluting misses
     uint32_t pa_tick[kPaB] = {};
     bool pa_off[kPaB] = {};          // STBL_PF_OFF
-    double pa_m[3][4] = {};          // [1 x z] x [1 x z | y]
+    // STBL_PA_CAL (with STBL_PF_ADAPT): fit f (+0 / 1 / 2) of the read wait gives beta / gamma: 0 y ~ [1 x z]; 1 [1 s x z] (s:
+    // several positions); 2 [1 s xd xp z] (x split into demand pieces and the rest of the prefetches being read; beta from xd).
+    // +4: a useful guess's pieces still in flight at its routing count half. All three fits run and print at close.
+    int pa_cal = 0;
+    double pa_g[3][6][7] = {};       // the fits' decayed normal equations [features | y]
+    double pa_fb[3][2] = {{0.15, 0.12}, {0.15, 0.12}, {0.15, 0.12}};  // the fits' beta, gamma
+    uint64_t pa_fly[kPaB] = {};      // per bucket: useful pieces still in flight at the routing
     double pa_beta = 0.15, pa_gamma = 0.12, pa_bw = 0.03;  // ms: per demand piece, per white piece ahead, per white piece's bandwidth
     uint64_t pa_waits = 0;
     int pa_by = -1;                  // the bucket whose prefetch is taking a slot
@@ -1861,32 +1867,44 @@ double pa_value(const stbl_model *m, int k, bool total = false) {
 }
 
 // STBL_PF_ADAPT: the read wait of a layer (ms) against its awaited pieces x and the white pieces in flight at its routing z:
-// decayed least squares of y ~ a + beta x + gamma z, kept to sane ranges until 200 waits are in.
-void pa_fit(stbl_model *m, double x, double z, double y) {
+// decayed least squares of y ~ a + beta x + gamma z (STBL_PA_CAL: the fit), kept to sane ranges until 200 waits are in.
+void pa_fit(stbl_model *m, double xd, double xp, double z, bool sev, double y) {
     constexpr double d = 0.998;
-    const double r[3] = {1, x, z};
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 3; j++) m->pa_m[i][j] = m->pa_m[i][j] * d + r[i] * r[j];
-        m->pa_m[i][3] = m->pa_m[i][3] * d + r[i] * y;
-    }
-    if (++m->pa_waits < 200) return;
-    double a[3][4];
-    memcpy(a, m->pa_m, sizeof a);
-    for (int i = 0; i < 3; i++) {
-        int pv = i;
-        for (int j = i + 1; j < 3; j++)
-            if (fabs(a[j][i]) > fabs(a[pv][i])) pv = j;
-        if (fabs(a[pv][i]) < 1e-9) return;
-        for (int c = 0; c < 4; c++) std::swap(a[i][c], a[pv][c]);
-        for (int j = 0; j < 3; j++) {
-            if (j == i) continue;
-            const double f = a[j][i] / a[i][i];
-            for (int c = 0; c < 4; c++) a[j][c] -= f * a[i][c];
+    const double r[3][5] = {{1, xd + xp, z}, {1, (double)sev, xd + xp, z}, {1, (double)sev, xd, xp, z}};
+    const int K[3] = {3, 4, 5}, bi[3] = {1, 2, 2}, gi[3] = {2, 3, 4};
+    ++m->pa_waits;
+    for (int f = 0; f < 3; f++) {
+        double(*g)[7] = m->pa_g[f];
+        const int k = K[f];
+        for (int i = 0; i < k; i++) {
+            for (int j = 0; j < k; j++) g[i][j] = g[i][j] * d + r[f][i] * r[f][j];
+            g[i][k] = g[i][k] * d + r[f][i] * y;
         }
+        if (m->pa_waits < 200) continue;
+        double a[6][7];
+        memcpy(a, g, sizeof a);
+        bool ok = true;
+        for (int i = 0; i < k && ok; i++) {
+            int pv = i;
+            for (int j = i + 1; j < k; j++)
+                if (fabs(a[j][i]) > fabs(a[pv][i])) pv = j;
+            if (fabs(a[pv][i]) < 1e-9) {
+                ok = false;
+                break;
+            }
+            for (int c = 0; c <= k; c++) std::swap(a[i][c], a[pv][c]);
+            for (int j = 0; j < k; j++) {
+                if (j == i) continue;
+                const double fj = a[j][i] / a[i][i];
+                for (int c = 0; c <= k; c++) a[j][c] -= fj * a[i][c];
+            }
+        }
+        if (ok) m->pa_fb[f][0] = a[bi[f]][k] / a[bi[f]][bi[f]], m->pa_fb[f][1] = a[gi[f]][k] / a[gi[f]][gi[f]];
     }
-    const double beta = a[1][3] / a[1][1], gamma = a[2][3] / a[2][2];
-    m->pa_beta = std::min(1.0, std::max(0.02, beta));
-    m->pa_gamma = std::min(2 * m->pa_beta, std::max(0.0, gamma));
+    if (m->pa_waits < 200) return;
+    const int f = std::min(m->pa_cal & 3, 2);
+    m->pa_beta = std::min(1.0, std::max(0.02, m->pa_fb[f][0]));
+    m->pa_gamma = std::min(2 * m->pa_beta, std::max(0.0, m->pa_fb[f][1]));
 }
 
 // STBL_PF_ADAPT: whether a guess of bucket k is read.
@@ -2534,7 +2552,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 const int use = r && st <= 2 ? go : 0, white = w ? go : 0, ahead = w && st == 1 ? fly : 0;
                 k[5] += use, k[6] += white, k[7] += ahead;
                 pa_ahead += ahead;
-                pa_note(m, jb.bk, 1, use, white, ahead, 0);
+                const int ufly = r && st == 1 ? fly : 0;  // useful pieces still in flight
+                m->pa_fly[jb.bk] += ufly;
+                pa_note(m, jb.bk, 1, use - (m->pa_cal & 4 ? 0.5 * ufly : 0), white, ahead, 0);
             }
         // STBL_PF_REFINE: the next layer's prefetches issued a layer earlier (STBL_PREFETCH2) that its guess made now
         // leaves out are dropped like a routed layer's unrouted ones
@@ -2873,11 +2893,11 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     mark(m, T_READ);
     trace_ev(m, 'W', il, 0);
     const auto tw = std::chrono::steady_clock::now();
-    double pa_x = 0;  // STBL_PF_ADAPT: pieces this layer waits for
+    double pa_x = 0, pa_xp = 0;  // STBL_PF_ADAPT: pieces this layer waits for (demand, the rest of prefetches)
     if (m->pf_adapt) {
         pa_x = (double)ps.size();
         for (auto &jb : pending)
-            if (jb) pa_x += (double)(jb->ps.size() - std::min<size_t>(jb->ps.size(), (size_t)jb->done.load()));
+            if (jb) pa_xp += (double)(jb->ps.size() - std::min<size_t>(jb->ps.size(), (size_t)jb->done.load()));
     }
     if (m->pf_defer) {  // the GPU is idle once the work queued so far is done, until the reads are in
         CK(cudaEventRecord(m->idle_ev, m->st));
@@ -2974,8 +2994,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
     trace_ev(m, 'X', il, 0);
-    if (m->pf_adapt && pa_x > 0)
-        pa_fit(m, pa_x, pa_ahead, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count());
+    if (m->pf_adapt && pa_x + pa_xp > 0)
+        pa_fit(m, pa_x, pa_xp, pa_ahead, n > 1,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count());
     if (m->spec_stats && m->spec_pf > 0 && !m->spec && m->ur) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
         m->sp_gate[n > 1][gate]++, m->sp_gstall[n > 1][gate] += ms > 0.05, m->sp_gms[n > 1][gate] += ms;
@@ -4939,6 +4960,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *v = getenv("STBL_PF2_BG"); v && v[0]) m->pf2_bg = atoi(v);
     if (const char *v = getenv("STBL_PF_PROMOTE"); v && v[0]) m->pf_dem = atoi(v);
     if (const char *v = getenv("STBL_PF_ADAPT"); v && v[0]) m->pf_adapt = atoi(v);
+    if (const char *v = getenv("STBL_PA_CAL"); v && v[0]) m->pa_cal = atoi(v);
     if (const char *v = getenv("STBL_PF_OFF"); v && v[0]) {  // c:b[:p],...
         for (const char *q = v; *q;) {
             int c = -1, b = -1, pp = -1, k = 0;
@@ -5454,16 +5476,17 @@ void stbl_close(stbl_model *m) {
     if (m && m->pf_adapt) {
         fprintf(stderr, "stbl: pf value: beta %.4f ms per demand piece, gamma %.4f ms per white piece in flight at routing, bandwidth %.4f ms "
                 "per white piece, over %llu read waits\n", m->pa_beta, m->pa_gamma, m->pa_bw, (unsigned long long)m->pa_waits);
+        for (int f = 0; f < 3; f++) fprintf(stderr, "stbl: pf fit %d: beta %.4f gamma %.4f\n", f, m->pa_fb[f][0], m->pa_fb[f][1]);
         static const char *src[3] = {"router", "stall", "router+2"}, *band[6] = {"0", "1", "2", "3", "4-5", "6+"};
         for (int k = 0; k < stbl_model::kPaB; k++) {
             const uint64_t *c = m->pa_cnt[k];
             if (!c[0] && !c[9]) continue;
             fprintf(stderr, "stbl: pf bucket %s rank %s %s: issued %llu, on time %llu, late %llu, taken %llu, unrouted read %llu, useful pieces %llu, "
-                    "white pieces %llu, white in flight at routing %llu, polluting misses %llu, held back %llu; value now %.4f ms per guess%s\n",
+                    "white pieces %llu, white in flight at routing %llu, polluting misses %llu, held back %llu, useful in flight %llu; value now %.4f ms per guess%s\n",
                     src[k / 12], band[k / 2 % 6], k % 2 ? "several" : "one", (unsigned long long)c[0], (unsigned long long)c[1],
                     (unsigned long long)c[2], (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5],
                     (unsigned long long)c[6], (unsigned long long)c[7], (unsigned long long)c[8], (unsigned long long)c[9],
-                    pa_value(m, k), m->pa_off[k] ? " (off)" : "");
+                    (unsigned long long)m->pa_fly[k], pa_value(m, k), m->pa_off[k] ? " (off)" : "");
         }
     }
     if (m && (m->pf_abandon || m->pf_refine))
