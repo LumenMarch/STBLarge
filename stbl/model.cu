@@ -431,7 +431,7 @@ struct stbl_model {
     int ev_tail = 0;
     int64_t ev_pos0 = 0, ev_off = 0;
     double ev_half = 128;
-    // STBL_EVICT_LONG=G[,TAIL[,HALF]] (default 0: off): once G positions have followed the last layer-wise prefill (or the
+    // STBL_EVICT_LONG=G[,TAIL[,HALF]] (default 1024; 0: off): once G positions have followed the last layer-wise prefill (or the
     // sequence's start), the eviction takes the lowest decayed use count among TAIL (default 4096) least recently used with
     // half-life HALF (default 256) positions instead (long outputs: the cache is full and most misses are experts it evicted);
     // the counts are first decayed to the switch with the old half-life. A prefill, stbl_reset or stbl_state_load switches
@@ -4256,9 +4256,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->ev_tail = evt && evt[0] ? atoi(evt) : 1024;
     if (evh && evh[0]) m->ev_half = atof(evh);
     m->ev_tail0 = m->ev_tail, m->ev_half0 = m->ev_half;
-    if (const char *v = getenv("STBL_EVICT_LONG"); v && v[0] && m->ev_tail > 0) {
-        double g = 0, t = 4096, h = 256;
-        const int k = sscanf(v, "%lf,%lf,%lf", &g, &t, &h);
+    if (m->ev_tail > 0) {
+        const char *v = getenv("STBL_EVICT_LONG");
+        double g = 1024, t = 4096, h = 256;
+        const int k = v && v[0] ? sscanf(v, "%lf,%lf,%lf", &g, &t, &h) : 1;
         m->ev_long = k >= 1 ? (int)g : 0, m->ev_long_tail = (int)t, m->ev_long_half = h;
         if (m->ev_long > 0)
             fprintf(stderr, "stbl: evict long: after %d positions, tail %d, half-life %g\n", m->ev_long, m->ev_long_tail, m->ev_long_half);
