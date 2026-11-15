@@ -1557,6 +1557,24 @@ __global__ void k_sqrt_softplus(float *s, int n) {
 }
 
 // k_sqrt_softplus of s into h (pinned host memory the host reads after the stream's event: no copy node).
+__global__ void k_rows_eq(int *eq, const float *a, const float *b, int dim) {
+    const unsigned *x = (const unsigned *)a + (size_t)blockIdx.x * dim, *y = (const unsigned *)b + (size_t)blockIdx.x * dim;
+    int d = 0;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) d |= x[i] != y[i];
+    d = __syncthreads_or(d);
+    if (!threadIdx.x) eq[blockIdx.x] = !d;
+}
+
+struct RowsMap {
+    int d[64], s[64];
+};
+
+__global__ void k_rows_copy(float *dst, const float *src, RowsMap mp, int dim) {
+    const float *s = src + (size_t)mp.s[blockIdx.y] * dim;
+    float *d = dst + (size_t)mp.d[blockIdx.y] * dim;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < dim; i += gridDim.x * blockDim.x) d[i] = s[i];
+}
+
 __global__ void k_sqrt_softplus_to(float *h, const float *s, int n) {
     pdl_wait();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2708,6 +2726,15 @@ void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int 
     launch(k_win_write, dim3(GRID(d, 256), n), 256, 0, st, win, w, kvs, undo, pos_dev, pos0, d);
 }
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st) { launch(k_sqrt_softplus, GRID(n, 256), 256, 0, st, s, n); }
+void stbl_rows_eq(int *eq, const float *a, const float *b, int rows, int dim, cudaStream_t st) {
+    if (rows > 0) k_rows_eq<<<rows, 256, 0, st>>>(eq, a, b, dim);
+}
+void stbl_rows_copy(float *dst, const float *src, const int *d, const int *s, int n, int dim, cudaStream_t st) {
+    if (n <= 0) return;
+    RowsMap mp;
+    for (int c = 0; c < n; c++) mp.d[c] = d[c], mp.s[c] = s[c];
+    k_rows_copy<<<dim3(4, n), 256, 0, st>>>(dst, src, mp, dim);
+}
 void stbl_sqrt_softplus_to(float *h, const float *s, int n, cudaStream_t st) {
     launch(k_sqrt_softplus_to, GRID(n, 256), 256, 0, st, h, s, n);
 }

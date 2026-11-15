@@ -83,6 +83,10 @@ void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int 
                     cudaStream_t st);
 void stbl_sqrt_softplus(float *s, int n, cudaStream_t st);
 // sqrt_softplus of s written to h (host-mapped pinned memory, read by the host after an event behind the launch)
+// STBL_WAVE: eq[r] (device-visible) = rows r of a and b ([rows][dim]) bitwise equal; dst row d[c] = src row s[c] for
+// c < n <= 64 (dim floats each).
+void stbl_rows_eq(int *eq, const float *a, const float *b, int rows, int dim, cudaStream_t st);
+void stbl_rows_copy(float *dst, const float *src, const int *d, const int *s, int n, int dim, cudaStream_t st);
 void stbl_sqrt_softplus_to(float *h, const float *s, int n, cudaStream_t st);
 void stbl_swiglu(float *out, const float *g, const float *u, float weight, float limit, int n, cudaStream_t st);
 // count <= kMxBatch consecutive n-long segments, segment j scaled by weights[j].

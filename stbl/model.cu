@@ -510,6 +510,15 @@ struct stbl_model {
     int spec_rule = 1, spec_topk = 6;  // STBL_SPEC_RULE, STBL_SPEC_TOPK
     cudaStream_t sp_st = nullptr;
     cudaEvent_t sp_ready = nullptr;
+    // STBL_WAVE (default 0): the next layer's cached experts for the stall's exact positions (wave_launch); wave_st: launches,
+    // pairs computed, pairs used, row differed, position 0 blocked, weight differed, experts skipped, experts computed
+    int wave = 0, wave_layer = -1, wave_rows = 0;
+    std::vector<std::tuple<int, int, float>> wave_cols;  // pair p (output wave_eo + p * dim): position, expert, weight
+    std::vector<uint64_t> wave_pin;                      // keys take_slot skips (pf_mu)
+    float *wave_x = nullptr, *wave_xq = nullptr, *wave_g = nullptr, *wave_u = nullptr, *wave_mid = nullptr, *wave_eo = nullptr;
+    int *wave_eq = nullptr;  // pinned
+    cudaEvent_t wave_ev = nullptr;
+    uint64_t wave_st[8] = {};
     uint64_t sp_pf[3] = {};  // guesses on time, late, issued reads
     int spec_min = 1;        // STBL_SPEC_MIN
     float spec_wait = 0.f;   // STBL_SPEC_WAIT
@@ -1300,6 +1309,7 @@ int take_slot(stbl_model *m) {
     const auto t0 = std::chrono::steady_clock::now();
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
+        if (!m->wave_pin.empty() && std::find(m->wave_pin.begin(), m->wave_pin.end(), *it) != m->wave_pin.end()) continue;
         if (m->ev_long_on) {  // STBL_EVICT_LONG: the job lookup only for a slot whose count would win
             const double f = m->ev_freq[(size_t)(*it >> 32) * m->c.experts + (uint32_t)*it];
             if (best != ec.lru.end() && f >= best_f) {
@@ -1890,6 +1900,105 @@ void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
 std::vector<int> spec_rank(const stbl_model *m, int t, int n);
 
 // The back half: routing on the host, the routed experts (reading the missing ones), the sum into out.
+// STBL_WAVE: in layer il's stall once the guess is in. The positions before the first one with a missing expert have their
+// exact stream, so (checked in moe(il + 1): wave_eq) their exact layer il + 1 FFN input; layer il + 1's cached experts the
+// guess routes them to are computed now on sp_st into wave_eo, each column as moe() would (input row, routing weight). Their
+// cache slots stay pinned (take_slot skips them) until moe(il + 1) has waited for wave_ev.
+void wave_unpin(stbl_model *m) {
+    std::lock_guard<std::mutex> lk(m->pf_mu);
+    m->wave_pin.clear();
+}
+
+void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int>> &order, const std::vector<int> &routed_all,
+                 const std::vector<char> &missing) {
+    const Cfg &c = m->c;
+    const int E = c.experts, K = c.topk, t = il + 1;
+    Layer &l = m->L[t];
+    if (m->wave_layer >= 0) CK(cudaEventSynchronize(m->wave_ev));
+    m->wave_layer = -1, m->wave_cols.clear();
+    wave_unpin(m);
+    int P = 0;
+    for (; P < n; P++) {
+        bool blk = false;
+        for (int e : order[P]) blk = blk || missing[std::find(routed_all.begin(), routed_all.end(), e) - routed_all.begin()];
+        if (blk) break;
+    }
+    if (!P) {
+        m->wave_st[4]++;
+        return;
+    }
+    std::vector<int> es;
+    std::vector<std::vector<std::pair<int, float>>> by(E);
+    std::vector<const uint8_t *> ptr(E, nullptr);
+    {
+        std::lock_guard<std::mutex> lk(m->pf_mu);
+        for (int j = 0; j < P; j++) {
+            const float *s = m->sp_rh + (size_t)j * E;
+            const std::vector<int> o = top_k(s, l.bias_h, E, K);
+            float sum = 0.f;
+            for (int e : o) sum += s[e];
+            for (int e : o) {
+                const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
+                auto it = m->ec.where.find(key);
+                if (it == m->ec.where.end()) continue;
+                if (auto jb = m->pf_jobs.find(key); jb != m->pf_jobs.end() && jb->second->state.load() < 2) continue;
+                float wt = s[e];
+                wt /= sum + 1e-20f;
+                wt *= c.route_scale;
+                if (by[e].empty()) {
+                    es.push_back(e), m->wave_pin.push_back(key);
+                    ptr[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
+                }
+                by[e].emplace_back(j, wt);
+            }
+        }
+    }
+    if (es.empty()) return;
+    const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
+    const bool fq = (m->fuse & 2) && c.inter % 32 == 0;
+    cudaStream_t main = m->st;
+    m->st = m->sp_st;
+    CK(cudaMemcpyAsync(m->wave_x, m->sp_xn, (size_t)P * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+    stbl_act_quant_fp8_to(m->wave_xq, m->sp_xn, P * c.dim, m->st);
+    int q = 0;
+    for (size_t u0 = 0; u0 < es.size(); u0 += kMxBatch / 2) {
+        const int ne = (int)std::min<size_t>(kMxBatch / 2, es.size() - u0), q0 = q;
+        std::vector<const void *> w(2 * ne), wd(ne);
+        std::vector<int> nc(2 * ne);
+        std::vector<const float *> x(2 * ne * 8), xd(ne * 8);
+        std::vector<float *> y(2 * ne * 8), yd(ne * 8);
+        std::vector<float> ws;
+        for (int g = 0; g < ne; g++) {
+            const int e = es[u0 + g];
+            w[g] = ptr[e], w[ne + g] = ptr[e] + up, wd[g] = ptr[e] + down;
+            int col = 0;
+            for (auto [j, wt] : by[e]) {
+                ws.push_back(wt);
+                x[g * 8 + col] = x[(ne + g) * 8 + col] = m->wave_xq + (size_t)j * c.dim;
+                y[g * 8 + col] = m->wave_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->wave_u + (size_t)q * c.inter;
+                xd[g * 8 + col] = m->wave_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->wave_eo + (size_t)q * c.dim;
+                m->wave_cols.emplace_back(j, e, wt);
+                col++, q++;
+            }
+            nc[g] = nc[ne + g] = col;
+        }
+        expert_gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
+        for (int a = q0; a < q; a += kMxBatch) {
+            const int cnt = std::min<int>(kMxBatch, q - a);
+            float *mid = m->wave_mid + (size_t)a * c.inter;
+            const float *g = m->wave_g + (size_t)a * c.inter, *u = m->wave_u + (size_t)a * c.inter;
+            if (fq) stbl_swiglu_q_batch(nullptr, mid, g, u, ws.data() + (a - q0), cnt, c.swiglu_limit, c.inter, m->st);
+            else stbl_swiglu_batch(mid, g, u, ws.data() + (a - q0), cnt, c.swiglu_limit, c.inter, m->st);
+        }
+        if (!fq) stbl_act_quant_fp8(m->wave_mid + (size_t)q0 * c.inter, (q - q0) * c.inter, m->st);
+        expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
+    }
+    CK(cudaEventRecord(m->wave_ev, m->st));
+    m->st = main;
+    m->wave_layer = t, m->wave_rows = P;
+    m->wave_st[0]++, m->wave_st[1] += q, m->wave_st[7] += es.size();
+}
+
 void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
@@ -1900,6 +2009,15 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const size_t RS = (size_t)kMaxPos * E;
     CK(cudaEventSynchronize(m->route_ev[il & 1]));
     if (m->etrace) fprintf(stderr, "early: routed %d\n", il);
+    const bool wv = m->wave_layer == il;  // STBL_WAVE: compare the stall's rows with this layer's input while the host routes
+    if (wv) {
+        stbl_rows_eq(m->wave_eq, m->wave_x, x, m->wave_rows, c.dim, m->sp_st);
+        CK(cudaEventRecord(m->wave_ev, m->sp_st));
+    } else if (m->wave_layer >= 0) {
+        CK(cudaEventSynchronize(m->wave_ev));
+        m->wave_layer = -1;
+        wave_unpin(m);
+    }
     if (m->nur_n) {  // the experts the layers before routed are no longer read (STBL_NURSERY)
         m->nur_tick++;
         m->nur_free.insert(m->nur_free.end(), m->nur_hold.begin(), m->nur_hold.end());
@@ -2130,6 +2248,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     // grouping does not change the sums (each column is computed as a one-position call would)
     // phase 1: gate + up, SwiGLU and its quantization; 2: down. qb (STBL_EXPERT_EARLY): expert u's pairs at qb[u] (fixed, so that
     // its SwiGLU outputs wait for its down launch untouched), else from 0 in each launch
+    std::vector<char> wskip((size_t)n * K, 0), wdone(U, 0);  // STBL_WAVE: pairs taken from the stall; experts with none left
     auto run_set = [&](const std::vector<int> &us, int phase = 3, const std::vector<int> *qb = nullptr) {
         for (size_t u0 = 0; u0 < us.size(); u0 += kMxBatch / 2) {
             const int ne = (int)std::min<size_t>(kMxBatch / 2, us.size() - u0);
@@ -2149,7 +2268,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 int col = 0;
                 for (int j = 0; j < n; j++)
                     for (int i = 0; i < K; i++) {
-                        if (order[j][i] != routed_all[u]) continue;
+                        if (order[j][i] != routed_all[u] || wskip[(size_t)j * K + i]) continue;
                         float wt = sc[(size_t)j * E + order[j][i]];
                         wt /= sum[j] + 1e-20f;
                         wt *= c.route_scale;
@@ -2207,7 +2326,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         }
         std::vector<int> us;
         for (int u = 0; u < U; u++)
-            if ((bool)missing[u] == want) us.push_back(u);
+            if ((bool)missing[u] == want && !wdone[u]) us.push_back(u);
         run_set(us);
     };
     std::unique_ptr<std::atomic<int>[]> eleft(xe ? new std::atomic<int>[2 * U] : nullptr);  // pieces, gate / up pieces not landed
@@ -2251,6 +2370,42 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
         }
     };
+    if (wv) {  // STBL_WAVE: the pairs whose input row and routing weight match take the stall's outputs
+        CK(cudaEventSynchronize(m->wave_ev));
+        m->wave_layer = -1;
+        wave_unpin(m);
+        std::vector<int> d, s;
+        for (size_t p = 0; p < m->wave_cols.size(); p++) {
+            const auto [j, e, wt] = m->wave_cols[p];
+            const int i = (int)(std::find(order[j].begin(), order[j].end(), e) - order[j].begin());
+            const int u = (int)(std::find(routed_all.begin(), routed_all.end(), e) - routed_all.begin());
+            if (i == K || missing[u]) continue;
+            float w = sc[(size_t)j * E + e];
+            w /= sum[j] + 1e-20f;
+            w *= c.route_scale;
+            if (!m->wave_eq[j]) {
+                m->wave_st[3]++;
+                continue;
+            }
+            if (w != wt) {
+                m->wave_st[5]++;
+                continue;
+            }
+            wskip[(size_t)j * K + i] = 1, d.push_back(j * K + i), s.push_back((int)p);
+        }
+        m->wave_st[2] += d.size();
+        for (int u = 0; u < U; u++) {
+            if (missing[u]) continue;
+            bool all = true;
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < K; i++) all = all && (order[j][i] != routed_all[u] || wskip[(size_t)j * K + i]);
+            wdone[u] = all, m->wave_st[6] += all;
+        }
+        if (!d.empty()) {
+            CK(cudaStreamWaitEvent(m->st, m->wave_ev));
+            stbl_rows_copy(m->moe_eo, m->wave_eo, d.data(), s.data(), (int)d.size(), c.dim, m->st);
+        }
+    }
     mark(m, T_EXPERT);
     run_experts(false);
     if (m->spec && il + 1 < c.layers) {
@@ -2378,6 +2533,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     auto on_time = [&] {  // the guess's scores are in: its prefetches
         if (sp_done || cudaEventQuery(m->sp_t1) != cudaSuccess) return false;
         m->sp_pf[0]++, spec_issue(), trace_ev(m, 'G', il, 1);
+        if (m->wave) wave_launch(m, il, n, order, routed_all, missing);
         if (m->spec_stats) m->sp_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - q0).count();
         if (m->spec_wait_auto) m->spec_wait = std::max(0.5f, m->spec_wait - 0.025f);  // on time: a little lower
         return true;
@@ -4203,6 +4359,14 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CU(cuMemAlloc(&m->flag, 4));
     CU(cuMemsetD32(m->flag, 0, 1));
     if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
+    if (const char *wv = getenv("STBL_WAVE"); wv && wv[0] && atoi(wv)) {  // kMaxPos * topk pairs
+        const size_t P = (size_t)kMaxPos * c.topk;
+        m->wave = 1;
+        m->wave_x = dalloc((size_t)kMaxPos * c.dim), m->wave_xq = dalloc((size_t)kMaxPos * c.dim), m->wave_eo = dalloc(P * c.dim);
+        m->wave_g = dalloc(P * c.inter), m->wave_u = dalloc(P * c.inter), m->wave_mid = dalloc(P * c.inter);
+        CK(cudaMallocHost(&m->wave_eq, kMaxPos * sizeof(int)));
+        CK(cudaEventCreateWithFlags(&m->wave_ev, cudaEventDisableTiming));
+    }
     if (const char *gr = getenv("STBL_GRAPH"); gr && gr[0]) m->graphs = atoi(gr) != 0;
     if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) m->attn_batch = atoi(ab) != 0;
     if (const char *fz = getenv("STBL_FUSE"); fz && fz[0]) m->fuse = atoi(fz) & 3;
@@ -4697,6 +4861,12 @@ void stbl_close(stbl_model *m) {
                 (unsigned long long)m->sp_pf[0], (unsigned long long)m->sp_pf[1], (unsigned long long)m->sp_pf[2],
                 (unsigned long long)m->sp_use[0], (unsigned long long)m->sp_use[1], (unsigned long long)m->sp_use[2],
                 (unsigned long long)m->sp_use[3], (unsigned long long)m->sp_use[4]);
+    if (m && m->wave)
+        fprintf(stderr, "stbl: wave: launches %llu, experts computed %llu, pairs computed %llu, used %llu, row differed %llu, "
+                "weight differed %llu, experts skipped %llu, position 0 blocked %llu\n",
+                (unsigned long long)m->wave_st[0], (unsigned long long)m->wave_st[7], (unsigned long long)m->wave_st[1],
+                (unsigned long long)m->wave_st[2], (unsigned long long)m->wave_st[3], (unsigned long long)m->wave_st[5],
+                (unsigned long long)m->wave_st[6], (unsigned long long)m->wave_st[4]);
     if (m && m->spec_pf && m->spec_stats) {
         static const char *const gn[5] = {"last layer", "nothing to read", "under STBL_SPEC_MIN", "under STBL_SPEC_WAIT", "guessed"};
         for (int k = 0; k < 2; k++)
