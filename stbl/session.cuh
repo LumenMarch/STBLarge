@@ -166,7 +166,9 @@ int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap) {
 
 int stbl_state_load(stbl_model *m, const void *src, size_t len) {
     try {
+        ev_long_set(m, false);  // STBL_EVICT_LONG: the count of positions restarts at the loaded state
         state_load(m, src, len);
+        m->ev_long_from = m->pos;
         return 0;
     } catch (const std::exception &e) {
         m->err = e.what();

@@ -431,6 +431,16 @@ struct stbl_model {
     int ev_tail = 0;
     int64_t ev_pos0 = 0, ev_off = 0;
     double ev_half = 128;
+    // STBL_EVICT_LONG=G[,TAIL[,HALF]] (default 0: off): once G positions have followed the last layer-wise prefill (or the
+    // sequence's start), the eviction takes the lowest decayed use count among TAIL (default 4096) least recently used with
+    // half-life HALF (default 256) positions instead (long outputs: the cache is full and most misses are experts it evicted);
+    // the counts are first decayed to the switch with the old half-life. A prefill, stbl_reset or stbl_state_load switches
+    // back the same way. In that mode the tail scan looks a slot's prefetch job up only when its count would win.
+    int ev_long = 0, ev_long_tail = 4096, ev_tail0 = 0;
+    double ev_long_half = 256, ev_half0 = 128;
+    int64_t ev_long_from = 0;
+    bool ev_long_on = false;
+    uint64_t ev_long_switches = 0;
     double ev_scan_ms = 0;               // take_slot: host time in the tail scan, scans, slots looked at
     uint64_t ev_scans = 0, ev_seen = 0;
     std::vector<double> ev_freq;
@@ -666,6 +676,19 @@ struct stbl_model {
 
 // The eviction decay clock (see ev_off).
 inline int64_t ev_clock(const stbl_model *m) { return m->pos + m->ev_off; }
+
+// STBL_EVICT_LONG: switches the eviction parameters (on: the long-output ones), the counts first decayed to the current clock
+// with the half-life in force, so that the uses before and after the switch stay comparable.
+void ev_long_set(stbl_model *m, bool on) {
+    if (m->ev_long <= 0 || m->ev_long_on == on) return;
+    const double f = exp(-(ev_clock(m) - m->ev_pos0) / m->ev_half);
+    for (double &v : m->ev_freq) v *= f;
+    m->ev_pos0 = ev_clock(m);
+    m->ev_long_on = on;
+    m->ev_tail = on ? m->ev_long_tail : m->ev_tail0;
+    m->ev_half = on ? m->ev_long_half : m->ev_half0;
+    m->ev_long_switches += on;
+}
 
 namespace {
 
@@ -1277,6 +1300,18 @@ int take_slot(stbl_model *m) {
     const auto t0 = std::chrono::steady_clock::now();
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
+        if (m->ev_long_on) {  // STBL_EVICT_LONG: the job lookup only for a slot whose count would win
+            const double f = m->ev_freq[(size_t)(*it >> 32) * m->c.experts + (uint32_t)*it];
+            if (best != ec.lru.end() && f >= best_f) {
+                if (++seen >= m->ev_tail) break;
+                continue;
+            }
+            auto job = m->pf_jobs.find(*it);
+            if (job != m->pf_jobs.end() && job->second->state.load() < 2) continue;
+            best = it, best_f = f;
+            if (++seen >= m->ev_tail || f == 0.0) break;
+            continue;
+        }
         auto job = m->pf_jobs.find(*it);
         if (job != m->pf_jobs.end() && job->second->state.load() < 2) continue;
         const double f = m->ev_tail > 0 ? m->ev_freq[(size_t)(*it >> 32) * m->c.experts + (uint32_t)*it] : 0.0;
@@ -2051,6 +2086,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
         else if (auto nt = m->nur_where.find((uint64_t)il << 32 | (uint32_t)e); nt != m->nur_where.end()) m->nur[nt->second].tick = m->nur_tick;
     }
+    if (m->ev_long > 0 && !m->ev_long_on && m->pos - m->ev_long_from >= m->ev_long) ev_long_set(m, true);
     if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((clock - ev_pos0) / ev_half)
         if ((ev_clock(m) - m->ev_pos0) / m->ev_half > 600) {
             const double f = exp(-(ev_clock(m) - m->ev_pos0) / m->ev_half);
@@ -4219,6 +4255,14 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *evt = getenv("STBL_EVICT_TAIL"), *evh = getenv("STBL_EVICT_HALF");
     m->ev_tail = evt && evt[0] ? atoi(evt) : 1024;
     if (evh && evh[0]) m->ev_half = atof(evh);
+    m->ev_tail0 = m->ev_tail, m->ev_half0 = m->ev_half;
+    if (const char *v = getenv("STBL_EVICT_LONG"); v && v[0] && m->ev_tail > 0) {
+        double g = 0, t = 4096, h = 256;
+        const int k = sscanf(v, "%lf,%lf,%lf", &g, &t, &h);
+        m->ev_long = k >= 1 ? (int)g : 0, m->ev_long_tail = (int)t, m->ev_long_half = h;
+        if (m->ev_long > 0)
+            fprintf(stderr, "stbl: evict long: after %d positions, tail %d, half-life %g\n", m->ev_long, m->ev_long_tail, m->ev_long_half);
+    }
     if (const char *hs = getenv("STBL_HEAT_SOFT"); hs && hs[0]) {
         m->ev_soft = atof(hs);
         if (const char *k2 = strchr(hs, ',')) m->ev_soft_k = std::max(c.topk, std::min(atoi(k2 + 1), c.experts));
@@ -4437,7 +4481,10 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     try {
-        return prefill(m, tokens, n, logits);
+        ev_long_set(m, false);
+        const int r = prefill(m, tokens, n, logits);
+        m->ev_long_from = m->pos;
+        return r;
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
@@ -4464,8 +4511,10 @@ int stbl_rollback(stbl_model *m, int keep) {
 }
 
 void stbl_reset(stbl_model *m) {
+    ev_long_set(m, false);
     m->ev_off += m->pos;  // the eviction clock carries on
     m->pos = 0;
+    m->ev_long_from = 0;
     m->history.clear();
     m->batch_n = 0;
     m->ds_pos = 0;
@@ -4665,6 +4714,7 @@ void stbl_close(stbl_model *m) {
                     (unsigned long long)m->sp_check[0]);
         if (m->spec_log) fclose(m->spec_log);
     }
+    if (m && m->ev_long > 0) fprintf(stderr, "stbl: evict long: switched on %llu times\n", (unsigned long long)m->ev_long_switches);
     if (m && m->ev_scans)
         fprintf(stderr, "stbl: evict scans %llu, %.1f ms in all (%.2f us each), %.0f slots looked at each\n",
                 (unsigned long long)m->ev_scans, m->ev_scan_ms, 1e3 * m->ev_scan_ms / m->ev_scans, (double)m->ev_seen / m->ev_scans);
