@@ -626,12 +626,14 @@ struct stbl_model {
     double pa_dec[kPaB][5] = {};     // decayed: issued, useful pieces, white pieces, white in flight, polluting misses
     uint32_t pa_tick[kPaB] = {};
     bool pa_off[kPaB] = {};          // STBL_PF_OFF
-    // STBL_PA_CAL (with STBL_PF_ADAPT): fit f (+0 / 1 / 2) of the read wait gives beta / gamma: 0 y ~ [1 x z]; 1 [1 s x z] (s:
-    // several positions); 2 [1 s xd xp z] (x split into demand pieces and the rest of the prefetches being read; beta from xd).
-    // +4: a useful guess's pieces still in flight at its routing count half. All three fits run and print at close.
+    // STBL_PA_CAL (with STBL_PF_ADAPT): fit f (+0 / 1 / 2 / 3) of the read wait gives beta / gamma: 0 y ~ [1 x z]; 1 [1 s x z] (s:
+    // several positions); 2 [1 s xd xp z] (x split into demand pieces and the rest of the prefetches being read; beta from xd);
+    // 3 [1 x z3], z3 = max(0, z - 3) (the drive serves about 3 pieces ahead of a demand read for free), and each guess's white
+    // pieces in flight count by the routing's share above 3. +4: a useful guess's pieces still in flight at its routing count
+    // half; +8: not at all (only landed pieces are useful). All four fits run and print at close.
     int pa_cal = 0;
-    double pa_g[3][6][7] = {};       // the fits' decayed normal equations [features | y]
-    double pa_fb[3][2] = {{0.15, 0.12}, {0.15, 0.12}, {0.15, 0.12}};  // the fits' beta, gamma
+    double pa_g[4][6][7] = {};       // the fits' decayed normal equations [features | y]
+    double pa_fb[4][2] = {{0.15, 0.12}, {0.15, 0.12}, {0.15, 0.12}, {0.15, 0.12}};  // the fits' beta, gamma
     uint64_t pa_fly[kPaB] = {};      // per bucket: useful pieces still in flight at the routing
     double pa_beta = 0.15, pa_gamma = 0.12, pa_bw = 0.03;  // ms: per demand piece, per white piece ahead, per white piece's bandwidth
     uint64_t pa_waits = 0;
@@ -1870,10 +1872,11 @@ double pa_value(const stbl_model *m, int k, bool total = false) {
 // decayed least squares of y ~ a + beta x + gamma z (STBL_PA_CAL: the fit), kept to sane ranges until 200 waits are in.
 void pa_fit(stbl_model *m, double xd, double xp, double z, bool sev, double y) {
     constexpr double d = 0.998;
-    const double r[3][5] = {{1, xd + xp, z}, {1, (double)sev, xd + xp, z}, {1, (double)sev, xd, xp, z}};
-    const int K[3] = {3, 4, 5}, bi[3] = {1, 2, 2}, gi[3] = {2, 3, 4};
+    const double r[4][5] = {{1, xd + xp, z}, {1, (double)sev, xd + xp, z}, {1, (double)sev, xd, xp, z},
+                            {1, xd + xp, std::max(0.0, z - 3)}};
+    const int K[4] = {3, 4, 5, 3}, bi[4] = {1, 2, 2, 1}, gi[4] = {2, 3, 4, 2};
     ++m->pa_waits;
-    for (int f = 0; f < 3; f++) {
+    for (int f = 0; f < 4; f++) {
         double(*g)[7] = m->pa_g[f];
         const int k = K[f];
         for (int i = 0; i < k; i++) {
@@ -1902,7 +1905,7 @@ void pa_fit(stbl_model *m, double xd, double xp, double z, bool sev, double y) {
         if (ok) m->pa_fb[f][0] = a[bi[f]][k] / a[bi[f]][bi[f]], m->pa_fb[f][1] = a[gi[f]][k] / a[gi[f]][gi[f]];
     }
     if (m->pa_waits < 200) return;
-    const int f = std::min(m->pa_cal & 3, 2);
+    const int f = m->pa_cal & 3;
     m->pa_beta = std::min(1.0, std::max(0.02, m->pa_fb[f][0]));
     m->pa_gamma = std::min(2 * m->pa_beta, std::max(0.0, m->pa_fb[f][1]));
 }
@@ -2532,6 +2535,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             m->sp_use[routed(jb.e) ? (st == 2 ? 0 : 1) : (st == 0 ? 3 : 2)]++;
         }
     int pa_ahead = 0;  // STBL_PF_ADAPT: white pieces in flight at this routing
+    std::vector<std::pair<int, int>> pa_ahead_bk;  // STBL_PA_CAL fit 3: per guess, its bucket and white pieces in flight
     if (m->prefetch > 0) {  // this layer's unrouted guesses: cancel the ones not started; forget landed older ones
         std::unique_lock<std::mutex> plk(m->pf_mu, std::defer_lock);
         if (m->pf_abandon) {
@@ -2554,8 +2558,12 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 pa_ahead += ahead;
                 const int ufly = r && st == 1 ? fly : 0;  // useful pieces still in flight
                 m->pa_fly[jb.bk] += ufly;
-                pa_note(m, jb.bk, 1, use - (m->pa_cal & 4 ? 0.5 * ufly : 0), white, ahead, 0);
+                pa_note(m, jb.bk, 1, use - (m->pa_cal & 8 ? ufly : m->pa_cal & 4 ? 0.5 * ufly : 0), white,
+                        (m->pa_cal & 3) == 3 ? 0 : ahead, 0);
+                if ((m->pa_cal & 3) == 3 && ahead) pa_ahead_bk.emplace_back(jb.bk, ahead);
             }
+        if (pa_ahead > 3)  // STBL_PA_CAL fit 3: the white pieces in flight above 3, shared out over the guesses
+            for (auto [bk, a] : pa_ahead_bk) m->pa_dec[bk][3] += a * (pa_ahead - 3.0) / pa_ahead;
         // STBL_PF_REFINE: the next layer's prefetches issued a layer earlier (STBL_PREFETCH2) that its guess made now
         // leaves out are dropped like a routed layer's unrouted ones
         std::vector<int> keep;
@@ -5476,7 +5484,7 @@ void stbl_close(stbl_model *m) {
     if (m && m->pf_adapt) {
         fprintf(stderr, "stbl: pf value: beta %.4f ms per demand piece, gamma %.4f ms per white piece in flight at routing, bandwidth %.4f ms "
                 "per white piece, over %llu read waits\n", m->pa_beta, m->pa_gamma, m->pa_bw, (unsigned long long)m->pa_waits);
-        for (int f = 0; f < 3; f++) fprintf(stderr, "stbl: pf fit %d: beta %.4f gamma %.4f\n", f, m->pa_fb[f][0], m->pa_fb[f][1]);
+        for (int f = 0; f < 4; f++) fprintf(stderr, "stbl: pf fit %d: beta %.4f gamma %.4f\n", f, m->pa_fb[f][0], m->pa_fb[f][1]);
         static const char *src[3] = {"router", "stall", "router+2"}, *band[6] = {"0", "1", "2", "3", "4-5", "6+"};
         for (int k = 0; k < stbl_model::kPaB; k++) {
             const uint64_t *c = m->pa_cnt[k];
