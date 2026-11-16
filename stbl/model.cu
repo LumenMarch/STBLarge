@@ -146,7 +146,7 @@
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
 // (default 8) of them prefetch pieces; demand pieces go first, and prefetch pieces are only
 // started while no demand piece is queued or in flight.
-// STBL_IO_SPIN=1 (default 0: sleeps in io_uring_enter): while a demand piece is reading, that thread polls the completion
+// STBL_IO_SPIN=1 (default; 0: sleeps in io_uring_enter): while a demand piece is reading, that thread polls the completion
 // queue instead of sleeping (a CPU that sleeps through a demand read may sit in a deep idle state, whose wake-up delays
 // the completion); 2: while any piece is reading. STBL_IO_CPU=N pins that thread to CPU N.
 // STBL_ENGRAM_URING=1 (default; 0: 32 reader threads per forward) submits all of a forward's Engram row reads (codes and
@@ -1244,7 +1244,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
     u->with_demand = wd && wd[0] ? atoi(wd) : 8;
     const char *sp = getenv("STBL_IO_SPIN"), *ic = getenv("STBL_IO_CPU");
-    u->spin = sp && sp[0] ? atoi(sp) : 0;
+    u->spin = sp && sp[0] ? atoi(sp) : 1;
     u->cpu = ic && ic[0] ? atoi(ic) : -1;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     ring_setup(*u, 2 * depth);  // two reads per piece
