@@ -146,6 +146,9 @@
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
 // (default 8) of them prefetch pieces; demand pieces go first, and prefetch pieces are only
 // started while no demand piece is queued or in flight.
+// STBL_IO_SPIN=1 (default 0: sleeps in io_uring_enter): while a demand piece is reading, that thread polls the completion
+// queue instead of sleeping (a CPU that sleeps through a demand read may sit in a deep idle state, whose wake-up delays
+// the completion); 2: while any piece is reading. STBL_IO_CPU=N pins that thread to CPU N.
 // STBL_ENGRAM_URING=1 (default; 0: 32 reader threads per forward) submits all of a forward's Engram row reads (codes and
 // scales) in one io_uring batch at its start; each Engram layer waits only for its own rows.
 // STBL_TIMING=1 syncs the stream at every section boundary and adds the wall time to per-section
@@ -169,6 +172,8 @@
 #include <fcntl.h>
 #include <linux/io_uring.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -315,6 +320,8 @@ struct Uring {
     std::condition_variable cv;
     std::deque<UrReq> demand;
     int demand_busy = 0;  // demand pieces reading or copying
+    int spin = 0;         // STBL_IO_SPIN
+    int cpu = -1;         // STBL_IO_CPU
     int pf_busy = 0, pf_max = 0;  // prefetch pieces reading or copying (reader thread only), and the cap
     int bg_busy = 0, bg_max = 2, with_demand = 0;  // background pieces busy and cap; prefetch pieces allowed beside demand
     int depth = 0;           // stages reading at most (STBL_PF_DEFER: the rest hold staged pieces, state 3)
@@ -1079,6 +1086,12 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
 void uring_loop(stbl_model *m) {
     Uring &u = *m->ur;
     int reading = 0;
+    if (u.cpu >= 0) {  // STBL_IO_CPU
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(u.cpu, &cs);
+        pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+    }
     for (;;) {
         bool copying = false;
         for (Uring::Buf &bf : u.b) {
@@ -1164,7 +1177,10 @@ void uring_loop(stbl_model *m) {
             if (u.demand.empty()) u.cv.wait_for(lk, std::chrono::milliseconds(1));
             continue;
         }
-        const unsigned wait = reading && !copying ? 1 : 0;  // pending copies are polled
+        bool spin = u.spin == 2 && reading;  // STBL_IO_SPIN: poll the completion queue instead of sleeping in it
+        for (const Uring::Buf &bf : u.b)
+            if (u.spin == 1 && bf.state == 1 && (bf.rq.left || bf.rq.dem)) spin = true;
+        const unsigned wait = reading && !copying && !spin ? 1 : 0;  // pending copies are polled
         if (syscall(__NR_io_uring_enter, u.fd, queued, wait, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR)
             throw std::runtime_error("io_uring_enter failed");
         unsigned head = *u.cq_head, reaped = 0;
@@ -1197,7 +1213,7 @@ void uring_loop(stbl_model *m) {
             bf.state = 2;
         }
         __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
-        if (!reaped && (copying || !u.staged.empty())) std::this_thread::yield();
+        if (!reaped && (copying || !u.staged.empty() || spin)) std::this_thread::yield();
     }
 }
 
@@ -1227,6 +1243,9 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     u->depth = depth;
     const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
     u->with_demand = wd && wd[0] ? atoi(wd) : 8;
+    const char *sp = getenv("STBL_IO_SPIN"), *ic = getenv("STBL_IO_CPU");
+    u->spin = sp && sp[0] ? atoi(sp) : 0;
+    u->cpu = ic && ic[0] ? atoi(ic) : -1;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     ring_setup(*u, 2 * depth);  // two reads per piece
     const int nb = depth + extra;
