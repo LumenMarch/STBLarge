@@ -544,6 +544,51 @@ __global__ void __launch_bounds__(256) k_pf_index_score(float *score, size_t lds
     score[(size_t)y * lds + t] = bf16r(acc);
 }
 
+// k_pf_index_score for the nq queries of a decode forward in one launch: each thread reads its key once and scores it for every
+// query y whose n[y] keys include it, query after query, each with k_pf_index_score's arithmetic (so the same scores);
+// 128 threads per block for more blocks per SM (one key's registers per thread). STBL_IDX_SHARE.
+__global__ void __launch_bounds__(128) k_pf_index_score_q(float *score, size_t lds, const float *q, const float *k,
+                                                          const float *w, const int *n, int heads, int nq) {
+    constexpr int d = 128;
+    extern __shared__ __align__(16) float qs[];  // [heads][d] of the current query
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    int nk = 0;
+    for (int y = 0; y < nq; y++) nk = max(nk, n[y]);
+    if ((int)blockIdx.x * (int)blockDim.x >= nk) return;
+    float kr[d];
+    if (t < nk) {
+#pragma unroll
+        for (int i = 0; i < d; i += 4) {
+            const float4 v = *(const float4 *)(k + (size_t)t * d + i);
+            kr[i] = v.x, kr[i + 1] = v.y, kr[i + 2] = v.z, kr[i + 3] = v.w;
+        }
+    }
+    for (int y = 0; y < nq; y++) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < heads * d; i += blockDim.x) qs[i] = q[(size_t)y * heads * d + i];
+        __syncthreads();
+        if (t >= n[y]) continue;
+        float acc = 0.f;
+        for (int h = 0; h < heads; h++) {
+            const float *qh = qs + h * d;
+            float a[32];
+#pragma unroll
+            for (int l = 0; l < 32; l++) a[l] = __fmaf_rn(qh[l], kr[l], 0.f);
+#pragma unroll
+            for (int u = 1; u < 4; u++)
+#pragma unroll
+                for (int l = 0; l < 32; l++) a[l] = __fmaf_rn(qh[l + 32 * u], kr[l + 32 * u], a[l]);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                for (int l = 0; l < o; l++) a[l] = __fadd_rn(a[l], a[l + o]);
+            const float s = bf16r(a[0]);
+            acc += bf16r(fmaxf(s, 0.f) * w[(size_t)y * heads + h]);
+        }
+        score[(size_t)y * lds + t] = bf16r(acc);
+    }
+}
+
 // k_index_topk for query blockIdx.x: s + x * lds with nn[x] scores, picks + x * pstride (same code).
 __global__ void k_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *nn, int k, int offset) {
     picks += (size_t)blockIdx.x * pstride, s += (size_t)blockIdx.x * lds;

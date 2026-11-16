@@ -179,6 +179,9 @@ void stbl_pf_engram_gate(float *h, const float *kv, const float *qw, const float
 // stbl_index_score for nq queries (d = 128): query y has n[y] (device) keys, scores at score + y * lds.
 void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                          int heads, int nq, cudaStream_t st);
+// The same scores, each key read once for all nq queries (decode forwards; STBL_IDX_SHARE).
+void stbl_pf_index_score_q(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
+                           int heads, int nq, cudaStream_t st);
 // stbl_index_topk for nq queries.
 void stbl_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
                         cudaStream_t st);

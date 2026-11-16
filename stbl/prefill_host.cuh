@@ -111,6 +111,11 @@ void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *
     if (max_n <= 0) return;
     k_pf_index_score<<<dim3(GRID(max_n, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads);
 }
+void stbl_pf_index_score_q(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
+                           int heads, int nq, cudaStream_t st) {
+    if (max_n <= 0) return;
+    k_pf_index_score_q<<<GRID(max_n, 128), 128, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads, nq);
+}
 // STBL_IDX_TOPK_MB (default 0: off): with rows of more than kTopkMbMin scores possible (lds), the top-k of k_pf_index_topk
 // (and of stbl_pf_cand's blocks) runs as k_pf_topk_seg (each kTopkSeg-score segment's top k in its own block) and
 // k_pf_topk_merge (the top k of those); the same picks. stbl_pf_index_topk_mode sets it (tests, benchmarks).
