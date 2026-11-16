@@ -630,7 +630,8 @@ struct stbl_model {
     // several positions); 2 [1 s xd xp z] (x split into demand pieces and the rest of the prefetches being read; beta from xd);
     // 3 [1 x z3], z3 = max(0, z - 3) (the drive serves about 3 pieces ahead of a demand read for free), and each guess's white
     // pieces in flight count by the routing's share above 3. +4: a useful guess's pieces still in flight at its routing count
-    // half; +8: not at all (only landed pieces are useful). All four fits run and print at close.
+    // half; +8: not at all (only landed pieces are useful); +16: gamma 0 (a white read costs only its bandwidth). All four fits
+    // run and print at close.
     int pa_cal = 0;
     double pa_g[4][6][7] = {};       // the fits' decayed normal equations [features | y]
     double pa_fb[4][2] = {{0.15, 0.12}, {0.15, 0.12}, {0.15, 0.12}, {0.15, 0.12}};  // the fits' beta, gamma
@@ -1907,7 +1908,7 @@ void pa_fit(stbl_model *m, double xd, double xp, double z, bool sev, double y) {
     if (m->pa_waits < 200) return;
     const int f = m->pa_cal & 3;
     m->pa_beta = std::min(1.0, std::max(0.02, m->pa_fb[f][0]));
-    m->pa_gamma = std::min(2 * m->pa_beta, std::max(0.0, m->pa_fb[f][1]));
+    m->pa_gamma = m->pa_cal & 16 ? 0.0 : std::min(2 * m->pa_beta, std::max(0.0, m->pa_fb[f][1]));
 }
 
 // STBL_PF_ADAPT: whether a guess of bucket k is read.
@@ -4969,6 +4970,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *v = getenv("STBL_PF_PROMOTE"); v && v[0]) m->pf_dem = atoi(v);
     if (const char *v = getenv("STBL_PF_ADAPT"); v && v[0]) m->pf_adapt = atoi(v);
     if (const char *v = getenv("STBL_PA_CAL"); v && v[0]) m->pa_cal = atoi(v);
+    if (m->pa_cal & 16) m->pa_gamma = 0;
     if (const char *v = getenv("STBL_PF_OFF"); v && v[0]) {  // c:b[:p],...
         for (const char *q = v; *q;) {
             int c = -1, b = -1, pp = -1, k = 0;
