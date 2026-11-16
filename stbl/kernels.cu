@@ -1981,11 +1981,11 @@ static bool mx_fma() {
     return v;
 }
 
-// STBL_MX_SSM (default 0; 1: on): k_gemv_mxfp4_cv<..., SM = true> where it applies (the same outputs).
+// STBL_MX_SSM (default 1; 0: off): k_gemv_mxfp4_cv<..., SM = true> where it applies (the same outputs).
 static bool mx_ssm() {
     static const bool v = [] {
         const char *e = getenv("STBL_MX_SSM");
-        return e && e[0] && atoi(e) != 0;
+        return !(e && e[0]) || atoi(e) != 0;
     }();
     return v;
 }
