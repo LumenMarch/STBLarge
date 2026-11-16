@@ -156,7 +156,7 @@ STBL_OFFICIAL=/path/to/DeepSeek-V4.1-Flash-1017 python run.py out.pt --prompt "�
 
 - agent 模式（留白 15 GiB），同一批 13 样本：平均 17.79 tok/s（比极速模式 −5.9%）
 - 常驻服务跑 117 轮智能体会话（会话存取与前缀复用）：极速 / agent 模式生成 17.81 / 16.19 tok/s，每轮引擎耗时 p50 10.2 / 11.4 s、p90 21.8 / 23.9 s，117/117 轮与参考逐 token 相同
-- 1M 上下文（`scripts/stress.py` 的 self-1m 模式：用本项目源码、开发记录与提交历史填满 100 万 token，极速模式）：预填充 66.9 tok/s（约 4.15 h），填满后生成 7.2 tok/s，5 道细节检索题全对
+- 1M 上下文（`scripts/stress.py` 的 self-1m 模式：用本项目源码、开发记录与提交历史填满 100 万 token，极速模式）：预填充 66.9 tok/s（约 4.15 h），填满后生成 7.2 tok/s，5 道细节检索题全对（提交 7c65d0a）；提交 d746fda 上同类 100 万 token 输入预填充 110.6 tok/s（约 2.5 h），在 1M 处生成 13.45 tok/s，与刚预填完的参照逐 token 相同
 
 ## 两种运行模式
 
