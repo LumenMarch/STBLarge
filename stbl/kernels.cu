@@ -21,28 +21,6 @@ __device__ __forceinline__ void pdl_wait() {
     cudaTriggerProgrammaticLaunchCompletion();
 }
 
-// One bulk copy (cp.async.bulk, TMA's one-dimensional form) of `bytes` (a multiple of 16; both addresses 16-byte aligned)
-// from global memory into shared memory, completing on the mbarrier bar (STBL_MX_SSM).
-__device__ __forceinline__ uint32_t smem_addr(const void *p) { return (uint32_t)__cvta_generic_to_shared(p); }
-__device__ __forceinline__ void bulk_to_smem(void *dst, const void *src, uint32_t bytes, uint64_t *bar) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_addr(bar)) : "memory");
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_addr(bar)), "r"(bytes) : "memory");
-    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(smem_addr(dst)), "l"(src),
-                 "r"(bytes), "r"(smem_addr(bar))
-                 : "memory");
-}
-// Waits for phase 0 of the mbarrier (the bulk copy above has landed).
-__device__ __forceinline__ void bulk_wait(uint64_t *bar) {
-    uint32_t ok;
-    do {
-        asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], 0;\n selp.u32 %0, 1, 0, p;\n}"
-                     : "=r"(ok)
-                     : "r"(smem_addr(bar))
-                     : "memory");
-    } while (!ok);
-}
-
 // L2 prefetch of the 128-byte line holding p (weights a kernel reads first, before pdl_wait()).
 __device__ __forceinline__ void pdl_prefetch(const void *p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 
@@ -382,10 +360,11 @@ __device__ __forceinline__ void mx_cut(const uint4 &a, const uint4 &b, int o, ui
 // F (STBL_MX_FMA): the tree's first level as p[i] = fma(x[i + 16], w[i + 16], x[i] w[i]), the same additions in the same
 // order: a product of an E2M1 value and an input of at most 22 significant bits (the engine's are FP8-quantized) is exact,
 // so fusing it into its addition rounds as the separate product and addition do.
-// SM (with S, not A8; STBL_MX_SSM): the block's scales (its 8 G R rows x k / 32 bytes, contiguous) come into shared memory by
-// one bulk copy at the start instead of a byte load per lane and block; the same bytes, so the same arithmetic. Needs rows a
-// multiple of 8 G R and the scales 16-byte aligned with 8 G R k / 32 a multiple of 16 (mx_cv checks). Dynamic shared memory:
-// [16: the mbarrier][the scales, rounded up to 16][the input chunks]. (On host NUMA memory, which the GPU's L2 does not keep,
+// SM (with S, not A8; STBL_MX_SSM): the block's scales (its 8 G R rows x k / 32 bytes, contiguous) come into shared memory at
+// the start by 16-byte loads of the whole tile instead of a byte load per lane and block; the same bytes, so the same
+// arithmetic. Needs rows a multiple of 8 G R and the scales 16-byte aligned with 8 G R k / 32 a multiple of 16 (mx_cv checks).
+// Dynamic shared memory: [the scales, rounded up to 16][the input chunks]. Not cp.async.bulk: the first launch of a kernel
+// using it makes the driver take about 1.1 GiB of memory, out of the expert cache's headroom (scalesm ssm5 / ssm6, 2026-11-16). (On host NUMA memory, which the GPU's L2 does not keep,
 // the byte loads cost 12-23%; on device memory this is 2-6% faster as well: hostnuma, 2026-11-16.)
 template <int G, int R, bool S = false, bool A8 = false, bool F = false, bool SM = false>
 __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b, int rows, int k) {
@@ -399,12 +378,8 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     const int rb = (blockIdx.x * 8 + warp) * G * R;
     const int nblk = k / 32;
     static_assert(!SM || (S && !A8), "SM: the checkpoint layout, aligned codes");
-    uint8_t *const sct = (uint8_t *)xs + 16;  // SM: the block's scales [8 G R][nblk]
+    uint8_t *const sct = (uint8_t *)xs;  // SM: the block's scales [8 G R][nblk]
     float *const xsb = SM ? (float *)(sct + (8 * G * R * nblk + 15) / 16 * 16) : xs;
-    if constexpr (SM) {  // thread 0 initialises the mbarrier and starts the copy; the others wait for it in bulk_wait
-        if (threadIdx.x == 0) bulk_to_smem(sct, b.s[e] + (size_t)blockIdx.x * 8 * G * R * nblk, 8 * G * R * nblk, (uint64_t *)xs);
-        __syncthreads();
-    }
     const uint8_t *row[R], *srow[R];
 #pragma unroll
     for (int r = 0; r < R; r++) {  // the lane's block of chunk 0; rows past the end repeat the last one
@@ -457,9 +432,13 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     };
     float acc[NA] = {};  // lane l + 32 a = (g R + r) ncol + c < G R ncol: row rb + g R + r, column c
     load(0);  // weights only: before the previous kernel completes (STBL_PDL)
+    if constexpr (SM) {  // the block's scales (weights too), while the codes of chunk 0 are in flight
+        const uint4 *sg = (const uint4 *)(b.s[e] + (size_t)blockIdx.x * 8 * G * R * nblk);
+        for (int i = threadIdx.x; i < 8 * G * R * nblk / 16; i += blockDim.x) ((uint4 *)sct)[i] = __ldcs(sg + i);
+    }
     pdl_wait();
     xload(0);
-    if constexpr (SM) bulk_wait((uint64_t *)xs);
+    if constexpr (SM) __syncthreads();
     for (int kb0 = 0; kb0 < nblk; kb0 += NB) {
         const int nb = min(NB, nblk - kb0);
         uint32_t cw[R][5];  // the lane's block of each row from its first byte: scale, then the 16 code bytes (S: the
@@ -2013,14 +1992,14 @@ static bool mx_ssm() {
 constexpr int kSsmMax = 16384;  // SM: the largest scale tile (8 G R x k / 32 bytes) taken
 
 // k_gemv_mxfp4_cv with G groups of R rows per warp (dynamic shared memory: the widest matrix's input chunks; SM: the
-// mbarrier and the block's scales before them).
+// block's scales before them).
 template <int G, int R, bool S = false, bool A8 = false, bool F = false, bool SM = false>
 static void mx_cv_f(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
     static bool attr = false;
-    const int extra = SM ? 16 + (8 * G * R * (k / 32) + 15) / 16 * 16 : 0;
+    const int extra = SM ? (8 * G * R * (k / 32) + 15) / 16 * 16 : 0;
     if (!attr) {
         cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S, A8, F, SM>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             kCols * 32 / G * 36 * (int)sizeof(float) + (SM ? 16 + kSsmMax : 0));
+                             kCols * 32 / G * 36 * (int)sizeof(float) + (SM ? kSsmMax : 0));
         attr = true;
     }
     launch(k_gemv_mxfp4_cv<G, R, S, A8, F, SM>, dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float) + extra, st, b,
