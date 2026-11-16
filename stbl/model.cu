@@ -510,7 +510,7 @@ struct stbl_model {
     int spec_rule = 1, spec_topk = 6;  // STBL_SPEC_RULE, STBL_SPEC_TOPK
     cudaStream_t sp_st = nullptr;
     cudaEvent_t sp_ready = nullptr;
-    // STBL_WAVE (default 0): the next layer's cached experts for the stall's exact positions (wave_launch); wave_st: launches,
+    // STBL_WAVE (default 1, 0: off): the next layer's cached experts for the stall's exact positions (wave_launch); wave_st: launches,
     // pairs computed, pairs used, row differed, position 0 blocked, weight differed, experts skipped, experts computed
     int wave = 0, wave_layer = -1, wave_rows = 0;
     std::vector<std::tuple<int, int, float>> wave_cols;  // pair p (output wave_eo + p * dim): position, expert, weight
@@ -4359,7 +4359,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CU(cuMemAlloc(&m->flag, 4));
     CU(cuMemsetD32(m->flag, 0, 1));
     if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
-    if (const char *wv = getenv("STBL_WAVE"); wv && wv[0] && atoi(wv)) {  // kMaxPos * topk pairs
+    if (const char *wv = getenv("STBL_WAVE"); !wv || !wv[0] || atoi(wv)) {  // kMaxPos * topk pairs
         const size_t P = (size_t)kMaxPos * c.topk;
         m->wave = 1;
         m->wave_x = dalloc((size_t)kMaxPos * c.dim), m->wave_xq = dalloc((size_t)kMaxPos * c.dim), m->wave_eo = dalloc(P * c.dim);
