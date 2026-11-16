@@ -111,9 +111,39 @@ void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *
     if (max_n <= 0) return;
     k_pf_index_score<<<dim3(GRID(max_n, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads);
 }
+// STBL_IDX_TOPK_MB (default 0: off): with rows of more than kTopkMbMin scores possible (lds), the top-k of k_pf_index_topk
+// (and of stbl_pf_cand's blocks) runs as k_pf_topk_seg (each kTopkSeg-score segment's top k in its own block) and
+// k_pf_topk_merge (the top k of those); the same picks. stbl_pf_index_topk_mode sets it (tests, benchmarks).
+static int g_idx_topk_mb = [] {
+    const char *e = getenv("STBL_IDX_TOPK_MB");
+    return e && e[0] ? atoi(e) : 0;
+}();
+void stbl_pf_index_topk_mode(int v) { g_idx_topk_mb = v; }
+static void pf_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
+                    cudaStream_t st) {
+    if (g_idx_topk_mb && lds > (size_t)kTopkMbMin + 8) {
+        static int *cand = nullptr;  // the segments' picks [nq][nseg][min(k, kTopkSeg)], grown outside graph captures
+        static size_t cap = 0;
+        const int nseg = (int)((lds + kTopkSeg - 1) / kTopkSeg);
+        const size_t need = (size_t)std::max(nq, 64) * nseg * std::min(k, kTopkSeg);
+        cudaStreamCaptureStatus cs;
+        if (need > cap && cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+            if (cand) cudaFree(cand);  // waits for the launches that read it
+            cand = nullptr, cap = 0;
+            if (cudaMalloc(&cand, need * sizeof(int)) == cudaSuccess) cap = need;
+            else cand = nullptr, (void)cudaGetLastError();
+        }
+        if (need <= cap) {
+            k_pf_topk_seg<<<dim3(nseg, nq), kTopkSegThreads, 0, st>>>(cand, nseg, s, lds, n, k);
+            k_pf_topk_merge<<<nq, 1024, 0, st>>>(picks, pstride, s, lds, n, k, offset, cand, nseg);
+            return;
+        }
+    }
+    k_pf_index_topk<<<nq, 1024, 0, st>>>(picks, pstride, s, lds, n, k, offset);
+}
 void stbl_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
                         cudaStream_t st) {
-    k_pf_index_topk<<<nq, 1024, 0, st>>>(picks, pstride, s, lds, n, k, offset);
+    pf_topk(picks, pstride, s, lds, n, nq, k, offset, st);
 }
 void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                          const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
@@ -154,7 +184,7 @@ void stbl_pf_cand(uint8_t *keep, size_t ldk, float *bs, size_t ldb, int *nb, int
                   const int *n, int max_n, int nq, int block, int blocks, cudaStream_t st) {
     const int max_nb = (max_n + block - 1) / block;
     k_pf_block_max<<<dim3(GRID(max_nb, 256), nq), 256, 0, st>>>(bs, ldb, nb, s, lds, n, block);
-    k_pf_index_topk<<<nq, 1024, 0, st>>>(cpicks, blocks, bs, ldb, nb, blocks, 0);
+    pf_topk(cpicks, blocks, bs, ldb, nb, nq, blocks, 0, st);
     cudaMemsetAsync(keep, 0, ldk * nq, st);
     k_pf_cand_set<<<dim3(GRID(std::min(max_nb, blocks), 256), nq), 256, 0, st>>>(keep, ldk, cpicks, blocks, bs, ldb, nb, blocks);
 }

@@ -1,7 +1,7 @@
 """STBL_IDX_BATCH 的 kernel 对拍（不加载模型）：批量路径（stbl_pf_index_score / stbl_pf_cand / stbl_pf_cand_mask /
 stbl_pf_index_topk，每查询自己的键数 nd）与逐位置路径（stbl_index_score + 主机 candidate_mask + partial_sort，
 或 stbl_index_topk）逐位相同；STBL_IDX_CAND 的 stbl_pf_index_cand（只给保留块的键打分）与全量打分 + 掩码 + top-k
-逐位相同。用法：python test_idxb.py LIBSTBL.so"""
+逐位相同；STBL_IDX_TOPK_MB 的长行多 block top-k 与单 block 逐位相同。用法：python test_idxb.py LIBSTBL.so"""
 import ctypes
 import sys
 
@@ -210,5 +210,89 @@ ok &= case_cand([5000, 5001, 5002, 5003], [1] * 4, 16, 8, 6000, ties=True)
 ok &= case_cand([5000, 5001, 5002, 5003, 3000, 3001], [1] * 6, 64, 8, 6000, keep_p=0.01)
 ok &= case_cand([5000, 5001, 300, 513, 3000, 3001], [1] * 6, 64, 8, 6000, keep_p=0.3, ties=True)
 ok &= case_cand([5000, 5001, 5002, 5003], [1] * 4, 64, 8, 6000, keep_p=0.0)
+
+
+def mb_scores(n, kind):  # 一行 n 个分数（fp32 存 bf16 值）
+    if kind == "rand":
+        return bfv(n)
+    if kind == "ties":  # 只有 8 种值：每种约 n / 8 个并列
+        return torch.randint(0, 8, (n,), device=dev).float() * 0.5
+    if kind == "inf":  # 约 99% 为 -inf（像块外置 -inf），有限值的个数可能不足 K
+        return torch.where(torch.rand(n, device=dev) < 0.01, bfv(n), torch.tensor(float("-inf"), device=dev))
+    if kind == "inf_few":  # 只有 100 个有限值：第 K 名是 -inf，-inf 大量并列
+        s = torch.full((n,), float("-inf"), device=dev)
+        s[torch.randperm(n, device=dev)[:100]] = bfv(100)
+        return s
+    if kind == "zero":  # +0 / -0 混合（fkey 视为相同）加少量正值
+        s = torch.where(torch.rand(n, device=dev) < 0.5, torch.tensor(0.0, device=dev), torch.tensor(-0.0, device=dev))
+        s[torch.randperm(n, device=dev)[:300]] = 1.0
+        return s
+    return torch.full((n,), 0.25, device=dev)  # const：全部同分
+
+
+def case_mb(nd, kind, k=K):
+    """STBL_IDX_TOPK_MB：同一组分数，stbl_pf_index_topk 开 / 关两种模式的 picks（下标与顺序）逐位相同。"""
+    nq, total = len(nd), max(nd)
+    lds = total + 8
+    nd_t = torch.tensor(nd, device=dev, dtype=torch.int32)
+    sc = torch.full((nq * lds,), float("nan"), device=dev)
+    for y, n in enumerate(nd):
+        sc[y * lds: y * lds + n] = mb_scores(n, kind)
+    got = []
+    for mode in (0, 1):
+        lib.stbl_pf_index_topk_mode(mode)
+        pk = torch.full((nq * k,), -1, device=dev, dtype=torch.int32)
+        lib.stbl_pf_index_topk(p(pk), k, p(sc), lds, p(nd_t), nq, k, OFF, None)
+        torch.cuda.synchronize()
+        got.append(pk)
+    ok = True
+    for y, n in enumerate(nd):
+        kk = min(k, n)
+        a, b = got[0][y * k: y * k + kk], got[1][y * k: y * k + kk]
+        if not torch.equal(a, b):
+            print(f"FAIL mb picks query {y} n {n} kind {kind} k {k}: {int((a != b).sum())} differ")
+            ok = False
+    print(f"mb case nq {nq} n {min(nd)}..{total} kind {kind} k {k}: {'ok' if ok else 'FAIL'}")
+    return ok
+
+
+def case_mb_cand(nd, kind, blocks=2048, block=8):
+    """stbl_pf_cand 里的块 top-k（块数过门槛时走多 block）开 / 关两种模式：保留块与 cpicks 逐位相同。"""
+    nq, total = len(nd), max(nd)
+    lds, ldk = total + 8, total // block + 8
+    nd_t = torch.tensor(nd, device=dev, dtype=torch.int32)
+    sc = torch.full((nq * lds,), float("nan"), device=dev)
+    for y, n in enumerate(nd):
+        sc[y * lds: y * lds + n] = mb_scores(n, kind)
+    res = []
+    for mode in (0, 1):
+        lib.stbl_pf_index_topk_mode(mode)
+        keep = torch.zeros(nq * ldk, device=dev, dtype=torch.uint8)
+        bsb = torch.zeros(nq * ldk, device=dev)
+        nb = torch.zeros(nq, device=dev, dtype=torch.int32)
+        cp = torch.full((nq * blocks,), -1, device=dev, dtype=torch.int32)
+        lib.stbl_pf_cand(p(keep), ldk, p(bsb), ldk, p(nb), p(cp), p(sc), lds, p(nd_t), total, nq, block, blocks, None)
+        torch.cuda.synchronize()
+        res.append((keep, cp))
+    ok = torch.equal(res[0][0], res[1][0]) and torch.equal(res[0][1], res[1][1])
+    print(f"mb cand case nq {nq} n {min(nd)}..{total} kind {kind}: {'ok' if ok else 'FAIL'}")
+    return ok
+
+
+# STBL_IDX_TOPK_MB（长行 top-k 多 block）：门槛 32768 两侧、64k～1M 的解码形状、预填一组 64 个查询、k = 2048
+lib.stbl_pf_index_topk_mode.argtypes = [I]
+M1 = 1 << 20
+for kind in ("rand", "ties", "inf", "inf_few", "zero", "const"):
+    ok &= case_mb([32767, 32768, 32769, 49151, 65535, 65536, 65537], kind)
+    ok &= case_mb([M1 - 2, M1 - 1, M1], kind)
+for kind in ("rand", "ties", "inf"):
+    ok &= case_mb([100003, 262143, 262144, 524287], kind)
+    ok &= case_mb([1000000 + 37 * i for i in range(3)], kind)
+    ok &= case_mb([300, 513, 16383, 16385, 40000, 131071], kind, k=2048)
+ok &= case_mb(list(range(M1 - 63, M1 + 1)), "ties")
+ok &= case_mb([M1 - 63 + i if i % 2 else 30000 + i for i in range(64)], "rand")
+for kind in ("rand", "ties", "inf_few"):
+    ok &= case_mb_cand([M1 - 2, M1 - 1, M1], kind)
+    ok &= case_mb_cand([262144, 600001, 999999], kind)
 print("idxb kernels:", "ok" if ok else "FAIL")
 sys.exit(0 if ok else 1)

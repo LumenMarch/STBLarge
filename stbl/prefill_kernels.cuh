@@ -800,6 +800,78 @@ __global__ void k_pf_index_topk_list(int *picks, int pstride, const float *s, si
     }, [&](int i) { return offset + i; });
 }
 
+// STBL_IDX_TOPK_MB: rows of more than kTopkMbMin scores pick in segments of kTopkSeg, one block of kTopkSegThreads each.
+constexpr int kTopkSeg = 16384, kTopkMbMin = 32768, kTopkSegThreads = 512;
+
+// k_pf_index_topk's picks over n elements (key(i): fkey of element i's score, out(i): its pick), for any block size: the
+// k largest keys, the lowest i first among equals, written in ascending i (n <= k: all). The histogram adds are combined
+// per warp (__match_any_sync); the counts are the same.
+template <class K, class O>
+__device__ void topk_radix(int *picks, int n, int k, K key, O out) {
+    if (n <= k) {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) picks[i] = out(i);
+        return;
+    }
+    __shared__ int hist[256];
+    __shared__ unsigned prefix;
+    __shared__ int need;
+    if (threadIdx.x == 0) prefix = 0, need = k;
+    const int lane = threadIdx.x & 31;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+        __syncthreads();
+        const unsigned hi = shift == 24 ? 0u : 0xffffffffu << (shift + 8), pre = prefix;
+        for (int c0 = 0; c0 < n; c0 += blockDim.x) {
+            const int i = c0 + threadIdx.x;
+            const unsigned kv = i < n ? key(i) : 0u;
+            const bool act = i < n && (kv & hi) == pre;
+            const unsigned am = __ballot_sync(~0u, act);
+            if (act) {
+                const unsigned b = (kv >> shift) & 255, peers = __match_any_sync(am, b);
+                if (lane == __ffs(peers) - 1) atomicAdd(&hist[b], __popc(peers));
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int b = 255;
+            while (hist[b] < need) need -= hist[b--];
+            prefix |= (unsigned)b << shift;
+        }
+        __syncthreads();
+    }
+    const unsigned T = prefix;
+    const int quota = need;
+    topk_place(picks, n, quota, [&](int i) { const unsigned kv = key(i); return kv > T ? 2 : kv == T ? 1 : 0; }, out);
+}
+
+// STBL_IDX_TOPK_MB, first launch: segment blockIdx.x (kTopkSeg scores from x * kTopkSeg) of query blockIdx.y's nn[y]
+// scores (s + y * lds) when nn[y] > kTopkMbMin: its top min(k, kTopkSeg) by topk_radix, as row indices in ascending order at
+// cand + (y * nseg + x) * min(k, kTopkSeg).
+__global__ void __launch_bounds__(kTopkSegThreads) k_pf_topk_seg(int *cand, int nseg, const float *s, size_t lds,
+                                                                 const int *nn, int k) {
+    const int y = blockIdx.y, n = nn[y], s0 = blockIdx.x * kTopkSeg;
+    if (n <= kTopkMbMin || s0 >= n) return;
+    const float *r = s + (size_t)y * lds + s0;
+    topk_radix(cand + ((size_t)y * nseg + blockIdx.x) * min(k, kTopkSeg), min(kTopkSeg, n - s0), k,
+               [&](int i) { return fkey(r[i]); }, [&](int i) { return s0 + i; });
+}
+
+// Second launch: query blockIdx.x's picks (picks + x * pstride), those of k_pf_index_topk. Past kTopkMbMin scores the top k
+// of its segments' picks: each segment holds its own top k, so they hold the row's, in ascending index order (every
+// segment but the last has min(k, kTopkSeg) picks, so they are contiguous); otherwise topk_radix over the row.
+__global__ void __launch_bounds__(1024) k_pf_topk_merge(int *picks, int pstride, const float *s, size_t lds, const int *nn,
+                                                        int k, int offset, const int *cand, int nseg) {
+    picks += (size_t)blockIdx.x * pstride, s += (size_t)blockIdx.x * lds;
+    const int n = nn[blockIdx.x];
+    if (n <= kTopkMbMin) {
+        topk_radix(picks, n, k, [&](int i) { return fkey(s[i]); }, [&](int i) { return offset + i; });
+        return;
+    }
+    const int kc = min(k, kTopkSeg), ns = (n + kTopkSeg - 1) / kTopkSeg, m = (ns - 1) * kc + min(kc, n - (ns - 1) * kTopkSeg);
+    const int *c = cand + (size_t)blockIdx.x * nseg * kc;
+    topk_radix(picks, m, k, [&](int i) { return fkey(s[c[i]]); }, [&](int i) { return offset + c[i]; });
+}
+
 // Sparse attention rows of query z0 + z of a prefill chunk (positions first, first + 1, ...): AttnBatch with the whole
 // chunk's window rows in kvs and the scores in sc [query][kAttnMax].
 struct AttnPf {
