@@ -166,7 +166,7 @@
 // STBL_IDX_BATCH=1 (default; 0: position by position; needs STBL_ATTN_BATCH): an index source layer's loop builds every
 // position's compressor rows and index keys, then the indexer scores, candidate blocks and top-k of all positions run on
 // the device in one launch each (the layer-wise prefill's kernels), each query over its own (pos + 1) / ratio keys, so
-// past cand_blocks * cand_block positions no forward waits for the host. STBL_IDX_SHARE=1 (default 0: off): a forward of
+// past cand_blocks * cand_block positions no forward waits for the host. STBL_IDX_SHARE=1 (default; 0: off): a forward of
 // several positions scores them in one launch that reads each key once (k_pf_index_score_q; the same scores).
 // STBL_IDX_CAND=1 (default; 0: off; with STBL_IDX_BATCH, and in the prefill): past that threshold the index source layers after
 // the candidate layer score only the keys of the kept candidate blocks (cand_blocks * cand_block of them, not all) and
@@ -478,7 +478,7 @@ struct stbl_model {
     // (pinned, and on the device); candidate blocks kept per query [kMaxPos][ib_ldk] and stbl_pf_cand's scratch
     bool idx_batch = true;
     bool idx_cand = true;  // STBL_IDX_CAND
-    bool idx_share = false;  // STBL_IDX_SHARE=1: index_batch's scores of several positions in one pass over the keys
+    bool idx_share = true;  // STBL_IDX_SHARE (0: off): index_batch's scores of several positions in one pass over the keys
     float *ib_score = nullptr, *ib_bs = nullptr;
     int *ib_nh = nullptr, *ib_nd = nullptr, *ib_nb = nullptr, *ib_cpicks = nullptr;
     uint8_t *ib_keep = nullptr;

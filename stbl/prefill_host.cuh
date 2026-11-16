@@ -116,12 +116,12 @@ void stbl_pf_index_score_q(float *score, size_t lds, const float *q, const float
     if (max_n <= 0) return;
     k_pf_index_score_q<<<GRID(max_n, 128), 128, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads, nq);
 }
-// STBL_IDX_TOPK_MB (default 0: off): with rows of more than kTopkMbMin scores possible (lds), the top-k of k_pf_index_topk
+// STBL_IDX_TOPK_MB (default 1; 0: off): with rows of more than kTopkMbMin scores possible (lds), the top-k of k_pf_index_topk
 // (and of stbl_pf_cand's blocks) runs as k_pf_topk_seg (each kTopkSeg-score segment's top k in its own block) and
 // k_pf_topk_merge (the top k of those); the same picks. stbl_pf_index_topk_mode sets it (tests, benchmarks).
 static int g_idx_topk_mb = [] {
     const char *e = getenv("STBL_IDX_TOPK_MB");
-    return e && e[0] ? atoi(e) : 0;
+    return e && e[0] ? atoi(e) : 1;
 }();
 void stbl_pf_index_topk_mode(int v) { g_idx_topk_mb = v; }
 static void pf_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
