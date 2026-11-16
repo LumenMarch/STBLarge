@@ -8,3 +8,5 @@ numpy>=2.5.3
 sympy>=1.14.0
 safetensors>=0.8.0
 huggingface_hub>=0.36.2
+# The checkpoint's inference/model.py imports image_processor.py (PIL); stbl/test_kernels.py and ref/ load that model.py.
+pillow>=12.3.0
