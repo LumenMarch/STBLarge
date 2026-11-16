@@ -182,6 +182,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -269,6 +270,7 @@ struct Piece {
     uint8_t *sdst = nullptr;
     bool nur = false;  // STBL_NURSERY: dst / sdst are in a nursery slot, at the file's offset within the 4 KiB page: read there
     int8_t mat = 0;    // its matrix: 0 gate, 1 up, 2 down (STBL_EXPERT_EARLY)
+    bool dir = false;  // STBL_DIRECT_SLOT: dst / sdst are in a host NUMA cache slot: read straight there, nothing to copy
 };
 
 // STBL_PREFETCH: a background read of a guessed expert into its cache slot. Its pieces are spread over
@@ -315,7 +317,11 @@ struct Uring {
         cudaEvent_t ev = nullptr;
         int state = 0, reads = 0;  // reads still in flight
         bool bad = false;
-        uint64_t need[2] = {};
+        uint64_t need[6] = {};  // bytes each read must return (STBL_DIRECT_SLOT: up to 6 reads per piece)
+        uint8_t *fdst[4] = {};  // STBL_DIRECT_SLOT: the unaligned head / tail bytes, read into the stage and copied by the CPU
+        const uint8_t *fsrc[4] = {};
+        uint32_t flen[4] = {};
+        int nf = 0;
         const uint8_t *src[2] = {};
         UrReq rq;
     };
@@ -677,6 +683,15 @@ struct stbl_model {
     int nur_n = 0, nur_promote = 1, nur_keep = 0;
     bool nur_pf = true, nur_idle = true;
     int expert_early = 2;  // STBL_EXPERT_EARLY
+    // STBL_DIRECT_SLOT=1 (default 0: off): the expert cache is host NUMA memory (cuMemCreate, mapped for the GPU and the CPU)
+    // and the drive reads experts straight into their slots (O_DIRECT; per range the dio_align-aligned middle in place, the
+    // unaligned head and tail blocks through the stage, copied by the CPU); a piece has landed at its last completion. The
+    // prefill buffers get device memory of their own (pf_dev) instead of borrowed slots. Checked at load (O_DIRECT memory
+    // alignment <= 4, every expert's codes and scales at the slot's phase mod 4, MX split layout, no nursery); else off.
+    bool dslot = false;
+    uint64_t dio_align = 512;
+    uint8_t *pf_dev = nullptr;
+    uint64_t pf_dev_bytes = 0;
     uint64_t nur_slot_bytes = 0;
     std::vector<std::pair<uint8_t *, size_t>> nur_chunk;  // the pinned chunks (16 slots each)
     std::vector<NurSlot> nur;
@@ -901,6 +916,67 @@ void trace_ev(stbl_model *m, char k, int layer, int e) {
     m->tr.push_back({t, k, (int16_t)layer, (int16_t)e});
 }
 
+// STBL_DIRECT_SLOT: the expert cache in host NUMA memory when the checks pass (see dslot), else nullptr; on success the
+// prefill buffers' slots come off *slots and get device memory (pf_dev).
+uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &slots, uint64_t expert_bytes,
+                     uint64_t pf_bytes) {
+    auto no = [](const char *why) {
+        fprintf(stderr, "stbl: STBL_DIRECT_SLOT off: %s\n", why);
+        return (uint8_t *)nullptr;
+    };
+    if (!m->mx_split) return no("STBL_MX_PACK layout");
+    if (m->nur_n) return no("STBL_NURSERY on");
+    if (expert_bytes % 4) return no("slot size not a multiple of 4");
+    uint64_t A = 0;
+    for (const std::string &p : paths) {
+        struct statx sx;
+        if (statx(AT_FDCWD, p.c_str(), 0, STATX_DIOALIGN, &sx) || !(sx.stx_mask & STATX_DIOALIGN) || !sx.stx_dio_offset_align ||
+            !sx.stx_dio_mem_align || sx.stx_dio_mem_align > 4 || sx.stx_dio_offset_align > 4096)
+            return no("O_DIRECT alignment unknown or memory alignment above 4");
+        A = std::max<uint64_t>(A, sx.stx_dio_offset_align);
+    }
+    for (int li = 0; li < m->c.layers + (int)m->D.size(); li++) {
+        const Layer &l = li < m->c.layers ? m->L[li] : m->D[li - m->c.layers];
+        for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
+            const uint64_t blocks = l.exp_bytes[p] / 17;
+            for (const Layer::ExpSrc &x : l.exp_src[p])
+                if ((at - x.w) % 4 || (at + blocks * 16 - x.s) % 4) return no("an expert's codes or scales off the slot's phase mod 4");
+        }
+    }
+    const int take = (int)((pf_bytes + expert_bytes - 1) / expert_bytes);
+    if (slots - take < m->c.topk) return no("too few slots");
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, prop.location.id = 0;
+    size_t gran = 0;
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran)
+        return no("no host NUMA allocation granularity");
+    const size_t sz = ((size_t)(slots - take) * expert_bytes + gran - 1) / gran * gran;
+    CUmemGenericAllocationHandle h;
+    if (cuMemCreate(&h, sz, &prop, 0) != CUDA_SUCCESS) return no("cuMemCreate on the host NUMA node failed");
+    CUdeviceptr ptr = 0;
+    CUmemAccessDesc ad[2] = {};
+    ad[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE, ad[0].location.id = 0, ad[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    ad[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, ad[1].location.id = 0, ad[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemAddressReserve(&ptr, sz, gran, 0, 0) != CUDA_SUCCESS || cuMemMap(ptr, sz, 0, h, 0) != CUDA_SUCCESS ||
+        cuMemSetAccess(ptr, sz, ad, 2) != CUDA_SUCCESS) {
+        if (ptr) cuMemUnmap(ptr, sz), cuMemAddressFree(ptr, sz);
+        cuMemRelease(h);
+        return no("mapping the host NUMA memory failed");
+    }
+    cuMemRelease(h);  // freed with the mapping
+    if (pf_bytes) {
+        m->pf_dev_bytes = pf_bytes;
+        CK(cudaMalloc(&m->pf_dev, m->pf_dev_bytes));
+    }
+    slots -= take;
+    m->dslot = true, m->dio_align = A;
+    fprintf(stderr, "stbl: direct slots: expert cache %d slots (%.1f GiB) in host NUMA memory, reads land in place (%llu-byte "
+            "alignment), prefill buffers %.2f GiB in device memory (%d slots)\n",
+            slots, slots * (double)expert_bytes / (1 << 30), (unsigned long long)A, m->pf_dev_bytes / (double)(1 << 30), take);
+    return (uint8_t *)ptr;
+}
+
 // A piece holds at most kPiece bytes of FP4 codes. A stage holds its codes at 0 and its scales at kScaleAt, each read
 // as the 4 KiB-aligned range around it (O_DIRECT).
 constexpr uint64_t kPiece = 2 << 20, kAlign = 4096, kScaleAt = kPiece + 2 * kAlign, kStage = kScaleAt + kPiece / 16 + 2 * kAlign;
@@ -926,8 +1002,42 @@ int land_copy(const Piece &pc, const uint8_t *w, const uint8_t *s, cudaStream_t 
     return e != cudaSuccess ? e : cudaMemcpyAsync(pc.sdst, s, pc.bytes / 16, cudaMemcpyHostToDevice, st);
 }
 
+// STBL_DIRECT_SLOT: reads `bytes` at off of fd into dst (a host NUMA cache slot): the aligned middle straight there, the
+// head and tail blocks into stage and copied by the CPU; false on a failed read.
+bool read_direct(stbl_model *m, uint8_t *stage, int fd, uint64_t off, uint64_t bytes, uint8_t *dst) {
+    const uint64_t A = m->dio_align, end = off + bytes, a0 = (off + A - 1) / A * A, a1 = end / A * A;
+    auto rd = [&](uint8_t *buf, uint64_t at, uint64_t len, uint64_t need) {
+        for (uint64_t got = 0; got < need;) {
+            const ssize_t n = pread(fd, buf + got, len - got, (off_t)(at + got));
+            if (n <= 0) return false;
+            got += (uint64_t)n;
+        }
+        return true;
+    };
+    if (a1 <= a0) {  // no whole block inside: all through the stage
+        const uint64_t s = off / A * A;
+        if (!rd(stage, s, (end + A - 1) / A * A - s, end - s)) return false;
+        memcpy(dst, stage + (off - s), bytes);
+        return true;
+    }
+    if (!rd(dst + (a0 - off), a0, a1 - a0, a1 - a0)) return false;
+    if (off < a0) {
+        if (!rd(stage, a0 - A, A, A)) return false;
+        memcpy(dst, stage + A - (a0 - off), a0 - off);
+    }
+    if (a1 < end) {
+        if (!rd(stage, a1, A, end - a1)) return false;
+        memcpy(dst + (a1 - off), stage, end - a1);
+    }
+    return true;
+}
+
 // Reads a piece into `stage` and queues its landing in the cache slot on st; false on a failed read or launch.
+// STBL_DIRECT_SLOT (pc.dir): read into the slot, nothing queued.
 bool land_piece(stbl_model *m, uint8_t *stage, const Piece &pc, cudaStream_t st) {
+    if (pc.dir)
+        return read_direct(m, stage, pc.fd, pc.off, pc.bytes, pc.dst) &&
+               read_direct(m, stage, pc.fd, pc.soff, pc.bytes / 16, pc.sdst);
     const uint8_t *w = read_range(m, stage, pc.fd, pc.off, pc.bytes);
     const uint8_t *s = w ? read_range(m, stage + kScaleAt, pc.fd, pc.soff, pc.bytes / 16) : nullptr;
     return s && land_copy(pc, w, s, st) == 0;
@@ -1091,7 +1201,7 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
 // STBL_URING: the reader thread.
 void uring_loop(stbl_model *m) {
     Uring &u = *m->ur;
-    int reading = 0;
+    int reading = 0, extra = 0;  // reads in flight; of them, STBL_DIRECT_SLOT reads past a piece's first two
     if (u.cpu >= 0) {  // STBL_IO_CPU
         cpu_set_t cs;
         CPU_ZERO(&cs);
@@ -1147,36 +1257,58 @@ void uring_loop(stbl_model *m) {
                 it = u.staged.erase(it);
             }
         }
-        unsigned tail = *u.sq_tail, queued = 0;
+        unsigned tail = *u.sq_tail, queued = 0, qextra = 0;
         for (int i = 0; i < (int)u.b.size(); i++) {
             Uring::Buf &bf = u.b[i];
-            if (bf.state || reading + (int)queued >= 2 * u.depth || !uring_next(m, bf.rq)) continue;
+            if (bf.state || reading - extra + (int)(queued - qextra) >= 2 * u.depth || !uring_next(m, bf.rq)) continue;
             const Piece &pc = bf.rq.pc;
-            for (int r = 0; r < 2; r++) {  // codes, scales
-                const uint64_t off = r ? pc.soff : pc.off, start = m->direct ? off & ~(kAlign - 1) : off;
-                uint8_t *buf = pc.nur ? (r ? pc.sdst : pc.dst) - (off - start) : bf.stage + (r ? kScaleAt : 0);  // STBL_NURSERY: in place
-                bf.need[r] = off - start + (r ? pc.bytes / 16 : pc.bytes);
-                bf.src[r] = buf + (off - start);
+            int nr = 0;
+            auto sub = [&](uint8_t *buf, uint64_t start, uint64_t len, uint64_t need, int bi) {
                 io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
                 memset(e, 0, sizeof *e);
+                e->opcode = u.fixed && bi >= 0 ? IORING_OP_READ_FIXED : IORING_OP_READ;
+                e->fd = pc.fd, e->off = start, e->addr = (uint64_t)buf, e->len = (unsigned)len;
+                e->buf_index = (uint16_t)std::max(bi, 0), e->user_data = (uint64_t)i * 8 + nr;
+                bf.need[nr] = need;
+                u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
+                tail++, queued++, qextra += nr >= 2, nr++;
+            };
+            bf.nf = 0;
+            for (int r = 0; r < 2; r++) {  // codes, scales
+                const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.bytes / 16 : pc.bytes;
+                if (pc.dir) {  // STBL_DIRECT_SLOT: the aligned middle into the slot, the head / tail blocks into the stage
+                    uint8_t *dst = r ? pc.sdst : pc.dst;
+                    const uint64_t A = m->dio_align, end = off + bytes, a0 = (off + A - 1) / A * A, a1 = end / A * A;
+                    auto frag = [&](uint64_t s, uint64_t e2, uint64_t from, uint8_t *to, uint64_t n) {  // blocks [s, e2)
+                        uint8_t *fb = bf.stage + (uint64_t)bf.nf * 2 * A;
+                        bf.fsrc[bf.nf] = fb + (from - s), bf.fdst[bf.nf] = to, bf.flen[bf.nf] = (uint32_t)n, bf.nf++;
+                        sub(fb, s, e2 - s, from + n - s, i);
+                    };
+                    if (a1 <= a0) frag(off / A * A, (end + A - 1) / A * A, off, dst, bytes);
+                    else {
+                        sub(dst + (a0 - off), a0, a1 - a0, a1 - a0, -1);
+                        if (off < a0) frag(a0 - A, a0, off, dst, a0 - off);
+                        if (a1 < end) frag(a1, a1 + A, a1, dst + (a1 - off), end - a1);
+                    }
+                    continue;
+                }
+                const uint64_t start = m->direct ? off & ~(kAlign - 1) : off;
+                uint8_t *buf = pc.nur ? (r ? pc.sdst : pc.dst) - (off - start) : bf.stage + (r ? kScaleAt : 0);  // STBL_NURSERY: in place
+                const uint64_t need = off - start + bytes;
+                bf.src[r] = buf + (off - start);
                 int bi = i;  // STBL_NURSERY: the registered chunk holding buf, or a plain read
                 if (pc.nur) {
                     bi = -1;
                     for (int c = 0; u.nur_buf >= 0 && c < (int)m->nur_chunk.size(); c++)
                         if (buf >= m->nur_chunk[c].first && buf < m->nur_chunk[c].first + m->nur_chunk[c].second) bi = u.nur_buf + c;
                 }
-                e->opcode = u.fixed && bi >= 0 ? IORING_OP_READ_FIXED : IORING_OP_READ;
-                e->fd = pc.fd, e->off = start, e->addr = (uint64_t)buf;
-                e->len = (unsigned)(m->direct ? (bf.need[r] + kAlign - 1) & ~(kAlign - 1) : bf.need[r]);
-                e->buf_index = (uint16_t)std::max(bi, 0), e->user_data = (uint64_t)i * 2 + r;
-                u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
-                tail++, queued++;
+                sub(buf, start, m->direct ? (need + kAlign - 1) & ~(kAlign - 1) : need, need, bi);
             }
-            bf.state = 1, bf.reads = 2, bf.bad = false;
+            bf.state = 1, bf.reads = nr, bf.bad = false;
             trace_ev(m, bf.rq.left ? 'D' : bf.rq.bg ? 'B' : 'Q', pc.layer, pc.e);
         }
         __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
-        reading += (int)queued;
+        reading += (int)queued, extra += (int)qextra;
         if (!reading && !copying && !(m->gpu_wait.load() && !u.staged.empty())) {
             std::unique_lock<std::mutex> lk(u.mu);
             if (u.stop) break;
@@ -1192,12 +1324,14 @@ void uring_loop(stbl_model *m) {
         unsigned head = *u.cq_head, reaped = 0;
         while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
             const io_uring_cqe &c = u.cqes[head & *u.cq_mask];
-            Uring::Buf &bf = u.b[c.user_data / 2];
-            head++, reaped++, reading--;
-            if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 2]) bf.bad = true;
+            Uring::Buf &bf = u.b[c.user_data / 8];
+            head++, reaped++, reading--, extra -= c.user_data % 8 >= 2;
+            if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 8]) bf.bad = true;
             if (--bf.reads) continue;
             trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
-            if (bf.rq.pc.nur) {  // STBL_NURSERY: read in place, nothing to copy
+            if (bf.rq.pc.dir && !bf.bad)  // STBL_DIRECT_SLOT: the head / tail bytes from the stage
+                for (int k = 0; k < bf.nf; k++) memcpy(bf.fdst[k], bf.fsrc[k], bf.flen[k]);
+            if (bf.rq.pc.nur || bf.rq.pc.dir) {  // STBL_NURSERY / STBL_DIRECT_SLOT: read in place, nothing to copy
                 uring_done(m, bf.rq, !bf.bad);
                 bf.state = 0;
                 continue;
@@ -1206,7 +1340,7 @@ void uring_loop(stbl_model *m) {
                 (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
                 bf.rq.counted = false;
                 bf.state = 3;
-                u.staged.push_back((int)(c.user_data / 2));
+                u.staged.push_back((int)(c.user_data / 8));
                 m->pf_staged++;
                 continue;
             }
@@ -1381,9 +1515,10 @@ void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vec
                           x.s + b, (int16_t)layer, (int16_t)e,
                           ns ? ns->scale[p] + b : m->mx_split ? dst + at + blocks * 16 + b : nullptr, ns != nullptr});
     }
+    const bool dir = m->dslot && !ns && dst >= m->ec.mem && dst < m->ec.mem + (uint64_t)m->ec.slots * m->ec.slot_bytes;
     for (size_t i = first, p = 0, at = 0; i < ps.size(); i++) {  // the matrix of each piece (STBL_EXPERT_EARLY)
         while (p < 2 && ps[i].dst >= dst + at + l.exp_bytes[p]) at += l.exp_bytes[p++];
-        ps[i].mat = (int8_t)p;
+        ps[i].mat = (int8_t)p, ps[i].dir = dir;
     }
 }
 
@@ -4334,7 +4469,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
             posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
-    CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
+    if (const char *ds = getenv("STBL_DIRECT_SLOT"); ds && ds[0] && atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
+                                                                                        m->lwp ? m->lwp->bytes : 0);
+    m->ec.slots = slots;
+    if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
     if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
     const char *rt = getenv("STBL_READ_THREADS");
     const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
@@ -4349,6 +4487,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     for (const std::string &p : f.paths) {
         m->rfd.push_back(open(p.c_str(), O_RDONLY | O_DIRECT));
         if (m->rfd.back() < 0) m->direct = false;
+    }
+    if (!m->direct && m->dslot) {  // STBL_DIRECT_SLOT: the pieces are copied from the stage into the host NUMA slots
+        m->dslot = false;
+        fprintf(stderr, "stbl: STBL_DIRECT_SLOT: no O_DIRECT descriptors, reads go through the stage\n");
     }
     if (!m->direct) {
         for (int d : m->rfd)

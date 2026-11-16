@@ -205,6 +205,12 @@ void pf_settle(stbl_model *m) {
 void pf_borrow(stbl_model *m, PfState &p, int N) {
     ExpertCache &ec = m->ec;
     pf_alloc(m, p, N, nullptr);
+    if (m->pf_dev) {  // STBL_DIRECT_SLOT: device memory of their own
+        if (p.bytes > m->pf_dev_bytes) throw std::runtime_error("prefill buffers exceed their device memory");
+        p.slot0 = -1, p.nslots = 0;
+        pf_alloc(m, p, N, m->pf_dev);
+        return;
+    }
     const int k = (int)((p.bytes + ec.slot_bytes - 1) / ec.slot_bytes);
     if (k > ec.slots / 4) throw std::runtime_error("prefill buffers need more than a quarter of the expert cache");
     std::vector<double> cost(ec.slots, INFINITY);
