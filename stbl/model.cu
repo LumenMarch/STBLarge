@@ -167,7 +167,7 @@
 // position's compressor rows and index keys, then the indexer scores, candidate blocks and top-k of all positions run on
 // the device in one launch each (the layer-wise prefill's kernels), each query over its own (pos + 1) / ratio keys, so
 // past cand_blocks * cand_block positions no forward waits for the host.
-// STBL_IDX_CAND=1 (default 0; with STBL_IDX_BATCH, and in the prefill): past that threshold the index source layers after
+// STBL_IDX_CAND=1 (default; 0: off; with STBL_IDX_BATCH, and in the prefill): past that threshold the index source layers after
 // the candidate layer score only the keys of the kept candidate blocks (cand_blocks * cand_block of them, not all) and
 // pick among them, mapped back to keys (stbl_pf_index_cand); the picks are those of the masked full row, bit for bit.
 #include <cuda.h>
@@ -476,7 +476,7 @@ struct stbl_model {
     // STBL_IDX_BATCH: scores [kMaxPos][ctx + 8]; key / candidate counts per index source layer [layers][2][kMaxPos]
     // (pinned, and on the device); candidate blocks kept per query [kMaxPos][ib_ldk] and stbl_pf_cand's scratch
     bool idx_batch = true;
-    bool idx_cand = false;  // STBL_IDX_CAND
+    bool idx_cand = true;  // STBL_IDX_CAND
     float *ib_score = nullptr, *ib_bs = nullptr;
     int *ib_nh = nullptr, *ib_nd = nullptr, *ib_nb = nullptr, *ib_cpicks = nullptr;
     uint8_t *ib_keep = nullptr;
