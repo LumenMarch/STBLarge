@@ -621,6 +621,185 @@ __global__ void k_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t
     if (t < n[y] && !keep[(size_t)y * ldk + t / block]) s[(size_t)y * lds + t] = -INFINITY;
 }
 
+// STBL_IDX_CAND: the candidate list of query blockIdx.x (m[y] > 0: past the candidate threshold), the blocks of its n[y]
+// keys kept in keep + y * ldk, in ascending order into blist + y * blocks and their count into bcnt[y] (m[y] = 0: none,
+// such a query reads all its keys). 1024 threads, each over a contiguous run of blocks: count, exclusive scan, write.
+__global__ void __launch_bounds__(1024) k_pf_cand_list(int *blist, int *bcnt, const uint8_t *keep, size_t ldk, const int *n,
+                                                      const int *m, int block, int blocks) {
+    const int y = blockIdx.x, nb = m[y] > 0 ? (n[y] + block - 1) / block : 0, per = (nb + 1023) / 1024;
+    const uint8_t *kp = keep + (size_t)y * ldk;
+    const int b0 = min(nb, (int)threadIdx.x * per), b1 = min(nb, b0 + per);
+    int cnt = 0;
+    for (int b = b0; b < b1; b++) cnt += kp[b] != 0;
+    __shared__ int ws[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int x = cnt;
+    for (int o = 1; o < 32; o <<= 1) {
+        const int v = __shfl_up_sync(~0u, x, o);
+        if (lane >= o) x += v;
+    }
+    if (lane == 31) ws[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int v = ws[lane];
+        for (int o = 1; o < 32; o <<= 1) {
+            const int u = __shfl_up_sync(~0u, v, o);
+            if (lane >= o) v += u;
+        }
+        ws[lane] = v;
+    }
+    __syncthreads();
+    int r = x - cnt + (w ? ws[w - 1] : 0);
+    if (threadIdx.x == 1023) bcnt[y] = min(r + cnt, blocks);
+    for (int b = b0; b < b1 && r < blocks; b++)
+        if (kp[b]) blist[(size_t)y * blocks + r++] = b;
+}
+
+// Keys a query reads with STBL_IDX_CAND: its candidate list's (bl, cnt blocks of its n keys; every listed block is full but
+// the newest), or all n when it has no list (cand false).
+__device__ inline int cand_len(bool cand, const int *bl, int cnt, int n, int block) {
+    if (!cand) return n;
+    return cnt ? (cnt - 1) * block + min(block, n - bl[cnt - 1] * block) : 0;
+}
+
+// k_pf_index_score over query blockIdx.y's candidate list (k_pf_cand_list; m[y] = 0: all its keys): score + y * lds holds
+// the scores of its listed keys in list order (key bl[t / block] * block + t % block), each with k_pf_index_score's code
+// for one key. d == 128.
+__global__ void __launch_bounds__(256) k_pf_index_score_list(float *score, size_t lds, const float *q, const float *k,
+                                                             const float *w, const int *n, const int *m, const int *blist,
+                                                             const int *bcnt, int block, int blocks, int heads) {
+    constexpr int d = 128;
+    extern __shared__ __align__(16) float qs[];  // [heads][d]
+    const int y = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x;
+    const int *bl = blist + (size_t)y * blocks;
+    const bool cand = m[y] > 0;
+    const int nk = cand_len(cand, bl, bcnt[y], n[y], block);
+    if ((int)blockIdx.x * (int)blockDim.x >= nk) return;
+    for (int i = threadIdx.x; i < heads * d; i += blockDim.x) qs[i] = q[(size_t)y * heads * d + i];
+    __syncthreads();
+    if (t >= nk) return;
+    const size_t key = cand ? (size_t)bl[t / block] * block + t % block : (size_t)t;
+    float kr[d];
+#pragma unroll
+    for (int i = 0; i < d; i += 4) {
+        const float4 v = *(const float4 *)(k + key * d + i);
+        kr[i] = v.x, kr[i + 1] = v.y, kr[i + 2] = v.z, kr[i + 3] = v.w;
+    }
+    float acc = 0.f;
+    for (int h = 0; h < heads; h++) {
+        const float *qh = qs + h * d;
+        float a[32];
+#pragma unroll
+        for (int l = 0; l < 32; l++) a[l] = __fmaf_rn(qh[l], kr[l], 0.f);
+#pragma unroll
+        for (int u = 1; u < 4; u++)
+#pragma unroll
+            for (int l = 0; l < 32; l++) a[l] = __fmaf_rn(qh[l + 32 * u], kr[l + 32 * u], a[l]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int l = 0; l < o; l++) a[l] = __fadd_rn(a[l], a[l + o]);
+        const float s = bf16r(a[0]);
+        acc += bf16r(fmaxf(s, 0.f) * w[(size_t)y * heads + h]);
+    }
+    score[(size_t)y * lds + t] = bf16r(acc);
+}
+
+// k_pf_index_topk's ordered pass: picks[g + min(e, quota)] = out(i) for each i < n with cls(i) = 2 (above the threshold)
+// and the first quota with cls(i) = 1 (at it), g / e counting those before i.
+template <class C, class O>
+__device__ void topk_place(int *picks, int n, int quota, C cls, O out) {
+    __shared__ int wg[32], we[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const unsigned below = (1u << lane) - 1;
+    int base_g = 0, base_e = 0;
+    for (int c0 = 0; c0 < n; c0 += blockDim.x) {
+        const int i = c0 + threadIdx.x, ci = i < n ? cls(i) : 0;
+        const bool gt = ci == 2, eq = ci == 1;
+        const unsigned bg = __ballot_sync(~0u, gt), be = __ballot_sync(~0u, eq);
+        if (lane == 0) wg[w] = __popc(bg), we[w] = __popc(be);
+        __syncthreads();
+        int g = base_g, e = base_e;
+        for (int v = 0; v < w; v++) g += wg[v], e += we[v];
+        g += __popc(bg & below), e += __popc(be & below);
+        if (gt || (eq && e < quota)) picks[g + min(e, quota)] = out(i);
+        for (int v = 0; v < nw; v++) base_g += wg[v], base_e += we[v];
+        __syncthreads();
+    }
+}
+
+// k_pf_index_topk over query blockIdx.x's candidate list (scores s + x * lds from k_pf_index_score_list), each pick mapped
+// back to its key; the list is ascending, so the picks equal k_pf_index_topk's over all nn[x] scores with the unlisted
+// ones at -inf (k_pf_cand_mask) whenever at least k listed scores are above -inf. Otherwise (a candidate query, mm[x] > 0)
+// the full row's threshold is -inf: every listed score above it, then the lowest keys at -inf (unlisted, or listed with a
+// -inf score) up to k, as k_pf_index_topk picks them from the masked row.
+__global__ void k_pf_index_topk_list(int *picks, int pstride, const float *s, size_t lds, const int *nn, const int *mm,
+                                     const int *blist, const int *bcnt, const uint8_t *keep, size_t ldk, int block, int blocks,
+                                     int k, int offset) {
+    picks += (size_t)blockIdx.x * pstride, s += (size_t)blockIdx.x * lds;
+    const int *bl = blist + (size_t)blockIdx.x * blocks;
+    const bool cand = mm[blockIdx.x] > 0;
+    const int nf = nn[blockIdx.x], cnt = bcnt[blockIdx.x], n = cand_len(cand, bl, cnt, nf, block);
+    auto key_of = [&](int i) { return offset + (cand ? bl[i / block] * block + i % block : i); };
+    const unsigned K0 = fkey(-INFINITY);
+    __shared__ int hist[256];
+    __shared__ unsigned prefix;
+    __shared__ int need;
+    if (!(cand && n <= k)) {
+        if (n <= k) {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) picks[i] = key_of(i);
+            return;
+        }
+        if (threadIdx.x == 0) prefix = 0, need = k;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+            __syncthreads();
+            const unsigned hi = shift == 24 ? 0u : 0xffffffffu << (shift + 8);
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const unsigned key = fkey(s[i]);
+                if ((key & hi) == prefix) atomicAdd(&hist[(key >> shift) & 255], 1);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                int b = 255;
+                while (hist[b] < need) need -= hist[b--];
+                prefix |= (unsigned)b << shift;
+            }
+            __syncthreads();
+        }
+        const unsigned T = prefix;
+        if (!cand || T > K0) {
+            topk_place(picks, n, need, [&](int i) { const unsigned key = fkey(s[i]); return key > T ? 2 : key == T ? 1 : 0; }, key_of);
+            return;
+        }
+        __syncthreads();
+    }
+    // fallback: the masked full row's threshold is -inf
+    if (nf <= k) {
+        for (int i = threadIdx.x; i < nf; i += blockDim.x) picks[i] = offset + i;
+        return;
+    }
+    if (threadIdx.x == 0) need = 0;
+    __syncthreads();
+    int g = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) g += fkey(s[i]) > K0;
+    atomicAdd(&need, g);
+    __syncthreads();
+    const uint8_t *kp = keep + (size_t)blockIdx.x * ldk;
+    topk_place(picks, nf, k - need, [&](int i) {
+        const int b = i / block;
+        if (!kp[b]) return 1;
+        int lo = 0, hi = cnt;  // the list position of block b
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (bl[mid] < b) lo = mid + 1;
+            else hi = mid;
+        }
+        const unsigned key = fkey(s[lo * block + i % block]);
+        return key > K0 ? 2 : key == K0 ? 1 : 0;
+    }, [&](int i) { return offset + i; });
+}
+
 // Sparse attention rows of query z0 + z of a prefill chunk (positions first, first + 1, ...): AttnBatch with the whole
 // chunk's window rows in kvs and the scores in sc [query][kAttnMax].
 struct AttnPf {

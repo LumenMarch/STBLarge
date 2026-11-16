@@ -189,6 +189,14 @@ void stbl_pf_cand(uint8_t *keep, size_t ldk, float *bs, size_t ldb, int *nb, int
                   const int *n, int max_n, int nq, int block, int blocks, cudaStream_t st);
 void stbl_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t ldk, const int *n, int max_n, int nq, int block,
                        cudaStream_t st);
+// STBL_IDX_CAND: stbl_pf_index_score + stbl_pf_cand_mask + stbl_pf_index_topk of a layer after the candidate layer, with
+// only the keys of the kept blocks scored: query y with m[y] > 0 scores the keys of the blocks kept in keep + y * ldk (in
+// key order, compacted at score + y * lds) and picks among them, mapped back to keys; m[y] = 0 scores all its n[y] keys.
+// The picks are the same, bit for bit. blist, bcnt: scratch [nq][blocks], [nq]; max_l: the most keys a query scores
+// (min(n, blocks * block) with m > 0, n without).
+void stbl_pf_index_cand(int *picks, int pstride, float *score, size_t lds, const float *q, const float *k, const float *w,
+                        const int *n, const int *m, const uint8_t *keep, size_t ldk, int *blist, int *bcnt, int max_l, int nq,
+                        int block, int blocks, int heads, int topk, int offset, cudaStream_t st);
 // stbl_sparse_attn_n for queries z0 .. z0 + nq - 1 of a chunk at positions first, ...: kvs holds the window rows of the
 // whole chunk, win the rows from before it; sc: nq * stbl_pf_attn_scores_per_query() floats of scratch.
 void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,

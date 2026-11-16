@@ -167,6 +167,9 @@
 // position's compressor rows and index keys, then the indexer scores, candidate blocks and top-k of all positions run on
 // the device in one launch each (the layer-wise prefill's kernels), each query over its own (pos + 1) / ratio keys, so
 // past cand_blocks * cand_block positions no forward waits for the host.
+// STBL_IDX_CAND=1 (default 0; with STBL_IDX_BATCH, and in the prefill): past that threshold the index source layers after
+// the candidate layer score only the keys of the kept candidate blocks (cand_blocks * cand_block of them, not all) and
+// pick among them, mapped back to keys (stbl_pf_index_cand); the picks are those of the masked full row, bit for bit.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -473,6 +476,7 @@ struct stbl_model {
     // STBL_IDX_BATCH: scores [kMaxPos][ctx + 8]; key / candidate counts per index source layer [layers][2][kMaxPos]
     // (pinned, and on the device); candidate blocks kept per query [kMaxPos][ib_ldk] and stbl_pf_cand's scratch
     bool idx_batch = true;
+    bool idx_cand = false;  // STBL_IDX_CAND
     float *ib_score = nullptr, *ib_bs = nullptr;
     int *ib_nh = nullptr, *ib_nd = nullptr, *ib_nb = nullptr, *ib_cpicks = nullptr;
     uint8_t *ib_keep = nullptr;
@@ -2709,6 +2713,15 @@ void index_batch(stbl_model *m, int il, int n) {
     }
     CK(cudaMemcpyAsync(nd, nh, 2 * kMaxPos * sizeof(int), cudaMemcpyHostToDevice, m->st));
     const size_t lds = (size_t)m->ctx + 8;
+    if (m->idx_cand && maxm > 0 && il > c.cand_layer) {  // STBL_IDX_CAND: only the kept blocks' keys (stbl_pf_cand's scratch)
+        if (!m->ib_keep) throw std::runtime_error("no candidate buffers");
+        int maxl = 0;
+        for (int j = 0; j < n; j++) maxl = std::max(maxl, mh[j] ? std::min(nh[j], c.cand_blocks * c.cand_block) : nh[j]);
+        stbl_pf_index_cand(m->picks, c.index_topk, m->ib_score, lds, m->idx_q, owner.idx_k, m->idx_w, nd, md, m->ib_keep,
+                           m->ib_ldk, m->ib_cpicks, m->ib_nb, maxl, n, c.cand_block, c.cand_blocks, c.ih, c.index_topk, c.window,
+                           m->st);
+        return;
+    }
     if (maxn > c.index_topk)
         stbl_pf_index_score(m->ib_score, lds, m->idx_q, owner.idx_k, m->idx_w, nd, maxn, c.ih, n, m->st);
     if (maxm > 0) {
@@ -4491,6 +4504,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CK(cudaMalloc(&m->picks, NP * c.index_topk * sizeof(int)));
     if (const char *v = getenv("STBL_IDX_BATCH"); v && v[0]) m->idx_batch = atoi(v) != 0;
     if (c.idim != 128) m->idx_batch = false;  // stbl_pf_index_score's width
+    if (const char *v = getenv("STBL_IDX_CAND"); v && v[0]) m->idx_cand = atoi(v) != 0;
+    // fewer kept keys than picks possible past the threshold: the masked full row
+    if ((int64_t)(c.cand_blocks - 1) * c.cand_block + 1 < c.index_topk) m->idx_cand = false;
     if (m->idx_batch && m->attn_batch) {
         m->ib_score = dalloc(NP * ((size_t)m->ctx + 8));
         CK(cudaMalloc(&m->ib_nd, (size_t)c.layers * 2 * NP * sizeof(int)));

@@ -162,6 +162,16 @@ void stbl_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t ldk, co
                        cudaStream_t st) {
     if (max_n > 0) k_pf_cand_mask<<<dim3(GRID(max_n, 256), nq), 256, 0, st>>>(s, lds, keep, ldk, n, block);
 }
+void stbl_pf_index_cand(int *picks, int pstride, float *score, size_t lds, const float *q, const float *k, const float *w,
+                        const int *n, const int *m, const uint8_t *keep, size_t ldk, int *blist, int *bcnt, int max_l, int nq,
+                        int block, int blocks, int heads, int topk, int offset, cudaStream_t st) {
+    k_pf_cand_list<<<nq, 1024, 0, st>>>(blist, bcnt, keep, ldk, n, m, block, blocks);
+    if (max_l > 0)
+        k_pf_index_score_list<<<dim3(GRID(max_l, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(
+            score, lds, q, k, w, n, m, blist, bcnt, block, blocks, heads);
+    k_pf_index_topk_list<<<nq, 1024, 0, st>>>(picks, pstride, score, lds, n, m, blist, bcnt, keep, ldk, block, blocks, topk,
+                                              offset);
+}
 size_t stbl_pf_attn_scores_per_query(void) { return kAttnMax; }
 void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,
                   int inverse, cudaStream_t st) {

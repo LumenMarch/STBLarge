@@ -1,6 +1,7 @@
 """STBL_IDX_BATCH 的 kernel 对拍（不加载模型）：批量路径（stbl_pf_index_score / stbl_pf_cand / stbl_pf_cand_mask /
 stbl_pf_index_topk，每查询自己的键数 nd）与逐位置路径（stbl_index_score + 主机 candidate_mask + partial_sort，
-或 stbl_index_topk）逐位相同。用法：python test_idxb.py LIBSTBL.so"""
+或 stbl_index_topk）逐位相同；STBL_IDX_CAND 的 stbl_pf_index_cand（只给保留块的键打分）与全量打分 + 掩码 + top-k
+逐位相同。用法：python test_idxb.py LIBSTBL.so"""
 import ctypes
 import sys
 
@@ -14,6 +15,7 @@ lib.stbl_pf_index_score.argtypes = [P, Z, P, P, P, P, I, I, I, P]
 lib.stbl_pf_index_topk.argtypes = [P, I, P, Z, P, I, I, I, P]
 lib.stbl_pf_cand.argtypes = [P, Z, P, Z, P, P, P, Z, P, I, I, I, I, P]
 lib.stbl_pf_cand_mask.argtypes = [P, Z, P, Z, P, I, I, I, P]
+lib.stbl_pf_index_cand.argtypes = [P, I, P, Z, P, P, P, P, P, P, Z, P, P, I, I, I, I, I, I, I, P]
 dev = "cuda"
 torch.manual_seed(0)
 p = lambda t: t.data_ptr()
@@ -103,6 +105,83 @@ def case(nd, mh_on, blocks, block, total):
     return ok
 
 
+def qkw(nq, total, ties):
+    if ties:  # 取值 {-0.5, 0, 0.5}、一半头权重为 0：大量同分
+        f = lambda *s: torch.randint(-1, 2, s, device=dev).float() * 0.5
+        return f(nq, IH, D), f(total, D), (torch.rand(nq, IH, device=dev) < 0.5).float()
+    return bfv(nq, IH, D, scale=0.5), bfv(total, D, scale=0.5), bfv(nq, IH)
+
+
+def case_cand(nd, mh_on, blocks, block, total, ties=False, keep_p=None):
+    """STBL_IDX_CAND：候选层之后一层，stbl_pf_index_cand 与原路径（stbl_pf_index_score 全量 + stbl_pf_cand_mask +
+    stbl_pf_index_topk）比：picks 逐位相同，压缩行每个分数与原路径同一键的分数逐位相同。保留块由候选层
+    （stbl_pf_cand）选；keep_p 时改成按概率随机保留（列表容量放大到全部块），可以少于 K 个键（走 -inf 门槛的退路）。"""
+    nq = len(nd)
+    lds, ldk = total + 8, total // block + 8
+    nd_t = torch.tensor(nd, device=dev, dtype=torch.int32)
+    md_t = torch.tensor([n if on else 0 for n, on in zip(nd, mh_on)], device=dev, dtype=torch.int32)
+    maxn, maxm = max(nd), int(md_t.max())
+    keep = torch.zeros(nq * ldk, device=dev, dtype=torch.uint8)
+    q, k, w = qkw(nq, total, ties)
+    if keep_p is None:
+        cap = blocks
+        sc = torch.full((nq * lds,), float("nan"), device=dev)
+        lib.stbl_pf_index_score(p(sc), lds, p(q), p(k), p(w), p(nd_t), maxn, IH, nq, None)
+        bsb = torch.zeros(nq * ldk, device=dev)
+        nb = torch.zeros(nq, device=dev, dtype=torch.int32)
+        cp = torch.zeros(nq * blocks, device=dev, dtype=torch.int32)
+        lib.stbl_pf_cand(p(keep), ldk, p(bsb), ldk, p(nb), p(cp), p(sc), lds, p(md_t), maxm, nq, block, blocks, None)
+    else:
+        cap = ldk
+        for y in range(nq):
+            if mh_on[y]:
+                nby = (nd[y] + block - 1) // block
+                keep[y * ldk: y * ldk + nby] = (torch.rand(nby, device=dev) < keep_p).to(torch.uint8)
+    q2, _, w2 = qkw(nq, 1, ties)
+    full = torch.full((nq * lds,), float("nan"), device=dev)
+    lib.stbl_pf_index_score(p(full), lds, p(q2), p(k), p(w2), p(nd_t), maxn, IH, nq, None)
+    torch.cuda.synchronize()
+    ref_sc = full.clone()
+    lib.stbl_pf_cand_mask(p(full), lds, p(keep), ldk, p(md_t), maxm, nq, block, None)
+    rp = torch.full((nq * K,), -1, device=dev, dtype=torch.int32)
+    lib.stbl_pf_index_topk(p(rp), K, p(full), lds, p(nd_t), nq, K, OFF, None)
+    sc2 = torch.full((nq * lds,), float("nan"), device=dev)
+    pk = torch.full((nq * K,), -1, device=dev, dtype=torch.int32)
+    bl = torch.zeros(nq * cap, device=dev, dtype=torch.int32)
+    bc = torch.zeros(nq, device=dev, dtype=torch.int32)
+    maxl = max(min(n, cap * block) if on else n for n, on in zip(nd, mh_on))
+    lib.stbl_pf_index_cand(p(pk), K, p(sc2), lds, p(q2), p(k), p(w2), p(nd_t), p(md_t), p(keep), ldk, p(bl), p(bc), maxl, nq,
+                           block, cap, IH, K, OFF, None)
+    torch.cuda.synchronize()
+    ok, fb = True, 0
+    for y in range(nq):
+        n = nd[y]
+        kk = min(K, n)
+        if not torch.equal(pk[y * K: y * K + kk], rp[y * K: y * K + kk]):
+            print(f"FAIL cand picks query {y} n {n}: {int((pk[y * K: y * K + kk] != rp[y * K: y * K + kk]).sum())} differ")
+            ok = False
+        if mh_on[y]:
+            kb = keep[y * ldk: y * ldk + (n + block - 1) // block].nonzero().flatten()
+            keys = (kb[:, None] * block + torch.arange(block, device=dev)).flatten()
+            keys = keys[keys < n]
+            fb += len(keys) < K or int((ref_sc[y * lds + keys] > float("-inf")).sum()) < K
+        else:
+            keys = torch.arange(n, device=dev)
+        got = sc2[y * lds: y * lds + len(keys)]
+        if not torch.equal(got.view(torch.int32), ref_sc[y * lds + keys].view(torch.int32)):
+            print(f"FAIL cand scores query {y} n {n} keys {len(keys)}")
+            ok = False
+    ties_n = 0
+    for y in range(nq):  # 同分量：第 K 大分数在本行出现的次数
+        if nd[y] > K:
+            row = full[y * lds: y * lds + nd[y]]
+            kth = row.topk(K).values[-1]
+            ties_n = max(ties_n, int((row == kth).sum()))
+    print(f"cand case nq {nq} n {min(nd)}..{maxn} blocks {blocks}x{block} ties {ties} keep_p {keep_p}: "
+          f"{'ok' if ok else 'FAIL'}; queries below K kept (fallback) {fb}; max ties at the K-th score {ties_n}")
+    return ok
+
+
 ok = True
 # 小参数让候选块真的被筛掉（nb 远大于 blocks）；查询混合：过门槛 / 没过 / 0 键 / 不足 K
 ok &= case([0, 300, 513, 5000, 5001, 5001, 5002, 5003], [0, 0, 0, 0, 1, 1, 1, 1], 16, 8, 6000)
@@ -114,5 +193,22 @@ ok &= case([5600, 5600, 5601, 5601], [1, 1, 1, 1], 2048, 8, 5610)  # 22.4k 样�
 ok &= case([1250, 1250, 1251, 1251, 1251, 1252], [0] * 6, 2048, 8, 1260)
 ok &= case([3950, 3951, 3951, 3952, 3952, 3952, 3953, 3953], [0] * 8, 2048, 8, 3960)
 ok &= case([3953], [0], 2048, 8, 3960)
+# STBL_IDX_CAND（候选层之后的层只给保留块的键打分）。实际参数 2048 块 × 8：跨门槛的验证前向（过 / 没过混合）
+ok &= case_cand([16383, 16384, 16385, 16386, 16387, 16388, 16389, 16390], [0, 0, 1, 1, 1, 1, 1, 1], 2048, 8, 16400)
+ok &= case_cand([20000, 20001, 20001, 20002, 20002, 20002, 20003, 20003], [1] * 8, 2048, 8, 20010)
+ok &= case_cand([20000, 20001, 20002, 20003], [1] * 4, 2048, 8, 20010, ties=True)
+# 128k / 256k 的解码形状（3 个查询）与预填一组 64 个查询
+ok &= case_cand([131070, 131071, 131072], [1] * 3, 2048, 8, 131080)
+ok &= case_cand([262142, 262143, 262144], [1] * 3, 2048, 8, 262150)
+ok &= case_cand([262142, 262143, 262144], [1] * 3, 2048, 8, 262150, ties=True)
+ok &= case_cand(list(range(131009, 131073)), [1] * 64, 2048, 8, 131080)
+ok &= case_cand(list(range(262081, 262145)), [1] * 64, 2048, 8, 262150, ties=True)
+ok &= case_cand(list(range(16353, 16417)), [int(n > 16384) for n in range(16353, 16417)], 2048, 8, 16420, ties=True)
+# 保留的键不足 K 个（-inf 门槛的退路）：小参数 16 块 × 8 = 128 键 < 512；随机保留块（含一块不留、键数 <= K 的查询）
+ok &= case_cand([0, 300, 513, 5000, 5001, 5001, 5002, 5003], [0, 0, 0, 0, 1, 1, 1, 1], 16, 8, 6000)
+ok &= case_cand([5000, 5001, 5002, 5003], [1] * 4, 16, 8, 6000, ties=True)
+ok &= case_cand([5000, 5001, 5002, 5003, 3000, 3001], [1] * 6, 64, 8, 6000, keep_p=0.01)
+ok &= case_cand([5000, 5001, 300, 513, 3000, 3001], [1] * 6, 64, 8, 6000, keep_p=0.3, ties=True)
+ok &= case_cand([5000, 5001, 5002, 5003], [1] * 4, 64, 8, 6000, keep_p=0.0)
 print("idxb kernels:", "ok" if ok else "FAIL")
 sys.exit(0 if ok else 1)
