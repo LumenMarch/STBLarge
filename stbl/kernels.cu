@@ -2432,6 +2432,79 @@ __global__ void k_ds_reduce(int *out, float *vals, const float *val, const int *
 }
 
 
+// STBL_HEAD_MX6=2: the same for the drafts' head read from the MXFP6 copy q6 (stbl_quant_mx6) in place of the FP8 copy:
+// its MXFP4 copy quantized from the MXFP6 values, the bound of their difference, and the window rows in k_gemv_mx6's
+// arithmetic (lane l: values 512 t + 16 l .. + 15 by FMA in order, then the warp's butterfly), bit for bit the full head's.
+__global__ void k_quant_mx4_6(uint8_t *codes, uint8_t *s4, const uint8_t *q6, int rows, int k) {
+    pdl_wait();
+    const size_t b = (size_t)blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31, nblk = k / 32;
+    if (b >= (size_t)rows * nblk) return;
+    const int r = (int)(b / nblk), kb = (int)(b % nblk);
+    const float v = mx6_value(q6, rows, k, r, kb * 32 + lane);
+    const float a = fmaxf(warp_max(fabsf(v)), 6.f * exp2f(-126.f));
+    const float sc = pow2_ceil(a * (1.0f / 6.0f));
+    const float f = fp4_round(fminf(fmaxf(v / sc, -6.f), 6.f)), m = fabsf(f);
+    uint32_t c = m <= 2.f ? (uint32_t)(m * 2.f) : (m <= 4.f ? (uint32_t)m + 2u : 7u);
+    if (f < 0.f) c |= 8u;
+    const uint32_t hi = __shfl_down_sync(0xffffffffu, c, 1);
+    if (!(lane & 1)) codes[b * 16 + lane / 2] = (uint8_t)(c | hi << 4);
+    if (lane == 0) s4[b] = (uint8_t)(__float_as_uint(sc) >> 23);
+}
+
+__global__ void k_ds_bound_6(float *cb, const uint8_t *q6, const uint8_t *codes, const uint8_t *s4, int rows, int k) {
+    pdl_wait();
+    const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, nblk = k / 32;
+    if (r >= rows) return;
+    double d2 = 0, a2 = 0, b2 = 0;
+    for (int i = lane; i < k; i += 32) {
+        const double a = mx6_value(q6, rows, k, r, i);
+        const uint8_t cc = codes[((size_t)r * k + i) / 2];
+        const double b = kFp4[(i & 1) ? cc >> 4 : cc & 15] * (double)e8m0(s4[(size_t)r * nblk + i / 32]);
+        d2 += (a - b) * (a - b), a2 += a * a, b2 += b * b;
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        d2 += __shfl_xor_sync(0xffffffffu, d2, o);
+        a2 += __shfl_xor_sync(0xffffffffu, a2, o);
+        b2 += __shfl_xor_sync(0xffffffffu, b2, o);
+    }
+    if (lane == 0) {
+        const double n = k / 32 + 8, u = 1.0 / (1 << 24), gamma = n * u / (1 - n * u);
+        cb[r] = __double2float_ru((sqrt(d2) + gamma * (sqrt(a2) + sqrt(b2))) * (1 + 1e-9));
+    }
+}
+
+__global__ void k_ds_rows_6(float *val, const uint8_t *q6, int rows, const float *x, const float *bias, int k, const int *cand,
+                            const int *count, int cap) {
+    pdl_wait();
+    const int lane = threadIdx.x & 31, cnt = min(*count, cap), T = k / 512;
+    const size_t rk = (size_t)rows * k;
+    const float *xl = x + 16 * lane;
+    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < cnt; i += gridDim.x * blockDim.x / 32) {
+        const size_t r = cand[i];
+        const uint2 *lo = (const uint2 *)(q6 + r * (k / 2)) + lane;
+        const uint32_t *hi = (const uint32_t *)(q6 + rk / 2 + r * (k / 4)) + lane;
+        const uint8_t *sc = q6 + rk / 2 + rk / 4 + r * (k / 32) + lane / 2;
+        float acc = 0.f;
+        for (int t = 0; t < T; t++) {
+            const uint2 L = lo[32 * t];
+            const uint32_t H = hi[32 * t], cl[2] = {L.x, L.y};
+            const float s = mx6_scale(sc[16 * t]);
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const float2 a = mx6_pair(cl[q / 2], (2 * q) & 3, H, 2 * q, s), b = mx6_pair(cl[q / 2], (2 * q + 1) & 3, H, 2 * q + 1, s);
+                const float4 xv = *(const float4 *)(xl + 512 * t + 4 * q);
+                acc = fmaf(xv.x, a.x, acc);
+                acc = fmaf(xv.y, a.y, acc);
+                acc = fmaf(xv.z, b.x, acc);
+                acc = fmaf(xv.w, b.y, acc);
+            }
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) val[i] = acc + bias[r];
+    }
+}
+
 // ---- fused small kernels (STBL_FUSE) -----------------------------------------------------------------
 // Each one does in one launch what a sequence of the kernels above does, with the same arithmetic per value (same
 // expressions, same per-thread sum order, same reductions), so the results are bit for bit those of the sequence.
@@ -3045,11 +3118,17 @@ int stbl_gemv_mx6_n(float *y, const void *q6, const float *x, size_t xs, int row
 }
 
 void stbl_quant_mx4(void *codes, void *s4, const void *q, const void *scale, int rows, int k, cudaStream_t st) {
+    if (!scale)
+        return launch(k_quant_mx4_6, (unsigned)GRID((size_t)rows * (k / 32), 8), 256, 0, st, (uint8_t *)codes, (uint8_t *)s4,
+                      (const uint8_t *)q, rows, k);
     launch(k_quant_mx4, (unsigned)GRID((size_t)rows * (k / 32), 8), 256, 0, st, (uint8_t *)codes, (uint8_t *)s4, (const uint8_t *)q,
                                                                          (const uint8_t *)scale, rows, k);
 }
 void stbl_ds_bound(float *cb, const void *q, const void *scale, const void *codes, const void *s4, int rows, int k,
                    cudaStream_t st) {
+    if (!scale)
+        return launch(k_ds_bound_6, GRID(rows, 8), 256, 0, st, cb, (const uint8_t *)q, (const uint8_t *)codes, (const uint8_t *)s4,
+                      rows, k);
     launch(k_ds_bound, GRID(rows, 8), 256, 0, st, cb, (const uint8_t *)q, (const uint8_t *)scale, (const uint8_t *)codes,
                                               (const uint8_t *)s4, rows, k);
 }
@@ -3063,7 +3142,8 @@ void stbl_ds_screen(int *out, float *vals, int *count, const float *a, const flo
     cudaMemsetAsync(count, 0, sizeof(int), st);
     launch(k_ds_lo, kScreenParts, 256, 0, st, part, a, bias, cb, xnorm, c, rows);
     launch(k_ds_select, kScreenParts, 256, 0, st, cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, cap);
-    launch(k_ds_rows, 32, 256, 0, st, val, (const uint8_t *)w, (const uint8_t *)scale, x, bias, k, cand, count, cap);
+    if (!scale) launch(k_ds_rows_6, 32, 256, 0, st, val, (const uint8_t *)w, rows, x, bias, k, cand, count, cap);
+    else launch(k_ds_rows, 32, 256, 0, st, val, (const uint8_t *)w, (const uint8_t *)scale, x, bias, k, cand, count, cap);
     launch(k_ds_reduce, 1, 256, 0, st, out, vals, val, cand, count, cap);
 }
 

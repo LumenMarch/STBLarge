@@ -229,6 +229,8 @@ int stbl_gemv_mx6_n(float *y, const void *q6, const float *x, size_t xs, int row
 int stbl_gemv_mx6_r(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, int r, cudaStream_t st);
 // Draft output head screening (STBL_DS_SCREEN): the FP8 copy (q, tile scales) as MXFP4 codes [rows][k / 2] and E8M0
 // scales [rows][k / 32]; cb[r] bounds |L_r - A_r| / |x| for their computed values (before A's BF16 rounding).
+// scale null (STBL_HEAD_MX6=2): q is an MXFP6 copy (stbl_quant_mx6) in place of the FP8 copy, here and in stbl_ds_screen
+// (w, scale), whose exact rows are then stbl_gemv_mx6_n's values.
 void stbl_quant_mx4(void *codes, void *s4, const void *q, const void *scale, int rows, int k, cudaStream_t st);
 void stbl_ds_bound(float *cb, const void *q, const void *scale, const void *codes, const void *s4, int rows, int k,
                    cudaStream_t st);

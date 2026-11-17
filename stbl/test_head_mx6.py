@@ -1,7 +1,9 @@
 """Checks of the STBL_HEAD_MX6 kernels: the MXFP6 (E2M3) copy of BF16 rows (stbl_quant_mx6) against a reference quantizer
 and decoder written here from the layout, its GEMV (stbl_gemv_mx6_n) against float64 within the rounding bound, its row
 bounds (stbl_head_bound_mx6), and the certified screening on them (stbl_head_screen): the full BF16 head's argmax and top
-value bit for bit, the true argmax always among the candidates.
+value bit for bit, the true argmax always among the candidates. STBL_HEAD_MX6=2 (the draft's head on the MXFP6 copy): its
+MXFP4 copy (stbl_quant_mx4 with no scale) against a reference, its bound, and stbl_ds_screen's window rows bit for bit the
+full MXFP6 head's.
   python test_head_mx6.py            random matrices only (seconds, under 1 GB)
   python test_head_mx6.py --real     also the checkpoint's head.weight on the ds1 dumps' head inputs (STBL_HEAD_DUMP
                                      main.bin) and random inputs, next to the FP8 screen: candidate counts (about 5 GB: run
@@ -36,6 +38,12 @@ lib.stbl_gemv_bf16_n.argtypes = [P, P, P, S, I, I, I, I, I, P]
 lib.stbl_quant_fp8_tiles.argtypes = [P, P, P, I, I, P]
 lib.stbl_head_bound.argtypes = [P, P, P, P, I, I, P]
 lib.stbl_head_screen.argtypes = [P, P, P, P, P, I, I, I, I, P, P]
+lib.stbl_quant_mx4.argtypes = [P, P, P, P, I, I, P]
+lib.stbl_ds_bound.argtypes = [P, P, P, P, P, I, I, P]
+lib.stbl_ds_screen_scratch.restype = S
+lib.stbl_ds_screen_scratch.argtypes = [I]
+lib.stbl_ds_screen.argtypes = [P, P, P, P, P, P, P, P, P, P, ctypes.c_float, I, I, I, P, P]
+lib.stbl_norm_ru.argtypes = [P, P, I, I, P]
 CAP = 4096
 results = []
 
@@ -224,6 +232,81 @@ def test_random():
         check_screen(f"head_screen on mx6 {rows}x{k}", w, q6, cb, xl, scr, out)
 
 
+# ---- STBL_HEAD_MX6=2: the draft's head on the MXFP6 copy ----
+def ref_mx4(v):
+    """float32 values [rows][k] -> the MXFP4 copy's values (k_quant_mx4's rule)."""
+    rows, k = v.shape
+    b = v.float().view(rows, k // 32, 32)
+    a = b.abs().amax(-1, keepdim=True).clamp_min(6.0 * 2.0 ** -126) * torch.tensor(1 / 6, dtype=torch.float32)
+    m, e = torch.frexp(a)
+    sc = torch.ldexp(torch.ones_like(a), torch.where(m == 0.5, e - 1, e))
+    t = (b / sc).clamp(-6, 6)
+    x = t.abs()
+    step = torch.where(x < 2, 0.5, torch.where(x < 4, 1.0, 2.0))
+    return (torch.sign(t) * torch.round(x / step) * step * sc).view(rows, k)
+
+
+FP4 = [0, .5, 1, 1.5, 2, 3, 4, 6]
+
+
+def dec_mx4(codes, s4, rows, k):
+    c = codes.to(torch.int64).view(rows, k // 2)
+    nib = torch.stack([c & 15, c >> 4], -1).view(rows, k)
+    mag = torch.tensor(FP4, dtype=torch.float64, device=dev)[nib & 7]
+    v = torch.where(nib >= 8, -mag, mag)
+    return torch.ldexp(v, (s4.to(torch.int64).view(rows, k // 32) - 127).repeat_interleave(32, 1))
+
+
+def test_draft6():
+    g = torch.Generator(device=dev).manual_seed(3)
+    rows, k = 2048, 5120
+    w = (torch.randn(rows, k, device=dev, generator=g) * 0.02)
+    w[1] *= 50
+    w[9] = w[8]
+    w = w.to(torch.bfloat16)
+    q6, _ = quant(w)
+    dq = ref_decode(q6, rows, k)
+    codes = torch.empty(rows * k // 2, device=dev, dtype=torch.uint8)
+    s4 = torch.empty(rows * k // 32, device=dev, dtype=torch.uint8)
+    cb = torch.empty(rows, device=dev)
+    lib.stbl_quant_mx4(p(codes), p(s4), p(q6), None, rows, k, None)
+    lib.stbl_ds_bound(p(cb), p(q6), None, p(codes), p(s4), rows, k, None)
+    torch.cuda.synchronize()
+    d4 = dec_mx4(codes, s4, rows, k)
+    r4 = ref_mx4(dq.float()).double()
+    ok("quant_mx4 from the MXFP6 copy = reference", torch.equal(d4, r4), f"{int((d4 != r4).sum())} differ")
+    n4 = k // 32 + 8
+    gm = n4 * 2.0 ** -24 / (1 - n4 * 2.0 ** -24)
+    need = (dq - d4).norm(dim=1) + gm * (dq.norm(dim=1) + d4.norm(dim=1))
+    ok("ds_bound on the MXFP6 copy >= exact", bool((cb.double() >= need * (1 - 1e-12)).all()))
+    scr = torch.empty(lib.stbl_ds_screen_scratch(CAP), device=dev, dtype=torch.uint8)
+    out = torch.zeros(4, device=dev, dtype=torch.int32)
+    vals = torch.zeros(2, device=dev)
+    cnt = torch.zeros(1, device=dev, dtype=torch.int32)
+    xn = torch.zeros(1, device=dev)
+    bad = 0
+    tests = 0
+    for i in range(40):
+        x = torch.randn(1, k, device=dev, generator=g) * (10.0 if i % 3 == 0 else 1.0)
+        if i % 5 == 0:
+            x = w[[8 if i % 2 else 100]].float() * 3
+        bias = torch.randn(rows, device=dev, generator=g) * 0.1
+        z = gemv6(q6, x, rows, k)[0]
+        full = z + bias
+        top = int(full.argmax())
+        other = full.clone()
+        other[top] = -float("inf")
+        lib.stbl_norm_ru(p(xn), p(x), 1, k, None)
+        lib.stbl_ds_screen(p(out), p(vals), p(cnt), p(z), p(bias), p(cb), p(q6), None, p(x), p(xn), 1.0, rows, k, CAP, p(scr), None)
+        torch.cuda.synchronize()
+        tests += 1
+        if int(cnt) > CAP:
+            continue
+        if int(out[0]) != top or vals[0].item() != full[top].item() or vals[1].item() != other.max().item():
+            bad += 1
+    ok("ds_screen on the MXFP6 copy: window pick, top and second bit for bit the full head's", bad == 0, f"{tests} drafts, {bad} differ")
+
+
 def load_head():
     from safetensors import safe_open
     import json
@@ -342,6 +425,7 @@ def bench_gemv(w, q6, cb, q8, s8, cb8, real, scr, out):
 
 if __name__ == "__main__":
     test_random()
+    test_draft6()
     if "--real" in sys.argv or "--bench" in sys.argv:
         test_real("--bench" in sys.argv)
     print(f"{sum(results)}/{len(results)} passed")

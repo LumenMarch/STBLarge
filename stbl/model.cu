@@ -98,7 +98,9 @@
 // position: the full head. =2 (log only): screens next to the full head and checks them. Candidate counts at close.
 // STBL_HEAD_MX6=1 (with STBL_HEAD_SCREEN; default 0: off): the screen scores every row with an MXFP6 (E2M3, E8M0 scale per
 // 32 values) copy of the BF16 head made at load (517 MB for 129280 x 5120, read in place of the FP8 copy's 662 MB) and
-// its own row bounds, the same certificate (stbl_head_bound_mx6); the draft keeps its FP8 copy.
+// its own row bounds, the same certificate (stbl_head_bound_mx6); the draft keeps its FP8 copy. =2: the draft's head too
+// reads the MXFP6 copy in place of the FP8 one (its MXFP4 screen copy quantized from it, window rows and the full head in
+// stbl_gemv_mx6_n's arithmetic on the FP8-quantized input), so the FP8 copy is not made (STBL_DRAFT_VOCAB unused).
 // STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
@@ -630,6 +632,7 @@ struct stbl_model {
     int head_screen = 0, top1_n = -1;
     uint8_t *head8 = nullptr, *head8_s = nullptr;
     uint8_t *head6 = nullptr;  // STBL_HEAD_MX6: the MXFP6 copy the screen reads instead of head8
+    uint8_t *ds_head6 = nullptr;  // STBL_HEAD_MX6=2: head6, read by the draft's head in place of ds_head8
     float *hs_c = nullptr;
     void *hs_scr = nullptr;
     int *hs_dev = nullptr;
@@ -3657,6 +3660,9 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         if (m->ds_head8) {  // STBL_DS_HEAD8: drafts only steer the verification, so an FP8 head reading half the bytes will do
             stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
             stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, c.vocab, c.dim, 0, n, m->st);
+        } else if (m->ds_head6) {  // STBL_HEAD_MX6=2
+            stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
+            stbl_gemv_mx6_n(m->logits, m->ds_head6, m->xq, (size_t)c.dim, c.vocab, c.dim, n, m->st);
         } else {
             stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
         }
@@ -3708,7 +3714,9 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
                     const void *wp = w4, *sp = s4;
                     stbl_gemv_mxfp4_cols_split(&wp, &sp, &n, xs, ys, 1, V, c.dim, m->st);
                     stbl_norm_ru(m->ds_xnorm, m->xq, n, c.dim, m->st);
-                    if (m->ds_chk)  // STBL_DS_SCREEN=2: the full head too, to check every screened draft against
+                    if (m->ds_chk && m->ds_head6)  // STBL_DS_SCREEN=2: the full head too, to check every screened draft against
+                        stbl_gemv_mx6_n(m->ds_chk, m->ds_head6, m->xq, (size_t)c.dim, V, c.dim, n, m->st);
+                    else if (m->ds_chk)
                         stbl_gemv_fp8_n(m->ds_chk, m->ds_head8, m->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
                 }
             }
@@ -3723,7 +3731,8 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
                                      m->ds_pi, m->ds_pv2, m->st);
                 else
                     stbl_ds_screen(m->ds_ids + k, m->ds_top2 + 2 * k, m->ds_cnt + k, m->logits + (size_t)k * V, m->ds_bias,
-                                   m->ds_cb, m->ds_head8, m->ds_head8_s, m->xq + (size_t)k * c.dim, m->ds_xnorm + k,
+                                   m->ds_cb, m->ds_head6 ? m->ds_head6 : m->ds_head8, m->ds_head6 ? nullptr : m->ds_head8_s,
+                                   m->xq + (size_t)k * c.dim, m->ds_xnorm + k,
                                    m->ds_screen_c, V, c.dim, kScreenCap, m->ds_scr, m->st);
                 if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
                 CK(cudaMemcpyAsync(hv, m->ds_emb, R * 4, cudaMemcpyDeviceToHost, m->st));
@@ -3911,6 +3920,18 @@ uint64_t expert_srcs(const StDir &f, Layer &l, const std::string &pre, int exper
     return l.exp_bytes[0] + l.exp_bytes[1] + l.exp_bytes[2];
 }
 
+// STBL_HEAD_MX6 at least `level`: the MXFP6 copy of the output head (made once; false when off or the shape is not covered).
+bool head6_make(stbl_model *m, int level) {
+    const Cfg &c = m->c;
+    const char *e = getenv("STBL_HEAD_MX6");
+    if (!e || !e[0] || atoi(e) < level || c.dim % 512) return false;
+    if (!m->head6) {
+        CK(cudaMalloc(&m->head6, stbl_mx6_bytes(c.vocab, c.dim)));
+        stbl_quant_mx6(m->head6, m->head, c.vocab, c.dim, m->st);
+    }
+    return true;
+}
+
 void load_dspark(stbl_model *m, uint64_t slot) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
@@ -3985,9 +4006,13 @@ void load_dspark(stbl_model *m, uint64_t slot) {
     CK(cudaMalloc(&m->ds_ids, kMaxPos * sizeof(int)));
     CK(cudaMalloc(&m->ds_pi, 256 * sizeof(int)));
     if (const char *h8 = getenv("STBL_DS_HEAD8"); !h8 || !h8[0] || atoi(h8)) {  // the draft's output head in FP8 (=0: BF16)
-        CK(cudaMalloc(&m->ds_head8, (size_t)c.vocab * c.dim));
-        CK(cudaMalloc(&m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
-        stbl_quant_fp8_tiles(m->ds_head8, m->ds_head8_s, m->head, c.vocab, c.dim, m->st);
+        if (head6_make(m, 2)) {  // STBL_HEAD_MX6=2: MXFP6 instead
+            m->ds_head6 = m->head6;
+        } else {
+            CK(cudaMalloc(&m->ds_head8, (size_t)c.vocab * c.dim));
+            CK(cudaMalloc(&m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
+            stbl_quant_fp8_tiles(m->ds_head8, m->ds_head8_s, m->head, c.vocab, c.dim, m->st);
+        }
         CK(cudaStreamSynchronize(m->st));
         // STBL_DS_SCREEN=1: the drafts' head scored by an MXFP4 copy of the FP8 copy, exact (FP8) on the rows within
         // STBL_DS_SCREEN_C (default 0.1) times their error bound of the top two; =2 also counts the drafts where the full
@@ -4000,8 +4025,9 @@ void load_dspark(stbl_model *m, uint64_t slot) {
             m->ds_cb = dalloc(c.vocab), m->ds_xnorm = dalloc(kMaxPos);
             CK(cudaMalloc(&m->ds_scr, stbl_ds_screen_scratch(kScreenCap)));
             CK(cudaMalloc(&m->ds_cnt, kMaxPos * sizeof(int)));
-            stbl_quant_mx4(m->ds_q4, m->ds_q4_s, m->ds_head8, m->ds_head8_s, c.vocab, c.dim, m->st);
-            stbl_ds_bound(m->ds_cb, m->ds_head8, m->ds_head8_s, m->ds_q4, m->ds_q4_s, c.vocab, c.dim, m->st);
+            const void *hq = m->ds_head6 ? (const void *)m->ds_head6 : m->ds_head8, *hs = m->ds_head6 ? nullptr : m->ds_head8_s;
+            stbl_quant_mx4(m->ds_q4, m->ds_q4_s, hq, hs, c.vocab, c.dim, m->st);
+            stbl_ds_bound(m->ds_cb, hq, hs, m->ds_q4, m->ds_q4_s, c.vocab, c.dim, m->st);
             if (ds == 2) {
                 m->ds_chk = dalloc((size_t)kMaxPos * c.vocab);
                 CK(cudaMalloc(&m->ds_chk_id, 4 * sizeof(int)));
@@ -4258,9 +4284,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
 void head_screen_init(stbl_model *m) {
     const Cfg &c = m->c;
     m->hs_c = dalloc(c.vocab);
-    if (const char *e = getenv("STBL_HEAD_MX6"); e && e[0] && atoi(e) && c.dim % 512 == 0) {
-        CK(cudaMalloc(&m->head6, stbl_mx6_bytes(c.vocab, c.dim)));
-        stbl_quant_mx6(m->head6, m->head, c.vocab, c.dim, m->st);
+    if (head6_make(m, 1)) {
         stbl_head_bound_mx6(m->hs_c, m->head, m->head6, c.vocab, c.dim, m->st);
     } else if (m->ds_head8) {
         m->head8 = m->ds_head8, m->head8_s = m->ds_head8_s;
@@ -4435,7 +4459,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
     const char *hs = getenv("STBL_HEAD_SCREEN");
-    m->head_screen = hs && hs[0] ? atoi(hs) : m->ds_head8 ? 1 : 0;
+    m->head_screen = hs && hs[0] ? atoi(hs) : m->ds_head8 || m->ds_head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
     if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
         m->lwp = new PfState();
