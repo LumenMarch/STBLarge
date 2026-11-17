@@ -684,7 +684,7 @@ struct stbl_model {
     int nur_n = 0, nur_promote = 1, nur_keep = 0;
     bool nur_pf = true, nur_idle = true;
     int expert_early = 2;  // STBL_EXPERT_EARLY
-    // STBL_DIRECT_SLOT=1 (default 0: off): the expert cache is host NUMA memory (cuMemCreate, mapped for the GPU and the CPU)
+    // STBL_DIRECT_SLOT (default on; STBL_DIRECT_SLOT=0 turns it off): the expert cache is host NUMA memory (cuMemCreate, mapped for the GPU and the CPU)
     // and the drive reads experts straight into their slots (O_DIRECT; per range the dio_align-aligned middle in place, the
     // unaligned head and tail blocks through the stage, copied by the CPU); a piece has landed at its last completion. The
     // prefill buffers get device memory of their own (pf_dev) instead of borrowed slots. Checked at load (O_DIRECT memory
@@ -4526,7 +4526,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
             posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
-    if (const char *ds = getenv("STBL_DIRECT_SLOT"); ds && ds[0] && atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
+    if (const char *ds = getenv("STBL_DIRECT_SLOT"); !ds || !ds[0] || atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
