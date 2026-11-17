@@ -96,11 +96,11 @@
 // the rows that can be the top one, and only those are computed from the BF16 head in the full head's arithmetic, so the
 // tokens and the top logits (stbl_top1) are the full head's bit for bit; more than kScreenCap candidates at a
 // position: the full head. =2 (log only): screens next to the full head and checks them. Candidate counts at close.
-// STBL_HEAD_MX6=1 (with STBL_HEAD_SCREEN; default 0: off): the screen scores every row with an MXFP6 (E2M3, E8M0 scale per
-// 32 values) copy of the BF16 head made at load (517 MB for 129280 x 5120, read in place of the FP8 copy's 662 MB) and
-// its own row bounds, the same certificate (stbl_head_bound_mx6); the draft keeps its FP8 copy. =2: the draft's head too
-// reads the MXFP6 copy in place of the FP8 one (its MXFP4 screen copy quantized from it, window rows and the full head in
-// stbl_gemv_mx6_n's arithmetic on the FP8-quantized input), so the FP8 copy is not made (STBL_DRAFT_VOCAB unused).
+// STBL_HEAD_MX6=2 (default; 0: off): STBL_HEAD_SCREEN scores every row with an MXFP6 (E2M3, E8M0 scale per 32 values) copy
+// of the BF16 head made at load (517 MB for 129280 x 5120, read in place of the FP8 copy's 662 MB) and its own row bounds,
+// the same certificate (stbl_head_bound_mx6), and the draft's head reads that copy too in place of an FP8 one (its MXFP4
+// screen copy quantized from it, window rows and the full head in stbl_gemv_mx6_n's arithmetic on the FP8-quantized
+// input), so no FP8 copy is made (STBL_DRAFT_VOCAB unused). =1: the screen only; the draft keeps its FP8 copy.
 // STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
@@ -3924,7 +3924,7 @@ uint64_t expert_srcs(const StDir &f, Layer &l, const std::string &pre, int exper
 bool head6_make(stbl_model *m, int level) {
     const Cfg &c = m->c;
     const char *e = getenv("STBL_HEAD_MX6");
-    if (!e || !e[0] || atoi(e) < level || c.dim % 512) return false;
+    if ((e && e[0] ? atoi(e) : 2) < level || c.dim % 512) return false;
     if (!m->head6) {
         CK(cudaMalloc(&m->head6, stbl_mx6_bytes(c.vocab, c.dim)));
         stbl_quant_mx6(m->head6, m->head, c.vocab, c.dim, m->st);
