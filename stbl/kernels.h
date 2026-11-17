@@ -217,6 +217,16 @@ void stbl_head_bound(float *cb, const void *w, const void *q, const void *scale,
 void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n,
                       int cap, void *scratch, cudaStream_t st);
 size_t stbl_head_screen_scratch(int n, int cap);
+// STBL_HEAD_MX6: an MXFP6 (E2M3, E8M0 scale per 32 values) copy of BF16 rows w (rows x k, k % 32 == 0) in
+// stbl_mx6_bytes(rows, k) bytes (layout at k_quant_mx6); cb[r] bounds |y_r - z_r| / |x| for y_r stbl_gemv_bf16's value
+// of row r and z_r stbl_gemv_mx6_n's (as stbl_head_bound for the FP8 copy, so stbl_head_screen takes z and cb as they are).
+size_t stbl_mx6_bytes(int rows, int k);
+void stbl_quant_mx6(void *q6, const void *w, int rows, int k, cudaStream_t st);
+void stbl_head_bound_mx6(float *cb, const void *w, const void *q6, int rows, int k, cudaStream_t st);
+// z [n][rows] = the MXFP6 rows times x [n][k] (stride xs), n <= 8; 0 (nothing queued) unless k % 512 == 0, x 16-byte
+// aligned and xs % 4 == 0. _r: r rows per warp (1, 2, 4; 0: by n), for measuring.
+int stbl_gemv_mx6_n(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, cudaStream_t st);
+int stbl_gemv_mx6_r(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, int r, cudaStream_t st);
 // Draft output head screening (STBL_DS_SCREEN): the FP8 copy (q, tile scales) as MXFP4 codes [rows][k / 2] and E8M0
 // scales [rows][k / 32]; cb[r] bounds |L_r - A_r| / |x| for their computed values (before A's BF16 rounding).
 void stbl_quant_mx4(void *codes, void *s4, const void *q, const void *scale, int rows, int k, cudaStream_t st);

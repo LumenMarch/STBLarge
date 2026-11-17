@@ -96,6 +96,9 @@
 // the rows that can be the top one, and only those are computed from the BF16 head in the full head's arithmetic, so the
 // tokens and the top logits (stbl_top1) are the full head's bit for bit; more than kScreenCap candidates at a
 // position: the full head. =2 (log only): screens next to the full head and checks them. Candidate counts at close.
+// STBL_HEAD_MX6=1 (with STBL_HEAD_SCREEN; default 0: off): the screen scores every row with an MXFP6 (E2M3, E8M0 scale per
+// 32 values) copy of the BF16 head made at load (517 MB for 129280 x 5120, read in place of the FP8 copy's 662 MB) and
+// its own row bounds, the same certificate (stbl_head_bound_mx6); the draft keeps its FP8 copy.
 // STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
@@ -626,6 +629,7 @@ struct stbl_model {
     // (=2) positions where screening and the full head disagree
     int head_screen = 0, top1_n = -1;
     uint8_t *head8 = nullptr, *head8_s = nullptr;
+    uint8_t *head6 = nullptr;  // STBL_HEAD_MX6: the MXFP6 copy the screen reads instead of head8
     float *hs_c = nullptr;
     void *hs_scr = nullptr;
     int *hs_dev = nullptr;
@@ -4193,7 +4197,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     int hs[kMaxPos][4];
     bool full = !screen;
     if (screen) {  // STBL_HEAD_SCREEN
-        stbl_gemv_fp8w_n(m->logits, m->head8, m->head8_s, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
+        if (m->head6) stbl_gemv_mx6_n(m->logits, m->head6, m->xn, (size_t)c.dim, c.vocab, c.dim, n, m->st);
+        else stbl_gemv_fp8w_n(m->logits, m->head8, m->head8_s, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
         stbl_head_screen(m->hs_dev, m->logits, m->hs_c, m->head, m->xn, c.vocab, c.dim, n, kScreenCap, m->hs_scr, m->st);
         CK(cudaMemcpyAsync(hs, m->hs_dev, sizeof(int) * 4 * n, cudaMemcpyDeviceToHost, m->st));
         CK(cudaStreamSynchronize(m->st));  // also completes the stream (one_hot)
@@ -4248,18 +4253,23 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     }
 }
 
-// STBL_HEAD_SCREEN: the FP8 copy of the output head (the draft's if loaded) and each row's bound.
+// STBL_HEAD_SCREEN: the FP8 copy of the output head (the draft's if loaded), or with STBL_HEAD_MX6 an MXFP6 copy, and
+// each row's bound.
 void head_screen_init(stbl_model *m) {
     const Cfg &c = m->c;
-    if (m->ds_head8) {
+    m->hs_c = dalloc(c.vocab);
+    if (const char *e = getenv("STBL_HEAD_MX6"); e && e[0] && atoi(e) && c.dim % 512 == 0) {
+        CK(cudaMalloc(&m->head6, stbl_mx6_bytes(c.vocab, c.dim)));
+        stbl_quant_mx6(m->head6, m->head, c.vocab, c.dim, m->st);
+        stbl_head_bound_mx6(m->hs_c, m->head, m->head6, c.vocab, c.dim, m->st);
+    } else if (m->ds_head8) {
         m->head8 = m->ds_head8, m->head8_s = m->ds_head8_s;
     } else {
         CK(cudaMalloc(&m->head8, (size_t)c.vocab * c.dim));
         CK(cudaMalloc(&m->head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
         stbl_quant_fp8_tiles(m->head8, m->head8_s, m->head, c.vocab, c.dim, m->st);
     }
-    m->hs_c = dalloc(c.vocab);
-    stbl_head_bound(m->hs_c, m->head, m->head8, m->head8_s, c.vocab, c.dim, m->st);
+    if (!m->head6) stbl_head_bound(m->hs_c, m->head, m->head8, m->head8_s, c.vocab, c.dim, m->st);
     CK(cudaMalloc(&m->hs_scr, stbl_head_screen_scratch(kMaxPos, kScreenCap)));
     CK(cudaMalloc(&m->hs_dev, kMaxPos * 4 * sizeof(int)));
     CK(cudaStreamSynchronize(m->st));
@@ -5072,8 +5082,8 @@ void stbl_close(stbl_model *m) {
             if (k) h += " " + std::to_string(lo) + "-" + std::to_string(std::min(hi, kScreenCap)) + ":" + std::to_string(k);
         }
         const size_t over = v.end() - std::upper_bound(v.begin(), v.end(), kScreenCap);
-        fprintf(stderr, "stbl: head screen: %zu positions, candidates median %d p90 %d p99 %d max %d; histogram%s >%d:%zu; "
-                "full-head forwards %llu; mismatches %llu\n", v.size(), q(0.5), q(0.9), q(0.99), v.back(), h.c_str(), kScreenCap,
+        fprintf(stderr, "stbl: head screen%s: %zu positions, candidates median %d p90 %d p99 %d max %d; histogram%s >%d:%zu; "
+                "full-head forwards %llu; mismatches %llu\n", m->head6 ? " (mx6)" : "", v.size(), q(0.5), q(0.9), q(0.99), v.back(), h.c_str(), kScreenCap,
                 over, (unsigned long long)m->hs_fallback, (unsigned long long)m->hs_bad);
     }
     if (m && !m->dss_counts.empty()) {  // STBL_DS_SCREEN
