@@ -3107,7 +3107,7 @@ void stbl_head_bound_mx6(float *cb, const void *w, const void *q6, int rows, int
 }
 int stbl_gemv_mx6_r(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, int r, cudaStream_t st) {
     if (k % 512 || ((uintptr_t)x & 15) || xs % 4 || n < 1 || n > kCols) return 0;
-    if (!r) r = n <= 4 ? 4 : 2;
+    if (!r) r = 4;  // whole head: 220-231 GB/s at 1-8 columns (2 rows per warp: 173 GB/s at 8)
     if (r == 1) gemv_mx6<1>(y, (const uint8_t *)q6, x, xs, rows, k, n, st);
     else if (r == 2) gemv_mx6<2>(y, (const uint8_t *)q6, x, xs, rows, k, n, st);
     else gemv_mx6<4>(y, (const uint8_t *)q6, x, xs, rows, k, n, st);
