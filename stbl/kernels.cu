@@ -169,8 +169,7 @@ struct GemvSel {  // this block's matrix, picked with constant indices (a runtim
     const uint8_t *s;
     int rows, round_out, bx;
 };
-__device__ __forceinline__ GemvSel gm_pick(const GemvM &g) {
-    const int b = blockIdx.x;
+__device__ __forceinline__ GemvSel gm_pick(const GemvM &g, int b = blockIdx.x) {
     if (b >= g.b0[2]) return {g.y[2], g.w[2], g.s[2], g.rows[2], g.round_out[2], b - g.b0[2]};
     if (b >= g.b0[1]) return {g.y[1], g.w[1], g.s[1], g.rows[1], g.round_out[1], b - g.b0[1]};
     return {g.y[0], g.w[0], g.s[0], g.rows[0], g.round_out[0], b};
@@ -543,13 +542,18 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
 // half block i of each 16-block chunk (its 32 bytes by two 16-byte loads), weights and inputs loaded a chunk ahead into
 // registers. Both rows read the same staged inputs, and the block's 8 warps share each chunk over 16 rows; the block
 // sums go through shared memory and lane h NC + c adds those of row rb + h, column c in block order. Products, trees and
-// additions are those of k_gemv_fp8_n.
+// additions are those of k_gemv_fp8_n. Its shared memory comes from the kernel (CvSmem; STBL_HC_RIDE shares it).
 template <int NC>
-__device__ __forceinline__ void gemv_fp8_cv(float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k,
-                                            int round_out, int bx) {
+struct CvSmem {
+    float ps[8][NC][33];
+    __align__(16) float xs[NC * 16 * 36];
+};
+template <int NC>
+__device__ __forceinline__ void gemv_fp8_cv(CvSmem<NC> &sm, float *y, const uint8_t *w, const uint8_t *scale, const float *x,
+                                            int rows, int k, int round_out, int bx) {
     constexpr int NB = 16, XQ = (NC * NB * 8 + 255) / 256;
-    __shared__ float ps[8][NC][33];
-    __shared__ __align__(16) float xs[NC * NB * 36];
+    auto &ps = sm.ps;
+    auto &xs = sm.xs;
     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, h = lane / NB, li = lane % NB;
     const int rb = (bx * 8 + warp) * 2, nblk = k / 32, rr = min(rb + h, rows - 1);
     const uint8_t *wr = w + (size_t)rr * k + 32 * li, *sr = scale + (size_t)(rr / 32) * nblk + li;
@@ -623,12 +627,14 @@ __device__ __forceinline__ void gemv_fp8_cv(float *y, const uint8_t *w, const ui
 template <int NC>
 __global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv(float *y, const uint8_t *w, const uint8_t *scale, const float *x,
                                                         int rows, int k, int round_out) {
-    gemv_fp8_cv<NC>(y, w, scale, x, rows, k, round_out, blockIdx.x);
+    __shared__ CvSmem<NC> sm;
+    gemv_fp8_cv<NC>(sm, y, w, scale, x, rows, k, round_out, blockIdx.x);
 }
 template <int NC>
 __global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv_m(GemvM g, const float *x, int k) {
+    __shared__ CvSmem<NC> sm;
     const GemvSel m = gm_pick(g);
-    gemv_fp8_cv<NC>(m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
+    gemv_fp8_cv<NC>(sm, m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
 }
 
 // The block's 8 rows share each 32-block chunk of the n inputs, staged in shared memory (each 32-value
@@ -1067,14 +1073,19 @@ __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
 // 16-byte aligned fn and x.
 constexpr int kHcChunk = 1024;
 
-// block b of k_hc_dot_pos (also block b of k_hc_fused)
+// block b of k_hc_dot_pos (also block b of k_hc_fused); its shared memory comes from the kernel (HcSmem)
 template <int NP>
-__device__ __forceinline__ void hc_dot_block(const float *x, const float *fn, int n, int mix, int b) {
+struct HcSmem {
+    float4 sf[kHcChunk / 4], sx[NP][kHcChunk / 4];
+    float part[8];
+};
+template <int NP>
+__device__ __forceinline__ void hc_dot_block(HcSmem<NP> &sm, const float *x, const float *fn, int n, int mix, int b) {
     constexpr int A = 12 / (1 + NP) > 2 ? 12 / (1 + NP) : 2;  // chunks in flight
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     if (b >= mix) {
         const int p = b - mix;
-        __shared__ float part[8];
+        auto &part = sm.part;
         x += (size_t)p * n;
         float s = 0.f;
 #pragma unroll 40
@@ -1090,7 +1101,8 @@ __device__ __forceinline__ void hc_dot_block(const float *x, const float *fn, in
         return;
     }
     const int m = b;
-    __shared__ float4 sf[kHcChunk / 4], sx[NP][kHcChunk / 4];
+    auto &sf = sm.sf;
+    auto &sx = sm.sx;
     const float4 *f4 = (const float4 *)(fn + (size_t)m * n), *x4 = (const float4 *)x;
     const int n4 = n / 4;
     float4 rf[A], rx[A][NP];
@@ -1133,7 +1145,8 @@ __device__ __forceinline__ void hc_dot_block(const float *x, const float *fn, in
 template <int NP>
 __global__ void __launch_bounds__(256) k_hc_dot_pos(const float *x, const float *fn, int n, int mix) {
     pdl_wait();
-    hc_dot_block<NP>(x, fn, n, mix, blockIdx.x);
+    __shared__ HcSmem<NP> sm;
+    hc_dot_block<NP>(sm, x, fn, n, mix, blockIdx.x);
 }
 
 // stbl_lens_pre: rows 0 .. hc - 1 of fn (row hc: the sum of squares) dotted with each position's x, block (c, r) over column
@@ -2611,32 +2624,86 @@ __global__ void __launch_bounds__(256) k_hc_pre_norm(float *out, float *q, float
 // hc_pre_norm of position p, from pre_in (written before this launch; it reads none of this launch's outputs).
 __device__ unsigned g_hc_done;  // k_hc_fused's dot blocks finished; the last one sets it back to 0
 
-template <int NP, int PER>
-__global__ void __launch_bounds__(256) k_hc_fused(float *pre, float *post, float *comb, const float *scale, const float *base,
-                                                  int iters, float hc_eps, float *out, float *q, float *t0, const float *pre_in,
-                                                  const float *weight, float eps, const float *x, const float *fn, int dim) {
+// k_hc_fused's dot block b < 24 + NP (hc 4), then the Sinkhorn in the last one to finish (counted in *done, reset by it)
+template <int NP>
+__device__ __forceinline__ void hc_dot_sinkhorn(HcSmem<NP> &sm, unsigned *done, float *pre, float *post, float *comb,
+                                                const float *scale, const float *base, int iters, float hc_eps, float eps,
+                                                const float *x, const float *fn, int dim, int b) {
     constexpr int HC = 4, mix = (2 + HC) * HC;
-    const int n = HC * dim, b = blockIdx.x;
-    pdl_wait();
-    if (b >= mix + NP) {
-        hc_pre_norm_block<PER, HC>(b - mix - NP, out, q, t0, x, pre_in, weight, HC, dim, eps);
-        return;
-    }
-    hc_dot_block<NP>(x, fn, n, mix, b);
+    const int n = HC * dim;
+    hc_dot_block<NP>(sm, x, fn, n, mix, b);
     __shared__ bool last;
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(&g_hc_done, 1u) == mix + NP - 1;
+    if (threadIdx.x == 0) last = atomicAdd(done, 1u) == mix + NP - 1;
     __syncthreads();
     if (!last) return;
     __threadfence();
     __shared__ float mixes[NP][65];
     const int w = threadIdx.x / 32;
-    if (threadIdx.x == 0) g_hc_done = 0;
+    if (threadIdx.x == 0) *done = 0;
     if (w >= NP) return;
     for (int i = threadIdx.x & 31; i <= mix; i += 32) mixes[w][i] = __ldcg(g_hc_part + w * 65 + i);
     __syncwarp();
     hc_sinkhorn_warp<HC>(pre + w * HC, post + w * HC, comb + w * HC * HC, mixes[w], scale, base, HC, dim, iters, eps, hc_eps);
+}
+
+template <int NP, int PER>
+__global__ void __launch_bounds__(256) k_hc_fused(float *pre, float *post, float *comb, const float *scale, const float *base,
+                                                  int iters, float hc_eps, float *out, float *q, float *t0, const float *pre_in,
+                                                  const float *weight, float eps, const float *x, const float *fn, int dim) {
+    constexpr int HC = 4, mix = (2 + HC) * HC;
+    const int b = blockIdx.x;
+    pdl_wait();
+    if (b >= mix + NP) {
+        hc_pre_norm_block<PER, HC>(b - mix - NP, out, q, t0, x, pre_in, weight, HC, dim, eps);
+        return;
+    }
+    __shared__ HcSmem<NP> sm;
+    hc_dot_sinkhorn<NP>(sm, &g_hc_done, pre, post, comb, scale, base, iters, hc_eps, eps, x, fn, dim, b);
+}
+
+// STBL_HC_RIDE: k_hc_fused's dot + Sinkhorn blocks (b < 24 + NC, numbered as there) in front of a GEMV's blocks, in one
+// grid of 256-thread blocks; each block runs its own code (the GEMV blocks numbered from 0 as in their own launch), the two
+// sharing the kernel's shared memory. The hc blocks wait for the previous kernel (they read x) and let the next one launch
+// only by exiting, after their writes.
+__device__ unsigned g_hc_ride_done;  // the hc blocks of a ride launch finished; the last one sets it back to 0
+template <int NC>
+union RideSmem {
+    CvSmem<NC> g;
+    HcSmem<NC> h;
+};
+template <int NP>
+__device__ __forceinline__ void hc_ride_block(HcSmem<NP> &sm, const StblHcRide &r) {
+    cudaGridDependencySynchronize();
+    hc_dot_sinkhorn<NP>(sm, &g_hc_ride_done, r.pre, r.post, r.comb, r.scale, r.base, r.iters, r.hc_eps, r.eps, r.x, r.fn, r.dim,
+                        blockIdx.x);
+}
+__global__ void k_gemv_fp8_hc(StblHcRide r, float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k,
+                              int round_out) {
+    __shared__ HcSmem<1> sm;
+    if (blockIdx.x < 25) return hc_ride_block<1>(sm, r);
+    gemv_fp8(y, w, scale, x, rows, k, round_out, blockIdx.x - 25);
+}
+__global__ void k_gemv_fp8_m_hc(StblHcRide r, GemvM g, const float *x, int k) {
+    __shared__ HcSmem<1> sm;
+    if (blockIdx.x < 25) return hc_ride_block<1>(sm, r);
+    const GemvSel m = gm_pick(g, blockIdx.x - 25);
+    gemv_fp8(m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
+}
+template <int NC>
+__global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv_hc(StblHcRide r, float *y, const uint8_t *w, const uint8_t *scale,
+                                                           const float *x, int rows, int k, int round_out) {
+    __shared__ RideSmem<NC> sm;
+    if (blockIdx.x < 24 + NC) return hc_ride_block<NC>(sm.h, r);
+    gemv_fp8_cv<NC>(sm.g, y, w, scale, x, rows, k, round_out, blockIdx.x - (24 + NC));
+}
+template <int NC>
+__global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv_m_hc(StblHcRide r, GemvM g, const float *x, int k) {
+    __shared__ RideSmem<NC> sm;
+    if (blockIdx.x < 24 + NC) return hc_ride_block<NC>(sm.h, r);
+    const GemvSel m = gm_pick(g, blockIdx.x - (24 + NC));
+    gemv_fp8_cv<NC>(sm.g, m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
 }
 
 // RMSNorm of row blockIdx.x (out), then: q != null: act_quant_fp8 of out into q; cs != null: RoPE of out's last `rope`
@@ -2792,6 +2859,54 @@ int stbl_gemv_multi(int fp8, int nm, float *const *y, const void *const *w, cons
             WVM(2) WVM(3) WVM(4) WVM(5) WVM(6) WVM(7) WVM(8)
 #undef WVM
         }
+    }
+    return 1;
+}
+// STBL_HC_RIDE
+int stbl_hc_ride_ok(int hc, int dim, const float *x, const float *fn, int n) {
+    return !kernels_old() && hc == 4 && dim == 20 * 256 && n >= 1 && n <= 8 && !(((uintptr_t)x | (uintptr_t)fn) & 15);
+}
+static bool ride_ok(const StblHcRide *r, int n) {
+    return stbl_hc_ride_ok(r->hc, r->dim, r->x, r->fn, n) && (n == 1 || !kernels_old(2));
+}
+int stbl_gemv_fp8_n_hc(const StblHcRide *r, float *y, const void *w, const void *scale, const float *x, int rows, int k,
+                       int round_out, int n, cudaStream_t st) {
+    if (!ride_ok(r, n)) return 0;
+    const uint8_t *wb = (const uint8_t *)w, *sb = (const uint8_t *)scale;
+    switch (n) {
+        case 1: launch(k_gemv_fp8_hc, 25 + GRID(rows, 8), 256, 0, st, *r, y, wb, sb, x, rows, k, round_out); break;
+#define FP8C(c) case c: launch(k_gemv_fp8_cv_hc<c>, 24 + c + GRID(rows, 16), 256, 0, st, *r, y, wb, sb, x, rows, k, round_out); break;
+        FP8C(2) FP8C(3) FP8C(4) FP8C(5) FP8C(6) FP8C(7) FP8C(8)
+#undef FP8C
+    }
+    return 1;
+}
+int stbl_gemv_multi_hc(const StblHcRide *r, int nm, float *const *y, const void *const *w, const void *const *s, const int *rows,
+                       const int *round_out, const float *x, int k, int n, cudaStream_t st) {
+    if (nm < 2 || nm > 3 || !ride_ok(r, n)) return 0;
+    const int per = n > 1 ? 16 : 8;  // rows per block, as in stbl_gemv_multi
+    GemvM g = {};
+    for (int i = 0; i < nm; i++) {
+        g.y[i] = y[i], g.w[i] = w[i], g.s[i] = (const uint8_t *)s[i];
+        g.rows[i] = rows[i], g.round_out[i] = round_out[i], g.b0[i + 1] = g.b0[i] + GRID(rows[i], per);
+    }
+    for (int i = nm + 1; i < 4; i++) g.b0[i] = g.b0[nm];
+    const int nb = g.b0[nm];
+    switch (n) {
+        case 1: launch(k_gemv_fp8_m_hc, 25 + nb, 256, 0, st, *r, g, x, k); break;
+#define FP8M(c) case c: launch(k_gemv_fp8_cv_m_hc<c>, 24 + c + nb, 256, 0, st, *r, g, x, k); break;
+        FP8M(2) FP8M(3) FP8M(4) FP8M(5) FP8M(6) FP8M(7) FP8M(8)
+#undef FP8M
+    }
+    return 1;
+}
+int stbl_hc_ride_alone(const StblHcRide *r, int n, cudaStream_t st) {
+    if (!ride_ok(r, n)) return 0;
+    switch (n) {
+        case 1: launch(k_gemv_fp8_hc, 25, 256, 0, st, *r, nullptr, nullptr, nullptr, nullptr, 0, 0, 0); break;
+#define HA(c) case c: launch(k_gemv_fp8_cv_hc<c>, 24 + c, 256, 0, st, *r, nullptr, nullptr, nullptr, nullptr, 0, 0, 0); break;
+        HA(2) HA(3) HA(4) HA(5) HA(6) HA(7) HA(8)
+#undef HA
     }
     return 1;
 }

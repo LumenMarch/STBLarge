@@ -102,6 +102,22 @@ int stbl_hc_pre_norm(float *out, float *q, float *t0, const float *x, const floa
 int stbl_hc_fused(float *pre, float *post, float *comb, float *out, float *q, float *t0, const float *x, const float *fn,
                   const float *scale, const float *base, const float *pre_in, const float *weight, int hc, int dim, int iters,
                   float eps, float hc_eps, int n, cudaStream_t st);
+// STBL_HC_RIDE: stbl_hc_fused's dot products + Sinkhorn (pre / post / comb from x and fn, bit for bit) as 24 + n extra
+// blocks in front of a GEMV's grid: stbl_gemv_fp8_n_hc = stbl_gemv_fp8_n, stbl_gemv_multi_hc = stbl_gemv_multi(1, ...)
+// (FP8; xs 0), each GEMV bit for bit; stbl_hc_ride_alone: the hc blocks alone. Shapes: stbl_hc_ride_ok (as stbl_hc_fused);
+// 0 = not covered, nothing queued.
+typedef struct {
+    float *pre, *post, *comb;
+    const float *scale, *base, *x, *fn;
+    int hc, dim, iters;
+    float eps, hc_eps;
+} StblHcRide;
+int stbl_hc_ride_ok(int hc, int dim, const float *x, const float *fn, int n);
+int stbl_gemv_fp8_n_hc(const StblHcRide *r, float *y, const void *w, const void *scale, const float *x, int rows, int k,
+                       int round_out, int n, cudaStream_t st);
+int stbl_gemv_multi_hc(const StblHcRide *r, int nm, float *const *y, const void *const *w, const void *const *s, const int *rows,
+                       const int *round_out, const float *x, int k, int n, cudaStream_t st);
+int stbl_hc_ride_alone(const StblHcRide *r, int n, cudaStream_t st);
 // RMSNorm of rows x into out, then act_quant_fp8 of out into q (if q); with cs: instead RoPE of out's last `rope` columns
 // (row y at table cs, position (pos0 ? *pos0 : 0) + y) and act_quant_fp8 in place.
 int stbl_norm_q(float *out, float *q, const float *x, const float *weight, int rows, int dim, float eps, const float *cs,

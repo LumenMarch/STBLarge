@@ -507,6 +507,12 @@ struct stbl_model {
     int gmerge = 15;
     // STBL_HC_FUSE (default 1, =0 off): a layer half's hc_dot_pos + hc_mixes + hc_pre_norm in one launch (stbl_hc_fused, bit for bit)
     bool hc_fuse = true;
+    // STBL_HC_RIDE=N (default 0: off; 1..8): in forwards of up to N positions a layer half's hc dot products + Sinkhorn
+    // (stbl_hc_fused's blocks writing pre / post / comb) ride in front of a later GEMV's grid, attention: wq_b, ffn: the shared
+    // expert's w1 + w3 (stbl_gemv_*_hc, bit for bit); stbl_hc_pre_norm alone stays in place. ride: queued by that GEMV.
+    int hc_ride = 0;
+    StblHcRide ride = {};
+    bool ride_on = false;
     float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
     float *pre_mix0 = nullptr, *h0 = nullptr;
@@ -2016,6 +2022,21 @@ void lens_input(stbl_model *m, int il, const float *res, int n) {
     }
 }
 
+// STBL_HC_RIDE: the pending hc blocks on their own when the GEMV meant to carry them did not
+void ride_flush(stbl_model *m, int n) {
+    if (!m->ride_on) return;
+    m->ride_on = false;
+    if (!stbl_hc_ride_alone(&m->ride, n, m->st)) throw std::runtime_error("STBL_HC_RIDE: hc shape not covered");
+}
+// STBL_HC_RIDE: whether this layer half's hc blocks ride (then pending in m->ride)
+bool ride_set(stbl_model *m, int n, float *pre, const float *x, const float *fn, const float *scale, const float *base) {
+    const Cfg &c = m->c;
+    if (n > m->hc_ride || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
+    m->ride = {pre, m->post, m->comb, scale, base, x, fn, c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps};
+    m->ride_on = true;
+    return true;
+}
+
 // The front half of the MoE: the routers, their scores to the host behind route_ev[il & 1], the shared expert.
 // res (STBL_LENS): the stream after layer il's attention, for the next layer's router.
 void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = nullptr) {
@@ -2091,7 +2112,9 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
         float *sy[2] = {m->moe_g, m->moe_u};
         const void *sw[2] = {l.sh_w1.w, l.sh_w3.w}, *ss[2] = {l.sh_w1.s, l.sh_w3.s};
         const int sr[2] = {l.sh_w1.rows, l.sh_w3.rows}, s1[2] = {1, 1};
-        if (!sm || !stbl_gemv_multi(1, 2, sy, sw, ss, sr, s1, sxq, 0, l.sh_w1.k, n, m->st)) {
+        if (sm && m->ride_on && stbl_gemv_multi_hc(&m->ride, 2, sy, sw, ss, sr, s1, sxq, l.sh_w1.k, n, m->st)) {
+            m->ride_on = false;
+        } else if (!sm || !stbl_gemv_multi(1, 2, sy, sw, ss, sr, s1, sxq, 0, l.sh_w1.k, n, m->st)) {
             stbl_gemv_fp8_n(m->moe_g, l.sh_w1.w, l.sh_w1.s, sxq, l.sh_w1.rows, l.sh_w1.k, 1, n, m->st);
             stbl_gemv_fp8_n(m->moe_u, l.sh_w3.w, l.sh_w3.s, sxq, l.sh_w3.rows, l.sh_w3.k, 1, n, m->st);
         }
@@ -2099,6 +2122,7 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
         gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
         gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == DT_F8_E4M3);
     }
+    ride_flush(m, n);
     const float one = 1.f;
     if ((m->fuse & 2) && l.sh_w2.type == DT_F8_E4M3 &&
         stbl_swiglu_q_batch(nullptr, m->xq, m->moe_g, m->moe_u, &one, 1, c.swiglu_limit, n * c.inter, m->st))
@@ -2982,8 +3006,12 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
             rope_pos(m, ratio, m->kvs, c.head_dim, n, 1, c.head_dim, 0);
             stbl_act_quant_fp8(m->kvs, n * c.head_dim, m->st);
         }
-        if (q2 && l.wq_b.type == DT_F8_E4M3) stbl_gemv_fp8_n(m->q, l.wq_b.w, l.wq_b.s, m->xq2, l.wq_b.rows, l.wq_b.k, 1, n, m->st);
-        else gemv_n(m, l.wq_b, m->q, m->qr, n, true);
+        if (q2 && l.wq_b.type == DT_F8_E4M3) {
+            if (m->ride_on && stbl_gemv_fp8_n_hc(&m->ride, m->q, l.wq_b.w, l.wq_b.s, m->xq2, l.wq_b.rows, l.wq_b.k, 1, n, m->st))
+                m->ride_on = false;
+            else stbl_gemv_fp8_n(m->q, l.wq_b.w, l.wq_b.s, m->xq2, l.wq_b.rows, l.wq_b.k, 1, n, m->st);
+        } else gemv_n(m, l.wq_b, m->q, m->qr, n, true);
+        ride_flush(m, n);
         rope_pos(m, ratio, m->q, qd, n, c.heads, c.head_dim, 0);
         if (ratio) {
             if (l.kv_source) {  // STBL_GEMV_MERGE bit 8: wkv and wgate in one launch
@@ -4077,10 +4105,12 @@ void block_front(stbl_model *m, int il, int n) {
     Layer &l = m->L[il];
     graph_part(m, gkey(m, il, n, 0), [&] {
         bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == DT_F8_E4M3;
-        const bool hf = f0 && m->hc_fuse && !(m->fuse_skip & 64) &&
+        const bool rd = f0 && m->hc_fuse && !(m->fuse_skip & 64) &&
+                        ride_set(m, n, m->pre_attn, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0]);
+        const bool hf = !rd && f0 && m->hc_fuse && !(m->fuse_skip & 64) &&
                         stbl_hc_fused(m->pre_attn, m->post, m->comb, m->xn, m->xq, m->t0, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0],
                                       m->pre_mix, l.norm[0], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-        if (!hf)
+        if (!hf && !rd)
             stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
                             c.sinkhorn, c.eps, c.hc_eps, n, m->st);
         if (hf) {
@@ -4120,10 +4150,12 @@ void block_front(stbl_model *m, int il, int n) {
         stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);
         const bool xe = moe_xq_early(m, l);
         const bool fn = ((m->fuse & 1) && !(m->fuse_skip & 32)) || xe;
-        const bool hf = fn && m->hc_fuse && !(m->fuse_skip & 64) &&
+        const bool rd = fn && m->hc_fuse && !(m->fuse_skip & 64) &&
+                        ride_set(m, n, m->pre_ffn, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1]);
+        const bool hf = !rd && fn && m->hc_fuse && !(m->fuse_skip & 64) &&
                         stbl_hc_fused(m->pre_ffn, m->post, m->comb, m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, l.hc_fn[1],
                                       l.hc_scale[1], l.hc_base[1], m->pre_attn, l.norm[1], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, n, m->st);
-        if (!hf)
+        if (!hf && !rd)
             stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
                             c.sinkhorn, c.eps, c.hc_eps, n, m->st);
         if (fn && (m->fuse_skip & 64)) stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
@@ -4646,6 +4678,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->fuse_skip = atoi(fs);
     if (const char *gm = getenv("STBL_GEMV_MERGE"); gm && gm[0]) m->gmerge = atoi(gm) & 15;
     if (const char *hf = getenv("STBL_HC_FUSE"); hf && hf[0]) m->hc_fuse = atoi(hf) != 0;
+    if (const char *hr = getenv("STBL_HC_RIDE"); hr && hr[0]) m->hc_ride = std::max(0, std::min(8, atoi(hr)));
     m->xq2 = dalloc(NP * c.q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
     m->pre_mix0 = m->pre_mix, m->h0 = m->h;
