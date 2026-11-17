@@ -4554,10 +4554,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         for (int d : m->rfd)
             if (d >= 0) close(d);
         m->rfd = f.fd;
-        if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {
-            for (size_t i = 0; i < f.fd.size(); i++) m->cc_fd[f.fd[i]] = open(f.paths[i].c_str(), O_RDONLY);
-            fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
-        }
+    }
+    if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
+        for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
+        fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
     }
     if ((m->eng_ngram - 1) * m->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
     CK(cudaMallocHost(&m->eng_stage, (size_t)kMaxPos * std::max<size_t>(m->eng_layers.size(), 1) * 64 * 264));
