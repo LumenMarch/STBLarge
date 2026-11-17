@@ -355,18 +355,18 @@ def test_real(bench):
             print(f"skip {name}: no {path}")
             continue
         xl = [torch.from_numpy(r).to(dev) for r in read_main(path, D)]
-        first = first or xl
+        if first is None or name == "en-story":  # en-story (622 forwards) for the inputs below and the bench
+            first = xl
         c6, c8, u6 = check_screen(f"real {name} ({len(xl)} forwards)", w, q6, cb, xl, scr, out, (q8, s8, cb8))
         print(f"    candidates per position  MXFP6 {pct(c6)} | FP8 {pct(c8)}; over {CAP}: MXFP6 "
               f"{sum(c > CAP for c in c6)} FP8 {sum(c > CAP for c in c8)}; per forward (union, MXFP6) {pct(u6)}", flush=True)
     if first:
         g = torch.Generator(device=dev).manual_seed(2)
-        xs = torch.cat(first[:200])
-        sd = xs.std(0)
+        sd = torch.cat(first[:200]).std(0)
         xl = []
         for i in range(0, 200, 4):  # real states with noise, random of the real per-coordinate scale, scaled real
             n = 1 + i % 8
-            a = torch.cat(first[i:i + 2])[:n]
+            a = torch.cat([first[(i + d) % len(first)] for d in range(8)])[:n]
             xl.append((a + torch.randn(a.shape, device=dev, generator=g) * sd * 0.3).contiguous())
             xl.append((torch.randn(n, D, device=dev, generator=g) * sd).contiguous())
             xl.append((a * (0.1 if i % 8 < 4 else 10.0)).contiguous())
