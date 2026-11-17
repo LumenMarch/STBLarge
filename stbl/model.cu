@@ -334,6 +334,7 @@ struct Uring {
     int cpu = -1;         // STBL_IO_CPU
     int pf_busy = 0, pf_max = 0;  // prefetch pieces reading or copying (reader thread only), and the cap
     int bg_busy = 0, bg_max = 2, with_demand = 0;  // background pieces busy and cap; prefetch pieces allowed beside demand
+    unsigned sq_n = 0;       // submission ring entries
     int depth = 0;           // stages reading at most (STBL_PF_DEFER: the rest hold staged pieces, state 3)
     std::deque<int> staged;  // STBL_PF_DEFER: stages holding a read prefetch piece not yet copied, oldest first
     bool stop = false;
@@ -1225,6 +1226,10 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
 void uring_loop(stbl_model *m) {
     Uring &u = *m->ur;
     int reading = 0, extra = 0;  // reads in flight; of them, STBL_DIRECT_SLOT reads past a piece's first two
+    const char *dd = getenv("STBL_DS_DEBUG");  // STBL_DS_DEBUG=1: log submissions, completions and stalls
+    const bool dbg = dd && dd[0] && atoi(dd);
+    long dbg_n = 0;
+    auto dbg_t = std::chrono::steady_clock::now();
     if (u.cpu >= 0) {  // STBL_IO_CPU
         cpu_set_t cs;
         CPU_ZERO(&cs);
@@ -1328,10 +1333,23 @@ void uring_loop(stbl_model *m) {
                 sub(buf, start, m->direct ? (need + kAlign - 1) & ~(kAlign - 1) : need, need, bi);
             }
             bf.state = 1, bf.reads = nr, bf.bad = false;
+            if (dbg && dbg_n++ < 400)
+                fprintf(stderr, "stbl: ds-debug piece buf %d layer %d e %d dir %d reads %d nf %d\n", i, pc.layer, pc.e, (int)pc.dir, nr, bf.nf);
             trace_ev(m, bf.rq.left ? 'D' : bf.rq.bg ? 'B' : 'Q', pc.layer, pc.e);
         }
         __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
         reading += (int)queued, extra += (int)qextra;
+        if (dbg && queued && (queued > u.sq_n || dbg_n++ < 400))
+            fprintf(stderr, "stbl: ds-debug submit %u (extra %u) reading %d extra %d sq %u%s\n", queued, qextra, reading, extra,
+                    u.sq_n, queued > u.sq_n ? " SQ OVERFLOW" : "");
+        if (dbg && reading && std::chrono::steady_clock::now() - dbg_t > std::chrono::seconds(2)) {
+            dbg_t = std::chrono::steady_clock::now();
+            fprintf(stderr, "stbl: ds-debug stall? reading %d extra %d copying %d staged %zu bufs:", reading, extra, (int)copying,
+                    u.staged.size());
+            for (int i = 0; i < (int)u.b.size(); i++)
+                if (u.b[i].state) fprintf(stderr, " %d:s%d/r%d", i, u.b[i].state, u.b[i].reads);
+            fprintf(stderr, "\n");
+        }
         if (!reading && !copying && !(m->gpu_wait.load() && !u.staged.empty())) {
             std::unique_lock<std::mutex> lk(u.mu);
             if (u.stop) break;
@@ -1350,6 +1368,10 @@ void uring_loop(stbl_model *m) {
             Uring::Buf &bf = u.b[c.user_data / 8];
             head++, reaped++, reading--, extra -= c.user_data % 8 >= 2;
             if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 8]) bf.bad = true;
+            if (dbg && (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 8] || dbg_n++ < 400))
+                fprintf(stderr, "stbl: ds-debug cqe buf %llu read %llu res %d need %llu reads left %d reading %d\n",
+                        (unsigned long long)(c.user_data / 8), (unsigned long long)(c.user_data % 8), c.res,
+                        (unsigned long long)bf.need[c.user_data % 8], bf.reads - 1, reading);
             if (--bf.reads) continue;
             trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
             if (bf.rq.pc.dir && !bf.bad)  // STBL_DIRECT_SLOT: the head / tail bytes from the stage
@@ -1399,6 +1421,7 @@ void ring_setup(Uring &u, unsigned entries) {
     u.sq_arr = (unsigned *)(sq + pr.sq_off.array);
     u.cq_head = (unsigned *)(cq + pr.cq_off.head), u.cq_tail = (unsigned *)(cq + pr.cq_off.tail);
     u.cq_mask = (unsigned *)(cq + pr.cq_off.ring_mask), u.cqes = (io_uring_cqe *)(cq + pr.cq_off.cqes);
+    u.sq_n = pr.sq_entries;
 }
 
 void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
@@ -1411,7 +1434,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     u->spin = sp && sp[0] ? atoi(sp) : 1;
     u->cpu = ic && ic[0] ? atoi(ic) : -1;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
-    ring_setup(*u, 2 * depth);  // two reads per piece
+    ring_setup(*u, (m->dslot ? 6 : 2) * depth);  // two reads per piece (STBL_DIRECT_SLOT: up to six)
     const int nb = depth + extra;
     u->b.resize(nb);
     std::vector<iovec> iov(nb);
