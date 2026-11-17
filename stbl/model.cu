@@ -702,6 +702,13 @@ struct stbl_model {
     std::vector<int> nur_freed;  // pf_mu: slots of abandoned nursery prefetches whose last piece has landed
     std::vector<int> nur_hold;   // promoted experts that this moe() call routed (its kernels may read them): free at the next
     uint32_t nur_tick = 0;
+    // STBL_DIRECT_SLOT: per cache slot, the ds_tick of the last moe() / ds_moe() call whose kernels read it; take_slot
+    // skips a slot of the current call (its kernels may still be queued: a direct read is outside the stream order)
+    std::vector<uint32_t> ds_use;
+    uint32_t ds_tick = 1;
+    uint64_t ds_skip = 0;                   // take_slot: candidates skipped as read by the current call
+    std::unordered_map<int, int> cc_fd;     // STBL_CACHE_CHECK=1: O_DIRECT descriptor -> buffered one
+    std::atomic<uint64_t> cc_n{0}, cc_bad{0};  // STBL_CACHE_CHECK: direct pieces compared, differing
     int nur_copying = -1;  // the slot whose promotion copy is queued on nur_st (one at a time)
     cudaStream_t nur_st = nullptr;
     cudaEvent_t nur_ev = nullptr, nur_cev = nullptr;  // the GPU's work before a read wait; the promotion copy's end
@@ -1032,12 +1039,28 @@ bool read_direct(stbl_model *m, uint8_t *stage, int fd, uint64_t off, uint64_t b
     return true;
 }
 
+// STBL_CACHE_CHECK: a direct read's codes and scales in the slot against the file (buffered descriptor).
+void cache_check(stbl_model *m, const Piece &pc) {
+    auto it = m->cc_fd.find(pc.fd);
+    if (it == m->cc_fd.end()) return;
+    std::vector<uint8_t> b(pc.bytes + pc.bytes / 16);
+    const bool rd = pread(it->second, b.data(), pc.bytes, pc.off) == (ssize_t)pc.bytes &&
+                    pread(it->second, b.data() + pc.bytes, pc.bytes / 16, pc.soff) == (ssize_t)(pc.bytes / 16);
+    const bool bad = !rd || memcmp(b.data(), pc.dst, pc.bytes) || memcmp(b.data() + pc.bytes, pc.sdst, pc.bytes / 16);
+    m->cc_n++;
+    if (bad && m->cc_bad++ < 8)
+        fprintf(stderr, "stbl: STBL_CACHE_CHECK: layer %d expert %d piece at %llu differs\n", pc.layer, pc.e, (unsigned long long)pc.off);
+}
+
 // Reads a piece into `stage` and queues its landing in the cache slot on st; false on a failed read or launch.
 // STBL_DIRECT_SLOT (pc.dir): read into the slot, nothing queued.
 bool land_piece(stbl_model *m, uint8_t *stage, const Piece &pc, cudaStream_t st) {
-    if (pc.dir)
-        return read_direct(m, stage, pc.fd, pc.off, pc.bytes, pc.dst) &&
-               read_direct(m, stage, pc.fd, pc.soff, pc.bytes / 16, pc.sdst);
+    if (pc.dir) {
+        const bool ok = read_direct(m, stage, pc.fd, pc.off, pc.bytes, pc.dst) &&
+                        read_direct(m, stage, pc.fd, pc.soff, pc.bytes / 16, pc.sdst);
+        if (ok && !m->cc_fd.empty()) cache_check(m, pc);
+        return ok;
+    }
     const uint8_t *w = read_range(m, stage, pc.fd, pc.off, pc.bytes);
     const uint8_t *s = w ? read_range(m, stage + kScaleAt, pc.fd, pc.soff, pc.bytes / 16) : nullptr;
     return s && land_copy(pc, w, s, st) == 0;
@@ -1331,6 +1354,7 @@ void uring_loop(stbl_model *m) {
             trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
             if (bf.rq.pc.dir && !bf.bad)  // STBL_DIRECT_SLOT: the head / tail bytes from the stage
                 for (int k = 0; k < bf.nf; k++) memcpy(bf.fdst[k], bf.fsrc[k], bf.flen[k]);
+            if (bf.rq.pc.dir && !bf.bad && !m->cc_fd.empty()) cache_check(m, bf.rq.pc);
             if (bf.rq.pc.nur || bf.rq.pc.dir) {  // STBL_NURSERY / STBL_DIRECT_SLOT: read in place, nothing to copy
                 uring_done(m, bf.rq, !bf.bad);
                 bf.state = 0;
@@ -1469,6 +1493,10 @@ int take_slot(stbl_model *m) {
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
         if (!m->wave_pin.empty() && std::find(m->wave_pin.begin(), m->wave_pin.end(), *it) != m->wave_pin.end()) continue;
+        if (m->dslot && m->ds_use[ec.where.find(*it)->second.first] == m->ds_tick) {  // STBL_DIRECT_SLOT: still read
+            m->ds_skip++;
+            continue;
+        }
         if (m->ev_long_on) {  // STBL_EVICT_LONG: the job lookup only for a slot whose count would win
             const double f = m->ev_freq[(size_t)(*it >> 32) * m->c.experts + (uint32_t)*it];
             if (best != ec.lru.end() && f >= best_f) {
@@ -1794,6 +1822,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
     expert_pieces(m, layer, e, dst, ps);
     ec.lru.push_front(key);
     ec.where[key] = {(int)((dst - ec.mem) / ec.slot_bytes), ec.lru.begin()};
+    if (m->dslot) m->ds_use[(dst - ec.mem) / ec.slot_bytes] = m->ds_tick;
     *ptr = dst;
     return 1;
 }
@@ -2168,6 +2197,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     float *rh = m->route_h;
     const size_t RS = (size_t)kMaxPos * E;
     CK(cudaEventSynchronize(m->route_ev[il & 1]));
+    m->ds_tick++;  // STBL_DIRECT_SLOT: the kernels of the calls before have run
     if (m->etrace) fprintf(stderr, "early: routed %d\n", il);
     const bool wv = m->wave_layer == il;  // STBL_WAVE: compare the stall's rows with this layer's input while the host routes
     if (wv) {
@@ -2361,8 +2391,10 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     // Cached experts of this layer are touched first so that a miss cannot evict one of them.
     for (int e : routed_all) {
         auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
-        if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
-        else if (auto nt = m->nur_where.find((uint64_t)il << 32 | (uint32_t)e); nt != m->nur_where.end()) m->nur[nt->second].tick = m->nur_tick;
+        if (it != m->ec.where.end()) {
+            m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+            if (m->dslot) m->ds_use[it->second.first] = m->ds_tick;
+        } else if (auto nt = m->nur_where.find((uint64_t)il << 32 | (uint32_t)e); nt != m->nur_where.end()) m->nur[nt->second].tick = m->nur_tick;
     }
     if (m->ev_long > 0 && !m->ev_long_on && m->pos - m->ev_long_from >= m->ev_long) ev_long_set(m, true);
     if (m->ev_tail > 0) {  // decayed use counts, each use weighted exp((clock - ev_pos0) / ev_half)
@@ -3478,10 +3510,12 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         for (size_t u = 0; u < us.size(); u++) ew[u] = m->ds_exp + ((size_t)L * E + us[u]) * m->ec.slot_bytes;
     } else {
         const int il = c.layers + L;
+        m->ds_tick++;  // STBL_DIRECT_SLOT: to_host synced the stream
         const uint64_t h0 = m->ec.hits, m0 = m->ec.misses;
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
             if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+            if (it != m->ec.where.end() && m->dslot) m->ds_use[it->second.first] = m->ds_tick;
             if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
         }
         std::vector<Piece> ps;
@@ -4473,6 +4507,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
+    if (m->dslot) m->ds_use.assign(slots, 0);
     if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
     const char *rt = getenv("STBL_READ_THREADS");
     const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
@@ -4496,6 +4531,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         for (int d : m->rfd)
             if (d >= 0) close(d);
         m->rfd = f.fd;
+        if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {
+            for (size_t i = 0; i < f.fd.size(); i++) m->cc_fd[f.fd[i]] = open(f.paths[i].c_str(), O_RDONLY);
+            fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
+        }
     }
     if ((m->eng_ngram - 1) * m->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
     CK(cudaMallocHost(&m->eng_stage, (size_t)kMaxPos * std::max<size_t>(m->eng_layers.size(), 1) * 64 * 264));
@@ -5067,6 +5106,9 @@ void stbl_close(stbl_model *m) {
         if (m->spec_log) fclose(m->spec_log);
     }
     if (m && m->ev_long > 0) fprintf(stderr, "stbl: evict long: switched on %llu times\n", (unsigned long long)m->ev_long_switches);
+    if (m && m->dslot)
+        fprintf(stderr, "stbl: direct slot: %llu eviction candidates skipped as still read; cache check %llu pieces, %llu differ\n",
+                (unsigned long long)m->ds_skip, (unsigned long long)m->cc_n.load(), (unsigned long long)m->cc_bad.load());
     if (m && m->ev_scans)
         fprintf(stderr, "stbl: evict scans %llu, %.1f ms in all (%.2f us each), %.0f slots looked at each\n",
                 (unsigned long long)m->ev_scans, m->ev_scan_ms, 1e3 * m->ev_scan_ms / m->ev_scans, (double)m->ev_seen / m->ev_scans);
