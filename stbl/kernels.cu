@@ -2679,13 +2679,14 @@ __device__ __forceinline__ void hc_ride_block(HcSmem<NP> &sm, const StblHcRide &
     hc_dot_sinkhorn<NP>(sm, &g_hc_ride_done, r.pre, r.post, r.comb, r.scale, r.base, r.iters, r.hc_eps, r.eps, r.x, r.fn, r.dim,
                         blockIdx.x);
 }
-__global__ void k_gemv_fp8_hc(StblHcRide r, float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k,
+// one column: the residency of k_gemv_fp8 / k_gemv_fp8_m kept (the hc blocks' registers spill instead)
+__global__ void __launch_bounds__(256, 5) k_gemv_fp8_hc(StblHcRide r, float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k,
                               int round_out) {
     __shared__ HcSmem<1> sm;
     if (blockIdx.x < 25) return hc_ride_block<1>(sm, r);
     gemv_fp8(y, w, scale, x, rows, k, round_out, blockIdx.x - 25);
 }
-__global__ void k_gemv_fp8_m_hc(StblHcRide r, GemvM g, const float *x, int k) {
+__global__ void __launch_bounds__(256, 6) k_gemv_fp8_m_hc(StblHcRide r, GemvM g, const float *x, int k) {
     __shared__ HcSmem<1> sm;
     if (blockIdx.x < 25) return hc_ride_block<1>(sm, r);
     const GemvSel m = gm_pick(g, blockIdx.x - 25);

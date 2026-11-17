@@ -507,7 +507,7 @@ struct stbl_model {
     int gmerge = 15;
     // STBL_HC_FUSE (default 1, =0 off): a layer half's hc_dot_pos + hc_mixes + hc_pre_norm in one launch (stbl_hc_fused, bit for bit)
     bool hc_fuse = true;
-    // STBL_HC_RIDE=N (default 0: off; 1..8): in forwards of up to N positions a layer half's hc dot products + Sinkhorn
+    // STBL_HC_RIDE=mask (default 0: off; bit n - 1: forwards of n positions): a layer half's hc dot products + Sinkhorn
     // (stbl_hc_fused's blocks writing pre / post / comb) ride in front of a later GEMV's grid, attention: wq_b, ffn: the shared
     // expert's w1 + w3 (stbl_gemv_*_hc, bit for bit); stbl_hc_pre_norm alone stays in place. ride: queued by that GEMV.
     int hc_ride = 0;
@@ -2031,7 +2031,7 @@ void ride_flush(stbl_model *m, int n) {
 // STBL_HC_RIDE: whether this layer half's hc blocks ride (then pending in m->ride)
 bool ride_set(stbl_model *m, int n, float *pre, const float *x, const float *fn, const float *scale, const float *base) {
     const Cfg &c = m->c;
-    if (n > m->hc_ride || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
+    if (!(m->hc_ride >> (n - 1) & 1) || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
     m->ride = {pre, m->post, m->comb, scale, base, x, fn, c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps};
     m->ride_on = true;
     return true;
@@ -4678,7 +4678,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->fuse_skip = atoi(fs);
     if (const char *gm = getenv("STBL_GEMV_MERGE"); gm && gm[0]) m->gmerge = atoi(gm) & 15;
     if (const char *hf = getenv("STBL_HC_FUSE"); hf && hf[0]) m->hc_fuse = atoi(hf) != 0;
-    if (const char *hr = getenv("STBL_HC_RIDE"); hr && hr[0]) m->hc_ride = std::max(0, std::min(8, atoi(hr)));
+    if (const char *hr = getenv("STBL_HC_RIDE"); hr && hr[0]) m->hc_ride = atoi(hr) & 255;
     m->xq2 = dalloc(NP * c.q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
     m->pre_mix0 = m->pre_mix, m->h0 = m->h;
