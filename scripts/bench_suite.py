@@ -7,7 +7,8 @@
 用法（DIR 默认 STBL_BENCH，否则仓库内 bench/；模型目录 --model DIR，默认 STBL_OFFICIAL，否则 ~/models/DeepSeek-V4.1-Flash-1017）：
   bench_suite.py fetch [--bench DIR]                       下载钉死版本的基准文件（只取用到的样本）
   bench_suite.py build [--bench DIR]                       编码成 token id：DIR/inputs/<样本>.json
-  bench_suite.py run OUT NAME [--bench DIR] [--lib SO] [--tokens N]  跑一个样本（N：每轮生成上限）：OUT/NAME.pt（逐轮 token id）、OUT/NAME.json（统计）
+  bench_suite.py run OUT NAME [--bench DIR] [--lib SO] [--tokens N]  跑一个样本（N：每轮生成上限）：OUT/NAME.ids.json（逐轮 token id 与文本）、
+                                                           OUT/NAME.top.npz（每个生成 token 的前一 / 两名 logit，float16，第 t 轮为 arr_t）、OUT/NAME.json（统计）
   bench_suite.py summary OUT [--bench DIR]                 汇总表与合并平均
 
 多轮会话（tau-*）：不用模拟用户，按数据集记录的轨迹回放——用户话语与工具结果取自轨迹，助手每一轮由模型贪心生成
@@ -24,6 +25,8 @@ import os
 import sys
 import time
 import urllib.request
+
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
@@ -126,8 +129,9 @@ def tau_tool(path):
 def build(bench):
     sys.path.insert(0, os.path.join(CKPT, "encoding"))
     from encoding import encode_messages
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(CKPT)
+    sys.path.insert(0, os.path.join(APP, "stbl"))
+    from run import Tok
+    tok = Tok(CKPT)
 
     def enc(msgs):
         return encode_messages(msgs, thinking_mode="chat")
@@ -173,11 +177,9 @@ def build(bench):
 
 
 def run(out_path, name, bench, lib_path, tokens=0):
-    import torch
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
-    from run import VerifyCost, drafts_to_verify
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(CKPT)
+    from run import Tok, VerifyCost, drafts_to_verify
+    tok = Tok(CKPT)
     eos = tok.eos_token_id
     spec = json.load(open(f"{bench}/inputs/{name}.json"))
     turns, cap = [t["ids"] for t in spec["turns"]], spec["tokens"]
@@ -215,9 +217,9 @@ def run(out_path, name, bench, lib_path, tokens=0):
 
     def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)；筛选时 logits 只有第一名 [n][1]
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
-        buf = torch.empty(len(toks), 1 if screen else vocab, dtype=torch.float32)
-        check(lib.stbl_step_n(m, arr, len(toks), None if screen else ctypes.c_void_p(buf.data_ptr()), nx))
-        if screen and lib.stbl_top1(m, ctypes.c_void_p(buf.data_ptr())) != len(toks):
+        buf = np.empty((len(toks), 1 if screen else vocab), np.float32)
+        check(lib.stbl_step_n(m, arr, len(toks), None if screen else ctypes.c_void_p(buf.ctypes.data), nx))
+        if screen and lib.stbl_top1(m, ctypes.c_void_p(buf.ctypes.data)) != len(toks):
             sys.exit("stbl: no top logits after a screened forward")
         return buf, list(nx)
 
@@ -253,7 +255,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         lib.stbl_top1.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
     def top(row):  # 每个生成 token 存前两名 logit；筛选时只有第一名（top1）
-        return row.topk(1 if screen else 2).values
+        return row[:1].copy() if screen else np.sort(np.partition(row, -2)[-2:])[::-1].copy()
     print(f"suite: {name} loaded in {time.time() - t0:.0f}s, ctx {ctx}, {len(turns)} turns, cap {cap}", flush=True)
 
     fed, gens, top2, stats, pending = [], [], [], [], []
@@ -261,8 +263,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
         feed = pending + ids
         t0 = time.time()
         if layerwise:
-            buf = torch.empty(1, vocab, dtype=torch.float32)
-            nx = [check(lib.stbl_prefill(m, (ctypes.c_int * len(feed))(*feed), len(feed), ctypes.c_void_p(buf.data_ptr())))]
+            buf = np.empty((1, vocab), np.float32)
+            nx = [check(lib.stbl_prefill(m, (ctypes.c_int * len(feed))(*feed), len(feed), ctypes.c_void_p(buf.ctypes.data)))]
         else:
             for p in range(0, len(feed), 8):
                 buf, nx = step_n(feed[p:p + 8])
@@ -323,7 +325,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
               f"decode {len(out)} tokens {dec_s:.1f}s ({st['decode_tok_s']} tok/s), {st['tokens_per_pass']} tokens/pass, "
               f"verify {st['verify_ms']} ms, {st['misses_per_token']} misses/token, eos {st['eos']}", flush=True)
         gens.append(out)
-        top2.append(torch.stack(tops).half())
+        top2.append(np.stack(tops).astype(np.float16))
         pending = [out[-1]] + ([] if out[-1] == eos else [eos])  # 最后一个输出 token 未喂；截断的一轮补 EOS 收尾
     lib.stbl_close(m)
     gen = sum(len(g) - 1 for g in gens)
@@ -335,8 +337,9 @@ def run(out_path, name, bench, lib_path, tokens=0):
            "prefill_tok_s": round(sum(map(len, fed)) / pre, 2),
            "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
            "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3)}
-    torch.save({"name": name, "fed_ids": fed, "gen_ids": gens, "top1" if screen else "top2": top2,
-                "text": [tok.decode(g) for g in gens]}, f"{out_path}/{name}.pt")
+    json.dump({"name": name, "fed_ids": fed, "gen_ids": gens, "top": "top1" if screen else "top2",
+               "text": [tok.decode(g) for g in gens]}, open(f"{out_path}/{name}.ids.json", "w"), ensure_ascii=False)
+    np.savez(f"{out_path}/{name}.top.npz", *top2)
     json.dump(res, open(f"{out_path}/{name}.json", "w"), indent=1)
     print(f"suite: {name} decode {res['decode_tok_s']} tok/s over {gen} tokens; prefill {res['prefill_tokens']} tokens "
           f"{pre:.0f}s ({res['prefill_tok_s']} tok/s)", flush=True)
