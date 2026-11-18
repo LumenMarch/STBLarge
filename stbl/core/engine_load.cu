@@ -572,14 +572,12 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
         CK(cudaStreamCreateWithPriority(&m->sp_st, cudaStreamNonBlocking, lo));
         CK(cudaEventCreateWithFlags(&m->sp_ready, cudaEventDisableTiming));
-        int rmax = 1;
-        for (int r : c.ds->ratio) rmax = std::max(rmax, r);
         m->sp_h = dalloc(NP * n), m->ds->sp_res = dalloc(NP * n);
         m->ds->sp_sub = dalloc(NP * c.dim), m->sp_sub0 = dalloc(NP * c.dim), m->sp_xn = dalloc(NP * c.dim);
         m->ds->sp_pre_attn = dalloc(NP * c.hc), m->ds->sp_pre_ffn = dalloc(NP * c.hc), m->ds->sp_post = dalloc(NP * c.hc);
         m->ds->sp_comb = dalloc(NP * c.hc * c.hc), m->sp_router = dalloc(NP * c.experts);
-        m->ds->sp_cap = (NP + 2 * rmax + NP + 1) * (size_t)c.ds->head_dim + (NP + 1) * (size_t)c.ds->idim;
-        m->ds->sp_save = dalloc(m->ds->sp_cap);
+        m->guess_cap = guess_cap(m);  // from the state list
+        m->guess_mem = dalloc(m->guess_cap);
         CK(cudaMalloc(&m->ds->sp_picks, NP * c.ds->index_topk * sizeof(int)));
         CK(cudaMallocHost(&m->sp_rh, NP * c.experts * sizeof(float)));
         m->sp_router2 = dalloc(NP * c.experts);

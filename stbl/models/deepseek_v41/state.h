@@ -122,10 +122,7 @@ struct DsState {
     // attention's cache writes
     float *sp_res = nullptr, *sp_sub = nullptr;
     float *sp_pre_attn = nullptr, *sp_pre_ffn = nullptr, *sp_post = nullptr, *sp_comb = nullptr;
-    float *sp_save = nullptr;
     int *sp_picks = nullptr;
-    size_t sp_cap = 0, sp_used = 0;
-    std::vector<std::tuple<float *, float *, size_t>> sp_keep;
     std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
     float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window slots' saved rows [layer][kMaxPos][head_dim]
 };

@@ -192,6 +192,11 @@ struct stbl_model {
         int j;
     };
     StateList state;  // the recipe's state list (core/state_list.h)
+    // STBL_SPEC_LOG / STBL_SPEC_CHECK / STBL_SPEC_PF: the rows of the state a guess's front half writes, saved first and put
+    // back after (guess_save / guess_restore): the save area and its records (destination, saved copy, floats)
+    float *guess_mem = nullptr;
+    size_t guess_cap = 0, guess_used = 0;
+    std::vector<std::tuple<float *, float *, size_t>> guess_keep;
     int batch_pos0 = 0, batch_n = 0;
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;

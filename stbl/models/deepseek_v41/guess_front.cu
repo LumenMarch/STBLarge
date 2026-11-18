@@ -3,23 +3,14 @@
 
 // ---- STBL_SPEC: the next layer's routing, guessed while a layer waits for its reads ---------------------
 
-// Saves n floats at dst into the spec save area; spec_front puts them back.
-void spec_keep(stbl_model *m, float *dst, size_t n) {
-    if (m->ds->sp_used + n > m->ds->sp_cap) throw std::runtime_error("spec save area full");
-    float *saved = m->ds->sp_save + m->ds->sp_used;
-    CK(cudaMemcpyAsync(saved, dst, n * 4, cudaMemcpyDeviceToDevice, m->st));
-    m->ds->sp_keep.emplace_back(dst, saved, n);
-    m->ds->sp_used += n;
-}
-
 // Layer t's front half for the n positions on the stream sp_h (Engram, hc, attention, hc, ffn norm, router), on scratch
-// buffers: the cache rows its attention writes (window slots, compressor state and rows, index keys) and the picks are
-// saved first and put back after, its undo records dropped, so the real front half finds everything as it was. The
+// buffers: the cache rows its attention writes (window slots, compressor state and rows, index keys: the core's
+// guess_save from the state list) and the picks are saved first and put back after, its undo records dropped, so the real front half finds everything as it was. The
 // router scores go to sp_rh.
 void spec_front(stbl_model *m, int t, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[t];
-    const int ratio = c.ds->ratio[t], E = c.experts;
+    const int E = c.experts;
     CK(cudaEventRecord(m->sp_t0, m->st));
     if (l.ds->engram >= 0) {
         float *h = m->h;
@@ -31,26 +22,14 @@ void spec_front(stbl_model *m, int t, int n) {
                     c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->sp_h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->sp_xn, m->t0, l.ds->norm[0], n, c.dim, c.eps, m->st);
-    m->ds->sp_used = 0;
-    m->ds->sp_keep.clear();
-    for (int j = 0; j < n; j++) spec_keep(m, l.ds->win_kv + (size_t)((m->pos + j) % c.ds->window) * c.ds->head_dim, c.ds->head_dim);
-    if (ratio && l.ds->kv_source) {
-        const int r0 = m->pos / ratio, r1 = (m->pos + n - 1) / ratio;
-        if (ratio > 1) {
-            spec_keep(m, l.ds->comp_state_kv, (size_t)ratio * c.ds->head_dim);
-            spec_keep(m, l.ds->comp_state_sc, (size_t)ratio * c.ds->head_dim);
-        }
-        spec_keep(m, l.ds->comp_kv + (size_t)r0 * c.ds->head_dim, (size_t)(r1 - r0 + 1) * c.ds->head_dim);
-        if (l.ds->index_source) spec_keep(m, l.ds->idx_k + (size_t)r0 * c.ds->idim, (size_t)(r1 - r0 + 1) * c.ds->idim);
-    }
+    guess_save(m, t, m->pos, n);
     CK(cudaMemcpyAsync(m->ds->sp_picks, m->ds->picks, (size_t)kMaxPos * c.ds->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
     int npick[kMaxPos];
     memcpy(npick, m->ds->npick, sizeof npick);
     const std::vector<std::vector<char>> cand = m->ds->cand;
     const size_t undo_n = m->undo.size(), undo_used = m->undo_used;
     for (int part = 0; part < 3; part++) attention(m, t, m->sp_xn, m->ds->sp_sub, n, part);
-    for (auto it = m->ds->sp_keep.rbegin(); it != m->ds->sp_keep.rend(); ++it)
-        CK(cudaMemcpyAsync(std::get<0>(*it), std::get<1>(*it), std::get<2>(*it) * 4, cudaMemcpyDeviceToDevice, m->st));
+    guess_restore(m);
     CK(cudaMemcpyAsync(m->ds->picks, m->ds->sp_picks, (size_t)kMaxPos * c.ds->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
     memcpy(m->ds->npick, npick, sizeof npick);
     m->ds->cand = cand;

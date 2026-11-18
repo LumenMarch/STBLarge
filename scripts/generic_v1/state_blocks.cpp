@@ -1,8 +1,10 @@
-// V1 (generic-engine migration, design 6): the session state's block list and header, old tree against new, without a
-// GPU. Compiles the engine's compile unit stbl/model.cu host-only (scripts/hostcheck stubs; no CUDA call is made), builds
-// a model by hand with marked fake buffer addresses on a small DeepSeek-shaped config (window, compressed and index
-// layers, ratios 1 / 4 / 128, three draft blocks) and prints, for several positions, state_header's words, state_blocks'
-// list (buffer mark, floats) and state_size. Built once against each tree (run_v1.sh), the two outputs must be equal.
+// V1 (generic-engine migration, design 6): the state a sequence keeps, old tree against new, without a GPU. Compiles the
+// engine's compile unit stbl/model.cu host-only (scripts/hostcheck stubs: CUDA calls do nothing), builds a model by hand
+// with marked fake buffer addresses on a small DeepSeek-shaped config (window, compressed and index layers, ratios
+// 1 / 4 / 128, three draft blocks) and prints, for several positions: state_header's words, state_blocks' list (buffer
+// mark, floats) and state_size; the stall-time guess's saves of each layer (spec_front: saved copy <- buffer + offset,
+// floats). Built once against each tree (run_v1.sh), the two outputs must be equal. Where the S6 state list replaced
+// code that runs only beside kernels (the guess's saves), the old side is that code as it stood, transcribed here.
 // The tree's layout is told apart by models/deepseek_v41/state.h (S2 on) and core/state_list.h (S6 on).
 #include "model.cu"
 
@@ -18,8 +20,12 @@
 #define DRAFTS m->D
 #endif
 
-static float *mark_ptr(int id) { return (float *)(uintptr_t)(0x100000 + (uintptr_t)id * 0x1000); }
-static long mark_of(const float *p) { return ((long)(uintptr_t)p - 0x100000) / 0x1000; }
+static const uintptr_t kBase = (uintptr_t)1 << 36, kSpan = (uintptr_t)1 << 32;  // a fake buffer every 4 GiB
+static float *mark_ptr(int id) { return (float *)(kBase + (uintptr_t)id * kSpan); }
+static long mark_of(const float *p) { return (long)(((uintptr_t)p - kBase) / kSpan); }
+static std::string at(const float *p) {  // buffer mark + float offset
+    return std::to_string(mark_of(p)) + "+" + std::to_string(((uintptr_t)p - kBase) % kSpan / 4);
+}
 
 int main() {
     stbl_model *m = new stbl_model();
@@ -47,7 +53,8 @@ int main() {
     for (int il = 0; il < c.layers; il++) {
         Layer &l = m->L[il];
         LF(l, win_kv) = mark_ptr(il * 10 + 1);
-        if (std::find(CF(kv_source).begin(), CF(kv_source).end(), il) != CF(kv_source).end()) {
+        LF(l, index_source) = std::find(CF(index_source).begin(), CF(index_source).end(), il) != CF(index_source).end();
+        if ((LF(l, kv_source) = std::find(CF(kv_source).begin(), CF(kv_source).end(), il) != CF(kv_source).end())) {
             LF(l, comp_kv) = mark_ptr(il * 10 + 2), LF(l, idx_k) = mark_ptr(il * 10 + 3);
             if (CF(ratio)[il] > 1) LF(l, comp_state_kv) = mark_ptr(il * 10 + 4), LF(l, comp_state_sc) = mark_ptr(il * 10 + 5);
         }
@@ -69,6 +76,42 @@ int main() {
             printf("\n  size %zu\n", state_size(m, pos));
         }
     }
+    // the stall-time guess's saves (spec_front): the state rows layer il's front half writes for positions pos .. pos + n - 1
+    float *const save = mark_ptr(902);
+    for (int il = 0; il < c.layers; il++)
+        for (int pos : {0, 3, 127, 128, 1000, 4097})
+            for (int n : {1, 3, 8}) {
+                printf("guess %d %d %d:", il, pos, n);
+#if __has_include("core/state_list.h")
+                m->guess_mem = save, m->guess_cap = (size_t)1 << 28;
+                guess_save(m, il, pos, n);
+                for (const auto &k : m->guess_keep)
+                    printf(" %s<-%s:%zu", at(std::get<1>(k)).c_str(), at(std::get<0>(k)).c_str(), std::get<2>(k));
+#else
+                // spec_front's saves up to S5 (5d792b6), the save area's bookkeeping aside
+                const Layer &l = m->L[il];
+                const int ratio = CF(ratio)[il];
+                size_t used = 0;
+                auto keep = [&](float *dst, size_t k) {
+                    printf(" %s<-%s:%zu", at(save + used).c_str(), at(dst).c_str(), k);
+                    used += k;
+                };
+                for (int j = 0; j < n; j++) keep(LF(l, win_kv) + (size_t)((pos + j) % CF(window)) * CF(head_dim), CF(head_dim));
+                if (ratio && LF(l, kv_source)) {
+                    const int r0 = pos / ratio, r1 = (pos + n - 1) / ratio;
+                    if (ratio > 1) {
+                        keep(LF(l, comp_state_kv), (size_t)ratio * CF(head_dim));
+                        keep(LF(l, comp_state_sc), (size_t)ratio * CF(head_dim));
+                    }
+                    keep(LF(l, comp_kv) + (size_t)r0 * CF(head_dim), (size_t)(r1 - r0 + 1) * CF(head_dim));
+                    if (LF(l, index_source)) keep(LF(l, idx_k) + (size_t)r0 * CF(idim), (size_t)(r1 - r0 + 1) * CF(idim));
+                }
+#endif
+                printf("\n");
+            }
+#if __has_include("core/state_list.h")
+    fprintf(stderr, "guess save area: %zu floats\n", guess_cap(m));
+#endif
     (void)MF(history);
     return 0;
 }
