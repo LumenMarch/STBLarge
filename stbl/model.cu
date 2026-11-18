@@ -252,6 +252,7 @@ struct Layer {
     float *eng_q = nullptr, *eng_k = nullptr;
     uint64_t eng_rows_off = 0, eng_scale_off = 0;  // the table's E4M3 rows (256 bytes) and E8M0 scales (8 bytes)
     int eng_fd[2] = {-1, -1};
+    int eng_shard = -1, eng_dfd = -1;  // the rows' shard; STBL_ENG_DIRECT: its O_DIRECT descriptor (else -1)
     int engram = -1;
     bool kv_source = false, index_source = false;
     float *win_kv;                                          // [window][head_dim]
@@ -704,6 +705,9 @@ struct stbl_model {
     // alignment <= 4, every expert's codes and scales at the slot's phase mod 4, MX split layout, no nursery); else off.
     bool dslot = false;
     uint64_t dio_align = 512;
+    // STBL_ENG_DIRECT (default 0): the layer-wise prefill reads the Engram rows (256 bytes each) through the shards' O_DIRECT
+    // descriptors instead of the page cache (their 8-byte scales stay buffered: 1/32 of the table, shared by every pass)
+    int eng_direct = 0;
     uint8_t *pf_dev = nullptr;
     uint64_t pf_dev_bytes = 0;
     uint64_t nur_slot_bytes = 0;
@@ -4485,6 +4489,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 throw std::runtime_error("unexpected Engram table in layer " + std::to_string(il));
             l.eng_rows_off = ew.offset, l.eng_scale_off = es.offset;
             l.eng_fd[0] = f.fd[ew.shard], l.eng_fd[1] = f.fd[es.shard];
+            l.eng_shard = (int)ew.shard;
         }
         l.win_kv = dalloc((size_t)c.window * c.head_dim);
     }
@@ -4621,6 +4626,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (d >= 0) close(d);
         m->rfd = f.fd;
     }
+    if (const char *ed = getenv("STBL_ENG_DIRECT"); ed && ed[0]) m->eng_direct = atoi(ed);
+    if (m->eng_direct && m->direct)
+        for (int il : m->eng_layers) m->L[il].eng_dfd = m->rfd[m->L[il].eng_shard];
     if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
         for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");

@@ -487,6 +487,20 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::atomic<bool> ok{true};
             const int H0 = (int)m->history.size() - n;
             auto work = [&] {
+                // STBL_ENG_DIRECT: a row is read as the dio_align-aligned blocks around it (no page cache; a pass's rows
+                // are mostly read once, and as 4 KiB cached pages they filled the headroom and pushed the process into swap)
+                const uint64_t A = m->dio_align;
+                uint8_t *bounce = m->eng_direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
+                auto row = [&](const Layer &l, uint8_t *dst, uint64_t off) {
+                    if (bounce && l.eng_dfd >= 0) {
+                        const uint64_t a0 = off / A * A, a1 = (off + 256 + A - 1) / A * A;
+                        if (a1 - a0 <= 8192 && pread(l.eng_dfd, bounce, a1 - a0, (off_t)a0) >= (ssize_t)(off + 256 - a0)) {
+                            memcpy(dst, bounce + (off - a0), 256);
+                            return true;
+                        }
+                    }
+                    return pread(l.eng_fd[0], dst, 256, (off_t)off) == 256;
+                };
                 for (int t; ok && (t = next++) < nl * n;) {
                     const int li = t / n, j = t % n;
                     const Layer &l = m->L[m->eng_layers[li]];
@@ -494,13 +508,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     bool good = true;
                     for (int r = 0; r < erows; r++) {
                         uint8_t *dst = p.eng_stage + (((size_t)li * p.ncap + j) * erows + r) * 264;
-                        if (pread(l.eng_fd[0], dst, 256, (off_t)(l.eng_rows_off + (uint64_t)rows[r] * 256)) != 256 ||
+                        if (!row(l, dst, l.eng_rows_off + (uint64_t)rows[r] * 256) ||
                             pread(l.eng_fd[1], dst + 256, 8, (off_t)(l.eng_scale_off + (uint64_t)rows[r] * 8)) != 8)
                             good = false;
                     }
                     if (!good) ok = false;
                     done[t].store(good ? 1 : 2);
                 }
+                free(bounce);
             };
             std::vector<std::thread> pool;
             for (int t = 0; t < 64; t++) pool.emplace_back(work);
