@@ -1,12 +1,6 @@
-# Python packages for stbl/run.py, stbl/serve.py, stbl/cli.py, scripts/bench_suite.py and the checkpoint's own encoding/
-# and inference/engram.py code. Lower bounds are the versions this is tested with (Python 3.12, DGX Spark).
-# On ARM64 Linux the PyPI torch wheels are CUDA builds (2.15.0+cu132 runs on GB10).
-torch>=2.14.0
-transformers>=4.57.6
+# Python packages to run STBLarge: stbl/run.py, stbl/serve.py, stbl/cli.py and the checkpoint's own encoding/ code.
+# Lower bounds are the versions this is tested with (Python 3.12, DGX Spark). The engine (stbl/libstbl.so) needs none of
+# them; tests, tools and stbl/ckpt_meta.py take the dev extra too (pyproject.toml): pip install -e ".[dev]".
 tokenizers>=0.22.2
 numpy>=2.5.3
-sympy>=1.14.0
-safetensors>=0.8.0
 huggingface_hub>=0.36.2
-# The checkpoint's inference/model.py imports image_processor.py (PIL); stbl/test_kernels.py and ref/ load that model.py.
-pillow>=12.3.0

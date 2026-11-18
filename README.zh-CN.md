@@ -58,6 +58,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
 ```
 
 - 模型参数可以是 Hugging Face 仓库名（第一次用时自动下载）或本地目录；直接读官方 safetensors，不转换格式。
+- `pip install -e .` 只装运行需要的包（tokenizers、numpy、huggingface_hub，不装 PyTorch）。引擎自己读 `config.json`，Engram 哈希布局从 `stbl/meta/` 读，由官方分词器预先算好（换别的检查点：`python stbl/ckpt_meta.py DIR --write`）。测试、测速和官方参考实现要装开发依赖：`pip install -e ".[dev]"`（含 PyTorch 等）。
 - 两种模式，输出相同：`--mode turbo`（整机只跑 STBLarge，最快）；`--mode agent`（留 15 GiB 内存给其他服务，`serve` 默认）。专家缓存按空闲内存自动定大小。
 
 ## 服务

@@ -1,6 +1,7 @@
-"""Greedy generation with the STBLarge engine (libstbl.so), saved like ref/run_ref.py for comparison.
+"""Greedy generation with the STBLarge engine (libstbl.so), saved for comparison with ref/run_ref.py (scripts/compare.py):
+OUT.npz holds prompt_ids, ids, logits [token][vocab], text and passes (JSON).
 
-usage: run.py OUT.pt --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N] [--spec] [--mode turbo|agent]
+usage: run.py OUT.npz --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N] [--spec] [--mode turbo|agent]
                   [--model DIR]
 The engine, the official tokenizer and chat encoding read the checkpoint directory (--model, else STBL_OFFICIAL, else
 ~/models/DeepSeek-V4.1-Flash-1017). The
@@ -16,12 +17,13 @@ rule draft by draft (stbl_draft_auto; STBL_DRAFT_LAZY=0: here, after a full draf
 
 import argparse
 import ctypes
+import json
 import math
 import os
 import sys
 import time
 
-import torch
+import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
@@ -41,6 +43,27 @@ def use_model(path):
                  "and give the repo id or the directory: stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1017 (or DIR), "
                  "--model DIR or STBL_OFFICIAL=DIR")
     return CKPT
+
+
+class Tok:
+    """The checkpoint's tokenizer (tokenizer.json, through the tokenizers package as transformers' fast tokenizer runs it:
+    no clean-up of spaces, special tokens kept when decoding), with the few calls the frontends use."""
+
+    def __init__(self, ckpt):
+        from tokenizers import Tokenizer
+        self.t = Tokenizer.from_file(os.path.join(ckpt, "tokenizer.json"))
+        with open(os.path.join(ckpt, "tokenizer_config.json")) as f:
+            eos = json.load(f)["eos_token"]
+        self.eos_token_id = self.t.token_to_id(eos["content"] if isinstance(eos, dict) else eos)
+
+    def encode(self, text, add_special_tokens=True):
+        return self.t.encode(text, add_special_tokens=add_special_tokens).ids
+
+    def decode(self, ids):
+        return self.t.decode(ids, skip_special_tokens=False)
+
+    def convert_tokens_to_ids(self, token):
+        return self.t.token_to_id(token)
 
 
 def apply_mode(mode):
@@ -111,8 +134,7 @@ def main():
 
     sys.path.insert(0, os.path.join(CKPT, "encoding"))
     from encoding import encode_messages
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(CKPT)
+    tok = Tok(CKPT)
     messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
     ids = tok.encode(encode_messages(messages, thinking_mode="chat"))
 
@@ -138,8 +160,8 @@ def main():
 
     def step_n(toks):  # -> (logits [n][vocab], greedy next tokens)
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
-        buf = torch.empty(len(toks), vocab, dtype=torch.float32)
-        if lib.stbl_step_n(m, arr, len(toks), ctypes.c_void_p(buf.data_ptr()), nx) < 0:
+        buf = np.empty((len(toks), vocab), np.float32)
+        if lib.stbl_step_n(m, arr, len(toks), ctypes.c_void_p(buf.ctypes.data), nx) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         return buf, list(nx)
 
@@ -157,17 +179,17 @@ def main():
     vocab = lib.stbl_vocab(m)
     print(f"stbl: loaded in {time.time() - t0:.0f}s, prompt {len(ids)} tokens", flush=True)
 
-    logits = torch.empty(vocab, dtype=torch.float32)
+    logits = np.empty(vocab, np.float32)
     t0 = time.time()
     if os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0"):
         lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-        nxt = lib.stbl_prefill(m, (ctypes.c_int * len(ids))(*ids), len(ids), ctypes.c_void_p(logits.data_ptr()))
+        nxt = lib.stbl_prefill(m, (ctypes.c_int * len(ids))(*ids), len(ids), ctypes.c_void_p(logits.ctypes.data))
         if nxt < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
     else:
         for p in range(0, len(ids), 8):
             buf, nx = step_n(ids[p:p + 8])
-        logits.copy_(buf[-1])
+        logits[:] = buf[-1]
         nxt = nx[-1]
     print(f"stbl: prefill {len(ids) / (time.time() - t0):.2f} tok/s", flush=True)
     before = snapshot()
@@ -178,7 +200,7 @@ def main():
     lazy = auto and lib.stbl_draft_lazy(m)
     while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
         if not out_ids:
-            out_ids.append(nxt), all_logits.append(logits.clone())
+            out_ids.append(nxt), all_logits.append(logits.copy())
         if out_ids[-1] == tok.eos_token_id:
             break
         d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
@@ -219,7 +241,7 @@ def main():
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         passes += 1
         for q in range(k + 1):
-            out_ids.append(g[q]), all_logits.append(buf[q].clone())
+            out_ids.append(g[q]), all_logits.append(buf[q].copy())
             print(f"stbl: step {len(out_ids) - 1} token {g[q]} {tok.decode([g[q]])!r}", flush=True)
             if g[q] == tok.eos_token_id:
                 break
@@ -236,11 +258,11 @@ def main():
                   f"{sum(p[1] for p in pass_log) / max(passes, 1):.2f} per pass", flush=True)
     for step in range(0 if a.spec else a.tokens):
         out_ids.append(nxt)
-        all_logits.append(logits.clone())
+        all_logits.append(logits.copy())
         print(f"stbl: step {step} token {nxt} {tok.decode([nxt])!r}", flush=True)
         if nxt == tok.eos_token_id or step == a.tokens - 1:
             break
-        nxt = lib.stbl_step(m, nxt, ctypes.c_void_p(logits.data_ptr()))
+        nxt = lib.stbl_step(m, nxt, ctypes.c_void_p(logits.ctypes.data))
         if nxt < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
     dt = time.time() - t0
@@ -274,8 +296,9 @@ def main():
         lib.stbl_prefetch(m, pf)
         print(f"stbl: prefetch top {os.environ.get("STBL_PREFETCH", "5")}: issued {pf[0]}, routed and landed {pf[1]},"
               f" routed while reading {pf[2]}, cancelled {pf[3]}", flush=True)
-    torch.save({"prompt_ids": ids, "ids": out_ids, "logits": torch.stack(all_logits), "text": tok.decode(out_ids),
-                "passes": pass_log}, a.out)
+    with open(a.out, "wb") as f:  # a file object: np.savez keeps the name as given
+        np.savez(f, prompt_ids=np.array(ids, np.int64), ids=np.array(out_ids, np.int64), logits=np.stack(all_logits),
+                 text=np.array(tok.decode(out_ids)), passes=np.array(json.dumps(pass_log)))
     print("stbl: text", repr(tok.decode(out_ids)))
     lib.stbl_close.argtypes = [ctypes.c_void_p]
     lib.stbl_close(m)  # writes STBL_TRACE, flushes the dumps

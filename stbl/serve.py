@@ -53,7 +53,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from run import CKPT, MODES, VerifyCost, apply_mode, drafts_to_verify, use_model  # noqa: E402
+from run import CKPT, MODES, Tok, VerifyCost, apply_mode, drafts_to_verify, use_model  # noqa: E402
 
 GiB = 1 << 30
 MODEL = os.path.basename(CKPT.rstrip("/"))
@@ -69,8 +69,7 @@ class Engine:
     def __init__(self, a):
         sys.path.insert(0, os.path.join(CKPT, "encoding"))
         import encoding
-        from transformers import AutoTokenizer
-        self.E, self.tok = encoding, AutoTokenizer.from_pretrained(CKPT)
+        self.E, self.tok = encoding, Tok(CKPT)
         self.eos = self.tok.eos_token_id
         os.environ.setdefault("STBL_DSPARK", "1")
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()

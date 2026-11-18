@@ -35,8 +35,9 @@ def main():
     os.environ["STBL_DRAFT_LAZY"] = "0"  # full drafts: all 5 confidences compared
     ids = json.load(open(a.input))["turns"][0]["ids"]
     other = json.load(open(a.other))["turns"][0]["ids"]
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(CKPT)
+    sys.path.insert(0, HERE)
+    from run import Tok
+    tok = Tok(CKPT)
     if not a.prefix:
         user = tok.convert_tokens_to_ids("<｜User｜>")
         a.prefix = ids.index(user)

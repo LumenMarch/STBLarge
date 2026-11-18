@@ -10,6 +10,12 @@ readme = "README.md"
 requires-python = ">=3.12"
 dynamic = ["dependencies"]
 
+[project.optional-dependencies]
+# Tests and tools (stbl/test_*.py, stbl/cmp_*.py, ref/, sim/, scripts/, stbl/ckpt_meta.py): the official inference code
+# imports torch, sympy and PIL (image_processor.py). On ARM64 Linux the PyPI torch wheels are CUDA builds (2.15.0+cu132
+# runs on GB10).
+dev = ["torch>=2.14.0", "transformers>=4.57.6", "sympy>=1.14.0", "safetensors>=0.8.0", "pillow>=12.3.0"]
+
 [project.scripts]
 stblarge = "stbl.cli:main"
 
