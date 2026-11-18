@@ -507,10 +507,10 @@ struct stbl_model {
     int gmerge = 15;
     // STBL_HC_FUSE (default 1, =0 off): a layer half's hc_dot_pos + hc_mixes + hc_pre_norm in one launch (stbl_hc_fused, bit for bit)
     bool hc_fuse = true;
-    // STBL_HC_RIDE=mask (default 0: off; bit n - 1: forwards of n positions): a layer half's hc dot products + Sinkhorn
+    // STBL_HC_RIDE=mask (default 254: 2..8 positions; 0: off; bit n - 1: forwards of n positions): a layer half's hc dot products + Sinkhorn
     // (stbl_hc_fused's blocks writing pre / post / comb) ride in front of a later GEMV's grid, attention: wq_b, ffn: the shared
     // expert's w1 + w3 (stbl_gemv_*_hc, bit for bit); stbl_hc_pre_norm alone stays in place. ride: queued by that GEMV.
-    int hc_ride = 0;
+    int hc_ride = 254;
     StblHcRide ride = {};
     bool ride_on = false;
     float *xq2 = nullptr;
