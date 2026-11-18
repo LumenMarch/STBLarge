@@ -122,7 +122,7 @@
 // drafts from a 7-position block (6 noise tokens; the head was trained on 5) and may give up to 7 drafts (ids / conf need
 // room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76 of the time given those before
 // (~/research/stblarge/d7a-2026-11-10). Other rounds keep the 5-position block, whose first drafts do better on prose.
-// STBL_DS_NOWAIT=mask (default 0: off; bit b: draft block b + 1; STBL_URING, experts in the cache): in a 5-position draft, a draft
+// STBL_DS_NOWAIT=mask (default 7: every block; 0: off; bit b: draft block b + 1; STBL_URING, experts in the cache): in a 5-position draft, a draft
 // expert of a masked block that was not in the expert cache when the draft began is left out (its products count as zero, the
 // routing weights unchanged) and read in the background class (pf_bg) instead of waited for; whether an expert counts is
 // fixed by the cache at the draft's start, never by a read landing mid-draft. STBL_DS_NOWAIT_K=K (default 0: never wait): a
@@ -624,7 +624,7 @@ struct stbl_model {
     uint64_t ds_hits = 0, ds_misses = 0;
     // STBL_DS_NOWAIT: block mask and K; on for the current draft; its start's snapshot [block][expert] of cached experts;
     // per block: experts left out, experts over K waited for, background reads issued, misses read at once, in-flight waits
-    int ds_nowait = 0, ds_nowait_k = 0;
+    int ds_nowait = 7, ds_nowait_k = 0;
     bool ds_nw_on = false;
     std::vector<char> ds_have;
     uint64_t ds_nw[3][5] = {}, ds_nw_drafts = 0;
