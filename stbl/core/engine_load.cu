@@ -377,12 +377,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *pfv = getenv("STBL_PREFETCH_VERIFY"), *pfd = getenv("STBL_PF_DEMOTE");
     m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 12;
     m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 1;
-    const char *pfe = getenv("STBL_PF_EARLY"), *pfb = getenv("STBL_PF_BG");
+    const char *pfe = getenv("STBL_PF_EARLY");
     m->pf_early = pfe && pfe[0] ? atoi(pfe) : 1;
-    m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
     if (const char *v = getenv("STBL_PF_ABANDON"); v && v[0]) m->pf_abandon = atoi(v);
     if (const char *v = getenv("STBL_PF_REFINE"); v && v[0]) m->pf_refine = atoi(v);
-    if (const char *v = getenv("STBL_PF2_BG"); v && v[0]) m->pf2_bg = atoi(v);
     if (const char *v = getenv("STBL_PF_PROMOTE"); v && v[0]) m->pf_dem = atoi(v);
     if (const char *v = getenv("STBL_PF_ADAPT"); v && v[0]) m->pf_adapt = atoi(v);
     if (const char *v = getenv("STBL_PA_CAL"); v && v[0]) m->pa_cal = atoi(v);

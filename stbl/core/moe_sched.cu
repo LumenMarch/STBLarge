@@ -749,19 +749,16 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const int gate = il + 1 >= c.layers ? 0 : !nmiss ? 1 : nmiss < m->spec_min ? 2 : m->spec_wait > 0 && read_ms() < m->spec_wait ? 3 : 4;
     const bool spf = m->spec_pf > 0 && !m->spec && m->ur && gate == 4;
     // under pf_mu; cls / bk: STBL_PF_ADAPT's guess source and rank bucket (bk < 0: the place in guess / positions)
-    auto issue = [&](int layer, const std::vector<int> &guess, int count, int from = 0, bool bg = false, int cls = 0, int bk = -1) {
-        for (int i = from; i < std::min<int>(count, (int)guess.size()); i++) {
+    auto issue = [&](int layer, const std::vector<int> &guess, int count, int cls = 0, int bk = -1) {
+        for (int i = 0; i < std::min<int>(count, (int)guess.size()); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
-            if (resident(m, key)) {  // STBL_PF2_BG: a background prefetch this guess also takes becomes a prefetch
-                if (auto jt = m->pf_jobs.find(key); !bg && jt != m->pf_jobs.end() && jt->second->bg) pf_promote(m, jt->second, false);
-                continue;
-            }
+            if (resident(m, key)) continue;
             const int rk = bk >= 0 ? bk : i / std::max(n, 1), band = rk < 4 ? rk : rk < 6 ? 4 : 5;
             const int kb = (cls * 6 + band) * 2 + (n > 1);
-            if (m->pf_adapt && !bg && !pa_admit(m, kb)) continue;
+            if (m->pf_adapt && !pa_admit(m, kb)) continue;
             auto jb = std::make_shared<PfJob>();
-            jb->layer = layer, jb->e = guess[i], jb->bg = bg;
-            if (m->pf_adapt && !bg) jb->bk = (int8_t)kb, m->pa_cnt[kb][0]++, m->pa_evicted.erase(key), m->pa_by = kb;
+            jb->layer = layer, jb->e = guess[i];
+            if (m->pf_adapt) jb->bk = (int8_t)kb, m->pa_cnt[kb][0]++, m->pa_evicted.erase(key), m->pa_by = kb;
             jb->urgent = i < m->pf_defer_from;  // STBL_PF_DEFER_FROM: the likeliest land at once
             const int ns = m->nur_n && m->nur_pf && nur_fits(m, layer, jb->e) ? nur_take(m) : -1;
             if (ns >= 0) {  // STBL_NURSERY
@@ -779,7 +776,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
             m->pa_by = -1;
             m->pf_jobs[key] = jb;
-            for (int pc = 0; pc < (int)jb->ps.size(); pc++) (bg ? m->pf_bg : m->pf_queue).emplace_back(jb, pc);
+            for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_queue.emplace_back(jb, pc);
             m->pf[0]++;
             trace_ev(m, 'P', layer, jb->e);
             if (jb->bk >= 0) trace_ev(m, 'q', layer, jb->bk);
@@ -793,14 +790,12 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             const int cap1 = thresh1 || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size()
                              : n == 1 ? m->prefetch : m->pf_verify;
             issue(il + 1, m->pred, cap1);
-            if (m->ur && m->pf_bgn > 0) issue(il + 1, m->pred, cap1 + m->pf_bgn, cap1, true);
             if (ahead2 && m->prefetch2 > 0) {
                 const bool thresh2 = learned2 && m->pf_thresh > 0;
                 const std::vector<int> o3 =
                     learned2 && m->pf_thresh > 0 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
                               : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
-                issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify, 0,
-                      m->ur && m->pf2_bg, 2);
+                issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify, 2);
             }
             m->pf_cv.notify_all();
             if (m->ur) m->ur->cv.notify_all();
@@ -861,7 +856,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 continue;
             }
             if (resident(m, key)) continue;
-            issue(il + 1, std::vector<int>{e}, 1, 0, false, 1, (int)gi / std::max(n, 1));
+            issue(il + 1, std::vector<int>{e}, 1, 1, (int)gi / std::max(n, 1));
             if (auto jt = m->pf_jobs.find(key); jt != m->pf_jobs.end()) jt->second->spec = true, m->sp_pf[2]++;  // not held back
         }
         m->pf_cv.notify_all();

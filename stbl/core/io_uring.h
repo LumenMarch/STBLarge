@@ -21,7 +21,7 @@ struct PfJob {
     std::vector<Piece> ps;
     std::atomic<int> state{0};  // 0 queued, 1 reading, 2 landed, 3 cancelled, 4 failed, 5 taken on demand, 6 abandoned
     std::atomic<int> done{0};   // pieces landed
-    bool bg = false;            // STBL_PF_BG: background class
+    bool bg = false;            // background class (STBL_DS_NOWAIT's draft experts)
     int inflight = 0, slot = -1;  // STBL_PF_ABANDON (under pf_mu): pieces being read or copied; the cache slot
     bool spec = false;          // STBL_SPEC_PF: issued from the stall-time guess
     std::atomic<bool> urgent{false};  // STBL_PF_DEFER: its layer routed it, so its pieces land at once

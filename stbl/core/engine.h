@@ -150,14 +150,13 @@ struct stbl_model {
     std::unordered_map<uint64_t, std::shared_ptr<PfJob>> pf_jobs;
     std::deque<std::pair<std::shared_ptr<PfJob>, int>> pf_queue;  // (job, piece), best guesses first
     std::deque<std::pair<std::shared_ptr<PfJob>, int>> pf_bg;     // STBL_PF_BG background pieces
-    int pf_early = 0, pf_bgn = 0;
+    int pf_early = 0;
     int pf_refine = 0;              // STBL_PF_REFINE: drop the next layer's earlier prefetches its new guess leaves out
     uint64_t pf_refined = 0;
     int pf_abandon = 1;             // STBL_PF_ABANDON: stop the reads of a layer's unrouted prefetches at its routing
     uint64_t pf_piece = 0;          // STBL_PF_PIECE: FP4 code bytes per prefetch piece (0: kPiece)
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
     uint64_t pf_abandoned = 0;
-    int pf2_bg = 0;                  // STBL_PF2_BG
     int pf_dem = 1;                  // STBL_PF_PROMOTE
     int pf_defer = 0;                // STBL_PF_DEFER
     int pf_defer_from = 0;           // STBL_PF_DEFER_FROM

@@ -65,9 +65,8 @@
 // probabilities are taken over the target layer's uncached experts only (sim/pred_cold.py models).
 // Read timing (STBL_URING): STBL_PF_EARLY=1 (default; 0: off) queues a layer's demand reads, then issues the next layer's
 // prefetches, then waits (instead of issuing them once the reads are in); STBL_PF_WITH_DEMAND=K (default 8; 0: none) lets K
-// prefetch pieces be in flight while demand pieces are; STBL_PF_BG=N also issues the next N guesses after
-// the capped ones as background prefetches, started only when no demand or prefetch piece is queued or
-// busy, STBL_PF_BG_INFLIGHT (default 2) at a time.
+// prefetch pieces be in flight while demand pieces are; background pieces (STBL_DS_NOWAIT) start only when no demand or
+// prefetch piece is queued or busy, STBL_PF_BG_INFLIGHT (default 2) at a time.
 // STBL_PF_ABANDON=1 (default; 0: off): at a layer's routing, its unrouted prefetches that are partly read stop (their other pieces are
 // skipped, the slot is freed once the pieces being read have landed; trace K). STBL_PF_PIECE=KiB: FP4 code bytes per
 // prefetch piece (default 2048), so that fewer bytes of prefetch are in flight ahead of a demand read. STBL_PF_REFINE=1
@@ -78,9 +77,6 @@
 // it, while the GPU waits for reads, or when fewer than STBL_URING_DEPTH stages are free; never when its job is abandoned
 // (trace C: a staged piece's copy queued, U: a staged piece dropped). STBL_PF_DEFER_FROM=R: only the guesses from place R on
 // of a layer's prefetch list (by rank, the positions interleaved) are staged; the likelier first R land at once.
-// STBL_PF2_BG=1 (with STBL_URING and STBL_PREFETCH2): the layer-after-next prefetches go to the background class (started
-// only while no demand or prefetch piece is queued or busy); one the next layer's guess also takes moves to the prefetch
-// queue, and one still being read when its layer routes it moves to the front of that queue.
 // STBL_PF_PROMOTE (with STBL_URING; default 1, 0: off): a prefetch still being read when its layer routes it has its pieces not
 // yet started moved to the demand queue (read with the layer's demand pieces instead of after them).
 // STBL_PF_ADAPT (default 0: off): prefetch value accounting by bucket = guess source (0 the next layer's router / lens guess,

@@ -543,8 +543,8 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     m->ur->th = std::thread(uring_loop, m);
 }
 
-// STBL_PF2_BG: a background prefetch's queued pieces move to the prefetch queue, at its front when its layer is waiting
-// for it (pf_mu held).
+// A background prefetch's queued pieces move to the prefetch queue, at its front when its layer is waiting for it (pf_mu
+// held).
 void pf_promote(stbl_model *m, const std::shared_ptr<PfJob> &jb, bool front) {
     std::vector<std::pair<std::shared_ptr<PfJob>, int>> mv;
     for (auto it = m->pf_bg.begin(); it != m->pf_bg.end();) {
