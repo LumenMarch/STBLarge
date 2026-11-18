@@ -149,6 +149,7 @@ struct stbl_model {
     std::vector<int> pf_free;       // STBL_PF_ABANDON: slots of abandoned prefetches whose last piece has landed (pf_mu)
     uint64_t pf_abandoned = 0;
     int pf_dem = 1;                  // STBL_PF_PROMOTE
+    // generic: experimental (STBL_PF_DEFER, default off; sim/land_cost.py fits its traces' C events): pf_defer through pf_idle_copied
     int pf_defer = 0;                // STBL_PF_DEFER
     int pf_defer_from = 0;           // STBL_PF_DEFER_FROM
     std::atomic<int> gpu_wait{0};    // STBL_PF_DEFER: the host waits for reads; the GPU is idle once idle_ev has passed
