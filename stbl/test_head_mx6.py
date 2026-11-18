@@ -20,7 +20,7 @@ import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
-DUMP = os.environ.get("HEAD_DUMP", "/home/sparky/workspace/stbl-dsdump-1111")
+DUMP = os.environ.get("STBL_HEAD_DUMP", "")  # one STBL_HEAD_DUMP directory per prompt under it; --real skips missing ones
 PROMPTS = ["c-hashtable", "py-lru", "en-story", "zh-essay", "chat"]
 dev = "cuda"
 lib = ctypes.CDLL(os.path.join(HERE, "libstbl.so"))
