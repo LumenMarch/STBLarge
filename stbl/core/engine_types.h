@@ -1,12 +1,17 @@
 // split_engine.py: stbl/model.cu lines 240-287, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
+struct DsCfg;  // models/deepseek_v41/state.h
+struct DsLayer;
+struct DsState;
+
 // generic: mixed
 struct Cfg {
     int vocab, dim, inter, layers, heads, head_dim, rope, q_rank, o_rank, o_groups, experts, topk, window;
     int ih, idim, index_topk, cand_layer, cand_blocks, cand_block, hc, sinkhorn;
     float eps, hc_eps, swiglu_limit, route_scale;
     std::vector<int> ratio, kv_source, index_source;
+    DsCfg *ds = nullptr;  // the DeepSeek-V4.1 fields (&stbl_model::ds->c)
 };
 
 struct Linear {  // FP8 weight with E8M0 32x32 block scales, BF16 or F32
@@ -43,6 +48,7 @@ struct Layer {
     float *win_kv;                                          // [window][head_dim]
     float *comp_kv = nullptr, *idx_k = nullptr;             // kv sources: [ctx/ratio][head_dim], [ctx/ratio][idim]
     float *comp_state_kv = nullptr, *comp_state_sc = nullptr;  // ratio > 1: [ratio][head_dim]
+    DsLayer *ds = nullptr;  // the DeepSeek-V4.1 fields (in stbl_model::ds->layer_ds / draft_ds)
 };
 
 constexpr int kMaxPos = 8;  // positions per forward

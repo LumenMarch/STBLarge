@@ -44,7 +44,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         m->st = front;
         if (early && il > 0) CU(cuStreamWaitValue32((CUstream)front, m->flag, m->tick + il, CU_STREAM_WAIT_VALUE_GEQ));
         if (m->L[il].engram >= 0) engram(m, il, n);
-        for (int t = 0; m->ds && t < 3; t++)  // the draft head reads the attention input of its target layers
+        for (int t = 0; m->dspark && t < 3; t++)  // the draft head reads the attention input of its target layers
             if (il == kDsTargets[t])
                 for (int j = 0; j < n; j++) stbl_hc_mean(m->mh + ((size_t)j * 3 + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
         block_front(m, il, n);

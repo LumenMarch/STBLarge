@@ -5,6 +5,8 @@ void load_dspark(stbl_model *m, uint64_t slot) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
     m->D.resize(3);
+    m->ds->draft_ds.resize(3);
+    for (int s = 0; s < 3; s++) m->D[s].ds = &m->ds->draft_ds[s];
     const char *res = getenv("STBL_DRAFT_RESIDENT");  // 1: the routed experts resident; else read into the expert cache
     if (res && res[0] && atoi(res)) CK(cudaMalloc(&m->ds_exp, (size_t)3 * kDsExperts * slot));
     for (int s = 0; s < 3; s++) {
@@ -104,5 +106,5 @@ void load_dspark(stbl_model *m, uint64_t slot) {
             CK(cudaStreamSynchronize(m->st));
         }
     }
-    m->ds = true;
+    m->dspark = true;
 }

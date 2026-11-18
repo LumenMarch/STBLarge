@@ -269,7 +269,7 @@ struct stbl_model {
     // DSpark draft head (STBL_DSPARK, the checkpoint's mtp.*): layers, resident experts [3][128][slot] (STBL_DRAFT_RESIDENT=1;
     // else they live in the expert cache, and ds_hits / ds_misses count their lookups), main_x inputs mh
     // [kMaxPos][3 targets][dim] of the last forward, draft windows filled through ds_pos
-    bool ds = false;
+    bool dspark = false;
     std::vector<Layer> D;
     uint8_t *ds_exp = nullptr;
     uint64_t ds_hits = 0, ds_misses = 0;
@@ -400,6 +400,9 @@ struct stbl_model {
     // that found no free slot (to the cache), promoted at a prefill's start
     uint64_t nur_stat[8] = {};
     bool mx_split = true;    // experts in the checkpoint's layout (STBL_MX_PACK=1: false, 17-byte blocks)
+    // the DeepSeek-V4.1 fields (models/deepseek_v41/state.h), made at the start of load; the last member, so the first
+    // destroyed (its Engram read future waits while the rest is still there)
+    std::unique_ptr<DsState> ds;
 };
 
 // The eviction decay clock (see ev_off).

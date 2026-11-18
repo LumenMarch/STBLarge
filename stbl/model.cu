@@ -241,6 +241,7 @@ namespace {
 #include "core/io_uring.h"
 #include "core/expert_store.h"
 #include "core/moe_sched.h"
+#include "models/deepseek_v41/state.h"
 
 }  // namespace
 #include "core/engine.h"

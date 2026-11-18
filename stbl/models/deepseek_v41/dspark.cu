@@ -17,7 +17,7 @@ constexpr int kDsTargets[3] = {37, 38, 39};
 
 // Writes the draft windows for positions ds_pos .. pos - 1, which belong to the last forward.
 void ds_flush(stbl_model *m) {
-    if (!m->ds || m->ds_pos >= m->pos) return;
+    if (!m->dspark || m->ds_pos >= m->pos) return;
     const Cfg &c = m->c;
     const int j0 = m->ds_pos - m->batch_pos0, cnt = m->pos - m->ds_pos;
     if (j0 < 0) throw std::runtime_error("draft window has a gap");

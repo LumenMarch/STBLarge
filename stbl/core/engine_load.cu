@@ -9,6 +9,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     // and a stream of its own per hardware queue: a front half waiting on s2 must not hold up the read copies
     // of a stream that would share its queue (18+ streams with the io_uring copy streams; 8 queues by default)
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+    m->ds = std::make_unique<DsState>();  // value-initialized (zeroed), as stbl_open's new stbl_model()
+    m->c.ds = &m->ds->c;
     std::string e;
     std::string dir = path;
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
@@ -80,6 +82,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->head = upload(f, need(f, "head.weight"));
     m->out_norm = upload_f32(f, "norm.weight");
     m->L.resize(c.layers);
+    m->ds->layer_ds.resize(c.layers);
+    for (int il = 0; il < c.layers; il++) m->L[il].ds = &m->ds->layer_ds[il];
     uint64_t expert_bytes = 0;
     for (int il = 0; il < c.layers; il++) {
         Layer &l = m->L[il];

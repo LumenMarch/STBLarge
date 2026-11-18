@@ -18,7 +18,7 @@ constexpr double kMgW[3] = {0.736, -0.837, 0.387}, kMgGate = 4.0;
 int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr, int n = kDsBlock,
              int shift = 0) {
     const Cfg &c = m->c;
-    if (!m->ds) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
+    if (!m->dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
     if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
     if (token < 0 || token >= c.vocab) throw std::runtime_error("token out of range");
     using clk = std::chrono::steady_clock;

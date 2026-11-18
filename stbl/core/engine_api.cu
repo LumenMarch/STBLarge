@@ -121,7 +121,7 @@ int stbl_top1(const stbl_model *m, float *out) {
     return m->top1_n;
 }
 
-int stbl_draft_lazy(const stbl_model *m) { return m->ds && m->draft_lazy; }
+int stbl_draft_lazy(const stbl_model *m) { return m->dspark && m->draft_lazy; }
 
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {

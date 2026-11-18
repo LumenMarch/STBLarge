@@ -212,7 +212,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         pool_free.push_back(s);
     };
     std::vector<float> dbg_x;  // STBL_DUMP_MOE: the layer's router inputs
-    const int ds_n = m->ds ? std::min(n, 128) : 0;  // the last positions whose draft windows the prefill fills
+    const int ds_n = m->dspark ? std::min(n, 128) : 0;  // the last positions whose draft windows the prefill fills
     try {
         for (int il = 0; il < c.layers; il++) {
             Layer &l = m->L[il];
