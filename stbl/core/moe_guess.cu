@@ -36,7 +36,7 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
         cold2.assign(E, 0);
         for (int e = 0; e < E; e++) cold2[e] = !resident(m, (uint64_t)t2 << 32 | (uint32_t)e);
         router_gemv(m->L[t2], m->sp_router2, m->xn, E, c.dim, n, m->st);
-        stbl_sqrt_softplus(m->sp_router2, n * E, m->st);
+        route_scores(c.router, m->sp_router2, n * E, m->st);
         CK(cudaMemcpyAsync(m->sp_st2h[t2 & 1], m->sp_router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
         m->sp2_layer[t2 & 1] = t2, m->sp2_nmiss[t2 & 1] = m->sp_nmiss, m->sp2_wfrac[t2 & 1] = m->sp_wfrac;
     }

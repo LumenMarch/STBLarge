@@ -60,6 +60,22 @@ bool ride_set(stbl_model *m, int n, float *pre, const float *x, const float *fn,
     return true;
 }
 
+// The router's scores from its logits in place (n values), by the model's rule (core/router.h).
+void route_scores(const RouterSpec &r, float *s, int n, cudaStream_t st) {
+    switch (r.fn) {
+        case ScoreFn::kSqrtSoftplus: return stbl_sqrt_softplus(s, n, st);
+        default: throw std::runtime_error("no kernel for the router's score function");
+    }
+}
+
+// route_scores written to h (host-mapped pinned memory, read by the host after an event behind the launch).
+void route_scores_to(const RouterSpec &r, float *h, const float *s, int n, cudaStream_t st) {
+    switch (r.fn) {
+        case ScoreFn::kSqrtSoftplus: return stbl_sqrt_softplus_to(h, s, n, st);
+        default: throw std::runtime_error("no kernel for the router's score function");
+    }
+}
+
 // generic: mixed
 // The front half of the MoE: the routers, their scores to the host behind route_ev[il & 1], the shared expert.
 // res (STBL_LENS): the stream after layer il's attention, for the next layer's router.
@@ -74,7 +90,7 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
     const bool a1 = ahead && !lens;  // router2 with the others (STBL_LENS: after route_ev, on the lens)
     if (!res) m->lens_now[il & 1] = false;  // stbl_block_test (block_front sets it, outside its graph)
     // STBL_FUSE bit 2: router, router2, router3 are consecutive [kMaxPos][E] blocks (as in route_h): the routers' scores
-    // in one sqrt_softplus and one copy to the host over the span from router to the last one's n rows (the rows past n
+    // in one route_scores_to and one copy to the host over the span from router to the last one's n rows (the rows past n
     // of the blocks before are scratch nobody reads)
     const int nr = 1 + a1 + ahead2;
     const bool rjoin = (m->fuse & 2) && !learned1 && !learned2 && (nr == 1 || a1) &&
@@ -93,17 +109,17 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
              stbl_gemv_multi(0, nm, ry, rw, nullptr, rr, r0, x, (size_t)c.dim, c.dim, n, m->st);
     }
     if (!rm) router_gemv(l, m->router, x, E, c.dim, n, m->st);
-    if (!rjoin) stbl_sqrt_softplus(m->router, n * E, m->st);
+    if (!rjoin) route_scores(c.router, m->router, n * E, m->st);
     if (a1) {
         if (!rm) router_gemv(m->L[il + 1], m->router2, x, E, c.dim, n, m->st);
-        if (!rjoin) stbl_sqrt_softplus(m->router2, n * E, m->st);
+        if (!rjoin) route_scores(c.router, m->router2, n * E, m->st);
     }
     if (ahead2) {
         if (!rm) router_gemv(m->L[il + 2], m->router3, x, E, c.dim, n, m->st);
-        if (!rjoin) stbl_sqrt_softplus(m->router3, n * E, m->st);
+        if (!rjoin) route_scores(c.router, m->router3, n * E, m->st);
     }
     // with rjoin the scores go straight into route_h (pinned, device-accessible): no copy node (its ~7 us seam on each side)
-    if (rjoin) stbl_sqrt_softplus_to(m->route_h, m->router, (int)rspan, m->st);
+    if (rjoin) route_scores_to(c.router, m->route_h, m->router, (int)rspan, m->st);
     if (learned1 || learned2) stbl_rms_norm(m->pr_xs, x, m->pr_one, n, c.dim, 1e-6f, m->st);
     if (learned1) learned_queue(m, m->pr[1], il + 1, n);
     if (learned2) learned_queue(m, m->pr[2], il + 2, n);
@@ -120,7 +136,7 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
     if (lens) {
         lens_input(m, il, res, n);
         router_gemv(m->L[il + 1], m->router2, m->ds->lens_xn, E, c.dim, n, m->st);
-        stbl_sqrt_softplus_to(m->lens_h[il & 1], m->router2, n * E, m->st);
+        route_scores_to(c.router, m->lens_h[il & 1], m->router2, n * E, m->st);
         CK(m->capturing ? cudaEventRecordWithFlags(m->route2_ev[il & 1], m->st, cudaEventRecordExternal)
                         : cudaEventRecord(m->route2_ev[il & 1], m->st));
     }

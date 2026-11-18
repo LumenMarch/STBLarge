@@ -61,11 +61,11 @@ void spec_front(stbl_model *m, int t, int n) {
     stbl_hc_pre_n(m->t0, m->ds->sp_res, m->ds->sp_pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->sp_xn, m->t0, l.ds->norm[1], n, c.dim, c.eps, m->st);
     router_gemv(l, m->sp_router, m->sp_xn, E, c.dim, n, m->st);
-    stbl_sqrt_softplus(m->sp_router, n * E, m->st);
+    route_scores(c.router, m->sp_router, n * E, m->st);
     CK(cudaMemcpyAsync(m->sp_rh, m->sp_router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
     if (m->spec == 1 && t + 1 < c.layers) {
         router_gemv(m->L[t + 1], m->sp_router2, m->sp_xn, E, c.dim, n, m->st);
-        stbl_sqrt_softplus(m->sp_router2, n * E, m->st);
+        route_scores(c.router, m->sp_router2, n * E, m->st);
         CK(cudaMemcpyAsync(m->sp_rh2[(t + 1) & 1], m->sp_router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
     }
     CK(cudaEventRecord(m->sp_t1, m->st));

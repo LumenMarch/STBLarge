@@ -335,7 +335,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 stbl_f32_to_bf16_async(p.hb + (size_t)j0 * H, p.res, (size_t)sn * H, m->st);  // hb now holds res
                 if (l.gate16) stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                 else stbl_pf_strided(p.router, l.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
-                stbl_sqrt_softplus(p.router, sn * E, m->st);
+                route_scores(c.router, p.router, sn * E, m->st);
                 CK(cudaMemcpyAsync(p.scores_h + (size_t)j0 * E, p.router, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
                 if (il + 1 < c.layers) {  // the next layer's router on this input: which of its experts to read ahead
                     const Layer &nx = m->L[il + 1];

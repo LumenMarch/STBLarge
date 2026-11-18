@@ -45,6 +45,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     c.swiglu_limit = g.f32("swiglu_limit");
     c.router = m->recipe->router(g);
     if (c.router.n_group != 1 || c.router.topk_group != 1) throw std::runtime_error("grouped expert selection is not supported");
+    if (c.router.fn != ScoreFn::kSqrtSoftplus) throw std::runtime_error("no kernel for the router's score function");
     for (uint64_t v : g.uints("compress_ratios")) c.ds->ratio.push_back((int)v);
     for (uint64_t v : g.uints("kv_source_layer_ids")) c.ds->kv_source.push_back((int)v);
     for (uint64_t v : g.uints("index_source_layer_ids")) c.ds->index_source.push_back((int)v);
