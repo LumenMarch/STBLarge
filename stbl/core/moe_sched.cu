@@ -69,44 +69,8 @@ std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<
     return out;
 }
 
-// STBL_PF_PROB: the experts of layer t not cached (or only being prefetched) among some position's top kRankMax of s
-// (+ bias), with their best rank.
+// The ranks a guess looks at without STBL_SPEC_RULE (spec_rank).
 constexpr int kRankMax = 16;
-std::vector<std::pair<int, int>> best_ranks(const stbl_model *m, int t, const std::vector<float> &s, int n) {
-    const int E = m->c.experts;
-    std::vector<int> best(E, kRankMax);
-    for (int j = 0; j < n; j++) {
-        const std::vector<int> o = top_k(s.data() + (size_t)j * E, m->L[t].bias_h, E, kRankMax);
-        for (int r = 0; r < kRankMax; r++) best[o[r]] = std::min(best[o[r]], r);
-    }
-    std::vector<std::pair<int, int>> out;
-    for (int e = 0; e < E; e++) {
-        const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
-        if (best[e] < kRankMax && (!resident(m, key) || m->pf_jobs.count(key))) out.push_back({e, best[e]});
-    }
-    return out;
-}
-
-// The online hit rate of a guess of source src (0: next layer, 1: layer after next) at best rank r with n positions.
-float hit_rate(const stbl_model *m, int src, int r, int n) {
-    const uint32_t *h = m->hr[src][r][std::min(n, 4) - 1];
-    return h[1] >= 32 ? (float)h[0] / (float)h[1] : 1.f / (1 + r);
-}
-
-// STBL_PF_PROB / STBL_PF2_PROB: the guesses for layer t whose hit rate reaches T, most likely first (kept for the counts).
-std::vector<int> prob_guess(stbl_model *m, int src, int t, const std::vector<float> &s, int n, float T) {
-    m->hr_cand[src][t] = best_ranks(m, t, s, n);
-    m->hr_n[src][t] = n;
-    std::vector<std::pair<float, int>> g;
-    for (auto [e, r] : m->hr_cand[src][t]) {
-        const float p = hit_rate(m, src, r, n);
-        if (p >= T) g.push_back({-p, e});
-    }
-    std::sort(g.begin(), g.end());
-    std::vector<int> out;
-    for (auto &x : g) out.push_back(x.second);
-    return out;
-}
 
 // generic: deepseek
 // STBL_LENS: layer il + 1's router input from res, the stream after layer il's attention, into lens_xn.
@@ -427,15 +391,6 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             if (!resident(m, (uint64_t)il << 32 | (uint32_t)order[0][i]))
                 m->la[2]++, m->la[3] += std::find(m->pred.begin(), m->pred.end(), order[0][i]) != m->pred.end();
     }
-    for (int src = 0; src < 2; src++) {  // STBL_PF_PROB / STBL_PF2_PROB: this layer's guesses' hits
-        if ((int)m->hr_cand[src].size() <= il) continue;
-        const int nb = std::min(m->hr_n[src][il], 4) - 1;
-        for (auto [e, r] : m->hr_cand[src][il]) {
-            m->hr[src][r][nb][0] += routed(e);
-            m->hr[src][r][nb][1]++;
-        }
-        m->hr_cand[src][il].clear();
-    }
     // STBL_LENS: the guess is made when first needed (its scores come behind route2_ev)
     bool pred_due = ahead && m->lens_now[il & 1];
     const float *s2h = pred_due ? m->lens_h[il & 1] : rh + RS;
@@ -445,7 +400,6 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         std::vector<float> s2(s2h, s2h + (size_t)n * E);
         if (learned1) learned_scores(m, m->pr[1], il + 1, n, s2);
         m->pred = learned1 && m->pf_thresh > 0 ? likely(m, il + 1, s2, n, E, K, m->pf_thresh)
-                  : m->pf_prob > 0             ? prob_guess(m, 0, il + 1, s2, n, m->pf_prob)
                                                : interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
         m->pred_cold.assign(m->pred.size(), 0);
         for (size_t i = 0; i < m->pred.size(); i++)
@@ -526,7 +480,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (pred_due && m->pf_refine) make_pred();
         const bool refine = m->pf_refine && ahead && m->pred_layer == il + 1;
         if (refine) {
-            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0 || (n > 1 && m->pf_verify <= 0);
+            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || (n > 1 && m->pf_verify <= 0);
             const int cap1 = all ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify;
             keep.assign(m->pred.begin(), m->pred.begin() + std::min<int>(cap1, (int)m->pred.size()));
         }
@@ -835,16 +789,15 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (pred_due) make_pred();
         if (m->prefetch > 0 && m->pred_layer == il + 1) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
-            const bool thresh1 = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0;
+            const bool thresh1 = m->pr[1].rank > 0 && m->pf_thresh > 0;
             const int cap1 = thresh1 || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size()
                              : n == 1 ? m->prefetch : m->pf_verify;
             issue(il + 1, m->pred, cap1);
             if (m->ur && m->pf_bgn > 0) issue(il + 1, m->pred, cap1 + m->pf_bgn, cap1, true);
             if (ahead2 && m->prefetch2 > 0) {
-                const bool thresh2 = (learned2 && m->pf_thresh > 0) || m->pf2_prob > 0;
+                const bool thresh2 = learned2 && m->pf_thresh > 0;
                 const std::vector<int> o3 =
                     learned2 && m->pf_thresh > 0 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
-                    : m->pf2_prob > 0 ? prob_guess(m, 1, il + 2, s3, n, m->pf2_prob)
                               : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
                 issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify, 0,
                       m->ur && m->pf2_bg, 2);

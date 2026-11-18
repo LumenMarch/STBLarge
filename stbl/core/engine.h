@@ -188,10 +188,6 @@ struct stbl_model {
     int pa_by = -1;                  // the bucket whose prefetch is taking a slot
     std::unordered_map<uint64_t, std::pair<int, uint64_t>> pa_evicted;  // experts evicted for a prefetch's slot -> its bucket, pa_evn then
     uint64_t pa_evn = 0;             // evictions so far
-    float pf_prob = 0.f, pf2_prob = 0.f;  // STBL_PF_PROB / STBL_PF2_PROB
-    uint32_t hr[2][16][4][2] = {};   // hit counts of uncached guesses: source (next layer, after next), best rank, positions: routed, all
-    std::vector<std::vector<std::pair<int, int>>> hr_cand[2];  // per target layer: its uncached guesses (expert, best rank)
-    std::vector<int> hr_n[2];        // and the positions of that forward
     std::mutex pf_mu;
     std::condition_variable pf_cv;
     bool pf_stop = false;

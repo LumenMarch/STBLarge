@@ -292,15 +292,6 @@ void stbl_close(stbl_model *m) {
     if (m && m->pf_defer)
         fprintf(stderr, "stbl: prefetch staging: staged pieces %llu, dropped unused %llu, copied while the GPU waited %llu\n",
                 (unsigned long long)m->pf_staged, (unsigned long long)m->pf_unused, (unsigned long long)m->pf_idle_copied);
-    if (m && (m->pf_prob > 0 || m->pf2_prob > 0))
-        for (int src = 0; src < 2; src++) {
-            fprintf(stderr, "stbl: prefetch hit rate %s (rank: 1 / 2 / 3 / 4+ positions):", src ? "after next" : "next layer");
-            for (int r = 0; r < 8; r++) {
-                fprintf(stderr, " r%d", r);
-                for (int b = 0; b < 4; b++) fprintf(stderr, "%s%.0f%%", b ? "/" : " ", 100.0 * hit_rate(m, src, r, b + 1));
-            }
-            fprintf(stderr, "\n");
-        }
     if (m && m->trace) {
         if (FILE *f = fopen(m->trace_path.c_str(), "w")) {
             std::lock_guard<std::mutex> lk(m->tr_mu);

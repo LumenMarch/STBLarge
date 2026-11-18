@@ -83,9 +83,6 @@
 // queue, and one still being read when its layer routes it moves to the front of that queue.
 // STBL_PF_PROMOTE (with STBL_URING; default 1, 0: off): a prefetch still being read when its layer routes it has its pieces not
 // yet started moved to the demand queue (read with the layer's demand pieces instead of after them).
-// STBL_PF_PROB=T / STBL_PF2_PROB=T2: the next layer's (layer after next's) prefetches read instead the uncached experts in some
-// position's top 16 whose hit rate reaches T (T2), most likely first, without caps; the hit rate is counted online over the
-// run by guess source, best rank over the positions and position count (1, 2, 3, 4+), with 1 / (1 + rank) until 32 samples.
 // STBL_PF_ADAPT (default 0: off): prefetch value accounting by bucket = guess source (0 the next layer's router / lens guess,
 // 1 the stall-time guess, 2 the router guess of the layer after next) x rank band (place in the guess list / positions: 0, 1,
 // 2, 3, 4-5, 6+) x positions (one, several). At its layer's routing each guess counts as routed on time (landed), late (being
