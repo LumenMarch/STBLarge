@@ -13,11 +13,11 @@
 //                           the position: graph replays read it from m->d_pos)
 //   front(il, part 1)       host, between the segments (DeepSeek: the attention's candidate blocks)
 //   front(il, part 2)       graph segment gkey(il, n, 1), as part 0; it leaves the FFN input in m->xn and the stream the
-//                           back half adds to in m->res; the core's moe_front (routers, shared expert) follows in the
-//                           same segment
+//                           back half adds to in m->res; the core's moe_front follows in the same segment: the routers,
+//                           lookahead_input(il) for the next layer's router, shared_ffn(il)
 //   front_end(il)           host, after the segments
 //   back(il)                after the core's moe (the experts' sum in m->sub): the stream for the next layer
-// Still to come: the model description (ModelDesc, RouterSpec and the expert segment table, ExpertOp: S4), the state
+// Still to come: the expert segment table and ExpertOp (S4), the state
 // list (S6), the layer-wise prefill's dense part (S7), the draft head (Drafter: S8).
 class Recipe {
    public:
@@ -32,6 +32,14 @@ class Recipe {
     virtual void front_end(stbl_model *m, int il, int n) {}
     // Host work once layer 0's front half is queued.
     virtual void begin_late(stbl_model *m, int n) {}
+    // The next layer's router input [n][dim] from res, the stream after layer il's attention (moe_front, in the second
+    // graph segment, when lookahead() and the guesses are on): queued on m->st, returns the buffer. Without one the next
+    // layer's router reads this layer's FFN input (router2 beside the router).
+    virtual bool lookahead(const stbl_model *m) const { return false; }
+    virtual const float *lookahead_input(stbl_model *m, int il, const float *res, int n) { return nullptr; }
+    // The shared FFN of layer il on its FFN input x (moe_front, after the router scores' event, in the second graph
+    // segment; it runs on the GPU while the host routes): its output [n][dim] into m->moe_out, which the experts' sum adds.
+    virtual void shared_ffn(stbl_model *m, int il, const float *x, int n) = 0;
     virtual void back(stbl_model *m, int il, int n) = 0;
     // After the last layer: the output head's input [n][dim] into m->xn.
     virtual void final_hidden(stbl_model *m, int n) = 0;

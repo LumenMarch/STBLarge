@@ -29,37 +29,6 @@ std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<
 // The ranks a guess looks at without STBL_SPEC_RULE (spec_rank).
 constexpr int kRankMax = 16;
 
-// generic: deepseek
-// STBL_LENS: layer il + 1's router input from res, the stream after layer il's attention, into lens_xn.
-void lens_input(stbl_model *m, int il, const float *res, int n) {
-    const Cfg &c = m->c;
-    const Layer &t = m->L[il + 1];
-    if (!stbl_lens_pre(m->ds->lens_pre, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim, c.eps, c.ds->hc_eps, n, m->st))
-        stbl_hc_mixes_n(m->ds->lens_pre, m->ds->lens_post, m->ds->lens_comb, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim,
-                        c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    if (!stbl_hc_pre_norm(m->ds->lens_xn, nullptr, m->ds->lens_t0, res, m->ds->lens_pre, t.ds->norm[1], c.hc, c.dim, c.eps, n, m->st)) {
-        stbl_hc_pre_n(m->ds->lens_t0, res, m->ds->lens_pre, c.hc, c.dim, n, m->st);
-        stbl_rms_norm(m->ds->lens_xn, m->ds->lens_t0, t.ds->norm[1], n, c.dim, c.eps, m->st);
-    }
-}
-
-// generic: deepseek
-// STBL_HC_RIDE: the pending hc blocks on their own when the GEMV meant to carry them did not
-void ride_flush(stbl_model *m, int n) {
-    if (!m->ds->ride_on) return;
-    m->ds->ride_on = false;
-    if (!stbl_hc_ride_alone(&m->ds->ride, n, m->st)) throw std::runtime_error("STBL_HC_RIDE: hc shape not covered");
-}
-// generic: deepseek
-// STBL_HC_RIDE: whether this layer half's hc blocks ride (then pending in m->ride)
-bool ride_set(stbl_model *m, int n, float *pre, const float *x, const float *fn, const float *scale, const float *base) {
-    const Cfg &c = m->c;
-    if (!(m->ds->hc_ride >> (n - 1) & 1) || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
-    m->ds->ride = {pre, m->ds->post, m->ds->comb, scale, base, x, fn, c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps};
-    m->ds->ride_on = true;
-    return true;
-}
-
 // The router's scores from its logits in place (n values), by the model's rule (core/router.h).
 void route_scores(const RouterSpec &r, float *s, int n, cudaStream_t st) {
     switch (r.fn) {
@@ -76,9 +45,9 @@ void route_scores_to(const RouterSpec &r, float *h, const float *s, int n, cudaS
     }
 }
 
-// generic: mixed
-// The front half of the MoE: the routers, their scores to the host behind route_ev[il & 1], the shared expert.
-// res (STBL_LENS): the stream after layer il's attention, for the next layer's router.
+// The front half of the MoE: the routers, their scores to the host behind route_ev[il & 1], the recipe's shared FFN.
+// res: the stream after layer il's attention, from which the recipe's look-ahead input (STBL_LENS) gives the next layer's
+// router its input.
 void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = nullptr) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
@@ -86,7 +55,7 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
     mark(m, T_ROUTER);
     const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
     const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
-    const bool lens = ahead && res && m->ds->lens;
+    const bool lens = ahead && res && m->recipe->lookahead(m);
     const bool a1 = ahead && !lens;  // router2 with the others (STBL_LENS: after route_ev, on the lens)
     if (!res) m->lens_now[il & 1] = false;  // stbl_block_test (block_front sets it, outside its graph)
     // STBL_FUSE bit 2: router, router2, router3 are consecutive [kMaxPos][E] blocks (as in route_h): the routers' scores
@@ -134,43 +103,14 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
     CK(m->capturing ? cudaEventRecordWithFlags(m->route_ev[il & 1], m->st, cudaEventRecordExternal)
                     : cudaEventRecord(m->route_ev[il & 1], m->st));
     if (lens) {
-        lens_input(m, il, res, n);
-        router_gemv(m->L[il + 1], m->router2, m->ds->lens_xn, E, c.dim, n, m->st);
+        const float *lx = m->recipe->lookahead_input(m, il, res, n);
+        router_gemv(m->L[il + 1], m->router2, lx, E, c.dim, n, m->st);
         route_scores_to(c.router, m->lens_h[il & 1], m->router2, n * E, m->st);
         CK(m->capturing ? cudaEventRecordWithFlags(m->route2_ev[il & 1], m->st, cudaEventRecordExternal)
                         : cudaEventRecord(m->route2_ev[il & 1], m->st));
     }
     mark(m, T_SHARED);
-    // STBL_GEMV_MERGE bit 2: w1 and w3 in one launch (x quantized first, as gemv_n would)
-    const bool sm = (m->gmerge & 2) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3 && l.sh_w1.k == l.sh_w3.k;
-    const float *sxq = moe_xq_early(m, l) ? m->moe_xq : nullptr;  // STBL_FUSE bit 2: x's quantization is in moe_xq
-    if (!sxq && sm) {
-        stbl_act_quant_fp8_to(m->xq, x, n * l.sh_w1.k, m->st);
-        sxq = m->xq;
-    }
-    if (sxq) {
-        float *sy[2] = {m->moe_g, m->moe_u};
-        const void *sw[2] = {l.sh_w1.w, l.sh_w3.w}, *ss[2] = {l.sh_w1.s, l.sh_w3.s};
-        const int sr[2] = {l.sh_w1.rows, l.sh_w3.rows}, s1[2] = {1, 1};
-        if (sm && m->ds->ride_on && stbl_gemv_multi_hc(&m->ds->ride, 2, sy, sw, ss, sr, s1, sxq, l.sh_w1.k, n, m->st)) {
-            m->ds->ride_on = false;
-        } else if (!sm || !stbl_gemv_multi(1, 2, sy, sw, ss, sr, s1, sxq, 0, l.sh_w1.k, n, m->st)) {
-            stbl_gemv_fp8_n(m->moe_g, l.sh_w1.w, l.sh_w1.s, sxq, l.sh_w1.rows, l.sh_w1.k, 1, n, m->st);
-            stbl_gemv_fp8_n(m->moe_u, l.sh_w3.w, l.sh_w3.s, sxq, l.sh_w3.rows, l.sh_w3.k, 1, n, m->st);
-        }
-    } else {
-        gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
-        gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == DT_F8_E4M3);
-    }
-    ride_flush(m, n);
-    const float one = 1.f;
-    if ((m->fuse & 2) && l.sh_w2.type == DT_F8_E4M3 &&
-        stbl_swiglu_q_batch(nullptr, m->xq, m->moe_g, m->moe_u, &one, 1, c.swiglu_limit, n * c.inter, m->st))
-        gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true, true);
-    else {
-        stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
-        gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
-    }
+    m->recipe->shared_ffn(m, il, x, n);
 }
 
 // STBL_SPEC (defined after engram()).

@@ -12,6 +12,9 @@ class DsRecipe final : public Recipe {
     void front(stbl_model *m, int il, int n, int part) override;
     void front_end(stbl_model *m, int il, int n) override;
     void begin_late(stbl_model *m, int n) override;
+    bool lookahead(const stbl_model *m) const override { return m->ds->lens; }
+    const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
+    void shared_ffn(stbl_model *m, int il, const float *x, int n) override;
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;
     uint32_t graph_variant(const stbl_model *m, int il) const override;
@@ -130,6 +133,49 @@ void DsRecipe::front_end(stbl_model *m, int il, int n) {
 // the drive), so unless layer 0 has Engram it runs once layer 0's front half is queued
 void DsRecipe::begin_late(stbl_model *m, int n) {
     if (m->ds->eur && m->L[0].ds->engram < 0) read_engram(m, n);
+}
+
+// STBL_LENS: layer il + 1's mHC and ffn norm on res (lens_input), as its router reads them.
+const float *DsRecipe::lookahead_input(stbl_model *m, int il, const float *res, int n) {
+    lens_input(m, il, res, n);
+    return m->ds->lens_xn;
+}
+
+// The shared expert (FP8 w1, w3, w2; SwiGLU with swiglu_limit): w1 and w3 merged, fused or carrying the riding hc blocks
+// as STBL_GEMV_MERGE / STBL_FUSE / STBL_HC_RIDE allow.
+void DsRecipe::shared_ffn(stbl_model *m, int il, const float *x, int n) {
+    const Cfg &c = m->c;
+    Layer &l = m->L[il];
+    // STBL_GEMV_MERGE bit 2: w1 and w3 in one launch (x quantized first, as gemv_n would)
+    const bool sm = (m->gmerge & 2) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3 && l.sh_w1.k == l.sh_w3.k;
+    const float *sxq = moe_xq_early(m, l) ? m->moe_xq : nullptr;  // STBL_FUSE bit 2: x's quantization is in moe_xq
+    if (!sxq && sm) {
+        stbl_act_quant_fp8_to(m->xq, x, n * l.sh_w1.k, m->st);
+        sxq = m->xq;
+    }
+    if (sxq) {
+        float *sy[2] = {m->moe_g, m->moe_u};
+        const void *sw[2] = {l.sh_w1.w, l.sh_w3.w}, *ss[2] = {l.sh_w1.s, l.sh_w3.s};
+        const int sr[2] = {l.sh_w1.rows, l.sh_w3.rows}, s1[2] = {1, 1};
+        if (sm && m->ds->ride_on && stbl_gemv_multi_hc(&m->ds->ride, 2, sy, sw, ss, sr, s1, sxq, l.sh_w1.k, n, m->st)) {
+            m->ds->ride_on = false;
+        } else if (!sm || !stbl_gemv_multi(1, 2, sy, sw, ss, sr, s1, sxq, 0, l.sh_w1.k, n, m->st)) {
+            stbl_gemv_fp8_n(m->moe_g, l.sh_w1.w, l.sh_w1.s, sxq, l.sh_w1.rows, l.sh_w1.k, 1, n, m->st);
+            stbl_gemv_fp8_n(m->moe_u, l.sh_w3.w, l.sh_w3.s, sxq, l.sh_w3.rows, l.sh_w3.k, 1, n, m->st);
+        }
+    } else {
+        gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
+        gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == DT_F8_E4M3);
+    }
+    ride_flush(m, n);
+    const float one = 1.f;
+    if ((m->fuse & 2) && l.sh_w2.type == DT_F8_E4M3 &&
+        stbl_swiglu_q_batch(nullptr, m->xq, m->moe_g, m->moe_u, &one, 1, c.swiglu_limit, n * c.inter, m->st))
+        gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true, true);
+    else {
+        stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
+        gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
+    }
 }
 
 void DsRecipe::back(stbl_model *m, int il, int n) {

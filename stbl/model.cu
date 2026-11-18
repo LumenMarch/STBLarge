@@ -249,6 +249,7 @@ namespace {
 #include "core/expert_store.cu"
 #include "core/engine_multipos.cu"
 #include "core/experimental.cu"
+#include "models/deepseek_v41/ffn_front.cu"
 #include "core/moe_sched.cu"
 #include "models/deepseek_v41/attn_dsa.cu"
 #include "core/row_table.cu"
