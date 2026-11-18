@@ -136,39 +136,10 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, d
     }
 }
 
-// generic: deepseek
 int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in,
                     float *h_out, float *pre_out, int stage) {
     try {
-        const Cfg &c = m->c;
-        const size_t n = (size_t)c.hc * c.dim;
-        m->pos = pos;
-        m->batch_n = 1;
-        if (pos == 0) m->ds->history.clear();
-        if ((int)m->ds->history.size() == pos) m->ds->history.push_back((int64_t)m->ds->token_map[token]);
-        if ((int)m->ds->history.size() != pos + 1) throw std::runtime_error("positions must be fed in order");
-        // copies go on m->st: a plain cudaMemcpy runs on the legacy stream, which the non-blocking
-        // m->st does not wait for, and may return before a pageable source reaches the device
-        if (stage >= 3) {
-            CK(cudaMemcpyAsync(m->xn, h_in, (size_t)c.dim * 4, cudaMemcpyHostToDevice, m->st));
-            if (stage == 3)
-                for (int part = 0; part < 3; part++) attention(m, il, m->xn, m->sub, 1, part);
-            else moe_front(m, il, m->xn, 1), moe(m, il, m->xn, m->sub, 1);
-            CK(cudaStreamSynchronize(m->st));
-            CK(cudaMemcpy(h_out, m->sub, (size_t)c.dim * 4, cudaMemcpyDeviceToHost));
-            return 0;
-        }
-        CK(cudaMemcpyAsync(m->h, h_in, n * 4, cudaMemcpyHostToDevice, m->st));
-        CK(cudaMemcpyAsync(m->ds->pre_mix, pre_in, (size_t)c.hc * 4, cudaMemcpyHostToDevice, m->st));
-        if (m->L[il].ds->engram >= 0 && stage != 2) {
-            read_engram(m, 1);
-            engram(m, il, 1);
-        }
-        if (stage != 1) block_front(m, il, 1), block_back(m, il, 1);
-        CK(cudaStreamSynchronize(m->st));
-        CK(cudaMemcpy(h_out, m->h, n * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(pre_out, m->ds->pre_mix, (size_t)c.hc * 4, cudaMemcpyDeviceToHost));
-        return 0;
+        return m->recipe->block_test(m, il, pos, token, h_in, pre_in, h_out, pre_out, stage);
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;

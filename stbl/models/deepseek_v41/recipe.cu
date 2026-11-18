@@ -15,6 +15,8 @@ class DsRecipe final : public Recipe {
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;
     uint32_t graph_variant(const stbl_model *m, int il) const override;
+    int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
+                   float *pre_out, int stage) override;
 };
 
 // The tokens' Engram history and rows (read in the background, or on the ring when layer 0 has Engram), the embeddings
@@ -144,6 +146,41 @@ void DsRecipe::final_hidden(stbl_model *m, int n) {
 // pre_mix / pre_ffn and h / res alternate between the layers' buffers.
 uint32_t DsRecipe::graph_variant(const stbl_model *m, int il) const {
     return (m->ds->pre_mix == m->ds->pre_mix0) * 2 + (m->h == m->ds->h0);
+}
+
+// stbl_block_test (test_layers.py): one layer (stage 0), Engram only (1), the layer without its Engram (2), the attention
+// alone (3) or the MoE alone (4) at position pos; h: the stream [hc][dim], pre: pre_mix [hc] (3, 4: one row [dim] each way).
+int DsRecipe::block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
+                         float *pre_out, int stage) {
+    const Cfg &c = m->c;
+    const size_t n = (size_t)c.hc * c.dim;
+    m->pos = pos;
+    m->batch_n = 1;
+    if (pos == 0) m->ds->history.clear();
+    if ((int)m->ds->history.size() == pos) m->ds->history.push_back((int64_t)m->ds->token_map[token]);
+    if ((int)m->ds->history.size() != pos + 1) throw std::runtime_error("positions must be fed in order");
+    // copies go on m->st: a plain cudaMemcpy runs on the legacy stream, which the non-blocking
+    // m->st does not wait for, and may return before a pageable source reaches the device
+    if (stage >= 3) {
+        CK(cudaMemcpyAsync(m->xn, h_in, (size_t)c.dim * 4, cudaMemcpyHostToDevice, m->st));
+        if (stage == 3)
+            for (int part = 0; part < 3; part++) attention(m, il, m->xn, m->sub, 1, part);
+        else moe_front(m, il, m->xn, 1), moe(m, il, m->xn, m->sub, 1);
+        CK(cudaStreamSynchronize(m->st));
+        CK(cudaMemcpy(h_out, m->sub, (size_t)c.dim * 4, cudaMemcpyDeviceToHost));
+        return 0;
+    }
+    CK(cudaMemcpyAsync(m->h, h_in, n * 4, cudaMemcpyHostToDevice, m->st));
+    CK(cudaMemcpyAsync(m->ds->pre_mix, pre_in, (size_t)c.hc * 4, cudaMemcpyHostToDevice, m->st));
+    if (m->L[il].ds->engram >= 0 && stage != 2) {
+        read_engram(m, 1);
+        engram(m, il, 1);
+    }
+    if (stage != 1) block_front(m, il, 1), block_back(m, il, 1);
+    CK(cudaStreamSynchronize(m->st));
+    CK(cudaMemcpy(h_out, m->h, n * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(pre_out, m->ds->pre_mix, (size_t)c.hc * 4, cudaMemcpyDeviceToHost));
+    return 0;
 }
 
 std::unique_ptr<Recipe> deepseek_v41_recipe() { return std::make_unique<DsRecipe>(); }
