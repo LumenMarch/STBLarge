@@ -558,7 +558,7 @@ def main():
         joined = []
         for ln in index.splitlines(keepends=True):
             m = INCLUDE_RE.match(ln)
-            if m:
+            if m and m.group(1) in files:  # (an index may also include a file of its own: S2's models/*/state.h)
                 joined += [x for x in files[m.group(1)].splitlines(keepends=True) if not x.startswith(TAG)
                            and not MARK_RE.match(x) and not LINE_RE.match(x)]
             elif not LINE_RE.match(ln):
