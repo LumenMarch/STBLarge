@@ -6,6 +6,7 @@
 // greedy token after position j.
 void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *next) {
     const Cfg &c = m->c;
+    Recipe &r = *m->recipe;
     if (n < 1 || n > kMaxPos) throw std::runtime_error("bad position count");
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
     for (int j = 0; j < n; j++)
@@ -15,20 +16,12 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     ds_flush(m);  // the previous forward's kept positions, before mh is overwritten
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
-    for (int j = 0; j < n; j++) m->ds->history.push_back((int64_t)m->ds->token_map[tokens[j]]);
-    if (!m->ds->eur && !m->ds->eng_layers.empty()) m->ds->eng_read = std::async(std::launch::async, read_engram, m, n);
-    else if (m->ds->eur && m->L[0].ds->engram >= 0) read_engram(m, n);
+    r.begin(m, tokens, n);
     const size_t H = (size_t)c.hc * c.dim;
-    const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
-    embed_rows(m, tokens, n);
-    for (int j = 0; j < n; j++) {
-        stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
-        CK(cudaMemcpyAsync(m->ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
-    }
     // Early fronts (not with timing, dumps or the host candidate path, which sync the stream; STBL_IDX_BATCH has none):
     // layer il + 1's front half is queued on s2 before layer il's back half, so its launches overlap the host's waits
     // for routing and reads; the flag keeps the GPU order of the plain sequence.
-    const bool host_cand = !(m->ds->idx_batch && m->ds->attn_batch) && c.ds->cand_layer >= 0 && m->pos + n > (int64_t)c.ds->cand_blocks * c.ds->cand_block;
+    const bool host_cand = r.host_sync(m, n);
     const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !host_cand;
     cudaStream_t main = m->st, front = early ? m->s2 : m->st;
     m->graph_now = m->graphs && !early && !m->timing && !m->dump_attn;
@@ -43,18 +36,13 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         if (m->etrace) fprintf(stderr, "early: front %d\n", il);
         m->st = front;
         if (early && il > 0) CU(cuStreamWaitValue32((CUstream)front, m->flag, m->tick + il, CU_STREAM_WAIT_VALUE_GEQ));
-        if (m->L[il].ds->engram >= 0) engram(m, il, n);
-        for (int t = 0; m->ds->dspark && t < 3; t++)  // the draft head reads the attention input of its target layers
-            if (il == kDsTargets[t])
-                for (int j = 0; j < n; j++) stbl_hc_mean(m->ds->mh + ((size_t)j * 3 + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
+        r.layer_input(m, il, n);
         block_front(m, il, n);
         if (early) CK(cudaEventRecord(m->front_ev[il & 1], front));
         m->st = main;
     };
     run_front(0);
-    // STBL_ENGRAM_URING: submitting the reads keeps the host busy for a while (page cache lookups, the misses sent to
-    // the drive), so unless layer 0 has Engram it runs once layer 0's front half is queued
-    if (m->ds->eur && m->L[0].ds->engram < 0) read_engram(m, n);
+    r.begin_late(m, n);
     for (int il = 0; il < c.layers; il++) {
         if (early && il + 1 < c.layers) run_front(il + 1);
         if (early) CK(cudaStreamWaitEvent(main, m->front_ev[il & 1]));
@@ -71,10 +59,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     m->graph_now = false;
     m->fuse_xq = false;
     mark(m, T_HEAD);
-    if (!(m->fuse & 1) || (m->ds->fuse_skip & 32) || !stbl_hc_pre_norm(m->xn, nullptr, m->t0, m->h, m->ds->pre_mix, m->out_norm, c.hc, c.dim, c.eps, n, m->st)) {
-        stbl_hc_pre_n(m->t0, m->h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
-        stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
-    }
+    r.final_hidden(m, n);
     const bool screen = m->head_screen == 2 || (m->head_screen == 1 && !logits_out);
     int hs[kMaxPos][4];
     bool full = !screen;

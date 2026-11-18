@@ -1,10 +1,59 @@
 // split_engine.py: stbl/model.cu lines 4346-4423, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
-void block_front(stbl_model *m, int il, int n) {
+// The DeepSeek-V4.1 recipe (core/recipe.h): mHC around each layer half, the DSA attention, Engram, the DSpark draft
+// head's inputs.
+class DsRecipe final : public Recipe {
+   public:
+    const char *name() const override { return "deepseek_v41"; }
+    void begin(stbl_model *m, const int *tokens, int n) override;
+    bool host_sync(const stbl_model *m, int n) const override;
+    void layer_input(stbl_model *m, int il, int n) override;
+    void front(stbl_model *m, int il, int n, int part) override;
+    void front_end(stbl_model *m, int il, int n) override;
+    void begin_late(stbl_model *m, int n) override;
+    void back(stbl_model *m, int il, int n) override;
+    void final_hidden(stbl_model *m, int n) override;
+    uint32_t graph_variant(const stbl_model *m, int il) const override;
+};
+
+// The tokens' Engram history and rows (read in the background, or on the ring when layer 0 has Engram), the embeddings
+// into every copy of the stream, pre_mix one-hot (the first copy).
+void DsRecipe::begin(stbl_model *m, const int *tokens, int n) {
+    const Cfg &c = m->c;
+    for (int j = 0; j < n; j++) m->ds->history.push_back((int64_t)m->ds->token_map[tokens[j]]);
+    if (!m->ds->eur && !m->ds->eng_layers.empty()) m->ds->eng_read = std::async(std::launch::async, read_engram, m, n);
+    else if (m->ds->eur && m->L[0].ds->engram >= 0) read_engram(m, n);
+    const size_t H = (size_t)c.hc * c.dim;
+    static const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};  // static: the copies may still read it after this returns
+    embed_rows(m, tokens, n);
+    for (int j = 0; j < n; j++) {
+        stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
+        CK(cudaMemcpyAsync(m->ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
+    }
+}
+
+// The host candidate path syncs the stream (STBL_IDX_BATCH has none).
+bool DsRecipe::host_sync(const stbl_model *m, int n) const {
+    const Cfg &c = m->c;
+    return !(m->ds->idx_batch && m->ds->attn_batch) && c.ds->cand_layer >= 0 && m->pos + n > (int64_t)c.ds->cand_blocks * c.ds->cand_block;
+}
+
+void DsRecipe::layer_input(stbl_model *m, int il, int n) {
+    const Cfg &c = m->c;
+    const size_t H = (size_t)c.hc * c.dim;
+    if (m->L[il].ds->engram >= 0) engram(m, il, n);
+    for (int t = 0; m->ds->dspark && t < 3; t++)  // the draft head reads the attention input of its target layers
+        if (il == kDsTargets[t])
+            for (int j = 0; j < n; j++) stbl_hc_mean(m->ds->mh + ((size_t)j * 3 + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
+}
+
+// Part 0: the attention side's hc and norm, the attention's start; 1: its candidate blocks on the host; 2: the
+// attention's end, hc_post into res, the FFN side's hc and norm (the routed experts' FP8 input with STBL_FUSE bit 2).
+void DsRecipe::front(stbl_model *m, int il, int n, int part) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    graph_part(m, gkey(m, il, n, 0), [&] {
+    if (part == 0) {
         bool f0 = (m->fuse & 1) && !(m->ds->fuse_skip & 1) && !m->dump_attn && l.ds->wq_a.type == DT_F8_E4M3;
         const bool rd = f0 && m->ds->hc_fuse && !(m->ds->fuse_skip & 64) &&
                         ride_set(m, n, m->ds->pre_attn, m->h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0]);
@@ -40,12 +89,9 @@ void block_front(stbl_model *m, int il, int n) {
         m->ds->xq_attn = f0;
         attention(m, il, m->xn, m->sub, n, 0);
         m->ds->xq_attn = false;
-    });
-    attention(m, il, m->xn, m->sub, n, 1);
-    if (il == 0) m->or_base = m->or_next, m->or_next += (size_t)c.layers * n * c.topk;
-    // the new stream goes into res (the back half's input), the back half's output into h
-    m->lens_now[il & 1] = m->ds->lens && m->ahead > 0 && il + 1 < c.layers;  // STBL_LENS: moe_front queues the lens
-    graph_part(m, gkey(m, il, n, 1), [&] {
+    } else if (part == 1) {
+        attention(m, il, m->xn, m->sub, n, 1);
+    } else {
         attention(m, il, m->xn, m->sub, n, 2);
         mark(m, T_HC);
         stbl_hc_post_n(m->res, m->sub, m->h, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
@@ -67,22 +113,37 @@ void block_front(stbl_model *m, int il, int n) {
             stbl_hc_pre_n(m->t0, m->res, m->ds->pre_attn, c.hc, c.dim, n, m->st);
             stbl_rms_norm(m->xn, m->t0, l.ds->norm[1], n, c.dim, c.eps, m->st);
         }
-        moe_front(m, il, m->xn, n, m->res);
-    });
+    }
+}
+
+// The new stream went into res (the back half's input), the back half's output goes into h.
+void DsRecipe::front_end(stbl_model *m, int il, int n) {
     m->ds->b_in = m->res, m->ds->b_out = m->h;
     std::swap(m->ds->pre_mix, m->ds->pre_ffn);  // pre_ffn is written afresh before its next read
 }
 
-void block_back(stbl_model *m, int il, int n) {
+// STBL_ENGRAM_URING: submitting the reads keeps the host busy for a while (page cache lookups, the misses sent to
+// the drive), so unless layer 0 has Engram it runs once layer 0's front half is queued
+void DsRecipe::begin_late(stbl_model *m, int n) {
+    if (m->ds->eur && m->L[0].ds->engram < 0) read_engram(m, n);
+}
+
+void DsRecipe::back(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
-    moe(m, il, m->xn, m->sub, n);
     stbl_hc_post_n(m->ds->b_out, m->sub, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
 }
 
-// The DeepSeek-V4.1 recipe (core/recipe.h).
-class DsRecipe final : public Recipe {
-   public:
-    const char *name() const override { return "deepseek_v41"; }
-};
+void DsRecipe::final_hidden(stbl_model *m, int n) {
+    const Cfg &c = m->c;
+    if (!(m->fuse & 1) || (m->ds->fuse_skip & 32) || !stbl_hc_pre_norm(m->xn, nullptr, m->t0, m->h, m->ds->pre_mix, m->out_norm, c.hc, c.dim, c.eps, n, m->st)) {
+        stbl_hc_pre_n(m->t0, m->h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
+        stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
+    }
+}
+
+// pre_mix / pre_ffn and h / res alternate between the layers' buffers.
+uint32_t DsRecipe::graph_variant(const stbl_model *m, int il) const {
+    return (m->ds->pre_mix == m->ds->pre_mix0) * 2 + (m->h == m->ds->h0);
+}
 
 std::unique_ptr<Recipe> deepseek_v41_recipe() { return std::make_unique<DsRecipe>(); }
