@@ -3,7 +3,7 @@
 
 // The routed experts in the checkpoint under `pre` (layers.L. / mtp.S.): gate w1, up w3, down w2, each FP4 codes
 // (I8 [rows][cols / 2], value 2i in the low nibble) and E8M0 scales ([rows][cols / 32]) in one shard. A cache slot holds
-// each as its codes, then its scales (STBL_MX_PACK=1: as 17-byte blocks, stbl_mxfp4_pack); returns the slot bytes.
+// each as its codes, then its scales; returns the slot bytes.
 uint64_t expert_srcs(const StDir &f, Layer &l, const std::string &pre, int experts) {
     const char *w[3] = {"w1", "w3", "w2"};
     for (int p = 0; p < 3; p++) {

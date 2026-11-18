@@ -286,7 +286,6 @@ struct stbl_model {
     // demand reads, prefetch reads into the nursery, nursery hits, promoted, dropped unused, dropped below nur_promote, reads
     // that found no free slot (to the cache), promoted at a prefill's start
     uint64_t nur_stat[8] = {};
-    bool mx_split = true;    // experts in the checkpoint's layout (STBL_MX_PACK=1: false, 17-byte blocks)
     // the DeepSeek-V4.1 fields (models/deepseek_v41/state.h), made at the start of load; the last member, so the first
     // destroyed (its Engram read future waits while the rest is still there)
     std::unique_ptr<DsState> ds;

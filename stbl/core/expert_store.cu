@@ -59,7 +59,7 @@ int take_slot(stbl_model *m) {
 // generic: mixed
 // Appends the reads of expert e of a layer (gate, up, down) to `ps`, landing at dst: runs of at most kPiece / 16
 // blocks of 32 values, each its FP4 codes and their scales. A matrix's region of the slot holds its codes, then its
-// scales (STBL_MX_PACK=1: its 17-byte blocks).
+// scales.
 // STBL_NURSERY (ns): dst is ns->base, the scales go to ns->scale.
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece,
                    const NurSlot *ns = nullptr) {
@@ -69,9 +69,9 @@ void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vec
         const Layer::ExpSrc &x = l.exp_src[p][e];
         const uint64_t blocks = l.exp_bytes[p] / 17;
         for (uint64_t b = 0; b < blocks; b += piece / 16)
-            ps.push_back({dst + at + b * (m->mx_split ? 16 : 17), m->rfd[x.shard], x.w + b * 16, std::min(piece / 16, blocks - b) * 16,
+            ps.push_back({dst + at + b * 16, m->rfd[x.shard], x.w + b * 16, std::min(piece / 16, blocks - b) * 16,
                           x.s + b, (int16_t)layer, (int16_t)e,
-                          ns ? ns->scale[p] + b : m->mx_split ? dst + at + blocks * 16 + b : nullptr, ns != nullptr});
+                          ns ? ns->scale[p] + b : dst + at + blocks * 16 + b, ns != nullptr});
     }
     const bool dir = m->dslot && !ns && dst >= m->ec.mem && dst < m->ec.mem + (uint64_t)m->ec.slots * m->ec.slot_bytes;
     for (size_t i = first, p = 0, at = 0; i < ps.size(); i++) {  // the matrix of each piece (STBL_EXPERT_EARLY)
@@ -252,7 +252,6 @@ void nur_flush(stbl_model *m) {
 // whose codes are not 16-byte aligned (the slower loads) get their own launch.
 void expert_gemv(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y,
                  int n, int rows, int k) {
-    if (!m->mx_split) return stbl_gemv_mxfp4_cols(w.data(), nc, x, y, n, rows, k, m->st);
     std::vector<const void *> s(n);
     int odd = 0;
     for (int j = 0; j < n; j++) {

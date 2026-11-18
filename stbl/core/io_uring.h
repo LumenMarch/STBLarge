@@ -1,8 +1,7 @@
 // split_engine.py: stbl/model.cu lines 288-370, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
-// bytes of packed FP4 codes at off and their bytes / 16 scales at soff (file fd): copied to dst and sdst as read, or
-// (sdst null, STBL_MX_PACK=1) repacked into bytes / 16 * 17 at dst
+// bytes of packed FP4 codes at off and their bytes / 16 scales at soff (file fd): copied to dst and sdst as read
 struct Piece {
     uint8_t *dst;
     int fd;
@@ -45,7 +44,7 @@ struct UrReq {
 };
 
 // STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying); a piece is
-// two reads (codes, scales), then their copies into the slot (STBL_MX_PACK=1: the repacking).
+// two reads (codes, scales), then their copies into the slot.
 struct Uring {
     int fd = -1;
     unsigned *sq_tail = nullptr, *sq_mask = nullptr, *sq_arr = nullptr, *cq_head = nullptr, *cq_tail = nullptr,

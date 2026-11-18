@@ -38,28 +38,18 @@ void load_dspark(stbl_model *m, uint64_t slot) {
             if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
         l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
         if (!m->ds->ds_exp) continue;
-        uint8_t *raw;  // one part's codes and scales, repacked into the slot
-        CK(cudaMalloc(&raw, l.exp_bytes[0] / 17 * 16 + l.exp_bytes[0] / 17));
         uint64_t at = 0;
         for (int p = 0; p < 3; p++) {
             const uint64_t blocks = l.exp_bytes[p] / 17;
             for (int x = 0; x < kDsExperts; x++) {
                 const Layer::ExpSrc &src = l.exp_src[p][x];
-                if (m->mx_split) {  // as read
-                    uint8_t *dst = m->ds->ds_exp + ((size_t)s * kDsExperts + x) * slot + at;
-                    CK(cudaMemcpy(dst, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
-                    CK(cudaMemcpy(dst + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
-                    continue;
-                }
-                CK(cudaMemcpy(raw, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(raw + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
-                if (stbl_mxfp4_pack(m->ds->ds_exp + ((size_t)s * kDsExperts + x) * slot + at, raw, raw + blocks * 16, blocks, 0) != 0)
-                    throw std::runtime_error("draft expert repacking failed");
+                uint8_t *dst = m->ds->ds_exp + ((size_t)s * kDsExperts + x) * slot + at;  // as read
+                CK(cudaMemcpy(dst, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(dst + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
             }
             at += l.exp_bytes[p];
         }
         CK(cudaDeviceSynchronize());
-        CK(cudaFree(raw));
     }
     m->ds->ds_proj = load_linear(f, "mtp.0.main_proj");
     m->ds->ds_main_norm = upload_f32(f, "mtp.0.main_norm.weight");

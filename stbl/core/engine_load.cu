@@ -19,7 +19,6 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CkptMeta g;  // config.json and the Engram layout (safetensors.cpp)
     if (!g.open(dir, e)) throw std::runtime_error(e);
     Cfg &c = m->c;
-    if (const char *mp = getenv("STBL_MX_PACK"); mp && mp[0]) m->mx_split = !atoi(mp);
     c.vocab = g.u32("vocab_size");
     c.dim = g.u32("hidden_size");
     c.inter = g.u32("moe_intermediate_size");
@@ -50,8 +49,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     for (uint64_t v : g.uints("index_source_layer_ids")) c.ds->index_source.push_back((int)v);
     if (c.hc != 4) throw std::runtime_error("hc_mult must be 4");
     m->ctx = ctx;
-    // the compute stream at the highest priority: the expert reads' repacking kernels (STBL_MX_PACK=1: stbl_mxfp4_pack, on
-    // the copy streams) only take the SMs it leaves
+    // the compute stream at the highest priority: work on the copy streams only takes the SMs it leaves
     int prio_lo, prio_hi;
     CK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
     CK(cudaStreamCreateWithPriority(&m->st, cudaStreamNonBlocking, prio_hi));
@@ -180,7 +178,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     {  // STBL_NURSERY: pinned slots in chunks of 16 (large pinned blocks can stall on GB10), before the cache takes the rest
         const char *nv = getenv("STBL_NURSERY"), *ur = getenv("STBL_URING");
         const int want = nv && nv[0] ? std::max(0, atoi(nv)) : 0;  // default off (milestone 13-sample A/B); 64: nurs4 / nurs5
-        bool same = m->mx_split && (!ur || !ur[0] || atoi(ur));
+        bool same = !ur || !ur[0] || atoi(ur);
         for (int il = 1; il < c.layers; il++)
             for (int p = 0; p < 3; p++) same = same && m->L[il].exp_bytes[p] == m->L[0].exp_bytes[p];
         if (want > 0 && !same && nv && nv[0]) fprintf(stderr, "stbl: STBL_NURSERY needs io_uring, the checkpoint layout and equal experts: off\n");

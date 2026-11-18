@@ -2,7 +2,7 @@
 // few consecutive positions at a time (bit for bit the same), on the official safetensors checkpoint directory (its
 // config.json, and the Engram layout from stbl/meta/: safetensors.cpp). Routed experts stay on SSD and are read into a
 // GPU LRU cache, each matrix in the checkpoint's layout (its FP4 codes, then its E8M0 scales; the expert kernels decode
-// that layout; STBL_MX_PACK=1: repacked on the GPU into 17-byte MXFP4 blocks instead, as before); Engram rows are read from the files on lookup;
+// that layout); Engram rows are read from the files on lookup;
 // the token embedding rows are read from the file when a token is embedded (STBL_EMBED_RESIDENT=1 keeps the table on
 // the GPU instead, 1.2 GiB less for the expert cache); everything else is resident on the GPU.
 // STBL_DUMP=FILE appends the residual stream (hc x dim fp32) after every layer of every token;

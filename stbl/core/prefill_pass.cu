@@ -554,9 +554,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                             p.xi_h[q] = j, p.yi_h[q] = j * K + i, p.wts_h[q] = wpair[(size_t)j * K + i];
                             q++;
                         }
-                        // the checkpoint's layout: a matrix's scales follow its codes (STBL_MX_PACK=1: 17-byte blocks)
-                        const uint8_t *gs = m->mx_split ? wslot[e] + (size_t)c.inter * c.dim / 2 : nullptr;
-                        const uint8_t *ds = m->mx_split ? wslot[e] + down + (size_t)c.dim * c.inter / 2 : nullptr;
+                        // the checkpoint's layout: a matrix's scales follow its codes
+                        const uint8_t *gs = wslot[e] + (size_t)c.inter * c.dim / 2;
+                        const uint8_t *ds = wslot[e] + down + (size_t)c.dim * c.inter / 2;
                         gu.push_back({wslot[e], gs, p.xq, p.xi + q0, p.g + (size_t)q0 * c.inter, nullptr, cnt});
                         dn.push_back({wslot[e] + down, ds, p.mid + (size_t)q0 * c.inter, nullptr, p.eo, p.yi + q0, cnt});
                     }
@@ -570,7 +570,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     CK(cudaMemcpyAsync(p.yi, p.yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
                     CK(cudaMemcpyAsync(p.wts, p.wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
                     const void *mg = pf_mats(m, p, gu);
-                    const int fmt = m->mx_split ? 2 : 1;
+                    const int fmt = 2;
                     stbl_pf_tree(mg, (int)gu.size(), widest, fmt, p.tr, c.inter, c.dim, c.dim, c.inter, 1, 0, m->st);
                     stbl_pf_swiglu(p.mid, p.g, p.u, p.wts, c.swiglu_limit, c.inter, q, m->st);
                     stbl_act_quant_fp8(p.mid, q * c.inter, m->st);

@@ -18,7 +18,6 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
         fprintf(stderr, "stbl: STBL_DIRECT_SLOT off: %s\n", why);
         return (uint8_t *)nullptr;
     };
-    if (!m->mx_split) return no("STBL_MX_PACK layout");
     if (m->nur_n) return no("STBL_NURSERY on");
     if (expert_bytes % 4) return no("slot size not a multiple of 4");
     uint64_t A = 0;
@@ -88,10 +87,8 @@ const uint8_t *read_range(stbl_model *m, uint8_t *stage, int fd, uint64_t off, u
     return stage + (off - start);
 }
 
-// Queues the copy of a piece's codes w and scales s (pinned) into the cache slot on st (or with STBL_MX_PACK=1 their
-// repacking); returns the cudaError_t.
+// Queues the copy of a piece's codes w and scales s (pinned) into the cache slot on st; returns the cudaError_t.
 int land_copy(const Piece &pc, const uint8_t *w, const uint8_t *s, cudaStream_t st) {
-    if (!pc.sdst) return stbl_mxfp4_pack(pc.dst, w, s, pc.bytes / 16, st);
     const cudaError_t e = cudaMemcpyAsync(pc.dst, w, pc.bytes, cudaMemcpyHostToDevice, st);
     return e != cudaSuccess ? e : cudaMemcpyAsync(pc.sdst, s, pc.bytes / 16, cudaMemcpyHostToDevice, st);
 }
