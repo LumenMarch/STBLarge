@@ -35,6 +35,7 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
         expert_srcs(f, l, b, kDsExperts);
         if (!same_layout(l.xs, m->L[0].xs)) throw std::runtime_error("draft experts differ in size");
+        l.xop = &kDsExpertOp;
         l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
         if (!m->ds->ds_exp) continue;
         for (int p = 0; p < l.xs.nseg; p++) {

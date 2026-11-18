@@ -17,7 +17,7 @@
 //                           lookahead_input(il) for the next layer's router, shared_ffn(il)
 //   front_end(il)           host, after the segments
 //   back(il)                after the core's moe (the experts' sum in m->sub): the stream for the next layer
-// Still to come: the expert segment table and ExpertOp (S4), the state
+// Still to come: the state
 // list (S6), the layer-wise prefill's dense part (S7), the draft head (Drafter: S8).
 class Recipe {
    public:
@@ -40,6 +40,8 @@ class Recipe {
     // The shared FFN of layer il on its FFN input x (moe_front, after the router scores' event, in the second graph
     // segment; it runs on the GPU while the host routes): its output [n][dim] into m->moe_out, which the experts' sum adds.
     virtual void shared_ffn(stbl_model *m, int il, const float *x, int n) = 0;
+    // The routed experts' arithmetic of layer il (core/expert_store.h), taken once at load into Layer::xop.
+    virtual const ExpertOp &expert_op(int il) const = 0;
     virtual void back(stbl_model *m, int il, int n) = 0;
     // After the last layer: the output head's input [n][dim] into m->xn.
     virtual void final_hidden(stbl_model *m, int n) = 0;

@@ -28,6 +28,7 @@ struct Layer {
     std::vector<float> bias_h;  // gate_b on the host
     Linear sh_w1, sh_w2, sh_w3;
     ExpertLayout xs;  // the routed experts' segment table (core/expert_store.h)
+    const ExpertOp *xop = nullptr;  // the routed experts' arithmetic (core/expert_store.h), from the recipe
     DsLayer *ds = nullptr;  // the DeepSeek-V4.1 fields (in stbl_model::ds->layer_ds / draft_ds)
 };
 

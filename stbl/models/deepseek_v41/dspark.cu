@@ -71,7 +71,8 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);
-    stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
+    const ExpertOp &xo = *l.xop;
+    xo.in_quant(m->moe_xq, x, n * c.dim, m->st);
     const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];
     std::vector<std::pair<int, int>> pairs;
     std::vector<std::vector<int>> order(n);
@@ -167,20 +168,20 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
             }
             nc[g] = nc[ne + g] = col;
         }
-        expert_gemv(m, w, nc.data(), xs.data(), y.data(), 2 * ne, c.inter, c.dim);
+        xo.gemv(m, w, nc.data(), xs.data(), y.data(), 2 * ne, c.inter, c.dim);
         for (int q0 = 0; q0 < q; q0 += kMxBatch) {
             const int cnt = std::min<int>(kMxBatch, q - q0);
-            stbl_swiglu_batch(m->moe_mid + (size_t)q0 * c.inter, m->moe_g + (size_t)q0 * c.inter,
-                              m->moe_u + (size_t)q0 * c.inter, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+            xo.act(m->moe_mid + (size_t)q0 * c.inter, m->moe_g + (size_t)q0 * c.inter, m->moe_u + (size_t)q0 * c.inter,
+                   ws.data() + q0, cnt, c.swiglu_limit, c.inter, false, m->st);
         }
-        stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
-        expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
+        xo.mid_quant(m->moe_mid, q * c.inter, m->st);
+        xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
     }
     gemv_n(m, l.sh_w1, m->moe_g, x, n, true);
     gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == DT_F8_E4M3);
     stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
     gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
-    stbl_moe_sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
+    xo.sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
 }
 
 void ds_block(stbl_model *m, int L, int i, int n, int r0) {

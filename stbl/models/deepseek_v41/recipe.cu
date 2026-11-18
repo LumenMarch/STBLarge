@@ -15,6 +15,7 @@ class DsRecipe final : public Recipe {
     bool lookahead(const stbl_model *m) const override { return m->ds->lens; }
     const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
     void shared_ffn(stbl_model *m, int il, const float *x, int n) override;
+    const ExpertOp &expert_op(int il) const override { return kDsExpertOp; }
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;
     uint32_t graph_variant(const stbl_model *m, int il) const override;

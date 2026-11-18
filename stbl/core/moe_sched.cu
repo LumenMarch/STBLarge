@@ -181,7 +181,8 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
     cudaStream_t main = m->st;
     m->st = m->sp_st;
     CK(cudaMemcpyAsync(m->wave_x, m->sp_xn, (size_t)P * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-    stbl_act_quant_fp8_to(m->wave_xq, m->sp_xn, P * c.dim, m->st);
+    const ExpertOp &xo = *l.xop;
+    xo.in_quant(m->wave_xq, m->sp_xn, P * c.dim, m->st);
     int q = 0;
     for (size_t u0 = 0; u0 < es.size(); u0 += kMxBatch / 2) {
         const int ne = (int)std::min<size_t>(kMxBatch / 2, es.size() - u0), q0 = q;
@@ -204,16 +205,15 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
             }
             nc[g] = nc[ne + g] = col;
         }
-        expert_gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
+        xo.gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
         for (int a = q0; a < q; a += kMxBatch) {
             const int cnt = std::min<int>(kMxBatch, q - a);
             float *mid = m->wave_mid + (size_t)a * c.inter;
             const float *g = m->wave_g + (size_t)a * c.inter, *u = m->wave_u + (size_t)a * c.inter;
-            if (fq) stbl_swiglu_q_batch(nullptr, mid, g, u, ws.data() + (a - q0), cnt, c.swiglu_limit, c.inter, m->st);
-            else stbl_swiglu_batch(mid, g, u, ws.data() + (a - q0), cnt, c.swiglu_limit, c.inter, m->st);
+            xo.act(mid, g, u, ws.data() + (a - q0), cnt, c.swiglu_limit, c.inter, fq, m->st);
         }
-        if (!fq) stbl_act_quant_fp8(m->wave_mid + (size_t)q0 * c.inter, (q - q0) * c.inter, m->st);
-        expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
+        if (!fq) xo.mid_quant(m->wave_mid + (size_t)q0 * c.inter, (q - q0) * c.inter, m->st);
+        xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
     }
     CK(cudaEventRecord(m->wave_ev, m->st));
     m->st = main;
@@ -479,7 +479,8 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u], true) != 0;
     }
     pfrom[U] = ps.size();
-    if (!moe_xq_early(m, l)) stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
+    const ExpertOp &xo = *l.xop;  // the routed experts' arithmetic
+    if (!moe_xq_early(m, l)) xo.in_quant(m->moe_xq, x, n * c.dim, m->st);
     const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];
     // the experts with missing == want, each taking its (position j, rank i) pairs as columns: gate and up
     // of up to kMxBatch / 2 experts per launch, then SwiGLU and quantization of their pairs, then down;
@@ -519,32 +520,30 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
             const bool fq = (m->fuse & 2) && c.inter % 32 == 0;  // STBL_FUSE bit 2: SwiGLU and its quantization in one
             if (phase & 1) {
-                expert_gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
+                xo.gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
                 if (!qb) {
                     for (int q0 = 0; q0 < q; q0 += kMxBatch) {
                         const int cnt = std::min<int>(kMxBatch, q - q0);
                         float *mid = m->moe_mid + (size_t)q0 * c.inter;
                         const float *g = m->moe_g + (size_t)q0 * c.inter, *u = m->moe_u + (size_t)q0 * c.inter;
-                        if (fq) stbl_swiglu_q_batch(nullptr, mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
-                        else stbl_swiglu_batch(mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, m->st);
+                        xo.act(mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, fq, m->st);
                     }
-                    if (!fq) stbl_act_quant_fp8(m->moe_mid, q * c.inter, m->st);
+                    if (!fq) xo.mid_quant(m->moe_mid, q * c.inter, m->st);
                 } else {
                     for (size_t g = 0, wi = 0; g < seg.size(); wi += seg[g++].second) {  // each expert's pairs (at most 8 <= kMxBatch)
                         const auto [q0, cnt] = seg[g];
                         float *mid = m->moe_mid + (size_t)q0 * c.inter;
                         const float *gg = m->moe_g + (size_t)q0 * c.inter, *uu = m->moe_u + (size_t)q0 * c.inter;
-                        if (fq) stbl_swiglu_q_batch(nullptr, mid, gg, uu, ws.data() + wi, cnt, c.swiglu_limit, c.inter, m->st);
-                        else stbl_swiglu_batch(mid, gg, uu, ws.data() + wi, cnt, c.swiglu_limit, c.inter, m->st);
-                        if (!fq) stbl_act_quant_fp8(mid, cnt * c.inter, m->st);
+                        xo.act(mid, gg, uu, ws.data() + wi, cnt, c.swiglu_limit, c.inter, fq, m->st);
+                        if (!fq) xo.mid_quant(mid, cnt * c.inter, m->st);
                     }
                 }
             }
-            if (phase & 2) expert_gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
+            if (phase & 2) xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
         }
     };
     std::vector<char> launched(U, 0);  // STBL_EXPERT_EARLY: missing experts' phases queued (bit 1 gate / up, bit 2 down)
-    const int xe = m->ur ? m->expert_early : 0;
+    const int xe = m->ur && xo.early_ok ? m->expert_early : 0;
     std::vector<int> qb(U, 0);  // STBL_EXPERT_EARLY: each missing expert's first (position, rank) pair
     for (int u = 0, q = 0; u < U; u++) {
         qb[u] = q;
@@ -824,7 +823,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     if (!early && (!spf || m->spec_stale || !sp_done) && !hold) prefetch_next();
     mark(m, T_EXPERT);
     run_experts(true);
-    stbl_moe_sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
+    xo.sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
     if (spf) {  // the next layer's front half reuses the guess's scratch buffers
         if (!sp_done) {
             if (m->spec_late) {

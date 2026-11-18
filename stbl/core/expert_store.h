@@ -35,6 +35,29 @@ struct ExpertLayout {
     uint64_t piece_read = 0;            // bytes a full piece reads (codes and scales; STBL_SPEC_WAIT's estimate)
 };
 
+// The routed experts' arithmetic (S4 of the generic-engine migration; design 3.2): a function table per layer that the
+// recipe gives at load (Recipe::expert_op, kept in Layer::xop) and the core's MoE loops call directly (moe's run_set,
+// wave_launch, the stall-time guess's sum; DeepSeek's draft head too). The core batches the routed (position, rank) pairs
+// by expert as columns; every op computes each column as a one-column call would, so the batching never changes a value.
+// Matrix k of an expert is at its slot + ExpertLayout::mat_at[k].
+struct ExpertOp {
+    int matrices;   // 3: gate, up, down (the core runs gate and up of ne experts as 2 ne matrices of one launch); 2: gate
+                    // and up merged in one matrix (Hy4-flash: not run by the core's loops yet)
+    WeightAt at;    // where the routing weights go: kInAct (act multiplies them in); kOnOutput (not run by the core's loops yet)
+    bool early_ok;  // STBL_EXPERT_EARLY: an expert's gate / up may run once their pieces are in, down once all are
+    // the experts' input from the FFN input x (count values), out of place (DeepSeek: FP8 per 32)
+    void (*in_quant)(float *dst, const float *x, int count, cudaStream_t st);
+    // n <= kMxBatch matrices of rows x k at w[j], matrix j with nc[j] <= 8 columns x[j * 8 + c] -> y[j * 8 + c]
+    void (*gemv)(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y,
+                 int n, int rows, int k);
+    // cnt <= kMxBatch consecutive pairs of `inter` values: mid = act(g, u) times the pair's weight w[c]; with q also
+    // quantized as the down projection reads it (STBL_FUSE bit 2), else mid_quant follows
+    void (*act)(float *mid, const float *g, const float *u, const float *w, int cnt, float limit, int inter, bool q, cudaStream_t st);
+    void (*mid_quant)(float *mid, int count, cudaStream_t st);
+    // out [n][dim] = shared [n][dim] + the pairs' outputs eo [n][K][dim] (DeepSeek: fp32, added in rank order)
+    void (*sum)(float *out, const float *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
+};
+
 struct ExpertCache {
     int slots = 0;
     uint64_t slot_bytes = 0;

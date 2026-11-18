@@ -1,6 +1,18 @@
 // split_engine.py: stbl/model.cu lines 4174-4193, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
+// The routed experts' SwiGLU (gate clamped above, up both ways at swiglu_limit) times their routing weights, quantized to
+// FP8 per 32 for the down projection in the same launch when q.
+void ds_expert_act(float *mid, const float *g, const float *u, const float *w, int cnt, float limit, int inter, bool q,
+                   cudaStream_t st) {
+    if (q) stbl_swiglu_q_batch(nullptr, mid, g, u, w, cnt, limit, inter, st);
+    else stbl_swiglu_batch(mid, g, u, w, cnt, limit, inter, st);
+}
+
+// MXFP4 experts (the multi-column MXFP4 kernels), FP8 inputs, weights in the SwiGLU, fp32 sum in rank order.
+const ExpertOp kDsExpertOp = {3, WeightAt::kInAct, true, stbl_act_quant_fp8_to, expert_gemv, ds_expert_act, stbl_act_quant_fp8,
+                              stbl_moe_sum};
+
 // The routed experts' segment table (core/expert_store.h) from the checkpoint under `pre` (layers.L. / mtp.S.): gate w1,
 // up w3, down w2, each FP4 codes (I8 [rows][cols / 2], value 2i in the low nibble) and E8M0 scales ([rows][cols / 32]) in
 // one shard: three segments with scales (16 code bytes per scale byte). A cache slot holds each matrix as its codes, then

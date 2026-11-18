@@ -148,7 +148,15 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
         l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
     }
-    for (int il = 0; il < c.layers; il++) check_layout(m->L[il].xs, "layer " + std::to_string(il));
+    for (int il = 0; il < c.layers; il++) {
+        Layer &l = m->L[il];
+        check_layout(l.xs, "layer " + std::to_string(il));
+        l.xop = &m->recipe->expert_op(il);
+        // the core's expert loops run gate, up, down with the weights in the activation (design 3.2: the other forms come
+        // with the first recipe that needs them)
+        if (l.xop->matrices != 3 || l.xs.matrices != 3 || l.xop->at != WeightAt::kInAct || c.router.at != WeightAt::kInAct)
+            throw std::runtime_error("layer " + std::to_string(il) + ": expert form not run by the core's MoE loops");
+    }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
     const char *hs = getenv("STBL_HEAD_SCREEN");
