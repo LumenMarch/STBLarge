@@ -70,7 +70,7 @@ void stbl_reset(stbl_model *m) {
     m->ev_off += m->pos;  // the eviction clock carries on
     m->pos = 0;
     m->ev_long_from = 0;
-    m->history.clear();
+    m->ds->history.clear();
     m->batch_n = 0;
     m->ds_pos = 0;
     m->round_open = false;
@@ -144,9 +144,9 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
         const size_t n = (size_t)c.hc * c.dim;
         m->pos = pos;
         m->batch_n = 1;
-        if (pos == 0) m->history.clear();
-        if ((int)m->history.size() == pos) m->history.push_back((int64_t)m->token_map[token]);
-        if ((int)m->history.size() != pos + 1) throw std::runtime_error("positions must be fed in order");
+        if (pos == 0) m->ds->history.clear();
+        if ((int)m->ds->history.size() == pos) m->ds->history.push_back((int64_t)m->ds->token_map[token]);
+        if ((int)m->ds->history.size() != pos + 1) throw std::runtime_error("positions must be fed in order");
         // copies go on m->st: a plain cudaMemcpy runs on the legacy stream, which the non-blocking
         // m->st does not wait for, and may return before a pageable source reaches the device
         if (stage >= 3) {
@@ -353,7 +353,7 @@ void stbl_close(stbl_model *m) {
             m->ur->th.join();
             close(m->ur->fd);
         }
-        if (m->eur) close(m->eur->fd);
+        if (m->ds->eur) close(m->ds->eur->fd);
     }
     if (m && m->direct)
         for (int d : m->rfd) close(d);

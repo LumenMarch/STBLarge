@@ -32,4 +32,33 @@ struct DsLayer {
 struct DsState {
     DsCfg c;
     std::vector<DsLayer> layer_ds, draft_ds;  // per main layer and per draft block; sized once, Layer::ds points into them
+    // engram
+    std::vector<int> eng_layers;
+    std::vector<uint64_t> token_map, primes, mult;
+    int eng_pad = 0, eng_heads = 0, eng_ngram = 0;
+    std::vector<int64_t> history;
+    uint8_t *eng_stage = nullptr;  // [engram layer][64 rows][264 bytes]
+    std::future<void> eng_read;     // this token's rows of every engram layer, read at the token's start
+    std::unique_ptr<Uring> eur;     // STBL_ENGRAM_URING: the Engram reads' ring (only the ring fields are used)
+    std::vector<int> eng_left;      // per engram layer: reads not yet reaped
+    unsigned eng_inflight = 0;
+    bool eng_bad = false;
+    // STBL_ENG_DIRECT & 2: per ring read, the 2 * dio_align bytes its O_DIRECT read lands in, and where its bytes go
+    struct EngCopy {
+        uint8_t *dst;
+        const uint8_t *src;
+        uint32_t len, need;  // need: the bytes the read must return to cover them
+        int fd;              // the buffered descriptor, for reading them again
+        uint64_t off;
+    };
+    uint8_t *eng_dio = nullptr;
+    std::vector<EngCopy> eng_cp;
+    uint8_t *eng_raw = nullptr;  // [kMaxPos][64 rows][264 bytes] on the device
+    float *eng_vals, *eng_kv;    // [kMaxPos][...] per position
+    // STBL_ENG_DIRECT (default 3; 0: off), bit 1: the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through
+    // the shards' O_DIRECT descriptors instead of the page cache (a 16k-position pass reads about 0.8 M of each, nearly all
+    // on pages of their own: some GiB of page cache in a few seconds, which the kernel reclaims partly from this process);
+    // bit 2: the forwards' Engram ring reads (STBL_ENGRAM_URING) likewise (through the page cache they piled up about
+    // 0.2 - 0.3 MiB per generated token, some GiB over a long generation, until reclaim swapped this process out)
+    int eng_direct = 3;
 };

@@ -61,13 +61,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                               g.u32("compress_rope_theta"), g.f32("rope_scaling.factor"),
                               g.f32("rope_scaling.beta_fast"), g.f32("rope_scaling.beta_slow"));
 
-    for (uint64_t v : g.uints("engram.layer_ids")) m->eng_layers.push_back((int)v);
-    m->token_map = g.uints("engram.token_map");
-    m->primes = g.uints("engram.primes");
-    m->mult = g.uints("engram.multipliers");
-    m->eng_pad = g.u32("engram.pad_id");
-    m->eng_ngram = (int)(m->mult.size() / m->eng_layers.size());
-    m->eng_heads = (int)(m->primes.size() / m->eng_layers.size() / (m->eng_ngram - 1));
+    for (uint64_t v : g.uints("engram.layer_ids")) m->ds->eng_layers.push_back((int)v);
+    m->ds->token_map = g.uints("engram.token_map");
+    m->ds->primes = g.uints("engram.primes");
+    m->ds->mult = g.uints("engram.multipliers");
+    m->ds->eng_pad = g.u32("engram.pad_id");
+    m->ds->eng_ngram = (int)(m->ds->mult.size() / m->ds->eng_layers.size());
+    m->ds->eng_heads = (int)(m->ds->primes.size() / m->ds->eng_layers.size() / (m->ds->eng_ngram - 1));
 
     const StTensor &emb = need(f, "embed.weight");
     if (emb.type != DT_BF16 || emb.dims[0] != (uint64_t)c.dim) throw std::runtime_error("unexpected token embedding");
@@ -132,9 +132,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
         l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
         expert_bytes = std::max(expert_bytes, expert_srcs(f, l, "layers." + std::to_string(il) + ".", c.experts));
-        auto eit = std::find(m->eng_layers.begin(), m->eng_layers.end(), il);
-        if (eit != m->eng_layers.end()) {
-            l.ds->engram = (int)(eit - m->eng_layers.begin());
+        auto eit = std::find(m->ds->eng_layers.begin(), m->ds->eng_layers.end(), il);
+        if (eit != m->ds->eng_layers.end()) {
+            l.ds->engram = (int)(eit - m->ds->eng_layers.begin());
             l.ds->eng_kv = load_linear(f, b + "engram.wkv");
             l.ds->eng_q = upload_f32(f, b + "engram.q_weight");
             l.ds->eng_k = upload_f32(f, b + "engram.k_weight");
@@ -281,25 +281,25 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (d >= 0) close(d);
         m->rfd = f.fd;
     }
-    if (const char *ed = getenv("STBL_ENG_DIRECT"); ed && ed[0]) m->eng_direct = atoi(ed);
-    if (m->eng_direct && m->direct)
-        for (int il : m->eng_layers)
+    if (const char *ed = getenv("STBL_ENG_DIRECT"); ed && ed[0]) m->ds->eng_direct = atoi(ed);
+    if (m->ds->eng_direct && m->direct)
+        for (int il : m->ds->eng_layers)
             for (int r = 0; r < 2; r++) m->L[il].ds->eng_dfd[r] = m->rfd[m->L[il].ds->eng_shard[r]];
     if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
         for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
     }
-    if ((m->eng_ngram - 1) * m->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
-    CK(cudaMallocHost(&m->eng_stage, (size_t)kMaxPos * std::max<size_t>(m->eng_layers.size(), 1) * 64 * 264));
-    CK(cudaMalloc(&m->eng_raw, (size_t)kMaxPos * 64 * 264));
+    if ((m->ds->eng_ngram - 1) * m->ds->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
+    CK(cudaMallocHost(&m->ds->eng_stage, (size_t)kMaxPos * std::max<size_t>(m->ds->eng_layers.size(), 1) * 64 * 264));
+    CK(cudaMalloc(&m->ds->eng_raw, (size_t)kMaxPos * 64 * 264));
     const char *eu = getenv("STBL_ENGRAM_URING");
-    if (!m->eng_layers.empty() && (!eu || !eu[0] || atoi(eu))) {
-        m->eur = std::make_unique<Uring>();
-        ring_setup(*m->eur, (unsigned)(kMaxPos * m->eng_layers.size() * 64 * 2));
-        m->eng_left.assign(m->eng_layers.size(), 0);
-        if ((m->eng_direct & 2) && m->direct && m->dio_align >= 256) {  // a row or its scales span at most 2 blocks
-            m->eng_cp.resize(kMaxPos * m->eng_layers.size() * 64 * 2);
-            m->eng_dio = (uint8_t *)aligned_alloc(4096, (m->eng_cp.size() * 2 * m->dio_align + 4095) / 4096 * 4096);
+    if (!m->ds->eng_layers.empty() && (!eu || !eu[0] || atoi(eu))) {
+        m->ds->eur = std::make_unique<Uring>();
+        ring_setup(*m->ds->eur, (unsigned)(kMaxPos * m->ds->eng_layers.size() * 64 * 2));
+        m->ds->eng_left.assign(m->ds->eng_layers.size(), 0);
+        if ((m->ds->eng_direct & 2) && m->direct && m->dio_align >= 256) {  // a row or its scales span at most 2 blocks
+            m->ds->eng_cp.resize(kMaxPos * m->ds->eng_layers.size() * 64 * 2);
+            m->ds->eng_dio = (uint8_t *)aligned_alloc(4096, (m->ds->eng_cp.size() * 2 * m->dio_align + 4095) / 4096 * 4096);
         }
     }
 
@@ -458,7 +458,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
-    m->eng_vals = dalloc(NP * 64 * 256); m->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
+    m->ds->eng_vals = dalloc(NP * 64 * 256); m->ds->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
     m->logits = dalloc(NP * c.vocab);
     CK(cudaMalloc(&m->attn_idx, NP * (c.ds->window + c.ds->index_topk + 8) * sizeof(int)));
     CK(cudaMalloc(&m->picks, NP * c.ds->index_topk * sizeof(int)));

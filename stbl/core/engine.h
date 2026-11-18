@@ -16,35 +16,13 @@ struct stbl_model {
     cudaStream_t st = nullptr;
     int ctx = 0, pos = 0;
     std::string err;
-    // engram
-    std::vector<int> eng_layers;
-    std::vector<uint64_t> token_map, primes, mult;
-    int eng_pad = 0, eng_heads = 0, eng_ngram = 0;
-    std::vector<int64_t> history;
-    uint8_t *eng_stage = nullptr;  // [engram layer][64 rows][264 bytes]
-    std::future<void> eng_read;     // this token's rows of every engram layer, read at the token's start
-    std::unique_ptr<Uring> eur;     // STBL_ENGRAM_URING: the Engram reads' ring (only the ring fields are used)
-    std::vector<int> eng_left;      // per engram layer: reads not yet reaped
-    unsigned eng_inflight = 0;
-    bool eng_bad = false;
-    // STBL_ENG_DIRECT & 2: per ring read, the 2 * dio_align bytes its O_DIRECT read lands in, and where its bytes go
-    struct EngCopy {
-        uint8_t *dst;
-        const uint8_t *src;
-        uint32_t len, need;  // need: the bytes the read must return to cover them
-        int fd;              // the buffered descriptor, for reading them again
-        uint64_t off;
-    };
-    uint8_t *eng_dio = nullptr;
-    std::vector<EngCopy> eng_cp;
     // rope tables [ctx][rope/2][cos, sin]
     float *rope_plain = nullptr, *rope_comp = nullptr;
     // activations
     float *h, *h2, *res, *xn, *sub, *xq, *pre_mix, *pre_attn, *pre_ffn, *post, *comb;
     // activations: [kMaxPos][...] per position, except idx_score (used one position at a time)
     float *t0, *qr, *q, *o, *low, *idx_q, *idx_w, *idx_score, *kvs, *compk, *compg;
-    uint8_t *eng_raw = nullptr;  // [kMaxPos][64 rows][264 bytes] on the device
-    float *router, *moe_xq, *moe_g, *moe_u, *moe_mid, *moe_out, *moe_eo, *eng_vals, *eng_kv, *logits;
+    float *router, *moe_xq, *moe_g, *moe_u, *moe_mid, *moe_out, *moe_eo, *logits;
     int *attn_idx;
     ExpertCache ec;
     // expert readers: one pinned stage and copy stream each; rfd: the shards' O_DIRECT descriptors when direct,
@@ -368,12 +346,6 @@ struct stbl_model {
     // alignment <= 4, every expert's codes and scales at the slot's phase mod 4, MX split layout, no nursery); else off.
     bool dslot = false;
     uint64_t dio_align = 512;
-    // STBL_ENG_DIRECT (default 3; 0: off), bit 1: the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through
-    // the shards' O_DIRECT descriptors instead of the page cache (a 16k-position pass reads about 0.8 M of each, nearly all
-    // on pages of their own: some GiB of page cache in a few seconds, which the kernel reclaims partly from this process);
-    // bit 2: the forwards' Engram ring reads (STBL_ENGRAM_URING) likewise (through the page cache they piled up about
-    // 0.2 - 0.3 MiB per generated token, some GiB over a long generation, until reclaim swapped this process out)
-    int eng_direct = 3;
     uint8_t *pf_dev = nullptr;
     uint64_t pf_dev_bytes = 0;
     uint64_t nur_slot_bytes = 0;

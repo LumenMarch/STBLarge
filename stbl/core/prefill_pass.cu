@@ -25,24 +25,24 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     const int P0 = m->pos, S = p.sub, E = c.experts, K = c.topk, hd = c.ds->head_dim;
     const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.ds->heads * c.ds->head_dim;
     auto t_last = std::chrono::steady_clock::now();
-    for (int j = 0; j < n; j++) m->history.push_back((int64_t)m->token_map[tokens[j]]);
+    for (int j = 0; j < n; j++) m->ds->history.push_back((int64_t)m->ds->token_map[tokens[j]]);
     // Engram rows of every position and engram layer, read (first engram layer first, positions in order) while the layers
     // before them run; eng_done[li * n + j] turns 1 once position j's rows of engram layer li are in (2: a read failed)
-    const int erows = (m->eng_ngram - 1) * m->eng_heads, nl = (int)m->eng_layers.size();
+    const int erows = (m->ds->eng_ngram - 1) * m->ds->eng_heads, nl = (int)m->ds->eng_layers.size();
     std::unique_ptr<std::atomic<uint8_t>[]> eng_done(new std::atomic<uint8_t>[std::max(1, nl * n)]());
     std::future<void> eng_read;
     if (nl) {
-        if (m->eur) eng_reap(m, -1);
+        if (m->ds->eur) eng_reap(m, -1);
         eng_read = std::async(std::launch::async, [m, &p, n, erows, nl, done = eng_done.get()] {
             std::atomic<int> next{0};
             std::atomic<bool> ok{true};
-            const int H0 = (int)m->history.size() - n;
+            const int H0 = (int)m->ds->history.size() - n;
             auto work = [&] {
                 // STBL_ENG_DIRECT & 1: a row (r 0) or its scales (r 1) are read as the dio_align-aligned blocks around them
                 // (no page cache: a pass's reads land on pages of their own, which filled the headroom and pushed this
                 // process into swap); a failed direct read is read again through the page cache
                 const uint64_t A = m->dio_align;
-                uint8_t *bounce = (m->eng_direct & 1) ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
+                uint8_t *bounce = (m->ds->eng_direct & 1) ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
                 auto rd = [&](const Layer &l, int r, uint8_t *dst, uint64_t off, uint64_t len) {
                     if (bounce && l.ds->eng_dfd[r] >= 0) {
                         const uint64_t a0 = off / A * A, a1 = (off + len + A - 1) / A * A;
@@ -55,7 +55,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 };
                 for (int t; ok && (t = next++) < nl * n;) {
                     const int li = t / n, j = t % n;
-                    const Layer &l = m->L[m->eng_layers[li]];
+                    const Layer &l = m->L[m->ds->eng_layers[li]];
                     const std::vector<int64_t> rows = engram_rows(m, li, H0 + j);
                     bool good = true;
                     for (int r = 0; r < erows; r++) {

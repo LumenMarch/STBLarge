@@ -57,8 +57,8 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
     for (size_t i = 0; i < need; i += 4096) o[i] = 0;
     state_header(m, m->pos, (int64_t *)o);
     o += kStateHdr * 8;
-    if ((int64_t)m->history.size() != m->pos) throw std::runtime_error("history out of step");
-    memcpy(o, m->history.data(), (size_t)m->pos * 8);
+    if ((int64_t)m->ds->history.size() != m->pos) throw std::runtime_error("history out of step");
+    memcpy(o, m->ds->history.data(), (size_t)m->pos * 8);
     o += (size_t)m->pos * 8;
     for (const StateBlk &b : state_blocks(m, m->pos)) {
         CK(cudaMemcpyAsync(o, b.p, b.n * 4, cudaMemcpyDeviceToHost, m->st));
@@ -79,7 +79,7 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     if (len != state_size(m, pos)) throw std::runtime_error("state size mismatch");
     const uint8_t *s = (const uint8_t *)src + kStateHdr * 8;
     CK(cudaStreamSynchronize(m->st));  // nothing of the previous sequence still in flight
-    m->history.assign((const int64_t *)s, (const int64_t *)s + pos);
+    m->ds->history.assign((const int64_t *)s, (const int64_t *)s + pos);
     s += (size_t)pos * 8;
     for (const StateBlk &b : state_blocks(m, pos)) {
         CK(cudaMemcpyAsync(b.p, s, b.n * 4, cudaMemcpyHostToDevice, m->st));

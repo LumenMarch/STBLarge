@@ -43,7 +43,7 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     p.iscore = dev((size_t)64 * (m->ctx + 8));  // 64 queries at a time
     p.lat = dev((N / 1 + 8) * c.ds->head_dim), p.keys = dev((N + 8) * c.ds->idim);
     p.moe_g_s = dev(S * c.inter), p.moe_u_s = dev(S * c.inter), p.moe_mid_s = dev(S * c.inter);
-    const int rows = (m->eng_ngram - 1) * m->eng_heads, nl = (int)m->eng_layers.size();
+    const int rows = (m->ds->eng_ngram - 1) * m->ds->eng_heads, nl = (int)m->ds->eng_layers.size();
     if (nl) {
         p.eng_vals = dev(S * rows * 256), p.eng_kv = dev(S * (c.hc + 1) * c.dim);
         p.eng_raw = (uint8_t *)raw(S * rows * 264);

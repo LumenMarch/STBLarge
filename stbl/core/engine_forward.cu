@@ -15,9 +15,9 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     ds_flush(m);  // the previous forward's kept positions, before mh is overwritten
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
-    for (int j = 0; j < n; j++) m->history.push_back((int64_t)m->token_map[tokens[j]]);
-    if (!m->eur && !m->eng_layers.empty()) m->eng_read = std::async(std::launch::async, read_engram, m, n);
-    else if (m->eur && m->L[0].ds->engram >= 0) read_engram(m, n);
+    for (int j = 0; j < n; j++) m->ds->history.push_back((int64_t)m->ds->token_map[tokens[j]]);
+    if (!m->ds->eur && !m->ds->eng_layers.empty()) m->ds->eng_read = std::async(std::launch::async, read_engram, m, n);
+    else if (m->ds->eur && m->L[0].ds->engram >= 0) read_engram(m, n);
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
     embed_rows(m, tokens, n);
@@ -54,7 +54,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     run_front(0);
     // STBL_ENGRAM_URING: submitting the reads keeps the host busy for a while (page cache lookups, the misses sent to
     // the drive), so unless layer 0 has Engram it runs once layer 0's front half is queued
-    if (m->eur && m->L[0].ds->engram < 0) read_engram(m, n);
+    if (m->ds->eur && m->L[0].ds->engram < 0) read_engram(m, n);
     for (int il = 0; il < c.layers; il++) {
         if (early && il + 1 < c.layers) run_front(il + 1);
         if (early) CK(cudaStreamWaitEvent(main, m->front_ev[il & 1]));

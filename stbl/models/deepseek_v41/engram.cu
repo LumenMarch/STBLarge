@@ -5,19 +5,19 @@
 
 // Table rows of engram layer li for history position p.
 std::vector<int64_t> engram_rows(const stbl_model *m, int li, int p) {
-    const int per_layer = (m->eng_ngram - 1) * m->eng_heads;
+    const int per_layer = (m->ds->eng_ngram - 1) * m->ds->eng_heads;
     std::vector<int64_t> rows(per_layer);
     uint64_t rolling = 0;
-    for (int shift = 0; shift < m->eng_ngram; shift++) {
-        const int64_t tok = p < shift ? m->eng_pad : m->history[p - shift];
-        const uint64_t prod = (uint64_t)tok * m->mult[(size_t)li * m->eng_ngram + shift];
+    for (int shift = 0; shift < m->ds->eng_ngram; shift++) {
+        const int64_t tok = p < shift ? m->ds->eng_pad : m->ds->history[p - shift];
+        const uint64_t prod = (uint64_t)tok * m->ds->mult[(size_t)li * m->ds->eng_ngram + shift];
         rolling = shift == 0 ? prod : rolling ^ prod;
         if (shift == 0) continue;
-        for (int h = 0; h < m->eng_heads; h++) {
-            const int j = (shift - 1) * m->eng_heads + h;
-            const uint64_t pr = m->primes[(size_t)li * per_layer + j];
+        for (int h = 0; h < m->ds->eng_heads; h++) {
+            const int j = (shift - 1) * m->ds->eng_heads + h;
+            const uint64_t pr = m->ds->primes[(size_t)li * per_layer + j];
             uint64_t off = 0;
-            for (int q = 0; q < j; q++) off += m->primes[(size_t)li * per_layer + q];
+            for (int q = 0; q < j; q++) off += m->ds->primes[(size_t)li * per_layer + q];
             rows[j] = (int64_t)(rolling % pr + off);
         }
     }
@@ -26,24 +26,24 @@ std::vector<int64_t> engram_rows(const stbl_model *m, int li, int p) {
 
 // STBL_ENGRAM_URING: reaps the Engram ring's completions until engram layer li's reads (li < 0: all) are in.
 void eng_reap(stbl_model *m, int li) {
-    Uring &u = *m->eur;
+    Uring &u = *m->ds->eur;
     for (;;) {
         unsigned head = *u.cq_head;
         while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
             const io_uring_cqe &c = u.cqes[head & *u.cq_mask];  // user_data: length << 32 | engram layer
             if (c.user_data >> 63) {  // STBL_ENG_DIRECT & 2: 1 << 63 | eng_cp index << 32 | engram layer
-                const stbl_model::EngCopy &x = m->eng_cp[(c.user_data >> 32) & 0x7fffffff];
+                const DsState::EngCopy &x = m->ds->eng_cp[(c.user_data >> 32) & 0x7fffffff];
                 if (c.res >= (int)x.need) memcpy(x.dst, x.src, x.len);
-                else if (pread(x.fd, x.dst, x.len, (off_t)x.off) != (ssize_t)x.len) m->eng_bad = true;  // again, buffered
-            } else if (c.res != (int)(c.user_data >> 32)) m->eng_bad = true;
-            m->eng_left[(uint32_t)c.user_data]--, m->eng_inflight--, head++;
+                else if (pread(x.fd, x.dst, x.len, (off_t)x.off) != (ssize_t)x.len) m->ds->eng_bad = true;  // again, buffered
+            } else if (c.res != (int)(c.user_data >> 32)) m->ds->eng_bad = true;
+            m->ds->eng_left[(uint32_t)c.user_data]--, m->ds->eng_inflight--, head++;
         }
         __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
-        if (li < 0 ? !m->eng_inflight : !m->eng_left[li]) break;
+        if (li < 0 ? !m->ds->eng_inflight : !m->ds->eng_left[li]) break;
         if (syscall(__NR_io_uring_enter, u.fd, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR)
             throw std::runtime_error("io_uring_enter failed");
     }
-    if (m->eng_bad) throw std::runtime_error("engram row read failed");
+    if (m->ds->eng_bad) throw std::runtime_error("engram row read failed");
 }
 
 // Reads the rows of every engram layer for the last n history positions into eng_stage
@@ -58,17 +58,17 @@ void read_engram(stbl_model *m, int n) {
         int li;
     };
     std::vector<Row> todo;
-    const int nl = (int)m->eng_layers.size();
+    const int nl = (int)m->ds->eng_layers.size();
     for (int li = 0; li < nl; li++) {
-        const Layer *l = &m->L[m->eng_layers[li]];
+        const Layer *l = &m->L[m->ds->eng_layers[li]];
         for (int j = 0; j < n; j++) {
-            const std::vector<int64_t> rows = engram_rows(m, li, (int)m->history.size() - n + j);
+            const std::vector<int64_t> rows = engram_rows(m, li, (int)m->ds->history.size() - n + j);
             for (size_t r = 0; r < rows.size(); r++)
-                todo.push_back({m->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264, l, (uint64_t)rows[r], li});
+                todo.push_back({m->ds->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264, l, (uint64_t)rows[r], li});
         }
     }
-    if (m->eur) {
-        Uring &u = *m->eur;
+    if (m->ds->eur) {
+        Uring &u = *m->ds->eur;
         eng_reap(m, -1);  // the last forward's reads (its engram layers have reaped them unless it failed)
         unsigned tail = *u.sq_tail;
         const uint64_t A = m->dio_align;
@@ -83,16 +83,16 @@ void read_engram(stbl_model *m, int n) {
                 e->addr = (uint64_t)(w.dst + r * 256);
                 e->len = r ? 8 : 256;
                 e->user_data = (uint64_t)e->len << 32 | (uint32_t)w.li;
-                if (m->eng_dio && w.l->ds->eng_dfd[r] >= 0) {  // STBL_ENG_DIRECT & 2: the dio_align-aligned blocks around them
+                if (m->ds->eng_dio && w.l->ds->eng_dfd[r] >= 0) {  // STBL_ENG_DIRECT & 2: the dio_align-aligned blocks around them
                     const size_t k = 2 * i + r;
                     const uint64_t a0 = e->off / A * A, a1 = (e->off + e->len + A - 1) / A * A;
-                    uint8_t *src = m->eng_dio + k * 2 * A;
-                    m->eng_cp[k] = {(uint8_t *)e->addr, src + (e->off - a0), e->len, (uint32_t)(e->off + e->len - a0), e->fd, e->off};
+                    uint8_t *src = m->ds->eng_dio + k * 2 * A;
+                    m->ds->eng_cp[k] = {(uint8_t *)e->addr, src + (e->off - a0), e->len, (uint32_t)(e->off + e->len - a0), e->fd, e->off};
                     e->fd = w.l->ds->eng_dfd[r], e->off = a0, e->addr = (uint64_t)src, e->len = (uint32_t)(a1 - a0);
                     e->user_data = 1ull << 63 | (uint64_t)k << 32 | (uint32_t)w.li;
                 }
                 u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
-                tail++, m->eng_left[w.li]++, m->eng_inflight++;
+                tail++, m->ds->eng_left[w.li]++, m->ds->eng_inflight++;
             }
         __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
         for (unsigned left = (unsigned)todo.size() * 2; left;) {
@@ -121,20 +121,20 @@ void read_engram(stbl_model *m, int n) {
 void engram(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    const int li = l.ds->engram, nl = (int)m->eng_layers.size();
+    const int li = l.ds->engram, nl = (int)m->ds->eng_layers.size();
     mark(m, T_ENGRAM);
-    const int per_layer = (m->eng_ngram - 1) * m->eng_heads;
-    if (m->eng_read.valid()) m->eng_read.get();  // rethrows a failed read
-    else if (m->eur) eng_reap(m, li);
+    const int per_layer = (m->ds->eng_ngram - 1) * m->ds->eng_heads;
+    if (m->ds->eng_read.valid()) m->ds->eng_read.get();  // rethrows a failed read
+    else if (m->ds->eur) eng_reap(m, li);
     for (int j = 0; j < n; j++) {
-        uint8_t *raw = m->eng_raw + (size_t)j * 64 * 264;
-        CK(cudaMemcpyAsync(raw, m->eng_stage + ((size_t)j * nl + li) * 64 * 264, (size_t)per_layer * 264,
+        uint8_t *raw = m->ds->eng_raw + (size_t)j * 64 * 264;
+        CK(cudaMemcpyAsync(raw, m->ds->eng_stage + ((size_t)j * nl + li) * 64 * 264, (size_t)per_layer * 264,
                            cudaMemcpyHostToDevice, m->st));
-        stbl_engram_rows(m->eng_vals + (size_t)j * per_layer * 256, raw, per_layer, m->st);
+        stbl_engram_rows(m->ds->eng_vals + (size_t)j * per_layer * 256, raw, per_layer, m->st);
     }
-    gemv_n(m, l.ds->eng_kv, m->eng_kv, m->eng_vals, n, true);
+    gemv_n(m, l.ds->eng_kv, m->ds->eng_kv, m->ds->eng_vals, n, true);
     for (int j = 0; j < n; j++)
-        stbl_engram_gate(m->h + (size_t)j * c.hc * c.dim, m->eng_kv + (size_t)j * (c.hc + 1) * c.dim, l.ds->eng_q, l.ds->eng_k,
+        stbl_engram_gate(m->h + (size_t)j * c.hc * c.dim, m->ds->eng_kv + (size_t)j * (c.hc + 1) * c.dim, l.ds->eng_q, l.ds->eng_k,
                          c.dim, c.hc, c.eps, m->st);
     // eng_stage is rewritten only by the next forward's read_engram, after this forward's final sync
     mark(m, T_HC);
