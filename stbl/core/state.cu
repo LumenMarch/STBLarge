@@ -1,8 +1,11 @@
 // split_engine.py: stbl/session.cuh lines 12-150, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/session.cuh (included by stbl/model.cu) includes it in the original order, inside the anonymous namespace.
 
-constexpr int64_t kStateMagic = 0x31534553'4c425453;  // "STBLSES1"
-constexpr int kStateHdr = 12;                         // int64 header words
+constexpr int64_t kStateMagic = 0x32534553'4c425453;   // "STBLSES2": the state list's format (S6 of the generic-engine migration)
+constexpr int64_t kStateMagic1 = 0x31534553'4c425453;  // "STBLSES1": the format before it (refused: the caller prefills again)
+// int64 header words: magic, version 2, position, the state list's hash (state_hash), the model_type (16 bytes, zero
+// padded), the list's entries, whether the next draft takes the long block (STBL_DRAFT_EXT; the last word)
+constexpr int kStateHdr = 8;
 
 struct StateBlk {
     float *p;
@@ -19,17 +22,34 @@ std::vector<StateBlk> state_blocks(stbl_model *m, int64_t pos) {
     return b;
 }
 
-// generic: mixed
+// FNV-1a of what a saved state's layout depends on: the model type, its vocabulary and expert counts, every entry's kind,
+// layer, row floats and (but for appended rows, which follow the context) rows and positions per row, and whether there are
+// host words. A state loads only into an engine whose list hashes the same.
+uint64_t state_hash(const stbl_model *m) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; i++) h = (h ^ (v >> (8 * i) & 0xff)) * 0x100000001b3ull;
+    };
+    for (const char *t = m->recipe->name(); *t; t++) mix((uint8_t)*t);
+    mix((uint64_t)m->c.vocab), mix((uint64_t)m->c.experts), mix(m->state.hist != nullptr);
+    for (const StateEntry &e : m->state.e) {
+        mix((uint64_t)e.kind), mix((uint64_t)e.layer), mix(e.row);
+        if (e.kind != StateKind::kAppend) mix((uint64_t)e.rows);
+        mix((uint64_t)e.per);
+    }
+    return h;
+}
+
 void state_header(stbl_model *m, int64_t pos, int64_t *h) {
-    const Cfg &c = m->c;
-    // the last word: whether the next draft takes the long block (STBL_DRAFT_EXT), as the sequence left it
-    const int64_t v[kStateHdr] = {kStateMagic, 1, pos, c.layers, c.ds->window, c.ds->head_dim, c.ds->idim, (int64_t)m->ds->D.size(),
-                                  (int64_t)c.ds->kv_source.size(), c.vocab, c.experts, m->ext_next ? 1 : 0};
+    int64_t type[2] = {};
+    strncpy((char *)type, m->recipe->name(), sizeof type);
+    const int64_t v[kStateHdr] = {kStateMagic, 2, pos, (int64_t)state_hash(m), type[0], type[1], (int64_t)m->state.e.size(),
+                                  m->ext_next ? 1 : 0};
     std::copy(v, v + kStateHdr, h);
 }
 
 size_t state_size(stbl_model *m, int64_t pos) {
-    size_t n = kStateHdr * 8 + (size_t)pos * 8;
+    size_t n = kStateHdr * 8 + (m->state.hist ? (size_t)pos * 8 : 0);
     for (const StateBlk &b : state_blocks(m, pos)) n += b.n * 4;
     return n;
 }
@@ -44,9 +64,11 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
     for (size_t i = 0; i < need; i += 4096) o[i] = 0;
     state_header(m, m->pos, (int64_t *)o);
     o += kStateHdr * 8;
-    if ((int64_t)m->ds->history.size() != m->pos) throw std::runtime_error("history out of step");
-    memcpy(o, m->ds->history.data(), (size_t)m->pos * 8);
-    o += (size_t)m->pos * 8;
+    if (const std::vector<int64_t> *hs = m->state.hist) {  // the host words (DeepSeek: the Engram history)
+        if ((int64_t)hs->size() != m->pos) throw std::runtime_error("history out of step");
+        memcpy(o, hs->data(), (size_t)m->pos * 8);
+        o += (size_t)m->pos * 8;
+    }
     for (const StateBlk &b : state_blocks(m, m->pos)) {
         CK(cudaMemcpyAsync(o, b.p, b.n * 4, cudaMemcpyDeviceToHost, m->st));
         o += b.n * 4;
@@ -58,6 +80,7 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
 void state_load(stbl_model *m, const void *src, size_t len) {
     const int64_t *h = (const int64_t *)src;
     if (len < kStateHdr * 8) throw std::runtime_error("state too short");
+    if (h[0] == kStateMagic1) throw std::runtime_error("state of an older format (STBLSES1): prefill the sequence again");
     const int64_t pos = h[2];
     int64_t want[kStateHdr];
     state_header(m, pos, want);
@@ -66,8 +89,10 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     if (len != state_size(m, pos)) throw std::runtime_error("state size mismatch");
     const uint8_t *s = (const uint8_t *)src + kStateHdr * 8;
     CK(cudaStreamSynchronize(m->st));  // nothing of the previous sequence still in flight
-    m->ds->history.assign((const int64_t *)s, (const int64_t *)s + pos);
-    s += (size_t)pos * 8;
+    if (m->state.hist) {
+        m->state.hist->assign((const int64_t *)s, (const int64_t *)s + pos);
+        s += (size_t)pos * 8;
+    }
     for (const StateBlk &b : state_blocks(m, pos)) {
         CK(cudaMemcpyAsync(b.p, s, b.n * 4, cudaMemcpyHostToDevice, m->st));
         s += b.n * 4;

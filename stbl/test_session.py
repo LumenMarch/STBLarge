@@ -138,6 +138,12 @@ def main():
     dsame = sum(x[0] == y[0] and x[1].tobytes() == y[1].tobytes() for x, y in zip(ref, r3))
     print(f"test_session: pass 3 (prefix {a.prefix} of {len(ids)} ids, {snap.nbytes / 2**20:.1f} MiB): "
           + ("bit for bit" if not bad else "DIFFER " + "; ".join(bad[:5])) + f"; drafts identical in {dsame}/{half} passes", flush=True)
+    old = snap.copy()  # the format before the state list (STBLSES1) must be refused, the engine left as it was
+    old[:8] = np.frombuffer(b"STBLSES1", np.uint8)
+    p0, r = lib.stbl_pos(m), lib.stbl_state_load(m, old.ctypes.data, old.nbytes)
+    why = lib.stbl_error(m).decode() if r < 0 else ""
+    ok = r < 0 and "STBLSES1" in why and lib.stbl_pos(m) == p0
+    print(f"test_session: older format (STBLSES1): " + ("refused" if ok else f"NOT refused as expected ({r}, {why!r})"), flush=True)
     print("test_session: " + ", ".join(f"{k} {' / '.join(f'{x * 1e3:.1f}' for x in v)} ms" for k, v in times.items()), flush=True)
     lib.stbl_close(m)
 

@@ -200,9 +200,14 @@ class Engine:
         key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()).hexdigest()[:32]
         if key in self.prefixes:
             self.prefixes.move_to_end(key)
-            self.load_state(self.prefixes[key])
-            self.counters["prefix_hits"] += 1
-            return ids[len(prefix):], "hit"
+            try:
+                self.load_state(self.prefixes[key])
+                self.counters["prefix_hits"] += 1
+                return ids[len(prefix):], "hit"
+            except RuntimeError as e:  # a state the engine refuses (another format): dropped, prefilled again
+                log(f"prefix snapshot {key} dropped: {e}")
+                del self.prefixes[key]
+                self.lib.stbl_reset(self.m)
         self.prefill(prefix)
         self.prefixes[key] = self.save_state()
         self.counters["prefix_new"] += 1
@@ -340,11 +345,11 @@ class Engine:
         for f in sorted(os.listdir(d), key=lambda f: os.path.getmtime(os.path.join(d, f))):
             if f.endswith(".bin") and len(self.prefixes) < self.max_prefixes:
                 buf = np.fromfile(os.path.join(d, f), np.uint8)
-                try:  # longer than ctx: the load refuses
+                try:  # longer than ctx, or another state format: the load refuses, the prefix is prefilled again when seen
                     self.load_state(buf)
                     self.prefixes[f[:-4]] = buf
-                except RuntimeError:
-                    pass
+                except RuntimeError as e:
+                    log(f"prefix snapshot {f} not used: {e}")
         self.lib.stbl_reset(self.m)
 
     def warm(self, stop):

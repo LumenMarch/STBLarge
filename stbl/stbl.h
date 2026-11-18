@@ -34,10 +34,12 @@ int stbl_top1(const stbl_model *m, float *out);
 int stbl_rollback(stbl_model *m, int keep);
 // Start over at position 0 (the caches are rewritten as positions are fed again).
 void stbl_reset(stbl_model *m);
-// Session state (session.cuh): the sequence so far, positions 0 .. pos - 1, as bytes in host memory: Engram history, window
-// KV rings, compressed KV and index keys, compressor state, the draft windows (6,400 bytes per position + about 11 MiB).
-// stbl_state_load of a saved state (this model, a context at least that long) goes on bit for bit as the saved sequence
-// would have; stbl_rollback then has nothing to drop. The expert cache is not part of it and stays as it is.
+// Session state (session.cuh): the sequence so far, positions 0 .. pos - 1, as bytes in host memory: the model's state list
+// (DeepSeek-V4.1: Engram history, window KV rings, compressed KV and index keys, compressor state, the draft windows; 6,400
+// bytes per position + about 11 MiB). stbl_state_load of a saved state (this model and engine layout, format STBLSES2, a
+// context at least that long) goes on bit for bit as the saved sequence would have; stbl_rollback then has nothing to drop.
+// A state of another model, layout or format (STBLSES1) is refused (-1): prefill the sequence again. The expert cache is not
+// part of it and stays as it is.
 size_t stbl_state_size(stbl_model *m);
 // Writes the state (flushing the draft windows first); returns its size, or -1 when cap is too small or on error.
 int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap);

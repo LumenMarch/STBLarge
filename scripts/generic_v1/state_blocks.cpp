@@ -1,7 +1,8 @@
 // V1 (generic-engine migration, design 6): the state a sequence keeps, old tree against new, without a GPU. Compiles the
 // engine's compile unit stbl/model.cu host-only (scripts/hostcheck stubs: CUDA calls do nothing), builds a model by hand
 // with marked fake buffer addresses on a small DeepSeek-shaped config (window, compressed and index layers, ratios
-// 1 / 4 / 128, three draft blocks) and prints, for several positions: state_header's words, state_blocks' list (buffer
+// 1 / 4 / 128, three draft blocks) and prints, for several positions: state_header's position and last word (all its
+// words to stderr: the S6 format STBLSES2 has other ones), state_blocks' list (buffer
 // mark, floats) and state_size; the stall-time guess's saves of each layer (spec_front: saved copy <- buffer + offset,
 // floats); a multi-position forward's undo records of each layer (attention: overwritten row, saved copy, floats,
 // position), with and without STBL_ATTN_BATCH. Built once against each tree (run_v1.sh), the two outputs must be equal.
@@ -69,13 +70,17 @@ int main() {
     for (int ext = 0; ext < 2; ext++) {
         m->ext_next = ext;
         for (int64_t pos : {0, 1, 3, 4, 5, 127, 128, 129, 1000, 4097, 8192}) {
+            // the header's words differ between formats (S6: STBLSES2): to stderr; compared are its position and its
+            // last word (the next draft's block), the blocks and the size past the header
             int64_t h[kStateHdr];
             state_header(m, pos, h);
-            printf("pos %lld ext %d header", (long long)pos, ext);
-            for (int i = 0; i < kStateHdr; i++) printf(" %lld", (long long)h[i]);
+            printf("pos %lld ext %d header pos %lld last %lld", (long long)pos, ext, (long long)h[2], (long long)h[kStateHdr - 1]);
+            fprintf(stderr, "pos %lld ext %d header", (long long)pos, ext);
+            for (int i = 0; i < kStateHdr; i++) fprintf(stderr, " %llx", (unsigned long long)h[i]);
+            fprintf(stderr, "\n");
             printf("\n  blocks");
             for (const StateBlk &b : state_blocks(m, pos)) printf(" %ld:%zu", mark_of(b.p), b.n);
-            printf("\n  size %zu\n", state_size(m, pos));
+            printf("\n  size past the header %zu\n", state_size(m, pos) - kStateHdr * 8);
         }
     }
     // the stall-time guess's saves (spec_front): the state rows layer il's front half writes for positions pos .. pos + n - 1
@@ -149,6 +154,29 @@ int main() {
                 for (const auto &u : m->undo) printf(" %s<-%s:%zu@%d", at(u.saved).c_str(), at(u.dst).c_str(), u.n, u.j);
                 printf("\n");
             }
+#if __has_include("core/state_list.h")
+    // S6's format: a saved state loads back; the format before (STBLSES1) and another layout (hash) are refused
+    {
+        m->undo.clear(), m->undo_used = 0, m->batch_n = 0, m->pos = 5;
+        MF(history).assign(5, 7);
+        std::vector<uint8_t> buf(state_size(m, m->pos));
+        state_save(m, buf.data(), buf.size());
+        auto loads = [&](const std::vector<uint8_t> &b) {
+            try {
+                state_load(m, b.data(), b.size());
+                return std::string("loaded");
+            } catch (const std::exception &e) {
+                return std::string(e.what());
+            }
+        };
+        std::vector<uint8_t> v1 = buf, other = buf;
+        memcpy(v1.data(), "STBLSES1", 8);
+        other[3 * 8] ^= 1;  // the list's hash
+        const std::string a = loads(buf), b = loads(v1), d = loads(other);
+        fprintf(stderr, "format: own %s; STBLSES1: %s; other hash: %s\n", a.c_str(), b.c_str(), d.c_str());
+        if (a != "loaded" || b.find("STBLSES1") == std::string::npos || d.find("another model") == std::string::npos) return 1;
+    }
+#endif
     (void)MF(history);
     return 0;
 }
