@@ -16,19 +16,19 @@ std::vector<StateBlk> state_blocks(stbl_model *m, int64_t pos) {
     std::vector<StateBlk> b;
     for (int il = 0; il < c.layers; il++) {
         Layer &l = m->L[il];
-        b.push_back({l.win_kv, win});
-        if (l.comp_kv) {
+        b.push_back({l.ds->win_kv, win});
+        if (l.ds->comp_kv) {
             const int r = c.ds->ratio[il];
             const size_t rows = (size_t)((pos + r - 1) / r);
-            b.push_back({l.comp_kv, rows * c.ds->head_dim});
-            b.push_back({l.idx_k, rows * c.ds->idim});
+            b.push_back({l.ds->comp_kv, rows * c.ds->head_dim});
+            b.push_back({l.ds->idx_k, rows * c.ds->idim});
         }
-        if (l.comp_state_kv) {
-            b.push_back({l.comp_state_kv, (size_t)c.ds->ratio[il] * c.ds->head_dim});
-            b.push_back({l.comp_state_sc, (size_t)c.ds->ratio[il] * c.ds->head_dim});
+        if (l.ds->comp_state_kv) {
+            b.push_back({l.ds->comp_state_kv, (size_t)c.ds->ratio[il] * c.ds->head_dim});
+            b.push_back({l.ds->comp_state_sc, (size_t)c.ds->ratio[il] * c.ds->head_dim});
         }
     }
-    for (Layer &l : m->D) b.push_back({l.win_kv, win});
+    for (Layer &l : m->D) b.push_back({l.ds->win_kv, win});
     return b;
 }
 

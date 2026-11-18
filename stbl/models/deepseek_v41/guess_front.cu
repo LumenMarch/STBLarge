@@ -21,27 +21,27 @@ void spec_front(stbl_model *m, int t, int n) {
     Layer &l = m->L[t];
     const int ratio = c.ds->ratio[t], E = c.experts;
     CK(cudaEventRecord(m->sp_t0, m->st));
-    if (l.engram >= 0) {
+    if (l.ds->engram >= 0) {
         float *h = m->h;
         m->h = m->sp_h;
         engram(m, t, n);
         m->h = h;
     }
-    stbl_hc_mixes_n(m->sp_pre_attn, m->sp_post, m->sp_comb, m->sp_h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
+    stbl_hc_mixes_n(m->sp_pre_attn, m->sp_post, m->sp_comb, m->sp_h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
                     c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->sp_h, m->pre_mix, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->sp_xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
+    stbl_rms_norm(m->sp_xn, m->t0, l.ds->norm[0], n, c.dim, c.eps, m->st);
     m->sp_used = 0;
     m->sp_keep.clear();
-    for (int j = 0; j < n; j++) spec_keep(m, l.win_kv + (size_t)((m->pos + j) % c.ds->window) * c.ds->head_dim, c.ds->head_dim);
-    if (ratio && l.kv_source) {
+    for (int j = 0; j < n; j++) spec_keep(m, l.ds->win_kv + (size_t)((m->pos + j) % c.ds->window) * c.ds->head_dim, c.ds->head_dim);
+    if (ratio && l.ds->kv_source) {
         const int r0 = m->pos / ratio, r1 = (m->pos + n - 1) / ratio;
         if (ratio > 1) {
-            spec_keep(m, l.comp_state_kv, (size_t)ratio * c.ds->head_dim);
-            spec_keep(m, l.comp_state_sc, (size_t)ratio * c.ds->head_dim);
+            spec_keep(m, l.ds->comp_state_kv, (size_t)ratio * c.ds->head_dim);
+            spec_keep(m, l.ds->comp_state_sc, (size_t)ratio * c.ds->head_dim);
         }
-        spec_keep(m, l.comp_kv + (size_t)r0 * c.ds->head_dim, (size_t)(r1 - r0 + 1) * c.ds->head_dim);
-        if (l.index_source) spec_keep(m, l.idx_k + (size_t)r0 * c.ds->idim, (size_t)(r1 - r0 + 1) * c.ds->idim);
+        spec_keep(m, l.ds->comp_kv + (size_t)r0 * c.ds->head_dim, (size_t)(r1 - r0 + 1) * c.ds->head_dim);
+        if (l.ds->index_source) spec_keep(m, l.ds->idx_k + (size_t)r0 * c.ds->idim, (size_t)(r1 - r0 + 1) * c.ds->idim);
     }
     CK(cudaMemcpyAsync(m->sp_picks, m->picks, (size_t)kMaxPos * c.ds->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
     int npick[kMaxPos];
@@ -56,10 +56,10 @@ void spec_front(stbl_model *m, int t, int n) {
     m->cand = cand;
     m->undo.resize(undo_n), m->undo_used = undo_used;
     stbl_hc_post_n(m->sp_res, m->sp_sub, m->sp_h, m->sp_post, m->sp_comb, c.hc, c.dim, n, m->st);
-    stbl_hc_mixes_n(m->sp_pre_ffn, m->sp_post, m->sp_comb, m->sp_res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
+    stbl_hc_mixes_n(m->sp_pre_ffn, m->sp_post, m->sp_comb, m->sp_res, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1], c.hc, c.dim,
                     c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->sp_res, m->sp_pre_attn, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->sp_xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
+    stbl_rms_norm(m->sp_xn, m->t0, l.ds->norm[1], n, c.dim, c.eps, m->st);
     router_gemv(l, m->sp_router, m->sp_xn, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->sp_router, n * E, m->st);
     CK(cudaMemcpyAsync(m->sp_rh, m->sp_router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));

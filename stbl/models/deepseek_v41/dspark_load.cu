@@ -14,19 +14,19 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         const std::string b = "mtp." + std::to_string(s) + ".";
         const char *site[2] = {"attn", "ffn"};
         for (int k = 0; k < 2; k++) {
-            l.hc_fn[k] = upload_f32(f, b + "hc_" + site[k] + "_fn");
-            l.hc_scale[k] = upload_f32(f, b + "hc_" + site[k] + "_scale");
-            l.hc_base[k] = upload_f32(f, b + "hc_" + site[k] + "_base");
-            l.norm[k] = upload_f32(f, b + site[k] + "_norm.weight");
+            l.ds->hc_fn[k] = upload_f32(f, b + "hc_" + site[k] + "_fn");
+            l.ds->hc_scale[k] = upload_f32(f, b + "hc_" + site[k] + "_scale");
+            l.ds->hc_base[k] = upload_f32(f, b + "hc_" + site[k] + "_base");
+            l.ds->norm[k] = upload_f32(f, b + site[k] + "_norm.weight");
         }
-        l.sinks = upload_f32(f, b + "attn.attn_sink");
-        l.q_norm = upload_f32(f, b + "attn.q_norm.weight");
-        l.kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
-        l.wq_a = load_linear(f, b + "attn.wq_a");
-        l.wq_b = load_linear(f, b + "attn.wq_b");
-        l.wkv = load_linear(f, b + "attn.wkv");
+        l.ds->sinks = upload_f32(f, b + "attn.attn_sink");
+        l.ds->q_norm = upload_f32(f, b + "attn.q_norm.weight");
+        l.ds->kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
+        l.ds->wq_a = load_linear(f, b + "attn.wq_a");
+        l.ds->wq_b = load_linear(f, b + "attn.wq_b");
+        l.ds->wkv = load_linear(f, b + "attn.wkv");
         load_wo_a(l, f, b + "attn.wo_a");
-        l.wo_b = load_linear(f, b + "attn.wo_b");
+        l.ds->wo_b = load_linear(f, b + "attn.wo_b");
         gate_bf16(l, f, b + "ffn.gate.weight", kDsExperts, c.dim);
         l.bias_h = host_f32(f, b + "ffn.gate.bias");
         if ((int)l.bias_h.size() != kDsExperts) throw std::runtime_error("unexpected draft expert count");
@@ -36,7 +36,7 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         expert_srcs(f, l, b, kDsExperts);
         for (int p = 0; p < 3; p++)
             if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
-        l.win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
+        l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
         if (!m->ds_exp) continue;
         uint8_t *raw;  // one part's codes and scales, repacked into the slot
         CK(cudaMalloc(&raw, l.exp_bytes[0] / 17 * 16 + l.exp_bytes[0] / 17));

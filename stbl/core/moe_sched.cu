@@ -122,12 +122,12 @@ std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
 void lens_input(stbl_model *m, int il, const float *res, int n) {
     const Cfg &c = m->c;
     const Layer &t = m->L[il + 1];
-    if (!stbl_lens_pre(m->lens_pre, res, t.hc_fn[0], t.hc_scale[0], t.hc_base[0], c.hc, c.dim, c.eps, c.ds->hc_eps, n, m->st))
-        stbl_hc_mixes_n(m->lens_pre, m->lens_post, m->lens_comb, res, t.hc_fn[0], t.hc_scale[0], t.hc_base[0], c.hc, c.dim,
+    if (!stbl_lens_pre(m->lens_pre, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim, c.eps, c.ds->hc_eps, n, m->st))
+        stbl_hc_mixes_n(m->lens_pre, m->lens_post, m->lens_comb, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim,
                         c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    if (!stbl_hc_pre_norm(m->lens_xn, nullptr, m->lens_t0, res, m->lens_pre, t.norm[1], c.hc, c.dim, c.eps, n, m->st)) {
+    if (!stbl_hc_pre_norm(m->lens_xn, nullptr, m->lens_t0, res, m->lens_pre, t.ds->norm[1], c.hc, c.dim, c.eps, n, m->st)) {
         stbl_hc_pre_n(m->lens_t0, res, m->lens_pre, c.hc, c.dim, n, m->st);
-        stbl_rms_norm(m->lens_xn, m->lens_t0, t.norm[1], n, c.dim, c.eps, m->st);
+        stbl_rms_norm(m->lens_xn, m->lens_t0, t.ds->norm[1], n, c.dim, c.eps, m->st);
     }
 }
 

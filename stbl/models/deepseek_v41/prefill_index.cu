@@ -27,13 +27,13 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
             int maxl = 0;
             for (int i = 0; i < gn; i++) maxl = std::max(maxl, mh[i] ? std::min(nh[i], c.ds->cand_blocks * c.ds->cand_block) : nh[i]);
             stbl_pf_index_cand(p.picks + (size_t)jg * c.ds->index_topk, c.ds->index_topk, p.iscore, lds,
-                               p.idx_q + (size_t)g0 * c.ds->ih * c.ds->idim, owner.idx_k, p.idx_w + (size_t)g0 * c.ds->ih, nd, md,
+                               p.idx_q + (size_t)g0 * c.ds->ih * c.ds->idim, owner.ds->idx_k, p.idx_w + (size_t)g0 * c.ds->ih, nd, md,
                                p.ckeep + (size_t)jg * p.ldk, p.ldk, p.cpicks, p.cnb, maxl, gn, c.ds->cand_block, c.ds->cand_blocks, c.ds->ih,
                                c.ds->index_topk, c.ds->window, m->st);
             continue;
         }
         if (maxn > c.ds->index_topk)
-            stbl_pf_index_score(p.iscore, lds, p.idx_q + (size_t)g0 * c.ds->ih * c.ds->idim, owner.idx_k, p.idx_w + (size_t)g0 * c.ds->ih,
+            stbl_pf_index_score(p.iscore, lds, p.idx_q + (size_t)g0 * c.ds->ih * c.ds->idim, owner.ds->idx_k, p.idx_w + (size_t)g0 * c.ds->ih,
                                 nd, maxn, c.ds->ih, gn, m->st);
         if (maxm > 0) {
             if (!p.ckeep) throw std::runtime_error("prefill: no candidate buffers");

@@ -5,22 +5,22 @@ void block_front(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
     graph_part(m, gkey(m, il, n, 0), [&] {
-        bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.wq_a.type == DT_F8_E4M3;
+        bool f0 = (m->fuse & 1) && !(m->fuse_skip & 1) && !m->dump_attn && l.ds->wq_a.type == DT_F8_E4M3;
         const bool rd = f0 && m->hc_fuse && !(m->fuse_skip & 64) &&
-                        ride_set(m, n, m->pre_attn, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0]);
+                        ride_set(m, n, m->pre_attn, m->h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0]);
         const bool hf = !rd && f0 && m->hc_fuse && !(m->fuse_skip & 64) &&
-                        stbl_hc_fused(m->pre_attn, m->post, m->comb, m->xn, m->xq, m->t0, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0],
-                                      m->pre_mix, l.norm[0], c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
+                        stbl_hc_fused(m->pre_attn, m->post, m->comb, m->xn, m->xq, m->t0, m->h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0],
+                                      m->pre_mix, l.ds->norm[0], c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
         if (!hf && !rd)
-            stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
+            stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
                             c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
         if (hf) {
         } else if (f0 && (m->fuse_skip & 64)) {  // (debug) hc_pre on its own, then norm + quantization
             stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
-            if (!stbl_norm_q(m->xn, m->xq, m->t0, l.norm[0], n, c.dim, c.eps, nullptr, nullptr, 0, m->st))
+            if (!stbl_norm_q(m->xn, m->xq, m->t0, l.ds->norm[0], n, c.dim, c.eps, nullptr, nullptr, 0, m->st))
                 throw std::runtime_error("STBL_FUSE: norm shape not covered");
         } else if (f0) {
-            f0 = stbl_hc_pre_norm(m->xn, m->xq, m->t0, m->h, m->pre_mix, l.norm[0], c.hc, c.dim, c.eps, n, m->st);
+            f0 = stbl_hc_pre_norm(m->xn, m->xq, m->t0, m->h, m->pre_mix, l.ds->norm[0], c.hc, c.dim, c.eps, n, m->st);
         }
         if (!f0) stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
         if (m->dump_attn) {
@@ -35,7 +35,7 @@ void block_front(stbl_model *m, int il, int n) {
             }
             fwrite(tb.data(), 2, tb.size(), m->dump_attn);
         }
-        if (!f0) stbl_rms_norm(m->xn, m->t0, l.norm[0], n, c.dim, c.eps, m->st);
+        if (!f0) stbl_rms_norm(m->xn, m->t0, l.ds->norm[0], n, c.dim, c.eps, m->st);
         mark(m, T_ATTN);
         m->xq_attn = f0;
         attention(m, il, m->xn, m->sub, n, 0);
@@ -52,20 +52,20 @@ void block_front(stbl_model *m, int il, int n) {
         const bool xe = moe_xq_early(m, l);
         const bool fn = ((m->fuse & 1) && !(m->fuse_skip & 32)) || xe;
         const bool rd = fn && m->hc_fuse && !(m->fuse_skip & 64) &&
-                        ride_set(m, n, m->pre_ffn, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1]);
+                        ride_set(m, n, m->pre_ffn, m->res, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1]);
         const bool hf = !rd && fn && m->hc_fuse && !(m->fuse_skip & 64) &&
-                        stbl_hc_fused(m->pre_ffn, m->post, m->comb, m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, l.hc_fn[1],
-                                      l.hc_scale[1], l.hc_base[1], m->pre_attn, l.norm[1], c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
+                        stbl_hc_fused(m->pre_ffn, m->post, m->comb, m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, l.ds->hc_fn[1],
+                                      l.ds->hc_scale[1], l.ds->hc_base[1], m->pre_attn, l.ds->norm[1], c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
         if (!hf && !rd)
-            stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
+            stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1], c.hc, c.dim,
                             c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
         if (fn && (m->fuse_skip & 64)) stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
         if (hf) {
-        } else if (!fn || ((m->fuse_skip & 64) ? !stbl_norm_q(m->xn, xe ? m->moe_xq : nullptr, m->t0, l.norm[1], n, c.dim, c.eps, nullptr, nullptr, 0, m->st)
-                                      : !stbl_hc_pre_norm(m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, m->pre_attn, l.norm[1], c.hc, c.dim, c.eps, n, m->st))) {
+        } else if (!fn || ((m->fuse_skip & 64) ? !stbl_norm_q(m->xn, xe ? m->moe_xq : nullptr, m->t0, l.ds->norm[1], n, c.dim, c.eps, nullptr, nullptr, 0, m->st)
+                                      : !stbl_hc_pre_norm(m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, m->pre_attn, l.ds->norm[1], c.hc, c.dim, c.eps, n, m->st))) {
             if (xe) throw std::runtime_error("STBL_FUSE: ffn norm shape not covered");
             stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
-            stbl_rms_norm(m->xn, m->t0, l.norm[1], n, c.dim, c.eps, m->st);
+            stbl_rms_norm(m->xn, m->t0, l.ds->norm[1], n, c.dim, c.eps, m->st);
         }
         moe_front(m, il, m->xn, n, m->res);
     });

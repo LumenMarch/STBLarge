@@ -78,17 +78,17 @@ void read_engram(stbl_model *m, int n) {
                 io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
                 memset(e, 0, sizeof *e);
                 e->opcode = IORING_OP_READ;
-                e->fd = w.l->eng_fd[r];
-                e->off = r ? w.l->eng_scale_off + w.row * 8 : w.l->eng_rows_off + w.row * 256;
+                e->fd = w.l->ds->eng_fd[r];
+                e->off = r ? w.l->ds->eng_scale_off + w.row * 8 : w.l->ds->eng_rows_off + w.row * 256;
                 e->addr = (uint64_t)(w.dst + r * 256);
                 e->len = r ? 8 : 256;
                 e->user_data = (uint64_t)e->len << 32 | (uint32_t)w.li;
-                if (m->eng_dio && w.l->eng_dfd[r] >= 0) {  // STBL_ENG_DIRECT & 2: the dio_align-aligned blocks around them
+                if (m->eng_dio && w.l->ds->eng_dfd[r] >= 0) {  // STBL_ENG_DIRECT & 2: the dio_align-aligned blocks around them
                     const size_t k = 2 * i + r;
                     const uint64_t a0 = e->off / A * A, a1 = (e->off + e->len + A - 1) / A * A;
                     uint8_t *src = m->eng_dio + k * 2 * A;
                     m->eng_cp[k] = {(uint8_t *)e->addr, src + (e->off - a0), e->len, (uint32_t)(e->off + e->len - a0), e->fd, e->off};
-                    e->fd = w.l->eng_dfd[r], e->off = a0, e->addr = (uint64_t)src, e->len = (uint32_t)(a1 - a0);
+                    e->fd = w.l->ds->eng_dfd[r], e->off = a0, e->addr = (uint64_t)src, e->len = (uint32_t)(a1 - a0);
                     e->user_data = 1ull << 63 | (uint64_t)k << 32 | (uint32_t)w.li;
                 }
                 u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
@@ -107,8 +107,8 @@ void read_engram(stbl_model *m, int n) {
     auto work = [&] {
         for (size_t r; ok && (r = next++) < todo.size();) {  // a row: its 256 E4M3 bytes, then its 8 E8M0 scales
             const Row &w = todo[r];
-            if (pread(w.l->eng_fd[0], w.dst, 256, (off_t)(w.l->eng_rows_off + w.row * 256)) != 256 ||
-                pread(w.l->eng_fd[1], w.dst + 256, 8, (off_t)(w.l->eng_scale_off + w.row * 8)) != 8)
+            if (pread(w.l->ds->eng_fd[0], w.dst, 256, (off_t)(w.l->ds->eng_rows_off + w.row * 256)) != 256 ||
+                pread(w.l->ds->eng_fd[1], w.dst + 256, 8, (off_t)(w.l->ds->eng_scale_off + w.row * 8)) != 8)
                 ok = false;
         }
     };
@@ -121,7 +121,7 @@ void read_engram(stbl_model *m, int n) {
 void engram(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
-    const int li = l.engram, nl = (int)m->eng_layers.size();
+    const int li = l.ds->engram, nl = (int)m->eng_layers.size();
     mark(m, T_ENGRAM);
     const int per_layer = (m->eng_ngram - 1) * m->eng_heads;
     if (m->eng_read.valid()) m->eng_read.get();  // rethrows a failed read
@@ -132,9 +132,9 @@ void engram(stbl_model *m, int il, int n) {
                            cudaMemcpyHostToDevice, m->st));
         stbl_engram_rows(m->eng_vals + (size_t)j * per_layer * 256, raw, per_layer, m->st);
     }
-    gemv_n(m, l.eng_kv, m->eng_kv, m->eng_vals, n, true);
+    gemv_n(m, l.ds->eng_kv, m->eng_kv, m->eng_vals, n, true);
     for (int j = 0; j < n; j++)
-        stbl_engram_gate(m->h + (size_t)j * c.hc * c.dim, m->eng_kv + (size_t)j * (c.hc + 1) * c.dim, l.eng_q, l.eng_k,
+        stbl_engram_gate(m->h + (size_t)j * c.hc * c.dim, m->eng_kv + (size_t)j * (c.hc + 1) * c.dim, l.ds->eng_q, l.ds->eng_k,
                          c.dim, c.hc, c.eps, m->st);
     // eng_stage is rewritten only by the next forward's read_engram, after this forward's final sync
     mark(m, T_HC);

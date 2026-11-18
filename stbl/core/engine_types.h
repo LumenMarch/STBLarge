@@ -21,12 +21,6 @@ struct Linear {  // FP8 weight with E8M0 32x32 block scales, BF16 or F32
 
 // generic: mixed
 struct Layer {
-    void *wo_a8 = nullptr, *wo_a8s = nullptr;  // wo_a in its checkpoint FP8 (STBL_WOA8, default on; 0: wo_a in BF16)
-    float *hc_fn[2], *hc_scale[2], *hc_base[2], *norm[2];  // [0] attention, [1] ffn
-    float *sinks, *q_norm, *kv_norm;
-    Linear wq_a, wq_b, wkv, wo_a, wo_b;
-    Linear comp_wkv, comp_gate, idx_wk, idx_wq_b, idx_proj;
-    float *comp_norm = nullptr, *idx_k_norm = nullptr;
     float *gate_w, *gate_b;
     void *gate16 = nullptr;  // the router in BF16 (its checkpoint dtype); gate_w stays null
     std::vector<float> bias_h;  // gate_b on the host
@@ -37,16 +31,6 @@ struct Layer {
     };
     std::vector<ExpSrc> exp_src[3];  // per routed expert: gate (w1), up (w3), down (w2)
     uint64_t exp_bytes[3];           // in the cache slot: 17 bytes per 32 values (16 of codes, then the scales)
-    Linear eng_kv;
-    float *eng_q = nullptr, *eng_k = nullptr;
-    uint64_t eng_rows_off = 0, eng_scale_off = 0;  // the table's E4M3 rows (256 bytes) and E8M0 scales (8 bytes)
-    int eng_fd[2] = {-1, -1};
-    int eng_shard[2] = {-1, -1}, eng_dfd[2] = {-1, -1};  // the rows' and scales' shards; STBL_ENG_DIRECT: their O_DIRECT descriptors
-    int engram = -1;
-    bool kv_source = false, index_source = false;
-    float *win_kv;                                          // [window][head_dim]
-    float *comp_kv = nullptr, *idx_k = nullptr;             // kv sources: [ctx/ratio][head_dim], [ctx/ratio][idim]
-    float *comp_state_kv = nullptr, *comp_state_sc = nullptr;  // ratio > 1: [ratio][head_dim]
     DsLayer *ds = nullptr;  // the DeepSeek-V4.1 fields (in stbl_model::ds->layer_ds / draft_ds)
 };
 

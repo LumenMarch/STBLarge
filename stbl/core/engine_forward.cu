@@ -17,7 +17,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     m->undo.clear(), m->undo_used = 0;
     for (int j = 0; j < n; j++) m->history.push_back((int64_t)m->token_map[tokens[j]]);
     if (!m->eur && !m->eng_layers.empty()) m->eng_read = std::async(std::launch::async, read_engram, m, n);
-    else if (m->eur && m->L[0].engram >= 0) read_engram(m, n);
+    else if (m->eur && m->L[0].ds->engram >= 0) read_engram(m, n);
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
     embed_rows(m, tokens, n);
@@ -43,7 +43,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         if (m->etrace) fprintf(stderr, "early: front %d\n", il);
         m->st = front;
         if (early && il > 0) CU(cuStreamWaitValue32((CUstream)front, m->flag, m->tick + il, CU_STREAM_WAIT_VALUE_GEQ));
-        if (m->L[il].engram >= 0) engram(m, il, n);
+        if (m->L[il].ds->engram >= 0) engram(m, il, n);
         for (int t = 0; m->dspark && t < 3; t++)  // the draft head reads the attention input of its target layers
             if (il == kDsTargets[t])
                 for (int j = 0; j < n; j++) stbl_hc_mean(m->mh + ((size_t)j * 3 + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
@@ -54,7 +54,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     run_front(0);
     // STBL_ENGRAM_URING: submitting the reads keeps the host busy for a while (page cache lookups, the misses sent to
     // the drive), so unless layer 0 has Engram it runs once layer 0's front half is queued
-    if (m->eur && m->L[0].engram < 0) read_engram(m, n);
+    if (m->eur && m->L[0].ds->engram < 0) read_engram(m, n);
     for (int il = 0; il < c.layers; il++) {
         if (early && il + 1 < c.layers) run_front(il + 1);
         if (early) CK(cudaStreamWaitEvent(main, m->front_ev[il & 1]));

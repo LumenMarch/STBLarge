@@ -160,7 +160,7 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
         }
         CK(cudaMemcpyAsync(m->h, h_in, n * 4, cudaMemcpyHostToDevice, m->st));
         CK(cudaMemcpyAsync(m->pre_mix, pre_in, (size_t)c.hc * 4, cudaMemcpyHostToDevice, m->st));
-        if (m->L[il].engram >= 0 && stage != 2) {
+        if (m->L[il].ds->engram >= 0 && stage != 2) {
             read_engram(m, 1);
             engram(m, il, 1);
         }

@@ -198,7 +198,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         m->dsg_pred.assign(c.layers, {});
         std::fill(m->cost_pred, m->cost_pred + kMaxPos, 0.f);
         for (int il = 0; il < c.layers; il++) {
-            stbl_rms_norm(m->moe_xq, m->t0, m->L[il].norm[1], n, c.dim, c.eps, m->st);
+            stbl_rms_norm(m->moe_xq, m->t0, m->L[il].ds->norm[1], n, c.dim, c.eps, m->st);
             router_gemv(m->L[il], m->router2, m->moe_xq, E, c.dim, n, m->st);
             stbl_sqrt_softplus(m->router2, n * E, m->st);
             const std::vector<float> s = to_host(m, m->router2, n * E);

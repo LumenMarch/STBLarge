@@ -90,40 +90,40 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const std::string b = "layers." + std::to_string(il) + ".";
         const char *site[2] = {"attn", "ffn"};
         for (int s = 0; s < 2; s++) {
-            l.hc_fn[s] = upload_f32(f, b + "hc_" + site[s] + "_fn");
-            l.hc_scale[s] = upload_f32(f, b + "hc_" + site[s] + "_scale");
-            l.hc_base[s] = upload_f32(f, b + "hc_" + site[s] + "_base");
-            l.norm[s] = upload_f32(f, b + site[s] + "_norm.weight");
+            l.ds->hc_fn[s] = upload_f32(f, b + "hc_" + site[s] + "_fn");
+            l.ds->hc_scale[s] = upload_f32(f, b + "hc_" + site[s] + "_scale");
+            l.ds->hc_base[s] = upload_f32(f, b + "hc_" + site[s] + "_base");
+            l.ds->norm[s] = upload_f32(f, b + site[s] + "_norm.weight");
         }
-        l.sinks = upload_f32(f, b + "attn.attn_sink");
-        l.q_norm = upload_f32(f, b + "attn.q_norm.weight");
-        l.kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
-        l.wq_a = load_linear(f, b + "attn.wq_a");
-        l.wq_b = load_linear(f, b + "attn.wq_b");
-        l.wkv = load_linear(f, b + "attn.wkv");
+        l.ds->sinks = upload_f32(f, b + "attn.attn_sink");
+        l.ds->q_norm = upload_f32(f, b + "attn.q_norm.weight");
+        l.ds->kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
+        l.ds->wq_a = load_linear(f, b + "attn.wq_a");
+        l.ds->wq_b = load_linear(f, b + "attn.wq_b");
+        l.ds->wkv = load_linear(f, b + "attn.wkv");
         load_wo_a(l, f, b + "attn.wo_a");
-        l.wo_b = load_linear(f, b + "attn.wo_b");
-        l.kv_source = std::find(c.ds->kv_source.begin(), c.ds->kv_source.end(), il) != c.ds->kv_source.end();
-        l.index_source = std::find(c.ds->index_source.begin(), c.ds->index_source.end(), il) != c.ds->index_source.end();
+        l.ds->wo_b = load_linear(f, b + "attn.wo_b");
+        l.ds->kv_source = std::find(c.ds->kv_source.begin(), c.ds->kv_source.end(), il) != c.ds->kv_source.end();
+        l.ds->index_source = std::find(c.ds->index_source.begin(), c.ds->index_source.end(), il) != c.ds->index_source.end();
         const int ratio = c.ds->ratio[il];
-        if (l.kv_source) {
-            l.comp_wkv = load_linear(f, b + "attn.compressor.wkv");
-            l.comp_norm = upload_f32(f, b + "attn.compressor.norm.weight");
-            l.idx_wk = load_linear(f, b + "attn.indexer.wk");
-            l.idx_k_norm = upload_f32(f, b + "attn.indexer.k_norm.weight");
+        if (l.ds->kv_source) {
+            l.ds->comp_wkv = load_linear(f, b + "attn.compressor.wkv");
+            l.ds->comp_norm = upload_f32(f, b + "attn.compressor.norm.weight");
+            l.ds->idx_wk = load_linear(f, b + "attn.indexer.wk");
+            l.ds->idx_k_norm = upload_f32(f, b + "attn.indexer.k_norm.weight");
             if (ratio > 1) {
-                l.comp_gate = load_linear(f, b + "attn.compressor.wgate");
-                l.comp_state_kv = dalloc((size_t)ratio * c.ds->head_dim);
-                l.comp_state_sc = dalloc((size_t)ratio * c.ds->head_dim);
+                l.ds->comp_gate = load_linear(f, b + "attn.compressor.wgate");
+                l.ds->comp_state_kv = dalloc((size_t)ratio * c.ds->head_dim);
+                l.ds->comp_state_sc = dalloc((size_t)ratio * c.ds->head_dim);
                 std::vector<float> ninf((size_t)ratio * c.ds->head_dim, -INFINITY);
-                CK(cudaMemcpy(l.comp_state_sc, ninf.data(), ninf.size() * 4, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(l.ds->comp_state_sc, ninf.data(), ninf.size() * 4, cudaMemcpyHostToDevice));
             }
-            l.comp_kv = dalloc((size_t)(ctx / ratio + 1) * c.ds->head_dim);
-            l.idx_k = dalloc((size_t)(ctx / ratio + 1) * c.ds->idim);
+            l.ds->comp_kv = dalloc((size_t)(ctx / ratio + 1) * c.ds->head_dim);
+            l.ds->idx_k = dalloc((size_t)(ctx / ratio + 1) * c.ds->idim);
         }
-        if (l.index_source) {
-            l.idx_wq_b = load_linear(f, b + "attn.indexer.wq_b");
-            l.idx_proj = load_linear(f, b + "attn.indexer.weights_proj");
+        if (l.ds->index_source) {
+            l.ds->idx_wq_b = load_linear(f, b + "attn.indexer.wq_b");
+            l.ds->idx_proj = load_linear(f, b + "attn.indexer.weights_proj");
         }
         gate_bf16(l, f, b + "ffn.gate.weight", c.experts, c.dim);
         l.gate_b = upload_f32(f, b + "ffn.gate.bias");
@@ -134,19 +134,19 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         expert_bytes = std::max(expert_bytes, expert_srcs(f, l, "layers." + std::to_string(il) + ".", c.experts));
         auto eit = std::find(m->eng_layers.begin(), m->eng_layers.end(), il);
         if (eit != m->eng_layers.end()) {
-            l.engram = (int)(eit - m->eng_layers.begin());
-            l.eng_kv = load_linear(f, b + "engram.wkv");
-            l.eng_q = upload_f32(f, b + "engram.q_weight");
-            l.eng_k = upload_f32(f, b + "engram.k_weight");
+            l.ds->engram = (int)(eit - m->eng_layers.begin());
+            l.ds->eng_kv = load_linear(f, b + "engram.wkv");
+            l.ds->eng_q = upload_f32(f, b + "engram.q_weight");
+            l.ds->eng_k = upload_f32(f, b + "engram.k_weight");
             const StTensor &ew = need(f, b + "engram.embed.weight"), &es = need(f, b + "engram.embed.scale");
             if (ew.type != DT_F8_E4M3 || es.type != DT_F8_E8M0 || ew.dims[0] != 256 || es.dims[0] != 8 ||
                 ew.dims[1] != es.dims[1])
                 throw std::runtime_error("unexpected Engram table in layer " + std::to_string(il));
-            l.eng_rows_off = ew.offset, l.eng_scale_off = es.offset;
-            l.eng_fd[0] = f.fd[ew.shard], l.eng_fd[1] = f.fd[es.shard];
-            l.eng_shard[0] = (int)ew.shard, l.eng_shard[1] = (int)es.shard;
+            l.ds->eng_rows_off = ew.offset, l.ds->eng_scale_off = es.offset;
+            l.ds->eng_fd[0] = f.fd[ew.shard], l.ds->eng_fd[1] = f.fd[es.shard];
+            l.ds->eng_shard[0] = (int)ew.shard, l.ds->eng_shard[1] = (int)es.shard;
         }
-        l.win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
+        l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
@@ -284,7 +284,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *ed = getenv("STBL_ENG_DIRECT"); ed && ed[0]) m->eng_direct = atoi(ed);
     if (m->eng_direct && m->direct)
         for (int il : m->eng_layers)
-            for (int r = 0; r < 2; r++) m->L[il].eng_dfd[r] = m->rfd[m->L[il].eng_shard[r]];
+            for (int r = 0; r < 2; r++) m->L[il].ds->eng_dfd[r] = m->rfd[m->L[il].ds->eng_shard[r]];
     if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
         for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
