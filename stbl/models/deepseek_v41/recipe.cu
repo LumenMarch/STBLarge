@@ -7,7 +7,6 @@ class DsRecipe final : public Recipe {
    public:
     const char *name() const override { return "deepseek_v41"; }
     void begin(stbl_model *m, const int *tokens, int n) override;
-    bool host_sync(const stbl_model *m, int n) const override;
     void layer_input(stbl_model *m, int il, int n) override;
     void front(stbl_model *m, int il, int n, int part) override;
     void front_end(stbl_model *m, int il, int n) override;
@@ -33,12 +32,6 @@ void DsRecipe::begin(stbl_model *m, const int *tokens, int n) {
         stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
-}
-
-// The host candidate path syncs the stream (STBL_IDX_BATCH has none).
-bool DsRecipe::host_sync(const stbl_model *m, int n) const {
-    const Cfg &c = m->c;
-    return !(m->ds->idx_batch && m->ds->attn_batch) && c.ds->cand_layer >= 0 && m->pos + n > (int64_t)c.ds->cand_blocks * c.ds->cand_block;
 }
 
 void DsRecipe::layer_input(stbl_model *m, int il, int n) {

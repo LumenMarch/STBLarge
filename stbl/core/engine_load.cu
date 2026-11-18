@@ -3,11 +3,10 @@
 
 // generic: mixed
 void load(stbl_model *m, const char *path, int ctx, int slots) {
-    // early fronts need eager module loading: a kernel's first launch under lazy loading waits for the device,
-    // and a front half queued behind the flag never finishes before the back half that launches it
+    // eager module loading: no kernel's first launch waits for the device under lazy loading
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
-    // and a stream of its own per hardware queue: a front half waiting on s2 must not hold up the read copies
-    // of a stream that would share its queue (18+ streams with the io_uring copy streams; 8 queues by default)
+    // and a hardware queue per stream: a stream must not hold up the read copies of a stream that would share its queue
+    // (18+ streams with the io_uring copy streams; 8 queues by default)
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
     m->ds = std::make_unique<DsState>();  // value-initialized (zeroed), as stbl_open's new stbl_model()
     m->c.ds = &m->ds->c;
@@ -327,12 +326,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     for (int i = 0; i < 2; i++) {
         CK(cudaEventCreateWithFlags(&m->route_ev[i], cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&m->route2_ev[i], cudaEventDisableTiming));
-        CK(cudaEventCreateWithFlags(&m->front_ev[i], cudaEventDisableTiming));
     }
-    CK(cudaStreamCreateWithFlags(&m->s2, cudaStreamNonBlocking));
-    CU(cuMemAlloc(&m->flag, 4));
-    CU(cuMemsetD32(m->flag, 0, 1));
-    if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
     if (const char *wv = getenv("STBL_WAVE"); !wv || !wv[0] || atoi(wv)) {  // kMaxPos * topk pairs
         const size_t P = (size_t)kMaxPos * c.topk;
         m->wave = 1;
@@ -351,13 +345,6 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->ds->xq2 = dalloc(NP * c.ds->q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
     m->ds->pre_mix0 = m->ds->pre_mix, m->ds->h0 = m->h;
-    if (const char *et = getenv("STBL_EARLY_TRACE"); et && et[0]) m->etrace = atoi(et) != 0;
-    CUmoduleLoadingMode lm;
-    CU(cuModuleGetLoadingMode(&lm));
-    if (m->early_on && lm == CU_MODULE_LAZY_LOADING) {  // CUDA was set up before this library (lazy): plain sequence
-        m->early_on = false;
-        fprintf(stderr, "stbl: lazy CUDA module loading, early fronts off\n");
-    }
     m->undo_cap = (size_t)c.layers * NP * 3 * c.ds->head_dim;
     m->undo_mem = dalloc(m->undo_cap);
     m->ds->undo_win = dalloc((size_t)c.layers * kMaxPos * c.ds->head_dim);

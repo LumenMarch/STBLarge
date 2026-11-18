@@ -25,8 +25,6 @@ class Recipe {
     virtual const char *name() const = 0;  // the config.json model_type
     // A forward's start (after the core's checks and undo log reset): embedding, row lookups, the stream's initial value.
     virtual void begin(stbl_model *m, const int *tokens, int n) = 0;
-    // Whether this forward's host steps synchronize m->st (then the core queues no layer's front half early).
-    virtual bool host_sync(const stbl_model *m, int n) const { return false; }
     virtual void layer_input(stbl_model *m, int il, int n) {}
     virtual void front(stbl_model *m, int il, int n, int part) = 0;
     virtual void front_end(stbl_model *m, int il, int n) {}

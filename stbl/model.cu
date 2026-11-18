@@ -177,7 +177,7 @@
 // STBL_GRAPH=1 (default; 0: plain launches) replays the fixed-shape stretches of each layer (up to the per-position
 // attention loop, and from there to the router scores and the shared expert) as CUDA graphs, captured once per layer,
 // position count and buffer parity; the RoPE rows of those stretches come from the forward's first position on the
-// device (d_pos). Not with STBL_TIMING, STBL_DUMP_ATTN or STBL_EARLY.
+// device (d_pos). Not with STBL_TIMING or STBL_DUMP_ATTN.
 // STBL_ATTN_BATCH=1 (default; 0: position by position) runs the sparse attention of all of a forward's positions in one
 // launch each (scores, outputs) and then writes their window KV slots in one more, at the start of the second stretch
 // (so inside its CUDA graph); the per-position loop keeps only the compressor and indexer work of the layers that have it.

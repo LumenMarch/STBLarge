@@ -18,44 +18,23 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     m->undo.clear(), m->undo_used = 0;
     r.begin(m, tokens, n);
     const size_t H = (size_t)c.hc * c.dim;
-    // Early fronts (not with timing, dumps or the host candidate path, which sync the stream; STBL_IDX_BATCH has none):
-    // layer il + 1's front half is queued on s2 before layer il's back half, so its launches overlap the host's waits
-    // for routing and reads; the flag keeps the GPU order of the plain sequence.
-    const bool host_cand = r.host_sync(m, n);
-    const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !host_cand;
-    cudaStream_t main = m->st, front = early ? m->s2 : m->st;
-    m->graph_now = m->graphs && !early && !m->timing && !m->dump_attn;
-    m->fuse_xq = (m->fuse & 2) && !early && c.dim % 256 == 0;
+    m->graph_now = m->graphs && !m->timing && !m->dump_attn;
+    m->fuse_xq = (m->fuse & 2) && c.dim % 256 == 0;
     if (m->graph_now) CU(cuStreamWriteValue32((CUstream)m->st, m->d_pos, (uint32_t)m->pos, CU_STREAM_WRITE_VALUE_DEFAULT));
-    if (early) {
-        CK(cudaEventRecord(m->front_ev[1], main));
-        CK(cudaStreamWaitEvent(front, m->front_ev[1]));
-    }
-    if (m->etrace) fprintf(stderr, "early: forward pos %d n %d early %d tick %u\n", m->pos, n, (int)early, m->tick);
     auto run_front = [&](int il) {
-        if (m->etrace) fprintf(stderr, "early: front %d\n", il);
-        m->st = front;
-        if (early && il > 0) CU(cuStreamWaitValue32((CUstream)front, m->flag, m->tick + il, CU_STREAM_WAIT_VALUE_GEQ));
         r.layer_input(m, il, n);
         block_front(m, il, n);
-        if (early) CK(cudaEventRecord(m->front_ev[il & 1], front));
-        m->st = main;
     };
     run_front(0);
     r.begin_late(m, n);
     for (int il = 0; il < c.layers; il++) {
-        if (early && il + 1 < c.layers) run_front(il + 1);
-        if (early) CK(cudaStreamWaitEvent(main, m->front_ev[il & 1]));
-        if (m->etrace) fprintf(stderr, "early: back %d\n", il);
         block_back(m, il, n);
-        if (early) CU(cuStreamWriteValue32((CUstream)main, m->flag, m->tick + il + 1, CU_STREAM_WRITE_VALUE_DEFAULT));
-        else if (il + 1 < c.layers) run_front(il + 1);
+        if (il + 1 < c.layers) run_front(il + 1);
         if (m->dump && n == 1) {
             std::vector<float> h = to_host(m, m->h, (int)H);
             fwrite(h.data(), 4, h.size(), m->dump);
         }
     }
-    m->tick += c.layers;
     m->graph_now = false;
     m->fuse_xq = false;
     mark(m, T_HEAD);

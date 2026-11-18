@@ -79,20 +79,11 @@ struct stbl_model {
     float *router3 = nullptr;
     float *route_h = nullptr;  // pinned: router, router2, router3 scores ([kMaxPos][experts] each)
     cudaEvent_t route_ev[2] = {};  // by layer parity: the next layer's front half may be queued before this one is read
-    // early fronts: each layer's front half (block_front) is queued on s2 one layer ahead, behind a flag that the
-    // back half of the layer before writes on st (tick + layer + 1); front_ev[parity] marks a front half's end
-    cudaStream_t s2 = nullptr;
-    cudaEvent_t front_ev[2] = {};
-    CUdeviceptr flag = 0;
-    uint32_t tick = 0;
-    bool early_on = false;  // STBL_EARLY=1 (off by default: the per-kernel gaps are on the GPU side, early1 -1.2%)
-    bool etrace = false;   // STBL_EARLY_TRACE: host progress of the layer halves on stderr
     // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
     bool graphs = true, graph_now = false, capturing = false;
     // STBL_FUSE bits (default 3, =0 the plain kernels): 1 the attention side's small kernels fused (hc_pre + norm + quantization, q / kv norms with their
     // quantization and RoPE, the output RoPE + quantization), 2 the FFN side's (the routed experts' input quantized by the
-    // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward (not with
-    // early fronts, which would overwrite moe_xq before the back half reads it); ds->xq_attn: m->xq holds x's quantization
+    // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward; ds->xq_attn: m->xq holds x's quantization
     // for attention part 0 (block_front); ds->xq2: q_norm's quantization.
     int fuse = 3;
     bool fuse_xq = false;

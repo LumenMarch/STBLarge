@@ -321,7 +321,6 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const size_t RS = (size_t)kMaxPos * E;
     CK(cudaEventSynchronize(m->route_ev[il & 1]));
     m->ds_tick++;  // STBL_DIRECT_SLOT: the kernels of the calls before have run
-    if (m->etrace) fprintf(stderr, "early: routed %d\n", il);
     const bool wv = m->wave_layer == il;  // STBL_WAVE: compare the stall's rows with this layer's input while the host routes
     if (wv) {
         stbl_rows_eq(m->wave_eq, m->wave_x, x, m->wave_rows, c.dim, m->sp_st);
