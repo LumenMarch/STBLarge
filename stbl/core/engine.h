@@ -240,9 +240,6 @@ struct stbl_model {
     FILE *hd_draft = nullptr, *hd_main = nullptr;  // STBL_HEAD_DUMP: output head inputs of the drafts / screened forwards
     FILE *dump = nullptr, *dump_routes = nullptr, *dump_moe = nullptr;
     FILE *dump_attn = nullptr;  // STBL_DUMP_ATTN: each layer's attention input (hc_pre, before the norm), as dump_moe
-    // STBL_ORACLE: the route dump (STBL_DUMP_ROUTES) of an identical earlier run; this forward's records start at or_base
-    std::vector<int> oracle;
-    size_t or_base = 0, or_next = 0;
     // STBL_TRACE: events (ms, kind, layer, expert), appended under tr_mu (the reader thread adds L)
     struct TraceEv {
         double t;

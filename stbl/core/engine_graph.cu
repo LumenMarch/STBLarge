@@ -43,7 +43,6 @@ void block_front(stbl_model *m, int il, int n) {
     Recipe &r = *m->recipe;
     graph_part(m, gkey(m, il, n, 0), [&] { r.front(m, il, n, 0); });
     r.front(m, il, n, 1);
-    if (il == 0) m->or_base = m->or_next, m->or_next += (size_t)c.layers * n * c.topk;
     // the new stream goes into res (the back half's input), the back half's output into h
     m->lens_now[il & 1] = m->ds->lens && m->ahead > 0 && il + 1 < c.layers;  // STBL_LENS: moe_front queues the lens
     graph_part(m, gkey(m, il, n, 1), [&] {

@@ -489,15 +489,6 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
     const char *routes = getenv("STBL_DUMP_ROUTES");
     if (routes && routes[0] && !(m->dump_routes = fopen(routes, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_ROUTES");
-    if (const char *orc = getenv("STBL_ORACLE"); orc && orc[0]) {
-        FILE *f = fopen(orc, "rb");
-        if (!f) throw std::runtime_error("cannot open STBL_ORACLE");
-        fseek(f, 0, SEEK_END);
-        m->oracle.resize(ftell(f) / 4);
-        fseek(f, 0, SEEK_SET);
-        if (fread(m->oracle.data(), 4, m->oracle.size(), f) != m->oracle.size()) throw std::runtime_error("short STBL_ORACLE");
-        fclose(f);
-    }
     if (const char *pf = getenv("STBL_PREDICTOR"); pf && pf[0]) {
         m->pr_xs = dalloc(NP * c.dim);
         std::vector<float> one(c.dim, 1.f);

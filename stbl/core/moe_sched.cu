@@ -108,15 +108,6 @@ std::vector<int> prob_guess(stbl_model *m, int src, int t, const std::vector<flo
     return out;
 }
 
-// STBL_ORACLE: the experts layer t routes in this forward (distinct, by position then rank), from the dump.
-std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
-    const size_t K = m->c.topk, at = m->or_base + (size_t)t * n * K;
-    std::vector<int> s;
-    for (size_t i = at; i < at + n * K && i < m->oracle.size(); i++)
-        if (std::find(s.begin(), s.end(), m->oracle[i]) == s.end()) s.push_back(m->oracle[i]);
-    return s;
-}
-
 // generic: deepseek
 // STBL_LENS: layer il + 1's router input from res, the stream after layer il's attention, into lens_xn.
 void lens_input(stbl_model *m, int il, const float *res, int n) {
@@ -456,7 +447,6 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         m->pred = learned1 && m->pf_thresh > 0 ? likely(m, il + 1, s2, n, E, K, m->pf_thresh)
                   : m->pf_prob > 0             ? prob_guess(m, 0, il + 1, s2, n, m->pf_prob)
                                                : interleave_topk(s2, learned1 ? zero : m->L[il + 1].bias_h, n, E, std::min(m->ahead, E));
-        if (!m->oracle.empty()) m->pred = oracle_set(m, il + 1, n);
         m->pred_cold.assign(m->pred.size(), 0);
         for (size_t i = 0; i < m->pred.size(); i++)
             m->pred_cold[i] = !resident(m, (uint64_t)(il + 1) << 32 | (uint32_t)m->pred[i]);
@@ -536,7 +526,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (pred_due && m->pf_refine) make_pred();
         const bool refine = m->pf_refine && ahead && m->pred_layer == il + 1;
         if (refine) {
-            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0 || !m->oracle.empty() || (n > 1 && m->pf_verify <= 0);
+            const bool all = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0 || (n > 1 && m->pf_verify <= 0);
             const int cap1 = all ? (int)m->pred.size() : n == 1 ? m->prefetch : m->pf_verify;
             keep.assign(m->pred.begin(), m->pred.begin() + std::min<int>(cap1, (int)m->pred.size()));
         }
@@ -846,18 +836,17 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (m->prefetch > 0 && m->pred_layer == il + 1) {
             std::lock_guard<std::mutex> lk(m->pf_mu);
             const bool thresh1 = (m->pr[1].rank > 0 && m->pf_thresh > 0) || m->pf_prob > 0;
-            const int cap1 = thresh1 || !m->oracle.empty() || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size()
+            const int cap1 = thresh1 || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size()
                              : n == 1 ? m->prefetch : m->pf_verify;
             issue(il + 1, m->pred, cap1);
             if (m->ur && m->pf_bgn > 0) issue(il + 1, m->pred, cap1 + m->pf_bgn, cap1, true);
             if (ahead2 && m->prefetch2 > 0) {
                 const bool thresh2 = (learned2 && m->pf_thresh > 0) || m->pf2_prob > 0;
                 const std::vector<int> o3 =
-                    !m->oracle.empty() ? oracle_set(m, il + 2, n)
-                    : learned2 && m->pf_thresh > 0 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
+                    learned2 && m->pf_thresh > 0 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
                     : m->pf2_prob > 0 ? prob_guess(m, 1, il + 2, s3, n, m->pf2_prob)
                               : interleave_topk(s3, learned2 ? zero : m->L[il + 2].bias_h, n, E, std::min(m->prefetch2, E));
-                issue(il + 2, o3, thresh2 || !m->oracle.empty() || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify, 0,
+                issue(il + 2, o3, thresh2 || n == 1 || m->pf_verify <= 0 ? (int)o3.size() : m->pf_verify, 0,
                       m->ur && m->pf2_bg, 2);
             }
             m->pf_cv.notify_all();
