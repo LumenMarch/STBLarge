@@ -252,7 +252,7 @@ struct Layer {
     float *eng_q = nullptr, *eng_k = nullptr;
     uint64_t eng_rows_off = 0, eng_scale_off = 0;  // the table's E4M3 rows (256 bytes) and E8M0 scales (8 bytes)
     int eng_fd[2] = {-1, -1};
-    int eng_shard = -1, eng_dfd = -1;  // the rows' shard; STBL_ENG_DIRECT: its O_DIRECT descriptor (else -1)
+    int eng_shard[2] = {-1, -1}, eng_dfd[2] = {-1, -1};  // the rows' and scales' shards; STBL_ENG_DIRECT: their O_DIRECT descriptors
     int engram = -1;
     bool kv_source = false, index_source = false;
     float *win_kv;                                          // [window][head_dim]
@@ -705,8 +705,9 @@ struct stbl_model {
     // alignment <= 4, every expert's codes and scales at the slot's phase mod 4, MX split layout, no nursery); else off.
     bool dslot = false;
     uint64_t dio_align = 512;
-    // STBL_ENG_DIRECT (default 0): the layer-wise prefill reads the Engram rows (256 bytes each) through the shards' O_DIRECT
-    // descriptors instead of the page cache (their 8-byte scales stay buffered: 1/32 of the table, shared by every pass)
+    // STBL_ENG_DIRECT (default 0): the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through
+    // the shards' O_DIRECT descriptors instead of the page cache (a 16k-position pass reads about 0.8 M of each, nearly all
+    // on pages of their own: some GiB of page cache in a few seconds, which the kernel reclaims partly from this process)
     int eng_direct = 0;
     uint8_t *pf_dev = nullptr;
     uint64_t pf_dev_bytes = 0;
@@ -4489,7 +4490,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 throw std::runtime_error("unexpected Engram table in layer " + std::to_string(il));
             l.eng_rows_off = ew.offset, l.eng_scale_off = es.offset;
             l.eng_fd[0] = f.fd[ew.shard], l.eng_fd[1] = f.fd[es.shard];
-            l.eng_shard = (int)ew.shard;
+            l.eng_shard[0] = (int)ew.shard, l.eng_shard[1] = (int)es.shard;
         }
         l.win_kv = dalloc((size_t)c.window * c.head_dim);
     }
@@ -4628,7 +4629,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     if (const char *ed = getenv("STBL_ENG_DIRECT"); ed && ed[0]) m->eng_direct = atoi(ed);
     if (m->eng_direct && m->direct)
-        for (int il : m->eng_layers) m->L[il].eng_dfd = m->rfd[m->L[il].eng_shard];
+        for (int il : m->eng_layers)
+            for (int r = 0; r < 2; r++) m->L[il].eng_dfd[r] = m->rfd[m->L[il].eng_shard[r]];
     if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
         for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");

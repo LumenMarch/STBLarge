@@ -487,19 +487,20 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::atomic<bool> ok{true};
             const int H0 = (int)m->history.size() - n;
             auto work = [&] {
-                // STBL_ENG_DIRECT: a row is read as the dio_align-aligned blocks around it (no page cache; a pass's rows
-                // are mostly read once, and as 4 KiB cached pages they filled the headroom and pushed the process into swap)
+                // STBL_ENG_DIRECT: a row (r 0) or its scales (r 1) are read as the dio_align-aligned blocks around them
+                // (no page cache: a pass's reads land on pages of their own, which filled the headroom and pushed this
+                // process into swap); a failed direct read is read again through the page cache
                 const uint64_t A = m->dio_align;
                 uint8_t *bounce = m->eng_direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
-                auto row = [&](const Layer &l, uint8_t *dst, uint64_t off) {
-                    if (bounce && l.eng_dfd >= 0) {
-                        const uint64_t a0 = off / A * A, a1 = (off + 256 + A - 1) / A * A;
-                        if (a1 - a0 <= 8192 && pread(l.eng_dfd, bounce, a1 - a0, (off_t)a0) >= (ssize_t)(off + 256 - a0)) {
-                            memcpy(dst, bounce + (off - a0), 256);
+                auto rd = [&](const Layer &l, int r, uint8_t *dst, uint64_t off, uint64_t len) {
+                    if (bounce && l.eng_dfd[r] >= 0) {
+                        const uint64_t a0 = off / A * A, a1 = (off + len + A - 1) / A * A;
+                        if (a1 - a0 <= 8192 && pread(l.eng_dfd[r], bounce, a1 - a0, (off_t)a0) >= (ssize_t)(off + len - a0)) {
+                            memcpy(dst, bounce + (off - a0), len);
                             return true;
                         }
                     }
-                    return pread(l.eng_fd[0], dst, 256, (off_t)off) == 256;
+                    return pread(l.eng_fd[r], dst, len, (off_t)off) == (ssize_t)len;
                 };
                 for (int t; ok && (t = next++) < nl * n;) {
                     const int li = t / n, j = t % n;
@@ -508,8 +509,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     bool good = true;
                     for (int r = 0; r < erows; r++) {
                         uint8_t *dst = p.eng_stage + (((size_t)li * p.ncap + j) * erows + r) * 264;
-                        if (!row(l, dst, l.eng_rows_off + (uint64_t)rows[r] * 256) ||
-                            pread(l.eng_fd[1], dst + 256, 8, (off_t)(l.eng_scale_off + (uint64_t)rows[r] * 8)) != 8)
+                        if (!rd(l, 0, dst, l.eng_rows_off + (uint64_t)rows[r] * 256, 256) ||
+                            !rd(l, 1, dst + 256, l.eng_scale_off + (uint64_t)rows[r] * 8, 8))
                             good = false;
                     }
                     if (!good) ok = false;
