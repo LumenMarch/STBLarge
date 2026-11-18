@@ -1,66 +1,70 @@
+<!-- README.zh-CN.md is this page in 简体中文: change them together. -->
+
 # STBLarge
 
-单台 DGX Spark（GB10，121 GiB 统一内存，一块 NVMe）原精度运行 DeepSeek-V4.1-Flash-1017：路由专家放 SSD 串流，输出与官方模型逐 token 相同（贪心解码）。
+<p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
 
-## 实测速度
+DeepSeek-V4.1-Flash-1017 at full precision on a single DGX Spark (GB10, 121 GiB unified memory, one NVMe drive): the routed experts are streamed from the SSD, and the output is token-for-token identical to the official model (greedy decoding).
 
-提交 5e3a183，极速模式（`--mode turbo`），每个样本冷启动跑到自然长度，**每一遍都与官方输出逐 token 相同**。同一提交、同一默认配置测过多遍的样本取最高的一遍；生成速度不含预填充。
+## Measured speed
 
-| 类别 | 样本 | 内容 | 输入 token | 生成 token | 每次前向出 token | 测量次数 | 最高生成 tok/s |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 代码 | `c-hashtable` | 用 C 写哈希表 | 37 | 910 | 6.3 | 2 | 30.3 |
-| 代码 | `py-lru` | 用 Python 写 LRU 缓存 | 31 | 1024 | 4.6 | 1 | 25.6 |
-| 工具调用（BFCL v4） | `bfcl-simple_python_0` | 单个函数调用 | 365 | 82 | 5.9 | 5 | 23.0 |
-| 工具调用（BFCL v4） | `bfcl-parallel_0` | 并行调用 | 357 | 114 | 5.7 | 5 | 22.2 |
-| 工具调用（BFCL v4） | `bfcl-multiple_0` | 多个候选函数选一个 | 685 | 95 | 5.3 | 5 | 20.8 |
-| 多轮智能体（τ-bench） | `tau-airline-113` | 航空客服，22 轮 | 5267 | 3549 | 3.4 | 1 | 20.7 |
-| 聊天 | `chat` | 日常问答 | 28 | 736 | 2.1 | 6 | 20.1 |
-| 长输入（LongBench v2） | `lbv2-66fcf2f2` | 2.2 万 token 文档问答 | 22435 | 512 | 2.8 | 1 | 19.7 |
-| 长输入（LongBench v2） | `lbv2-66f39aa7` | 1.6 万 token 文档问答 | 15834 | 512 | 2.5 | 1 | 18.5 |
-| 长输出（LongBench-Write） | `lbw-en-98` | 英文长文 | 15 | 4594 | 1.9 | 1 | 18.0 |
-| 长输出（LongBench-Write） | `lbw-zh-95` | 中文长文 | 40 | 3272 | 1.6 | 1 | 17.7 |
-| 散文 | `zh-essay` | 中文散文 | 24 | 632 | 1.7 | 2 | 17.7 |
-| 散文 | `en-story` | 英文故事 | 29 | 1024 | 1.6 | 2 | 17.2 |
-| **13 样本平均** |  |  |  |  |  |  | **20.89** |
+Commit 5e3a183, turbo mode (`--mode turbo`). Every sample starts cold and runs to its natural length, and **every run matches the official output token for token**. Generation speed is the highest measured at that commit with the default configuration, and excludes prefill.
 
-- 「每次前向出 token」是每次前向平均产出的 token 数：草稿头一次猜几个 token、主模型一次前向验证，猜中几个就出几个。代码、工具调用这类格式固定的输出猜得准，每次出 5～6 个，所以最快（`c-hashtable` 30.3 tok/s）；散文用词自由，每次只出约 1.6 个，最慢。
-- 波动：同一配置重复跑，各遍之间单个样本一般相差 1～2%，长输入样本约 ±2.5%；只有几十个 token 的短样本，草稿多接受或少接受一个 token 就差一轮，可差到约 8%。
-- 预填充：2 万 token 左右约 195 tok/s（`lbv2-66fcf2f2` 2.2 万 token 用 115 s）。
-- 100 万 token 上下文：预填充平均约 110 tok/s，共约 2.5 小时（提交 d746fda）；越往后越慢（前 51 万 token 约 141 tok/s，最后 23 万约 81 tok/s），因为稀疏注意力的索引器（挑出要看哪些历史块的打分器）每个位置都要扫一遍已有上下文。填满后生成最高 14.6 tok/s（提交 52089ff，测 2 遍）。
+| Category | Sample | Input tokens | Generated tokens | Tokens per forward pass | Generation tok/s |
+| --- | --- | --- | --- | --- | --- |
+| Code | `c-hashtable` | 37 | 910 | 6.3 | 30.3 |
+| Code | `py-lru` | 31 | 1024 | 4.6 | 25.6 |
+| Tool calling (BFCL v4) | `bfcl-simple_python_0` | 365 | 82 | 5.9 | 23.0 |
+| Tool calling (BFCL v4) | `bfcl-parallel_0` | 357 | 114 | 5.7 | 22.2 |
+| Tool calling (BFCL v4) | `bfcl-multiple_0` | 685 | 95 | 5.3 | 20.8 |
+| Multi-turn agent (τ-bench) | `tau-airline-113` | 5267 | 3549 | 3.4 | 20.7 |
+| Chat | `chat` | 28 | 736 | 2.1 | 20.1 |
+| Long input (LongBench v2) | `lbv2-66fcf2f2` | 22435 | 512 | 2.8 | 19.7 |
+| Long input (LongBench v2) | `lbv2-66f39aa7` | 15834 | 512 | 2.5 | 18.5 |
+| Long output (LongBench-Write) | `lbw-en-98` | 15 | 4594 | 1.9 | 18.0 |
+| Long output (LongBench-Write) | `lbw-zh-95` | 40 | 3272 | 1.6 | 17.7 |
+| Prose | `zh-essay` | 24 | 632 | 1.7 | 17.7 |
+| Prose | `en-story` | 29 | 1024 | 1.6 | 17.2 |
+| **Mean of 13 samples** |  |  |  |  | **20.89** |
 
-## 优化点
+- "Tokens per forward pass" is the average number of tokens each forward pass produces: the draft head guesses several tokens, the main model verifies them in one forward pass, and every correct guess is kept. Code and tool calls have regular formats that are easy to guess, at 5 to 6 tokens per pass, so they are the fastest (`c-hashtable` at 30.3 tok/s); prose has free word choice, at about 1.6 tokens per pass, so it is the slowest.
+- Variation: repeated runs of the same configuration usually differ by 1–2% per sample, and by about ±2.5% on long-input samples. A sample of only a few dozen tokens can differ by about 8%, since one more or one fewer accepted draft token adds or removes a whole pass.
+- Prefill: about 195 tok/s at around 20k tokens (`lbv2-66fcf2f2`, 22.4k tokens in 115 s).
+- 1M-token context: prefill averages about 110 tok/s, about 2.5 hours in total (commit d746fda). It slows down as the context grows (about 141 tok/s over the first 512k tokens, about 81 tok/s over the last 232k), because the sparse-attention indexer (the scorer that picks which past blocks to attend to) scans the whole existing context at every position. Generation on a full context reaches 14.6 tok/s (commit 52089ff).
 
-所有优化都不改变输出（逐位或逐 token 相同）。多数可用 `STBL_*` 环境变量单独关闭。
+## Optimizations
 
-- **SSD 串流 + 专家缓存**：io_uring 读盘约 12.3 GB/s，专家按官方布局原样落进缓存槽；按衰减用量淘汰，长输出时切换淘汰策略。缓存槽放在主机 NUMA 内存，io_uring 用 O_DIRECT 把专家直接读进槽，省掉一次落地拷贝（`STBL_DIRECT_SLOT=0` 关）。
-- **预测与调度**：下一层路由器提前猜要用的专家并预读，猜错立刻停读；需求读优先，预读按需让路。
-- **把等待用起来**：等读盘时先算下一层路由、先算已在缓存的专家；缺失专家的 gate / up 一落地就开算。
-- **动态 MTP（草稿头）**：官方 DSpark 草稿头一次猜多个 token，按置信度和在线测得的代价决定验几个；没把握的草稿不算。草稿要用的专家不在缓存时不等读盘，本次按零算、后台补读（`STBL_DS_NOWAIT=0` 关）。
-- **输出头先筛后算**：低精度副本（MXFP6，载入时由官方 BF16 头生成，主头与草稿头共用）粗算打分，用误差界证明候选范围，只对候选行精确计算（`STBL_HEAD_MX6=0` 改回 FP8 副本）。
-- **GPU 核**：小核融合、分段 CUDA Graph、程序化依赖启动，专家核与 GEMV 贴近内存带宽；mHC 下一子层系数（点积 + Sinkhorn）搭车进后面大 GEMV 的网格，移出关键路径（`STBL_HC_RIDE=0` 关）。
-- **长输入与长上下文**：逐层预填充（长输入快 5～6 倍），预填读 Engram 表走 O_DIRECT、不占页缓存，引擎自身的页不会被挤进 swap（`STBL_ENG_DIRECT=0` 关）；索引器批量打分、只给候选块打分。
-- **常驻服务**：会话状态在显存与主机内存间换入换出，续写与不切换逐位相同。
+None of the optimizations change the output (bit-for-bit or token-for-token identical). Most can be turned off one by one with `STBL_*` environment variables.
 
-## 用法
+- **SSD streaming + expert cache**: io_uring reads at about 12.3 GB/s, and experts land in cache slots in the official layout, unchanged. Eviction goes by decayed usage, with a different eviction policy for long outputs. The cache slots live in host NUMA memory, and io_uring reads experts straight into them with O_DIRECT, which saves one staging copy (`STBL_DIRECT_SLOT=0` to turn off).
+- **Prediction and scheduling**: the next layer's router guesses the experts it will need ahead of time and prefetches them; a wrong guess stops its read at once. Demand reads come first, and prefetches yield as needed.
+- **Putting the wait to use**: while waiting on the disk, the engine computes the next layer's routing and the experts already in the cache; a missing expert's gate / up matrices are computed as soon as they land.
+- **Dynamic MTP (draft head)**: the official DSpark draft head guesses several tokens at once, and confidence plus an online cost measurement decide how many to verify; uncertain drafts are skipped. When a draft needs an expert that is not in the cache, the draft does not wait for the disk: that expert counts as zero this time and is read in the background (`STBL_DS_NOWAIT=0` to turn off).
+- **Screened output head**: a low-precision copy (MXFP6, built from the official BF16 head at load time and shared by the main and draft heads) scores every row, an error bound proves the candidate range, and only the candidate rows are computed exactly (`STBL_HEAD_MX6=0` to go back to the FP8 copy).
+- **GPU kernels**: small-kernel fusion, segmented CUDA Graphs and programmatic dependent launch; the expert kernels and GEMVs run close to memory bandwidth. The mHC coefficients of the next sublayer (dot products + Sinkhorn) ride in the grid of a later large GEMV, off the critical path (`STBL_HC_RIDE=0` to turn off).
+- **Long input and long context**: layer-wise prefill (5–6× faster on long inputs); prefill reads the Engram table with O_DIRECT, so it takes no page cache and the engine's own pages are not pushed into swap (`STBL_ENG_DIRECT=0` to turn off). The indexer scores in batches and only scores candidate blocks.
+- **Resident server**: session state is swapped between GPU memory and host memory, and a resumed session is bit-for-bit identical to one that never switched.
 
-需要 DGX Spark（CUDA 13，`sm_121`）、Python 3.12、约 500 GB NVMe 空间放官方权重（476 GB）。
+## Usage
+
+Requires a DGX Spark (CUDA 13, `sm_121`), Python 3.12, and about 500 GB of NVMe space for the official weights (476 GB).
 
 ```bash
 git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
-python3 -m venv .venv && . .venv/bin/activate && pip install -e .   # 安装 stblarge 命令
-make -C stbl                                                        # 编译引擎 stbl/libstbl.so
-stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自己。"
+python3 -m venv .venv && . .venv/bin/activate && pip install -e .   # installs the stblarge command
+make -C stbl                                                        # builds the engine, stbl/libstbl.so
+stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "Introduce yourself in one sentence."
 ```
 
-- 模型参数可以是 Hugging Face 仓库名（第一次用时自动下载）或本地目录；直接读官方 safetensors，不转换格式。
-- 两种模式，输出相同：`--mode turbo`（整机只跑 STBLarge，最快）；`--mode agent`（留 15 GiB 内存给其他服务，`serve` 默认）。专家缓存按空闲内存自动定大小。
+- The model argument can be a Hugging Face repo name (downloaded automatically on first use) or a local directory; the official safetensors are read directly, with no format conversion.
+- Two modes with the same output: `--mode turbo` (STBLarge has the whole machine, fastest); `--mode agent` (leaves 15 GiB of memory for other services, the default for `serve`). The expert cache sizes itself from free memory.
 
-## 服务
+## Server
 
 ```bash
-stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1017   # 默认 127.0.0.1:8008，ctx 65536
+stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1017   # defaults to 127.0.0.1:8008, ctx 65536
 ```
 
-- OpenAI 兼容：`/v1/chat/completions`（`stream`、`tools`）、`/v1/completions`；Anthropic 兼容：`/v1/messages`（`stream`、`tools`、`thinking`）。另有 `/health`、`/v1/models`、`/metrics`、`/tokenize`、`/detokenize`。
-- 多轮会话（`conversation_id`）只预填新增部分；系统提示 + 工具表的前缀只算一次；重启后读回专家缓存清单。
-- `--host`、`--port`、`--ctx`、`--api-key` 用法同 vLLM / llama-server。只做贪心解码（`temperature`、`top_p` 收下但不起作用），一次处理一个请求。
+- OpenAI-compatible: `/v1/chat/completions` (`stream`, `tools`), `/v1/completions`; Anthropic-compatible: `/v1/messages` (`stream`, `tools`, `thinking`). Also `/health`, `/v1/models`, `/metrics`, `/tokenize`, `/detokenize`.
+- Multi-turn sessions (`conversation_id`) only prefill what is new; the system prompt + tool list prefix is computed once; the expert cache manifest is read back after a restart.
+- `--host`, `--port`, `--ctx` and `--api-key` work as in vLLM / llama-server. Greedy decoding only (`temperature` and `top_p` are accepted but have no effect), one request at a time.
