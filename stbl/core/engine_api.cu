@@ -72,7 +72,7 @@ void stbl_reset(stbl_model *m) {
     m->ev_long_from = 0;
     m->ds->history.clear();
     m->batch_n = 0;
-    m->ds_pos = 0;
+    m->ds->ds_pos = 0;
     m->round_open = false;
     m->ext_next = false, m->ext_nv = 0;
 }
@@ -121,7 +121,7 @@ int stbl_top1(const stbl_model *m, float *out) {
     return m->top1_n;
 }
 
-int stbl_draft_lazy(const stbl_model *m) { return m->dspark && m->draft_lazy; }
+int stbl_draft_lazy(const stbl_model *m) { return m->ds->dspark && m->draft_lazy; }
 
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {
@@ -206,8 +206,8 @@ void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
 }
 
 void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
-    *hits = m->ds_hits;
-    *misses = m->ds_misses;
+    *hits = m->ds->ds_hits;
+    *misses = m->ds->ds_misses;
 }
 
 // generic: mixed
@@ -226,13 +226,13 @@ void stbl_close(stbl_model *m) {
                 "full-head forwards %llu; mismatches %llu\n", m->head6 ? " (mx6)" : "", v.size(), q(0.5), q(0.9), q(0.99), v.back(), h.c_str(), kScreenCap,
                 over, (unsigned long long)m->hs_fallback, (unsigned long long)m->hs_bad);
     }
-    if (m && !m->dss_counts.empty()) {  // STBL_DS_SCREEN
-        std::vector<int> v = m->dss_counts;
+    if (m && !m->ds->dss_counts.empty()) {  // STBL_DS_SCREEN
+        std::vector<int> v = m->ds->dss_counts;
         std::sort(v.begin(), v.end());
         auto q = [&](double f) { return v[std::min(v.size() - 1, (size_t)(f * v.size()))]; };
         fprintf(stderr, "stbl: draft screen: %zu drafts, candidates median %d p90 %d p99 %d max %d; full-head fallbacks %llu; "
-                "mismatches %llu%s\n", v.size(), q(0.5), q(0.9), q(0.99), v.back(), (unsigned long long)m->dss_full,
-                (unsigned long long)m->dss_bad, m->ds_chk ? "" : " (unchecked)");
+                "mismatches %llu%s\n", v.size(), q(0.5), q(0.9), q(0.99), v.back(), (unsigned long long)m->ds->dss_full,
+                (unsigned long long)m->ds->dss_bad, m->ds->ds_chk ? "" : " (unchecked)");
     }
     if (m && m->dump) fclose(m->dump);
     if (m && m->dump_routes) fclose(m->dump_routes);
@@ -247,13 +247,13 @@ void stbl_close(stbl_model *m) {
         fprintf(stderr, "stbl: conf auto: draft blocks %.2f ms, first draft (output head + markov) %.2f ms, later markov step "
                 "%.2f ms; rate %.2f tok/s over the last rounds; verify fit %.1f + %.1f ms x positions\n", m->dc_b * 1e3, m->dc_hm * 1e3,
                 m->dc_m * 1e3, m->rt_tok / m->rt_sec, m->fit_a * 1e3, m->fit_s * 1e3);
-    if (m && m->ds_nowait) {  // STBL_DS_NOWAIT
+    if (m && m->ds->ds_nowait) {  // STBL_DS_NOWAIT
         auto f = [&](int k) {
-            return std::to_string(m->ds_nw[0][k]) + "/" + std::to_string(m->ds_nw[1][k]) + "/" + std::to_string(m->ds_nw[2][k]);
+            return std::to_string(m->ds->ds_nw[0][k]) + "/" + std::to_string(m->ds->ds_nw[1][k]) + "/" + std::to_string(m->ds->ds_nw[2][k]);
         };
         fprintf(stderr, "stbl: draft no-wait (mask %d, K %d): %llu drafts; per block 1/2/3: left out %s, over K waited %s, background "
-                "reads %s, misses read at once %s, waited in flight %s\n", m->ds_nowait, m->ds_nowait_k,
-                (unsigned long long)m->ds_nw_drafts, f(0).c_str(), f(1).c_str(), f(2).c_str(), f(3).c_str(), f(4).c_str());
+                "reads %s, misses read at once %s, waited in flight %s\n", m->ds->ds_nowait, m->ds->ds_nowait_k,
+                (unsigned long long)m->ds->ds_nw_drafts, f(0).c_str(), f(1).c_str(), f(2).c_str(), f(3).c_str(), f(4).c_str());
     }
     if (m && m->spec_pf && m->spec_wait > 0) fprintf(stderr, "stbl: spec wait threshold %.2f ms\n", m->spec_wait);
     if (m && m->spec_pf)

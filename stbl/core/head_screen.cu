@@ -9,8 +9,8 @@ void head_screen_init(stbl_model *m) {
     m->hs_c = dalloc(c.vocab);
     if (head6_make(m, 1)) {
         stbl_head_bound_mx6(m->hs_c, m->head, m->head6, c.vocab, c.dim, m->st);
-    } else if (m->ds_head8) {
-        m->head8 = m->ds_head8, m->head8_s = m->ds_head8_s;
+    } else if (m->ds->ds_head8) {
+        m->head8 = m->ds->ds_head8, m->head8_s = m->ds->ds_head8_s;
     } else {
         CK(cudaMalloc(&m->head8, (size_t)c.vocab * c.dim));
         CK(cudaMalloc(&m->head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));

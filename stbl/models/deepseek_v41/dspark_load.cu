@@ -4,13 +4,13 @@
 void load_dspark(stbl_model *m, uint64_t slot) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
-    m->D.resize(3);
+    m->ds->D.resize(3);
     m->ds->draft_ds.resize(3);
-    for (int s = 0; s < 3; s++) m->D[s].ds = &m->ds->draft_ds[s];
+    for (int s = 0; s < 3; s++) m->ds->D[s].ds = &m->ds->draft_ds[s];
     const char *res = getenv("STBL_DRAFT_RESIDENT");  // 1: the routed experts resident; else read into the expert cache
-    if (res && res[0] && atoi(res)) CK(cudaMalloc(&m->ds_exp, (size_t)3 * kDsExperts * slot));
+    if (res && res[0] && atoi(res)) CK(cudaMalloc(&m->ds->ds_exp, (size_t)3 * kDsExperts * slot));
     for (int s = 0; s < 3; s++) {
-        Layer &l = m->D[s];
+        Layer &l = m->ds->D[s];
         const std::string b = "mtp." + std::to_string(s) + ".";
         const char *site[2] = {"attn", "ffn"};
         for (int k = 0; k < 2; k++) {
@@ -37,7 +37,7 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         for (int p = 0; p < 3; p++)
             if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
         l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
-        if (!m->ds_exp) continue;
+        if (!m->ds->ds_exp) continue;
         uint8_t *raw;  // one part's codes and scales, repacked into the slot
         CK(cudaMalloc(&raw, l.exp_bytes[0] / 17 * 16 + l.exp_bytes[0] / 17));
         uint64_t at = 0;
@@ -46,14 +46,14 @@ void load_dspark(stbl_model *m, uint64_t slot) {
             for (int x = 0; x < kDsExperts; x++) {
                 const Layer::ExpSrc &src = l.exp_src[p][x];
                 if (m->mx_split) {  // as read
-                    uint8_t *dst = m->ds_exp + ((size_t)s * kDsExperts + x) * slot + at;
+                    uint8_t *dst = m->ds->ds_exp + ((size_t)s * kDsExperts + x) * slot + at;
                     CK(cudaMemcpy(dst, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
                     CK(cudaMemcpy(dst + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
                     continue;
                 }
                 CK(cudaMemcpy(raw, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(raw + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
-                if (stbl_mxfp4_pack(m->ds_exp + ((size_t)s * kDsExperts + x) * slot + at, raw, raw + blocks * 16, blocks, 0) != 0)
+                if (stbl_mxfp4_pack(m->ds->ds_exp + ((size_t)s * kDsExperts + x) * slot + at, raw, raw + blocks * 16, blocks, 0) != 0)
                     throw std::runtime_error("draft expert repacking failed");
             }
             at += l.exp_bytes[p];
@@ -61,28 +61,28 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         CK(cudaDeviceSynchronize());
         CK(cudaFree(raw));
     }
-    m->ds_proj = load_linear(f, "mtp.0.main_proj");
-    m->ds_main_norm = upload_f32(f, "mtp.0.main_norm.weight");
-    m->ds_norm = upload_f32(f, "mtp.2.norm.weight");
-    m->ds_mk_embd = upload(f, need(f, "mtp.2.markov_head.embed.weight"));
-    m->ds_mk_head = upload(f, need(f, "mtp.2.markov_head.head.weight"));
-    m->ds_conf = host_f32(f, "mtp.2.confidence_head.proj.weight");
-    if (m->ds_conf.size() != (size_t)c.dim + 256) throw std::runtime_error("unexpected draft confidence head");
-    m->mh = dalloc((size_t)kMaxPos * 3 * c.dim);
-    m->ds_mx = dalloc((size_t)kMaxPos * c.dim);
-    m->ds_emb = dalloc(256);
-    m->ds_bias = dalloc(c.vocab);
-    m->ds_embs = dalloc((size_t)kMaxPos * 256), m->ds_pv = dalloc(256), m->ds_pv2 = dalloc(256);
-    m->ds_top2 = dalloc(2 * kMaxPos);
-    CK(cudaMalloc(&m->ds_ids, kMaxPos * sizeof(int)));
-    CK(cudaMalloc(&m->ds_pi, 256 * sizeof(int)));
+    m->ds->ds_proj = load_linear(f, "mtp.0.main_proj");
+    m->ds->ds_main_norm = upload_f32(f, "mtp.0.main_norm.weight");
+    m->ds->ds_norm = upload_f32(f, "mtp.2.norm.weight");
+    m->ds->ds_mk_embd = upload(f, need(f, "mtp.2.markov_head.embed.weight"));
+    m->ds->ds_mk_head = upload(f, need(f, "mtp.2.markov_head.head.weight"));
+    m->ds->ds_conf = host_f32(f, "mtp.2.confidence_head.proj.weight");
+    if (m->ds->ds_conf.size() != (size_t)c.dim + 256) throw std::runtime_error("unexpected draft confidence head");
+    m->ds->mh = dalloc((size_t)kMaxPos * 3 * c.dim);
+    m->ds->ds_mx = dalloc((size_t)kMaxPos * c.dim);
+    m->ds->ds_emb = dalloc(256);
+    m->ds->ds_bias = dalloc(c.vocab);
+    m->ds->ds_embs = dalloc((size_t)kMaxPos * 256), m->ds->ds_pv = dalloc(256), m->ds->ds_pv2 = dalloc(256);
+    m->ds->ds_top2 = dalloc(2 * kMaxPos);
+    CK(cudaMalloc(&m->ds->ds_ids, kMaxPos * sizeof(int)));
+    CK(cudaMalloc(&m->ds->ds_pi, 256 * sizeof(int)));
     if (const char *h8 = getenv("STBL_DS_HEAD8"); !h8 || !h8[0] || atoi(h8)) {  // the draft's output head in FP8 (=0: BF16)
         if (head6_make(m, 2)) {  // STBL_HEAD_MX6=2: MXFP6 instead
-            m->ds_head6 = m->head6;
+            m->ds->ds_head6 = m->head6;
         } else {
-            CK(cudaMalloc(&m->ds_head8, (size_t)c.vocab * c.dim));
-            CK(cudaMalloc(&m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
-            stbl_quant_fp8_tiles(m->ds_head8, m->ds_head8_s, m->head, c.vocab, c.dim, m->st);
+            CK(cudaMalloc(&m->ds->ds_head8, (size_t)c.vocab * c.dim));
+            CK(cudaMalloc(&m->ds->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
+            stbl_quant_fp8_tiles(m->ds->ds_head8, m->ds->ds_head8_s, m->head, c.vocab, c.dim, m->st);
         }
         CK(cudaStreamSynchronize(m->st));
         // STBL_DS_SCREEN=1: the drafts' head scored by an MXFP4 copy of the FP8 copy, exact (FP8) on the rows within
@@ -90,21 +90,21 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         // FP8 head picks otherwise
         const char *dse = getenv("STBL_DS_SCREEN");
         if (const int ds = dse && dse[0] ? atoi(dse) : 1; ds) {
-            if (const char *sc = getenv("STBL_DS_SCREEN_C"); sc && sc[0]) m->ds_screen_c = (float)atof(sc);
-            CK(cudaMalloc(&m->ds_q4, (size_t)c.vocab * c.dim / 2));
-            CK(cudaMalloc(&m->ds_q4_s, (size_t)c.vocab * (c.dim / 32)));
-            m->ds_cb = dalloc(c.vocab), m->ds_xnorm = dalloc(kMaxPos);
-            CK(cudaMalloc(&m->ds_scr, stbl_ds_screen_scratch(kScreenCap)));
-            CK(cudaMalloc(&m->ds_cnt, kMaxPos * sizeof(int)));
-            const void *hq = m->ds_head6 ? (const void *)m->ds_head6 : m->ds_head8, *hs = m->ds_head6 ? nullptr : m->ds_head8_s;
-            stbl_quant_mx4(m->ds_q4, m->ds_q4_s, hq, hs, c.vocab, c.dim, m->st);
-            stbl_ds_bound(m->ds_cb, hq, hs, m->ds_q4, m->ds_q4_s, c.vocab, c.dim, m->st);
+            if (const char *sc = getenv("STBL_DS_SCREEN_C"); sc && sc[0]) m->ds->ds_screen_c = (float)atof(sc);
+            CK(cudaMalloc(&m->ds->ds_q4, (size_t)c.vocab * c.dim / 2));
+            CK(cudaMalloc(&m->ds->ds_q4_s, (size_t)c.vocab * (c.dim / 32)));
+            m->ds->ds_cb = dalloc(c.vocab), m->ds->ds_xnorm = dalloc(kMaxPos);
+            CK(cudaMalloc(&m->ds->ds_scr, stbl_ds_screen_scratch(kScreenCap)));
+            CK(cudaMalloc(&m->ds->ds_cnt, kMaxPos * sizeof(int)));
+            const void *hq = m->ds->ds_head6 ? (const void *)m->ds->ds_head6 : m->ds->ds_head8, *hs = m->ds->ds_head6 ? nullptr : m->ds->ds_head8_s;
+            stbl_quant_mx4(m->ds->ds_q4, m->ds->ds_q4_s, hq, hs, c.vocab, c.dim, m->st);
+            stbl_ds_bound(m->ds->ds_cb, hq, hs, m->ds->ds_q4, m->ds->ds_q4_s, c.vocab, c.dim, m->st);
             if (ds == 2) {
-                m->ds_chk = dalloc((size_t)kMaxPos * c.vocab);
-                CK(cudaMalloc(&m->ds_chk_id, 4 * sizeof(int)));
+                m->ds->ds_chk = dalloc((size_t)kMaxPos * c.vocab);
+                CK(cudaMalloc(&m->ds->ds_chk_id, 4 * sizeof(int)));
             }
             CK(cudaStreamSynchronize(m->st));
         }
     }
-    m->dspark = true;
+    m->ds->dspark = true;
 }

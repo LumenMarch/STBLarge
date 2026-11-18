@@ -29,8 +29,8 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
             return no("O_DIRECT alignment unknown or memory alignment above 4");
         A = std::max<uint64_t>(A, sx.stx_dio_offset_align);
     }
-    for (int li = 0; li < m->c.layers + (int)m->D.size(); li++) {
-        const Layer &l = li < m->c.layers ? m->L[li] : m->D[li - m->c.layers];
+    for (int li = 0; li < m->c.layers + (int)m->ds->D.size(); li++) {
+        const Layer &l = li < m->c.layers ? m->L[li] : m->ds->D[li - m->c.layers];
         for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
             const uint64_t blocks = l.exp_bytes[p] / 17;
             for (const Layer::ExpSrc &x : l.exp_src[p])

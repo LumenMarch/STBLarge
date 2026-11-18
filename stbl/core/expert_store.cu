@@ -63,7 +63,7 @@ int take_slot(stbl_model *m) {
 // STBL_NURSERY (ns): dst is ns->base, the scales go to ns->scale.
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece,
                    const NurSlot *ns = nullptr) {
-    const Layer &l = layer < m->c.layers ? m->L[layer] : m->D[layer - m->c.layers];  // the draft blocks follow the layers
+    const Layer &l = layer < m->c.layers ? m->L[layer] : m->ds->D[layer - m->c.layers];  // the draft blocks follow the layers
     const size_t first = ps.size();
     for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
         const Layer::ExpSrc &x = l.exp_src[p][e];

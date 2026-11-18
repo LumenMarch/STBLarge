@@ -212,7 +212,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         pool_free.push_back(s);
     };
     std::vector<float> dbg_x;  // STBL_DUMP_MOE: the layer's router inputs
-    const int ds_n = m->dspark ? std::min(n, 128) : 0;  // the last positions whose draft windows the prefill fills
+    const int ds_n = m->ds->dspark ? std::min(n, 128) : 0;  // the last positions whose draft windows the prefill fills
     try {
         for (int il = 0; il < c.layers; il++) {
             Layer &l = m->L[il];
@@ -651,11 +651,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // positions done: the draft windows of the last ds_n positions (ds_flush, eight at a time)
     m->undo.clear(), m->undo_used = 0, m->batch_n = 0;
     if (ds_n) {
-        m->ds_pos = std::max(m->ds_pos, P0 + n - ds_n);
+        m->ds->ds_pos = std::max(m->ds->ds_pos, P0 + n - ds_n);
         for (int a = 0; a < ds_n; a += kMaxPos) {
             const int cnt = std::min(kMaxPos, ds_n - a);
-            CK(cudaMemcpyAsync(m->mh, p.mh + (size_t)a * 3 * c.dim, (size_t)cnt * 3 * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-            m->batch_pos0 = m->ds_pos = P0 + n - ds_n + a;
+            CK(cudaMemcpyAsync(m->ds->mh, p.mh + (size_t)a * 3 * c.dim, (size_t)cnt * 3 * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+            m->batch_pos0 = m->ds->ds_pos = P0 + n - ds_n + a;
             m->pos = m->batch_pos0 + cnt;
             ds_flush(m);
         }

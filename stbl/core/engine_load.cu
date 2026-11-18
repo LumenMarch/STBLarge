@@ -151,7 +151,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
     const char *hs = getenv("STBL_HEAD_SCREEN");
-    m->head_screen = hs && hs[0] ? atoi(hs) : m->ds_head8 || m->ds_head6 ? 1 : 0;
+    m->head_screen = hs && hs[0] ? atoi(hs) : m->ds->ds_head8 || m->ds->ds_head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
     if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
         m->lwp = new PfState();
@@ -430,7 +430,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         throw std::runtime_error("cannot open STBL_COSTLOG");
     // STBL_HEAD_DUMP=<dir>: the draft's FP8 head copy (head8.bin, head8_s.bin) and, per draft round with a rule
     // (draft.bin) and per screened forward (main.bin), the output head's inputs, for sim/head_screen4.py
-    if (const char *hd = getenv("STBL_HEAD_DUMP"); hd && hd[0] && m->ds_head8) {
+    if (const char *hd = getenv("STBL_HEAD_DUMP"); hd && hd[0] && m->ds->ds_head8) {
         const std::string d = hd;
         auto put = [&](const char *name, const void *p, size_t bytes) {
             std::vector<uint8_t> h(bytes);
@@ -439,8 +439,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (!f || fwrite(h.data(), 1, bytes, f) != bytes) throw std::runtime_error("cannot write STBL_HEAD_DUMP");
             fclose(f);
         };
-        put("/head8.bin", m->ds_head8, (size_t)c.vocab * c.dim);
-        put("/head8_s.bin", m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32));
+        put("/head8.bin", m->ds->ds_head8, (size_t)c.vocab * c.dim);
+        put("/head8_s.bin", m->ds->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32));
         m->hd_draft = fopen((d + "/draft.bin").c_str(), "wb"), m->hd_main = fopen((d + "/main.bin").c_str(), "wb");
         if (!m->hd_draft || !m->hd_main) throw std::runtime_error("cannot open STBL_HEAD_DUMP");
     }
@@ -518,8 +518,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *dl = getenv("STBL_DRAFT_LAZY");
     m->draft_lazy = !dl || !dl[0] || atoi(dl);
     if (const char *de = getenv("STBL_DRAFT_EXT"); de && de[0]) m->draft_ext = atoi(de) != 0;
-    if (const char *v = getenv("STBL_DS_NOWAIT"); v && v[0]) m->ds_nowait = atoi(v) & 7;
-    if (const char *v = getenv("STBL_DS_NOWAIT_K"); v && v[0]) m->ds_nowait_k = std::max(0, atoi(v));
+    if (const char *v = getenv("STBL_DS_NOWAIT"); v && v[0]) m->ds->ds_nowait = atoi(v) & 7;
+    if (const char *v = getenv("STBL_DS_NOWAIT_K"); v && v[0]) m->ds->ds_nowait_k = std::max(0, atoi(v));
     if (const char *dx = getenv("STBL_DRAFT_EXT_LOG"); dx && dx[0] && !(m->draft_ext_log = fopen(dx, "wb")))
         throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
     if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft

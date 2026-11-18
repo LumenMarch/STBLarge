@@ -28,7 +28,7 @@ std::vector<StateBlk> state_blocks(stbl_model *m, int64_t pos) {
             b.push_back({l.ds->comp_state_sc, (size_t)c.ds->ratio[il] * c.ds->head_dim});
         }
     }
-    for (Layer &l : m->D) b.push_back({l.ds->win_kv, win});
+    for (Layer &l : m->ds->D) b.push_back({l.ds->win_kv, win});
     return b;
 }
 
@@ -36,7 +36,7 @@ std::vector<StateBlk> state_blocks(stbl_model *m, int64_t pos) {
 void state_header(stbl_model *m, int64_t pos, int64_t *h) {
     const Cfg &c = m->c;
     // the last word: whether the next draft takes the long block (STBL_DRAFT_EXT), as the sequence left it
-    const int64_t v[kStateHdr] = {kStateMagic, 1, pos, c.layers, c.ds->window, c.ds->head_dim, c.ds->idim, (int64_t)m->D.size(),
+    const int64_t v[kStateHdr] = {kStateMagic, 1, pos, c.layers, c.ds->window, c.ds->head_dim, c.ds->idim, (int64_t)m->ds->D.size(),
                                   (int64_t)c.ds->kv_source.size(), c.vocab, c.experts, m->ext_next ? 1 : 0};
     std::copy(v, v + kStateHdr, h);
 }
@@ -90,7 +90,7 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     m->pos = (int)pos;
     m->batch_pos0 = m->pos, m->batch_n = 0;
     m->undo.clear(), m->undo_used = 0;
-    m->ds_pos = m->pos;  // saved flushed
+    m->ds->ds_pos = m->pos;  // saved flushed
     m->top1_n = -1;
     m->round_open = false;  // saved after a rollback: no draft round open
     m->ext_next = h[kStateHdr - 1] & 1, m->ext_nv = 0;
@@ -112,14 +112,14 @@ std::vector<uint64_t> cache_keys(const stbl_model *m) {
 // stops early when no free slot is left.
 int cache_warm(stbl_model *m, const uint64_t *keys, int n) {
     ExpertCache &ec = m->ec;
-    const int layers = m->c.layers + (int)m->D.size();
+    const int layers = m->c.layers + (int)m->ds->D.size();
     std::vector<Piece> ps;
     std::vector<std::pair<uint64_t, int>> got;
     for (int i = 0; i < n; i++) {
         const uint64_t key = keys[i];
         const int il = (int)(key >> 32), e = (int)(uint32_t)key;
         if (il < 0 || il >= layers || e < 0 || e >= (il < m->c.layers ? m->c.experts : kDsExperts)) continue;
-        if (il >= m->c.layers && m->ds_exp) continue;  // STBL_DRAFT_RESIDENT
+        if (il >= m->c.layers && m->ds->ds_exp) continue;  // STBL_DRAFT_RESIDENT
         if (resident(m, key) || m->pf_jobs.count(key)) continue;
         if (std::any_of(got.begin(), got.end(), [&](const auto &g) { return g.first == key; })) continue;
         int s;

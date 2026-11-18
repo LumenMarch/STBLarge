@@ -18,7 +18,7 @@ constexpr double kMgW[3] = {0.736, -0.837, 0.387}, kMgGate = 4.0;
 int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr, int n = kDsBlock,
              int shift = 0) {
     const Cfg &c = m->c;
-    if (!m->dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
+    if (!m->ds->dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
     if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
     if (token < 0 || token >= c.vocab) throw std::runtime_error("token out of range");
     using clk = std::chrono::steady_clock;
@@ -37,25 +37,25 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : toks[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
-    m->ds_nw_on = m->ds_nowait && n == kDsBlock && !m->ds_exp && m->ur;
-    if (m->ds_nw_on) {  // STBL_DS_NOWAIT: which draft experts count as cached is fixed here, before any block runs
-        m->ds_nw_drafts++;
-        m->ds_have.resize(m->D.size() * kDsExperts);
-        for (size_t L = 0; L < m->D.size(); L++)
+    m->ds->ds_nw_on = m->ds->ds_nowait && n == kDsBlock && !m->ds->ds_exp && m->ur;
+    if (m->ds->ds_nw_on) {  // STBL_DS_NOWAIT: which draft experts count as cached is fixed here, before any block runs
+        m->ds->ds_nw_drafts++;
+        m->ds->ds_have.resize(m->ds->D.size() * kDsExperts);
+        for (size_t L = 0; L < m->ds->D.size(); L++)
             for (int e = 0; e < kDsExperts; e++)
-                m->ds_have[L * kDsExperts + e] = resident(m, (uint64_t)(c.layers + L) << 32 | (uint32_t)e);
+                m->ds->ds_have[L * kDsExperts + e] = resident(m, (uint64_t)(c.layers + L) << 32 | (uint32_t)e);
     }
-    for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i, n, i + 1 + shift);
-    m->ds_nw_on = false;
+    for (int L = 0; L < (int)m->ds->D.size(); L++) ds_block(m, L, i, n, i + 1 + shift);
+    m->ds->ds_nw_on = false;
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
+    stbl_rms_norm(m->xn, m->t0, m->ds->ds_norm, n, c.dim, c.eps, m->st);
     auto head = [&] {
-        if (m->ds_head8) {  // STBL_DS_HEAD8: drafts only steer the verification, so an FP8 head reading half the bytes will do
+        if (m->ds->ds_head8) {  // STBL_DS_HEAD8: drafts only steer the verification, so an FP8 head reading half the bytes will do
             stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
-            stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, c.vocab, c.dim, 0, n, m->st);
-        } else if (m->ds_head6) {  // STBL_HEAD_MX6=2
+            stbl_gemv_fp8_n(m->logits, m->ds->ds_head8, m->ds->ds_head8_s, m->xq, c.vocab, c.dim, 0, n, m->st);
+        } else if (m->ds->ds_head6) {  // STBL_HEAD_MX6=2
             stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
-            stbl_gemv_mx6_n(m->logits, m->ds_head6, m->xq, (size_t)c.dim, c.vocab, c.dim, n, m->st);
+            stbl_gemv_mx6_n(m->logits, m->ds->ds_head6, m->xq, (size_t)c.dim, c.vocab, c.dim, n, m->st);
         } else {
             stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
         }
@@ -66,15 +66,15 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
     const int R = 256;
     auto confidence = [&](int k, const float *emb) {  // draft k's: its block output and the markov embedding of the token before
         double s = 0;
-        for (int d = 0; d < c.dim; d++) s += (double)m->ds_conf[d] * xk[(size_t)k * c.dim + d];
-        for (int d = 0; d < R; d++) s += (double)m->ds_conf[c.dim + d] * emb[d];
+        for (int d = 0; d < c.dim; d++) s += (double)m->ds->ds_conf[d] * xk[(size_t)k * c.dim + d];
+        for (int d = 0; d < R; d++) s += (double)m->ds->ds_conf[c.dim + d] * emb[d];
         return (float)s;
     };
     if (rule) {  // drafts_to_verify step by step: its expected time per token falls to one minimum, so stop at the first rise
         m->dc_b = 0.9 * m->dc_b + 0.1 * since(t_start);
         m->round_t0 = t_start, m->round_open = true, m->fit_a = rule->a, m->fit_s = rule->s;
         for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
-        stbl_embed(m->ds_emb, m->ds_mk_embd, token, R, 1, m->st);
+        stbl_embed(m->ds->ds_emb, m->ds->ds_mk_embd, token, R, 1, m->st);
         const bool mg = m->conf_margin;
         const double H = std::max(m->dc_hm - m->dc_m, 0.0), rate = m->rt_tok / m->rt_sec;
         auto score = [&](int nv, double tokens) {  // the rule minimises this over the draft count nv
@@ -86,13 +86,13 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
             const double ext = k < kDsBlock ? 0.0 : kDsExtBias;
             return 1 / (1 + exp(-((mg ? kMgW[0] * cf + kMgW[1] + kMgW[2] * margin : 1.15 * cf - 0.1) + ext)));
         };
-        const int V = m->draft_vocab > 0 && m->ds_head8 ? std::min(m->draft_vocab, c.vocab) : c.vocab;  // rows scored
+        const int V = m->draft_vocab > 0 && m->ds->ds_head8 ? std::min(m->draft_vocab, c.vocab) : c.vocab;  // rows scored
         float hv[256 + 2];  // host: the markov embedding of the newest draft, then its top two values
         int id[kMaxPos];
-        std::copy_n(to_host(m, m->ds_emb, R).data(), R, hv);
+        std::copy_n(to_host(m, m->ds->ds_emb, R).data(), R, hv);
         int steps = 0;  // STBL_HEAD_DUMP: drafts whose argmax ran
         // STBL_DS_SCREEN: logits hold the MXFP4 copy's scores until a position has too many candidates (then the full head)
-        bool exact = !(m->ds_q4 && V == c.vocab);
+        bool exact = !(m->ds->ds_q4 && V == c.vocab);
         auto step = [&](int k) {  // draft k: (with the first, the output head,) markov bias, argmax and the next embedding
             const auto t0 = clk::now();
             steps++;
@@ -100,54 +100,54 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
                 if (exact) head();
                 else {
                     stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
-                    const uint8_t *w4 = m->ds_q4, *s4 = m->ds_q4_s;
+                    const uint8_t *w4 = m->ds->ds_q4, *s4 = m->ds->ds_q4_s;
                     const float *xs[kMaxPos];
                     float *ys[kMaxPos];
                     for (int j = 0; j < n; j++) xs[j] = m->xq + (size_t)j * c.dim, ys[j] = m->logits + (size_t)j * V;
                     const void *wp = w4, *sp = s4;
                     stbl_gemv_mxfp4_cols_split(&wp, &sp, &n, xs, ys, 1, V, c.dim, m->st);
-                    stbl_norm_ru(m->ds_xnorm, m->xq, n, c.dim, m->st);
-                    if (m->ds_chk && m->ds_head6)  // STBL_DS_SCREEN=2: the full head too, to check every screened draft against
-                        stbl_gemv_mx6_n(m->ds_chk, m->ds_head6, m->xq, (size_t)c.dim, V, c.dim, n, m->st);
-                    else if (m->ds_chk)
-                        stbl_gemv_fp8_n(m->ds_chk, m->ds_head8, m->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
+                    stbl_norm_ru(m->ds->ds_xnorm, m->xq, n, c.dim, m->st);
+                    if (m->ds->ds_chk && m->ds->ds_head6)  // STBL_DS_SCREEN=2: the full head too, to check every screened draft against
+                        stbl_gemv_mx6_n(m->ds->ds_chk, m->ds->ds_head6, m->xq, (size_t)c.dim, V, c.dim, n, m->st);
+                    else if (m->ds->ds_chk)
+                        stbl_gemv_fp8_n(m->ds->ds_chk, m->ds->ds_head8, m->ds->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
                 }
             }
             if (k == 0 && V < c.vocab) {  // STBL_DRAFT_VOCAB: logits [n][V]
                 stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
-                stbl_gemv_fp8_n(m->logits, m->ds_head8, m->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
+                stbl_gemv_fp8_n(m->logits, m->ds->ds_head8, m->ds->ds_head8_s, m->xq, V, c.dim, 0, n, m->st);
             }
-            stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
+            stbl_gemv_bf16(m->ds->ds_bias, m->ds->ds_mk_head, m->ds->ds_emb, c.vocab, R, 0, 0, m->st);
             auto pick = [&] {
                 if (exact)
-                    stbl_argmax2_add(m->ds_ids + k, m->ds_top2 + 2 * k, m->logits + (size_t)k * V, m->ds_bias, V, m->ds_pv,
-                                     m->ds_pi, m->ds_pv2, m->st);
+                    stbl_argmax2_add(m->ds->ds_ids + k, m->ds->ds_top2 + 2 * k, m->logits + (size_t)k * V, m->ds->ds_bias, V, m->ds->ds_pv,
+                                     m->ds->ds_pi, m->ds->ds_pv2, m->st);
                 else
-                    stbl_ds_screen(m->ds_ids + k, m->ds_top2 + 2 * k, m->ds_cnt + k, m->logits + (size_t)k * V, m->ds_bias,
-                                   m->ds_cb, m->ds_head6 ? m->ds_head6 : m->ds_head8, m->ds_head6 ? nullptr : m->ds_head8_s,
-                                   m->xq + (size_t)k * c.dim, m->ds_xnorm + k,
-                                   m->ds_screen_c, V, c.dim, kScreenCap, m->ds_scr, m->st);
-                if (k + 1 < n) stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k, R, m->st);
-                CK(cudaMemcpyAsync(hv, m->ds_emb, R * 4, cudaMemcpyDeviceToHost, m->st));
-                CK(cudaMemcpyAsync(hv + R, m->ds_top2 + 2 * k, 2 * 4, cudaMemcpyDeviceToHost, m->st));
-                CK(cudaMemcpyAsync(id + k, m->ds_ids + k, 4, cudaMemcpyDeviceToHost, m->st));
+                    stbl_ds_screen(m->ds->ds_ids + k, m->ds->ds_top2 + 2 * k, m->ds->ds_cnt + k, m->logits + (size_t)k * V, m->ds->ds_bias,
+                                   m->ds->ds_cb, m->ds->ds_head6 ? m->ds->ds_head6 : m->ds->ds_head8, m->ds->ds_head6 ? nullptr : m->ds->ds_head8_s,
+                                   m->xq + (size_t)k * c.dim, m->ds->ds_xnorm + k,
+                                   m->ds->ds_screen_c, V, c.dim, kScreenCap, m->ds->ds_scr, m->st);
+                if (k + 1 < n) stbl_embed_dev(m->ds->ds_emb, m->ds->ds_mk_embd, m->ds->ds_ids + k, R, m->st);
+                CK(cudaMemcpyAsync(hv, m->ds->ds_emb, R * 4, cudaMemcpyDeviceToHost, m->st));
+                CK(cudaMemcpyAsync(hv + R, m->ds->ds_top2 + 2 * k, 2 * 4, cudaMemcpyDeviceToHost, m->st));
+                CK(cudaMemcpyAsync(id + k, m->ds->ds_ids + k, 4, cudaMemcpyDeviceToHost, m->st));
             };
             pick();
             int cnt = 0, cid = 0;
             float cv[2];
-            if (!exact) CK(cudaMemcpyAsync(&cnt, m->ds_cnt + k, 4, cudaMemcpyDeviceToHost, m->st));
-            if (!exact && m->ds_chk) {
-                stbl_argmax2_add(m->ds_chk_id, (float *)(m->ds_chk_id + 2), m->ds_chk + (size_t)k * V, m->ds_bias, V, m->ds_pv, m->ds_pi,
-                                 m->ds_pv2, m->st);
-                CK(cudaMemcpyAsync(&cid, m->ds_chk_id, 4, cudaMemcpyDeviceToHost, m->st));
-                CK(cudaMemcpyAsync(cv, m->ds_chk_id + 2, 8, cudaMemcpyDeviceToHost, m->st));
+            if (!exact) CK(cudaMemcpyAsync(&cnt, m->ds->ds_cnt + k, 4, cudaMemcpyDeviceToHost, m->st));
+            if (!exact && m->ds->ds_chk) {
+                stbl_argmax2_add(m->ds->ds_chk_id, (float *)(m->ds->ds_chk_id + 2), m->ds->ds_chk + (size_t)k * V, m->ds->ds_bias, V, m->ds->ds_pv, m->ds->ds_pi,
+                                 m->ds->ds_pv2, m->st);
+                CK(cudaMemcpyAsync(&cid, m->ds->ds_chk_id, 4, cudaMemcpyDeviceToHost, m->st));
+                CK(cudaMemcpyAsync(cv, m->ds->ds_chk_id + 2, 8, cudaMemcpyDeviceToHost, m->st));
             }
             CK(cudaStreamSynchronize(m->st));
             if (!exact) {
-                m->dss_counts.push_back(cnt);
-                if (m->ds_chk && cnt <= kScreenCap && (cid != id[k] || memcmp(cv, hv + R, 8))) m->dss_bad++;
+                m->ds->dss_counts.push_back(cnt);
+                if (m->ds->ds_chk && cnt <= kScreenCap && (cid != id[k] || memcmp(cv, hv + R, 8))) m->ds->dss_bad++;
                 if (cnt > kScreenCap) {  // too many candidates: the full head from here on
-                    m->dss_full++;
+                    m->ds->dss_full++;
                     exact = true;
                     head();
                     pick();  // the bias is still that of draft k; the next embedding comes from the new id
@@ -219,13 +219,13 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         std::fill(m->cost_act, m->cost_act + kMaxPos, 0);
     }
     for (int k = 0; k < n; k++) {  // on the device: the markov bias of the previous token, then argmax
-        if (k == 0) stbl_embed(m->ds_emb, m->ds_mk_embd, token, R, 1, m->st);
-        else stbl_embed_dev(m->ds_emb, m->ds_mk_embd, m->ds_ids + k - 1, R, m->st);
-        CK(cudaMemcpyAsync(m->ds_embs + (size_t)k * R, m->ds_emb, R * 4, cudaMemcpyDeviceToDevice, m->st));
-        stbl_gemv_bf16(m->ds_bias, m->ds_mk_head, m->ds_emb, c.vocab, R, 0, 0, m->st);
-        stbl_argmax_add(m->ds_ids + k, m->logits + (size_t)k * c.vocab, m->ds_bias, c.vocab, m->ds_pv, m->ds_pi, m->st);
+        if (k == 0) stbl_embed(m->ds->ds_emb, m->ds->ds_mk_embd, token, R, 1, m->st);
+        else stbl_embed_dev(m->ds->ds_emb, m->ds->ds_mk_embd, m->ds->ds_ids + k - 1, R, m->st);
+        CK(cudaMemcpyAsync(m->ds->ds_embs + (size_t)k * R, m->ds->ds_emb, R * 4, cudaMemcpyDeviceToDevice, m->st));
+        stbl_gemv_bf16(m->ds->ds_bias, m->ds->ds_mk_head, m->ds->ds_emb, c.vocab, R, 0, 0, m->st);
+        stbl_argmax_add(m->ds->ds_ids + k, m->logits + (size_t)k * c.vocab, m->ds->ds_bias, c.vocab, m->ds->ds_pv, m->ds->ds_pi, m->st);
         if (m->draft_alt) {  // the runner-up of row k + bias, on the host
-            const std::vector<float> row = to_host(m, m->logits + (size_t)k * c.vocab, c.vocab), b = to_host(m, m->ds_bias, c.vocab);
+            const std::vector<float> row = to_host(m, m->logits + (size_t)k * c.vocab, c.vocab), b = to_host(m, m->ds->ds_bias, c.vocab);
             int b1 = 0, b2 = -1;
             for (int v = 1; v < c.vocab; v++) {
                 const float x = row[v] + b[v];
@@ -235,7 +235,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
             m->alt[k] = b2;
         }
         if (m->draft_topk) {  // STBL_DRAFT_TOPK: the top candidates of row k with and without the bias, on the host
-            const std::vector<float> row = to_host(m, m->logits + (size_t)k * c.vocab, c.vocab), b = to_host(m, m->ds_bias, c.vocab);
+            const std::vector<float> row = to_host(m, m->logits + (size_t)k * c.vocab, c.vocab), b = to_host(m, m->ds->ds_bias, c.vocab);
             std::vector<float> rb(c.vocab);
             for (int v = 0; v < c.vocab; v++) rb[v] = row[v] + b[v];
             if (k == 0) {
@@ -256,8 +256,8 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         }
     }
     std::vector<int> id(n);
-    CK(cudaMemcpyAsync(id.data(), m->ds_ids, n * sizeof(int), cudaMemcpyDeviceToHost, m->st));
-    const std::vector<float> emb = to_host(m, m->ds_embs, n * R);  // completes the copy above too
+    CK(cudaMemcpyAsync(id.data(), m->ds->ds_ids, n * sizeof(int), cudaMemcpyDeviceToHost, m->st));
+    const std::vector<float> emb = to_host(m, m->ds->ds_embs, n * R);  // completes the copy above too
     for (int k = 0; k < n; k++) ids[k] = id[k], conf[k] = confidence(k, emb.data() + (size_t)k * R);
     trace_ev(m, 'e', 0, 0);
     return n;

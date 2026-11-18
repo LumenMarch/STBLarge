@@ -17,22 +17,22 @@ constexpr int kDsTargets[3] = {37, 38, 39};
 
 // Writes the draft windows for positions ds_pos .. pos - 1, which belong to the last forward.
 void ds_flush(stbl_model *m) {
-    if (!m->dspark || m->ds_pos >= m->pos) return;
+    if (!m->ds->dspark || m->ds->ds_pos >= m->pos) return;
     const Cfg &c = m->c;
-    const int j0 = m->ds_pos - m->batch_pos0, cnt = m->pos - m->ds_pos;
+    const int j0 = m->ds->ds_pos - m->batch_pos0, cnt = m->pos - m->ds->ds_pos;
     if (j0 < 0) throw std::runtime_error("draft window has a gap");
-    gemv_n(m, m->ds_proj, m->t0, m->mh + (size_t)j0 * 3 * c.dim, cnt, true);
-    stbl_rms_norm(m->ds_mx, m->t0, m->ds_main_norm, cnt, c.dim, c.eps, m->st);
-    for (Layer &l : m->D) {
-        gemv_n(m, l.ds->wkv, m->t0, m->ds_mx, cnt, true);
+    gemv_n(m, m->ds->ds_proj, m->t0, m->ds->mh + (size_t)j0 * 3 * c.dim, cnt, true);
+    stbl_rms_norm(m->ds->ds_mx, m->t0, m->ds->ds_main_norm, cnt, c.dim, c.eps, m->st);
+    for (Layer &l : m->ds->D) {
+        gemv_n(m, l.ds->wkv, m->t0, m->ds->ds_mx, cnt, true);
         stbl_rms_norm(m->kvs, m->t0, l.ds->kv_norm, cnt, c.ds->head_dim, c.eps, m->st);
-        stbl_rope_n(m->kvs, c.ds->head_dim, m->rope_plain + (size_t)m->ds_pos * c.ds->rope, cnt, 1, c.ds->head_dim, c.ds->rope, 0, m->st);
+        stbl_rope_n(m->kvs, c.ds->head_dim, m->rope_plain + (size_t)m->ds->ds_pos * c.ds->rope, cnt, 1, c.ds->head_dim, c.ds->rope, 0, m->st);
         stbl_act_quant_fp8(m->kvs, cnt * c.ds->head_dim, m->st);
         for (int j = 0; j < cnt; j++)
-            CK(cudaMemcpyAsync(l.ds->win_kv + (size_t)((m->ds_pos + j) % c.ds->window) * c.ds->head_dim, m->kvs + (size_t)j * c.ds->head_dim,
+            CK(cudaMemcpyAsync(l.ds->win_kv + (size_t)((m->ds->ds_pos + j) % c.ds->window) * c.ds->head_dim, m->kvs + (size_t)j * c.ds->head_dim,
                                (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
     }
-    m->ds_pos = m->pos;
+    m->ds->ds_pos = m->pos;
 }
 
 // Draft attention for the n-position block at positions r0 .. r0 + n - 1 (r0 = i + 1, or later for a relay): each
@@ -66,7 +66,7 @@ void ds_attention(stbl_model *m, Layer &l, int i, int n, int r0, const float *x,
 // Draft MoE: 128 experts, top 3, plus the shared expert.
 void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     const Cfg &c = m->c;
-    Layer &l = m->D[L];
+    Layer &l = m->ds->D[L];
     const int E = kDsExperts, K = kDsTopk;
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
@@ -90,15 +90,15 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     std::vector<const uint8_t *> ew(us.size());
     std::vector<char> zero(us.size(), 0);  // STBL_DS_NOWAIT: left out
     int nz = 0;
-    if (m->ds_exp) {
-        for (size_t u = 0; u < us.size(); u++) ew[u] = m->ds_exp + ((size_t)L * E + us[u]) * m->ec.slot_bytes;
+    if (m->ds->ds_exp) {
+        for (size_t u = 0; u < us.size(); u++) ew[u] = m->ds->ds_exp + ((size_t)L * E + us[u]) * m->ec.slot_bytes;
     } else {
         const int il = c.layers + L;
         m->ds_tick++;  // STBL_DIRECT_SLOT: to_host synced the stream
         const uint64_t h0 = m->ec.hits, m0 = m->ec.misses;
-        if (m->ds_nw_on && L < 3 && (m->ds_nowait >> L & 1)) {  // by the draft's snapshot only
-            for (size_t u = 0; u < us.size(); u++) nz += zero[u] = !m->ds_have[(size_t)L * E + us[u]];
-            if (m->ds_nowait_k > 0 && nz > m->ds_nowait_k) m->ds_nw[L][1] += nz, nz = 0, std::fill(zero.begin(), zero.end(), 0);
+        if (m->ds->ds_nw_on && L < 3 && (m->ds->ds_nowait >> L & 1)) {  // by the draft's snapshot only
+            for (size_t u = 0; u < us.size(); u++) nz += zero[u] = !m->ds->ds_have[(size_t)L * E + us[u]];
+            if (m->ds->ds_nowait_k > 0 && nz > m->ds->ds_nowait_k) m->ds->ds_nw[L][1] += nz, nz = 0, std::fill(zero.begin(), zero.end(), 0);
         }
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
@@ -113,12 +113,12 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         read_pieces(m, ps);
         for (auto &jb : pending) {
             if (!jb) continue;
-            if (L < 3) m->ds_nw[L][4]++;
+            if (L < 3) m->ds->ds_nw[L][4]++;
             while (jb->state.load() == 1) std::this_thread::yield();
             if (jb->state.load() == 4) read_pieces(m, jb->ps);
         }
-        if (L < 3) m->ds_nw[L][3] += m->ec.misses - m0;
-        m->ds_hits += m->ec.hits - h0, m->ds_misses += m->ec.misses - m0;  // apart from the main model's counts
+        if (L < 3) m->ds->ds_nw[L][3] += m->ec.misses - m0;
+        m->ds->ds_hits += m->ec.hits - h0, m->ds->ds_misses += m->ec.misses - m0;  // apart from the main model's counts
         m->ec.hits = h0, m->ec.misses = m0;
         if (nz > 0) {  // STBL_DS_NOWAIT: the left-out experts are read in the background class, as a prefetch job (slots the
                        // kernels of this call read are skipped by take_slot)
@@ -134,9 +134,9 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
                 m->ec.where[key] = {jb->slot, m->ec.lru.begin()};
                 m->pf_jobs[key] = jb;
                 for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_bg.emplace_back(jb, pc);
-                m->ds_nw[L][2]++;
+                m->ds->ds_nw[L][2]++;
             }
-            m->ds_nw[L][0] += nz;
+            m->ds->ds_nw[L][0] += nz;
             m->ur->cv.notify_all();
         }
     }
@@ -185,7 +185,7 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
 
 void ds_block(stbl_model *m, int L, int i, int n, int r0) {
     const Cfg &c = m->c;
-    Layer &l = m->D[L];
+    Layer &l = m->ds->D[L];
     stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
                     c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
