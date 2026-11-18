@@ -431,6 +431,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
         if (pa_ahead > 3)  // STBL_PA_CAL fit 3: the white pieces in flight above 3, shared out over the guesses
             for (auto [bk, a] : pa_ahead_bk) m->pa_dec[bk][3] += a * (pa_ahead - 3.0) / pa_ahead;
+        // generic: experimental (STBL_PF_REFINE, with STBL_PREFETCH2)
         // STBL_PF_REFINE: the next layer's prefetches issued a layer earlier (STBL_PREFETCH2) that its guess made now
         // leaves out are dropped like a routed layer's unrouted ones
         std::vector<int> keep;
@@ -747,7 +748,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             const int cap1 = thresh1 || n > 1 && m->pf_verify <= 0 ? (int)m->pred.size()
                              : n == 1 ? m->prefetch : m->pf_verify;
             issue(il + 1, m->pred, cap1);
-            if (ahead2 && m->prefetch2 > 0) {
+            if (ahead2 && m->prefetch2 > 0) {  // generic: experimental (STBL_PREFETCH2)
                 const bool thresh2 = learned2 && m->pf_thresh > 0;
                 const std::vector<int> o3 =
                     learned2 && m->pf_thresh > 0 ? likely(m, il + 2, s3, n, E, K, m->pf_thresh)
