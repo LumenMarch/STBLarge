@@ -487,11 +487,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::atomic<bool> ok{true};
             const int H0 = (int)m->history.size() - n;
             auto work = [&] {
-                // STBL_ENG_DIRECT: a row (r 0) or its scales (r 1) are read as the dio_align-aligned blocks around them
+                // STBL_ENG_DIRECT & 1: a row (r 0) or its scales (r 1) are read as the dio_align-aligned blocks around them
                 // (no page cache: a pass's reads land on pages of their own, which filled the headroom and pushed this
                 // process into swap); a failed direct read is read again through the page cache
                 const uint64_t A = m->dio_align;
-                uint8_t *bounce = m->eng_direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
+                uint8_t *bounce = (m->eng_direct & 1) ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
                 auto rd = [&](const Layer &l, int r, uint8_t *dst, uint64_t off, uint64_t len) {
                     if (bounce && l.eng_dfd[r] >= 0) {
                         const uint64_t a0 = off / A * A, a1 = (off + len + A - 1) / A * A;

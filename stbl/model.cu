@@ -409,6 +409,16 @@ struct stbl_model {
     std::vector<int> eng_left;      // per engram layer: reads not yet reaped
     unsigned eng_inflight = 0;
     bool eng_bad = false;
+    // STBL_ENG_DIRECT & 2: per ring read, the 2 * dio_align bytes its O_DIRECT read lands in, and where its bytes go
+    struct EngCopy {
+        uint8_t *dst;
+        const uint8_t *src;
+        uint32_t len, need;  // need: the bytes the read must return to cover them
+        int fd;              // the buffered descriptor, for reading them again
+        uint64_t off;
+    };
+    uint8_t *eng_dio = nullptr;
+    std::vector<EngCopy> eng_cp;
     // rope tables [ctx][rope/2][cos, sin]
     float *rope_plain = nullptr, *rope_comp = nullptr;
     // activations
@@ -717,10 +727,12 @@ struct stbl_model {
     // alignment <= 4, every expert's codes and scales at the slot's phase mod 4, MX split layout, no nursery); else off.
     bool dslot = false;
     uint64_t dio_align = 512;
-    // STBL_ENG_DIRECT (default 1; 0: off): the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through
+    // STBL_ENG_DIRECT (default 3; 0: off), bit 1: the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through
     // the shards' O_DIRECT descriptors instead of the page cache (a 16k-position pass reads about 0.8 M of each, nearly all
-    // on pages of their own: some GiB of page cache in a few seconds, which the kernel reclaims partly from this process)
-    int eng_direct = 1;
+    // on pages of their own: some GiB of page cache in a few seconds, which the kernel reclaims partly from this process);
+    // bit 2: the forwards' Engram ring reads (STBL_ENGRAM_URING) likewise (through the page cache they piled up about
+    // 0.2 - 0.3 MiB per generated token, some GiB over a long generation, until reclaim swapped this process out)
+    int eng_direct = 3;
     uint8_t *pf_dev = nullptr;
     uint64_t pf_dev_bytes = 0;
     uint64_t nur_slot_bytes = 0;
@@ -3188,7 +3200,11 @@ void eng_reap(stbl_model *m, int li) {
         unsigned head = *u.cq_head;
         while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
             const io_uring_cqe &c = u.cqes[head & *u.cq_mask];  // user_data: length << 32 | engram layer
-            if (c.res != (int)(c.user_data >> 32)) m->eng_bad = true;
+            if (c.user_data >> 63) {  // STBL_ENG_DIRECT & 2: 1 << 63 | eng_cp index << 32 | engram layer
+                const stbl_model::EngCopy &x = m->eng_cp[(c.user_data >> 32) & 0x7fffffff];
+                if (c.res >= (int)x.need) memcpy(x.dst, x.src, x.len);
+                else if (pread(x.fd, x.dst, x.len, (off_t)x.off) != (ssize_t)x.len) m->eng_bad = true;  // again, buffered
+            } else if (c.res != (int)(c.user_data >> 32)) m->eng_bad = true;
             m->eng_left[(uint32_t)c.user_data]--, m->eng_inflight--, head++;
         }
         __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
@@ -3224,8 +3240,10 @@ void read_engram(stbl_model *m, int n) {
         Uring &u = *m->eur;
         eng_reap(m, -1);  // the last forward's reads (its engram layers have reaped them unless it failed)
         unsigned tail = *u.sq_tail;
-        for (const Row &w : todo)
+        const uint64_t A = m->dio_align;
+        for (size_t i = 0; i < todo.size(); i++)
             for (int r = 0; r < 2; r++) {  // its 256 E4M3 bytes, its 8 E8M0 scales
+                const Row &w = todo[i];
                 io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
                 memset(e, 0, sizeof *e);
                 e->opcode = IORING_OP_READ;
@@ -3234,6 +3252,14 @@ void read_engram(stbl_model *m, int n) {
                 e->addr = (uint64_t)(w.dst + r * 256);
                 e->len = r ? 8 : 256;
                 e->user_data = (uint64_t)e->len << 32 | (uint32_t)w.li;
+                if (m->eng_dio && w.l->eng_dfd[r] >= 0) {  // STBL_ENG_DIRECT & 2: the dio_align-aligned blocks around them
+                    const size_t k = 2 * i + r;
+                    const uint64_t a0 = e->off / A * A, a1 = (e->off + e->len + A - 1) / A * A;
+                    uint8_t *src = m->eng_dio + k * 2 * A;
+                    m->eng_cp[k] = {(uint8_t *)e->addr, src + (e->off - a0), e->len, (uint32_t)(e->off + e->len - a0), e->fd, e->off};
+                    e->fd = w.l->eng_dfd[r], e->off = a0, e->addr = (uint64_t)src, e->len = (uint32_t)(a1 - a0);
+                    e->user_data = 1ull << 63 | (uint64_t)k << 32 | (uint32_t)w.li;
+                }
                 u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
                 tail++, m->eng_left[w.li]++, m->eng_inflight++;
             }
@@ -4697,6 +4723,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->eur = std::make_unique<Uring>();
         ring_setup(*m->eur, (unsigned)(kMaxPos * m->eng_layers.size() * 64 * 2));
         m->eng_left.assign(m->eng_layers.size(), 0);
+        if ((m->eng_direct & 2) && m->direct && m->dio_align >= 256) {  // a row or its scales span at most 2 blocks
+            m->eng_cp.resize(kMaxPos * m->eng_layers.size() * 64 * 2);
+            m->eng_dio = (uint8_t *)aligned_alloc(4096, (m->eng_cp.size() * 2 * m->dio_align + 4095) / 4096 * 4096);
+        }
     }
 
     const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.heads * c.head_dim, NP = kMaxPos;
