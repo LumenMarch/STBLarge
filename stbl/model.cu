@@ -705,10 +705,10 @@ struct stbl_model {
     // alignment <= 4, every expert's codes and scales at the slot's phase mod 4, MX split layout, no nursery); else off.
     bool dslot = false;
     uint64_t dio_align = 512;
-    // STBL_ENG_DIRECT (default 0): the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through
+    // STBL_ENG_DIRECT (default 1; 0: off): the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through
     // the shards' O_DIRECT descriptors instead of the page cache (a 16k-position pass reads about 0.8 M of each, nearly all
     // on pages of their own: some GiB of page cache in a few seconds, which the kernel reclaims partly from this process)
-    int eng_direct = 0;
+    int eng_direct = 1;
     uint8_t *pf_dev = nullptr;
     uint64_t pf_dev_bytes = 0;
     uint64_t nur_slot_bytes = 0;
