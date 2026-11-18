@@ -27,12 +27,7 @@ struct Layer {
     void *gate16 = nullptr;  // the router in BF16 (its checkpoint dtype); gate_w stays null
     std::vector<float> bias_h;  // gate_b on the host
     Linear sh_w1, sh_w2, sh_w3;
-    struct ExpSrc {
-        int shard;
-        uint64_t w, s;  // file offsets of the packed FP4 codes and of their E8M0 scales
-    };
-    std::vector<ExpSrc> exp_src[3];  // per routed expert: gate (w1), up (w3), down (w2)
-    uint64_t exp_bytes[3];           // in the cache slot: 17 bytes per 32 values (16 of codes, then the scales)
+    ExpertLayout xs;  // the routed experts' segment table (core/expert_store.h)
     DsLayer *ds = nullptr;  // the DeepSeek-V4.1 fields (in stbl_model::ds->layer_ds / draft_ds)
 };
 

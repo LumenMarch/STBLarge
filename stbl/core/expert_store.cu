@@ -56,27 +56,47 @@ int take_slot(stbl_model *m) {
     return s;
 }
 
+// Whether two layers' experts have the same segments (the file offsets aside).
+bool same_layout(const ExpertLayout &a, const ExpertLayout &b) {
+    if (a.nseg != b.nseg || a.matrices != b.matrices || a.slot != b.slot) return false;
+    for (int p = 0; p < a.nseg; p++) {
+        const ExpSeg &x = a.seg[p], &y = b.seg[p];
+        if (x.at != y.at || x.bytes != y.bytes || x.scale_at != y.scale_at || x.sdiv != y.sdiv || x.mat != y.mat) return false;
+    }
+    return true;
+}
+
+// The checks the core makes of a recipe's segment table: segments that fit the slot and the reader's stage.
+void check_layout(const ExpertLayout &xs, const std::string &what) {
+    bool ok = xs.nseg > 0 && xs.nseg <= kExpSegs && xs.matrices > 0 && xs.matrices <= 3;
+    for (int p = 0; ok && p < xs.nseg; p++) {
+        const ExpSeg &g = xs.seg[p];
+        ok = (g.sdiv == 0 || (g.sdiv >= 16 && g.bytes % g.sdiv == 0)) && g.at + g.bytes <= xs.slot &&
+             (!g.sdiv || g.scale_at + g.bytes / g.sdiv <= xs.slot) && g.mat >= 0 && g.mat < xs.matrices;
+    }
+    if (!ok) throw std::runtime_error(what + ": unexpected expert segment table");
+}
+
 // generic: mixed
-// Appends the reads of expert e of a layer (gate, up, down) to `ps`, landing at dst: runs of at most kPiece / 16
-// blocks of 32 values, each its FP4 codes and their scales. A matrix's region of the slot holds its codes, then its
-// scales.
+// Appends the reads of expert e of a layer to `ps`, landing at dst, segment by segment (its segment table, Layer::xs): runs
+// of at most `piece` code bytes, each with its codes' scales when the segment has them (DeepSeek: at most piece / 16
+// blocks of 32 values, each its FP4 codes and their scales; a matrix's region of the slot holds its codes, then its scales).
 // STBL_NURSERY (ns): dst is ns->base, the scales go to ns->scale.
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece,
                    const NurSlot *ns = nullptr) {
     const Layer &l = layer < m->c.layers ? m->L[layer] : m->ds->D[layer - m->c.layers];  // the draft blocks follow the layers
-    const size_t first = ps.size();
-    for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
-        const Layer::ExpSrc &x = l.exp_src[p][e];
-        const uint64_t blocks = l.exp_bytes[p] / 17;
-        for (uint64_t b = 0; b < blocks; b += piece / 16)
-            ps.push_back({dst + at + b * 16, m->rfd[x.shard], x.w + b * 16, std::min(piece / 16, blocks - b) * 16,
-                          x.s + b, (int16_t)layer, (int16_t)e,
-                          ns ? ns->scale[p] + b : dst + at + blocks * 16 + b, ns != nullptr});
-    }
+    const ExpertLayout &xs = l.xs;
     const bool dir = m->dslot && !ns && dst >= m->ec.mem && dst < m->ec.mem + (uint64_t)m->ec.slots * m->ec.slot_bytes;
-    for (size_t i = first, p = 0, at = 0; i < ps.size(); i++) {  // the matrix of each piece (STBL_EXPERT_EARLY)
-        while (p < 2 && ps[i].dst >= dst + at + l.exp_bytes[p]) at += l.exp_bytes[p++];
-        ps[i].mat = (int8_t)p, ps[i].dir = dir;
+    for (int p = 0; p < xs.nseg; p++) {
+        const ExpSeg &g = xs.seg[p];
+        const ExpSrc &x = xs.src[p][e];
+        const uint64_t u = g.sdiv ? g.sdiv : 1, units = g.bytes / u, step = piece / u;  // units: scale bytes (or bytes)
+        for (uint64_t b = 0; b < units; b += step) {
+            const uint64_t nb = std::min(step, units - b);
+            ps.push_back({dst + g.at + b * u, m->rfd[x.shard], x.w + b * u, nb * u, g.sdiv ? x.s + b : 0, (int16_t)layer,
+                          (int16_t)e, !g.sdiv ? nullptr : ns ? ns->scale[p] + b : dst + g.scale_at + b, ns != nullptr, g.mat,
+                          dir, g.sdiv ? nb : 0});
+        }
     }
 }
 
@@ -91,7 +111,7 @@ void nur_unmap(stbl_model *m, int s) {
     NurSlot &x = m->nur[s];
     if (x.key == ~0ull) return;
     m->nur_where.erase(x.key);
-    for (int p = 0; p < 3; p++) m->nur_sc.erase(x.base + (p ? m->L[0].exp_bytes[0] + (p > 1 ? m->L[0].exp_bytes[1] : 0) : 0));
+    for (int p = 0; p < 3; p++) m->nur_sc.erase(x.base + m->L[0].xs.seg[p].at);
     x.key = ~0ull, x.cslot = -1;
 }
 
@@ -111,20 +131,21 @@ void job_unmap(stbl_model *m, uint64_t key, const PfJob &jb, bool now) {
 // Expert e of a main layer goes into free nursery slot s (its three matrices' codes must share their place within a page).
 bool nur_fits(const stbl_model *m, int layer, int e) {
     const Layer &l = m->L[layer];
-    const uint64_t ph = l.exp_src[0][e].w & (kAlign - 1);
-    return !(ph & 7) && (l.exp_src[1][e].w & (kAlign - 1)) == ph && (l.exp_src[2][e].w & (kAlign - 1)) == ph;
+    const uint64_t ph = l.xs.src[0][e].w & (kAlign - 1);
+    return !(ph & 7) && (l.xs.src[1][e].w & (kAlign - 1)) == ph && (l.xs.src[2][e].w & (kAlign - 1)) == ph;
 }
 
 NurSlot &nur_assign(stbl_model *m, int s, int layer, int e, int uses) {
     const Layer &l = m->L[layer];
     NurSlot &x = m->nur[s];
     x.key = (uint64_t)layer << 32 | (uint32_t)e, x.uses = uses, x.tick = m->nur_tick, x.gen++, x.cslot = -1;
-    x.base = x.start + (l.exp_src[0][e].w & (kAlign - 1));
-    uint8_t *area = x.start + l.exp_bytes[0] + l.exp_bytes[1] + l.exp_bytes[2] + kAlign;
-    for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
-        x.scale[p] = area + (l.exp_src[p][e].s & (kAlign - 1));
-        area += (l.exp_bytes[p] / 17 + 2 * kAlign - 1) & ~(kAlign - 1);
-        m->nur_sc[x.base + at] = x.scale[p];
+    x.base = x.start + (l.xs.src[0][e].w & (kAlign - 1));
+    uint8_t *area = x.start + l.xs.slot + kAlign;
+    for (int p = 0; p < 3; p++) {  // three matrices with their scales (load checks the layout)
+        const ExpSeg &g = l.xs.seg[p];
+        x.scale[p] = area + (l.xs.src[p][e].s & (kAlign - 1));
+        area += (g.bytes / g.sdiv + 2 * kAlign - 1) & ~(kAlign - 1);
+        m->nur_sc[x.base + g.at] = x.scale[p];
     }
     m->nur_where[x.key] = s;
     m->nur_age.emplace_back(s, x.gen);
@@ -169,10 +190,10 @@ void nur_copy(stbl_model *m, int s) {
     const Layer &l = m->L[x.key >> 32];
     x.cslot = take_slot(m);
     uint8_t *dst = m->ec.mem + (uint64_t)x.cslot * m->ec.slot_bytes;
-    for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
-        const uint64_t codes = l.exp_bytes[p] / 17 * 16;
-        CK(cudaMemcpyAsync(dst + at, x.base + at, codes, cudaMemcpyHostToDevice, m->nur_st));
-        CK(cudaMemcpyAsync(dst + at + codes, x.scale[p], codes / 16, cudaMemcpyHostToDevice, m->nur_st));
+    for (int p = 0; p < 3; p++) {
+        const ExpSeg &g = l.xs.seg[p];
+        CK(cudaMemcpyAsync(dst + g.at, x.base + g.at, g.bytes, cudaMemcpyHostToDevice, m->nur_st));
+        CK(cudaMemcpyAsync(dst + g.scale_at, x.scale[p], g.bytes / g.sdiv, cudaMemcpyHostToDevice, m->nur_st));
     }
     CK(cudaEventRecord(m->nur_cev, m->nur_st));
     trace_ev(m, 'p', (int)(x.key >> 32), (int)(uint32_t)x.key);

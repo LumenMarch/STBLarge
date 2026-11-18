@@ -34,20 +34,17 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
         l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
         expert_srcs(f, l, b, kDsExperts);
-        for (int p = 0; p < 3; p++)
-            if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
+        if (!same_layout(l.xs, m->L[0].xs)) throw std::runtime_error("draft experts differ in size");
         l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
         if (!m->ds->ds_exp) continue;
-        uint64_t at = 0;
-        for (int p = 0; p < 3; p++) {
-            const uint64_t blocks = l.exp_bytes[p] / 17;
+        for (int p = 0; p < l.xs.nseg; p++) {
+            const ExpSeg &g = l.xs.seg[p];
             for (int x = 0; x < kDsExperts; x++) {
-                const Layer::ExpSrc &src = l.exp_src[p][x];
-                uint8_t *dst = m->ds->ds_exp + ((size_t)s * kDsExperts + x) * slot + at;  // as read
-                CK(cudaMemcpy(dst, f.map[src.shard] + src.w, blocks * 16, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(dst + blocks * 16, f.map[src.shard] + src.s, blocks, cudaMemcpyHostToDevice));
+                const ExpSrc &src = l.xs.src[p][x];
+                uint8_t *dst = m->ds->ds_exp + ((size_t)s * kDsExperts + x) * slot;  // as read
+                CK(cudaMemcpy(dst + g.at, f.map[src.shard] + src.w, g.bytes, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(dst + g.scale_at, f.map[src.shard] + src.s, g.bytes / g.sdiv, cudaMemcpyHostToDevice));
             }
-            at += l.exp_bytes[p];
         }
         CK(cudaDeviceSynchronize());
     }

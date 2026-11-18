@@ -231,9 +231,9 @@
 
 namespace {
 #include "core/router.h"
+#include "core/expert_store.h"
 #include "core/engine_types.h"
 #include "core/io_uring.h"
-#include "core/expert_store.h"
 #include "core/moe_sched.h"
 #include "core/recipe.h"
 #include "models/deepseek_v41/state.h"

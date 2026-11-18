@@ -148,6 +148,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
         l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
     }
+    for (int il = 0; il < c.layers; il++) check_layout(m->L[il].xs, "layer " + std::to_string(il));
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
     const char *hs = getenv("STBL_HEAD_SCREEN");
@@ -181,13 +182,14 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const char *nv = getenv("STBL_NURSERY"), *ur = getenv("STBL_URING");
         const int want = nv && nv[0] ? std::max(0, atoi(nv)) : 0;  // default off (milestone 13-sample A/B); 64: nurs4 / nurs5
         bool same = !ur || !ur[0] || atoi(ur);
-        for (int il = 1; il < c.layers; il++)
-            for (int p = 0; p < 3; p++) same = same && m->L[il].exp_bytes[p] == m->L[0].exp_bytes[p];
+        same = same && m->L[0].xs.nseg == 3;  // three matrices with their scales
+        for (int p = 0; same && p < 3; p++) same = m->L[0].xs.seg[p].sdiv > 0;
+        for (int il = 1; il < c.layers; il++) same = same && same_layout(m->L[il].xs, m->L[0].xs);
         if (want > 0 && !same && nv && nv[0]) fprintf(stderr, "stbl: STBL_NURSERY needs io_uring, the checkpoint layout and equal experts: off\n");
         if (want > 0 && same) {
-            const uint64_t *eb = m->L[0].exp_bytes;
-            m->nur_slot_bytes = eb[0] + eb[1] + eb[2] + kAlign;
-            for (int p = 0; p < 3; p++) m->nur_slot_bytes += (eb[p] / 17 + 2 * kAlign - 1) & ~(kAlign - 1);
+            const ExpertLayout &xs = m->L[0].xs;
+            m->nur_slot_bytes = xs.slot + kAlign;
+            for (int p = 0; p < 3; p++) m->nur_slot_bytes += (xs.seg[p].bytes / xs.seg[p].sdiv + 2 * kAlign - 1) & ~(kAlign - 1);
             m->nur.resize(want);
             for (int s0 = 0; s0 < want; s0 += 16) {
                 const int k = std::min(16, want - s0);

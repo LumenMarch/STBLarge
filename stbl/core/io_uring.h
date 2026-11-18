@@ -1,7 +1,8 @@
 // split_engine.py: stbl/model.cu lines 288-370, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
-// bytes of packed FP4 codes at off and their bytes / 16 scales at soff (file fd): copied to dst and sdst as read
+// bytes of an expert segment's codes at off and their sbytes scales at soff (file fd; sbytes 0: none): copied to dst and
+// sdst as read
 struct Piece {
     uint8_t *dst;
     int fd;
@@ -11,6 +12,7 @@ struct Piece {
     bool nur = false;  // STBL_NURSERY: dst / sdst are in a nursery slot, at the file's offset within the 4 KiB page: read there
     int8_t mat = 0;    // its matrix: 0 gate, 1 up, 2 down (STBL_EXPERT_EARLY)
     bool dir = false;  // STBL_DIRECT_SLOT: dst / sdst are in a host NUMA cache slot: read straight there, nothing to copy
+    uint64_t sbytes = 0;  // scale bytes (bytes / the segment's sdiv)
 };
 
 // STBL_PREFETCH: a background read of a guessed expert into its cache slot. Its pieces are spread over

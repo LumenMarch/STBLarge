@@ -176,7 +176,7 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
         }
     }
     if (es.empty()) return;
-    const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
+    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];
     const bool fq = (m->fuse & 2) && c.inter % 32 == 0;
     cudaStream_t main = m->st;
     m->st = m->sp_st;
@@ -480,7 +480,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     pfrom[U] = ps.size();
     if (!moe_xq_early(m, l)) stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
-    const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
+    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];
     // the experts with missing == want, each taking its (position j, rank i) pairs as columns: gate and up
     // of up to kMxBatch / 2 experts per launch, then SwiGLU and quantization of their pairs, then down;
     // pair (j, i) lands in moe_eo[j][i] and the outputs are added in top-k order at the end, so the
@@ -650,7 +650,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         size_t pcs = ps.size();
         for (auto &jb : pending)
             if (jb) pcs += jb->ps.size() - std::min<size_t>(jb->ps.size(), (size_t)jb->done.load());
-        return (double)pcs * (kPiece + kPiece / 16) / 12.3e6;
+        return (double)pcs * l.xs.piece_read / 12.3e6;
     };
     const int nmiss = (int)std::count(missing.begin(), missing.end(), 1);
     const int gate = il + 1 >= c.layers ? 0 : !nmiss ? 1 : nmiss < m->spec_min ? 2 : m->spec_wait > 0 && read_ms() < m->spec_wait ? 3 : 4;

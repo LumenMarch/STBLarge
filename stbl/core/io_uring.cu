@@ -30,10 +30,10 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     }
     for (int li = 0; li < m->c.layers + (int)m->ds->D.size(); li++) {
         const Layer &l = li < m->c.layers ? m->L[li] : m->ds->D[li - m->c.layers];
-        for (uint64_t p = 0, at = 0; p < 3; at += l.exp_bytes[p++]) {
-            const uint64_t blocks = l.exp_bytes[p] / 17;
-            for (const Layer::ExpSrc &x : l.exp_src[p])
-                if ((at - x.w) % 4 || (at + blocks * 16 - x.s) % 4) return no("an expert's codes or scales off the slot's phase mod 4");
+        for (int p = 0; p < l.xs.nseg; p++) {
+            const ExpSeg &g = l.xs.seg[p];
+            for (const ExpSrc &x : l.xs.src[p])
+                if ((g.at - x.w) % 4 || (g.sdiv && (g.scale_at - x.s) % 4)) return no("an expert's codes or scales off the slot's phase mod 4");
         }
     }
     const int take = (int)((pf_bytes + expert_bytes - 1) / expert_bytes);
@@ -70,8 +70,8 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     return (uint8_t *)ptr;
 }
 
-// A piece holds at most kPiece bytes of FP4 codes. A stage holds its codes at 0 and its scales at kScaleAt, each read
-// as the 4 KiB-aligned range around it (O_DIRECT).
+// A piece holds at most kPiece bytes of codes (and at most kPiece / 16 of scales: ExpSeg::sdiv >= 16). A stage holds its
+// codes at 0 and its scales at kScaleAt, each read as the 4 KiB-aligned range around it (O_DIRECT).
 constexpr uint64_t kPiece = 2 << 20, kAlign = 4096, kScaleAt = kPiece + 2 * kAlign, kStage = kScaleAt + kPiece / 16 + 2 * kAlign;
 
 // Reads `bytes` at offset `off` of file fd into `stage`; returns where the data starts.
@@ -90,7 +90,7 @@ const uint8_t *read_range(stbl_model *m, uint8_t *stage, int fd, uint64_t off, u
 // Queues the copy of a piece's codes w and scales s (pinned) into the cache slot on st; returns the cudaError_t.
 int land_copy(const Piece &pc, const uint8_t *w, const uint8_t *s, cudaStream_t st) {
     const cudaError_t e = cudaMemcpyAsync(pc.dst, w, pc.bytes, cudaMemcpyHostToDevice, st);
-    return e != cudaSuccess ? e : cudaMemcpyAsync(pc.sdst, s, pc.bytes / 16, cudaMemcpyHostToDevice, st);
+    return e != cudaSuccess || !pc.sbytes ? e : cudaMemcpyAsync(pc.sdst, s, pc.sbytes, cudaMemcpyHostToDevice, st);
 }
 
 // STBL_DIRECT_SLOT: reads `bytes` at off of fd into dst (a host NUMA cache slot): the aligned middle straight there, the
@@ -127,10 +127,10 @@ bool read_direct(stbl_model *m, uint8_t *stage, int fd, uint64_t off, uint64_t b
 void cache_check(stbl_model *m, const Piece &pc) {
     auto it = m->cc_fd.find(pc.fd);
     if (it == m->cc_fd.end()) return;
-    std::vector<uint8_t> b(pc.bytes + pc.bytes / 16);
+    std::vector<uint8_t> b(pc.bytes + pc.sbytes);
     const bool rd = pread(it->second, b.data(), pc.bytes, pc.off) == (ssize_t)pc.bytes &&
-                    pread(it->second, b.data() + pc.bytes, pc.bytes / 16, pc.soff) == (ssize_t)(pc.bytes / 16);
-    const bool bad = !rd || memcmp(b.data(), pc.dst, pc.bytes) || memcmp(b.data() + pc.bytes, pc.sdst, pc.bytes / 16);
+                    (!pc.sbytes || pread(it->second, b.data() + pc.bytes, pc.sbytes, pc.soff) == (ssize_t)pc.sbytes);
+    const bool bad = !rd || memcmp(b.data(), pc.dst, pc.bytes) || (pc.sbytes && memcmp(b.data() + pc.bytes, pc.sdst, pc.sbytes));
     m->cc_n++;
     if (bad && m->cc_bad++ < 8)
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: layer %d expert %d piece at %llu differs\n", pc.layer, pc.e, (unsigned long long)pc.off);
@@ -141,12 +141,12 @@ void cache_check(stbl_model *m, const Piece &pc) {
 bool land_piece(stbl_model *m, uint8_t *stage, const Piece &pc, cudaStream_t st) {
     if (pc.dir) {
         const bool ok = read_direct(m, stage, pc.fd, pc.off, pc.bytes, pc.dst) &&
-                        read_direct(m, stage, pc.fd, pc.soff, pc.bytes / 16, pc.sdst);
+                        (!pc.sbytes || read_direct(m, stage, pc.fd, pc.soff, pc.sbytes, pc.sdst));
         if (ok && !m->cc_fd.empty()) cache_check(m, pc);
         return ok;
     }
     const uint8_t *w = read_range(m, stage, pc.fd, pc.off, pc.bytes);
-    const uint8_t *s = w ? read_range(m, stage + kScaleAt, pc.fd, pc.soff, pc.bytes / 16) : nullptr;
+    const uint8_t *s = w && pc.sbytes ? read_range(m, stage + kScaleAt, pc.fd, pc.soff, pc.sbytes) : w;
     return s && land_copy(pc, w, s, st) == 0;
 }
 
@@ -385,8 +385,8 @@ void uring_loop(stbl_model *m) {
                 tail++, queued++, qextra += nr >= 2, nr++;
             };
             bf.nf = 0;
-            for (int r = 0; r < 2; r++) {  // codes, scales
-                const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.bytes / 16 : pc.bytes;
+            for (int r = 0; r < (pc.sbytes ? 2 : 1); r++) {  // codes, scales
+                const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.sbytes : pc.bytes;
                 if (pc.dir) {  // STBL_DIRECT_SLOT: the aligned middle into the slot, the head / tail blocks into the stage
                     uint8_t *dst = r ? pc.sdst : pc.dst;
                     const uint64_t A = m->dio_align, end = off + bytes, a0 = (off + A - 1) / A * A, a1 = end / A * A;

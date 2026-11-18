@@ -517,7 +517,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // experts already in place first, then the rest in read order
             std::vector<int> ready, later;
             for (int e : need) (wjob[e] && wjob[e]->done.load() == 0 ? later : ready).push_back(e);
-            const uint64_t up = L.exp_bytes[0], down = L.exp_bytes[0] + L.exp_bytes[1];
+            const uint64_t up = L.xs.mat_at[1], down = L.xs.mat_at[2];
             // work items: an expert's (position, rank) pairs in slices of at most 2048, so no item outgrows the pair buffers
             auto run = [&](const std::vector<int> &es) {
                 std::vector<std::tuple<int, int, int>> items;  // expert, first pair, pairs
@@ -631,7 +631,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     for (int s : pool_free) m->free_slots.push_back(s);
     if (p.timing) {
         fprintf(stderr, "stbl: prefill reads %lu experts (%.1f GB), host waits for them %.2fs\n", (unsigned long)rd.reads,
-                rd.reads * (double)(m->L[0].exp_bytes[0] + m->L[0].exp_bytes[1] + m->L[0].exp_bytes[2]) / 1e9, p.read_wait);
+                rd.reads * (double)m->L[0].xs.slot / 1e9, p.read_wait);
         p.read_wait = 0;
     }
     if (p.retain)

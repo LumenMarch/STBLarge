@@ -72,7 +72,7 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);
     stbl_act_quant_fp8_to(m->moe_xq, x, n * c.dim, m->st);
-    const uint64_t up = l.exp_bytes[0], down = l.exp_bytes[0] + l.exp_bytes[1];
+    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];
     std::vector<std::pair<int, int>> pairs;
     std::vector<std::vector<int>> order(n);
     std::vector<float> sum(n, 0.f);
