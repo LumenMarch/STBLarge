@@ -78,3 +78,11 @@ void block_back(stbl_model *m, int il, int n) {
     moe(m, il, m->xn, m->sub, n);
     stbl_hc_post_n(m->ds->b_out, m->sub, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
 }
+
+// The DeepSeek-V4.1 recipe (core/recipe.h).
+class DsRecipe final : public Recipe {
+   public:
+    const char *name() const override { return "deepseek_v41"; }
+};
+
+std::unique_ptr<Recipe> deepseek_v41_recipe() { return std::make_unique<DsRecipe>(); }

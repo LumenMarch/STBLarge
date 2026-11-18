@@ -4,6 +4,7 @@
 struct DsCfg;  // models/deepseek_v41/state.h
 struct DsLayer;
 struct DsState;
+class Recipe;  // core/recipe.h
 
 // generic: mixed
 struct Cfg {

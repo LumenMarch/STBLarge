@@ -14,6 +14,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     std::string e;
     std::string dir = path;
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    m->recipe = make_recipe(dir);
     if (!m->f.open(dir, e)) throw std::runtime_error(e);
     const StDir &f = m->f;
     CkptMeta g;  // config.json and the Engram layout (safetensors.cpp)

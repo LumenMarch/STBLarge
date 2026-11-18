@@ -241,6 +241,7 @@ namespace {
 #include "core/io_uring.h"
 #include "core/expert_store.h"
 #include "core/moe_sched.h"
+#include "core/recipe.h"
 #include "models/deepseek_v41/state.h"
 
 }  // namespace
@@ -271,6 +272,7 @@ namespace {
 #include "core/head_screen.cu"
 #include "core/engine_rollback.cu"
 
+#include "core/registry.cu"
 #include "prefill.cuh"
 #include "core/engine_load.cu"
 

@@ -419,3 +419,34 @@ std::vector<uint64_t> CkptMeta::uints(const std::string &key) const {
     for (const std::string &x : it->second) v.push_back(whole(key, x));
     return v;
 }
+
+bool ckpt_arch(const std::string &dir, std::string &model_type, std::vector<std::string> &architectures, std::string &err) {
+    try {
+        std::vector<char> text;
+        FILE *f = fopen((dir + "/config.json").c_str(), "rb");
+        if (!f) throw std::runtime_error("cannot open");
+        char buf[1 << 16];
+        for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) text.insert(text.end(), buf, buf + n);
+        fclose(f);
+        model_type.clear(), architectures.clear();
+        Json j{text.data(), text.data() + text.size()};
+        j.object([&](const std::string &k) {
+            if (k == "model_type") {
+                model_type = j.str();
+            } else if (k == "architectures") {
+                j.expect('[');
+                while (!j.peek(']')) {
+                    architectures.push_back(j.str());
+                    if (j.peek(',')) j.p++;
+                }
+                j.p++;
+            } else {
+                j.skip();
+            }
+        });
+        return true;
+    } catch (const std::exception &e) {
+        err = dir + "/config.json: " + e.what();
+        return false;
+    }
+}

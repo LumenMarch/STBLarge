@@ -44,3 +44,7 @@ struct CkptMeta {
     float f32(const std::string &key) const;  // the value's double, rounded to float
     std::vector<uint64_t> uints(const std::string &key) const;
 };
+
+// config.json's top-level model_type and architectures (either may be missing: empty), which pick the engine's model
+// recipe (core/registry.cu).
+bool ckpt_arch(const std::string &dir, std::string &model_type, std::vector<std::string> &architectures, std::string &err);

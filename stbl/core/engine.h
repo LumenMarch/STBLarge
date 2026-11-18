@@ -307,6 +307,7 @@ struct stbl_model {
     // the DeepSeek-V4.1 fields (models/deepseek_v41/state.h), made at the start of load; the last member, so the first
     // destroyed (its Engram read future waits while the rest is still there)
     std::unique_ptr<DsState> ds;
+    std::unique_ptr<Recipe> recipe;  // the model's recipe (core/registry.cu), made at the start of load
 };
 
 // The eviction decay clock (see ev_off).
