@@ -236,6 +236,7 @@ namespace {
 #include "core/io_uring.h"
 #include "core/row_table.h"
 #include "core/moe_sched.h"
+#include "core/state_list.h"
 #include "core/recipe.h"
 #include "models/deepseek_v41/state.h"
 
@@ -249,6 +250,7 @@ namespace {
 #include "core/io_uring.cu"
 #include "core/expert_store.cu"
 #include "core/engine_multipos.cu"
+#include "core/state_list.cu"
 #include "core/experimental.cu"
 #include "models/deepseek_v41/ffn_front.cu"
 #include "core/moe_sched.cu"

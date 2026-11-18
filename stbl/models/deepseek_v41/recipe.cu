@@ -15,6 +15,7 @@ class DsRecipe final : public Recipe {
     bool lookahead(const stbl_model *m) const override { return m->ds->lens; }
     const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
     void shared_ffn(stbl_model *m, int il, const float *x, int n) override;
+    void state(stbl_model *m, StateList &s) const override;
     const ExpertOp &expert_op(int il) const override { return kDsExpertOp; }
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;
@@ -190,6 +191,30 @@ void DsRecipe::final_hidden(stbl_model *m, int n) {
         stbl_hc_pre_n(m->t0, m->h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
         stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
     }
+}
+
+// Every layer's window ring; the kv source layers' compressed KV and index key rows (one per `ratio` positions; the index
+// keys written only by the index source layers) and with ratio > 1 the compressor's half-block state; the draft blocks'
+// window rings (written by ds_flush, not by a layer's forward); the Engram history.
+void DsRecipe::state(stbl_model *m, StateList &s) const {
+    const Cfg &c = m->c;
+    const size_t hd = c.ds->head_dim;
+    for (int il = 0; il < c.layers; il++) {
+        const DsLayer &d = *m->L[il].ds;
+        s.e.push_back({StateKind::kRing, il, d.win_kv, hd, c.ds->window});
+        if (d.comp_kv) {
+            const int r = c.ds->ratio[il], rows = m->ctx / r + 1;
+            s.e.push_back({StateKind::kAppend, il, d.comp_kv, hd, rows, r});
+            s.e.push_back({StateKind::kAppend, il, d.idx_k, (size_t)c.ds->idim, rows, r, d.index_source});
+        }
+        if (d.comp_state_kv) {
+            s.e.push_back({StateKind::kSlot, il, d.comp_state_kv, hd, c.ds->ratio[il]});
+            s.e.push_back({StateKind::kSlot, il, d.comp_state_sc, hd, c.ds->ratio[il]});
+        }
+    }
+    for (size_t k = 0; k < m->ds->D.size(); k++)
+        s.e.push_back({StateKind::kRing, c.layers + (int)k, m->ds->D[k].ds->win_kv, hd, c.ds->window, 1, false});
+    s.hist = &m->ds->history;
 }
 
 // pre_mix / pre_ffn and h / res alternate between the layers' buffers.

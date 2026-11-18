@@ -191,6 +191,7 @@ struct stbl_model {
         size_t n;
         int j;
     };
+    StateList state;  // the recipe's state list (core/state_list.h)
     int batch_pos0 = 0, batch_n = 0;
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;

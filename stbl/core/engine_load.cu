@@ -357,6 +357,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->ds->xq2 = dalloc(NP * c.ds->q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
     m->ds->pre_mix0 = m->ds->pre_mix, m->ds->h0 = m->h;
+    state_build(m);  // every state buffer exists now (the draft head's too)
     m->undo_cap = (size_t)c.layers * NP * 3 * c.ds->head_dim;
     m->undo_mem = dalloc(m->undo_cap);
     m->ds->undo_win = dalloc((size_t)c.layers * kMaxPos * c.ds->head_dim);

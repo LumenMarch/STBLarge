@@ -3,7 +3,7 @@
 // a model by hand with marked fake buffer addresses on a small DeepSeek-shaped config (window, compressed and index
 // layers, ratios 1 / 4 / 128, three draft blocks) and prints, for several positions, state_header's words, state_blocks'
 // list (buffer mark, floats) and state_size. Built once against each tree (run_v1.sh), the two outputs must be equal.
-// The tree's layout is told apart by models/deepseek_v41/state.h (S2 on); the S6 state list will need its own branch.
+// The tree's layout is told apart by models/deepseek_v41/state.h (S2 on) and core/state_list.h (S6 on).
 #include "model.cu"
 
 #if __has_include("models/deepseek_v41/state.h")
@@ -53,6 +53,10 @@ int main() {
         }
     }
     for (int s = 0; s < 3; s++) LF(DRAFTS[s], win_kv) = mark_ptr(100 + s);
+#if __has_include("core/state_list.h")
+    m->recipe = deepseek_v41_recipe();  // S6: the blocks come from the recipe's state list
+    state_build(m);
+#endif
     for (int ext = 0; ext < 2; ext++) {
         m->ext_next = ext;
         for (int64_t pos : {0, 1, 3, 4, 5, 127, 128, 129, 1000, 4097, 8192}) {
