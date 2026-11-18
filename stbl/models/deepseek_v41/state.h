@@ -25,6 +25,7 @@ struct DsLayer {
     float *win_kv;                                          // [window][head_dim]
     float *comp_kv = nullptr, *idx_k = nullptr;             // kv sources: [ctx/ratio][head_dim], [ctx/ratio][idim]
     float *comp_state_kv = nullptr, *comp_state_sc = nullptr;  // ratio > 1: [ratio][head_dim]
+    float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window ring's undo rows [kMaxPos][head_dim] (the core's: state_place_undo)
 };
 
 struct DsState {
@@ -124,5 +125,4 @@ struct DsState {
     float *sp_pre_attn = nullptr, *sp_pre_ffn = nullptr, *sp_post = nullptr, *sp_comb = nullptr;
     int *sp_picks = nullptr;
     std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
-    float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window slots' saved rows [layer][kMaxPos][head_dim]
 };

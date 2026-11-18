@@ -10,7 +10,7 @@ void rollback(stbl_model *m, int keep) {
         CK(cudaStreamSynchronize(m->st));
     }
     m->pos = m->batch_pos0 + keep;
-    m->ds->history.resize(m->pos);
+    if (m->state.hist) m->state.hist->resize(m->pos);
     m->batch_n = keep;
     m->undo.clear(), m->undo_used = 0;
 }

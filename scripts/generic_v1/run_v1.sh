@@ -41,7 +41,7 @@ unit() {
 }
 
 # 1. the session state's block list and header (state_blocks.cpp)
-unit state_blocks '^pos \|^guess ' 'cases (positions, guesses)'
+unit state_blocks '^pos \|^guess \|^undo ' 'cases (positions, guesses, undo logs)'
 # 2. every routed expert's read pieces (expert_pieces.cpp; V1_CKPT: the real checkpoint directory, else a synthetic one)
 unit expert_pieces '^x ' 'expert piece lists' ${V1_CKPT:+"$V1_CKPT"}
 

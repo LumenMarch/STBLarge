@@ -70,7 +70,7 @@ void stbl_reset(stbl_model *m) {
     m->ev_off += m->pos;  // the eviction clock carries on
     m->pos = 0;
     m->ev_long_from = 0;
-    m->ds->history.clear();
+    if (m->state.hist) m->state.hist->clear();
     m->batch_n = 0;
     m->ds->ds_pos = 0;
     m->round_open = false;

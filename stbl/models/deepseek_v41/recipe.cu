@@ -200,8 +200,8 @@ void DsRecipe::state(stbl_model *m, StateList &s) const {
     const Cfg &c = m->c;
     const size_t hd = c.ds->head_dim;
     for (int il = 0; il < c.layers; il++) {
-        const DsLayer &d = *m->L[il].ds;
-        s.e.push_back({StateKind::kRing, il, d.win_kv, hd, c.ds->window});
+        DsLayer &d = *m->L[il].ds;
+        s.e.push_back({StateKind::kRing, il, d.win_kv, hd, c.ds->window, 1, true, &d.undo_win});  // stbl_win_write saves rows
         if (d.comp_kv) {
             const int r = c.ds->ratio[il], rows = m->ctx / r + 1;
             s.e.push_back({StateKind::kAppend, il, d.comp_kv, hd, rows, r});

@@ -229,7 +229,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
             stbl_sparse_attn_n(m->ds->o, m->ds->q, l.ds->win_kv, c.ds->window, ratio ? m->L[owner_of(c, il)].ds->comp_kv : l.ds->win_kv, m->ds->kvs,
                                m->ds->picks, c.ds->index_topk, c.ds->index_topk, rs, pd, (int)m->pos, n, nmax, l.ds->sinks, c.ds->heads,
                                c.ds->head_dim, (float)(1.0 / sqrt((double)c.ds->head_dim)), m->st);
-            stbl_win_write(l.ds->win_kv, c.ds->window, m->ds->kvs, m->batch_n > 1 ? m->ds->undo_win + (size_t)il * kMaxPos * c.ds->head_dim : nullptr,
+            stbl_win_write(l.ds->win_kv, c.ds->window, m->ds->kvs, m->batch_n > 1 ? l.ds->undo_win : nullptr,
                            pd, (int)m->pos, n, c.ds->head_dim, m->st);
         }
         mark(m, T_ATTN);
@@ -248,12 +248,9 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     for (int j = 0; j < n; j++) {
         const int pos = m->pos + j;
         float *slot_kv = l.ds->win_kv + (size_t)(pos % c.ds->window) * c.ds->head_dim;
-        if (!m->ds->attn_batch) {
-            undo_save(m, slot_kv, c.ds->head_dim, j);
+        state_undo(m, il, pos, j, StateKind::kRing, m->ds->attn_batch);  // attn_batch: part 2 saves the slot before writing it
+        if (!m->ds->attn_batch)
             CK(cudaMemcpyAsync(slot_kv, m->ds->kvs + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
-        } else if (m->batch_n > 1) {  // part 2 saves the slot there before writing it
-            m->undo.push_back({slot_kv, m->ds->undo_win + ((size_t)il * kMaxPos + j) * c.ds->head_dim, (size_t)c.ds->head_dim, j});
-        }
         const int nwin = std::min(c.ds->window, pos + 1);
         if (ratio) {
             const int comp_len = (pos + 1) / ratio;
@@ -267,8 +264,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                 } else {
                     const int slot = pos % ratio;
                     float *skv = l.ds->comp_state_kv + (size_t)slot * c.ds->head_dim, *ssc = l.ds->comp_state_sc + (size_t)slot * c.ds->head_dim;
-                    undo_save(m, skv, c.ds->head_dim, j);
-                    undo_save(m, ssc, c.ds->head_dim, j);
+                    state_undo(m, il, pos, j, StateKind::kSlot);  // skv, then ssc
                     CK(cudaMemcpyAsync(skv, m->ds->compk + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
                     CK(cudaMemcpyAsync(ssc, m->ds->compg + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
                     if ((pos + 1) % ratio == 0) {

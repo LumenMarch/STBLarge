@@ -358,9 +358,12 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CU(cuMemAlloc(&m->d_pos, 4));
     m->ds->pre_mix0 = m->ds->pre_mix, m->ds->h0 = m->h;
     state_build(m);  // every state buffer exists now (the draft head's too)
-    m->undo_cap = (size_t)c.layers * NP * 3 * c.ds->head_dim;
-    m->undo_mem = dalloc(m->undo_cap);
-    m->ds->undo_win = dalloc((size_t)c.layers * kMaxPos * c.ds->head_dim);
+    {
+        size_t ulog, uring;
+        state_undo_sizes(m, ulog, uring);
+        float *mem = dalloc(ulog);
+        state_place_undo(m, mem, ulog, dalloc(uring));
+    }
     const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
     m->ahead = ahead && ahead[0] ? atoi(ahead) : 0;
     m->prefetch = pf && pf[0] ? atoi(pf) : 5;

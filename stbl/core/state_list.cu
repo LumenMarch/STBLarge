@@ -68,3 +68,37 @@ size_t guess_cap(const stbl_model *m) {
     }
     return most;
 }
+
+// The undo log's floats (kMaxPos rows of every ring and slot of the main layers: what a forward's positions may overwrite)
+// and the rings' kernel undo areas (kMaxPos rows of each ring with an undo pointer), from the state list.
+void state_undo_sizes(const stbl_model *m, size_t &log, size_t &ring) {
+    log = ring = 0;
+    for (const StateEntry &e : m->state.e) {
+        if (e.layer >= m->c.layers || (e.kind != StateKind::kRing && e.kind != StateKind::kSlot)) continue;
+        log += (size_t)kMaxPos * e.row;
+        if (e.undo) ring += (size_t)kMaxPos * e.row;
+    }
+}
+
+// Places the undo log at mem (cap floats) and the rings' kernel undo areas one after another from `ring`, in list order.
+void state_place_undo(stbl_model *m, float *mem, size_t cap, float *ring) {
+    m->undo_mem = mem, m->undo_cap = cap;
+    for (StateEntry &e : m->state.e)
+        if (e.undo && e.layer < m->c.layers) {
+            *e.undo = ring;
+            ring += (size_t)kMaxPos * e.row;
+        }
+}
+
+// Before position j (pos, absolute) of a multi-position forward overwrites layer il's `kind` rows (a ring's or a slot's row
+// pos % rows): logs them for stbl_rollback. by_kernel: the kernel that writes the ring saves the row into the ring's undo
+// area itself, so only the record is made.
+void state_undo(stbl_model *m, int il, int64_t pos, int j, StateKind kind, bool by_kernel = false) {
+    for (int i : m->state.of[il]) {
+        const StateEntry &e = m->state.e[i];
+        if (e.kind != kind) continue;
+        float *row = e.p + (size_t)(pos % e.rows) * e.row;
+        if (!by_kernel) undo_save(m, row, e.row, j);
+        else if (m->batch_n > 1) m->undo.push_back({row, *e.undo + (size_t)j * e.row, e.row, j});
+    }
+}

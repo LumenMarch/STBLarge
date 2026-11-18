@@ -3,8 +3,10 @@
 // with marked fake buffer addresses on a small DeepSeek-shaped config (window, compressed and index layers, ratios
 // 1 / 4 / 128, three draft blocks) and prints, for several positions: state_header's words, state_blocks' list (buffer
 // mark, floats) and state_size; the stall-time guess's saves of each layer (spec_front: saved copy <- buffer + offset,
-// floats). Built once against each tree (run_v1.sh), the two outputs must be equal. Where the S6 state list replaced
-// code that runs only beside kernels (the guess's saves), the old side is that code as it stood, transcribed here.
+// floats); a multi-position forward's undo records of each layer (attention: overwritten row, saved copy, floats,
+// position), with and without STBL_ATTN_BATCH. Built once against each tree (run_v1.sh), the two outputs must be equal.
+// Where the S6 state list replaced code that runs only beside kernels (the guess's saves, the attention's undo calls), the
+// old side is that code as it stood, transcribed here.
 // The tree's layout is told apart by models/deepseek_v41/state.h (S2 on) and core/state_list.h (S6 on).
 #include "model.cu"
 
@@ -109,9 +111,44 @@ int main() {
 #endif
                 printf("\n");
             }
+    // the undo records a forward of n = 8 positions from pos logs in layer il's attention (part 1's loop)
+    m->batch_n = 8;
 #if __has_include("core/state_list.h")
-    fprintf(stderr, "guess save area: %zu floats\n", guess_cap(m));
+    size_t ulog, uring;
+    state_undo_sizes(m, ulog, uring);
+    state_place_undo(m, mark_ptr(900), (size_t)1 << 28, mark_ptr(901));
+    fprintf(stderr, "guess save area: %zu floats, undo log %zu, ring undo areas %zu\n", guess_cap(m), ulog, uring);
+#else
+    m->undo_mem = mark_ptr(900), m->undo_cap = (size_t)1 << 28, MF(undo_win) = mark_ptr(901);
 #endif
+    for (int ab = 0; ab < 2; ab++)
+        for (int il = 0; il < c.layers; il++)
+            for (int pos : {0, 3, 125, 1000}) {
+                Layer &l = m->L[il];
+                const int ratio = CF(ratio)[il];
+                m->undo.clear(), m->undo_used = 0;
+                for (int j = 0; j < m->batch_n; j++) {
+                    const int p = pos + j;
+#if __has_include("core/state_list.h")
+                    state_undo(m, il, p, j, StateKind::kRing, ab);
+                    if (ratio > 1 && LF(l, kv_source)) state_undo(m, il, p, j, StateKind::kSlot);
+#else
+                    // attention() up to S5 (5d792b6), the undo calls of part 1's loop
+                    float *slot_kv = LF(l, win_kv) + (size_t)(p % CF(window)) * CF(head_dim);
+                    if (!ab) undo_save(m, slot_kv, CF(head_dim), j);
+                    else if (m->batch_n > 1)
+                        m->undo.push_back({slot_kv, MF(undo_win) + ((size_t)il * kMaxPos + j) * CF(head_dim), (size_t)CF(head_dim), j});
+                    if (ratio > 1 && LF(l, kv_source)) {
+                        const int slot = p % ratio;
+                        undo_save(m, LF(l, comp_state_kv) + (size_t)slot * CF(head_dim), CF(head_dim), j);
+                        undo_save(m, LF(l, comp_state_sc) + (size_t)slot * CF(head_dim), CF(head_dim), j);
+                    }
+#endif
+                }
+                printf("undo %d %d %d:", ab, il, pos);
+                for (const auto &u : m->undo) printf(" %s<-%s:%zu@%d", at(u.saved).c_str(), at(u.dst).c_str(), u.n, u.j);
+                printf("\n");
+            }
     (void)MF(history);
     return 0;
 }
