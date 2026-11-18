@@ -32,5 +32,5 @@ void graph_part(stbl_model *m, uint64_t key, F &&f) {
 
 // A layer's stretch `part` for n positions under the current buffer assignment (pre_mix / pre_ffn alternate).
 uint64_t gkey(const stbl_model *m, int il, int n, int part) {
-    return (((uint64_t)il * 16 + n) * 2 + part) * 4 + (m->pre_mix == m->pre_mix0) * 2 + (m->h == m->h0);
+    return (((uint64_t)il * 16 + n) * 2 + part) * 4 + (m->ds->pre_mix == m->ds->pre_mix0) * 2 + (m->h == m->ds->h0);
 }

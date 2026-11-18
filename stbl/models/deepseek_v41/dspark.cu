@@ -25,11 +25,11 @@ void ds_flush(stbl_model *m) {
     stbl_rms_norm(m->ds->ds_mx, m->t0, m->ds->ds_main_norm, cnt, c.dim, c.eps, m->st);
     for (Layer &l : m->ds->D) {
         gemv_n(m, l.ds->wkv, m->t0, m->ds->ds_mx, cnt, true);
-        stbl_rms_norm(m->kvs, m->t0, l.ds->kv_norm, cnt, c.ds->head_dim, c.eps, m->st);
-        stbl_rope_n(m->kvs, c.ds->head_dim, m->rope_plain + (size_t)m->ds->ds_pos * c.ds->rope, cnt, 1, c.ds->head_dim, c.ds->rope, 0, m->st);
-        stbl_act_quant_fp8(m->kvs, cnt * c.ds->head_dim, m->st);
+        stbl_rms_norm(m->ds->kvs, m->t0, l.ds->kv_norm, cnt, c.ds->head_dim, c.eps, m->st);
+        stbl_rope_n(m->ds->kvs, c.ds->head_dim, m->ds->rope_plain + (size_t)m->ds->ds_pos * c.ds->rope, cnt, 1, c.ds->head_dim, c.ds->rope, 0, m->st);
+        stbl_act_quant_fp8(m->ds->kvs, cnt * c.ds->head_dim, m->st);
         for (int j = 0; j < cnt; j++)
-            CK(cudaMemcpyAsync(l.ds->win_kv + (size_t)((m->ds->ds_pos + j) % c.ds->window) * c.ds->head_dim, m->kvs + (size_t)j * c.ds->head_dim,
+            CK(cudaMemcpyAsync(l.ds->win_kv + (size_t)((m->ds->ds_pos + j) % c.ds->window) * c.ds->head_dim, m->ds->kvs + (size_t)j * c.ds->head_dim,
                                (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
     }
     m->ds->ds_pos = m->pos;
@@ -40,27 +40,27 @@ void ds_flush(stbl_model *m) {
 void ds_attention(stbl_model *m, Layer &l, int i, int n, int r0, const float *x, float *out) {
     const Cfg &c = m->c;
     const size_t qd = (size_t)c.ds->heads * c.ds->head_dim;
-    auto cs = [&](int j) { return m->rope_plain + (size_t)(r0 + j) * c.ds->rope; };
+    auto cs = [&](int j) { return m->ds->rope_plain + (size_t)(r0 + j) * c.ds->rope; };
     gemv_n(m, l.ds->wq_a, m->t0, x, n, true);
-    stbl_rms_norm(m->qr, m->t0, l.ds->q_norm, n, c.ds->q_rank, c.eps, m->st);
+    stbl_rms_norm(m->ds->qr, m->t0, l.ds->q_norm, n, c.ds->q_rank, c.eps, m->st);
     gemv_n(m, l.ds->wkv, m->t0, x, n, true, l.ds->wq_a.type == DT_F8_E4M3);
-    stbl_rms_norm(m->kvs, m->t0, l.ds->kv_norm, n, c.ds->head_dim, c.eps, m->st);
-    stbl_rope_n(m->kvs, c.ds->head_dim, cs(0), n, 1, c.ds->head_dim, c.ds->rope, 0, m->st);
-    stbl_act_quant_fp8(m->kvs, n * c.ds->head_dim, m->st);
-    gemv_n(m, l.ds->wq_b, m->q, m->qr, n, true);
-    stbl_rope_n(m->q, qd, cs(0), n, c.ds->heads, c.ds->head_dim, c.ds->rope, 0, m->st);
+    stbl_rms_norm(m->ds->kvs, m->t0, l.ds->kv_norm, n, c.ds->head_dim, c.eps, m->st);
+    stbl_rope_n(m->ds->kvs, c.ds->head_dim, cs(0), n, 1, c.ds->head_dim, c.ds->rope, 0, m->st);
+    stbl_act_quant_fp8(m->ds->kvs, n * c.ds->head_dim, m->st);
+    gemv_n(m, l.ds->wq_b, m->ds->q, m->ds->qr, n, true);
+    stbl_rope_n(m->ds->q, qd, cs(0), n, c.ds->heads, c.ds->head_dim, c.ds->rope, 0, m->st);
     std::vector<int> idx;
     for (int s = 0; s < std::min(c.ds->window, i + 1); s++) idx.push_back(s);
     for (int j = 0; j < n; j++) idx.push_back(c.ds->window + j);
-    CK(cudaMemcpyAsync(m->attn_idx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice, m->st));
+    CK(cudaMemcpyAsync(m->ds->attn_idx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice, m->st));
     for (int j = 0; j < n; j++)
-        stbl_sparse_attn(m->o + (size_t)j * qd, m->q + (size_t)j * qd, l.ds->win_kv, c.ds->window, m->kvs, m->attn_idx,
+        stbl_sparse_attn(m->ds->o + (size_t)j * qd, m->ds->q + (size_t)j * qd, l.ds->win_kv, c.ds->window, m->ds->kvs, m->ds->attn_idx,
                          (int)idx.size(), l.ds->sinks, c.ds->heads, c.ds->head_dim, (float)(1.0 / sqrt((double)c.ds->head_dim)), m->st);
     CK(cudaStreamSynchronize(m->st));  // idx is a host vector
-    stbl_rope_n(m->o, qd, cs(0), n, c.ds->heads, c.ds->head_dim, c.ds->rope, 1, m->st);
-    stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
+    stbl_rope_n(m->ds->o, qd, cs(0), n, c.ds->heads, c.ds->head_dim, c.ds->rope, 1, m->st);
+    stbl_act_quant_fp8(m->ds->o, n * (int)qd, m->st);
     wo_a_gemv(m, l, n);
-    gemv_n(m, l.ds->wo_b, out, m->low, n, true);
+    gemv_n(m, l.ds->wo_b, out, m->ds->low, n, true);
 }
 
 // Draft MoE: 128 experts, top 3, plus the shared expert.
@@ -186,19 +186,19 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
 void ds_block(stbl_model *m, int L, int i, int n, int r0) {
     const Cfg &c = m->c;
     Layer &l = m->ds->D[L];
-    stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
+    stbl_hc_mixes_n(m->ds->pre_attn, m->ds->post, m->ds->comb, m->h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
                     c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.ds->norm[0], n, c.dim, c.eps, m->st);
     ds_attention(m, l, i, n, r0, m->xn, m->sub);
-    stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    stbl_hc_post_n(m->res, m->sub, m->h, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
-    stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->h, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1], c.hc, c.dim,
+    stbl_hc_mixes_n(m->ds->pre_ffn, m->ds->post, m->ds->comb, m->h, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1], c.hc, c.dim,
                     c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    stbl_hc_pre_n(m->t0, m->h, m->pre_attn, c.hc, c.dim, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->ds->pre_attn, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, l.ds->norm[1], n, c.dim, c.eps, m->st);
     ds_moe(m, L, n, m->xn, m->sub);
-    stbl_hc_post_n(m->res, m->sub, m->h, m->post, m->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    stbl_hc_post_n(m->res, m->sub, m->h, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
-    std::swap(m->pre_mix, m->pre_ffn);  // pre_ffn is written afresh before its next read
+    std::swap(m->ds->pre_mix, m->ds->pre_ffn);  // pre_ffn is written afresh before its next read
 }

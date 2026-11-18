@@ -16,14 +16,11 @@ struct stbl_model {
     cudaStream_t st = nullptr;
     int ctx = 0, pos = 0;
     std::string err;
-    // rope tables [ctx][rope/2][cos, sin]
-    float *rope_plain = nullptr, *rope_comp = nullptr;
     // activations
-    float *h, *h2, *res, *xn, *sub, *xq, *pre_mix, *pre_attn, *pre_ffn, *post, *comb;
-    // activations: [kMaxPos][...] per position, except idx_score (used one position at a time)
-    float *t0, *qr, *q, *o, *low, *idx_q, *idx_w, *idx_score, *kvs, *compk, *compg;
+    float *h, *h2, *res, *xn, *sub, *xq;
+    // activations: [kMaxPos][...] per position
+    float *t0;
     float *router, *moe_xq, *moe_g, *moe_u, *moe_mid, *moe_out, *moe_eo, *logits;
-    int *attn_idx;
     ExpertCache ec;
     // expert readers: one pinned stage and copy stream each; rfd: the shards' O_DIRECT descriptors when direct,
     // else f.fd (buffered)
@@ -31,20 +28,15 @@ struct stbl_model {
     bool direct = false;
     std::vector<uint8_t *> rstage;
     std::vector<cudaStream_t> rstream;
-    // per position: the latest index source layer's picks ([kMaxPos][index_topk] on the device) and their count
-    int *picks = nullptr;
-    int npick[kMaxPos] = {};
     std::vector<int> last_route;
     // STBL_LOOKAHEAD: guessed experts of layer pred_layer, and whether each was uncached when guessed;
     // la = {uncached guesses, of them routed, misses at guessed layers, of them guessed}
     int ahead = 0, pred_layer = -1;
     float *router2 = nullptr;
-    // STBL_LENS: the lens's mHC coefficients (post / comb unused), hc_pre and its normed row (router2's input)
-    bool lens = true;
+    // STBL_LENS (ds->lens): the look-ahead scores' events and pinned rows
     cudaEvent_t route2_ev[2] = {};  // by layer parity: the lens scores are in lens_h[parity]
     float *lens_h[2] = {};           // pinned: the lens scores [kMaxPos][experts] by layer parity
     bool lens_now[2] = {};           // by layer parity: moe_front queued the lens (block_front; not stbl_block_test)
-    float *lens_pre = nullptr, *lens_post = nullptr, *lens_comb = nullptr, *lens_t0 = nullptr, *lens_xn = nullptr;
     std::vector<int> pred;
     std::vector<char> pred_cold;
     uint64_t la[4] = {};
@@ -95,40 +87,19 @@ struct stbl_model {
     uint32_t tick = 0;
     bool early_on = false;  // STBL_EARLY=1 (off by default: the per-kernel gaps are on the GPU side, early1 -1.2%)
     bool etrace = false;   // STBL_EARLY_TRACE: host progress of the layer halves on stderr
-    float *b_in = nullptr, *b_out = nullptr;  // the back half's hc_post buffers
     // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
     bool graphs = true, graph_now = false, capturing = false;
-    bool attn_batch = true;  // STBL_ATTN_BATCH
-    // STBL_IDX_BATCH: scores [kMaxPos][ctx + 8]; key / candidate counts per index source layer [layers][2][kMaxPos]
-    // (pinned, and on the device); candidate blocks kept per query [kMaxPos][ib_ldk] and stbl_pf_cand's scratch
-    bool idx_batch = true;
-    bool idx_cand = true;  // STBL_IDX_CAND
-    bool idx_share = true;  // STBL_IDX_SHARE (0: off): index_batch's scores of several positions in one pass over the keys
-    float *ib_score = nullptr, *ib_bs = nullptr;
-    int *ib_nh = nullptr, *ib_nd = nullptr, *ib_nb = nullptr, *ib_cpicks = nullptr;
-    uint8_t *ib_keep = nullptr;
-    size_t ib_ldk = 0;
     // STBL_FUSE bits (default 3, =0 the plain kernels): 1 the attention side's small kernels fused (hc_pre + norm + quantization, q / kv norms with their
     // quantization and RoPE, the output RoPE + quantization), 2 the FFN side's (the routed experts' input quantized by the
     // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward (not with
-    // early fronts, which would overwrite moe_xq before the back half reads it); xq_attn: m->xq holds x's quantization
-    // for attention part 0 (block_front); xq2: q_norm's quantization.
-    int fuse = 3, fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm; 64: hc_pre on its own before the fused norm
-    bool fuse_xq = false, xq_attn = false;
+    // early fronts, which would overwrite moe_xq before the back half reads it); ds->xq_attn: m->xq holds x's quantization
+    // for attention part 0 (block_front); ds->xq2: q_norm's quantization.
+    int fuse = 3;
+    bool fuse_xq = false;
     // STBL_GEMV_MERGE bits: GEMVs that read the same input in one launch (stbl_gemv_multi, bit for bit the separate ones):
     // 1 the router with the look-ahead routers, 2 the shared expert's w1 + w3, 4 wq_a + wkv, 8 the compressor's wkv + wgate
     int gmerge = 15;
-    // STBL_HC_FUSE (default 1, =0 off): a layer half's hc_dot_pos + hc_mixes + hc_pre_norm in one launch (stbl_hc_fused, bit for bit)
-    bool hc_fuse = true;
-    // STBL_HC_RIDE=mask (default 254: 2..8 positions; 0: off; bit n - 1: forwards of n positions): a layer half's hc dot products + Sinkhorn
-    // (stbl_hc_fused's blocks writing pre / post / comb) ride in front of a later GEMV's grid, attention: wq_b, ffn: the shared
-    // expert's w1 + w3 (stbl_gemv_*_hc, bit for bit); stbl_hc_pre_norm alone stays in place. ride: queued by that GEMV.
-    int hc_ride = 254;
-    StblHcRide ride = {};
-    bool ride_on = false;
-    float *xq2 = nullptr;
     CUdeviceptr d_pos = 0;
-    float *pre_mix0 = nullptr, *h0 = nullptr;
     std::unordered_map<uint64_t, cudaGraphExec_t> gexec;
     Predictor pr[3];  // by ahead
     float *pr_one = nullptr, *pr_xs = nullptr, *pr_h = nullptr;
@@ -137,12 +108,8 @@ struct stbl_model {
     int spec = 0, sp_layer = -1, sp_nmiss = 0;
     FILE *spec_log = nullptr;
     FILE *guess_log = nullptr;  // STBL_GUESS_LOG
-    float *sp_h = nullptr, *sp_res = nullptr, *sp_sub = nullptr, *sp_sub0 = nullptr, *sp_xn = nullptr;
-    float *sp_pre_attn = nullptr, *sp_pre_ffn = nullptr, *sp_post = nullptr, *sp_comb = nullptr, *sp_router = nullptr;
-    float *sp_rh = nullptr, *sp_save = nullptr;
-    int *sp_picks = nullptr;
-    size_t sp_cap = 0, sp_used = 0;
-    std::vector<std::tuple<float *, float *, size_t>> sp_keep;
+    float *sp_h = nullptr, *sp_sub0 = nullptr, *sp_xn = nullptr, *sp_router = nullptr;
+    float *sp_rh = nullptr;
     std::vector<char> sp_cold;
     std::vector<float> sp_stale;
     float sp_wfrac = 0.f, sp_err = 0.f;
@@ -232,7 +199,6 @@ struct stbl_model {
     std::unique_ptr<Uring> ur;  // STBL_URING
     std::atomic<int> demand{0};  // demand reads in flight; prefetch readers wait while it is non-zero
     uint64_t pf[4] = {};         // issued, routed and landed, routed and still reading, cancelled
-    std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
     // the last forward's positions, and the log of the slots it overwrote (position j, saved copy)
     struct UndoRec {
         float *dst, *saved;
@@ -243,7 +209,6 @@ struct stbl_model {
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;
     size_t undo_cap = 0, undo_used = 0;
-    float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window slots' saved rows [layer][kMaxPos][head_dim]
     // STBL_HEAD_SCREEN: the FP8 head copy (ds_head8's or its own), per-row bounds, scratch, results [kMaxPos][4]; the
     // last screened forward's top logits (top1_n positions, -1: none); candidate counts per position, fallbacks, and
     // (=2) positions where screening and the full head disagree

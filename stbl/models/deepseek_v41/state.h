@@ -94,4 +94,51 @@ struct DsState {
     uint8_t *ds_head6 = nullptr;  // STBL_HEAD_MX6=2: head6, read by the draft's head in place of ds_head8
     std::vector<float> ds_conf;
     int ds_pos = 0;
+    // rope tables [ctx][rope/2][cos, sin]
+    float *rope_plain = nullptr, *rope_comp = nullptr;
+    // activations: the mHC coefficients
+    float *pre_mix, *pre_attn, *pre_ffn, *post, *comb;
+    // activations: [kMaxPos][...] per position, except idx_score (used one position at a time)
+    float *qr, *q, *o, *low, *idx_q, *idx_w, *idx_score, *kvs, *compk, *compg;
+    int *attn_idx;
+    // per position: the latest index source layer's picks ([kMaxPos][index_topk] on the device) and their count
+    int *picks = nullptr;
+    int npick[kMaxPos] = {};
+    // STBL_LENS: the lens's mHC coefficients (post / comb unused), hc_pre and its normed row (router2's input)
+    bool lens = true;
+    float *lens_pre = nullptr, *lens_post = nullptr, *lens_comb = nullptr, *lens_t0 = nullptr, *lens_xn = nullptr;
+    float *b_in = nullptr, *b_out = nullptr;  // the back half's hc_post buffers
+    bool attn_batch = true;  // STBL_ATTN_BATCH
+    // STBL_IDX_BATCH: scores [kMaxPos][ctx + 8]; key / candidate counts per index source layer [layers][2][kMaxPos]
+    // (pinned, and on the device); candidate blocks kept per query [kMaxPos][ib_ldk] and stbl_pf_cand's scratch
+    bool idx_batch = true;
+    bool idx_cand = true;  // STBL_IDX_CAND
+    bool idx_share = true;  // STBL_IDX_SHARE (0: off): index_batch's scores of several positions in one pass over the keys
+    float *ib_score = nullptr, *ib_bs = nullptr;
+    int *ib_nh = nullptr, *ib_nd = nullptr, *ib_nb = nullptr, *ib_cpicks = nullptr;
+    uint8_t *ib_keep = nullptr;
+    size_t ib_ldk = 0;
+    // STBL_FUSE (stbl_model::fuse): fuse_skip, xq_attn and xq2
+    int fuse_skip = 0;  // STBL_FUSE_SKIP (debug): bit-1 parts left plain: 1 attn norm, 2 q norm, 4 kv, 8 index q, 16 output, 32 ffn / output norm; 64: hc_pre on its own before the fused norm
+    bool xq_attn = false;
+    float *xq2 = nullptr;
+    // STBL_HC_FUSE (default 1, =0 off): a layer half's hc_dot_pos + hc_mixes + hc_pre_norm in one launch (stbl_hc_fused, bit for bit)
+    bool hc_fuse = true;
+    // STBL_HC_RIDE=mask (default 254: 2..8 positions; 0: off; bit n - 1: forwards of n positions): a layer half's hc dot products + Sinkhorn
+    // (stbl_hc_fused's blocks writing pre / post / comb) ride in front of a later GEMV's grid, attention: wq_b, ffn: the shared
+    // expert's w1 + w3 (stbl_gemv_*_hc, bit for bit); stbl_hc_pre_norm alone stays in place. ride: queued by that GEMV.
+    int hc_ride = 254;
+    StblHcRide ride = {};
+    bool ride_on = false;
+    float *pre_mix0 = nullptr, *h0 = nullptr;  // STBL_GRAPH: the buffers pre_mix and h start a forward in (gkey)
+    // STBL_SPEC_LOG / STBL_SPEC_CHECK / STBL_SPEC_PF: the guess's front half (spec_front) scratch, the save area of the
+    // attention's cache writes
+    float *sp_res = nullptr, *sp_sub = nullptr;
+    float *sp_pre_attn = nullptr, *sp_pre_ffn = nullptr, *sp_post = nullptr, *sp_comb = nullptr;
+    float *sp_save = nullptr;
+    int *sp_picks = nullptr;
+    size_t sp_cap = 0, sp_used = 0;
+    std::vector<std::tuple<float *, float *, size_t>> sp_keep;
+    std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
+    float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window slots' saved rows [layer][kMaxPos][head_dim]
 };

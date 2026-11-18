@@ -159,7 +159,7 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
             return 0;
         }
         CK(cudaMemcpyAsync(m->h, h_in, n * 4, cudaMemcpyHostToDevice, m->st));
-        CK(cudaMemcpyAsync(m->pre_mix, pre_in, (size_t)c.hc * 4, cudaMemcpyHostToDevice, m->st));
+        CK(cudaMemcpyAsync(m->ds->pre_mix, pre_in, (size_t)c.hc * 4, cudaMemcpyHostToDevice, m->st));
         if (m->L[il].ds->engram >= 0 && stage != 2) {
             read_engram(m, 1);
             engram(m, il, 1);
@@ -167,7 +167,7 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
         if (stage != 1) block_front(m, il, 1), block_back(m, il, 1);
         CK(cudaStreamSynchronize(m->st));
         CK(cudaMemcpy(h_out, m->h, n * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(pre_out, m->pre_mix, (size_t)c.hc * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(pre_out, m->ds->pre_mix, (size_t)c.hc * 4, cudaMemcpyDeviceToHost));
         return 0;
     } catch (const std::exception &e) {
         m->err = e.what();

@@ -23,12 +23,12 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     embed_rows(m, tokens, n);
     for (int j = 0; j < n; j++) {
         stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
-        CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
+        CK(cudaMemcpyAsync(m->ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
     // Early fronts (not with timing, dumps or the host candidate path, which sync the stream; STBL_IDX_BATCH has none):
     // layer il + 1's front half is queued on s2 before layer il's back half, so its launches overlap the host's waits
     // for routing and reads; the flag keeps the GPU order of the plain sequence.
-    const bool host_cand = !(m->idx_batch && m->attn_batch) && c.ds->cand_layer >= 0 && m->pos + n > (int64_t)c.ds->cand_blocks * c.ds->cand_block;
+    const bool host_cand = !(m->ds->idx_batch && m->ds->attn_batch) && c.ds->cand_layer >= 0 && m->pos + n > (int64_t)c.ds->cand_blocks * c.ds->cand_block;
     const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !host_cand;
     cudaStream_t main = m->st, front = early ? m->s2 : m->st;
     m->graph_now = m->graphs && !early && !m->timing && !m->dump_attn;
@@ -71,8 +71,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     m->graph_now = false;
     m->fuse_xq = false;
     mark(m, T_HEAD);
-    if (!(m->fuse & 1) || (m->fuse_skip & 32) || !stbl_hc_pre_norm(m->xn, nullptr, m->t0, m->h, m->pre_mix, m->out_norm, c.hc, c.dim, c.eps, n, m->st)) {
-        stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+    if (!(m->fuse & 1) || (m->ds->fuse_skip & 32) || !stbl_hc_pre_norm(m->xn, nullptr, m->t0, m->h, m->ds->pre_mix, m->out_norm, c.hc, c.dim, c.eps, n, m->st)) {
+        stbl_hc_pre_n(m->t0, m->h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
         stbl_rms_norm(m->xn, m->t0, m->out_norm, n, c.dim, c.eps, m->st);
     }
     const bool screen = m->head_screen == 2 || (m->head_screen == 1 && !logits_out);

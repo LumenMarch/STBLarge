@@ -56,8 +56,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
     CK(cudaStreamCreateWithPriority(&m->st, cudaStreamNonBlocking, prio_hi));
 
-    m->rope_plain = rope_table(c.ds->rope, ctx, 0, g.u32("rope_theta"), 1, 0, 0);
-    m->rope_comp = rope_table(c.ds->rope, ctx, g.f32("rope_scaling.original_max_position_embeddings"),
+    m->ds->rope_plain = rope_table(c.ds->rope, ctx, 0, g.u32("rope_theta"), 1, 0, 0);
+    m->ds->rope_comp = rope_table(c.ds->rope, ctx, g.f32("rope_scaling.original_max_position_embeddings"),
                               g.u32("compress_rope_theta"), g.f32("rope_scaling.factor"),
                               g.f32("rope_scaling.beta_fast"), g.f32("rope_scaling.beta_slow"));
 
@@ -307,13 +307,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->h = dalloc(NP * n); m->h2 = dalloc(NP * n); m->res = dalloc(NP * n);
     m->xn = dalloc(NP * c.dim); m->sub = dalloc(NP * c.dim);
     m->xq = dalloc(NP * std::max<size_t>(qd, 32768));
-    m->pre_mix = dalloc(NP * c.hc); m->pre_attn = dalloc(NP * c.hc); m->pre_ffn = dalloc(NP * c.hc);
-    m->post = dalloc(NP * c.hc); m->comb = dalloc(NP * c.hc * c.hc);
-    m->t0 = dalloc(NP * std::max<size_t>(c.dim, qd)); m->qr = dalloc(NP * c.ds->q_rank); m->q = dalloc(NP * qd);
-    m->o = dalloc(NP * qd);
-    m->kvs = dalloc(NP * c.ds->head_dim); m->compk = dalloc(NP * c.ds->head_dim); m->compg = dalloc(NP * c.ds->head_dim);
-    m->low = dalloc(NP * c.ds->o_groups * c.ds->o_rank);
-    m->idx_q = dalloc(NP * c.ds->ih * c.ds->idim); m->idx_w = dalloc(NP * c.ds->ih); m->idx_score = dalloc(ctx);
+    m->ds->pre_mix = dalloc(NP * c.hc); m->ds->pre_attn = dalloc(NP * c.hc); m->ds->pre_ffn = dalloc(NP * c.hc);
+    m->ds->post = dalloc(NP * c.hc); m->ds->comb = dalloc(NP * c.hc * c.hc);
+    m->t0 = dalloc(NP * std::max<size_t>(c.dim, qd)); m->ds->qr = dalloc(NP * c.ds->q_rank); m->ds->q = dalloc(NP * qd);
+    m->ds->o = dalloc(NP * qd);
+    m->ds->kvs = dalloc(NP * c.ds->head_dim); m->ds->compk = dalloc(NP * c.ds->head_dim); m->ds->compg = dalloc(NP * c.ds->head_dim);
+    m->ds->low = dalloc(NP * c.ds->o_groups * c.ds->o_rank);
+    m->ds->idx_q = dalloc(NP * c.ds->ih * c.ds->idim); m->ds->idx_w = dalloc(NP * c.ds->ih); m->ds->idx_score = dalloc(ctx);
     m->router = dalloc(3 * NP * c.experts); m->moe_xq = dalloc(NP * c.dim);  // router, router2, router3 (moe_front)
     m->moe_g = dalloc(NP * c.topk * c.inter);  // one row per (position, rank) pair; also the shared expert's
     m->moe_u = dalloc(NP * c.topk * c.inter); m->moe_mid = dalloc(NP * c.topk * c.inter);
@@ -341,15 +341,15 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         CK(cudaEventCreateWithFlags(&m->wave_ev, cudaEventDisableTiming));
     }
     if (const char *gr = getenv("STBL_GRAPH"); gr && gr[0]) m->graphs = atoi(gr) != 0;
-    if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) m->attn_batch = atoi(ab) != 0;
+    if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) m->ds->attn_batch = atoi(ab) != 0;
     if (const char *fz = getenv("STBL_FUSE"); fz && fz[0]) m->fuse = atoi(fz) & 3;
-    if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->fuse_skip = atoi(fs);
+    if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->ds->fuse_skip = atoi(fs);
     if (const char *gm = getenv("STBL_GEMV_MERGE"); gm && gm[0]) m->gmerge = atoi(gm) & 15;
-    if (const char *hf = getenv("STBL_HC_FUSE"); hf && hf[0]) m->hc_fuse = atoi(hf) != 0;
-    if (const char *hr = getenv("STBL_HC_RIDE"); hr && hr[0]) m->hc_ride = atoi(hr) & 255;
-    m->xq2 = dalloc(NP * c.ds->q_rank);
+    if (const char *hf = getenv("STBL_HC_FUSE"); hf && hf[0]) m->ds->hc_fuse = atoi(hf) != 0;
+    if (const char *hr = getenv("STBL_HC_RIDE"); hr && hr[0]) m->ds->hc_ride = atoi(hr) & 255;
+    m->ds->xq2 = dalloc(NP * c.ds->q_rank);
     CU(cuMemAlloc(&m->d_pos, 4));
-    m->pre_mix0 = m->pre_mix, m->h0 = m->h;
+    m->ds->pre_mix0 = m->ds->pre_mix, m->ds->h0 = m->h;
     if (const char *et = getenv("STBL_EARLY_TRACE"); et && et[0]) m->etrace = atoi(et) != 0;
     CUmoduleLoadingMode lm;
     CU(cuModuleGetLoadingMode(&lm));
@@ -359,17 +359,17 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     m->undo_cap = (size_t)c.layers * NP * 3 * c.ds->head_dim;
     m->undo_mem = dalloc(m->undo_cap);
-    m->undo_win = dalloc((size_t)c.layers * kMaxPos * c.ds->head_dim);
+    m->ds->undo_win = dalloc((size_t)c.layers * kMaxPos * c.ds->head_dim);
     const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
     m->ahead = ahead && ahead[0] ? atoi(ahead) : 0;
     m->prefetch = pf && pf[0] ? atoi(pf) : 5;
     const char *pf2 = getenv("STBL_PREFETCH2");
     m->prefetch2 = m->prefetch > 0 && pf2 && pf2[0] ? atoi(pf2) : 0;
     m->ahead = std::max(m->ahead, m->prefetch);
-    if (const char *ln = getenv("STBL_LENS"); ln && ln[0]) m->lens = atoi(ln) != 0;
-    if (m->lens) {
-        m->lens_pre = dalloc(NP * c.hc), m->lens_post = dalloc(NP * c.hc), m->lens_comb = dalloc(NP * c.hc * c.hc);
-        m->lens_t0 = dalloc(NP * c.dim), m->lens_xn = dalloc(NP * c.dim);
+    if (const char *ln = getenv("STBL_LENS"); ln && ln[0]) m->ds->lens = atoi(ln) != 0;
+    if (m->ds->lens) {
+        m->ds->lens_pre = dalloc(NP * c.hc), m->ds->lens_post = dalloc(NP * c.hc), m->ds->lens_comb = dalloc(NP * c.hc * c.hc);
+        m->ds->lens_t0 = dalloc(NP * c.dim), m->ds->lens_xn = dalloc(NP * c.dim);
         CK(cudaMallocHost(&m->lens_h[0], 2 * NP * c.experts * sizeof(float)));
         m->lens_h[1] = m->lens_h[0] + NP * c.experts;
     }
@@ -460,24 +460,24 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
     m->ds->eng_vals = dalloc(NP * 64 * 256); m->ds->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
     m->logits = dalloc(NP * c.vocab);
-    CK(cudaMalloc(&m->attn_idx, NP * (c.ds->window + c.ds->index_topk + 8) * sizeof(int)));
-    CK(cudaMalloc(&m->picks, NP * c.ds->index_topk * sizeof(int)));
-    if (const char *v = getenv("STBL_IDX_BATCH"); v && v[0]) m->idx_batch = atoi(v) != 0;
-    if (const char *v = getenv("STBL_IDX_SHARE"); v && v[0]) m->idx_share = atoi(v) != 0;
-    if (c.ds->idim != 128) m->idx_batch = false;  // stbl_pf_index_score's width
-    if (const char *v = getenv("STBL_IDX_CAND"); v && v[0]) m->idx_cand = atoi(v) != 0;
+    CK(cudaMalloc(&m->ds->attn_idx, NP * (c.ds->window + c.ds->index_topk + 8) * sizeof(int)));
+    CK(cudaMalloc(&m->ds->picks, NP * c.ds->index_topk * sizeof(int)));
+    if (const char *v = getenv("STBL_IDX_BATCH"); v && v[0]) m->ds->idx_batch = atoi(v) != 0;
+    if (const char *v = getenv("STBL_IDX_SHARE"); v && v[0]) m->ds->idx_share = atoi(v) != 0;
+    if (c.ds->idim != 128) m->ds->idx_batch = false;  // stbl_pf_index_score's width
+    if (const char *v = getenv("STBL_IDX_CAND"); v && v[0]) m->ds->idx_cand = atoi(v) != 0;
     // fewer kept keys than picks possible past the threshold: the masked full row
-    if ((int64_t)(c.ds->cand_blocks - 1) * c.ds->cand_block + 1 < c.ds->index_topk) m->idx_cand = false;
-    if (m->idx_batch && m->attn_batch) {
-        m->ib_score = dalloc(NP * ((size_t)m->ctx + 8));
-        CK(cudaMalloc(&m->ib_nd, (size_t)c.layers * 2 * NP * sizeof(int)));
-        CK(cudaMallocHost(&m->ib_nh, (size_t)c.layers * 2 * NP * sizeof(int)));
+    if ((int64_t)(c.ds->cand_blocks - 1) * c.ds->cand_block + 1 < c.ds->index_topk) m->ds->idx_cand = false;
+    if (m->ds->idx_batch && m->ds->attn_batch) {
+        m->ds->ib_score = dalloc(NP * ((size_t)m->ctx + 8));
+        CK(cudaMalloc(&m->ds->ib_nd, (size_t)c.layers * 2 * NP * sizeof(int)));
+        CK(cudaMallocHost(&m->ds->ib_nh, (size_t)c.layers * 2 * NP * sizeof(int)));
         if (c.ds->cand_layer >= 0 && m->ctx > (int64_t)c.ds->cand_blocks * c.ds->cand_block) {
-            m->ib_ldk = (size_t)m->ctx / c.ds->cand_block + 8;
-            CK(cudaMalloc(&m->ib_keep, NP * m->ib_ldk));
-            m->ib_bs = dalloc(NP * m->ib_ldk);
-            CK(cudaMalloc(&m->ib_nb, NP * sizeof(int)));
-            CK(cudaMalloc(&m->ib_cpicks, NP * c.ds->cand_blocks * sizeof(int)));
+            m->ds->ib_ldk = (size_t)m->ctx / c.ds->cand_block + 8;
+            CK(cudaMalloc(&m->ds->ib_keep, NP * m->ds->ib_ldk));
+            m->ds->ib_bs = dalloc(NP * m->ds->ib_ldk);
+            CK(cudaMalloc(&m->ds->ib_nb, NP * sizeof(int)));
+            CK(cudaMalloc(&m->ds->ib_cpicks, NP * c.ds->cand_blocks * sizeof(int)));
         }
     }
     CK(cudaDeviceSynchronize());  // the uploads and memsets above ran on the legacy stream, which m->st does not wait for
@@ -586,13 +586,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         CK(cudaEventCreateWithFlags(&m->sp_ready, cudaEventDisableTiming));
         int rmax = 1;
         for (int r : c.ds->ratio) rmax = std::max(rmax, r);
-        m->sp_h = dalloc(NP * n), m->sp_res = dalloc(NP * n);
-        m->sp_sub = dalloc(NP * c.dim), m->sp_sub0 = dalloc(NP * c.dim), m->sp_xn = dalloc(NP * c.dim);
-        m->sp_pre_attn = dalloc(NP * c.hc), m->sp_pre_ffn = dalloc(NP * c.hc), m->sp_post = dalloc(NP * c.hc);
-        m->sp_comb = dalloc(NP * c.hc * c.hc), m->sp_router = dalloc(NP * c.experts);
-        m->sp_cap = (NP + 2 * rmax + NP + 1) * (size_t)c.ds->head_dim + (NP + 1) * (size_t)c.ds->idim;
-        m->sp_save = dalloc(m->sp_cap);
-        CK(cudaMalloc(&m->sp_picks, NP * c.ds->index_topk * sizeof(int)));
+        m->sp_h = dalloc(NP * n), m->ds->sp_res = dalloc(NP * n);
+        m->ds->sp_sub = dalloc(NP * c.dim), m->sp_sub0 = dalloc(NP * c.dim), m->sp_xn = dalloc(NP * c.dim);
+        m->ds->sp_pre_attn = dalloc(NP * c.hc), m->ds->sp_pre_ffn = dalloc(NP * c.hc), m->ds->sp_post = dalloc(NP * c.hc);
+        m->ds->sp_comb = dalloc(NP * c.hc * c.hc), m->sp_router = dalloc(NP * c.experts);
+        m->ds->sp_cap = (NP + 2 * rmax + NP + 1) * (size_t)c.ds->head_dim + (NP + 1) * (size_t)c.ds->idim;
+        m->ds->sp_save = dalloc(m->ds->sp_cap);
+        CK(cudaMalloc(&m->ds->sp_picks, NP * c.ds->index_topk * sizeof(int)));
         CK(cudaMallocHost(&m->sp_rh, NP * c.experts * sizeof(float)));
         m->sp_router2 = dalloc(NP * c.experts);
         for (int i = 0; i < 2; i++) {

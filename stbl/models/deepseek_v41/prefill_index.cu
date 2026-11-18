@@ -21,7 +21,7 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
         }
         CK(cudaMemcpyAsync(nd, nh, gn * sizeof(int), cudaMemcpyHostToDevice, m->st));
         const size_t lds = (size_t)m->ctx + 8;
-        if (m->idx_cand && maxm > 0 && il > c.ds->cand_layer) {  // STBL_IDX_CAND: only the kept blocks' keys (stbl_pf_cand's scratch)
+        if (m->ds->idx_cand && maxm > 0 && il > c.ds->cand_layer) {  // STBL_IDX_CAND: only the kept blocks' keys (stbl_pf_cand's scratch)
             if (!p.ckeep) throw std::runtime_error("prefill: no candidate buffers");
             CK(cudaMemcpyAsync(md, mh, gn * sizeof(int), cudaMemcpyHostToDevice, m->st));
             int maxl = 0;

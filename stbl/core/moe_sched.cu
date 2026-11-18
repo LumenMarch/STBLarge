@@ -122,29 +122,29 @@ std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
 void lens_input(stbl_model *m, int il, const float *res, int n) {
     const Cfg &c = m->c;
     const Layer &t = m->L[il + 1];
-    if (!stbl_lens_pre(m->lens_pre, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim, c.eps, c.ds->hc_eps, n, m->st))
-        stbl_hc_mixes_n(m->lens_pre, m->lens_post, m->lens_comb, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim,
+    if (!stbl_lens_pre(m->ds->lens_pre, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim, c.eps, c.ds->hc_eps, n, m->st))
+        stbl_hc_mixes_n(m->ds->lens_pre, m->ds->lens_post, m->ds->lens_comb, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim,
                         c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    if (!stbl_hc_pre_norm(m->lens_xn, nullptr, m->lens_t0, res, m->lens_pre, t.ds->norm[1], c.hc, c.dim, c.eps, n, m->st)) {
-        stbl_hc_pre_n(m->lens_t0, res, m->lens_pre, c.hc, c.dim, n, m->st);
-        stbl_rms_norm(m->lens_xn, m->lens_t0, t.ds->norm[1], n, c.dim, c.eps, m->st);
+    if (!stbl_hc_pre_norm(m->ds->lens_xn, nullptr, m->ds->lens_t0, res, m->ds->lens_pre, t.ds->norm[1], c.hc, c.dim, c.eps, n, m->st)) {
+        stbl_hc_pre_n(m->ds->lens_t0, res, m->ds->lens_pre, c.hc, c.dim, n, m->st);
+        stbl_rms_norm(m->ds->lens_xn, m->ds->lens_t0, t.ds->norm[1], n, c.dim, c.eps, m->st);
     }
 }
 
 // generic: deepseek
 // STBL_HC_RIDE: the pending hc blocks on their own when the GEMV meant to carry them did not
 void ride_flush(stbl_model *m, int n) {
-    if (!m->ride_on) return;
-    m->ride_on = false;
-    if (!stbl_hc_ride_alone(&m->ride, n, m->st)) throw std::runtime_error("STBL_HC_RIDE: hc shape not covered");
+    if (!m->ds->ride_on) return;
+    m->ds->ride_on = false;
+    if (!stbl_hc_ride_alone(&m->ds->ride, n, m->st)) throw std::runtime_error("STBL_HC_RIDE: hc shape not covered");
 }
 // generic: deepseek
 // STBL_HC_RIDE: whether this layer half's hc blocks ride (then pending in m->ride)
 bool ride_set(stbl_model *m, int n, float *pre, const float *x, const float *fn, const float *scale, const float *base) {
     const Cfg &c = m->c;
-    if (!(m->hc_ride >> (n - 1) & 1) || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
-    m->ride = {pre, m->post, m->comb, scale, base, x, fn, c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps};
-    m->ride_on = true;
+    if (!(m->ds->hc_ride >> (n - 1) & 1) || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
+    m->ds->ride = {pre, m->ds->post, m->ds->comb, scale, base, x, fn, c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps};
+    m->ds->ride_on = true;
     return true;
 }
 
@@ -158,7 +158,7 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
     mark(m, T_ROUTER);
     const bool ahead = m->ahead > 0 && il + 1 < c.layers, ahead2 = (m->prefetch2 > 0 || m->guess_log) && il + 2 < c.layers;
     const bool learned1 = ahead && m->pr[1].rank > 0, learned2 = ahead2 && m->pr[2].rank > 0;
-    const bool lens = ahead && res && m->lens;
+    const bool lens = ahead && res && m->ds->lens;
     const bool a1 = ahead && !lens;  // router2 with the others (STBL_LENS: after route_ev, on the lens)
     if (!res) m->lens_now[il & 1] = false;  // stbl_block_test (block_front sets it, outside its graph)
     // STBL_FUSE bit 2: router, router2, router3 are consecutive [kMaxPos][E] blocks (as in route_h): the routers' scores
@@ -207,7 +207,7 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
                     : cudaEventRecord(m->route_ev[il & 1], m->st));
     if (lens) {
         lens_input(m, il, res, n);
-        router_gemv(m->L[il + 1], m->router2, m->lens_xn, E, c.dim, n, m->st);
+        router_gemv(m->L[il + 1], m->router2, m->ds->lens_xn, E, c.dim, n, m->st);
         stbl_sqrt_softplus_to(m->lens_h[il & 1], m->router2, n * E, m->st);
         CK(m->capturing ? cudaEventRecordWithFlags(m->route2_ev[il & 1], m->st, cudaEventRecordExternal)
                         : cudaEventRecord(m->route2_ev[il & 1], m->st));
@@ -224,8 +224,8 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
         float *sy[2] = {m->moe_g, m->moe_u};
         const void *sw[2] = {l.sh_w1.w, l.sh_w3.w}, *ss[2] = {l.sh_w1.s, l.sh_w3.s};
         const int sr[2] = {l.sh_w1.rows, l.sh_w3.rows}, s1[2] = {1, 1};
-        if (sm && m->ride_on && stbl_gemv_multi_hc(&m->ride, 2, sy, sw, ss, sr, s1, sxq, l.sh_w1.k, n, m->st)) {
-            m->ride_on = false;
+        if (sm && m->ds->ride_on && stbl_gemv_multi_hc(&m->ds->ride, 2, sy, sw, ss, sr, s1, sxq, l.sh_w1.k, n, m->st)) {
+            m->ds->ride_on = false;
         } else if (!sm || !stbl_gemv_multi(1, 2, sy, sw, ss, sr, s1, sxq, 0, l.sh_w1.k, n, m->st)) {
             stbl_gemv_fp8_n(m->moe_g, l.sh_w1.w, l.sh_w1.s, sxq, l.sh_w1.rows, l.sh_w1.k, 1, n, m->st);
             stbl_gemv_fp8_n(m->moe_u, l.sh_w3.w, l.sh_w3.s, sxq, l.sh_w3.rows, l.sh_w3.k, 1, n, m->st);

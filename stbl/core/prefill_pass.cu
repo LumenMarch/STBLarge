@@ -217,7 +217,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         for (int il = 0; il < c.layers; il++) {
             Layer &l = m->L[il];
             const int ratio = c.ds->ratio[il];
-            const float *rope_t = ratio ? m->rope_comp : m->rope_plain;
+            const float *rope_t = ratio ? m->ds->rope_comp : m->ds->rope_plain;
             // ---- stage 1, sub-chunk by sub-chunk: Engram, attention, the FFN input and the routers
             // compressor groups: the pass's rows of compk / compg start at row `lead` (the earlier positions of the
             // first group come from the state)
@@ -295,10 +295,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                                 float *key = l.ds->idx_k + (size_t)gs * c.ds->idim;
                                 pf_linear(m, p, l.ds->idx_wk, p.keys, lat, ng, true);
                                 stbl_rms_norm(key, p.keys, l.ds->idx_k_norm, ng, c.ds->idim, c.eps, m->st);
-                                stbl_pf_rope(key, c.ds->idim, m->rope_comp, gs * ratio, ratio, ng, 1, c.ds->idim, c.ds->rope, 0, m->st);
+                                stbl_pf_rope(key, c.ds->idim, m->ds->rope_comp, gs * ratio, ratio, ng, 1, c.ds->idim, c.ds->rope, 0, m->st);
                                 stbl_act_quant_fp4(key, ng * c.ds->idim, 32, 0, m->st);
                             }
-                            stbl_pf_rope(lat, hd, m->rope_comp, gs * ratio, ratio, ng, 1, hd, c.ds->rope, 0, m->st);
+                            stbl_pf_rope(lat, hd, m->ds->rope_comp, gs * ratio, ratio, ng, 1, hd, c.ds->rope, 0, m->st);
                             stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
                         }
                     }

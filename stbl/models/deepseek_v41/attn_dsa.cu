@@ -43,21 +43,21 @@ void index_pick(stbl_model *m, int il, int j, int comp_len) {
     const Cfg &c = m->c;
     const Layer &owner = m->L[owner_of(c, il)];
     const int k = std::min(c.ds->index_topk, comp_len);
-    int *picks = m->picks + (size_t)j * c.ds->index_topk;
-    m->npick[j] = k;
+    int *picks = m->ds->picks + (size_t)j * c.ds->index_topk;
+    m->ds->npick[j] = k;
     const bool host = c.ds->cand_layer >= 0 && m->pos + j + 1 > (int64_t)c.ds->cand_blocks * c.ds->cand_block;
     if (comp_len > k || host)
-        stbl_index_score(m->idx_score, m->idx_q + (size_t)j * c.ds->ih * c.ds->idim, owner.ds->idx_k, m->idx_w + (size_t)j * c.ds->ih,
+        stbl_index_score(m->ds->idx_score, m->ds->idx_q + (size_t)j * c.ds->ih * c.ds->idim, owner.ds->idx_k, m->ds->idx_w + (size_t)j * c.ds->ih,
                          comp_len, c.ds->ih, c.ds->idim, m->st);
     if (!host) {
-        stbl_index_topk(picks, m->idx_score, comp_len, k, c.ds->window, m->st);
+        stbl_index_topk(picks, m->ds->idx_score, comp_len, k, c.ds->window, m->st);
         return;
     }
-    std::vector<float> s = to_host(m, m->idx_score, comp_len);
+    std::vector<float> s = to_host(m, m->ds->idx_score, comp_len);
     if (il == c.ds->cand_layer) {
-        m->cand[j] = candidate_mask(s, comp_len, c.ds->cand_blocks, c.ds->cand_block);
+        m->ds->cand[j] = candidate_mask(s, comp_len, c.ds->cand_blocks, c.ds->cand_block);
     } else if (c.ds->cand_layer >= 0 && il > c.ds->cand_layer) {
-        for (int i = 0; i < comp_len; i++) if (!m->cand[j][i]) s[i] = -INFINITY;
+        for (int i = 0; i < comp_len; i++) if (!m->ds->cand[j][i]) s[i] = -INFINITY;
     }
     std::vector<int> o(comp_len);
     std::iota(o.begin(), o.end(), 0);
@@ -77,13 +77,13 @@ void index_batch(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     const Layer &owner = m->L[owner_of(c, il)];
     const int ratio = c.ds->ratio[il];
-    int *nh = m->ib_nh + (size_t)il * 2 * kMaxPos, *mh = nh + kMaxPos;
-    int *nd = m->ib_nd + (size_t)il * 2 * kMaxPos, *md = nd + kMaxPos;
+    int *nh = m->ds->ib_nh + (size_t)il * 2 * kMaxPos, *mh = nh + kMaxPos;
+    int *nd = m->ds->ib_nd + (size_t)il * 2 * kMaxPos, *md = nd + kMaxPos;
     int maxn = 0, maxm = 0;
     for (int j = 0; j < n; j++) {
         const int64_t pos = m->pos + j;
         nh[j] = (int)((pos + 1) / ratio);
-        m->npick[j] = std::min(c.ds->index_topk, nh[j]);
+        m->ds->npick[j] = std::min(c.ds->index_topk, nh[j]);
         maxn = std::max(maxn, nh[j]);
         const bool cand = c.ds->cand_layer >= 0 && il >= c.ds->cand_layer && pos + 1 > (int64_t)c.ds->cand_blocks * c.ds->cand_block;
         mh[j] = cand ? nh[j] : 0;
@@ -91,40 +91,40 @@ void index_batch(stbl_model *m, int il, int n) {
     }
     CK(cudaMemcpyAsync(nd, nh, 2 * kMaxPos * sizeof(int), cudaMemcpyHostToDevice, m->st));
     const size_t lds = (size_t)m->ctx + 8;
-    if (m->idx_cand && maxm > 0 && il > c.ds->cand_layer) {  // STBL_IDX_CAND: only the kept blocks' keys (stbl_pf_cand's scratch)
-        if (!m->ib_keep) throw std::runtime_error("no candidate buffers");
+    if (m->ds->idx_cand && maxm > 0 && il > c.ds->cand_layer) {  // STBL_IDX_CAND: only the kept blocks' keys (stbl_pf_cand's scratch)
+        if (!m->ds->ib_keep) throw std::runtime_error("no candidate buffers");
         int maxl = 0;
         for (int j = 0; j < n; j++) maxl = std::max(maxl, mh[j] ? std::min(nh[j], c.ds->cand_blocks * c.ds->cand_block) : nh[j]);
-        stbl_pf_index_cand(m->picks, c.ds->index_topk, m->ib_score, lds, m->idx_q, owner.ds->idx_k, m->idx_w, nd, md, m->ib_keep,
-                           m->ib_ldk, m->ib_cpicks, m->ib_nb, maxl, n, c.ds->cand_block, c.ds->cand_blocks, c.ds->ih, c.ds->index_topk, c.ds->window,
+        stbl_pf_index_cand(m->ds->picks, c.ds->index_topk, m->ds->ib_score, lds, m->ds->idx_q, owner.ds->idx_k, m->ds->idx_w, nd, md, m->ds->ib_keep,
+                           m->ds->ib_ldk, m->ds->ib_cpicks, m->ds->ib_nb, maxl, n, c.ds->cand_block, c.ds->cand_blocks, c.ds->ih, c.ds->index_topk, c.ds->window,
                            m->st);
         return;
     }
     if (maxn > c.ds->index_topk)
-        (m->idx_share && n > 1 ? stbl_pf_index_score_q : stbl_pf_index_score)(m->ib_score, lds, m->idx_q, owner.ds->idx_k, m->idx_w, nd,
+        (m->ds->idx_share && n > 1 ? stbl_pf_index_score_q : stbl_pf_index_score)(m->ds->ib_score, lds, m->ds->idx_q, owner.ds->idx_k, m->ds->idx_w, nd,
                                                                               maxn, c.ds->ih, n, m->st);
     if (maxm > 0) {
-        if (!m->ib_keep) throw std::runtime_error("no candidate buffers");
+        if (!m->ds->ib_keep) throw std::runtime_error("no candidate buffers");
         if (il == c.ds->cand_layer)
-            stbl_pf_cand(m->ib_keep, m->ib_ldk, m->ib_bs, m->ib_ldk, m->ib_nb, m->ib_cpicks, m->ib_score, lds, md, maxm, n,
+            stbl_pf_cand(m->ds->ib_keep, m->ds->ib_ldk, m->ds->ib_bs, m->ds->ib_ldk, m->ds->ib_nb, m->ds->ib_cpicks, m->ds->ib_score, lds, md, maxm, n,
                          c.ds->cand_block, c.ds->cand_blocks, m->st);
         else
-            stbl_pf_cand_mask(m->ib_score, lds, m->ib_keep, m->ib_ldk, md, maxm, n, c.ds->cand_block, m->st);
+            stbl_pf_cand_mask(m->ds->ib_score, lds, m->ds->ib_keep, m->ds->ib_ldk, md, maxm, n, c.ds->cand_block, m->st);
     }
-    stbl_pf_index_topk(m->picks, c.ds->index_topk, m->ib_score, lds, nd, n, c.ds->index_topk, c.ds->window, m->st);
+    stbl_pf_index_topk(m->ds->picks, c.ds->index_topk, m->ds->ib_score, lds, nd, n, c.ds->index_topk, c.ds->window, m->st);
 }
 
 // low = wo_a o, grouped (block-diagonal over the o_groups); the exact FP8 copy when there is one.
 void wo_a_gemv(stbl_model *m, const Layer &l, int n) {
     const Cfg &c = m->c;
     const size_t qd = (size_t)c.ds->heads * c.ds->head_dim;
-    if (l.ds->wo_a8) stbl_gemv_fp8w_n(m->low, l.ds->wo_a8, l.ds->wo_a8s, m->o, qd, c.ds->o_groups * c.ds->o_rank, (int)qd / c.ds->o_groups, 1, c.ds->o_rank, n, m->st);
-    else stbl_gemv_bf16_n(m->low, l.ds->wo_a.w, m->o, qd, c.ds->o_groups * c.ds->o_rank, (int)qd / c.ds->o_groups, 1, c.ds->o_rank, n, m->st);
+    if (l.ds->wo_a8) stbl_gemv_fp8w_n(m->ds->low, l.ds->wo_a8, l.ds->wo_a8s, m->ds->o, qd, c.ds->o_groups * c.ds->o_rank, (int)qd / c.ds->o_groups, 1, c.ds->o_rank, n, m->st);
+    else stbl_gemv_bf16_n(m->ds->low, l.ds->wo_a.w, m->ds->o, qd, c.ds->o_groups * c.ds->o_rank, (int)qd / c.ds->o_groups, 1, c.ds->o_rank, n, m->st);
 }
 
 // RoPE of the forward's positions pos .. pos + n - 1 (in a graph forward the first one is read from d_pos).
 void rope_pos(stbl_model *m, int ratio, float *x, size_t xs, int n, int heads, int width, int inverse) {
-    const float *t = ratio ? m->rope_comp : m->rope_plain;
+    const float *t = ratio ? m->ds->rope_comp : m->ds->rope_plain;
     if (m->graph_now) stbl_rope_n_at(x, xs, t, (const int *)m->d_pos, n, heads, width, m->c.ds->rope, inverse, m->st);
     else stbl_rope_n(x, xs, t + (size_t)m->pos * m->c.ds->rope, n, heads, width, m->c.ds->rope, inverse, m->st);
 }
@@ -136,7 +136,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     const int ratio = c.ds->ratio[il];
     const size_t qd = (size_t)c.ds->heads * c.ds->head_dim;
     const bool fz = m->fuse & 1;  // STBL_FUSE bit 1
-    const float *cs = ratio ? m->rope_comp : m->rope_plain;  // rope_pos's table and first position
+    const float *cs = ratio ? m->ds->rope_comp : m->ds->rope_plain;  // rope_pos's table and first position
     const int *cs_pos = m->graph_now ? (const int *)m->d_pos : nullptr;
     if (!m->graph_now) cs += (size_t)m->pos * c.ds->rope;
     if (part == 0) {
@@ -145,88 +145,88 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
         float *kvt = m->t0;
         bool amd = false;
         if (am) {
-            if (!m->xq_attn) stbl_act_quant_fp8_to(m->xq, x, n * l.ds->wq_a.k, m->st);
+            if (!m->ds->xq_attn) stbl_act_quant_fp8_to(m->xq, x, n * l.ds->wq_a.k, m->st);
             float *ay[2] = {m->t0, m->t0 + (size_t)kMaxPos * l.ds->wq_a.rows};
             const void *aw[2] = {l.ds->wq_a.w, l.ds->wkv.w}, *as[2] = {l.ds->wq_a.s, l.ds->wkv.s};
             const int ar[2] = {l.ds->wq_a.rows, l.ds->wkv.rows}, a1[2] = {1, 1};
             amd = stbl_gemv_multi(1, 2, ay, aw, as, ar, a1, m->xq, 0, l.ds->wq_a.k, n, m->st);
             if (amd) kvt = ay[1];
         }
-        if (!amd) gemv_n(m, l.ds->wq_a, m->t0, x, n, true, (am || m->xq_attn) && l.ds->wq_a.type == DT_F8_E4M3);
-        const bool q2 = fz && !(m->fuse_skip & 2) && stbl_norm_q(m->qr, m->xq2, m->t0, l.ds->q_norm, n, c.ds->q_rank, c.eps, nullptr, nullptr, 0, m->st);
-        if (!q2) stbl_rms_norm(m->qr, m->t0, l.ds->q_norm, n, c.ds->q_rank, c.eps, m->st);
+        if (!amd) gemv_n(m, l.ds->wq_a, m->t0, x, n, true, (am || m->ds->xq_attn) && l.ds->wq_a.type == DT_F8_E4M3);
+        const bool q2 = fz && !(m->ds->fuse_skip & 2) && stbl_norm_q(m->ds->qr, m->ds->xq2, m->t0, l.ds->q_norm, n, c.ds->q_rank, c.eps, nullptr, nullptr, 0, m->st);
+        if (!q2) stbl_rms_norm(m->ds->qr, m->t0, l.ds->q_norm, n, c.ds->q_rank, c.eps, m->st);
         if (!amd) gemv_n(m, l.ds->wkv, m->t0, x, n, true, l.ds->wq_a.type == DT_F8_E4M3);  // before wq_b, which requantizes m->xq
-        if (!fz || (m->fuse_skip & 4) || !stbl_norm_q(m->kvs, nullptr, kvt, l.ds->kv_norm, n, c.ds->head_dim, c.eps, cs, cs_pos, c.ds->rope, m->st)) {
-            stbl_rms_norm(m->kvs, kvt, l.ds->kv_norm, n, c.ds->head_dim, c.eps, m->st);
-            rope_pos(m, ratio, m->kvs, c.ds->head_dim, n, 1, c.ds->head_dim, 0);
-            stbl_act_quant_fp8(m->kvs, n * c.ds->head_dim, m->st);
+        if (!fz || (m->ds->fuse_skip & 4) || !stbl_norm_q(m->ds->kvs, nullptr, kvt, l.ds->kv_norm, n, c.ds->head_dim, c.eps, cs, cs_pos, c.ds->rope, m->st)) {
+            stbl_rms_norm(m->ds->kvs, kvt, l.ds->kv_norm, n, c.ds->head_dim, c.eps, m->st);
+            rope_pos(m, ratio, m->ds->kvs, c.ds->head_dim, n, 1, c.ds->head_dim, 0);
+            stbl_act_quant_fp8(m->ds->kvs, n * c.ds->head_dim, m->st);
         }
         if (q2 && l.ds->wq_b.type == DT_F8_E4M3) {
-            if (m->ride_on && stbl_gemv_fp8_n_hc(&m->ride, m->q, l.ds->wq_b.w, l.ds->wq_b.s, m->xq2, l.ds->wq_b.rows, l.ds->wq_b.k, 1, n, m->st))
-                m->ride_on = false;
-            else stbl_gemv_fp8_n(m->q, l.ds->wq_b.w, l.ds->wq_b.s, m->xq2, l.ds->wq_b.rows, l.ds->wq_b.k, 1, n, m->st);
-        } else gemv_n(m, l.ds->wq_b, m->q, m->qr, n, true);
+            if (m->ds->ride_on && stbl_gemv_fp8_n_hc(&m->ds->ride, m->ds->q, l.ds->wq_b.w, l.ds->wq_b.s, m->ds->xq2, l.ds->wq_b.rows, l.ds->wq_b.k, 1, n, m->st))
+                m->ds->ride_on = false;
+            else stbl_gemv_fp8_n(m->ds->q, l.ds->wq_b.w, l.ds->wq_b.s, m->ds->xq2, l.ds->wq_b.rows, l.ds->wq_b.k, 1, n, m->st);
+        } else gemv_n(m, l.ds->wq_b, m->ds->q, m->ds->qr, n, true);
         ride_flush(m, n);
-        rope_pos(m, ratio, m->q, qd, n, c.ds->heads, c.ds->head_dim, 0);
+        rope_pos(m, ratio, m->ds->q, qd, n, c.ds->heads, c.ds->head_dim, 0);
         if (ratio) {
             if (l.ds->kv_source) {  // STBL_GEMV_MERGE bit 8: wkv and wgate in one launch
                 const bool cm = (m->gmerge & 8) && ratio > 1 && l.ds->comp_wkv.type == DT_BF16 && l.ds->comp_gate.type == DT_BF16 &&
                                 l.ds->comp_wkv.k == l.ds->comp_gate.k;
-                float *cy[2] = {m->compk, m->compg};
+                float *cy[2] = {m->ds->compk, m->ds->compg};
                 const void *cw[2] = {l.ds->comp_wkv.w, l.ds->comp_gate.w};
                 const int cr[2] = {l.ds->comp_wkv.rows, l.ds->comp_gate.rows}, c0[2] = {0, 0};
                 if (!cm || !stbl_gemv_multi(0, 2, cy, cw, nullptr, cr, c0, x, (size_t)l.ds->comp_wkv.k, l.ds->comp_wkv.k, n, m->st)) {
-                    gemv_n(m, l.ds->comp_wkv, m->compk, x, n, ratio == 1);
-                    if (ratio > 1) gemv_n(m, l.ds->comp_gate, m->compg, x, n, false);
+                    gemv_n(m, l.ds->comp_wkv, m->ds->compk, x, n, ratio == 1);
+                    if (ratio > 1) gemv_n(m, l.ds->comp_gate, m->ds->compg, x, n, false);
                 }
             }
             if (l.ds->index_source) {
                 if (q2 && l.ds->idx_wq_b.type == DT_F8_E4M3)
-                    stbl_gemv_fp8_n(m->idx_q, l.ds->idx_wq_b.w, l.ds->idx_wq_b.s, m->xq2, l.ds->idx_wq_b.rows, l.ds->idx_wq_b.k, 1, n, m->st);
-                else gemv_n(m, l.ds->idx_wq_b, m->idx_q, m->qr, n, true);
-                if (!fz || (m->fuse_skip & 8) || !stbl_rope_quant_n(m->idx_q, (size_t)c.ds->ih * c.ds->idim, cs, cs_pos, n, c.ds->ih, c.ds->idim, c.ds->rope, 0, 1, m->st)) {
-                    rope_pos(m, ratio, m->idx_q, (size_t)c.ds->ih * c.ds->idim, n, c.ds->ih, c.ds->idim, 0);
-                    stbl_act_quant_fp4(m->idx_q, n * c.ds->ih * c.ds->idim, 32, 0, m->st);
+                    stbl_gemv_fp8_n(m->ds->idx_q, l.ds->idx_wq_b.w, l.ds->idx_wq_b.s, m->ds->xq2, l.ds->idx_wq_b.rows, l.ds->idx_wq_b.k, 1, n, m->st);
+                else gemv_n(m, l.ds->idx_wq_b, m->ds->idx_q, m->ds->qr, n, true);
+                if (!fz || (m->ds->fuse_skip & 8) || !stbl_rope_quant_n(m->ds->idx_q, (size_t)c.ds->ih * c.ds->idim, cs, cs_pos, n, c.ds->ih, c.ds->idim, c.ds->rope, 0, 1, m->st)) {
+                    rope_pos(m, ratio, m->ds->idx_q, (size_t)c.ds->ih * c.ds->idim, n, c.ds->ih, c.ds->idim, 0);
+                    stbl_act_quant_fp4(m->ds->idx_q, n * c.ds->ih * c.ds->idim, 32, 0, m->st);
                 }
-                gemv_n(m, l.ds->idx_proj, m->idx_w, x, n, true);
-                stbl_scale_bf16(m->idx_w, (float)(1.0 / sqrt((double)c.ds->idim) * (1.0 / sqrt((double)c.ds->ih))), n * c.ds->ih, m->st);
+                gemv_n(m, l.ds->idx_proj, m->ds->idx_w, x, n, true);
+                stbl_scale_bf16(m->ds->idx_w, (float)(1.0 / sqrt((double)c.ds->idim) * (1.0 / sqrt((double)c.ds->ih))), n * c.ds->ih, m->st);
             }
         }
         return;
     }
     if (part == 2) {
-        if (m->attn_batch) {  // all positions at once, then their window slots (the loop logged the undo records)
+        if (m->ds->attn_batch) {  // all positions at once, then their window slots (the loop logged the undo records)
             const int *pd = m->graph_now ? (const int *)m->d_pos : nullptr;
             const int rs = ratio ? pick_ratio(c, il) : 0, last = (int)m->pos + n - 1;
             const int nmax = m->graph_now ? c.ds->window + (ratio ? c.ds->index_topk : 0)
                                           : std::min(c.ds->window, last + 1) + (ratio ? std::min(c.ds->index_topk, (last + 1) / rs) : 0);
-            stbl_sparse_attn_n(m->o, m->q, l.ds->win_kv, c.ds->window, ratio ? m->L[owner_of(c, il)].ds->comp_kv : l.ds->win_kv, m->kvs,
-                               m->picks, c.ds->index_topk, c.ds->index_topk, rs, pd, (int)m->pos, n, nmax, l.ds->sinks, c.ds->heads,
+            stbl_sparse_attn_n(m->ds->o, m->ds->q, l.ds->win_kv, c.ds->window, ratio ? m->L[owner_of(c, il)].ds->comp_kv : l.ds->win_kv, m->ds->kvs,
+                               m->ds->picks, c.ds->index_topk, c.ds->index_topk, rs, pd, (int)m->pos, n, nmax, l.ds->sinks, c.ds->heads,
                                c.ds->head_dim, (float)(1.0 / sqrt((double)c.ds->head_dim)), m->st);
-            stbl_win_write(l.ds->win_kv, c.ds->window, m->kvs, m->batch_n > 1 ? m->undo_win + (size_t)il * kMaxPos * c.ds->head_dim : nullptr,
+            stbl_win_write(l.ds->win_kv, c.ds->window, m->ds->kvs, m->batch_n > 1 ? m->ds->undo_win + (size_t)il * kMaxPos * c.ds->head_dim : nullptr,
                            pd, (int)m->pos, n, c.ds->head_dim, m->st);
         }
         mark(m, T_ATTN);
-        if (!fz || (m->fuse_skip & 16) || !stbl_rope_quant_n(m->o, qd, cs, cs_pos, n, c.ds->heads, c.ds->head_dim, c.ds->rope, 1, 0, m->st)) {
-            rope_pos(m, ratio, m->o, qd, n, c.ds->heads, c.ds->head_dim, 1);
-            stbl_act_quant_fp8(m->o, n * (int)qd, m->st);
+        if (!fz || (m->ds->fuse_skip & 16) || !stbl_rope_quant_n(m->ds->o, qd, cs, cs_pos, n, c.ds->heads, c.ds->head_dim, c.ds->rope, 1, 0, m->st)) {
+            rope_pos(m, ratio, m->ds->o, qd, n, c.ds->heads, c.ds->head_dim, 1);
+            stbl_act_quant_fp8(m->ds->o, n * (int)qd, m->st);
         }
         wo_a_gemv(m, l, n);
-        gemv_n(m, l.ds->wo_b, out, m->low, n, true);
+        gemv_n(m, l.ds->wo_b, out, m->ds->low, n, true);
         return;
     }
     const float *comp_kv = ratio ? m->L[owner_of(c, il)].ds->comp_kv : nullptr;
     // STBL_IDX_BATCH: the keys of all positions first (a query reads none of the later ones), then index_batch
-    const bool ib = ratio && l.ds->index_source && m->idx_batch && m->attn_batch;
+    const bool ib = ratio && l.ds->index_source && m->ds->idx_batch && m->ds->attn_batch;
     mark(m, T_ATTN_POS);
     for (int j = 0; j < n; j++) {
         const int pos = m->pos + j;
         float *slot_kv = l.ds->win_kv + (size_t)(pos % c.ds->window) * c.ds->head_dim;
-        if (!m->attn_batch) {
+        if (!m->ds->attn_batch) {
             undo_save(m, slot_kv, c.ds->head_dim, j);
-            CK(cudaMemcpyAsync(slot_kv, m->kvs + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+            CK(cudaMemcpyAsync(slot_kv, m->ds->kvs + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
         } else if (m->batch_n > 1) {  // part 2 saves the slot there before writing it
-            m->undo.push_back({slot_kv, m->undo_win + ((size_t)il * kMaxPos + j) * c.ds->head_dim, (size_t)c.ds->head_dim, j});
+            m->undo.push_back({slot_kv, m->ds->undo_win + ((size_t)il * kMaxPos + j) * c.ds->head_dim, (size_t)c.ds->head_dim, j});
         }
         const int nwin = std::min(c.ds->window, pos + 1);
         if (ratio) {
@@ -236,15 +236,15 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
             float *lat = l.ds->kv_source ? l.ds->comp_kv + (size_t)(pos / ratio) * c.ds->head_dim : nullptr;
             if (l.ds->kv_source) {  // Compressor
                 if (ratio == 1) {
-                    stbl_rms_norm(lat, m->compk + (size_t)j * c.ds->head_dim, l.ds->comp_norm, 1, c.ds->head_dim, c.eps, m->st);
+                    stbl_rms_norm(lat, m->ds->compk + (size_t)j * c.ds->head_dim, l.ds->comp_norm, 1, c.ds->head_dim, c.eps, m->st);
                     have_latent = true;
                 } else {
                     const int slot = pos % ratio;
                     float *skv = l.ds->comp_state_kv + (size_t)slot * c.ds->head_dim, *ssc = l.ds->comp_state_sc + (size_t)slot * c.ds->head_dim;
                     undo_save(m, skv, c.ds->head_dim, j);
                     undo_save(m, ssc, c.ds->head_dim, j);
-                    CK(cudaMemcpyAsync(skv, m->compk + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
-                    CK(cudaMemcpyAsync(ssc, m->compg + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+                    CK(cudaMemcpyAsync(skv, m->ds->compk + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+                    CK(cudaMemcpyAsync(ssc, m->ds->compg + (size_t)j * c.ds->head_dim, (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
                     if ((pos + 1) % ratio == 0) {
                         stbl_compress_pool(m->t0, l.ds->comp_state_kv, l.ds->comp_state_sc, ratio, c.ds->head_dim, m->st);
                         stbl_rms_norm(lat, m->t0, l.ds->comp_norm, 1, c.ds->head_dim, c.eps, m->st);
@@ -252,7 +252,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                     }
                 }
             }
-            const float *lat_cs = m->rope_comp + (size_t)(pos + 1 - ratio) * c.ds->rope;
+            const float *lat_cs = m->ds->rope_comp + (size_t)(pos + 1 - ratio) * c.ds->rope;
             if (l.ds->index_source) {
                 if (have_latent) {  // index keys from the latent before its RoPE
                     float *key = l.ds->idx_k + (size_t)(pos / ratio) * c.ds->idim;
@@ -261,8 +261,8 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                     stbl_rope(key, lat_cs, 1, c.ds->idim, c.ds->rope, 0, m->st);
                     stbl_act_quant_fp4(key, c.ds->idim, 32, 0, m->st);
                 }
-                if (ib) m->npick[j] = std::min(c.ds->index_topk, comp_len);  // the picks after the loop
-                else if (comp_len == 0) m->npick[j] = 0;
+                if (ib) m->ds->npick[j] = std::min(c.ds->index_topk, comp_len);  // the picks after the loop
+                else if (comp_len == 0) m->ds->npick[j] = 0;
                 else index_pick(m, il, j, comp_len);
             }
             if (have_latent) {
@@ -270,14 +270,14 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                 stbl_act_quant_fp4(lat, c.ds->head_dim, 16, 1, m->st);
             }
         }
-        const int npick = ratio ? m->npick[j] : 0;
-        if (m->attn_batch) {  // part 2 counts the picks from the position
+        const int npick = ratio ? m->ds->npick[j] : 0;
+        if (m->ds->attn_batch) {  // part 2 counts the picks from the position
             if (ratio && npick != std::min(c.ds->index_topk, (pos + 1) / pick_ratio(c, il))) throw std::runtime_error("unexpected pick count");
             continue;
         }
-        int *aidx = m->attn_idx + (size_t)j * (c.ds->window + c.ds->index_topk + 8);
-        stbl_attn_idx(aidx, nwin, m->picks + (size_t)j * c.ds->index_topk, npick, m->st);
-        stbl_sparse_attn(m->o + (size_t)j * qd, m->q + (size_t)j * qd, l.ds->win_kv, c.ds->window, comp_kv ? comp_kv : l.ds->win_kv,
+        int *aidx = m->ds->attn_idx + (size_t)j * (c.ds->window + c.ds->index_topk + 8);
+        stbl_attn_idx(aidx, nwin, m->ds->picks + (size_t)j * c.ds->index_topk, npick, m->st);
+        stbl_sparse_attn(m->ds->o + (size_t)j * qd, m->ds->q + (size_t)j * qd, l.ds->win_kv, c.ds->window, comp_kv ? comp_kv : l.ds->win_kv,
                          aidx, nwin + npick, l.ds->sinks, c.ds->heads, c.ds->head_dim, (float)(1.0 / sqrt((double)c.ds->head_dim)),
                          m->st);
     }

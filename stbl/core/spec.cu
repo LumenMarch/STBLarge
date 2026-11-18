@@ -35,7 +35,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
     embed_rows(m, toks, n);
     for (int j = 0; j < n; j++) {
         stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : toks[j], c.dim, c.hc, m->st);
-        CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
+        CK(cudaMemcpyAsync(m->ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
     m->ds->ds_nw_on = m->ds->ds_nowait && n == kDsBlock && !m->ds->ds_exp && m->ur;
     if (m->ds->ds_nw_on) {  // STBL_DS_NOWAIT: which draft experts count as cached is fixed here, before any block runs
@@ -47,7 +47,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
     }
     for (int L = 0; L < (int)m->ds->D.size(); L++) ds_block(m, L, i, n, i + 1 + shift);
     m->ds->ds_nw_on = false;
-    stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->ds->ds_norm, n, c.dim, c.eps, m->st);
     auto head = [&] {
         if (m->ds->ds_head8) {  // STBL_DS_HEAD8: drafts only steer the verification, so an FP8 head reading half the bytes will do

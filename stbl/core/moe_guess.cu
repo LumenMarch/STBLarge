@@ -44,7 +44,7 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
         for (int i = 0; i < K; i++)
             if (miss(order[j][i])) CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.dim, 0, (size_t)c.dim * 4, m->st));
     stbl_moe_sum(m->sp_sub0, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
-    stbl_hc_post_n(m->sp_h, m->sp_sub0, m->b_in, m->post, m->comb, c.hc, c.dim, n, m->st);
+    stbl_hc_post_n(m->sp_h, m->sp_sub0, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
     spec_front(m, t, n);
 }
 
@@ -60,7 +60,7 @@ void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
             if (missing[std::find(routed_all.begin(), routed_all.end(), order[j][i]) - routed_all.begin()])
                 CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.dim, 0, (size_t)c.dim * 4, m->st));
     stbl_moe_sum(m->sp_sub0, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
-    stbl_hc_post_n(m->sp_h, m->sp_sub0, m->b_in, m->post, m->comb, c.hc, c.dim, n, m->st);
+    stbl_hc_post_n(m->sp_h, m->sp_sub0, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
     CK(cudaEventRecord(m->sp_ready, m->st));
     cudaStream_t main = m->st;
     m->st = m->sp_st;
@@ -88,7 +88,7 @@ std::vector<int> spec_rank(const stbl_model *m, int t, int n) {
 void spec_after(stbl_model *m, int il, int n, const float *out) {
     const Cfg &c = m->c;
     if (m->spec == 2) {
-        stbl_hc_post_n(m->sp_h, out, m->b_in, m->post, m->comb, c.hc, c.dim, n, m->st);
+        stbl_hc_post_n(m->sp_h, out, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
         spec_front(m, il + 1, n);
         return;
     }
