@@ -34,7 +34,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
     for (int j = 0; j < n; j++) toks[j] = j == 0 ? token : kDsNoise;
     embed_rows(m, toks, n);
     for (int j = 0; j < n; j++) {
-        stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : toks[j], c.dim, c.hc, m->st);
+        stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : toks[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
     m->ds->ds_nw_on = m->ds->ds_nowait && n == kDsBlock && !m->ds->ds_exp && m->ur;

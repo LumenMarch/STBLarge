@@ -19,9 +19,7 @@ struct DsLayer {
     float *comp_norm = nullptr, *idx_k_norm = nullptr;
     Linear eng_kv;
     float *eng_q = nullptr, *eng_k = nullptr;
-    uint64_t eng_rows_off = 0, eng_scale_off = 0;  // the table's E4M3 rows (256 bytes) and E8M0 scales (8 bytes)
-    int eng_fd[2] = {-1, -1};
-    int eng_shard[2] = {-1, -1}, eng_dfd[2] = {-1, -1};  // the rows' and scales' shards; STBL_ENG_DIRECT: their O_DIRECT descriptors
+    RowTable eng_rows;  // the table (core/row_table.h): E4M3 rows (256 bytes) with E8M0 scales (8 bytes); STBL_ENG_DIRECT: dfd
     int engram = -1;
     bool kv_source = false, index_source = false;
     float *win_kv;                                          // [window][head_dim]
@@ -39,20 +37,9 @@ struct DsState {
     std::vector<int64_t> history;
     uint8_t *eng_stage = nullptr;  // [engram layer][64 rows][264 bytes]
     std::future<void> eng_read;     // this token's rows of every engram layer, read at the token's start
-    std::unique_ptr<Uring> eur;     // STBL_ENGRAM_URING: the Engram reads' ring (only the ring fields are used)
-    std::vector<int> eng_left;      // per engram layer: reads not yet reaped
-    unsigned eng_inflight = 0;
-    bool eng_bad = false;
-    // STBL_ENG_DIRECT & 2: per ring read, the 2 * dio_align bytes its O_DIRECT read lands in, and where its bytes go
-    struct EngCopy {
-        uint8_t *dst;
-        const uint8_t *src;
-        uint32_t len, need;  // need: the bytes the read must return to cover them
-        int fd;              // the buffered descriptor, for reading them again
-        uint64_t off;
-    };
-    uint8_t *eng_dio = nullptr;
-    std::vector<EngCopy> eng_cp;
+    // STBL_ENGRAM_URING: the Engram reads' ring (eng_ring.ur), a group per engram layer; STBL_ENG_DIRECT & 2: its O_DIRECT
+    // read slots (eng_ring.dio)
+    RowRing eng_ring;
     uint8_t *eng_raw = nullptr;  // [kMaxPos][64 rows][264 bytes] on the device
     float *eng_vals, *eng_kv;    // [kMaxPos][...] per position
     // STBL_ENG_DIRECT (default 3; 0: off), bit 1: the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through

@@ -36,13 +36,13 @@ RouterSpec DsRecipe::router(const CkptMeta &g) const {
 void DsRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const Cfg &c = m->c;
     for (int j = 0; j < n; j++) m->ds->history.push_back((int64_t)m->ds->token_map[tokens[j]]);
-    if (!m->ds->eur && !m->ds->eng_layers.empty()) m->ds->eng_read = std::async(std::launch::async, read_engram, m, n);
-    else if (m->ds->eur && m->L[0].ds->engram >= 0) read_engram(m, n);
+    if (!m->ds->eng_ring.ur && !m->ds->eng_layers.empty()) m->ds->eng_read = std::async(std::launch::async, read_engram, m, n);
+    else if (m->ds->eng_ring.ur && m->L[0].ds->engram >= 0) read_engram(m, n);
     const size_t H = (size_t)c.hc * c.dim;
     static const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};  // static: the copies may still read it after this returns
     embed_rows(m, tokens, n);
     for (int j = 0; j < n; j++) {
-        stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
+        stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
 }
@@ -133,7 +133,7 @@ void DsRecipe::front_end(stbl_model *m, int il, int n) {
 // STBL_ENGRAM_URING: submitting the reads keeps the host busy for a while (page cache lookups, the misses sent to
 // the drive), so unless layer 0 has Engram it runs once layer 0's front half is queued
 void DsRecipe::begin_late(stbl_model *m, int n) {
-    if (m->ds->eur && m->L[0].ds->engram < 0) read_engram(m, n);
+    if (m->ds->eng_ring.ur && m->L[0].ds->engram < 0) read_engram(m, n);
 }
 
 // STBL_LENS: layer il + 1's mHC and ffn norm on res (lens_input), as its router reads them.

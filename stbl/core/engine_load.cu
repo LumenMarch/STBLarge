@@ -75,7 +75,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (er && er[0] && strcmp(er, "0")) {
         m->embed = upload(f, emb);
     } else {
-        m->emb_fd = f.fd[emb.shard], m->emb_off = emb.offset;
+        m->emb.fd[0] = f.fd[emb.shard], m->emb.shard[0] = emb.shard, m->emb.off[0] = emb.offset, m->emb.bytes[0] = c.dim * 2;
         CK(cudaMalloc(&m->embed, (size_t)kMaxPos * c.dim * 2));
         CK(cudaMallocHost(&m->emb_stage, (size_t)kMaxPos * c.dim * 2));
     }
@@ -142,9 +142,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (ew.type != DT_F8_E4M3 || es.type != DT_F8_E8M0 || ew.dims[0] != 256 || es.dims[0] != 8 ||
                 ew.dims[1] != es.dims[1])
                 throw std::runtime_error("unexpected Engram table in layer " + std::to_string(il));
-            l.ds->eng_rows_off = ew.offset, l.ds->eng_scale_off = es.offset;
-            l.ds->eng_fd[0] = f.fd[ew.shard], l.ds->eng_fd[1] = f.fd[es.shard];
-            l.ds->eng_shard[0] = (int)ew.shard, l.ds->eng_shard[1] = (int)es.shard;
+            RowTable &t = l.ds->eng_rows;  // 256 bytes of E4M3 values and 8 of E8M0 scales per row
+            t.off[0] = ew.offset, t.off[1] = es.offset, t.bytes[0] = 256, t.bytes[1] = 8;
+            t.fd[0] = f.fd[ew.shard], t.fd[1] = f.fd[es.shard];
+            t.shard[0] = (int)ew.shard, t.shard[1] = (int)es.shard;
         }
         l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
     }
@@ -294,7 +295,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *ed = getenv("STBL_ENG_DIRECT"); ed && ed[0]) m->ds->eng_direct = atoi(ed);
     if (m->ds->eng_direct && m->direct)
         for (int il : m->ds->eng_layers)
-            for (int r = 0; r < 2; r++) m->L[il].ds->eng_dfd[r] = m->rfd[m->L[il].ds->eng_shard[r]];
+            for (int r = 0; r < 2; r++) m->L[il].ds->eng_rows.dfd[r] = m->rfd[m->L[il].ds->eng_rows.shard[r]];
     if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
         for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
@@ -304,12 +305,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CK(cudaMalloc(&m->ds->eng_raw, (size_t)kMaxPos * 64 * 264));
     const char *eu = getenv("STBL_ENGRAM_URING");
     if (!m->ds->eng_layers.empty() && (!eu || !eu[0] || atoi(eu))) {
-        m->ds->eur = std::make_unique<Uring>();
-        ring_setup(*m->ds->eur, (unsigned)(kMaxPos * m->ds->eng_layers.size() * 64 * 2));
-        m->ds->eng_left.assign(m->ds->eng_layers.size(), 0);
+        RowRing &rr = m->ds->eng_ring;
+        rr.ur = std::make_unique<Uring>();
+        ring_setup(*rr.ur, (unsigned)(kMaxPos * m->ds->eng_layers.size() * 64 * 2));
+        rr.left.assign(m->ds->eng_layers.size(), 0);
         if ((m->ds->eng_direct & 2) && m->direct && m->dio_align >= 256) {  // a row or its scales span at most 2 blocks
-            m->ds->eng_cp.resize(kMaxPos * m->ds->eng_layers.size() * 64 * 2);
-            m->ds->eng_dio = (uint8_t *)aligned_alloc(4096, (m->ds->eng_cp.size() * 2 * m->dio_align + 4095) / 4096 * 4096);
+            rr.cp.resize(kMaxPos * m->ds->eng_layers.size() * 64 * 2);
+            rr.dio = (uint8_t *)aligned_alloc(4096, (rr.cp.size() * 2 * m->dio_align + 4095) / 4096 * 4096);
         }
     }
 

@@ -32,7 +32,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::unique_ptr<std::atomic<uint8_t>[]> eng_done(new std::atomic<uint8_t>[std::max(1, nl * n)]());
     std::future<void> eng_read;
     if (nl) {
-        if (m->ds->eur) eng_reap(m, -1);
+        if (m->ds->eng_ring.ur) row_reap(m->ds->eng_ring, -1);
         eng_read = std::async(std::launch::async, [m, &p, n, erows, nl, done = eng_done.get()] {
             std::atomic<int> next{0};
             std::atomic<bool> ok{true};
@@ -43,16 +43,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 // process into swap); a failed direct read is read again through the page cache
                 const uint64_t A = m->dio_align;
                 uint8_t *bounce = (m->ds->eng_direct & 1) ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
-                auto rd = [&](const Layer &l, int r, uint8_t *dst, uint64_t off, uint64_t len) {
-                    if (bounce && l.ds->eng_dfd[r] >= 0) {
-                        const uint64_t a0 = off / A * A, a1 = (off + len + A - 1) / A * A;
-                        if (a1 - a0 <= 8192 && pread(l.ds->eng_dfd[r], bounce, a1 - a0, (off_t)a0) >= (ssize_t)(off + len - a0)) {
-                            memcpy(dst, bounce + (off - a0), len);
-                            return true;
-                        }
-                    }
-                    return pread(l.ds->eng_fd[r], dst, len, (off_t)off) == (ssize_t)len;
-                };
                 for (int t; ok && (t = next++) < nl * n;) {
                     const int li = t / n, j = t % n;
                     const Layer &l = m->L[m->ds->eng_layers[li]];
@@ -60,8 +50,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     bool good = true;
                     for (int r = 0; r < erows; r++) {
                         uint8_t *dst = p.eng_stage + (((size_t)li * p.ncap + j) * erows + r) * 264;
-                        if (!rd(l, 0, dst, l.ds->eng_rows_off + (uint64_t)rows[r] * 256, 256) ||
-                            !rd(l, 1, dst + 256, l.ds->eng_scale_off + (uint64_t)rows[r] * 8, 8))
+                        if (!row_part_read(l.ds->eng_rows, 0, (uint64_t)rows[r], dst, bounce, A) ||
+                            !row_part_read(l.ds->eng_rows, 1, (uint64_t)rows[r], dst + 256, bounce, A))
                             good = false;
                     }
                     if (!good) ok = false;
@@ -83,12 +73,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         CK(cudaMemcpyAsync(p.pre_mix, one.data(), one.size() * 4, cudaMemcpyHostToDevice, m->st));
         for (int j0 = 0; j0 < n; j0 += S) {
             const int sn = std::min(S, n - j0);
-            if (m->emb_fd >= 0) {
+            if (m->emb.fd[0] >= 0) {
                 CK(cudaStreamSynchronize(m->st));  // emb_stage is reused
                 const size_t row = (size_t)c.dim * 2;
                 for (int j = 0; j < sn; j++)
-                    if (pread(m->emb_fd, (uint8_t *)p.emb_stage + j * row, row, (off_t)(m->emb_off + (uint64_t)tokens[j0 + j] * row)) !=
-                        (ssize_t)row)
+                    if (!row_read(m->emb, (uint64_t)tokens[j0 + j], (uint8_t *)p.emb_stage + j * row))
                         throw std::runtime_error("embedding row read failed");
                 CK(cudaMemcpyAsync(p.emb_dev, p.emb_stage, sn * row, cudaMemcpyHostToDevice, m->st));
                 stbl_pf_embed(p.h, p.emb_dev, nullptr, c.dim, c.hc, sn, m->st);

@@ -1,14 +1,97 @@
 // split_engine.py: stbl/model.cu lines 3319-3330, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
+// The row tables' reads (core/row_table.h; S5). Not a compile unit: stbl/model.cu includes it inside the anonymous
+// namespace.
+
+// Row `row` of table t into dst (its bytes, then its companion's) through the buffered descriptors.
+bool row_read(const RowTable &t, uint64_t row, uint8_t *dst) {
+    for (int r = 0; r < 2 && t.bytes[r]; r++)
+        if (pread(t.fd[r], dst + (r ? t.bytes[0] : 0), t.bytes[r], (off_t)t.at(r, row)) != (ssize_t)t.bytes[r]) return false;
+    return true;
+}
+
+// Part r of row `row` (0 its bytes, 1 its companion's) into dst: with a bounce buffer (8 KiB, page aligned) and an O_DIRECT
+// descriptor as the A-aligned blocks around it (no page cache); without, or when that read fails, through the buffered one.
+bool row_part_read(const RowTable &t, int r, uint64_t row, uint8_t *dst, uint8_t *bounce, uint64_t A) {
+    const uint64_t off = t.at(r, row), len = t.bytes[r];
+    if (bounce && t.dfd[r] >= 0) {
+        const uint64_t a0 = off / A * A, a1 = (off + len + A - 1) / A * A;
+        if (a1 - a0 <= 8192 && pread(t.dfd[r], bounce, a1 - a0, (off_t)a0) >= (ssize_t)(off + len - a0)) {
+            memcpy(dst, bounce + (off - a0), len);
+            return true;
+        }
+    }
+    return pread(t.fd[r], dst, len, (off_t)off) == (ssize_t)len;
+}
+
+// Queues the reads of row `row` of t into dst (its bytes, then its companion's) on ring rr, counted as group g's: a read
+// each, or with rr.dio and an O_DIRECT descriptor the A-aligned blocks around it into read slot k = 2 i + r of rr.dio
+// (i: the row's index in the batch), copied out when reaped. tail: the submission ring's tail, advanced; returns the reads.
+unsigned row_queue(RowRing &rr, const RowTable &t, uint64_t row, uint8_t *dst, uint32_t g, size_t i, uint64_t A, unsigned &tail) {
+    Uring &u = *rr.ur;
+    unsigned q = 0;
+    for (int r = 0; r < 2 && t.bytes[r]; r++) {
+        io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
+        memset(e, 0, sizeof *e);
+        e->opcode = IORING_OP_READ;
+        e->fd = t.fd[r];
+        e->off = t.at(r, row);
+        e->addr = (uint64_t)(dst + (r ? t.bytes[0] : 0));
+        e->len = t.bytes[r];
+        e->user_data = (uint64_t)e->len << 32 | g;
+        if (rr.dio && t.dfd[r] >= 0) {
+            const size_t k = 2 * i + r;
+            const uint64_t a0 = e->off / A * A, a1 = (e->off + e->len + A - 1) / A * A;
+            uint8_t *src = rr.dio + k * 2 * A;
+            rr.cp[k] = {(uint8_t *)e->addr, src + (e->off - a0), e->len, (uint32_t)(e->off + e->len - a0), e->fd, e->off};
+            e->fd = t.dfd[r], e->off = a0, e->addr = (uint64_t)src, e->len = (uint32_t)(a1 - a0);
+            e->user_data = 1ull << 63 | (uint64_t)k << 32 | g;
+        }
+        u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
+        tail++, rr.left[g]++, rr.inflight++, q++;
+    }
+    return q;
+}
+
+// Publishes the queued reads up to tail and submits `count` of them.
+void row_submit(RowRing &rr, unsigned tail, unsigned count) {
+    Uring &u = *rr.ur;
+    __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
+    for (unsigned left = count; left;) {
+        const int k = (int)syscall(__NR_io_uring_enter, u.fd, left, 0, 0, nullptr, 0);
+        if (k < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) throw std::runtime_error("io_uring_enter failed");
+        if (k > 0) left -= (unsigned)k;
+    }
+}
+
+// Reaps the ring's completions until group g's reads (g < 0: all) are in.
+void row_reap(RowRing &rr, int g) {
+    Uring &u = *rr.ur;
+    for (;;) {
+        unsigned head = *u.cq_head;
+        while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
+            const io_uring_cqe &c = u.cqes[head & *u.cq_mask];  // user_data: length << 32 | group
+            if (c.user_data >> 63) {  // an O_DIRECT read: 1 << 63 | read slot << 32 | group
+                const RowCopy &x = rr.cp[(c.user_data >> 32) & 0x7fffffff];
+                if (c.res >= (int)x.need) memcpy(x.dst, x.src, x.len);
+                else if (pread(x.fd, x.dst, x.len, (off_t)x.off) != (ssize_t)x.len) rr.bad = true;  // again, buffered
+            } else if (c.res != (int)(c.user_data >> 32)) rr.bad = true;
+            rr.left[(uint32_t)c.user_data]--, rr.inflight--, head++;
+        }
+        __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
+        if (g < 0 ? !rr.inflight : !rr.left[g]) break;
+        if (syscall(__NR_io_uring_enter, u.fd, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR)
+            throw std::runtime_error("io_uring_enter failed");
+    }
+    if (rr.bad) throw std::runtime_error("engram row read failed");
+}
 
 // With the embedding table on SSD, reads the rows of tokens[0..n) into embed[0..n), so that token j is row j there
 // (the same kernel then reads the same bytes).
 void embed_rows(stbl_model *m, const int *tokens, int n) {
-    if (m->emb_fd < 0) return;
+    if (m->emb.fd[0] < 0) return;
     const size_t row = (size_t)m->c.dim * 2;
     for (int j = 0; j < n; j++)
-        if (pread(m->emb_fd, m->emb_stage + j * row, row, (off_t)(m->emb_off + (uint64_t)tokens[j] * row)) != (ssize_t)row)
-            throw std::runtime_error("embedding row read failed");
+        if (!row_read(m->emb, (uint64_t)tokens[j], m->emb_stage + j * row)) throw std::runtime_error("embedding row read failed");
     // the stage is rewritten only by the next forward or draft, after this one's final sync
     CK(cudaMemcpyAsync(m->embed, m->emb_stage, n * row, cudaMemcpyHostToDevice, m->st));
 }

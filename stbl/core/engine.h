@@ -8,9 +8,8 @@ struct stbl_model {
     StDir f;        // the checkpoint's shards
     Cfg c;
     std::vector<Layer> L;
-    void *embed = nullptr, *head = nullptr;  // embed: the table, or with emb_fd >= 0 the rows of this forward [kMaxPos][dim]
-    int emb_fd = -1;                          // the table's shard (buffered); emb_off its data, emb_stage pinned rows
-    uint64_t emb_off = 0;
+    void *embed = nullptr, *head = nullptr;  // embed: the table, or with emb.fd[0] >= 0 the rows of this forward [kMaxPos][dim]
+    RowTable emb;                             // the table on the drive (core/row_table.h; fd[0] -1: resident), emb_stage pinned rows
     uint8_t *emb_stage = nullptr;
     float *out_norm = nullptr;
     cudaStream_t st = nullptr;

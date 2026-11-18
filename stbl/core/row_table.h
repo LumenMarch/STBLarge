@@ -1,0 +1,36 @@
+// Row tables (S5 of the generic-engine migration; design 3.6): tables on the drive that a forward reads a few rows of (the
+// token embedding when it is not resident; DeepSeek-V4.1's Engram, Hy4-flash's Engram). The recipe describes a table and
+// says which rows a batch needs (DeepSeek: token ids, the Engram hash); the core reads them (core/row_table.cu): plain
+// reads, O_DIRECT through a bounce buffer, or a batch on an io_uring ring submitted at the forward's start and reaped where
+// the rows are used. Not a compile unit: stbl/model.cu includes it inside the anonymous namespace, after core/io_uring.h.
+
+// A table of fixed-size rows, each with an optional companion row in a table of its own (DeepSeek's Engram: 256 bytes of
+// E4M3 values and their 8 bytes of E8M0 scales). A row is staged as its bytes followed by its companion's.
+struct RowTable {
+    int fd[2] = {-1, -1};     // buffered descriptors of the rows' and the companions' shards
+    int dfd[2] = {-1, -1};    // their O_DIRECT descriptors (-1: none)
+    int shard[2] = {-1, -1};  // the shards
+    uint64_t off[2] = {};     // data offsets in the shards
+    uint32_t bytes[2] = {};   // bytes per row; bytes[1] 0: no companion
+    uint64_t at(int r, uint64_t row) const { return off[r] + row * bytes[r]; }
+};
+
+// A ring read of whole O_DIRECT blocks, and where its bytes go once it has completed.
+struct RowCopy {
+    uint8_t *dst;
+    const uint8_t *src;
+    uint32_t len, need;  // need: the bytes the read must return to cover them
+    int fd;              // the buffered descriptor, for reading them again
+    uint64_t off;
+};
+
+// An io_uring ring for row reads (only the ring fields of Uring are used); reads are counted per group (DeepSeek: per
+// Engram layer), so a layer waits only for its own rows.
+struct RowRing {
+    std::unique_ptr<Uring> ur;
+    std::vector<int> left;  // per group: reads not yet reaped
+    unsigned inflight = 0;
+    bool bad = false;
+    uint8_t *dio = nullptr;    // O_DIRECT reads: 2 * dio_align bytes per read, nullptr: plain reads
+    std::vector<RowCopy> cp;   // per read slot (dio)
+};
