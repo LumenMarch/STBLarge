@@ -1,6 +1,8 @@
 // split_engine.py: stbl/model.cu lines 4144-4173, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
+// generic: experimental
+// STBL_PREDICTOR (core/experimental.cu)
 void load_predictor(stbl_model *m, const std::string &path) {
     const Cfg &c = m->c;
     FILE *f = fopen(path.c_str(), "rb");
