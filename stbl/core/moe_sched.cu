@@ -210,9 +210,7 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
                 auto it = m->ec.where.find(key);
                 if (it == m->ec.where.end()) continue;
                 if (auto jb = m->pf_jobs.find(key); jb != m->pf_jobs.end() && jb->second->state.load() < 2) continue;
-                float wt = s[e];
-                wt /= sum + 1e-20f;
-                wt *= c.route_scale;
+                const float wt = route_weight(c.router, s[e], sum);
                 if (by[e].empty()) {
                     es.push_back(e), m->wave_pin.push_back(key);
                     ptr[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
@@ -554,10 +552,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 for (int j = 0; j < n; j++)
                     for (int i = 0; i < K; i++) {
                         if (order[j][i] != routed_all[u] || wskip[(size_t)j * K + i]) continue;
-                        float wt = sc[(size_t)j * E + order[j][i]];
-                        wt /= sum[j] + 1e-20f;
-                        wt *= c.route_scale;
-                        ws.push_back(wt);
+                        ws.push_back(route_weight(c.router, sc[(size_t)j * E + order[j][i]], sum[j]));
                         x[g * 8 + col] = x[(ne + g) * 8 + col] = m->moe_xq + (size_t)j * c.dim;
                         y[g * 8 + col] = m->moe_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->moe_u + (size_t)q * c.inter;
                         xd[g * 8 + col] = m->moe_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->moe_eo + ((size_t)j * K + i) * c.dim;
@@ -665,9 +660,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             const int i = (int)(std::find(order[j].begin(), order[j].end(), e) - order[j].begin());
             const int u = (int)(std::find(routed_all.begin(), routed_all.end(), e) - routed_all.begin());
             if (i == K || missing[u]) continue;
-            float w = sc[(size_t)j * E + e];
-            w /= sum[j] + 1e-20f;
-            w *= c.route_scale;
+            const float w = route_weight(c.router, sc[(size_t)j * E + e], sum[j]);
             if (!m->wave_eq[j]) {
                 m->wave_st[3]++;
                 continue;

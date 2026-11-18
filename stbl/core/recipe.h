@@ -23,6 +23,8 @@ class Recipe {
    public:
     virtual ~Recipe() = default;
     virtual const char *name() const = 0;  // the config.json model_type
+    // The MoE layers' routing rule (core/router.h), from the checkpoint's config.
+    virtual RouterSpec router(const CkptMeta &g) const = 0;
     // A forward's start (after the core's checks and undo log reset): embedding, row lookups, the stream's initial value.
     virtual void begin(stbl_model *m, const int *tokens, int n) = 0;
     virtual void layer_input(stbl_model *m, int il, int n) {}

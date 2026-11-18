@@ -230,6 +230,7 @@
 #define CU(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) throw std::runtime_error(std::string(#x) + ": driver error " + std::to_string(e_)); } while (0)
 
 namespace {
+#include "core/router.h"
 #include "core/engine_types.h"
 #include "core/io_uring.h"
 #include "core/expert_store.h"

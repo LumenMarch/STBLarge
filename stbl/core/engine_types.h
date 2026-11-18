@@ -10,7 +10,8 @@ class Recipe;  // core/recipe.h
 struct Cfg {
     int vocab, dim, inter, layers, experts, topk;
     int hc;  // copies of the residual stream (hc_mult)
-    float eps, swiglu_limit, route_scale;
+    float eps, swiglu_limit;
+    RouterSpec router;  // the routing rule (core/router.h), from the recipe
     DsCfg *ds = nullptr;  // the DeepSeek-V4.1 fields (&stbl_model::ds->c)
 };
 

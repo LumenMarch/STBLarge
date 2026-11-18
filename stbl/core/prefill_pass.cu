@@ -389,10 +389,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 for (int i = 0; i < K; i++) sum += sc[order[i]];
                 if (m->dump_moe) routes.insert(routes.end(), order.begin(), order.end());
                 for (int i = 0; i < K; i++) {
-                    float wt = sc[order[i]];
-                    wt /= sum + 1e-20f;
-                    wt *= c.route_scale;
-                    wpair[(size_t)j * K + i] = wt;
+                    wpair[(size_t)j * K + i] = route_weight(c.router, sc[order[i]], sum);
                     by[order[i]].push_back({j, i});
                 }
             }

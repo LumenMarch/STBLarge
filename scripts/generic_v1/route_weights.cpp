@@ -8,8 +8,8 @@
 //
 // Old: the engine's expressions as they stand on main (moe / wave_launch / the prefill: w = s; w /= sum + 1e-20f;
 // w *= scale; the DSpark draft: s / (sum + 1e-20f) * scale), with top-k of s + bias, ties to the lower index, and the sum
-// in rank order. New: until S4 the two old forms against each other; from S4 on, build with -DROUTER_SPEC='"header"'
-// so that route_new() calls the RouterSpec function the engine uses (and adjust route_new to its signature).
+// in rank order. New: built with -DROUTER_SPEC='"<tree>/stbl/core/router.h"' (S4 on; run_v1.sh does), route_new() calls
+// the engine's route_weight with a RouterSpec of that scale; without it, the two old forms against each other.
 // Build as the engine's host code is built (nvcc's host compiler: g++ -O2 -std=c++17, no -ffast-math, ISO mode so no
 // FP contraction): g++ -O2 -std=c++17 route_weights.cpp -o route_weights. Usage: route_weights [GUESS_LOG] [--scale S]
 // (default 1.5, routed_scaling_factor). Exit 0 when every weight agrees bit for bit.
@@ -61,7 +61,11 @@ void route_old_ds(const float *sc, const std::vector<int> &order, float scale, f
 
 void route_new(const float *sc, const std::vector<int> &order, float scale, float *w) {
 #ifdef ROUTER_SPEC
-#error "S4: call the engine's RouterSpec weight function here"
+    RouterSpec r;
+    r.scale = scale;
+    float sum = 0.f;  // in rank order, as moe() / wave_launch / the prefill / ds_moe add them
+    for (size_t i = 0; i < order.size(); i++) sum += sc[order[i]];
+    for (size_t i = 0; i < order.size(); i++) w[i] = route_weight(r, sc[order[i]], sum);
 #else
     route_old_ds(sc, order, scale, w);
 #endif

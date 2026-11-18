@@ -6,6 +6,7 @@
 class DsRecipe final : public Recipe {
    public:
     const char *name() const override { return "deepseek_v41"; }
+    RouterSpec router(const CkptMeta &g) const override;
     void begin(stbl_model *m, const int *tokens, int n) override;
     void layer_input(stbl_model *m, int il, int n) override;
     void front(stbl_model *m, int il, int n, int part) override;
@@ -17,6 +18,14 @@ class DsRecipe final : public Recipe {
     int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                    float *pre_out, int stage) override;
 };
+
+// sqrt(softplus) scores, top k of score + bias, w = s / (sum + 1e-20) * routed_scaling_factor multiplied into the SwiGLU.
+RouterSpec DsRecipe::router(const CkptMeta &g) const {
+    RouterSpec r;
+    r.fn = ScoreFn::kSqrtSoftplus, r.norm = NormRule::kSum, r.at = WeightAt::kInAct;
+    r.scale = g.f32("routed_scaling_factor");
+    return r;
+}
 
 // The tokens' Engram history and rows (read in the background, or on the ring when layer 0 has Engram), the embeddings
 // into every copy of the stream, pre_mix one-hot (the first copy).

@@ -159,7 +159,7 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
             int col = 0;
             for (auto [j, i] : pairs) {
                 if (order[j][i] != cu[u0 + g]) continue;
-                ws.push_back(sc[(size_t)j * E + order[j][i]] / (sum[j] + 1e-20f) * c.route_scale);
+                ws.push_back(route_weight(c.router, sc[(size_t)j * E + order[j][i]], sum[j]));
                 xs[g * 8 + col] = xs[(ne + g) * 8 + col] = m->moe_xq + (size_t)j * c.dim;
                 y[g * 8 + col] = m->moe_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->moe_u + (size_t)q * c.inter;
                 xd[g * 8 + col] = m->moe_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->moe_eo + ((size_t)j * K + i) * c.dim;

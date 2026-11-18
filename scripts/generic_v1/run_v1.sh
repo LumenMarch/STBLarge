@@ -35,7 +35,9 @@ else
 fi
 
 # 2. the routing weights, bit for bit (built as the engine's host code: -O2, ISO C++17)
-"$cxx" -O2 -std=c++17 "$here/route_weights.cpp" -o "$out/route_weights" || { echo "route_weights: build failed"; exit 2; }
+# the new tree's route_weight (core/router.h, S4 on) against the old expressions; without it the two old forms
+spec=(); [ -f "$new/stbl/core/router.h" ] && spec=(-DROUTER_SPEC="\"$new/stbl/core/router.h\"")
+"$cxx" -O2 -std=c++17 "${spec[@]}" "$here/route_weights.cpp" -o "$out/route_weights" || { echo "route_weights: build failed"; exit 2; }
 "$out/route_weights" $log || fail=1
 
 exit $fail
