@@ -122,6 +122,12 @@
 // drafts from a 7-position block (6 noise tokens; the head was trained on 5) and may give up to 7 drafts (ids / conf need
 // room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76 of the time given those before
 // (~/research/stblarge/d7a-2026-11-10). Other rounds keep the 5-position block, whose first drafts do better on prose.
+// STBL_DS_NOWAIT=mask (default 0: off; bit b: draft block b + 1; STBL_URING, experts in the cache): in a 5-position draft, a draft
+// expert of a masked block that was not in the expert cache when the draft began is left out (its products count as zero, the
+// routing weights unchanged) and read in the background class (pf_bg) instead of waited for; whether an expert counts is
+// fixed by the cache at the draft's start, never by a read landing mid-draft. STBL_DS_NOWAIT_K=K (default 0: never wait): a
+// block with more than K such experts waits for them as before. Drafts only steer the verification; the 7-position block
+// (STBL_DRAFT_EXT) always waits. Counts per block at close.
 // STBL_CONF_LOG=FILE (measuring) writes each stbl_draft_auto round as text: "R round pos block a s dc_b head dc_m score0", per
 // draft looked at "k idx conf margin p tokens score", "N nv", and at its stbl_rollback "K keep seconds". STBL_CONF_FORCE=i:n,...
 // (measuring) makes round i (from 0 at open) verify n drafts whatever the rule says (n <= the block); i:n/b also drafts
@@ -616,6 +622,12 @@ struct stbl_model {
     std::vector<Layer> D;
     uint8_t *ds_exp = nullptr;
     uint64_t ds_hits = 0, ds_misses = 0;
+    // STBL_DS_NOWAIT: block mask and K; on for the current draft; its start's snapshot [block][expert] of cached experts;
+    // per block: experts left out, experts over K waited for, background reads issued, misses read at once, in-flight waits
+    int ds_nowait = 0, ds_nowait_k = 0;
+    bool ds_nw_on = false;
+    std::vector<char> ds_have;
+    uint64_t ds_nw[3][5] = {}, ds_nw_drafts = 0;
     Linear ds_proj;
     float *ds_main_norm = nullptr, *ds_norm = nullptr, *mh = nullptr, *ds_mx = nullptr, *ds_emb = nullptr, *ds_bias = nullptr;
     void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
@@ -3569,12 +3581,18 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     // their slots: resident, or in the expert cache under layer c.layers + L, the missing ones read now (to_host above
     // synced the stream, so no queued kernel still reads a slot that a miss evicts)
     std::vector<const uint8_t *> ew(us.size());
+    std::vector<char> zero(us.size(), 0);  // STBL_DS_NOWAIT: left out
+    int nz = 0;
     if (m->ds_exp) {
         for (size_t u = 0; u < us.size(); u++) ew[u] = m->ds_exp + ((size_t)L * E + us[u]) * m->ec.slot_bytes;
     } else {
         const int il = c.layers + L;
         m->ds_tick++;  // STBL_DIRECT_SLOT: to_host synced the stream
         const uint64_t h0 = m->ec.hits, m0 = m->ec.misses;
+        if (m->ds_nw_on && L < 3 && (m->ds_nowait >> L & 1)) {  // by the draft's snapshot only
+            for (size_t u = 0; u < us.size(); u++) nz += zero[u] = !m->ds_have[(size_t)L * E + us[u]];
+            if (m->ds_nowait_k > 0 && nz > m->ds_nowait_k) m->ds_nw[L][1] += nz, nz = 0, std::fill(zero.begin(), zero.end(), 0);
+        }
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
             if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
@@ -3583,18 +3601,45 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         }
         std::vector<Piece> ps;
         std::vector<std::shared_ptr<PfJob>> pending(us.size());
-        for (size_t u = 0; u < us.size(); u++) expert(m, il, us[u], ps, &ew[u], &pending[u]);
+        for (size_t u = 0; u < us.size(); u++)
+            if (!zero[u]) expert(m, il, us[u], ps, &ew[u], &pending[u]);
         read_pieces(m, ps);
         for (auto &jb : pending) {
             if (!jb) continue;
+            if (L < 3) m->ds_nw[L][4]++;
             while (jb->state.load() == 1) std::this_thread::yield();
             if (jb->state.load() == 4) read_pieces(m, jb->ps);
         }
+        if (L < 3) m->ds_nw[L][3] += m->ec.misses - m0;
         m->ds_hits += m->ec.hits - h0, m->ds_misses += m->ec.misses - m0;  // apart from the main model's counts
         m->ec.hits = h0, m->ec.misses = m0;
+        if (nz > 0) {  // STBL_DS_NOWAIT: the left-out experts are read in the background class, as a prefetch job (slots the
+                       // kernels of this call read are skipped by take_slot)
+            std::lock_guard<std::mutex> lk(m->pf_mu);
+            for (size_t u = 0; u < us.size(); u++) {
+                const uint64_t key = (uint64_t)il << 32 | (uint32_t)us[u];
+                if (!zero[u] || resident(m, key)) continue;
+                auto jb = std::make_shared<PfJob>();
+                jb->layer = il, jb->e = us[u], jb->bg = true;
+                jb->slot = take_slot(m);
+                expert_pieces(m, il, us[u], m->ec.mem + (uint64_t)jb->slot * m->ec.slot_bytes, jb->ps);
+                m->ec.lru.push_front(key);
+                m->ec.where[key] = {jb->slot, m->ec.lru.begin()};
+                m->pf_jobs[key] = jb;
+                for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_bg.emplace_back(jb, pc);
+                m->ds_nw[L][2]++;
+            }
+            m->ds_nw[L][0] += nz;
+            m->ur->cv.notify_all();
+        }
     }
-    for (size_t u0 = 0; u0 < us.size(); u0 += kMxBatch / 2) {
-        const int ne = (int)std::min<size_t>(kMxBatch / 2, us.size() - u0);
+    std::vector<int> cu;  // the experts computed
+    std::vector<const uint8_t *> cw;
+    for (size_t u = 0; u < us.size(); u++)
+        if (!zero[u]) cu.push_back(us[u]), cw.push_back(ew[u]);
+    if (nz > 0) CK(cudaMemsetAsync(m->moe_eo, 0, (size_t)n * K * c.dim * sizeof(float), m->st));  // the left-out pairs' rows
+    for (size_t u0 = 0; u0 < cu.size(); u0 += kMxBatch / 2) {
+        const int ne = (int)std::min<size_t>(kMxBatch / 2, cu.size() - u0);
         std::vector<const void *> w(2 * ne), wd(ne);
         std::vector<int> nc(2 * ne);
         std::vector<const float *> xs(2 * ne * 8), xd(ne * 8);
@@ -3602,11 +3647,11 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         std::vector<float> ws;
         int q = 0;
         for (int g = 0; g < ne; g++) {
-            const uint8_t *we = ew[u0 + g];
+            const uint8_t *we = cw[u0 + g];
             w[g] = we, w[ne + g] = we + up, wd[g] = we + down;
             int col = 0;
             for (auto [j, i] : pairs) {
-                if (order[j][i] != us[u0 + g]) continue;
+                if (order[j][i] != cu[u0 + g]) continue;
                 ws.push_back(sc[(size_t)j * E + order[j][i]] / (sum[j] + 1e-20f) * c.route_scale);
                 xs[g * 8 + col] = xs[(ne + g) * 8 + col] = m->moe_xq + (size_t)j * c.dim;
                 y[g * 8 + col] = m->moe_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->moe_u + (size_t)q * c.inter;
@@ -3686,7 +3731,16 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         stbl_embed(m->h + j * H, m->embed, m->emb_fd >= 0 ? j : toks[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
+    m->ds_nw_on = m->ds_nowait && n == kDsBlock && !m->ds_exp && m->ur;
+    if (m->ds_nw_on) {  // STBL_DS_NOWAIT: which draft experts count as cached is fixed here, before any block runs
+        m->ds_nw_drafts++;
+        m->ds_have.resize(m->D.size() * kDsExperts);
+        for (size_t L = 0; L < m->D.size(); L++)
+            for (int e = 0; e < kDsExperts; e++)
+                m->ds_have[L * kDsExperts + e] = resident(m, (uint64_t)(c.layers + L) << 32 | (uint32_t)e);
+    }
     for (int L = 0; L < (int)m->D.size(); L++) ds_block(m, L, i, n, i + 1 + shift);
+    m->ds_nw_on = false;
     stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
     stbl_rms_norm(m->xn, m->t0, m->ds_norm, n, c.dim, c.eps, m->st);
     auto head = [&] {
@@ -4842,6 +4896,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *dl = getenv("STBL_DRAFT_LAZY");
     m->draft_lazy = !dl || !dl[0] || atoi(dl);
     if (const char *de = getenv("STBL_DRAFT_EXT"); de && de[0]) m->draft_ext = atoi(de) != 0;
+    if (const char *v = getenv("STBL_DS_NOWAIT"); v && v[0]) m->ds_nowait = atoi(v) & 7;
+    if (const char *v = getenv("STBL_DS_NOWAIT_K"); v && v[0]) m->ds_nowait_k = std::max(0, atoi(v));
     if (const char *dx = getenv("STBL_DRAFT_EXT_LOG"); dx && dx[0] && !(m->draft_ext_log = fopen(dx, "wb")))
         throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
     if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
@@ -5174,6 +5230,14 @@ void stbl_close(stbl_model *m) {
         fprintf(stderr, "stbl: conf auto: draft blocks %.2f ms, first draft (output head + markov) %.2f ms, later markov step "
                 "%.2f ms; rate %.2f tok/s over the last rounds; verify fit %.1f + %.1f ms x positions\n", m->dc_b * 1e3, m->dc_hm * 1e3,
                 m->dc_m * 1e3, m->rt_tok / m->rt_sec, m->fit_a * 1e3, m->fit_s * 1e3);
+    if (m && m->ds_nowait) {  // STBL_DS_NOWAIT
+        auto f = [&](int k) {
+            return std::to_string(m->ds_nw[0][k]) + "/" + std::to_string(m->ds_nw[1][k]) + "/" + std::to_string(m->ds_nw[2][k]);
+        };
+        fprintf(stderr, "stbl: draft no-wait (mask %d, K %d): %llu drafts; per block 1/2/3: left out %s, over K waited %s, background "
+                "reads %s, misses read at once %s, waited in flight %s\n", m->ds_nowait, m->ds_nowait_k,
+                (unsigned long long)m->ds_nw_drafts, f(0).c_str(), f(1).c_str(), f(2).c_str(), f(3).c_str(), f(4).c_str());
+    }
     if (m && m->spec_pf && m->spec_wait > 0) fprintf(stderr, "stbl: spec wait threshold %.2f ms\n", m->spec_wait);
     if (m && m->spec_pf)
         fprintf(stderr, "stbl: spec prefetch: guesses on time %llu, late %llu, reads issued %llu; at their layer: routed and "
