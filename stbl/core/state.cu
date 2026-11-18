@@ -54,6 +54,7 @@ size_t state_size(stbl_model *m, int64_t pos) {
     return n;
 }
 
+// generic: mixed (the draft head's window flush: S8)
 size_t state_save(stbl_model *m, void *dst, size_t cap) {
     ds_flush(m);  // the draft windows of the last forward's kept positions (the next forward would write the same)
     const size_t need = state_size(m, m->pos);
@@ -77,6 +78,7 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
     return need;
 }
 
+// generic: mixed (the draft head's ds_pos: S8)
 void state_load(stbl_model *m, const void *src, size_t len) {
     const int64_t *h = (const int64_t *)src;
     if (len < kStateHdr * 8) throw std::runtime_error("state too short");
