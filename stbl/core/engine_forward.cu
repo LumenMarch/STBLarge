@@ -28,7 +28,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     // Early fronts (not with timing, dumps or the host candidate path, which sync the stream; STBL_IDX_BATCH has none):
     // layer il + 1's front half is queued on s2 before layer il's back half, so its launches overlap the host's waits
     // for routing and reads; the flag keeps the GPU order of the plain sequence.
-    const bool host_cand = !(m->idx_batch && m->attn_batch) && c.cand_layer >= 0 && m->pos + n > (int64_t)c.cand_blocks * c.cand_block;
+    const bool host_cand = !(m->idx_batch && m->attn_batch) && c.ds->cand_layer >= 0 && m->pos + n > (int64_t)c.ds->cand_blocks * c.ds->cand_block;
     const bool early = m->early_on && !m->timing && !m->dump && !m->dump_attn && !host_cand;
     cudaStream_t main = m->st, front = early ? m->s2 : m->st;
     m->graph_now = m->graphs && !early && !m->timing && !m->dump_attn;

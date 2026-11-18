@@ -122,9 +122,9 @@ std::vector<int> oracle_set(const stbl_model *m, int t, int n) {
 void lens_input(stbl_model *m, int il, const float *res, int n) {
     const Cfg &c = m->c;
     const Layer &t = m->L[il + 1];
-    if (!stbl_lens_pre(m->lens_pre, res, t.hc_fn[0], t.hc_scale[0], t.hc_base[0], c.hc, c.dim, c.eps, c.hc_eps, n, m->st))
+    if (!stbl_lens_pre(m->lens_pre, res, t.hc_fn[0], t.hc_scale[0], t.hc_base[0], c.hc, c.dim, c.eps, c.ds->hc_eps, n, m->st))
         stbl_hc_mixes_n(m->lens_pre, m->lens_post, m->lens_comb, res, t.hc_fn[0], t.hc_scale[0], t.hc_base[0], c.hc, c.dim,
-                        c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+                        c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
     if (!stbl_hc_pre_norm(m->lens_xn, nullptr, m->lens_t0, res, m->lens_pre, t.norm[1], c.hc, c.dim, c.eps, n, m->st)) {
         stbl_hc_pre_n(m->lens_t0, res, m->lens_pre, c.hc, c.dim, n, m->st);
         stbl_rms_norm(m->lens_xn, m->lens_t0, t.norm[1], n, c.dim, c.eps, m->st);
@@ -143,7 +143,7 @@ void ride_flush(stbl_model *m, int n) {
 bool ride_set(stbl_model *m, int n, float *pre, const float *x, const float *fn, const float *scale, const float *base) {
     const Cfg &c = m->c;
     if (!(m->hc_ride >> (n - 1) & 1) || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
-    m->ride = {pre, m->post, m->comb, scale, base, x, fn, c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps};
+    m->ride = {pre, m->post, m->comb, scale, base, x, fn, c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps};
     m->ride_on = true;
     return true;
 }

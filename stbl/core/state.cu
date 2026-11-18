@@ -12,20 +12,20 @@ struct StateBlk {
 // generic: mixed
 std::vector<StateBlk> state_blocks(stbl_model *m, int64_t pos) {
     const Cfg &c = m->c;
-    const size_t win = (size_t)c.window * c.head_dim;
+    const size_t win = (size_t)c.ds->window * c.ds->head_dim;
     std::vector<StateBlk> b;
     for (int il = 0; il < c.layers; il++) {
         Layer &l = m->L[il];
         b.push_back({l.win_kv, win});
         if (l.comp_kv) {
-            const int r = c.ratio[il];
+            const int r = c.ds->ratio[il];
             const size_t rows = (size_t)((pos + r - 1) / r);
-            b.push_back({l.comp_kv, rows * c.head_dim});
-            b.push_back({l.idx_k, rows * c.idim});
+            b.push_back({l.comp_kv, rows * c.ds->head_dim});
+            b.push_back({l.idx_k, rows * c.ds->idim});
         }
         if (l.comp_state_kv) {
-            b.push_back({l.comp_state_kv, (size_t)c.ratio[il] * c.head_dim});
-            b.push_back({l.comp_state_sc, (size_t)c.ratio[il] * c.head_dim});
+            b.push_back({l.comp_state_kv, (size_t)c.ds->ratio[il] * c.ds->head_dim});
+            b.push_back({l.comp_state_sc, (size_t)c.ds->ratio[il] * c.ds->head_dim});
         }
     }
     for (Layer &l : m->D) b.push_back({l.win_kv, win});
@@ -36,8 +36,8 @@ std::vector<StateBlk> state_blocks(stbl_model *m, int64_t pos) {
 void state_header(stbl_model *m, int64_t pos, int64_t *h) {
     const Cfg &c = m->c;
     // the last word: whether the next draft takes the long block (STBL_DRAFT_EXT), as the sequence left it
-    const int64_t v[kStateHdr] = {kStateMagic, 1, pos, c.layers, c.window, c.head_dim, c.idim, (int64_t)m->D.size(),
-                                  (int64_t)c.kv_source.size(), c.vocab, c.experts, m->ext_next ? 1 : 0};
+    const int64_t v[kStateHdr] = {kStateMagic, 1, pos, c.layers, c.ds->window, c.ds->head_dim, c.ds->idim, (int64_t)m->D.size(),
+                                  (int64_t)c.ds->kv_source.size(), c.vocab, c.experts, m->ext_next ? 1 : 0};
     std::copy(v, v + kStateHdr, h);
 }
 

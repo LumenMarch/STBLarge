@@ -36,7 +36,7 @@ void load_dspark(stbl_model *m, uint64_t slot) {
         expert_srcs(f, l, b, kDsExperts);
         for (int p = 0; p < 3; p++)
             if (l.exp_bytes[p] != m->L[0].exp_bytes[p]) throw std::runtime_error("draft experts differ in size");
-        l.win_kv = dalloc((size_t)c.window * c.head_dim);
+        l.win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
         if (!m->ds_exp) continue;
         uint8_t *raw;  // one part's codes and scales, repacked into the slot
         CK(cudaMalloc(&raw, l.exp_bytes[0] / 17 * 16 + l.exp_bytes[0] / 17));

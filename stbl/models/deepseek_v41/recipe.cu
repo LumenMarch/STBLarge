@@ -10,10 +10,10 @@ void block_front(stbl_model *m, int il, int n) {
                         ride_set(m, n, m->pre_attn, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0]);
         const bool hf = !rd && f0 && m->hc_fuse && !(m->fuse_skip & 64) &&
                         stbl_hc_fused(m->pre_attn, m->post, m->comb, m->xn, m->xq, m->t0, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0],
-                                      m->pre_mix, l.norm[0], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+                                      m->pre_mix, l.norm[0], c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
         if (!hf && !rd)
             stbl_hc_mixes_n(m->pre_attn, m->post, m->comb, m->h, l.hc_fn[0], l.hc_scale[0], l.hc_base[0], c.hc, c.dim,
-                            c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+                            c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
         if (hf) {
         } else if (f0 && (m->fuse_skip & 64)) {  // (debug) hc_pre on its own, then norm + quantization
             stbl_hc_pre_n(m->t0, m->h, m->pre_mix, c.hc, c.dim, n, m->st);
@@ -55,10 +55,10 @@ void block_front(stbl_model *m, int il, int n) {
                         ride_set(m, n, m->pre_ffn, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1]);
         const bool hf = !rd && fn && m->hc_fuse && !(m->fuse_skip & 64) &&
                         stbl_hc_fused(m->pre_ffn, m->post, m->comb, m->xn, xe ? m->moe_xq : nullptr, m->t0, m->res, l.hc_fn[1],
-                                      l.hc_scale[1], l.hc_base[1], m->pre_attn, l.norm[1], c.hc, c.dim, c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+                                      l.hc_scale[1], l.hc_base[1], m->pre_attn, l.norm[1], c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
         if (!hf && !rd)
             stbl_hc_mixes_n(m->pre_ffn, m->post, m->comb, m->res, l.hc_fn[1], l.hc_scale[1], l.hc_base[1], c.hc, c.dim,
-                            c.sinkhorn, c.eps, c.hc_eps, n, m->st);
+                            c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
         if (fn && (m->fuse_skip & 64)) stbl_hc_pre_n(m->t0, m->res, m->pre_attn, c.hc, c.dim, n, m->st);
         if (hf) {
         } else if (!fn || ((m->fuse_skip & 64) ? !stbl_norm_q(m->xn, xe ? m->moe_xq : nullptr, m->t0, l.norm[1], n, c.dim, c.eps, nullptr, nullptr, 0, m->st)

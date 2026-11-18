@@ -5,7 +5,7 @@
 // `base` (null: only counted into p.bytes), the pinned host ones allocated (unless counting) and listed in p.pinned.
 void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     const Cfg &c = m->c;
-    const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.heads * c.head_dim, N = N_, S = std::min(p.sub, N_);
+    const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.ds->heads * c.ds->head_dim, N = N_, S = std::min(p.sub, N_);
     p.ncap = N_;
     p.pairs_cap = (int)std::min<size_t>(8192, N * c.topk);  // >= any expert's pairs (<= N); the grouping of 8192 when it fits
     p.bytes = 0;
@@ -29,19 +29,19 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     p.eo = dev16(N * c.topk * c.dim);
     p.xq = dev(N * c.dim), p.shared = dev(N * c.dim);
     p.pre_mix = dev(N * c.hc), p.pre_ffn = dev(N * c.hc), p.post2 = dev(N * c.hc), p.comb2 = dev(N * c.hc * c.hc);
-    p.kvs = dev(N * c.head_dim), p.compk = dev((N + 8) * c.head_dim), p.compg = dev((N + 8) * c.head_dim);
-    p.picks = devi(N * c.index_topk);
+    p.kvs = dev(N * c.ds->head_dim), p.compk = dev((N + 8) * c.ds->head_dim), p.compg = dev((N + 8) * c.ds->head_dim);
+    p.picks = devi(N * c.ds->index_topk);
     host(p.scores_h, N * c.experts * sizeof(float));
     host(p.scores2_h, N * c.experts * sizeof(float));
     p.h = dev(S * H), p.res = dev(S * H), p.t0 = dev(S * std::max<size_t>(qd, H)), p.xn = dev(S * c.dim);
     p.xqs = dev(S * std::max<size_t>(8192, 2 * c.dim));
-    p.qr = dev(S * c.q_rank), p.q = dev(S * qd), p.o = dev(S * qd), p.low = dev(S * c.o_groups * c.o_rank);
-    p.sub_out = dev(S * c.dim), p.idx_q = dev(S * c.ih * c.idim), p.idx_w = dev(S * c.ih), p.part = dev(S * 65);
+    p.qr = dev(S * c.ds->q_rank), p.q = dev(S * qd), p.o = dev(S * qd), p.low = dev(S * c.ds->o_groups * c.ds->o_rank);
+    p.sub_out = dev(S * c.dim), p.idx_q = dev(S * c.ds->ih * c.ds->idim), p.idx_w = dev(S * c.ds->ih), p.part = dev(S * 65);
     p.pre_attn = dev(S * c.hc), p.post = dev(S * c.hc), p.comb = dev(S * c.hc * c.hc);
     p.router = dev(S * c.experts), p.router2 = dev(S * c.experts);
     p.attn_sc = dev(S * stbl_pf_attn_scores_per_query());
     p.iscore = dev((size_t)64 * (m->ctx + 8));  // 64 queries at a time
-    p.lat = dev((N / 1 + 8) * c.head_dim), p.keys = dev((N + 8) * c.idim);
+    p.lat = dev((N / 1 + 8) * c.ds->head_dim), p.keys = dev((N + 8) * c.ds->idim);
     p.moe_g_s = dev(S * c.inter), p.moe_u_s = dev(S * c.inter), p.moe_mid_s = dev(S * c.inter);
     const int rows = (m->eng_ngram - 1) * m->eng_heads, nl = (int)m->eng_layers.size();
     if (nl) {
@@ -56,12 +56,12 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     host(p.nq_h, N * sizeof(int));
     p.nm_dev = devi(N);
     host(p.nm_h, N * sizeof(int));
-    if (c.cand_layer >= 0 && m->ctx > (int64_t)c.cand_blocks * c.cand_block) {
-        p.ldk = (size_t)m->ctx / c.cand_block + 8;
+    if (c.ds->cand_layer >= 0 && m->ctx > (int64_t)c.ds->cand_blocks * c.ds->cand_block) {
+        p.ldk = (size_t)m->ctx / c.ds->cand_block + 8;
         p.ckeep = (uint8_t *)raw(N * p.ldk);
         p.cbs = dev((size_t)64 * p.ldk);
         p.cnb = devi(64);
-        p.cpicks = devi((size_t)64 * c.cand_blocks);
+        p.cpicks = devi((size_t)64 * c.ds->cand_blocks);
     }
     p.mh = dev((size_t)128 * 3 * c.dim);
     p.g = dev((size_t)p.pairs_cap * c.inter), p.u = dev((size_t)p.pairs_cap * c.inter), p.mid = dev((size_t)p.pairs_cap * c.inter);

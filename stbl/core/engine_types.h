@@ -7,10 +7,9 @@ struct DsState;
 
 // generic: mixed
 struct Cfg {
-    int vocab, dim, inter, layers, heads, head_dim, rope, q_rank, o_rank, o_groups, experts, topk, window;
-    int ih, idim, index_topk, cand_layer, cand_blocks, cand_block, hc, sinkhorn;
-    float eps, hc_eps, swiglu_limit, route_scale;
-    std::vector<int> ratio, kv_source, index_source;
+    int vocab, dim, inter, layers, experts, topk;
+    int hc;  // copies of the residual stream (hc_mult)
+    float eps, swiglu_limit, route_scale;
     DsCfg *ds = nullptr;  // the DeepSeek-V4.1 fields (&stbl_model::ds->c)
 };
 
