@@ -1,16 +1,28 @@
-"""The numbers stbl_open needs from the official checkpoint directory, as lines "key value value ...":
-config.json's text_config (rope_scaling.* flattened; compress_ratios cut to num_hidden_layers, the main
-layers'), and the Engram hash layout as the checkpoint's own inference/engram.py builds it (engram.layer_ids,
-.primes [layer][n-gram size][head], .multipliers [layer][lookback], .token_map, .pad_id: the compressed id of
-engram_pad_token_id). The token map needs the official tokenizer's normalizer, so stbl_open runs give() in the
-calling Python process (numpy, sympy, tokenizers and torch, as the official inference code).
+"""The numbers stbl_open takes from the official checkpoint directory, as lines "key value value ...": config.json's
+text_config (rope_scaling.* flattened; compress_ratios cut to num_hidden_layers, the main layers'), which the engine reads
+itself (safetensors.cpp), and the Engram hash layout as the checkpoint's own inference/engram.py builds it
+(engram.layer_ids, .primes [layer][n-gram size][head], .multipliers [layer][lookback], .token_map, .pad_id: the compressed
+id of engram_pad_token_id). The token map needs the official tokenizer's Unicode normalizer, so the layout is made once,
+here, and kept in stbl/meta/<the first 16 hex digits of tokenizer.json's sha256>.engram, which stbl_open reads and checks
+against config.json.
+
+usage: ckpt_meta.py CKPT            print every record (what stbl_open reads; STBL_META_DUMP=FILE writes its copy)
+       ckpt_meta.py CKPT --write    write the Engram layout file into stbl/meta/
+Needs the dev dependencies (pip install -e ".[dev]"): the official engram.py imports torch, numpy and sympy.
 """
 
-import ctypes
+import hashlib
 import importlib.util
 import json
 import os
+import sys
 from types import SimpleNamespace
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# the config numbers the layout is made from (stbl_open checks them against config.json)
+SOURCE = ["vocab_size", "engram_compressed_vocab_size", "engram_pad_token_id", "engram_layer_ids", "engram_max_ngram_size",
+          "engram_vocab_size", "engram_n_heads", "engram_num_embeddings"]
+LAYOUT = ["engram.layer_ids", "engram.primes", "engram.multipliers", "engram.pad_id", "engram.token_map"]
 
 
 def records(ckpt):
@@ -57,12 +69,24 @@ def text(rec):
     return "\n".join(lines) + "\n"
 
 
-def give(ckpt, fn, out):
-    """Hands the records to stbl_open: fn(data, size, out) is its C callback."""
-    data = text(records(ckpt)).encode()
-    ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p)(fn)(data, len(data), out)
+def layout_file(ckpt):
+    """(sha256 of tokenizer.json, the Engram layout file's text)."""
+    with open(os.path.join(ckpt, "tokenizer.json"), "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    rec = records(ckpt)
+    head = ("# STBLarge: the Engram hash layout of the DeepSeek checkpoint whose tokenizer.json has this sha256, made by\n"
+            "# stbl/ckpt_meta.py --write with the checkpoint's inference/engram.py; stbl_open checks the config numbers.\n"
+            f"tokenizer.sha256 {sha}\n")
+    return sha, head + text({k: rec[k] for k in SOURCE + LAYOUT})
 
 
 if __name__ == "__main__":
-    import sys
-    sys.stdout.write(text(records(sys.argv[1])))
+    if "--write" in sys.argv[2:]:
+        sha, body = layout_file(sys.argv[1])
+        path = os.path.join(HERE, "meta", f"{sha[:16]}.engram")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(body)
+        print(path)
+    else:
+        sys.stdout.write(text(records(sys.argv[1])))

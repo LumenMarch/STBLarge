@@ -32,8 +32,10 @@ struct StDir {
     const uint8_t *data(const StTensor &t) const { return map[t.shard] + t.offset; }
 };
 
-// The numbers the engine needs from the checkpoint directory: its config.json (text_config) and the Engram hash layout,
-// as stbl/ckpt_meta.py (next to this library) writes them, run in the calling Python process through its C API.
+// The numbers the engine needs from the checkpoint directory: its config.json (text_config, flattened as stbl/ckpt_meta.py
+// prints it) and the Engram hash layout from meta/<tokenizer.json's sha256, 16 hex digits>.engram next to this library
+// (made once by ckpt_meta.py --write; STBL_ENGRAM_META=FILE overrides), checked against the config. STBL_META_DUMP=FILE
+// writes every record (test hook).
 struct CkptMeta {
     std::map<std::string, std::vector<std::string>> kv;  // key -> its values as written
 

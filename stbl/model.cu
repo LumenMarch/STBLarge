@@ -1,6 +1,6 @@
 // STBLarge DeepSeek-V4.1 decode engine: the official inference/model.py forward, for one position or a
 // few consecutive positions at a time (bit for bit the same), on the official safetensors checkpoint directory (its
-// config.json and Engram layout read through ckpt_meta.py). Routed experts stay on SSD and are read into a
+// config.json, and the Engram layout from stbl/meta/: safetensors.cpp). Routed experts stay on SSD and are read into a
 // GPU LRU cache, each matrix in the checkpoint's layout (its FP4 codes, then its E8M0 scales; the expert kernels decode
 // that layout; STBL_MX_PACK=1: repacked on the GPU into 17-byte MXFP4 blocks instead, as before); Engram rows are read from the files on lookup;
 // the token embedding rows are read from the file when a token is embedded (STBL_EMBED_RESIDENT=1 keeps the table on
@@ -4603,7 +4603,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
     if (!m->f.open(dir, e)) throw std::runtime_error(e);
     const StDir &f = m->f;
-    CkptMeta g;  // config.json and the Engram layout (ckpt_meta.py)
+    CkptMeta g;  // config.json and the Engram layout (safetensors.cpp)
     if (!g.open(dir, e)) throw std::runtime_error(e);
     Cfg &c = m->c;
     if (const char *mp = getenv("STBL_MX_PACK"); mp && mp[0]) m->mx_split = !atoi(mp);

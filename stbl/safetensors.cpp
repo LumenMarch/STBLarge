@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -73,6 +74,37 @@ struct Json {
         }
         while (p < end && *p != ',' && *p != '}' && *p != ']') p++;  // number, true, false, null
     }
+    bool number(std::string &s) {  // a number's text as written, or false (not a number: nothing read)
+        ws();
+        if (p >= end || (*p != '-' && (*p < '0' || *p > '9'))) return false;
+        const char *b = p;
+        while (p < end && (strchr("+-.eE", *p) || (*p >= '0' && *p <= '9'))) p++;
+        s.assign(b, p);
+        return true;
+    }
+    // config.json values as ckpt_meta.py's text() keeps them: a number or a list of numbers (their texts in v; other list
+    // items as "" so a list can be cut first) -> true; anything else (strings, booleans, null, objects) -> false.
+    bool numbers(std::vector<std::string> &v) {
+        v.clear();
+        std::string s;
+        if (number(s)) {
+            v.push_back(s);
+            return true;
+        }
+        if (!peek('[')) {
+            skip();
+            return false;
+        }
+        p++;
+        bool all = true;
+        while (!peek(']')) {
+            if (number(s)) v.push_back(s);
+            else skip(), v.push_back(""), all = false;
+            if (peek(',')) p++;
+        }
+        p++;
+        return all;
+    }
     template <class F> void object(F &&f) {  // f(key) reads the value
         expect('{');
         while (!peek('}')) {
@@ -96,14 +128,68 @@ uint32_t dtype_id(const std::string &d) {
 
 uint64_t elem_bytes(uint32_t t) { return t == DT_F32 ? 4 : t == DT_BF16 ? 2 : 1; }
 
-// ckpt_meta.py's give() hands its text here
-void take_meta(const char *p, size_t n, void *out) { static_cast<std::string *>(out)->assign(p, n); }
-
 uint64_t whole(const std::string &key, const std::string &v) {
     char *e;
     const unsigned long long x = strtoull(v.c_str(), &e, 10);
     if (v.empty() || v[0] == '-' || *e) throw std::runtime_error("config: " + key + " = " + v + " is not a whole number");
     return x;
+}
+
+std::vector<uint8_t> slurp(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot open " + path);
+    std::vector<uint8_t> v;
+    uint8_t buf[1 << 16];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) v.insert(v.end(), buf, buf + n);
+    fclose(f);
+    return v;
+}
+
+// SHA-256 (FIPS 180-4) as lowercase hex: names the tokenizer.json an Engram layout file was made from (as sha256sum prints it).
+std::string sha256_hex(const std::vector<uint8_t> &data) {
+    static const uint32_t K[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+        0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+        0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    const auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
+    const auto block = [&](const uint8_t *in) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++)
+            w[i] = (uint32_t)in[4 * i] << 24 | (uint32_t)in[4 * i + 1] << 16 | (uint32_t)in[4 * i + 2] << 8 | in[4 * i + 3];
+        for (int i = 16; i < 64; i++)
+            w[i] = w[i - 16] + (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)) + w[i - 7] +
+                   (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10));
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+        for (int i = 0; i < 64; i++) {
+            const uint32_t t1 = k + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i];
+            const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+            k = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += k;
+    };
+    const size_t n = data.size(), full = n / 64 * 64;
+    for (size_t i = 0; i < full; i += 64) block(data.data() + i);
+    uint8_t tail[128] = {};
+    memcpy(tail, data.data() + full, n - full);
+    tail[n - full] = 0x80;
+    const size_t len = n - full + 9 <= 64 ? 64 : 128;
+    for (int i = 0; i < 8; i++) tail[len - 1 - i] = (uint8_t)((uint64_t)n * 8 >> (8 * i));
+    for (size_t i = 0; i < len; i += 64) block(tail + i);
+    char hex[65];
+    for (int i = 0; i < 8; i++) snprintf(hex + 8 * i, 9, "%08x", h[i]);
+    return hex;
+}
+
+bool is_prime(uint64_t x) {
+    if (x < 2) return false;
+    for (uint64_t d = 2; d * d <= x; d++)
+        if (x % d == 0) return false;
+    return true;
 }
 
 }  // namespace
@@ -185,34 +271,122 @@ const StTensor *StDir::tensor(const std::string &name) const {
 
 bool CkptMeta::open(const std::string &dir, std::string &err) {
     try {
-        // the Python C API of the calling process (ctypes loads this library into it)
-        auto ensure = (int (*)())dlsym(RTLD_DEFAULT, "PyGILState_Ensure");
-        auto release = (void (*)(int))dlsym(RTLD_DEFAULT, "PyGILState_Release");
-        auto run = (int (*)(const char *))dlsym(RTLD_DEFAULT, "PyRun_SimpleString");
-        if (!ensure || !release || !run)
-            throw std::runtime_error("the checkpoint's config is read by ckpt_meta.py in the calling Python process: no Python here");
-        Dl_info info;
-        if (!dladdr((void *)&take_meta, &info) || !info.dli_fname) throw std::runtime_error("cannot locate libstbl.so");
-        const std::string lib = info.dli_fname;
-        const std::string here = lib.find('/') == std::string::npos ? "." : lib.substr(0, lib.rfind('/'));
-        for (const std::string *s : {&dir, &here})
-            if (s->find_first_of("'\\\n") != std::string::npos) throw std::runtime_error("unsupported path " + *s);
-        std::string text;
-        char args[64];
-        snprintf(args, sizeof args, "', %llu, %llu)", (unsigned long long)(uintptr_t)&take_meta,
-                 (unsigned long long)(uintptr_t)&text);
-        const std::string code = "__import__('runpy').run_path('" + here + "/ckpt_meta.py')['give']('" + dir + args;
-        const int g = ensure();
-        const int rc = run(code.c_str());
-        release(g);
-        if (rc != 0) throw std::runtime_error(here + "/ckpt_meta.py failed on " + dir + " (traceback above)");
-        std::istringstream in(text);
+        // config.json's text_config, as ckpt_meta.py's records() flattens it: rope_scaling.*, compress_ratios cut to
+        // num_hidden_layers (the main layers'); numbers and lists of numbers only
+        const std::vector<uint8_t> cfg = slurp(dir + "/config.json");
+        Json j{(const char *)cfg.data(), (const char *)cfg.data() + cfg.size()};
+        std::vector<std::string> v, ratios;
+        bool has_ratios = false;
+        j.object([&](const std::string &top) {
+            if (top != "text_config") return j.skip();
+            j.object([&](const std::string &key) {
+                if (key == "rope_scaling" && j.peek('{')) {
+                    j.object([&](const std::string &sub) {
+                        if (j.numbers(v)) kv["rope_scaling." + sub] = v;
+                    });
+                } else if (key == "compress_ratios") {
+                    j.numbers(ratios), has_ratios = true;
+                } else if (j.numbers(v)) {
+                    kv[key] = v;
+                } else {
+                    kv.erase(key);
+                }
+            });
+        });
+        if (has_ratios) {
+            ratios.resize(std::min<size_t>(ratios.size(), u32("num_hidden_layers")));
+            if (std::find(ratios.begin(), ratios.end(), "") == ratios.end()) kv["compress_ratios"] = ratios;
+        }
+
+        // The Engram layout (ckpt_meta.py --write makes it with the checkpoint's inference/engram.py): STBL_ENGRAM_META, else
+        // meta/<the first 16 hex digits of tokenizer.json's sha256>.engram next to this library. Its config numbers must be
+        // config.json's, and what can be recomputed here is.
+        const std::string sha = sha256_hex(slurp(dir + "/tokenizer.json"));
+        std::string path;
+        if (const char *e = getenv("STBL_ENGRAM_META"); e && e[0]) {
+            path = e;
+        } else {
+            Dl_info info;
+            if (!dladdr((void *)&is_prime, &info) || !info.dli_fname) throw std::runtime_error("cannot locate libstbl.so");
+            const std::string lib = info.dli_fname;
+            path = (lib.find('/') == std::string::npos ? "." : lib.substr(0, lib.rfind('/'))) + "/meta/" + sha.substr(0, 16) + ".engram";
+        }
+        if (FILE *f = fopen(path.c_str(), "rb")) fclose(f);
+        else
+            throw std::runtime_error("no Engram layout for this checkpoint's tokenizer.json (sha256 " + sha + "): " + path +
+                                     " is missing. Make it with: python stbl/ckpt_meta.py " + dir +
+                                     " --write (needs pip install -e \".[dev]\")");
+        const std::vector<uint8_t> raw = slurp(path);
+        std::map<std::string, std::vector<std::string>> em;
+        std::istringstream in(std::string(raw.begin(), raw.end()));
         for (std::string line; std::getline(in, line);) {
             std::istringstream ls(line);
             std::string key;
-            if (!(ls >> key)) continue;
-            std::vector<std::string> &v = kv[key];
-            for (std::string x; ls >> x;) v.push_back(x);
+            if (!(ls >> key) || key[0] == '#') continue;
+            std::vector<std::string> &x = em[key];
+            for (std::string t; ls >> t;) x.push_back(t);
+        }
+        if (em["tokenizer.sha256"] != std::vector<std::string>{sha})
+            throw std::runtime_error(path + " was made from another tokenizer.json (this one's sha256 is " + sha + ")");
+        const auto file_uints = [&](const std::string &key) {
+            auto it = em.find(key);
+            if (it == em.end()) throw std::runtime_error(path + ": missing " + key);
+            std::vector<uint64_t> r;
+            for (const std::string &t : it->second) r.push_back(whole(key, t));
+            return r;
+        };
+        for (const char *key : {"vocab_size", "engram_compressed_vocab_size", "engram_pad_token_id", "engram_layer_ids",
+                                "engram_max_ngram_size", "engram_vocab_size", "engram_n_heads", "engram_num_embeddings"})
+            if (file_uints(key) != uints(key)) throw std::runtime_error(path + ": " + key + " differs from config.json");
+        for (const char *key : {"engram.layer_ids", "engram.primes", "engram.multipliers", "engram.pad_id", "engram.token_map"}) {
+            file_uints(key);
+            kv[key] = em[key];
+        }
+        // token_map: one compressed id per token, numbered in order of first appearance (build_compressed_token_map)
+        const std::vector<uint64_t> tm = uints("engram.token_map");
+        uint64_t next = 0;
+        for (uint64_t x : tm) {
+            if (x > next) throw std::runtime_error(path + ": token_map is not numbered in order of first appearance");
+            next += x == next;
+        }
+        if (tm.size() != u32("vocab_size") || next != u32("engram_compressed_vocab_size") ||
+            u32("engram.pad_id") != tm.at(u32("engram_pad_token_id")))
+            throw std::runtime_error(path + ": token_map does not fit config.json");
+        // primes: EngramLayout.from_args, each the smallest prime above engram_vocab_size - 1 not handed out yet
+        const std::vector<uint64_t> layers = uints("engram_layer_ids"), sizes = uints("engram_num_embeddings");
+        if (uints("engram.layer_ids") != layers || sizes.size() != layers.size())
+            throw std::runtime_error(path + ": engram layers differ from config.json");
+        const uint64_t ngram = u32("engram_max_ngram_size"), heads = u32("engram_n_heads");
+        std::set<uint64_t> seen;
+        std::vector<uint64_t> primes;
+        for (size_t l = 0; l < layers.size(); l++) {
+            uint64_t sum = 0;
+            for (uint64_t g = 0; g + 1 < ngram; g++) {
+                uint64_t cur = u32("engram_vocab_size") - 1;
+                for (uint64_t h = 0; h < heads; h++) {
+                    do cur++;
+                    while (!is_prime(cur) || seen.count(cur));
+                    seen.insert(cur), primes.push_back(cur), sum += cur;
+                }
+            }
+            if (sum != sizes[l]) throw std::runtime_error("config: engram_num_embeddings differs from the hash bucket layout");
+        }
+        if (primes != uints("engram.primes")) throw std::runtime_error(path + ": primes differ from the hash bucket layout");
+        // multipliers (compute_hash_multipliers): per layer and lookback, odd, below 2 * max(1, int64 max // vocab // 2)
+        const std::vector<uint64_t> mult = uints("engram.multipliers");
+        const uint64_t bound = std::max<uint64_t>(1, (uint64_t)INT64_MAX / next / 2);
+        if (mult.size() != layers.size() * ngram) throw std::runtime_error(path + ": wrong number of multipliers");
+        for (uint64_t x : mult)
+            if (x % 2 == 0 || x >= 2 * bound) throw std::runtime_error(path + ": multiplier out of range");
+        if (const char *d = getenv("STBL_META_DUMP"); d && d[0]) {  // test hook: every record, as ckpt_meta.py prints them
+            FILE *f = fopen(d, "w");
+            if (!f) throw std::runtime_error(std::string("cannot write ") + d);
+            for (const auto &[key, vals] : kv) {
+                fputs(key.c_str(), f);
+                for (const std::string &t : vals) fprintf(f, " %s", t.c_str());
+                fputc('\n', f);
+            }
+            fclose(f);
         }
         return true;
     } catch (const std::exception &e) {
