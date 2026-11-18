@@ -193,6 +193,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
         m->ext_nv = nv;
         return nv;
     }
+    // generic: experimental (STBL_DSGUESS, STBL_COSTLOG)
     if (m->dsguess > 0 || m->costlog) {  // STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams
         const int E = c.experts;
         m->dsg_pred.assign(c.layers, {});

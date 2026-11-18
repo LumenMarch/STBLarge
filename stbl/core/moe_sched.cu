@@ -322,6 +322,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
     }
     auto routed = [&](int e) { return std::find(routed_all.begin(), routed_all.end(), e) != routed_all.end(); };
+    // generic: experimental (STBL_DSGUESS, read by run.py through stbl_dsguess)
     if (m->dsguess > 0 && n > 1 && (int)m->dsg_pred.size() > il && !m->dsg_pred[il].empty()) {
         std::vector<int> g;
         for (int j = 0; j < std::min<int>(n, (int)m->dsg_pred[il].size()); j++)

@@ -40,7 +40,7 @@ struct stbl_model {
     std::vector<int> pred;
     std::vector<char> pred_cold;
     uint64_t la[4] = {};
-    // STBL_DSGUESS: per layer, the draft positions' guesses; per layer {guesses, of them routed, routed,
+    // generic: experimental. STBL_DSGUESS: per layer, the draft positions' guesses; per layer {guesses, of them routed, routed,
     // stale-router guesses, of them routed, routed covered by either}
     int dsguess = 0;
     FILE *costlog = nullptr;  // STBL_COSTLOG
