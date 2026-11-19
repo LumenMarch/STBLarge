@@ -32,6 +32,7 @@ struct PfJob {
     bool seen = false;          // STBL_PF_ADAPT: counted at its layer's routing
     std::atomic<uint64_t> rd{0};  // stbl_io_bytes: bytes read and not yet given to a fate (pf_piece_read / pf_fate)
     std::atomic<int> fate{0};     // stbl_io_bytes: 0 not yet known, 1 its layer routed it (used), 2 its layer did not (wasted)
+    uint64_t seq = 0;             // STBL_PF_NOPRIO: its place in the order pieces were queued (Uring::qseq)
 };
 
 // stbl_io_bytes: the drive's bytes by class (process-wide, since the library loaded; the row tables' reads have no model at
@@ -59,6 +60,7 @@ struct UrReq {
     std::atomic<int> *left2 = nullptr;  // STBL_EXPERT_EARLY: its expert's pieces not yet landed
     std::atomic<int> *left3 = nullptr;  // STBL_EXPERT_EARLY: its expert's gate / up pieces not yet landed
     bool dem = false;     // STBL_PF_PROMOTE: a prefetch piece in the demand class (in demand_busy)
+    uint64_t seq = 0;     // STBL_PF_NOPRIO: a demand piece's place in the order pieces were queued (a promoted one: its job's)
 };
 
 // STBL_URING: the ring, one pinned stage + copy stream per piece in flight (0 free, 1 reading, 2 copying); a piece is
@@ -100,4 +102,6 @@ struct Uring {
     std::deque<int> staged;  // STBL_PF_DEFER: stages holding a read prefetch piece not yet copied, oldest first
     bool stop = false;
     std::thread th;
+    bool noprio = false;              // STBL_PF_NOPRIO
+    std::atomic<uint64_t> qseq{0};    // demand pieces and prefetch jobs numbered as queued (seq)
 };

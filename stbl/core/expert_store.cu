@@ -220,9 +220,12 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         }
         std::shared_ptr<PfJob> jb = jt->second;
         m->pf_jobs.erase(jt);
-        int state = 0;
         const bool main = layer < m->c.layers;
-        if (jb->state.compare_exchange_strong(state, 5) || state == 4) {  // not started, or failed
+        // STBL_PF_NOTAKE=1 (default 0; the paper's ablation): a main-model prefetch not yet started is not taken over by the demand
+        // reads: it keeps its place in the prefetch queue, and the layer waits for it as for one being read (state 0 or 1)
+        const bool queued = m->pf_notake && main && !jb->bg && m->ur;
+        int state = queued ? jb->state.load() : 0;
+        if ((!queued && jb->state.compare_exchange_strong(state, 5)) || state == 4) {  // not started, or failed
             ps.insert(ps.end(), jb->ps.begin(), jb->ps.end());
             ec.misses++;
             m->blk[1] += main;
@@ -243,7 +246,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
             jb->urgent = true;
             m->ur->cv.notify_all();
         }
-        if (m->pf_dem && m->ur) {
+        if (m->pf_dem && m->ur && state == 1) {
             pf_demand(m, jb);
         } else if (jb->bg) {
             {

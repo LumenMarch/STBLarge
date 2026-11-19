@@ -184,6 +184,7 @@ void uring_submit(stbl_model *m, const std::vector<Piece> &ps, UrWait &w, const 
         std::lock_guard<std::mutex> lk(m->ur->mu);
         for (size_t i = 0; i < ps.size(); i++) {
             m->ur->demand.push_back({ps[i], &w.left, &w.ok, nullptr});
+            m->ur->demand.back().seq = ++m->ur->qseq;
             if (per) m->ur->demand.back().left2 = (*per)[i];
             if (per3) m->ur->demand.back().left3 = (*per3)[i];
         }
@@ -260,20 +261,28 @@ void prefetch_worker(stbl_model *m) {
 }
 
 // STBL_URING: the next piece to start: a demand piece, else (with no demand piece busy) a prefetch piece.
+// STBL_PF_NOPRIO=1 (default 0; for the paper's ablation): demand pieces do not go first: a prefetch piece queued before the
+// oldest queued demand piece starts first (as its caps allow; else nothing starts until they do).
 bool uring_next(stbl_model *m, UrReq &rq) {
     Uring &u = *m->ur;
+    uint64_t dseq = 0;  // STBL_PF_NOPRIO: the oldest queued demand piece's number
+    auto pop_demand = [&] {  // (u.mu held)
+        rq = u.demand.front();
+        u.demand.pop_front();
+        u.demand_busy++;
+        return true;
+    };
     {
         std::lock_guard<std::mutex> lk(u.mu);
         if (!u.demand.empty()) {
-            rq = u.demand.front();
-            u.demand.pop_front();
-            u.demand_busy++;
-            return true;
+            if (!u.noprio) return pop_demand();
+            dseq = u.demand.front().seq;
+        } else if (u.demand_busy > 0 && u.pf_busy >= u.with_demand) {
+            return false;
         }
-        if (u.demand_busy > 0 && u.pf_busy >= u.with_demand) return false;
     }
     const bool idle = u.demand_busy == 0;
-    std::lock_guard<std::mutex> lk(m->pf_mu);
+    std::unique_lock<std::mutex> lk(m->pf_mu);
     auto take = [&](std::deque<std::pair<std::shared_ptr<PfJob>, int>> &q, bool bg) {
         while (!q.empty()) {
             auto [job, piece] = q.front();
@@ -287,6 +296,14 @@ bool uring_next(stbl_model *m, UrReq &rq) {
         }
         return false;
     };
+    if (dseq) {  // STBL_PF_NOPRIO (only the reader thread takes from either queue, so the demand front stays)
+        while (!m->pf_queue.empty() && m->pf_queue.front().first->state.load() > 1) m->pf_queue.pop_front();  // not to read
+        if (!m->pf_queue.empty() && m->pf_queue.front().first->seq < dseq)
+            return !(u.demand_busy > 0 && u.pf_busy >= u.with_demand) && u.pf_busy < u.pf_max && take(m->pf_queue, false);
+        lk.unlock();
+        std::lock_guard<std::mutex> dl(u.mu);
+        return pop_demand();
+    }
     if (u.pf_busy < u.pf_max && take(m->pf_queue, false)) return true;
     return idle && m->pf_queue.empty() && u.bg_busy < u.bg_max && take(m->pf_bg, true);
 }
@@ -539,6 +556,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     u->spin = sp && sp[0] ? atoi(sp) : 1;
     u->cpu = ic && ic[0] ? atoi(ic) : -1;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
+    if (const char *v = getenv("STBL_PF_NOPRIO"); v && v[0]) u->noprio = atoi(v) != 0;
     ring_setup(*u, (m->dslot ? 6 : 2) * depth);  // two reads per piece (STBL_DIRECT_SLOT: up to six)
     const int nb = depth + extra;
     u->b.resize(nb);
@@ -587,7 +605,7 @@ void pf_demand(stbl_model *m, const std::shared_ptr<PfJob> &jb) {
         for (auto *q : {&m->pf_queue, &m->pf_bg})
             for (auto it = q->begin(); it != q->end();) {
                 if (it->first == jb) {
-                    mv.push_back({jb->ps[it->second], nullptr, nullptr, jb, false, true, nullptr, nullptr, true});
+                    mv.push_back({jb->ps[it->second], nullptr, nullptr, jb, false, true, nullptr, nullptr, true, jb->seq});
                     it = q->erase(it);
                 } else {
                     ++it;

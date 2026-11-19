@@ -448,7 +448,8 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 continue;
             }
             state = 0;
-            if (drop(jb) && jb.state.compare_exchange_strong(state, 3)) {
+            const bool keep = m->pf_keep && jb.layer == il;  // STBL_PF_KEEP: one not started stays queued
+            if (drop(jb) && (keep ? (state = jb.state.load(), false) : jb.state.compare_exchange_strong(state, 3))) {
                 job_unmap(m, it->first, jb, true);
                 m->pf[3]++;
                 m->pf_refined += jb.layer != il;
@@ -725,6 +726,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             }
             m->pa_by = -1;
             m->pf_jobs[key] = jb;
+            if (m->ur) jb->seq = ++m->ur->qseq;
             for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_queue.emplace_back(jb, pc);
             m->pf[0]++;
             trace_ev(m, 'P', layer, jb->e);
@@ -849,7 +851,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     for (auto &jb : pending) {
         if (!jb) continue;
-        while (jb->state.load() == 1)
+        while (jb->state.load() <= 1)  // reading (STBL_PF_NOTAKE: or still queued)
             if (!(spf && m->spec_poll && on_time())) launch_ready(), svc(), std::this_thread::yield();
         if (jb->state.load() == 4) read_pieces(m, jb->ps);
     }
@@ -911,6 +913,7 @@ bool bg_read(stbl_model *m, int g, int e) {
     m->ec.lru.push_front(key);
     m->ec.where[key] = {jb->slot, m->ec.lru.begin()};
     m->pf_jobs[key] = jb;
+    if (m->ur) jb->seq = ++m->ur->qseq;
     for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_bg.emplace_back(jb, pc);
     return true;
 }

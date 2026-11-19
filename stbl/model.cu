@@ -93,6 +93,11 @@
 // value is positive (and its first 16 guesses, then one in 16, so that it keeps being measured). STBL_PF_OFF=c:b[:p],... (counts
 // as =1) never issues those buckets (source c, rank band index b, positions p 0 one / 1 several; without p both): knock-out
 // A/Bs. Counts and values per bucket at close; with STBL_TRACE, q (layer, bucket) follows each P.
+// The paper's ablation (default 0: off; each only changes when reads happen, never which bytes land where): STBL_PF_NOPRIO=1
+// (STBL_URING): demand pieces do not go first, pieces start in the order they were queued (the prefetch caps still apply);
+// STBL_PF_KEEP=1: at a layer's routing, its unrouted prefetches not yet started stay queued instead of being cancelled;
+// STBL_PF_NOTAKE=1 (STBL_URING): a routed prefetch not yet started stays in the prefetch queue (not taken over by the demand
+// reads, not moved by STBL_PF_PROMOTE) and the layer waits for it.
 // STBL_COSTLOG=FILE: after each draft, every layer's router on the draft positions' streams (each layer's
 // FFN norm) gives each position's expected uncached experts, sum over layers and experts of uncached(e) *
 // min(1, 6 softmax(4 (score + bias))); the verify forward that follows appends per position "position
