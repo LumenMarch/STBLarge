@@ -43,3 +43,24 @@ float *upload_f32(const StDir &f, const std::string &name) {
     CK(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
     return d;
 }
+
+// A linear layer's weight NAME.weight: FP8 (E4M3, with its E8M0 block scales NAME.scale), BF16 or F32, uploaded as is.
+Linear load_linear(const StDir &f, const std::string &name) {
+    const StTensor &t = need(f, name + ".weight");
+    Linear l;
+    l.type = t.type;
+    l.k = (int)t.dims[0];
+    l.rows = (int)t.dims[1];
+    l.w = upload(f, t);
+    if (t.type == DT_F8_E4M3) l.s = upload(f, need(f, name + ".scale"));
+    else if (t.type != DT_BF16 && t.type != DT_F32) throw std::runtime_error(name + ": unexpected type");
+    return l;
+}
+
+// The router weights stay in their checkpoint BF16: the BF16 GEMV gives bit for bit the products of their exact F32
+// widening (the GEMVs add in the same order), reading half the bytes.
+void gate_bf16(Layer &l, const StDir &f, const std::string &name, int rows, int k) {
+    const StTensor &t = need(f, name);
+    if (t.type != DT_BF16 || t.nbytes != (uint64_t)rows * k * 2) throw std::runtime_error(name + ": unexpected router");
+    l.gate16 = upload(f, t);
+}

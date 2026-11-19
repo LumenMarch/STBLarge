@@ -11,6 +11,12 @@ float *dalloc(size_t n) {
     return p;
 }
 
+// The router's scores before the score function: its BF16 copy (gate_bf16) or F32 weights, n positions.
+void router_gemv(const Layer &l, float *y, const float *x, int rows, int k, int n, cudaStream_t st) {
+    if (l.gate16) stbl_gemv_bf16_n(y, l.gate16, x, (size_t)k, rows, k, 0, 0, n, st);
+    else stbl_gemv_f32_n(y, l.gate_w, x, rows, k, 0, n, st);
+}
+
 // generic: mixed
 // STBL_FUSE bit 2: the ffn norm writes the experts' FP8 input moe_xq (in the front half's graph), the shared expert reads it.
 bool moe_xq_early(const stbl_model *m, const Layer &l) {
