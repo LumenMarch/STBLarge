@@ -21,6 +21,15 @@ class DsRecipe final : public Recipe {
     void final_hidden(stbl_model *m, int n) override;
     uint32_t graph_variant(const stbl_model *m, int il) const override;
     void pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) override;
+    void pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) override;
+    void pf_layer(stbl_model *m, PfState &p, int il, int n) override;
+    void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override;
+    void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) override;
+    void pf_written(stbl_model *m, PfState &p, int il, int n) override;
+    void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override;
+    void pf_layer_end(stbl_model *m, PfState &p, int il) override;
+    void pf_final(stbl_model *m, PfState &p, int j) override;
+    void pf_end(stbl_model *m, PfState &p, bool ok) override;
     int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                    float *pre_out, int stage) override;
 };

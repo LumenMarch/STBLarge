@@ -186,12 +186,30 @@ void pf_linear(stbl_model *m, PfState &p, const Linear &l, float *y, const float
     }
 }
 
-void pf_mark(stbl_model *m, PfState &p, int cat, std::chrono::steady_clock::time_point &t) {
+// STBL_PF_TIMING: the time since the last mark (the stream synced) into stage cat.
+void pf_mark(stbl_model *m, PfState &p, int cat) {
     if (!p.timing) return;
     CK(cudaStreamSynchronize(m->st));
     const auto now = std::chrono::steady_clock::now();
-    p.t[cat] += std::chrono::duration<double>(now - t).count();
-    t = now;
+    p.t[cat] += std::chrono::duration<double>(now - p.t_last).count();
+    p.t_last = now;
+}
+
+// STBL_DUMP_ATTN / STBL_DUMP_MOE records as the decode path writes them (one record for n positions): header (layer, n,
+// first position), routes [n][k] (when given), then the values [n][dim] as bf16 (device x, or host hx).
+void pf_dump_bf16(stbl_model *m, FILE *f, int il, int n, int pos, const float *x, const int *routes, int k,
+                  const std::vector<float> *hx = nullptr) {
+    const int hdr[3] = {il, n, pos};
+    fwrite(hdr, 4, 3, f);
+    if (routes) fwrite(routes, 4, (size_t)n * k, f);
+    const std::vector<float> v = hx ? *hx : to_host(m, x, n * m->c.dim);
+    std::vector<uint16_t> b(v.size());
+    for (size_t i = 0; i < v.size(); i++) {
+        uint32_t u;
+        memcpy(&u, &v[i], 4);
+        b[i] = (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    }
+    fwrite(b.data(), 2, b.size(), f);
 }
 
 // The expert reads of a prefill: a reader thread takes (layer, expert) jobs in order and reads each into its pool slot.

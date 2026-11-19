@@ -47,6 +47,6 @@
 
 namespace {
 #include "core/prefill.cu"
-#include "models/deepseek_v41/prefill_dense.cu"
 #include "models/deepseek_v41/prefill_index.cu"
+#include "models/deepseek_v41/prefill_dense.cu"
 #include "core/prefill_pass.cu"

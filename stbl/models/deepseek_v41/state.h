@@ -50,6 +50,9 @@ struct DsPf {
     float *cbs = nullptr;
     int *cnb = nullptr, *cpicks = nullptr;
     float *mh = nullptr;  // DSpark: [128][3][dim], the last positions' target-layer inputs
+    // the pass's Engram rows, read in the background (pf_begin .. pf_end): eng_done[layer * n + j] 1 once in, 2 failed
+    std::unique_ptr<std::atomic<uint8_t>[]> eng_done;
+    std::future<void> eng_read;
 };
 
 struct DsState {
