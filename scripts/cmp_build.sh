@@ -72,7 +72,8 @@ cmp_builds() {  # DEST_A DEST_B
 import bisect, collections, re, sys
 a, b = sys.argv[1:3]
 rd = lambda d, f: open(f"{d}/{f}", errors="replace").read()
-RID = re.compile(r"_(?:GLOBAL__N__|INTERNAL_)[0-9a-f]{8}_\d+_\w+?_[0-9a-f]{8}|tmpxft_[0-9a-f]+_[0-9a-f]+")
+# (with the length the mangling puts before it, which follows the compile unit's file name: N43_GLOBAL__N__… and N49_…)
+RID = re.compile(r"\d*_(?:GLOBAL__N__|INTERNAL_)[0-9a-f]{8}_\d+_\w+?_[0-9a-f]{8}|tmpxft_[0-9a-f]+_[0-9a-f]+")
 RIDB = re.compile(RID.pattern.encode())
 unid = lambda s: RID.sub("<id>", s)
 import os
@@ -191,6 +192,8 @@ for s in (".rodata", ".data.rel.ro", ".data"):
 
 
 def kernels(d, norm):
+    """Per kernel its SASS lines (instructions and encodings, /*...*/ first), the spacing collapsed: cuobjdump pads the
+    columns to the widest instruction of the cubin, which differs between compile units."""
     k, cur = {}, None
     for ln in rd(d, "sass.txt").splitlines():
         if norm:
@@ -198,9 +201,11 @@ def kernels(d, norm):
         m = re.match(r"\s*Function : (\S+)", ln)
         if m:
             cur = m.group(1); k[cur] = []; continue
-        if cur and ln.strip() and not ln.lstrip().startswith(("Fatbin", "code for", "arch =", "identifier", "producer",
-                                                               "host =", "compile_size", ".section", "...")):
-            k[cur].append(ln.strip())
+        ln = " ".join(ln.split())
+        if cur and ln.startswith("/*"):
+            k[cur].append(ln)
+        elif ln.startswith(("Fatbin", "=====", "code for")):  # the next cubin's header: not the last kernel's
+            cur = None
     return k
 
 
@@ -217,7 +222,7 @@ if kernels_only:  # the host side was reported above; the kernels decide
     bad = False
     if bad_host_note := [ln for ln in out if "DIFFER" in ln]:
         out.append(f"(V0_KERNELS_ONLY: {len(bad_host_note)} host / section line(s) above not judged)")
-SLOT = re.compile(r"c\[0x4\]\[(0x[0-9a-f]+)\]")
+SLOT = re.compile(r"c\[0x4\]\[(0x[0-9a-f]+|RZ|URZ)\]")  # (slot 0 prints as RZ / URZ)
 ENC = re.compile(r"\s*/\* 0x[0-9a-f]{16} \*/")
 
 
@@ -231,7 +236,8 @@ def slots_out(lines):
             continue
         drop_next = False
         if "c[0x4][" in ln:
-            ln = SLOT.sub(lambda g: "c[0x4][s%d]" % m.setdefault(g.group(1), len(m)), ENC.sub("", ln))
+            ln = SLOT.sub(lambda g: "c[0x4][s%d]" % m.setdefault("0x0" if g.group(1) in ("RZ", "URZ") else g.group(1), len(m)),
+                          ENC.sub("", ln))
             drop_next = True
         res.append(ln)
     return res
