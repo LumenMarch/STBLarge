@@ -143,11 +143,18 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
             posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
+    mg_open(m);  // STBL_MEMGUARD: dslot_alloc maps the cache in bands
     if (const char *ds = getenv("STBL_DIRECT_SLOT"); !ds || !ds[0] || atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
     if (m->dslot) m->ds_use.assign(slots, 0);
+    if (m->mg && !m->mg->base) {  // the guard unmaps bands of the host NUMA cache only
+        fprintf(stderr, "stbl: STBL_MEMGUARD off: the expert cache is not STBL_DIRECT_SLOT's host NUMA memory\n");
+        if (m->mg->log) fclose(m->mg->log);
+        delete m->mg;
+        m->mg = nullptr;
+    }
     if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
     const char *rt = getenv("STBL_READ_THREADS");
     const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
@@ -447,4 +454,5 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     m->resident = (double)(g_uploaded - uploaded0);
     print_bound(m, moe_layers);
+    mg_start(m);  // STBL_MEMGUARD: its sampler, once the load is over
 }

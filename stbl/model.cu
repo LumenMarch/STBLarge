@@ -287,6 +287,7 @@ namespace {
 #include "core/knobs.cu"
 #include "core/calib.cu"
 #include "prefill.cuh"
+#include "core/memguard.cu"
 #include "core/engine_load.cu"
 
 }  // namespace

@@ -15,6 +15,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
 
 int stbl_step(stbl_model *m, int token, float *logits) {
     try {
+        if (m->mg) mg_poll(m);  // STBL_MEMGUARD: a safe point
         int next;
         forward(m, &token, 1, logits, &next);
         return next;
@@ -26,6 +27,7 @@ int stbl_step(stbl_model *m, int token, float *logits) {
 
 int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
     try {
+        if (m->mg) mg_poll(m);
         forward(m, tokens, n, logits, next);
         return 0;
     } catch (const std::exception &e) {
@@ -36,6 +38,7 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     try {
+        if (m->mg) mg_poll(m);
         ev_long_set(m, false);
         const int r = prefill(m, tokens, n, logits);
         m->ev_long_from = m->pos;
@@ -62,6 +65,17 @@ int stbl_rollback(stbl_model *m, int keep) {
     } catch (const std::exception &e) {
         m->err = e.what();
         return -1;
+    }
+}
+
+int stbl_memguard_poll(stbl_model *m) {
+    try {
+        if (!m->mg) return -1;
+        mg_poll(m);
+        return mg_live_slots(m);
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -2;
     }
 }
 
@@ -288,6 +302,7 @@ void stbl_close(stbl_model *m) {
             fclose(f);
         }
     }
+    if (m) mg_close(m);  // STBL_MEMGUARD
     if (m) {
         {
             std::lock_guard<std::mutex> lk(m->pf_mu);
