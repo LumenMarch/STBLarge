@@ -35,6 +35,16 @@ struct ExpertLayout {
     uint64_t piece_read = 0;            // bytes a full piece reads (codes and scales; STBL_SPEC_WAIT's estimate)
 };
 
+// A group of the layer-wise prefill's routed experts (ExpertOp::batch; core/prefill_pass.cu): expert g, in slot[g], has the
+// pairs q0[g] .. q0[g] + cnt[g] - 1 of the pair arrays the core filled on the device (PfState xi / yi / wts: each pair's row of
+// the experts' input p.xq, its row of the outputs p.eo, position * topk + rank, and its routing weight); q pairs in all,
+// widest the most pairs of one expert.
+struct ExpertBatch {
+    int ne = 0, widest = 0, q = 0;
+    const uint8_t *const *slot = nullptr;
+    const int *q0 = nullptr, *cnt = nullptr;
+};
+
 // The routed experts' arithmetic (S4 of the generic-engine migration; design 3.2): a function table per layer that the
 // recipe gives at load (Recipe::expert_op, kept in Layer::xop) and the core's MoE loops call directly (moe's run_set,
 // wave_launch, the stall-time guess's sum; DeepSeek's draft head too). The core batches the routed (position, rank) pairs
@@ -56,6 +66,11 @@ struct ExpertOp {
     void (*mid_quant)(float *mid, int count, cudaStream_t st);
     // out [n][dim] = shared [n][dim] + the pairs' outputs eo [n][K][dim] (DeepSeek: fp32, added in rank order)
     void (*sum)(float *out, const float *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
+    // The layer-wise prefill's form (core/prefill_pass.cu), bit for bit the decode path's: a group of experts over many pairs
+    // (ExpertBatch), each pair's output into its row of p.eo (bf16: the values the decode path's sum adds); and that sum,
+    // out [n][dim] = shared + eo [n][K][dim] (bf16)
+    void (*batch)(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);
+    void (*pf_sum)(float *out, const void *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
 };
 
 struct ExpertCache {

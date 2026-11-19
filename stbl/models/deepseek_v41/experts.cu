@@ -16,8 +16,15 @@ void ds_expert_sum(float *out, const float *eo, const float *shared, int n, int 
     stbl_moe_sum(out, eo, shared, n, K, dim, st);
 }
 
-// MXFP4 experts (the multi-column MXFP4 kernels), FP8 inputs, weights in the SwiGLU, fp32 sum in rank order.
-const ExpertOp kDsExpertOp = {3, WeightAt::kInAct, true, ds_expert_in, expert_gemv, ds_expert_act, ds_expert_mid, ds_expert_sum};
+void ds_expert_pf_sum(float *out, const void *eo, const float *shared, int n, int K, int dim, cudaStream_t st) {
+    stbl_pf_moe_sum(out, eo, shared, n, K, dim, st);
+}
+void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill_dense.cu
+
+// MXFP4 experts (the multi-column MXFP4 kernels), FP8 inputs, weights in the SwiGLU, fp32 sum in rank order; in the prefill
+// the tree GEMM's MXFP4 form.
+const ExpertOp kDsExpertOp = {3, WeightAt::kInAct, true, ds_expert_in, expert_gemv, ds_expert_act, ds_expert_mid, ds_expert_sum,
+                              ds_expert_batch, ds_expert_pf_sum};
 
 // The routed experts' segment table (core/expert_store.h) from the checkpoint under `pre` (layers.L. / mtp.S.): gate w1,
 // up w3, down w2, each FP4 codes (I8 [rows][cols / 2], value 2i in the low nibble) and E8M0 scales ([rows][cols / 32]) in

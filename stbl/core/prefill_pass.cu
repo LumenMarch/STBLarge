@@ -310,7 +310,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // experts already in place first, then the rest in read order
             std::vector<int> ready, later;
             for (int e : need) (wjob[e] && wjob[e]->done.load() == 0 ? later : ready).push_back(e);
-            const uint64_t up = L.xs.mat_at[1], down = L.xs.mat_at[2];
+            const ExpertOp &xo = *L.xop;
             // work items: an expert's (position, rank) pairs in slices of at most 2048, so no item outgrows the pair buffers
             auto run = [&](const std::vector<int> &es) {
                 std::vector<std::tuple<int, int, int>> items;  // expert, first pair, pairs
@@ -335,37 +335,23 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
                     CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
                     p.mats_used = 0;
-                    std::vector<PfMatH> gu, dn;
+                    // the pairs: input row (position), output row (position * K + rank), routing weight; the ExpertOp's batch
+                    std::vector<const uint8_t *> gslot;
+                    std::vector<int> gq0, gcnt;
                     int q = 0;
                     for (auto &[e, a0, cnt] : grp) {
-                        const int q0 = q;
+                        gslot.push_back(wslot[e]), gq0.push_back(q), gcnt.push_back(cnt);
                         for (int t = a0; t < a0 + cnt; t++) {
                             const auto [j, i] = by[e][t];
                             p.xi_h[q] = j, p.yi_h[q] = j * K + i, p.wts_h[q] = wpair[(size_t)j * K + i];
                             q++;
                         }
-                        // the checkpoint's layout: a matrix's scales follow its codes
-                        const uint8_t *gs = wslot[e] + (size_t)c.inter * c.dim / 2;
-                        const uint8_t *ds = wslot[e] + down + (size_t)c.dim * c.inter / 2;
-                        gu.push_back({wslot[e], gs, p.xq, p.xi + q0, p.g + (size_t)q0 * c.inter, nullptr, cnt});
-                        dn.push_back({wslot[e] + down, ds, p.mid + (size_t)q0 * c.inter, nullptr, p.eo, p.yi + q0, cnt});
-                    }
-                    for (int g = 0; g < (int)grp.size(); g++) {
-                        PfMatH x = gu[g];
-                        x.w = (const uint8_t *)x.w + up, x.y = p.u + ((float *)gu[g].y - p.g);
-                        if (x.s) x.s = (const uint8_t *)x.s + up;
-                        gu.push_back(x);
                     }
                     CK(cudaMemcpyAsync(p.xi, p.xi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
                     CK(cudaMemcpyAsync(p.yi, p.yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
                     CK(cudaMemcpyAsync(p.wts, p.wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
-                    const void *mg = pf_mats(m, p, gu);
-                    const int fmt = 2;
-                    stbl_pf_tree(mg, (int)gu.size(), widest, fmt, p.tr, c.inter, c.dim, c.dim, c.inter, 1, 0, m->st);
-                    stbl_pf_swiglu(p.mid, p.g, p.u, p.wts, c.swiglu_limit, c.inter, q, m->st);
-                    stbl_act_quant_fp8(p.mid, q * c.inter, m->st);
-                    const void *md = pf_mats(m, p, dn);
-                    stbl_pf_tree(md, (int)dn.size(), widest, fmt, p.tr, c.dim, c.inter, c.inter, c.dim, 1, 1, m->st);
+                    const ExpertBatch b{(int)grp.size(), widest, q, gslot.data(), gq0.data(), gcnt.data()};
+                    xo.batch(m, p, L.xs, b, c.swiglu_limit, m->st);
                 }
             };
             run(ready);
@@ -375,7 +361,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // the experts' sum with the shared FFN's output, then the recipe's back half (the stream for the next layer)
             for (int j0 = 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
-                stbl_pf_moe_sum(p.sub_out, p.eo + (size_t)j0 * K * c.dim, p.shared + (size_t)j0 * c.dim, sn, K, c.dim, m->st);
+                l.xop->pf_sum(p.sub_out, p.eo + (size_t)j0 * K * c.dim, p.shared + (size_t)j0 * c.dim, sn, K, c.dim, m->st);
                 m->recipe->pf_back(m, p, il, j0, sn);
             }
             m->recipe->pf_layer_end(m, p, il);

@@ -281,3 +281,28 @@ void DsRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
     } catch (...) {
     }
 }
+
+// The routed experts of a prefill group (ExpertOp::batch): gate and up of every expert in one tree GEMM over their pairs
+// (MXFP4 codes with their E8M0 scales, as in the slot), SwiGLU times the routing weights, FP8 quantization, down into p.eo.
+void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+    const Cfg &c = m->c;
+    std::vector<PfMatH> gu, dn;
+    for (int g = 0; g < b.ne; g++) {
+        const uint8_t *w = b.slot[g];
+        const int q0 = b.q0[g];
+        gu.push_back({w + xs.seg[0].at, w + xs.seg[0].scale_at, p.xq, p.xi + q0, p.g + (size_t)q0 * c.inter, nullptr, b.cnt[g]});
+        dn.push_back({w + xs.seg[2].at, w + xs.seg[2].scale_at, p.mid + (size_t)q0 * c.inter, nullptr, p.eo, p.yi + q0, b.cnt[g]});
+    }
+    for (int g = 0; g < b.ne; g++) {
+        PfMatH x = gu[g];
+        x.w = b.slot[g] + xs.seg[1].at, x.s = b.slot[g] + xs.seg[1].scale_at, x.y = p.u + ((float *)gu[g].y - p.g);
+        gu.push_back(x);
+    }
+    const void *mg = pf_mats(m, p, gu);
+    const int fmt = 2;
+    stbl_pf_tree(mg, (int)gu.size(), b.widest, fmt, p.tr, c.inter, c.dim, c.dim, c.inter, 1, 0, st);
+    stbl_pf_swiglu(p.mid, p.g, p.u, p.wts, limit, c.inter, b.q, st);
+    stbl_act_quant_fp8(p.mid, b.q * c.inter, st);
+    const void *md = pf_mats(m, p, dn);
+    stbl_pf_tree(md, (int)dn.size(), b.widest, fmt, p.tr, c.dim, c.inter, c.inter, c.dim, 1, 1, st);
+}
