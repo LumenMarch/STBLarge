@@ -121,6 +121,22 @@ std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) 
     });
 }
 
+// The token embedding table emb ([vocab][dim] BF16, the core's embedding kernel reads it) at load: read by row from the drive
+// into the rows of a forward (embed_rows), or (STBL_EMBED_RESIDENT set and not 0) the whole table on the GPU.
+void embed_open(stbl_model *m, const StTensor &emb) {
+    const StDir &f = m->f;
+    const Cfg &c = m->c;
+    if (emb.type != DT_BF16 || emb.dims[0] != (uint64_t)c.dim) throw std::runtime_error("unexpected token embedding");
+    const char *er = getenv("STBL_EMBED_RESIDENT");  // set and not 0: the whole table on the GPU
+    if (er && er[0] && strcmp(er, "0")) {
+        m->embed = upload(f, emb);
+    } else {
+        m->emb.fd[0] = f.fd[emb.shard], m->emb.shard[0] = emb.shard, m->emb.off[0] = emb.offset, m->emb.bytes[0] = c.dim * 2;
+        CK(cudaMalloc(&m->embed, (size_t)kMaxPos * c.dim * 2));
+        CK(cudaMallocHost(&m->emb_stage, (size_t)kMaxPos * c.dim * 2));
+    }
+}
+
 // With the embedding table on SSD, reads the rows of tokens[0..n) into embed[0..n), so that token j is row j there
 // (the same kernel then reads the same bytes).
 void embed_rows(stbl_model *m, const int *tokens, int n) {

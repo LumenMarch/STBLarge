@@ -11,6 +11,7 @@ struct Cfg {
     int vocab, dim, inter, layers, experts, topk;
     int hc;  // copies of the residual stream (hc_mult)
     float eps, swiglu_limit;
+    int scratch = 0;  // the widest row of the recipe's steps in the shared scratch m->xq / m->t0 (DeepSeek: heads x head_dim)
     int xw = 0;  // the routed experts' width, their input and output (Recipe::expert_width: the model width but for LatentMoE)
     RouterSpec router;  // the routing rule (core/router.h), from the recipe
     DsCfg *ds = nullptr;  // the DeepSeek-V4.1 fields (&stbl_model::ds->c)

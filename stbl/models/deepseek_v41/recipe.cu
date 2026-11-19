@@ -6,6 +6,7 @@
 class DsRecipe final : public Recipe {
    public:
     const char *name() const override { return "deepseek_v41"; }
+    void load(stbl_model *m, const CkptMeta &g, LoadStep step) override;  // models/deepseek_v41/load.cu
     RouterSpec router(const CkptMeta &g) const override;
     void begin(stbl_model *m, const int *tokens, int n) override;
     void layer_input(stbl_model *m, int il, int n) override;

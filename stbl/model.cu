@@ -274,6 +274,7 @@ namespace {
 #include "models/deepseek_v41/dspark_load.cu"
 #include "core/engine_graph.cu"
 #include "models/deepseek_v41/recipe.cu"
+#include "models/deepseek_v41/load.cu"
 #include "core/engine_forward.cu"
 #include "core/head_screen.cu"
 #include "core/engine_rollback.cu"

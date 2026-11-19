@@ -18,10 +18,35 @@
 //   front_end(il)           host, after the segments
 //   back(il)                after the core's moe (the experts' sum in m->sub): the stream for the next layer
 // The layer-wise prefill (S7) has hooks of its own (pf_*, below); the draft head is a Drafter of its own (core/drafter.h, S8).
+// The load's steps (core/engine_load.cu), in order. The core does the generic part (the shards, config.json, the recipe's
+// steps, the resident bytes' account, the expert cache sized from what is left, the calibration and the derived switches, its
+// own buffers); Recipe::load does the model's at each step. A recipe may allocate everything at kWeights; DeepSeek's buffers
+// are spread over the steps so that each keeps its place in the allocation order of the load before the recipes (the same
+// addresses, so the same CUDA Graph captures, and the same memory account; scripts/generic_v1/load_order.cpp).
+enum class LoadStep : uint8_t {
+    kConfig,     // config.json into m->c: the core's fields (vocab .. swiglu_limit, scratch) and the recipe's own; no CUDA yet
+    kWeights,    // m->ctx, the compute stream and m->L (c.layers entries) exist: the resident weights (upload / upload_f32 count
+                 // them), each layer's router (gate16 / gate_w, gate_b, bias_h), shared FFN (sh_w*) and routed experts' segment
+                 // table (xs), the embedding (embed_open), the output head and norm, the recipe's per-layer state buffers
+    kFiles,      // the expert cache and the expert reads' descriptors (m->rfd, m->direct) exist
+    kRows,       // the calibration and the derived switches are in: the recipe's row reads (staging, rings)
+    kStream,     // after the stream buffers h, h2, res, xn, sub and the scratch xq
+    kScratch,    // after the scratch t0
+    kSwitches,   // after the core's MoE buffers and switches, before d_pos
+    kLookahead,  // after STBL_LOOKAHEAD / STBL_PREFETCH: the look-ahead input's buffers (Recipe::lookahead decides after it)
+    kLate,       // after the read threads, before the logits
+    kLate2,      // after the logits
+    kGuess0,     // the stall-time guess (STBL_SPEC_PF / STBL_SPEC_LOG): after its stream sp_h
+    kGuess1,     // after its sums sp_sub0 and input sp_xn
+    kGuess2,     // after its saved state guess_mem
+};
+
 class Recipe {
    public:
     virtual ~Recipe() = default;
     virtual const char *name() const = 0;  // the config.json model_type
+    // The load (core/engine_load.cu) calls load(m, g, step) at each step of LoadStep, in its order; g: config.json's records.
+    virtual void load(stbl_model *m, const CkptMeta &g, LoadStep step) = 0;
     // Layer il's FFN (core/engine_types.h): kMoE (the core's routers, experts and shared FFN) or kDense (dense_ffn). The core
     // runs dense layers only before the first MoE layer (the look-ahead and the guesses target the next MoE layer) and not
     // in the layer-wise prefill yet (load refuses other layouts).
