@@ -285,10 +285,10 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
             else:
-                check(lib.stbl_draft(m, out[-1], d, conf))
+                nb = check(lib.stbl_draft(m, out[-1], d, conf))  # 草稿器的块长（DSpark 5）
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-                n_d = drafts_to_verify(list(conf), cost, draft_avg)
+                n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
             buf, g = step_n([out[-1]] + list(d)[:n_d])
             cost.add(n_d + 1, time.time() - t2)
             if os.environ.get("SUITE_PASSES"):

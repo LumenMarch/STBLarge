@@ -98,10 +98,11 @@ class VerifyCost:
 
 
 def drafts_to_verify(conf, cost, draft_s):
-    """The draft count 0..5 with the least expected seconds per generated token."""
+    """The draft count 0..len(conf) (the drafts stbl_draft gave) with the least expected seconds per generated token.
+    Acceptance sigmoid(1.15 conf - 0.1): DSpark's fit, the engine's DraftCalib acc_a / acc_b."""
     a, s = cost.fit()
     best, acc, tokens = (float("inf"), 0), 1.0, 1.0
-    for n in range(6):
+    for n in range(len(conf) + 1):
         if n:
             acc *= 1 / (1 + math.exp(-(1.15 * conf[n - 1] - 0.1)))
             tokens += acc
@@ -203,22 +204,22 @@ def main():
             out_ids.append(nxt), all_logits.append(logits.copy())
         if out_ids[-1] == tok.eos_token_id:
             break
-        d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
+        d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: DSpark's long block (STBL_DRAFT_EXT); the json keeps 7
         t1 = time.time()
         if lazy:
             n_d = lib.stbl_draft_auto(m, out_ids[-1], d, conf, *cost.fit(), draft_avg)
             if n_d < 0:
                 sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
             draft_avg = 0.9 * draft_avg + 0.1 * (time.time() - t1)
-        elif lib.stbl_draft(m, out_ids[-1], d, conf) < 0:
+        elif (nb := lib.stbl_draft(m, out_ids[-1], d, conf)) < 0:  # nb: the drafter's block (DSpark: 5)
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         t2 = time.time()
         if auto and not lazy:
             draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-            n_d = drafts_to_verify(list(conf), cost, draft_avg)
+            n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
         elif not auto:
             n_d = 1
-            while n_d < 5 and conf[n_d] >= a.conf:
+            while n_d < nb and conf[n_d] >= a.conf:
                 n_d += 1
             if conf[0] < a.conf:
                 n_d = 1
@@ -230,9 +231,9 @@ def main():
         while k < n_d and d[k] == g[k]:
             k += 1
         if os.environ.get("STBL_DRAFT_ALT", "0") not in ("", "0"):  # runner-ups and the token the first miss wanted
-            alt = (ctypes.c_int * 5)()
+            alt = (ctypes.c_int * 8)()
             lib.stbl_draft_alt(m, alt)
-            pass_log.append((list(conf), n_d, k, list(alt), g[k] if k < n_d else -1))
+            pass_log.append((list(conf), n_d, k, list(alt)[:nb], g[k] if k < n_d else -1))
         elif os.environ.get("STBL_DRAFT_TOPK"):  # the drafts and the verify's greedy tokens
             pass_log.append((list(conf), n_d, k, list(d), list(g)))
         else:

@@ -229,17 +229,17 @@ class Engine:
             emit(out)
         t0 = time.time()
         while len(out) < cap and out[-1] != self.eos:
-            d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
+            d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # 8: the most a round gives (STBL_DRAFT_EXT)
             t1 = time.time()
             if self.lazy:
                 n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
             else:
-                self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))
+                nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-                n_d = drafts_to_verify(list(conf), cost, draft_avg)
+                n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
             g = self.step_n([out[-1]] + list(d)[:n_d])
             cost.add(n_d + 1, time.time() - t2)
             k = 0
