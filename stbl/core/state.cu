@@ -126,14 +126,14 @@ std::vector<uint64_t> cache_keys(const stbl_model *m) {
 // stops early when no free slot is left.
 int cache_warm(stbl_model *m, const uint64_t *keys, int n) {
     ExpertCache &ec = m->ec;
-    const int layers = m->c.layers + (int)m->ds->D.size();
+    const int groups = (int)m->xg.size();
     std::vector<Piece> ps;
     std::vector<std::pair<uint64_t, int>> got;
     for (int i = 0; i < n; i++) {
         const uint64_t key = keys[i];
         const int il = (int)(key >> 32), e = (int)(uint32_t)key;
-        if (il < 0 || il >= layers || e < 0 || e >= (il < m->c.layers ? m->c.experts : m->ds->dc.experts)) continue;
-        if (il >= m->c.layers && m->ds->ds_exp) continue;  // STBL_DRAFT_RESIDENT
+        if (il < 0 || il >= groups || e < 0 || e >= m->xg[il].experts) continue;
+        if (m->xg[il].resident) continue;  // STBL_DRAFT_RESIDENT
         if (resident(m, key) || m->pf_jobs.count(key)) continue;
         if (std::any_of(got.begin(), got.end(), [&](const auto &g) { return g.first == key; })) continue;
         int s;

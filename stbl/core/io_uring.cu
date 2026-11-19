@@ -28,11 +28,11 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
             return no("O_DIRECT alignment unknown or memory alignment above 4");
         A = std::max<uint64_t>(A, sx.stx_dio_offset_align);
     }
-    for (int li = 0; li < m->c.layers + (int)m->ds->D.size(); li++) {
-        const Layer &l = li < m->c.layers ? m->L[li] : m->ds->D[li - m->c.layers];
-        for (int p = 0; p < l.xs.nseg; p++) {
-            const ExpSeg &g = l.xs.seg[p];
-            for (const ExpSrc &x : l.xs.src[p])
+    for (const ExpertGroup &xg : m->xg) {
+        const ExpertLayout &xs = *xg.xs;
+        for (int p = 0; p < xs.nseg; p++) {
+            const ExpSeg &g = xs.seg[p];
+            for (const ExpSrc &x : xs.src[p])
                 if ((g.at - x.w) % 4 || (g.sdiv && (g.scale_at - x.s) % 4)) return no("an expert's codes or scales off the slot's phase mod 4");
         }
     }

@@ -35,6 +35,17 @@ struct ExpertLayout {
     uint64_t piece_read = 0;            // bytes a full piece reads (codes and scales; STBL_SPEC_WAIT's estimate)
 };
 
+// An expert group (design 3.5): the experts the cache keys under one number (key = group << 32 | expert): the main model's
+// layers 0 .. layers - 1, then the draft head's (DeepSeek's DSpark blocks: layers + block). The core's table of them
+// (stbl_model::xg, built at load) gives each group's segment table and expert count; a drafter's experts kept resident
+// (STBL_DRAFT_RESIDENT) are never read into the cache.
+struct ExpertGroup {
+    const ExpertLayout *xs = nullptr;
+    int experts = 0;
+    bool resident = false;
+};
+#define STBL_EXPERT_GROUPS 1  // (scripts/generic_v1 tells the trees apart by it)
+
 // A group of the layer-wise prefill's routed experts (ExpertOp::batch; core/prefill_pass.cu): expert g, in slot[g], has the
 // pairs q0[g] .. q0[g] + cnt[g] - 1 of the pair arrays the core filled on the device (PfState xi / yi / wts: each pair's row of
 // the experts' input p.xq, its row of the outputs p.eo, position * topk + rank, and its routing weight); q pairs in all,

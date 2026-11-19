@@ -99,6 +99,10 @@ int main(int argc, char **argv) {
     uint64_t slot = 0;
     for (int il = 0; il < layers; il++) slot = std::max(slot, expert_srcs(f, m->L[il], "layers." + std::to_string(il) + ".", experts));
     for (int s = 0; s < drafts; s++) expert_srcs(f, DRAFTS[s], "mtp." + std::to_string(s) + ".", dexperts);
+#ifdef STBL_EXPERT_GROUPS  // S8 on: expert_pieces finds a group's segment table in the core's group table
+    for (Layer &l : m->L) m->xg.push_back({&l.xs, experts, false});
+    for (int s = 0; s < drafts; s++) m->xg.push_back({&DRAFTS[s].xs, dexperts, false});
+#endif
     for (size_t i = 0; i < f.fd.size(); i++) m->rfd.push_back(1000 + (int)i);
     m->ec.mem = kSlot, m->ec.slots = 64, m->ec.slot_bytes = slot;
     printf("slot %llu layers %d experts %d drafts %d draft experts %d\n", (unsigned long long)slot, layers, experts, drafts, dexperts);

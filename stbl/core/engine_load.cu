@@ -160,6 +160,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, g, expert_bytes);  // before the cache is sized from free memory
+    for (Layer &l : m->L) m->xg.push_back({&l.xs, c.experts, false});  // the expert groups: the layers, the draft blocks
+    for (Layer &l : m->ds->D) m->xg.push_back({&l.xs, m->ds->dc.experts, m->ds->ds_exp != nullptr});
+    for (const ExpertGroup &x : m->xg)
+        if (x.experts > c.experts) throw std::runtime_error("a draft expert group larger than a layer's");  // ev_freq's stride
     const char *hs = getenv("STBL_HEAD_SCREEN");
     m->head_screen = hs && hs[0] ? atoi(hs) : m->ds->ds_head8 || m->ds->ds_head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
@@ -424,7 +428,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (const char *k2 = strchr(hs, ',')) m->ev_soft_k = std::max(c.topk, std::min(atoi(k2 + 1), c.experts));
         if (m->ev_soft > 0) fprintf(stderr, "stbl: heat soft counts %g^(rank - %d) to rank %d\n", m->ev_soft, c.topk, m->ev_soft_k);
     }
-    m->ev_freq.assign((size_t)(c.layers + m->ds->D.size()) * c.experts, 0.0);  // the draft blocks' too
+    m->ev_freq.assign(m->xg.size() * c.experts, 0.0);  // every expert group's (the draft head's too), c.experts apart
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_COSTLOG");
     // STBL_HEAD_DUMP=<dir>: the draft's FP8 head copy (head8.bin, head8_s.bin) and, per draft round with a rule

@@ -7,6 +7,7 @@ struct stbl_model {
     StDir f;        // the checkpoint's shards
     Cfg c;
     std::vector<Layer> L;
+    std::vector<ExpertGroup> xg;  // the expert groups (core/expert_store.h): the layers, then the draft head's
     void *embed = nullptr, *head = nullptr;  // embed: the table, or with emb.fd[0] >= 0 the rows of this forward [kMaxPos][dim]
     RowTable emb;                             // the table on the drive (core/row_table.h; fd[0] -1: resident), emb_stage pinned rows
     uint8_t *emb_stage = nullptr;
