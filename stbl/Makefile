@@ -8,9 +8,12 @@ FLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC -I.
 # the kernels: a compile unit per file (S10 of the generic-engine migration), their shared device code in ops/*.cuh
 KERNEL_SRCS = $(wildcard ops/*.cu models/*/kernels_*.cu)
 KERNEL_HDRS = $(wildcard ops/*.cuh)
-SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h)  # scripts/split_engine.py
+SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h models/*/*.cuh)  # scripts/split_engine.py
+# every models/<model_type>/model.cuh into build/models.gen.cuh (core/parts.h): rewritten only when the model directories
+# change, so a model is added by its directory alone
+MODELS_GEN := $(shell sh gen_models.sh && echo build/models.gen.cuh)
 
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_HDRS) model.cu safetensors.cpp kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS)
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_HDRS) model.cu safetensors.cpp kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
 	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp -o $@ -lcuda -Xlinker --no-undefined
 
 clean:

@@ -9,4 +9,5 @@ root="${1:-$here/../..}"; shift
 cxx="${CXX:-$(command -v clang++ || command -v g++)}"
 mac=(); [ "$(uname)" = Darwin ] && mac=(-I"$here/inc-mac")
 cd "$root/stbl" || exit 2
+[ -f gen_models.sh ] && { sh gen_models.sh || exit 2; }  # build/models.gen.cuh (core/parts.h)
 exec "$cxx" -fsyntax-only -std=c++17 -w -I"$here/inc" "${mac[@]}" -include "$here/prelude.h" -x c++ "$@" model.cu

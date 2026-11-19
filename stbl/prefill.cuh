@@ -47,6 +47,6 @@
 
 namespace {
 #include "core/prefill.cu"
-#include "models/deepseek_v41/prefill_index.cu"
-#include "models/deepseek_v41/prefill_dense.cu"
+#define STBL_MODEL_PART STBL_PART_PREFILL
+#include "build/models.gen.cuh"
 #include "core/prefill_pass.cu"

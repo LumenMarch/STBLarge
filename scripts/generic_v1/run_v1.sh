@@ -19,10 +19,13 @@ fail=0
 # unit_inc: include directories searched before the hostcheck stubs (load_order: the recording ones).
 #   unit NAME PATTERN NOUN [args]
 unit_inc=()
+# the tree's build/models.gen.cuh (core/parts.h; trees before it have no stbl/gen_models.sh)
+gen() { [ ! -f "$1/stbl/gen_models.sh" ] || sh "$1/stbl/gen_models.sh" || { echo "gen_models: failed in $1"; exit 2; }; }
 unit() {
     local name=$1 pat=$2 noun=$3 side root; shift 3
     for side in old new; do
         root=$([ $side = old ] && echo "$old" || echo "$new")
+        gen "$root"
         # the kernels' C API (ops/*.cu, device code) is not built: every stbl_* function the unit uses gets an aborting stub
         "$cxx" -O1 -std=c++17 -w ${unit_inc[@]+"${unit_inc[@]}"} -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$root/stbl" -c \
             -x c++ "$here/$name.cpp" -o "$out/${name}_$side.o" || { echo "$name: build against $side failed"; exit 2; }
@@ -57,6 +60,7 @@ unit_inc=()
 # A unit test of the new tree alone (NAME.cpp next to this script), its own checks deciding: newonly NAME [args]
 newonly() {
     local name=$1; shift
+    gen "$new"
     "$cxx" -O1 -std=c++17 -w -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$new/stbl" -c -x c++ "$here/$name.cpp" \
         -o "$out/$name.o" || { echo "$name: build failed"; exit 2; }
     "$cxx" -O1 -std=c++17 -w -I"$new/stbl" -c "$new/stbl/safetensors.cpp" -o "$out/safetensors_newonly.o" || exit 2
@@ -97,5 +101,8 @@ spec=(); [ -f "$new/stbl/core/router.h" ] && spec=(-DROUTER_SPEC="\"$new/stbl/co
 grep -q STBL_PF_NOPRIO "$new/stbl/core/io_uring.cu" && newonly io_sched
 # 8. (memguard) STBL_MEMGUARD's policy and the cache's bookkeeping through its shrinks and growths
 [ -f "$new/stbl/core/memguard.h" ] && newonly memguard
+
+# 7. (core/parts.h on) a model directory alone adds a model: a fake one, made in the output directory only
+if [ -f "$new/stbl/gen_models.sh" ]; then bash "$here/autoreg.sh" "$new" "$out" || fail=1; fi
 
 exit $fail
