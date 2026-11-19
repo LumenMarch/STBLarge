@@ -1,7 +1,12 @@
 // The DeepSeek-V4.1 pieces of a layer's FFN side that the recipe gives the core's moe_front and its own front half (S4 of
-// the generic-engine migration; moved from core/moe_sched.cu): the lens (STBL_LENS, Recipe::lookahead_input) and the hc
-// blocks riding a GEMV (STBL_HC_RIDE). Not a compile unit: stbl/model.cu includes it inside the anonymous namespace,
-// before core/moe_sched.cu.
+// the generic-engine migration; moved from core/moe_sched.cu): the lens (STBL_LENS, Recipe::lookahead_input), the hc
+// blocks riding a GEMV (STBL_HC_RIDE) and STBL_FUSE bit 2's early expert input (ds_xq_early). Not a compile unit:
+// stbl/model.cu includes it inside the anonymous namespace, before core/moe_sched.cu.
+
+// STBL_FUSE bit 2: the ffn norm writes the experts' FP8 input moe_xq (in the front half's graph), the shared expert reads it.
+bool ds_xq_early(const stbl_model *m, const Layer &l) {
+    return m->fuse_xq && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3;
+}
 
 // STBL_LENS: layer il + 1's router input from res, the stream after layer il's attention, into lens_xn.
 void lens_input(stbl_model *m, int il, const float *res, int n) {

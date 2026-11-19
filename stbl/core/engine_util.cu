@@ -17,12 +17,6 @@ void router_gemv(const Layer &l, float *y, const float *x, int rows, int k, int 
     else stbl_gemv_f32_n(y, l.gate_w, x, rows, k, 0, n, st);
 }
 
-// generic: mixed
-// STBL_FUSE bit 2: the ffn norm writes the experts' FP8 input moe_xq (in the front half's graph), the shared expert reads it.
-bool moe_xq_early(const stbl_model *m, const Layer &l) {
-    return m->fuse_xq && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3;
-}
-
 // official linear(): FP8 weights quantize their input to FP8 per 32 (power-of-two scales) first
 // xq_ready: m->xq already holds the FP8 quantization of x (an FP8 gemv of the same x just ran).
 void gemv(stbl_model *m, const Linear &l, float *y, const float *x, bool round_out, bool xq_ready = false) {

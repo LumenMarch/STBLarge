@@ -16,6 +16,7 @@ class DsRecipe final : public Recipe {
     bool lookahead(const stbl_model *m) const override { return m->ds->lens; }
     const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
     void shared_ffn(stbl_model *m, int il, const float *x, int n) override;
+    bool expert_input_ready(const stbl_model *m, int il) const override { return ds_xq_early(m, m->L[il]); }
     bool guesses() const override { return true; }
     void guess_back(stbl_model *m, int il, const float *sum, int n) override {  // mHC's post on the guess's sum
         const Cfg &c = m->c;
@@ -121,7 +122,7 @@ void DsRecipe::front(stbl_model *m, int il, int n, int part) {
         attention(m, il, m->xn, m->sub, n, 2);
         mark(m, T_HC);
         stbl_hc_post_n(m->res, m->sub, m->h, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
-        const bool xe = moe_xq_early(m, l);
+        const bool xe = ds_xq_early(m, l);
         const bool fn = ((m->fuse & 1) && !(m->ds->fuse_skip & 32)) || xe;
         const bool rd = fn && m->ds->hc_fuse && !(m->ds->fuse_skip & 64) &&
                         ride_set(m, n, m->ds->pre_ffn, m->res, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1]);
@@ -167,7 +168,7 @@ void DsRecipe::shared_ffn(stbl_model *m, int il, const float *x, int n) {
     Layer &l = m->L[il];
     // STBL_GEMV_MERGE bit 2: w1 and w3 in one launch (x quantized first, as gemv_n would)
     const bool sm = (m->gmerge & 2) && l.sh_w1.type == DT_F8_E4M3 && l.sh_w3.type == DT_F8_E4M3 && l.sh_w1.k == l.sh_w3.k;
-    const float *sxq = moe_xq_early(m, l) ? m->moe_xq : nullptr;  // STBL_FUSE bit 2: x's quantization is in moe_xq
+    const float *sxq = ds_xq_early(m, l) ? m->moe_xq : nullptr;  // STBL_FUSE bit 2: x's quantization is in moe_xq
     if (!sxq && sm) {
         stbl_act_quant_fp8_to(m->xq, x, n * l.sh_w1.k, m->st);
         sxq = m->xq;

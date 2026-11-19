@@ -60,6 +60,9 @@ class Recipe {
     // (LatentMoE: its down-projection, queued on m->st; called before ExpertOp::in_quant).
     virtual int expert_width(const stbl_model *m) const { return 0; }  // 0: the model width
     virtual const float *expert_input(stbl_model *m, int il, const float *x, int n) { return x; }
+    // True when front (part 2) already left the routed experts' input of this forward's layer il in m->moe_xq, as
+    // ExpertOp::in_quant would (DeepSeek: STBL_FUSE bit 2, the ffn norm's fused FP8 quantization); the core skips in_quant.
+    virtual bool expert_input_ready(const stbl_model *m, int il) const { return false; }
     // The MoE layers' routing rule (core/router.h), from the checkpoint's config.
     virtual RouterSpec router(const CkptMeta &g) const = 0;
     // A forward's start (after the core's checks and undo log reset): embedding, row lookups, the stream's initial value.

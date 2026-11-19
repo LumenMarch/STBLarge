@@ -266,34 +266,11 @@ void nur_flush(stbl_model *m) {
     m->nur_age.clear();
 }
 
-// generic: mixed
-// The routed experts' products of a launch: n matrices w[j] of rows x k (each its region of a cache slot), as
-// stbl_gemv_mxfp4_cols takes them, in the cache's layout. STBL_NURSERY: a nursery expert's scales are elsewhere, and matrices
-// whose codes are not 16-byte aligned (the slower loads) get their own launch.
-void expert_gemv(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y,
-                 int n, int rows, int k) {
-    std::vector<const void *> s(n);
-    int odd = 0;
-    for (int j = 0; j < n; j++) {
-        s[j] = (const uint8_t *)w[j] + (size_t)rows * k / 2;
-        if (!m->nur_n) continue;
-        if (auto f = m->nur_sc.find(w[j]); f != m->nur_sc.end()) s[j] = f->second;
-        odd += ((uintptr_t)w[j] & 15) != 0;
-    }
-    if (odd == 0 || odd == n) return stbl_gemv_mxfp4_cols_split(w.data(), s.data(), nc, x, y, n, rows, k, m->st);
-    for (int a = 0; a < 2; a++) {  // the aligned ones, then the others
-        std::vector<const void *> w2, s2;
-        std::vector<int> nc2;
-        std::vector<const float *> x2;
-        std::vector<float *> y2;
-        for (int j = 0; j < n; j++) {
-            if ((((uintptr_t)w[j] & 15) != 0) != (a == 1)) continue;
-            w2.push_back(w[j]), s2.push_back(s[j]), nc2.push_back(nc[j]);
-            x2.insert(x2.end(), x + (size_t)j * 8, x + (size_t)j * 8 + 8);
-            y2.insert(y2.end(), y + (size_t)j * 8, y + (size_t)j * 8 + 8);
-        }
-        stbl_gemv_mxfp4_cols_split(w2.data(), s2.data(), nc2.data(), x2.data(), y2.data(), (int)w2.size(), rows, k, m->st);
-    }
+// STBL_NURSERY: where a nursery expert's matrix with codes at w keeps its scales (nullptr: the codes' own slot has them).
+const uint8_t *nur_scales(const stbl_model *m, const void *w) {
+    if (!m->nur_n) return nullptr;
+    auto f = m->nur_sc.find(w);
+    return f == m->nur_sc.end() ? nullptr : f->second;
 }
 
 // STBL_PF_ADAPT: a bucket's decayed counts take one more observation (issued, useful pieces, white pieces, white in flight,

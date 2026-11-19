@@ -482,7 +482,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     pfrom[U] = ps.size();
     const ExpertOp &xo = *l.xop;  // the routed experts' arithmetic
     const int XW = c.xw;          // their width
-    if (!moe_xq_early(m, l)) xo.in_quant(m->moe_xq, m->recipe->expert_input(m, il, x, n), n * XW, m->st);
+    if (!m->recipe->expert_input_ready(m, il)) xo.in_quant(m->moe_xq, m->recipe->expert_input(m, il, x, n), n * XW, m->st);
     // matrices 2: gate and up in matrix 0 (2 inter rows), down in matrix 1; kOnOutput: the weights go to sum, not act
     const bool two = xo.matrices == 2, onout = xo.at == WeightAt::kOnOutput;
     const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[xo.matrices - 1];
