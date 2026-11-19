@@ -40,6 +40,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     m->fuse_xq = false;
     mark(m, T_HEAD);
     r.final_hidden(m, n);
+    if (m->drafter) m->drafter->on_final_hidden(m, n);
     const bool screen = m->head_screen == 2 || (m->head_screen == 1 && !logits_out);
     int hs[kMaxPos][4];
     bool full = !screen;

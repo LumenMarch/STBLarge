@@ -69,8 +69,13 @@ class Drafter {
     // state entries (core/state_list.h; layer = layers + block), after the recipe's.
     virtual std::vector<ExpertGroup> groups(const stbl_model *m) const { return {}; }
     virtual void state(stbl_model *m, StateList &s) const {}
-    // The main model's forward: before layer il's front half (DSpark: the attention inputs of its target layers).
+    // The main model's forward: before layer il's front half (DSpark: the attention inputs of its target layers);
+    // on_final_hidden: after the last layer, the output head's input of the n positions in m->xn [n][dim] (Recipe::
+    // final_hidden done; Hy4-flash's DFly reads the main model's final hidden state). Positions a rollback drops are the
+    // drafter's to forget (flush keeps the kept ones). In the layer-wise prefill a drafter that needs every position's gets
+    // them in pf_end, row by row through Recipe::pf_final (the pass's stream is still there).
     virtual void layer_input(stbl_model *m, int il, int n) {}
+    virtual void on_final_hidden(stbl_model *m, int n) {}
     // flush: the last forward's kept positions into the drafter's state, before a forward, a draft, a state save and a
     // prefill (DSpark: its window rows); sync: after stbl_state_load / stbl_reset, its state stands for positions < m->pos.
     virtual void flush(stbl_model *m) {}
