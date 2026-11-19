@@ -93,5 +93,7 @@ spec=(); [ -f "$new/stbl/core/router.h" ] && spec=(-DROUTER_SPEC="\"$new/stbl/co
     newonly draft_cfg "$out/meta.txt"
 # 6. (S9 on) the derived switches = the defaults before, the environment wins, calib.json
 [ -f "$new/stbl/core/knobs.cu" ] && newonly knobs "$out/meta.txt" "$out"
+# 7. (ablprep on) the reader's order with STBL_PF_NOPRIO, a routed queued prefetch with STBL_PF_NOTAKE, stbl_io_bytes' counts
+grep -q STBL_PF_NOPRIO "$new/stbl/core/io_uring.cu" && newonly io_sched
 
 exit $fail
