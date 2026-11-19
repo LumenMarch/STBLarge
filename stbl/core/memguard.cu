@@ -45,7 +45,8 @@ struct MemGuard {
 };
 
 // STBL_MEMGUARD at load, before the cache's allocation (dslot_alloc maps it in bands when m->mg is set).
-void mg_open(stbl_model *m) {
+// head_gib: the load's headroom (MemAvailable less it gave the cache; < 0: the turbo default).
+void mg_open(stbl_model *m, double head_gib) {
     const char *v = getenv("STBL_MEMGUARD");
     const int mode = v && v[0] ? atoi(v) : 0;
     if (mode <= 0) return;
@@ -54,8 +55,10 @@ void mg_open(stbl_model *m) {
     mg.cfg.mode = std::min(mode, 2);
     if (const char *f = getenv("STBL_MEMGUARD_FREE_GIB"); f && f[0] && atof(f) > 0) {  // the targets move with it
         const double d = atof(f) * (1ull << 30) - mg.cfg.lo_free;
-        mg.cfg.lo_free += d, mg.cfg.target_free += d, mg.cfg.hi_free += d;
+        mg.cfg.lo_free += d, mg.cfg.target_free += d;
     }
+    if (head_gib < 0) head_gib = kTurboBaseGiB + (double)m->ctx * kHostPerPos / (1ull << 30);
+    mg.cfg.grow_avail = (head_gib + 1) * (1ull << 30);
     if (const char *b = getenv("STBL_MEMGUARD_BAND_MIB"); b && b[0] && atoi(b) > 0) mg.g.band = (uint64_t)atoi(b) << 20;
     else mg.g.band = 128ull << 20;
     if (const char *p = getenv("STBL_MEMGUARD_MS"); p && p[0] && atoi(p) > 0) mg.period_ms = atoi(p);
@@ -111,6 +114,7 @@ CUdeviceptr mg_map_bands(stbl_model *m, size_t sz, size_t gran, int slots, uint6
 void mg_thread(MemGuard *pmg) {
     MemGuard &mg = *pmg;
     MgJudge j;
+    MgVerdict last;
     int64_t seen = 0;
     std::unique_lock<std::mutex> lk(mg.mu);
     while (!mg.stop) {
@@ -118,11 +122,12 @@ void mg_thread(MemGuard *pmg) {
         if (mg.stop) break;
         lk.unlock();
         const MgSample s = mg_sample(mg.now());
-        if (const int64_t a = mg.acted.load(); a != seen) seen = a, mg_acted(j, s.t);
+        if (const int64_t a = mg.acted.load(); a != seen) seen = a, mg_acted(j, s.t, last);
         MgVerdict v;
         if (!mg.want.load()) {  // a request not yet done is not judged again
             v = mg_judge(mg.cfg, j, s, mg.live.load(), mg.full, (int64_t)mg.g.band);
             if (v.bytes) {
+                last = v;
                 mg.why = v.why;
                 mg.free_at_judge = s.mem_free;
                 mg.want = v.bytes;
@@ -140,9 +145,10 @@ void mg_start(stbl_model *m) {
     if (!m->mg) return;
     MemGuard &mg = *m->mg;
     mg_log(mg, "# t mem_free mem_avail swap_free pswpin pswpout psi_some_us psi_full_us self_majflt self_swap live want\n");
-    fprintf(stderr, "stbl: memguard: mode %d, %d bands of %.0f MiB, MemFree below %.2f GiB with the %s counts as a lack\n",
-            mg.cfg.mode, mg.g.nb(), mg.g.band / 1048576.0, mg.cfg.lo_free / (1ull << 30),
-            mg.cfg.mode >= 2 ? "engine's or other processes' swapping" : "engine's own swapping");
+    fprintf(stderr, "stbl: memguard: mode %d, %d bands of %.0f MiB, MemFree below %.2f GiB with the %s counts as a lack; "
+            "growth while MemAvailable stays above %.2f GiB\n", mg.cfg.mode, mg.g.nb(), mg.g.band / 1048576.0,
+            mg.cfg.lo_free / (1ull << 30), mg.cfg.mode >= 2 ? "engine's or other processes' swapping" : "engine's own swapping",
+            mg.cfg.grow_avail / (1ull << 30));
     mg.th = std::thread(mg_thread, m->mg);
 }
 
@@ -257,7 +263,7 @@ void mg_grow(stbl_model *m, uint64_t bytes) {
     mg.n_grow++;
     mg.ms_map += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const int live = mg_live_slots(m);
-    fprintf(stderr, "stbl: memguard: memory free again (MemFree %.2f GiB): mapped %.2f GiB, %d slots back; cache %d slots (%.1f GiB)\n",
+    fprintf(stderr, "stbl: memguard: memory free again (MemAvailable above the load's headroom; MemFree %.2f GiB): mapped %.2f GiB, %d slots back; cache %d slots (%.1f GiB)\n",
             mg.free_at_judge.load() / (double)(1ull << 30), got / (double)(1ull << 30), back, live,
             live * (double)ec.slot_bytes / (1ull << 30));
     mg_log(mg, "a %.3f grow %llu %d %d\n", mg.now(), (unsigned long long)got, back, live);

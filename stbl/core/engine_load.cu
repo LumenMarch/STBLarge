@@ -109,6 +109,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 p.bytes / (double)(1 << 30));
     }
     slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
+    double head_gib = -1;  // the headroom the cache was sized with (STBL_MEMGUARD's growth keeps it)
     if (slots <= 0) {
         // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
         // give back
@@ -125,6 +126,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         // STBL_CACHE_RESERVE_GIB more for host buffers the caller will fill later (serve.py: its saved sessions).
         const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB");
         const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0);
+        head_gib = head;
         const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
         if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && mx[0] && atof(mx) > 0)  // a fixed upper bound
@@ -143,7 +145,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
             posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
-    mg_open(m);  // STBL_MEMGUARD: dslot_alloc maps the cache in bands
+    mg_open(m, head_gib);  // STBL_MEMGUARD: dslot_alloc maps the cache in bands
     if (const char *ds = getenv("STBL_DIRECT_SLOT"); !ds || !ds[0] || atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;

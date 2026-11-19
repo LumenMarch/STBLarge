@@ -75,10 +75,16 @@ static std::vector<std::pair<double, MgVerdict>> run(const MgCfg &c, const std::
         const MgVerdict v = mg_judge(c, j, s, live, full, band);
         if (v.bytes) {
             out.push_back({s.t, v});
-            if (apply) live -= v.bytes, mg_acted(j, s.t);
+            if (apply) live = std::min(full, live - v.bytes), mg_acted(j, s.t, v);
         }
     }
     return out;
+}
+
+static double first_of(const std::vector<std::pair<double, MgVerdict>> &v, int why, double after = -1) {
+    for (auto &x : v)
+        if (x.second.why == why && x.first > after) return x.first;
+    return -1;
 }
 
 static void test_judge() {
@@ -88,33 +94,47 @@ static void test_judge() {
     c2.mode = 2;
     const int64_t full = (int64_t)(103.4 * GiB);
     std::vector<MgSample> ss;
-    // a normal turbo run (s13h / engdec): MemFree about 2 GiB, the engine never swapped, a few system swap-ins
+    // a normal turbo run (s13h): MemFree about 2 GiB, the engine never swapped, a few system swap-ins
     for (int i = 0; i < 400; i++) ss.push_back(smp(i * 0.25, 2.0 + 0.2 * sin(i * 0.1), 6, 14.8, i * 3, i / 10));
     CHECK(run(c1, ss, full, full).empty() && run(c2, ss, full, full).empty(), "normal turbo run (free ~2 GiB, no engine swap): nothing, modes 1 and 2");
     ss.clear();
-    // the TMA first launch (scalesm): free down to 1.65 GiB, other pages swapped in, the engine not swapped
+    // stress2 / engdec turbo: MemFree on the watermarks (0.64 - 1.0 GiB), other pages swapped in (5,262 in 117 rounds), the
+    // engine never swapped, its major faults 500/s
+    for (int i = 0; i < 2400; i++) ss.push_back(smp(i * 0.25, 0.64 + 0.36 * (i % 7) / 6.0, 2.7, 14.8, i * 2, i * 125));
+    CHECK(run(c1, ss, full, full).empty(), "MemFree 0.64 - 1.0 GiB for 10 min, engine not swapped, 500 faults/s: mode 1 nothing");
+    ss.clear();
+    // the TMA first launch (scalesm): free down to 1.65 GiB, 1600 other swap-ins/s
     for (int i = 0; i < 400; i++) ss.push_back(smp(i * 0.25, 1.65, 4, 14.5, i * 400, 0));
-    CHECK(run(c1, ss, full, full).empty(), "free 1.65 GiB, 1600 swap-ins/s of other pages, engine not swapped: mode 1 nothing");
+    CHECK(run(c1, ss, full, full).empty() && run(c2, ss, full, full).empty(), "free 1.65 GiB (above the line), 1600 swap-ins/s: nothing, modes 1 and 2");
     ss.clear();
     // pfmem: the engine swapped out (VmSwap +511 MiB in ~5 s) with MemFree 0.8 GiB
     for (int i = 0; i < 40; i++) ss.push_back(smp(i * 0.25, 0.8, 5, 14, i * 100, 0, i * 25.0));
     auto v = run(c1, ss, full, full);
     CHECK(!v.empty() && v[0].second.why == kMgSelf && fabs(v[0].second.bytes - 1.2 * GiB) < 1e6 && v[0].first >= 1.0 && v[0].first <= 2.25,
-          "engine swapped out at free 0.8 GiB: shrink by 1.2 GiB (to the 2 GiB target) within 1 - 2.25 s (first at %.2f s, %.2f GiB)",
-          v.empty() ? -1 : v[0].first, v.empty() ? 0 : v[0].second.bytes / GiB);
+          "pfmem-like: engine swapped out at free 0.8 GiB: shrink by 1.2 GiB (to the 2 GiB target) at %.2f s",
+          v.empty() ? -1 : v[0].first);
     v = run(c1, ss, full, full, true);
     bool spaced = true;
     for (size_t i = 1; i < v.size(); i++) spaced &= v[i].first - v[i - 1].first >= c1.cooldown_s;
     CHECK(v.size() >= 2 && spaced, "the same lack, acted on: the next shrink waits out the cooldown (%zu shrinks in 10 s)", v.size());
     ss.clear();
-    // swap-ins of the engine's pages (major faults 3000/s) at free 0.9 GiB
-    for (int i = 0; i < 20; i++) ss.push_back(smp(i * 0.25, 0.9, 5, 14, i * 900, i * 750));
+    // stress2 lbw114: the engine's VmSwap +116 MiB over the last minute at MemFree 0.76 GiB
+    for (int i = 0; i < 240; i++) ss.push_back(smp(i * 0.25, 0.76, 3, 14, i * 160, i * 100, 313 + i * 116.0 / 240));
     v = run(c1, ss, full, full);
-    CHECK(!v.empty() && v[0].second.why == kMgSelf, "engine faulting its pages back in at free 0.9 GiB: shrink");
+    CHECK(!v.empty() && v[0].second.why == kMgSelf, "stress2 lbw114-like: VmSwap +116 MiB in a minute at free 0.76 GiB: shrink");
     ss.clear();
-    // the engine's faults with plenty of free memory (recovery after an episode): nothing
-    for (int i = 0; i < 20; i++) ss.push_back(smp(i * 0.25, 6.0, 9, 14, i * 900, i * 750));
-    CHECK(run(c1, ss, full, full).empty(), "engine faults at free 6 GiB: nothing (shrinking would not help)");
+    // the engine's pages coming back in (VmSwap down 40 MiB/s) at free 0.9 GiB
+    for (int i = 0; i < 20; i++) ss.push_back(smp(i * 0.25, 0.9, 5, 14, i * 2600, i * 2600, 400 - i * 10.0));
+    v = run(c1, ss, full, full);
+    CHECK(!v.empty() && v[0].second.why == kMgSelf, "engine swapped back in at free 0.9 GiB: shrink");
+    ss.clear();
+    for (int i = 0; i < 20; i++) ss.push_back(smp(i * 0.25, 6.0, 9, 14, i * 2600, i * 2600, 400 - i * 10.0));
+    CHECK(run(c1, ss, full, full).empty(), "the same at free 6 GiB (recovery): nothing (shrinking would not help)");
+    ss.clear();
+    // code pages thrashing: 8000 major faults/s, no swap, free 0.7 GiB
+    for (int i = 0; i < 20; i++) ss.push_back(smp(i * 0.25, 0.7, 2, 14, 0, i * 2000));
+    v = run(c1, ss, full, full);
+    CHECK(!v.empty() && v[0].second.why == kMgSelf, "8000 engine major faults/s at free 0.7 GiB: shrink");
     ss.clear();
     // other processes swapping hard (8000 pages/s) at free 0.7 GiB, the engine untouched
     for (int i = 0; i < 20; i++) ss.push_back(smp(i * 0.25, 0.7, 4, 12, i * 2000, 0, 0, i * 50000));
@@ -122,33 +142,58 @@ static void test_judge() {
     v = run(c2, ss, full, full);
     CHECK(!v.empty() && v[0].second.why == kMgOthers, "others swapped at free 0.7 GiB: mode 2 (agent) shrinks");
     ss.clear();
+    // stress2 agent mode: MemFree 9.6 GiB, others swapped a little
+    for (int i = 0; i < 400; i++) ss.push_back(smp(i * 0.25, 9.6, 13.4, 14.8, i * 4, 0));
+    MgCfg c2a = c2;
+    c2a.grow_avail = 16 * GiB;  // agent: the load's 15 GiB headroom + 1
+    CHECK(run(c2a, ss, full, full).empty() && run(c2a, ss, full - (int64_t)(2 * GiB), full).empty(),
+          "agent mode, free 9.6 / available 13.4 GiB: nothing (no growth into the agent's 15 GiB headroom either)");
+    ss.clear();
     // about to run out: MemAvailable 0.6 + SwapFree 0.5 GiB, judged at once (no window needed)
     ss.push_back(smp(0, 0.3, 0.6, 0.5));
     v = run(c1, ss, full, full);
     CHECK(!v.empty() && v[0].second.why == kMgOom, "MemAvailable + SwapFree 1.1 GiB: shrink at the first sample, mode 1");
-    // the floor: at min_frac of the load's size nothing more goes
     ss.clear();
     for (int i = 0; i < 20; i++) ss.push_back(smp(i * 0.25, 0.3, 0.6, 0.5, 0, 0, i * 30.0));
     CHECK(run(c1, ss, (int64_t)(0.25 * full), full).empty(), "at the floor (25%% of the load's cache): nothing more");
-    // growth: 30 s quiet, MemFree 10 GiB, live 90 of 103.4 GiB
+    // growth: 30 s quiet, MemAvailable 12 GiB (grow_avail 5), live 90 of 103.4 GiB
     ss.clear();
-    for (int i = 0; i < 200; i++) ss.push_back(smp(i * 0.25, 10.0));
+    for (int i = 0; i < 200; i++) ss.push_back(smp(i * 0.25, 0.8, 12.0));
     v = run(c1, ss, (int64_t)(90 * GiB), full);
     CHECK(!v.empty() && v[0].second.why == kMgGrow && v[0].second.bytes == -(int64_t)(2 * GiB) && fabs(v[0].first - 30) < 1e-9,
-          "quiet 30 s with MemFree 10 GiB: grow by 2 GiB (the step) at %.2f s", v.empty() ? -1 : v[0].first);
-    v = run(c1, ss, full, full);
-    CHECK(v.empty(), "at the load's size: never grows");
+          "quiet 30 s, MemAvailable 12 GiB (MemFree on the watermarks): grow by 2 GiB (the step) at %.2f s", v.empty() ? -1 : v[0].first);
+    CHECK(run(c1, ss, full, full).empty(), "at the load's size: never grows");
     ss.clear();
-    for (int i = 0; i < 200; i++) ss.push_back(smp(i * 0.25, 2.6));
-    CHECK(run(c1, ss, (int64_t)(90 * GiB), full).empty(), "MemFree 2.6 GiB (less than a band above the 2.5 GiB floor of growth): no growth");
+    for (int i = 0; i < 200; i++) ss.push_back(smp(i * 0.25, 4.0, 5.1));
+    CHECK(run(c1, ss, (int64_t)(90 * GiB), full).empty(), "MemAvailable 5.1 GiB (less than a band above 5): no growth");
     ss.clear();
-    for (int i = 0; i < 240; i++) ss.push_back(smp(i * 0.25, i < 40 ? 0.8 : 10.0, 20, 14, 0, 0, i < 40 ? i * 30.0 : 1200.0));
+    for (int i = 0; i < 240; i++) ss.push_back(smp(i * 0.25, i < 40 ? 0.8 : 3.0, 12, 14, 0, 0, i < 40 ? i * 30.0 : 1200.0));
     v = run(c1, ss, (int64_t)(90 * GiB), full, true);
-    double first_grow = -1;
-    for (auto &x : v)
-        if (x.second.why == kMgGrow && first_grow < 0) first_grow = x.first;
-    CHECK(!v.empty() && v[0].second.why == kMgSelf && first_grow >= 9.75 + 30 - 1e-9,
-          "a lack (10 s of engine swapping) then free memory: shrinks first, growth only 30 s after the last lack (at %.2f s)", first_grow);
+    CHECK(!v.empty() && v[0].second.why == kMgSelf && first_of(v, kMgGrow) >= 9.75 + 30 - 1e-9,
+          "10 s of engine swapping, then calm: shrinks first, growth only 30 s after the last lack (at %.2f s)", first_of(v, kMgGrow));
+    // seesaw: every growth brings the engine's swapping back; the quiet time doubles each round
+    {
+        MgJudge j;
+        int64_t live = (int64_t)(90 * GiB);
+        double vm = 0, swap_until = 10;
+        std::vector<double> grows;
+        for (int i = 0; i < 4 * 1200; i++) {
+            const double t = i * 0.25;
+            const bool swapping = t < swap_until;
+            if (swapping) vm += 2;
+            const MgVerdict x = mg_judge(c1, j, smp(t, swapping ? 0.8 : 3.0, 12, 14, 0, 0, vm), live, full, 128 << 20);
+            if (!x.bytes) continue;
+            live = std::min(full, live - x.bytes);
+            mg_acted(j, t, x);
+            if (x.why == kMgGrow) grows.push_back(t), swap_until = t + 5;  // the growth makes it swap again for 5 s
+        }
+        bool doubling = grows.size() >= 3;
+        for (size_t i = 2; i < grows.size(); i++) doubling &= grows[i] - grows[i - 1] > 1.6 * (grows[i - 1] - grows[i - 2]);
+        std::string gaps;
+        for (size_t i = 1; i < grows.size(); i++) gaps += " " + std::to_string((int)(grows[i] - grows[i - 1]));
+        CHECK(doubling, "growth that brings swapping back: the gaps between growths roughly double (%zu growths in 20 min, gaps%s s)",
+              grows.size(), gaps.c_str());
+    }
     MgCfg c0;
     ss.clear();
     for (int i = 0; i < 40; i++) ss.push_back(smp(i * 0.25, 0.2, 0.3, 0.1, 0, 0, i * 100.0));

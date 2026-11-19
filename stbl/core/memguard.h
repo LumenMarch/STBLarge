@@ -1,10 +1,11 @@
 // STBL_MEMGUARD (default 0: off): the running memory guard. The expert cache is sized once at load (MemAvailable less the
 // headroom); while the engine runs, other processes, the page cache and the engine's own host memory move. The guard samples
 // /proc a few times a second and, when memory runs short, hands bands of the cache back to the system (the coldest ones,
-// their experts evicted, the bands' host NUMA memory unmapped), and maps them again once memory has been free for a while,
-// never above the load's size. 1: it acts when the engine itself lacks memory (its pages swapped out or faulted back in)
-// or the machine is about to run out (turbo: the machine is ours, other processes being swapped is not a reason); 2: also
-// when other processes are being swapped while free memory is low (agent mode: give memory back to the other services).
+// their experts evicted, the bands' host NUMA memory unmapped), and maps them again once MemAvailable is back above the load's
+// headroom and no lack has been seen for a while, never above the load's size. 1: it acts when the engine itself lacks memory
+// (its pages swapped out or back in while MemFree is low) or the machine is about to run out (turbo: the machine is ours,
+// other processes being swapped is not a reason); 2: also when other processes are being swapped while MemFree is low (agent
+// mode: give memory back to the other services).
 //
 // This header is the guard's policy, free of CUDA and of the engine (scripts/generic_v1/memguard.cpp tests it): the /proc
 // parsers, the judgement over a window of samples, and which bands to unmap or map again. core/memguard.cu is the engine's
@@ -19,17 +20,19 @@ struct MemGuard;  // core/memguard.cu (stbl_model::mg)
 struct MgCfg {
     int mode = 0;                        // STBL_MEMGUARD: 0 off, 1 the engine's own lack, 2 also the other processes'
     double win_s = 2.0;                  // the rates are over the samples of the last win_s seconds since the last action
-    double lo_free = 1.0 * (1ull << 30); // STBL_MEMGUARD_FREE_GIB: below this MemFree a lack counts (normal turbo runs: >= 1.65)
-    double target_free = 2.0 * (1ull << 30);  // a shrink frees up to this MemFree (normal turbo runs: about 2 GiB)
-    double hi_free = 2.5 * (1ull << 30);      // a growth leaves at least this MemFree
-    double self_swap = 16.0 * (1 << 20);      // the engine's VmSwap growing this much in the window: its pages go out
-    double self_flt = 1000;                   // the engine's major faults per second: its pages come back in
+    double lo_free = 1.0 * (1ull << 30); // STBL_MEMGUARD_FREE_GIB: a lack counts while the window's lowest MemFree is below this
+                                         // (normal turbo runs go down to 0.64 - 1.0 GiB with the engine never swapped)
+    double target_free = 2.0 * (1ull << 30);  // a shrink frees up to this MemFree
+    double grow_avail = 5.0 * (1ull << 30);   // a growth leaves at least this MemAvailable (the load's headroom + 1 GiB)
+    double self_swap = 2.0 * (1 << 20);       // the engine's VmSwap moving this much in the window (out or back in)
+    double self_flt = 5000;                   // or its major faults per second (code pages thrashing; logged to calibrate)
     double sys_in = 2000;                     // mode 2: swap-ins per second of the other processes (pswpin less the engine's)
     double psi_some = 0.10;                   // mode 2: the share of the window some task stalled on memory (PSI)
     double oom = 1.5 * (1ull << 30);          // MemAvailable + SwapFree below this: about to run out, whatever the mode
     double max_step = 2.0 * (1ull << 30);     // at most this much per action
     double cooldown_s = 3.0;                  // no shrink sooner after an action (the kernel settles, the window refills)
-    double quiet_s = 30.0;                    // a growth only after this long without a lack
+    double quiet_s = 30.0;                    // a growth only after this long without a lack (doubled, up to 16 times, each
+                                              // time a lack follows a growth within 2 quiet_s: no seesaw)
     double min_frac = 0.25;                   // never below this share of the load's cache
 };
 
@@ -120,7 +123,7 @@ inline const char *mg_why_name(int w) {
 }
 
 struct MgRates {
-    double dt = 0, self_swap_up = 0, self_flt = 0, sys_in = 0, psi_some = -1;
+    double dt = 0, self_out = 0, self_in = 0, self_flt = 0, sys_in = 0, psi_some = -1;  // bytes of the engine's swapped out / in
     int64_t min_free = -1;  // the lowest MemFree of the window (kswapd lifts it again right after it has swapped)
 };
 
@@ -128,6 +131,7 @@ struct MgRates {
 struct MgJudge {
     std::deque<MgSample> win;
     double last_action = -1e9, last_lack = -1e9;  // (last_lack starts at the first sample: a growth waits quiet_s from there)
+    double last_grow = -1e9, quiet_mul = 1;
 };
 
 inline MgRates mg_rates(const MgJudge &j) {
@@ -136,9 +140,12 @@ inline MgRates mg_rates(const MgJudge &j) {
     const MgSample &a = j.win.front(), &b = j.win.back();
     r.dt = b.t - a.t;
     if (r.dt <= 0) return r;
-    if (a.self_swap >= 0 && b.self_swap >= 0) r.self_swap_up = (double)(b.self_swap - a.self_swap);
+    if (a.self_swap >= 0 && b.self_swap >= 0) {  // VmSwap: its swap entries (out: up; back in: down)
+        r.self_out = (double)std::max<int64_t>(0, b.self_swap - a.self_swap);
+        r.self_in = (double)std::max<int64_t>(0, a.self_swap - b.self_swap);
+    }
     if (a.self_majflt >= 0 && b.self_majflt >= 0) r.self_flt = (b.self_majflt - a.self_majflt) / r.dt;
-    if (a.pswpin >= 0 && b.pswpin >= 0) r.sys_in = std::max(0.0, (b.pswpin - a.pswpin) / r.dt - r.self_flt);
+    if (a.pswpin >= 0 && b.pswpin >= 0) r.sys_in = std::max(0.0, (b.pswpin - a.pswpin - r.self_in / 4096) / r.dt);
     if (a.psi_some >= 0 && b.psi_some >= 0) r.psi_some = (b.psi_some - a.psi_some) / (r.dt * 1e6);
     for (const MgSample &x : j.win)
         if (x.mem_free >= 0 && (r.min_free < 0 || x.mem_free < r.min_free)) r.min_free = x.mem_free;
@@ -162,10 +169,14 @@ inline MgVerdict mg_judge(const MgCfg &c, MgJudge &j, const MgSample &s, int64_t
     const MgRates r = mg_rates(j);
     const bool low = r.min_free >= 0 && r.min_free < c.lo_free;
     const bool full_window = r.dt >= 0.5 * c.win_s;
-    const bool self = full_window && low && (r.self_swap_up >= c.self_swap || r.self_flt >= c.self_flt);
+    const bool self = full_window && low && (r.self_out >= c.self_swap || r.self_in >= c.self_swap || r.self_flt >= c.self_flt);
     const bool others = c.mode >= 2 && full_window && low && (r.sys_in >= c.sys_in || r.psi_some >= c.psi_some);
     const bool oom = s.mem_avail >= 0 && s.swap_free >= 0 && s.mem_avail + s.swap_free < c.oom;
-    if (self || others || oom) j.last_lack = s.t;
+    if (self || others || oom) {
+        if (j.last_lack < j.last_grow && s.t - j.last_grow < 2 * c.quiet_s * j.quiet_mul)  // the first lack after a growth
+            j.quiet_mul = std::min(16.0, 2 * j.quiet_mul);
+        j.last_lack = s.t;
+    }
     const int64_t floor_bytes = (int64_t)(c.min_frac * full);
     if ((self || others || oom) && s.t - j.last_action >= c.cooldown_s && live > floor_bytes) {
         const double want = std::min(c.max_step, std::max<double>((double)band, c.target_free - (double)s.mem_free));
@@ -174,19 +185,25 @@ inline MgVerdict mg_judge(const MgCfg &c, MgJudge &j, const MgSample &s, int64_t
         if (v.bytes < band) v.bytes = 0, v.why = kMgNone;  // less than a band above the floor
         return v;
     }
-    if (live < full && s.mem_free >= 0 && s.t - j.last_lack >= c.quiet_s && s.t - j.last_action >= c.cooldown_s) {
-        const double room = (double)s.mem_free - c.hi_free;
+    // growth: MemAvailable back above the load's headroom (MemFree alone stays near the watermarks in turbo, the page cache
+    // filling what the guard gave back), no lack for quiet_s (times the back-off)
+    if (live < full && s.mem_avail >= 0 && s.t - j.last_lack >= c.quiet_s * j.quiet_mul && s.t - j.last_action >= c.cooldown_s) {
+        const double room = (double)s.mem_avail - c.grow_avail;
         if (room >= band) {
             v.bytes = -(int64_t)std::min<double>({room, c.max_step, (double)(full - live)});
             v.why = kMgGrow;
             if (-v.bytes < band) v.bytes = 0, v.why = kMgNone;
         }
     }
+    // a growth that stayed without a lack for as long as a lack after it would have doubled the quiet time: forgiven
+    if (j.quiet_mul > 1 && j.last_grow > j.last_lack && s.t - j.last_grow >= 2 * c.quiet_s * j.quiet_mul) j.quiet_mul = 1;
     return v;
 }
 
-inline void mg_acted(MgJudge &j, double t) {
+// The caller carried out verdict v at time t.
+inline void mg_acted(MgJudge &j, double t, const MgVerdict &v) {
     j.last_action = t;
+    if (v.bytes < 0) j.last_grow = t;
     j.win.clear();  // the window restarts after the action
 }
 
