@@ -30,7 +30,10 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
-CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
+sys.path.insert(0, os.path.join(APP, "stbl"))
+import model_registry  # noqa: E402
+
+CKPT = model_registry.default_dir()
 BENCH = os.path.expanduser(os.environ.get("STBL_BENCH", os.path.join(APP, "bench")))  # --bench 优先
 SYSTEM = "You are a helpful assistant"  # 原 5 提示词沿用的系统提示
 PROMPTS = {  # 原 5 提示词
@@ -127,14 +130,12 @@ def tau_tool(path):
 
 
 def build(bench):
-    sys.path.insert(0, os.path.join(CKPT, "encoding"))
-    from encoding import encode_messages
-    sys.path.insert(0, os.path.join(APP, "stbl"))
+    fmt = model_registry.Format(CKPT)  # the model's chat format
     from run import Tok
     tok = Tok(CKPT)
 
     def enc(msgs):
-        return encode_messages(msgs, thinking_mode="chat")
+        return fmt.encode(msgs, "chat")
 
     os.makedirs(f"{bench}/inputs", exist_ok=True)
     for s in SUITE:

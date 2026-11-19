@@ -3,8 +3,8 @@ OUT.npz holds prompt_ids, ids, logits [token][vocab], text and passes (JSON).
 
 usage: run.py OUT.npz --prompt TEXT [--system TEXT] [--tokens N] [--ctx N] [--experts N] [--spec] [--mode turbo|agent]
                   [--model DIR]
-The engine, the official tokenizer and chat encoding read the checkpoint directory (--model, else STBL_OFFICIAL, else
-~/models/DeepSeek-V4.1-Flash-1017). The
+The engine, the official tokenizer and the model's chat format (model_registry.py: stbl/models/<model_type>/) read the
+checkpoint directory (--model, else STBL_OFFICIAL, else the default model's, ~/models/DeepSeek-V4.1-Flash-1017). The
 prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
 mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in one
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
@@ -26,7 +26,10 @@ import time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CKPT = os.path.expanduser(os.environ.get("STBL_OFFICIAL", "~/models/DeepSeek-V4.1-Flash-1017"))
+sys.path.insert(0, HERE)
+import model_registry  # noqa: E402
+
+CKPT = model_registry.default_dir()
 # Run modes (--mode): turbo takes all the memory it can for the expert cache (the engine's default headroom: 4 GiB plus
 # 4 KiB per position of ctx; assumes the machine runs nothing else big); agent leaves room for other services next to a
 # long-running agent (serve.py's default). Same output either way.
@@ -38,9 +41,10 @@ def use_model(path):
     global CKPT
     CKPT = os.path.expanduser(path)
     if not os.path.isfile(os.path.join(CKPT, "config.json")):
+        repo = model_registry.MODELS[model_registry.DEFAULT]["repo"]
         sys.exit(f"no official checkpoint in {CKPT} (config.json missing). Download it (README, Quick start):\n"
-                 "  hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n"
-                 "and give the repo id or the directory: stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1017 (or DIR), "
+                 f"  hf download {repo}\n"
+                 f"and give the repo id or the directory: stblarge serve {repo} (or DIR), "
                  "--model DIR or STBL_OFFICIAL=DIR")
     return CKPT
 
@@ -124,7 +128,7 @@ def main():
     ap.add_argument("--conf", default="auto",
                     help="--spec: verify drafts only while the draft head's confidence logit is >= this (at least one), or auto")
     ap.add_argument("--mode", choices=list(MODES), default="turbo", help="turbo: the largest expert cache; agent: leaves memory free")
-    ap.add_argument("--model", default=CKPT, help="official checkpoint directory (default: STBL_OFFICIAL or ~/models/DeepSeek-V4.1-Flash-1017)")
+    ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     a = ap.parse_args()
     use_model(a.model)
     apply_mode(a.mode)
@@ -133,11 +137,10 @@ def main():
     if a.spec:
         os.environ.setdefault("STBL_DSPARK", "1")
 
-    sys.path.insert(0, os.path.join(CKPT, "encoding"))
-    from encoding import encode_messages
+    fmt = model_registry.Format(CKPT)
     tok = Tok(CKPT)
     messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
-    ids = tok.encode(encode_messages(messages, thinking_mode="chat"))
+    ids = tok.encode(fmt.encode(messages, "chat"))
 
     lib = ctypes.CDLL(os.path.join(HERE, "libstbl.so"))
     lib.stbl_open.restype = ctypes.c_void_p

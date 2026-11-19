@@ -5,8 +5,9 @@ usage: serve.py [--mode agent|turbo] [--port 8008] [--ctx 65536] [--headroom GIB
                 [--host 127.0.0.1] [--served-model-name NAME] [--api-key KEY]
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens), greedy only, one request at a
-time (the others wait). Prompts use the checkpoint's own encoding (encoding/encode_messages, chat mode; "thinking_mode":
-"thinking" in the body for thinking mode) and tool calls are parsed from its DSML format; a top-level `tools` list goes on
+time (the others wait). Prompts use the model's chat format (model_registry.py, by config.json's model_type; DeepSeek-V4.1: the
+checkpoint's own encoding/encode_messages, chat mode; "thinking_mode": "thinking" in the body for thinking mode) and tool
+calls are parsed from its completions (DeepSeek-V4.1: the DSML format); a top-level `tools` list goes on
 the system message (an empty one is added when there is none), as bench_suite.py builds its tool prompts.
 
 Sessions: a request's "conversation_id" (or the X-Conversation-Id header; the response carries the id it used) keeps that
@@ -53,6 +54,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import model_registry  # noqa: E402
 from run import CKPT, MODES, Tok, VerifyCost, apply_mode, drafts_to_verify, use_model  # noqa: E402
 
 GiB = 1 << 30
@@ -67,9 +69,7 @@ class Session:
 
 class Engine:
     def __init__(self, a):
-        sys.path.insert(0, os.path.join(CKPT, "encoding"))
-        import encoding
-        self.E, self.tok = encoding, Tok(CKPT)
+        self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
         self.eos = self.tok.eos_token_id
         os.environ.setdefault("STBL_DSPARK", "1")
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
@@ -269,7 +269,7 @@ class Engine:
 
     # ---- chat
     def enc(self, msgs, think):
-        return self.E.encode_messages(msgs, thinking_mode=think)
+        return self.E.encode(msgs, think)
 
     @staticmethod
     def with_tools(msgs, tools):
@@ -310,8 +310,8 @@ class Engine:
         text = self.tok.decode(out)
         eos = self.E.eos_token
         try:
-            msg = self.E.parse_message_from_completion_text(text if out[-1] == self.eos else text + eos, think)
-        except Exception:  # noqa: BLE001  (not the DSML format: the raw text)
+            msg = self.E.parse(text if out[-1] == self.eos else text + eos, think)
+        except Exception:  # noqa: BLE001  (not the model's format: the raw text)
             msg = {"role": "assistant", "content": text[:-len(eos)] if text.endswith(eos) else text, "reasoning_content": "", "tool_calls": []}
         for i, c in enumerate(msg.get("tool_calls") or []):
             c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", i
@@ -444,14 +444,13 @@ def log(msg):
 
 
 class Streamer:
-    """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the DSML tool calls
-    block, a special token or an unfinished character."""
+    """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the tool calls block
+    (DeepSeek-V4.1: DSML), a special token or an unfinished character."""
 
     def __init__(self, eng, think):
         self.eng, self.think, self.sent = eng, think, {"reasoning_content": 0, "content": 0}
         E = eng.E
-        self.calls = f"\n\n<{E.dsml_token}{E.tool_calls_block_name}"
-        self.stops = [self.calls, E.eos_token]
+        self.stops = [*E.tool_stops, E.eos_token]
 
     @staticmethod
     def hold(text, stops):
@@ -467,7 +466,7 @@ class Streamer:
         text = self.eng.tok.decode(out)
         parts = {"content": text}
         if self.think == "thinking":
-            end = self.eng.E.thinking_end_token
+            end = self.eng.E.thinking_end
             r, sep, c = text.partition(end)
             parts = {"reasoning_content": self.hold(r, [end]) if not sep else r, "content": c if sep else ""}
         res = []
@@ -805,7 +804,7 @@ def main():
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
     ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
-    ap.add_argument("--model", default=CKPT, help="official checkpoint directory (default: STBL_OFFICIAL or ~/models/DeepSeek-V4.1-Flash-1017)")
+    ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     ap.add_argument("--served-model-name", help="model id in /v1/models and responses (default: the directory name)")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     a = ap.parse_args()

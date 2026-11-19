@@ -1,0 +1,61 @@
+"""The per-model Python layer (S11 of the generic-engine migration; design 3.7): config.json's model_type (else its
+architectures[0]) names the model, as it names the engine's recipe (stbl/core/registry.cu). Its directory
+stbl/models/<model_type>/ holds chat.py (Chat: the chat encoding) and tools.py (Tools: a completion's reasoning, content
+and tool calls); Format(ckpt) puts the two together for run.py, serve.py and scripts/bench_suite.py."""
+
+import importlib.util
+import json
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# model_type -> its architectures[0], the default checkpoint directory, its Hugging Face repo and download size
+MODELS = {
+    "deepseek_v41": {"architecture": "DeepseekV41ForCausalLM", "dir": "~/models/DeepSeek-V4.1-Flash-1017",
+                     "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "download": "about 476 GB"},
+}
+DEFAULT = "deepseek_v41"  # the model without --model / a MODEL argument
+
+
+def default_dir():
+    """The checkpoint directory without --model: STBL_OFFICIAL, else the default model's."""
+    return os.path.expanduser(os.environ.get("STBL_OFFICIAL", MODELS[DEFAULT]["dir"]))
+
+
+def model_type(ckpt):
+    with open(os.path.join(ckpt, "config.json")) as f:
+        cfg = json.load(f)
+    t = cfg.get("model_type") or ""
+    if not t:
+        arch = (cfg.get("architectures") or [""])[0]
+        t = next((k for k, v in MODELS.items() if v["architecture"] == arch), arch)
+    if t not in MODELS:
+        known = ", ".join(f"{k} ({v['architecture']})" for k, v in MODELS.items())
+        raise SystemExit(f"{ckpt}/config.json: model_type {t!r} has no chat format here; supported: {known}")
+    return t
+
+
+def _module(t, name):
+    path = os.path.join(HERE, "models", t, name + ".py")
+    spec = importlib.util.spec_from_file_location(f"stbl_models_{t}_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Format:
+    """A model's chat format: encode (chat.py), parse and the strings where streamed text may turn into tool calls
+    (tools.py), its end-of-sequence and end-of-thinking strings."""
+
+    def __init__(self, ckpt):
+        self.model_type = model_type(ckpt)
+        self.chat = _module(self.model_type, "chat").Chat(ckpt)
+        self.tools = _module(self.model_type, "tools").Tools(self.chat)
+        self.eos_token, self.thinking_end = self.chat.eos_token, self.chat.thinking_end_token
+        self.tool_stops = self.tools.stops
+
+    def encode(self, msgs, thinking_mode="chat"):
+        return self.chat.encode(msgs, thinking_mode)
+
+    def parse(self, text, thinking_mode):
+        return self.tools.parse(text, thinking_mode)

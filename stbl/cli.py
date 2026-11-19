@@ -4,7 +4,7 @@
   stblarge run   [MODEL] [-p PROMPT] [-n N] [--mode turbo|agent] [--ctx N] [--system TEXT] [--think]
 
 MODEL is a local checkpoint directory or a Hugging Face repo id (downloaded into the Hugging Face cache on first use, as
-`vllm serve` does); without it, STBL_OFFICIAL or ~/models/DeepSeek-V4.1-Flash-1017. `run` without -p is an interactive
+`vllm serve` does); without it, STBL_OFFICIAL or the default model's directory (model_registry.py: ~/models/DeepSeek-V4.1-Flash-1017). `run` without -p is an interactive
 chat (/quit or Ctrl+D ends it). Both use the engine as serve.py does: greedy, with the DSpark draft head.
 """
 
@@ -25,7 +25,9 @@ def resolve(model, revision=None):
     if os.path.isdir(path) or model.startswith((".", "/", "~")) or model.count("/") != 1:
         return path, None
     from huggingface_hub import snapshot_download
-    print(f"stblarge: fetching {model} from Hugging Face (about 476 GB the first time; a rerun resumes)", file=sys.stderr, flush=True)
+    import model_registry
+    size = next((v["download"] for v in model_registry.MODELS.values() if v["repo"] == model), "all of its weights")
+    print(f"stblarge: fetching {model} from Hugging Face ({size} the first time; a rerun resumes)", file=sys.stderr, flush=True)
     return snapshot_download(model, revision=revision), model
 
 
