@@ -230,22 +230,15 @@ void DsRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     pf_mark(m, p, 4);
 }
 
-// The window ring and the compressor state as the decode leaves them after the pass's last position.
-void DsRecipe::pf_written(stbl_model *m, PfState &p, int il, int n) {
-    const Cfg &c = m->c;
+// The pass's rows of the window ring (its KV rows) and of the compressor's half-block state (its kv / gate rows).
+const float *DsRecipe::pf_rows(stbl_model *m, PfState &p, int il, const StateEntry &s) {
+    const DsLayer &l = *m->L[il].ds;
     DsPf &d = m->ds->pf;
-    const Layer &l = m->L[il];
-    const int P0 = m->pos, ratio = c.ds->ratio[il], hd = c.ds->head_dim;
-    float *compk = d.compk + (size_t)8 * hd, *compg = d.compg + (size_t)8 * hd;
-    const int wn = std::min(n, c.ds->window);
-    stbl_win_write(l.ds->win_kv, c.ds->window, d.kvs + (size_t)(n - wn) * hd, nullptr, nullptr, P0 + n - wn, wn, hd, m->st);
-    if (l.ds->kv_source && ratio > 1)
-        for (int pos = std::max(P0, P0 + n - ratio); pos < P0 + n; pos++) {
-            CK(cudaMemcpyAsync(l.ds->comp_state_kv + (size_t)(pos % ratio) * hd, compk + (size_t)(pos - P0) * hd, hd * 4,
-                               cudaMemcpyDeviceToDevice, m->st));
-            CK(cudaMemcpyAsync(l.ds->comp_state_sc + (size_t)(pos % ratio) * hd, compg + (size_t)(pos - P0) * hd, hd * 4,
-                               cudaMemcpyDeviceToDevice, m->st));
-        }
+    const size_t hd = m->c.ds->head_dim;
+    if (s.p == l.win_kv) return d.kvs;
+    if (l.comp_state_kv && s.p == l.comp_state_kv) return d.compk + 8 * hd;
+    if (l.comp_state_sc && s.p == l.comp_state_sc) return d.compg + 8 * hd;
+    return nullptr;
 }
 
 // hc_post of the layer's output (p.sub_out) into hb, the next layer's stream; STBL_PF_DUMP appends it.

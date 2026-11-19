@@ -186,6 +186,27 @@ void pf_linear(stbl_model *m, PfState &p, const Linear &l, float *y, const float
     }
 }
 
+// The state layer il leaves after the pass's last position, as the decode path leaves it: of every ring (kRing) and
+// rewritten block (kSlot) of the layer's state list whose rows the recipe gives (Recipe::pf_rows, row j = position P0 + j),
+// the last positions' rows, position q in row q % rows. Its kAppend rows the recipe's dense part writes in place.
+void pf_write_state(stbl_model *m, PfState &p, int il, int n) {
+    const int P0 = m->pos;
+    for (int i : m->state.of[il]) {
+        const StateEntry &s = m->state.e[i];
+        if (s.kind != StateKind::kRing && s.kind != StateKind::kSlot) continue;
+        const float *rows = m->recipe->pf_rows(m, p, il, s);
+        if (!rows) continue;
+        if (s.kind == StateKind::kRing) {
+            const int wn = std::min(n, s.rows);
+            stbl_win_write(s.p, s.rows, rows + (size_t)(n - wn) * s.row, nullptr, nullptr, P0 + n - wn, wn, (int)s.row, m->st);
+            continue;
+        }
+        for (int q = std::max(P0, P0 + n - s.rows); q < P0 + n; q++)
+            CK(cudaMemcpyAsync(s.p + (size_t)(q % s.rows) * s.row, rows + (size_t)(q - P0) * s.row, s.row * 4, cudaMemcpyDeviceToDevice,
+                               m->st));
+    }
+}
+
 // STBL_PF_TIMING: the time since the last mark (the stream synced) into stage cat.
 void pf_mark(stbl_model *m, PfState &p, int cat) {
     if (!p.timing) return;

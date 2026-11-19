@@ -56,14 +56,16 @@ class Recipe {
     // the row reads started; pf_end (ok false: after an exception) waits for them. Per layer: pf_layer, then per sub-chunk of
     // rows j0 .. j0 + sn - 1 (sn <= p.sub) pf_front, which leaves the FFN input in p.xn [sn][dim] (the core's routers read it),
     // and pf_shared: the routed experts' input (ExpertOp::in_quant of p.xn) into p.xq rows j0.., the shared FFN's output
-    // into p.shared rows j0..; pf_written: the state the layer leaves after the pass's last position; then the core routes and
+    // into p.shared rows j0..; then the core writes the state the layer leaves after the pass's last position (pf_rows), routes and
     // computes the routed experts, and per sub-chunk pf_back takes their sum with the shared FFN (p.sub_out [sn][dim]) into
     // the stream; pf_layer_end. pf_final: the output head's input of row j into p.xn.
     virtual void pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) = 0;
     virtual void pf_layer(stbl_model *m, PfState &p, int il, int n) {}
     virtual void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) = 0;
     virtual void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) = 0;
-    virtual void pf_written(stbl_model *m, PfState &p, int il, int n) {}
+    // The pass's rows of layer il's state entry s (kRing / kSlot): row j = position m->pos + j, or nullptr (not written by the
+    // pass); the core writes the last positions' rows into the entry after the layer (pf_write_state).
+    virtual const float *pf_rows(stbl_model *m, PfState &p, int il, const StateEntry &s) { return nullptr; }
     virtual void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) = 0;
     virtual void pf_layer_end(stbl_model *m, PfState &p, int il) {}
     virtual void pf_final(stbl_model *m, PfState &p, int j) = 0;

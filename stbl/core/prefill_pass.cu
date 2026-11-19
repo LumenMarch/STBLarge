@@ -153,7 +153,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 }
                 m->recipe->pf_shared(m, p, il, j0, sn);
             }
-            m->recipe->pf_written(m, p, il, n);
+            pf_write_state(m, p, il, n);
             pf_sync(m, p);  // the router scores are on the host
             pf_mark(m, p, 5);
             // ---- stage 2: routing, the routed experts by expert, the sum and hc_post

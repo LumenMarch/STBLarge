@@ -25,7 +25,7 @@ class DsRecipe final : public Recipe {
     void pf_layer(stbl_model *m, PfState &p, int il, int n) override;
     void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override;
     void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) override;
-    void pf_written(stbl_model *m, PfState &p, int il, int n) override;
+    const float *pf_rows(stbl_model *m, PfState &p, int il, const StateEntry &s) override;
     void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override;
     void pf_layer_end(stbl_model *m, PfState &p, int il) override;
     void pf_final(stbl_model *m, PfState &p, int j) override;
