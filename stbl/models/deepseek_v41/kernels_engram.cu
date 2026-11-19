@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 1684-1725, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // Engram rows as stored: 256 E4M3 bytes then 8 E8M0 scales (one per 32); out = bf16(value * scale).
 __global__ void k_engram_rows(float *out, const uint8_t *rows, int n_rows) {
@@ -42,3 +45,17 @@ __global__ void k_engram_gate(float *h, const float *kv, const float *qw, const 
     __syncthreads();
     for (int i = threadIdx.x; i < dim; i += blockDim.x) hj[i] = bf16r(hj[i] + gate * value[i]);
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_engram_rows(float *out, const void *rows, int n_rows, cudaStream_t st) {
+    launch(k_engram_rows, GRID(n_rows * 256, 256), 256, 0, st, out, (const uint8_t *)rows, n_rows);
+}
+void stbl_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,
+                      cudaStream_t st) {
+    launch(k_engram_gate, hc, 256, 0, st, h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)));
+}
+
+}  // extern "C"

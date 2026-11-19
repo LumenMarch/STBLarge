@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 992-1014, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // ---- elementwise / small ----------------------------------------------------------------------------
 
@@ -23,3 +26,13 @@ __global__ void k_rms_norm(float *out, const float *x, const float *weight, int 
     const float r = rsqrtf(part[0] / dim + eps);
     for (int i = threadIdx.x; i < dim; i += blockDim.x) outr[i] = bf16r(weight[i] * (xr[i] * r));
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_rms_norm(float *out, const float *x, const float *weight, int rows, int dim, float eps, cudaStream_t st) {
+    launch(k_rms_norm, rows, 256, 0, st, out, x, weight, dim, eps);
+}
+
+}  // extern "C"

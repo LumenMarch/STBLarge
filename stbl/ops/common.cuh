@@ -1,5 +1,16 @@
 // split_engine.py: stbl/kernels.cu lines 13-66, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// Included by every kernel compile unit (S10): the device helpers (in each unit's anonymous namespace) and the host
+// launch helpers of the C entry points.
+#pragma once
+#include "kernels.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+namespace {
 
 // STBL_PDL (Programmatic Dependent Launch): a kernel may be launched while the one before it on the stream is still
 // running. Every kernel here calls pdl_wait() before it reads anything an earlier kernel wrote or writes anything:
@@ -53,4 +64,39 @@ __device__ __forceinline__ float fp4_round(float v) {  // v within [-6, 6], ties
     const float a = fabsf(v);
     const float step = a < 2.f ? .5f : (a < 4.f ? 1.f : 2.f);
     return copysignf(rintf(a / step) * step, v);
+}
+
+}  // namespace
+
+#define GRID(n, b) (((n) + (b) - 1) / (b))
+
+// STBL_PDL=1 launches every kernel of this file with programmatic stream serialization (Programmatic Dependent Launch):
+// it may start while the kernel before it on the stream is still running and waits for it in pdl_wait(); in a CUDA
+// graph captured from such launches the kernel-to-kernel edges are programmatic. Default on; STBL_PDL=0: plain launches.
+static bool pdl_on() {
+    static const bool v = [] {
+        const char *e = getenv("STBL_PDL");
+        return !e || !e[0] || atoi(e) != 0;
+    }();
+    return v;
+}
+template <typename... E, typename... A>
+static void launch(void (*k)(E...), dim3 grid, dim3 block, size_t smem, cudaStream_t st, A &&...a) {
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid, cfg.blockDim = block, cfg.dynamicSmemBytes = smem, cfg.stream = st;
+    cfg.attrs = at, cfg.numAttrs = pdl_on() ? 1 : 0;
+    cudaLaunchKernelEx(&cfg, k, static_cast<A &&>(a)...);
+}
+
+// STBL_KOLD=1: the earlier kernels where a faster one with the same arithmetic replaced them (A/B runs); STBL_KOLD=2:
+// only those of the latest round (k_gemv_mxfp4_cv, k_gemv_fp8_cv), which kernels_old(2) asks for.
+static bool kernels_old(int round = 1) {
+    static const int v = [] {
+        const char *e = getenv("STBL_KOLD");
+        return e ? atoi(e) : 0;
+    }();
+    return v >= 1 && v <= round;
 }

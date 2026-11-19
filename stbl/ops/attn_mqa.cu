@@ -1,14 +1,10 @@
 // split_engine.py: stbl/kernels.cu lines 1268-1581, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/attn_mqa.cuh"
 
-// Sparse decode attention: q [heads][d]; idx picks rows (-1 = none) from the window cache kv1 (idx < n1)
-// or the compressed cache kv2 (row idx - n1); sink per head.
-// Probabilities are rounded to bf16 before the value product, output rounded to bf16. One block per head.
-// Sparse attention in two launches with the arithmetic of the one-block-per-head kernel: k_attn_scores
-// computes every (head, pick) dot product by one warp (lane-strided products added by the warp tree) into
-// g_attn_sc; k_attn_out takes kAttnHeads heads and 256 output dims per block, adds the exps in index order and
-// accumulates each output dim over the picks in order, loading 32 picks ahead of the additions.
-constexpr int kAttnMax = 64 * 1024;  // heads x picks
+namespace {
+
 constexpr int kAttnHeads = 4;  // heads per k_attn_out block: each kv value loaded serves them all
 __device__ float g_attn_sc[8 * kAttnMax];  // [query (blockIdx.z)][head][pick]
 
@@ -56,42 +52,6 @@ struct AttnBatch {
     }
     __device__ float *scores(int z) const { return g_attn_sc + (size_t)z * kAttnMax; }
 };
-
-// kScoreHeads heads x 16 picks per block, one pick per warp at a time: the kv row is loaded once and
-// dotted with each head's q (staged in shared memory), each dot added as the reference does.
-constexpr int kScoreHeads = 8;
-
-// Query blockIdx.z (q + z * qstride; scores at rows.scores(z)) reads the rows `rows` gives for it.
-template <class R, int PB = 16>  // PB picks per block
-__global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, float scale) {
-    pdl_wait();
-    extern __shared__ float qs[];  // [kScoreHeads][d]
-    rows.at(blockIdx.z);
-    const int n_idx = rows.count();
-    if ((int)blockIdx.y * PB >= n_idx) return;  // several queries: the grid of the longest list
-    q += blockIdx.z * qstride;
-    float *g_sc = rows.scores(blockIdx.z);
-    const int h0 = blockIdx.x * kScoreHeads, lane = threadIdx.x & 31;
-    for (int i = threadIdx.x; i < kScoreHeads * d; i += blockDim.x) qs[i] = q[(size_t)h0 * d + i];
-    __syncthreads();
-    const int t_end = min(n_idx, (int)(blockIdx.y + 1) * PB);
-    for (int t = blockIdx.y * PB + threadIdx.x / 32; t < t_end; t += blockDim.x / 32) {
-        const float *row = rows.row(t);
-        float v[16];  // d <= 512
-        if (row)
-#pragma unroll
-            for (int c = 0; c < 16; c++) v[c] = lane + c * 32 < d ? row[lane + c * 32] : 0.f;
-        for (int hh = 0; hh < kScoreHeads; hh++) {
-            float a = 0.f;
-            if (row)
-#pragma unroll
-                for (int c = 0; c < 16; c++)
-                    if (lane + c * 32 < d) a += qs[hh * d + lane + c * 32] * v[c];
-            a = warp_sum(a);
-            if (lane == 0) g_sc[(size_t)(h0 + hh) * n_idx + t] = row ? a * scale : -INFINITY;
-        }
-    }
-}
 
 // warp_sum of eight values at once: each xor step adds the pairs warp_sum adds, a lane keeping half of its values and
 // handing the other half to its partner; at the end lane l holds the sum of a[l >> 2] in a[0].
@@ -226,13 +186,6 @@ __global__ void k_attn_out(float *out, const float *kv1, int n1, const float *kv
     for (int hh = 0; hh < kAttnHeads; hh++) out[(size_t)(h0 + hh) * d + i] = bf16r(a[hh] / red[hh][0]);
 }
 
-// k_attn_out with the same arithmetic in fewer instructions per pick, and the exps added off the critical path: the picks
-// with a row (idx >= 0; the others add nothing) listed once per block in order with their row pointers and the 4 heads'
-// bf16(exp) side by side (one 16-byte read per pick), each head's maximum by one warp (max is exact, so any order gives the
-// same value), and the exps of each head added in index order by one thread of an extra warp while the other warps
-// accumulate their output dims over the listed picks in order.
-constexpr int kAttnDims = 256;  // output dims per block (blockDim.x = kAttnDims + 32)
-
 // Query blockIdx.z: out + z * ostride, rows and scores as k_attn_scores.
 template <class R>
 __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, size_t ostride, R rows, const float *sink,
@@ -314,3 +267,42 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, si
 #pragma unroll
         for (int hh = 0; hh < kAttnHeads; hh++) out[(size_t)(h0 + hh) * d + i] = bf16r(a[hh] / red[hh][0]);
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, const float *kv2, const int *idx,
+                      int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st) {
+    // heads * n_idx <= kAttnMax (64 heads, at most window + index_topk + 8 picks)
+    // heads % kScoreHeads == 0, d <= 512
+    const AttnList rows{idx, n_idx, n1, d, kv1, kv2};
+    if (!kernels_old() && d == 512 && heads % kScHB == 0)
+        launch(k_attn_scores_t<AttnList, kScHB, kScPB>, dim3(heads / kScHB, GRID(n_idx, kScPB)), 256, kScSmem, st, rows, q, 0, scale);
+    else
+        launch(k_attn_scores<AttnList>, dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st,
+            rows, q, 0, d, scale);
+    // heads % kAttnHeads == 0
+    if (kernels_old())
+        launch(k_attn_out, dim3(heads / kAttnHeads, GRID(d, 256)), 256, (size_t)(2 * kAttnHeads + 1) * n_idx * sizeof(float), st,
+            out, kv1, n1, kv2, idx, n_idx, sink, d);
+    else  // smem: scores [4][n_idx], then per listed pick 4 bf16(exp), a row pointer and its index
+        launch(k_attn_out_list<AttnList>, dim3(heads / kAttnHeads, GRID(d, kAttnDims)), kAttnDims + 32,
+                      (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st, out, 0, rows, sink, d);
+}
+void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                        const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
+                        int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
+    const AttnBatch rows{win, kv2, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
+    const size_t qd = (size_t)heads * d;
+    if (!kernels_old() && d == 512 && heads % kScHB == 0)
+        launch(k_attn_scores_t<AttnBatch, kScHB, kScPB>, dim3(heads / kScHB, GRID(n_idx_max, kScPB), n), 256, kScSmem, st,
+            rows, q, qd, scale);
+    else
+        launch(k_attn_scores<AttnBatch>, dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st,
+            rows, q, qd, d, scale);
+    launch(k_attn_out_list<AttnBatch>, dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
+                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st, out, qd, rows, sink, d);
+}
+
+}  // extern "C"

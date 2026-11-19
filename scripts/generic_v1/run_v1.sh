@@ -23,7 +23,7 @@ unit() {
     local name=$1 pat=$2 noun=$3 side root; shift 3
     for side in old new; do
         root=$([ $side = old ] && echo "$old" || echo "$new")
-        # the kernels' C API (kernels.cu, device code) is not built: every stbl_* function the unit uses gets an aborting stub
+        # the kernels' C API (ops/*.cu, device code) is not built: every stbl_* function the unit uses gets an aborting stub
         "$cxx" -O1 -std=c++17 -w ${unit_inc[@]+"${unit_inc[@]}"} -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$root/stbl" -c \
             -x c++ "$here/$name.cpp" -o "$out/${name}_$side.o" || { echo "$name: build against $side failed"; exit 2; }
         "$cxx" -O1 -std=c++17 -w -I"$root/stbl" -c "$root/stbl/safetensors.cpp" -o "$out/safetensors_$side.o" || exit 2

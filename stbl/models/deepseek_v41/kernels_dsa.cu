@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 1726-1753, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // Indexer scores: score[t] = bf16(sum_h bf16(relu(bf16(q_h . k_t)) * w_h)), one warp per position t.
 __global__ void k_index_score(float *score, const float *q, const float *k, const float *w, int n, int heads, int d) {
@@ -28,3 +31,17 @@ __global__ void k_compress_pool(float *out, const float *kv, const float *score,
     for (int r = 0; r < ratio; r++) acc += kv[(size_t)r * width + c] * (expf(score[(size_t)r * width + c] - mx) / sum);
     out[c] = bf16r(acc);
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_index_score(float *score, const float *q, const float *k, const float *w, int n, int heads, int d,
+                      cudaStream_t st) {
+    launch(k_index_score, GRID(n, 8), 256, 0, st, score, q, k, w, n, heads, d);
+}
+void stbl_compress_pool(float *out, const float *kv, const float *score, int ratio, int width, cudaStream_t st) {
+    launch(k_compress_pool, GRID(width, 256), 256, 0, st, out, kv, score, ratio, width);
+}
+
+}  // extern "C"

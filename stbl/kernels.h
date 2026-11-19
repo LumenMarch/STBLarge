@@ -1,4 +1,4 @@
-// STBLarge DeepSeek-V4.1 kernels (see kernels.cu). Activations are fp32 device buffers.
+// STBLarge kernels (ops/*.cu, models/*/kernels_*.cu: a compile unit each). Activations are fp32 device buffers.
 #pragma once
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -165,7 +165,7 @@ void stbl_index_topk(int *picks, const float *s, int n, int k, int offset, cudaS
 // aidx = 0..nwin-1 followed by picks[0..npick).
 void stbl_attn_idx(int *aidx, int nwin, const int *picks, int npick, cudaStream_t st);
 
-// ---- layer-wise prefill (prefill_kernels.cuh): many positions per launch, each output bit for bit what the decode
+// ---- layer-wise prefill (ops/prefill_*.cu, models/deepseek_v41/kernels_prefill.cu): many positions per launch, each output bit for bit what the decode
 // kernels above give for that position.
 // Block-tree GEMM over nmats matrices (mats: device array of stbl_pf_mat_bytes()-sized records {w, s, x, xi, y, yi, n}):
 // fmt 0 FP8 rows (e4m3 + e8m0 per 32 x 32), 1 MXFP4 17-byte blocks, 2 MXFP4 in the checkpoint's layout (w codes

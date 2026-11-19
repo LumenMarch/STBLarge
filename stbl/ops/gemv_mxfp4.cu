@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 181-240, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // MXFP4 rows as packed blocks of 17 bytes: E8M0 scale, then 16 bytes holding values 0..15 in the low
 // nibbles and 16..31 in the high nibbles. One warp per row: the warp stages 32 blocks (544 bytes) at a
@@ -60,3 +63,19 @@ __global__ void k_gemv_mxfp4(MxBatch b, int rows, int k) {
     }
     if (lane == 0) y[r] = bf16r(acc);
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_gemv_mxfp4(float *y, const void *w, const float *x, int rows, int k, cudaStream_t st) {
+    stbl_gemv_mxfp4_batch(&y, &w, &x, 1, rows, k, st);
+}
+void stbl_gemv_mxfp4_batch(float *const *y, const void *const *w, const float *const *x, int n, int rows, int k,
+                           cudaStream_t st) {
+    MxBatch b;
+    for (int j = 0; j < n; j++) b.y[j] = y[j], b.w[j] = (const uint8_t *)w[j], b.x[j] = x[j];
+    launch(k_gemv_mxfp4, dim3(GRID(rows, 8), n), 256, 0, st, b, rows, k);
+}
+
+}  // extern "C"

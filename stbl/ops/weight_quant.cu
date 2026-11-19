@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 1653-1683, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // FP8 copy of a BF16 matrix in the model's FP8 layout: e4m3 values [rows][k] and an e8m0 scale per 32 x 32
 // tile [rows / 32][k / 32] (scale = 2^ceil(log2(amax / 448)), as the activation quantization). One block per tile.
@@ -31,3 +34,14 @@ __global__ void k_scale_bf16(float *x, float a, int n) {  // x = bf16(x * a)
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = bf16r(x[i] * a);
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_scale_bf16(float *x, float a, int n, cudaStream_t st) { launch(k_scale_bf16, GRID(n, 256), 256, 0, st, x, a, n); }
+void stbl_quant_fp8_tiles(void *q, void *scale, const void *w, int rows, int k, cudaStream_t st) {
+    launch(k_quant_fp8_tiles, dim3(k / 32, rows / 32), 256, 0, st, (uint8_t *)q, (uint8_t *)scale, (const __nv_bfloat16 *)w, k);
+}
+
+}  // extern "C"

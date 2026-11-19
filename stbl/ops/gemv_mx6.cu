@@ -1,33 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 2154-2301, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, at file scope.
-
-// ---- MXFP6 copy of the output head for the certified screening (model.cu, STBL_HEAD_MX6) ----------------------------
-// E2M3 codes (sign, 2 exponent bits with bias 1, 3 mantissa bits: magnitudes 0 .. 7.5) with an E8M0 scale per 32 values of
-// a row, quantized from the BF16 rows (scale 2^ceil(log2(amax / 7.5)), at most 2^114; values rounded to nearest even).
-// Three planes: lo [rows][k / 2] bytes, each code's low 4 bits (e0 m2 m1 m0); hi [rows][k / 4], its sign and e1; the scales
-// [rows][k / 32]. In 32-bit word w of a lo row (values 8w .. 8w + 7), value 8w + 2p + h (p < 4, h < 2) sits at bits
-// 4p + 16h .. + 3; in word v of a hi row (values 16v .. 16v + 15), value 16v + 2p + h (p < 8) has e1 at bit
-// p % 4 + 8 (p / 4) + 16h and its sign 4 bits above. So a pair of values becomes an f16x2 by two shifts and a mask: as f16
-// bits, sign << 15 | e1 e0 m2 m1 m0 << 7 is the E2M3 value times 2^-14 (subnormals included), exact in f32, and
-// the scale byte s + 14 as an f32 exponent gives the value times its scale, exact.
-__device__ __forceinline__ float2 mx6_pair(uint32_t lo, int pl, uint32_t hi, int ph, float s) {  // pl < 4, ph < 8
-    const int sl = 7 - 4 * pl, sh = 11 - (ph & 3) - 8 * (ph >> 2);
-    const uint32_t b = ((sl >= 0 ? lo << sl : lo >> -sl) & 0x07800780u) | ((hi << sh) & 0x88008800u);
-    __half2 h;
-    memcpy(&h, &b, 4);
-    const float2 f = __half22float2(h);
-    return make_float2(f.x * s, f.y * s);
-}
-__device__ __forceinline__ float mx6_scale(uint8_t s) { return __uint_as_float((uint32_t)(s + 14) << 23); }
-
-// Value i of row r (the GEMV's weight, exactly).
-__device__ __forceinline__ float mx6_value(const uint8_t *q6, int rows, int k, int r, int i) {
-    const size_t rk = (size_t)rows * k;
-    const uint32_t L = ((const uint32_t *)(q6 + (size_t)r * (k / 2)))[i / 8];
-    const uint32_t H = ((const uint32_t *)(q6 + rk / 2 + (size_t)r * (k / 4)))[i / 16];
-    const float2 f = mx6_pair(L, (i % 8) / 2, H, (i % 16) / 2, mx6_scale(q6[rk / 2 + rk / 4 + (size_t)r * (k / 32) + i / 32]));
-    return (i & 1) ? f.y : f.x;
-}
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/gemv_mx6.cuh"
+#include "ops/expert_cols.cuh"
 
 // One warp per 32-value block of the BF16 rows w.
 __global__ void k_quant_mx6(uint8_t *q6, const __nv_bfloat16 *w, int rows, int k) {
@@ -148,3 +123,26 @@ static void gemv_mx6(float *y, const uint8_t *q6, const float *x, size_t xs, int
 #undef MX6
     }
 }
+
+extern "C" {
+
+size_t stbl_mx6_bytes(int rows, int k) { return (size_t)rows * k * 3 / 4 + (size_t)rows * k / 32; }
+void stbl_quant_mx6(void *q6, const void *w, int rows, int k, cudaStream_t st) {
+    launch(k_quant_mx6, (unsigned)GRID((size_t)rows * k / 32, 8), 256, 0, st, (uint8_t *)q6, (const __nv_bfloat16 *)w, rows, k);
+}
+void stbl_head_bound_mx6(float *cb, const void *w, const void *q6, int rows, int k, cudaStream_t st) {
+    launch(k_head_bound_mx6, GRID(rows, 8), 256, 0, st, cb, (const __nv_bfloat16 *)w, (const uint8_t *)q6, rows, k);
+}
+int stbl_gemv_mx6_r(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, int r, cudaStream_t st) {
+    if (k % 512 || ((uintptr_t)x & 15) || xs % 4 || n < 1 || n > kCols) return 0;
+    if (!r) r = 4;  // whole head: 220-231 GB/s at 1-8 columns (2 rows per warp: 173 GB/s at 8)
+    if (r == 1) gemv_mx6<1>(y, (const uint8_t *)q6, x, xs, rows, k, n, st);
+    else if (r == 2) gemv_mx6<2>(y, (const uint8_t *)q6, x, xs, rows, k, n, st);
+    else gemv_mx6<4>(y, (const uint8_t *)q6, x, xs, rows, k, n, st);
+    return 1;
+}
+int stbl_gemv_mx6_n(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, cudaStream_t st) {
+    return stbl_gemv_mx6_r(y, q6, x, xs, rows, k, n, 0, st);
+}
+
+}  // extern "C"

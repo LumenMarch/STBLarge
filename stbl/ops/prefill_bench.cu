@@ -1,5 +1,8 @@
 // split_engine.py: stbl/prefill_kernels.cuh lines 1121-1182, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/prefill_kernels.cuh (included by stbl/kernels.cu) includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // Tensor-core comparison (measurement only): block sums of one 32-value block by mma.sync m16n8k32 e4m3 (fp32
 // accumulate from zero), 16 rows x 8 columns per warp; a [tile][16][32] e4m3 rows, b [tile][8][32] e4m3 columns.
@@ -62,3 +65,18 @@ __global__ void k_pf_ffma_rate(float *out, int iters) {
     for (int q = 0; q < 8; q++) s += a[q];
     if (s == 12345.f) out[0] = s;
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_pf_mma_blocksum(float *mma, float *tree, const void *a, const void *b, int tiles, cudaStream_t st) {
+    k_pf_mma_blocksum<<<GRID(tiles * 32, 256), 256, 0, st>>>(mma, (const uint8_t *)a, (const uint8_t *)b, tiles);
+    k_pf_tree_blocksum<<<GRID(tiles * 128, 256), 256, 0, st>>>(tree, (const uint8_t *)a, (const uint8_t *)b, tiles);
+}
+void stbl_pf_rate(float *out, int mma, int blocks, int iters, cudaStream_t st) {
+    if (mma) k_pf_mma_rate<<<blocks, 256, 0, st>>>(out, iters);
+    else k_pf_ffma_rate<<<blocks, 256, 0, st>>>(out, iters);
+}
+
+}  // extern "C"

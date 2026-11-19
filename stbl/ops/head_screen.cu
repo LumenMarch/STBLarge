@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 2035-2153, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, at file scope.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/argmax.cuh"
+#include "ops/head_screen.cuh"
 
 // ---- certified output-head screening (model.cu, STBL_HEAD_SCREEN) -----------------------------------------------------
 // Row r's computed value y_r (k_gemv_bf16's fp32 arithmetic on the BF16 row w) and its FP8 copy's computed score z_r
@@ -119,3 +122,27 @@ __global__ void k_screen_reduce(int *out, const float *val, const int *cand, con
     }
     if (threadIdx.x == 0) out[j * 4] = si[0], out[j * 4 + 1] = count[j], out[j * 4 + 2] = __float_as_int(s1[0]), out[j * 4 + 3] = 0;
 }
+
+extern "C" {
+
+void stbl_head_bound(float *cb, const void *w, const void *q, const void *scale, int rows, int k, cudaStream_t st) {
+    launch(k_head_bound, GRID(rows, 8), 256, 0, st, cb, (const __nv_bfloat16 *)w, (const uint8_t *)q, (const uint8_t *)scale, rows, k);
+}
+size_t stbl_head_screen_scratch(int n, int cap) {
+    return (size_t)n * (2 * cap * 4 + kScreenParts * 4 + 8) + 256;
+}
+void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n,
+                      int cap, void *scratch, cudaStream_t st) {
+    float *part = (float *)scratch;
+    float *xn = (float *)(part + (size_t)n * kScreenParts), *val = xn + n;
+    int *count = (int *)(val + (size_t)n * cap), *cand = count + n;
+    cudaMemsetAsync(count, 0, n * sizeof(int), st);
+    launch(k_norm_ru, n, 256, 0, st, xn, x, k);
+    launch(k_screen_lo, dim3(kScreenParts, n), 256, 0, st, part, z, cb, xn, rows);
+    launch(k_screen_select, dim3(kScreenParts, n), 256, 0, st, cand, count, part, kScreenParts, z, cb, xn, rows, cap);
+    launch(k_screen_rows, dim3(32, n), 256, 0, st, val, (const __nv_bfloat16 *)w, x, k, cand, count, cap);
+    launch(k_screen_reduce, n, 256, 0, st, out, val, cand, count, cap);
+}
+void stbl_norm_ru(float *out, const float *x, int n, int k, cudaStream_t st) { launch(k_norm_ru, n, 256, 0, st, out, x, k); }
+
+}  // extern "C"

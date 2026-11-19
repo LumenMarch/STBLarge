@@ -130,7 +130,7 @@ void pf_return(stbl_model *m, PfState &p) {
     p.slot0 = -1, p.nslots = 0;
 }
 
-struct PfMatH {  // the layout of PfMat (prefill_kernels.cuh)
+struct PfMatH {  // the layout of PfMat (ops/prefill_tree.cu)
     const void *w, *s;
     const float *x;
     const int *xi;

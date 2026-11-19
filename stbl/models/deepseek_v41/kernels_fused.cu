@@ -1,5 +1,10 @@
 // split_engine.py: stbl/kernels.cu lines 2520-2786, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, at file scope.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/gemv_fp8_block.cuh"
+#include "ops/gemv_n.cuh"
+#include "ops/hc_mhc.cuh"
+#include "ops/swiglu.cuh"
 
 // ---- fused small kernels (STBL_FUSE) -----------------------------------------------------------------
 // Each one does in one launch what a sequence of the kernels above does, with the same arithmetic per value (same
@@ -267,3 +272,97 @@ __global__ void k_swiglu_q(float *out, float *q, const float *g, const float *u,
     if (out) out[at + i] = o;
     q[i] = quant8_warp(o);
 }
+
+extern "C" {
+
+// STBL_HC_RIDE
+int stbl_hc_ride_ok(int hc, int dim, const float *x, const float *fn, int n) {
+    return !kernels_old() && hc == 4 && dim == 20 * 256 && n >= 1 && n <= 8 && !(((uintptr_t)x | (uintptr_t)fn) & 15);
+}
+static bool ride_ok(const StblHcRide *r, int n) {
+    return stbl_hc_ride_ok(r->hc, r->dim, r->x, r->fn, n) && (n == 1 || !kernels_old(2));
+}
+int stbl_gemv_fp8_n_hc(const StblHcRide *r, float *y, const void *w, const void *scale, const float *x, int rows, int k,
+                       int round_out, int n, cudaStream_t st) {
+    if (!ride_ok(r, n)) return 0;
+    const uint8_t *wb = (const uint8_t *)w, *sb = (const uint8_t *)scale;
+    switch (n) {
+        case 1: launch(k_gemv_fp8_hc, 25 + GRID(rows, 8), 256, 0, st, *r, y, wb, sb, x, rows, k, round_out); break;
+#define FP8C(c) case c: launch(k_gemv_fp8_cv_hc<c>, 24 + c + GRID(rows, 16), 256, 0, st, *r, y, wb, sb, x, rows, k, round_out); break;
+        FP8C(2) FP8C(3) FP8C(4) FP8C(5) FP8C(6) FP8C(7) FP8C(8)
+#undef FP8C
+    }
+    return 1;
+}
+int stbl_gemv_multi_hc(const StblHcRide *r, int nm, float *const *y, const void *const *w, const void *const *s, const int *rows,
+                       const int *round_out, const float *x, int k, int n, cudaStream_t st) {
+    if (nm < 2 || nm > 3 || !ride_ok(r, n)) return 0;
+    const int per = n > 1 ? 16 : 8;  // rows per block, as in stbl_gemv_multi
+    GemvM g = {};
+    for (int i = 0; i < nm; i++) {
+        g.y[i] = y[i], g.w[i] = w[i], g.s[i] = (const uint8_t *)s[i];
+        g.rows[i] = rows[i], g.round_out[i] = round_out[i], g.b0[i + 1] = g.b0[i] + GRID(rows[i], per);
+    }
+    for (int i = nm + 1; i < 4; i++) g.b0[i] = g.b0[nm];
+    const int nb = g.b0[nm];
+    switch (n) {
+        case 1: launch(k_gemv_fp8_m_hc, 25 + nb, 256, 0, st, *r, g, x, k); break;
+#define FP8M(c) case c: launch(k_gemv_fp8_cv_m_hc<c>, 24 + c + nb, 256, 0, st, *r, g, x, k); break;
+        FP8M(2) FP8M(3) FP8M(4) FP8M(5) FP8M(6) FP8M(7) FP8M(8)
+#undef FP8M
+    }
+    return 1;
+}
+int stbl_hc_ride_alone(const StblHcRide *r, int n, cudaStream_t st) {
+    if (!ride_ok(r, n)) return 0;
+    switch (n) {
+        case 1: launch(k_gemv_fp8_hc, 25, 256, 0, st, *r, nullptr, nullptr, nullptr, nullptr, 0, 0, 0); break;
+#define HA(c) case c: launch(k_gemv_fp8_cv_hc<c>, 24 + c, 256, 0, st, *r, nullptr, nullptr, nullptr, nullptr, 0, 0, 0); break;
+        HA(2) HA(3) HA(4) HA(5) HA(6) HA(7) HA(8)
+#undef HA
+    }
+    return 1;
+}
+
+// ---- fused small kernels (STBL_FUSE); each returns 0 (nothing queued) when the shape is not covered ----
+int stbl_hc_pre_norm(float *out, float *q, float *t0, const float *x, const float *pre, const float *weight, int hc, int dim,
+                     float eps, int n, cudaStream_t st) {
+#define HPN(P) [&] { launch(k_hc_pre_norm<P, 4>, n, 256, 0, st, out, q, t0, x, pre, weight, hc, dim, eps); }
+    if (hc != 4) return 0;
+    return per_launch(dim, HPN(2), HPN(5), HPN(20));
+#undef HPN
+}
+// stbl_hc_mixes_n (norm_eps = eps) then stbl_hc_pre_norm(out, q, t0, x, pre_in, weight, ...) in one launch (k_hc_fused)
+int stbl_hc_fused(float *pre, float *post, float *comb, float *out, float *q, float *t0, const float *x, const float *fn,
+                  const float *scale, const float *base, const float *pre_in, const float *weight, int hc, int dim, int iters,
+                  float eps, float hc_eps, int n, cudaStream_t st) {
+    if (kernels_old() || hc != 4 || dim != 20 * 256 || n < 1 || n > 8 || (((uintptr_t)x | (uintptr_t)fn) & 15)) return 0;
+    switch (n) {
+#define HF(c) case c: launch(k_hc_fused<c, 20>, 24 + 2 * c, 256, 0, st, pre, post, comb, scale, base, iters, hc_eps, out, q, t0, pre_in, weight, eps, x, fn, dim); break;
+        HF(1) HF(2) HF(3) HF(4) HF(5) HF(6) HF(7) HF(8)
+#undef HF
+    }
+    return 1;
+}
+int stbl_norm_q(float *out, float *q, const float *x, const float *weight, int rows, int dim, float eps, const float *cs,
+                const int *pos0, int rope, cudaStream_t st) {
+#define NQ(P) [&] { launch(k_norm_q<P>, rows, 256, 0, st, out, q, x, weight, dim, eps, cs, pos0, rope); }
+    return per_launch(dim, NQ(2), NQ(5), NQ(20));
+#undef NQ
+}
+int stbl_rope_quant_n(float *x, size_t xstride, const float *cs, const int *pos0, int n, int heads, int width, int rope,
+                      int inverse, int fp4, cudaStream_t st) {
+    if (width % 32 || rope % 2 || rope > width) return 0;
+    launch(k_rope_quant, dim3(GRID(heads * width, 256), n), 256, 0, st, x, xstride, cs, pos0, heads, width, rope, inverse, fp4);
+    return 1;
+}
+int stbl_swiglu_q_batch(float *out, float *q, const float *g, const float *u, const float *weights, int count, float limit,
+                        int n, cudaStream_t st) {
+    if (n % 32) return 0;
+    Weights ws;
+    for (int j = 0; j < count; j++) ws.w[j] = weights[j];
+    launch(k_swiglu_q, dim3(GRID(n, 256), count), 256, 0, st, out, q, g, u, ws, limit, n);
+    return 1;
+}
+
+}  // extern "C"

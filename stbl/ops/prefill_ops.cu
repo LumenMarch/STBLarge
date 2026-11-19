@@ -1,5 +1,8 @@
 // split_engine.py: stbl/prefill_kernels.cuh lines 389-464, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/prefill_kernels.cuh (included by stbl/kernels.cu) includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // k_hc_dot_pos's sum of squares of position blockIdx.x (x [n_pos][n]) into part[p * 65 + mix].
 __global__ void __launch_bounds__(256) k_pf_hc_sq(float *part, const float *x, int n, int mix) {
@@ -76,3 +79,25 @@ __global__ void k_pf_moe_sum(float *out, const __nv_bfloat16 *eo, const float *s
     for (int r = 0; r < K; r++) v += __bfloat162float(eo[((size_t)j * K + r) * dim + d]);
     out[i] = bf16r(v + shared[i]);
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_pf_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
+                      const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part,
+                      cudaStream_t st) {
+    const int n = hc * dim, mix = (2 + hc) * hc;
+    stbl_pf_strided(part, fn, 0, nullptr, x, n, 65, mix, n, n_pos, 0, 0, st);
+    k_pf_hc_sq<<<n_pos, 256, 0, st>>>(part, x, n, mix);
+    k_pf_hc_mixes<<<n_pos, 96, 0, st>>>(pre, post, comb, part, scale, base, hc, dim, iters, norm_eps, hc_eps);
+}
+void stbl_pf_swiglu(float *out, const float *g, const float *u, const float *weights, float limit, int n, int rows,
+                    cudaStream_t st) {
+    k_pf_swiglu<<<dim3(GRID(n, 256), rows), 256, 0, st>>>(out, g, u, weights, limit, n);
+}
+void stbl_pf_moe_sum(float *out, const void *eo, const float *shared, int n, int K, int dim, cudaStream_t st) {
+    k_pf_moe_sum<<<GRID(n * dim, 256), 256, 0, st>>>(out, (const __nv_bfloat16 *)eo, shared, n, K, dim);
+}
+
+}  // extern "C"

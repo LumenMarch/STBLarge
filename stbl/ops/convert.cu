@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 921-956, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // out = bf16(in); counts the values that BF16 does not hold exactly.
 // The checkpoint's routed-expert FP4 (16 bytes of codes, value 2i in the low nibble of byte i, value 2i + 1 in the
@@ -36,3 +39,36 @@ __global__ void k_fp8_mismatch(const uint8_t *q, const uint8_t *scale, const __n
     const int r = (int)(i / k), c = (int)(i % k);
     if (e4m3_value(q[i]) * e8m0(scale[(size_t)(r / 32) * (k / 32) + c / 32]) != __bfloat162float(w[i])) atomicAdd(bad, 1u);
 }
+
+}  // namespace
+
+extern "C" {
+
+unsigned stbl_f32_to_bf16(void *out, const float *in, size_t n, cudaStream_t st) {
+    unsigned *bad, h = 0;
+    cudaMalloc(&bad, 4);
+    cudaMemsetAsync(bad, 0, 4, st);
+    launch(k_f32_to_bf16, (unsigned)((n + 255) / 256), 256, 0, st, (__nv_bfloat16 *)out, in, n, bad);
+    cudaMemcpyAsync(&h, bad, 4, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    cudaFree(bad);
+    return h;
+}
+unsigned stbl_fp8_mismatch(const void *q, const void *scale, const void *w, int rows, int k, cudaStream_t st) {
+    unsigned *bad, h = 0;
+    cudaMalloc(&bad, 4);
+    cudaMemsetAsync(bad, 0, 4, st);
+    launch(k_fp8_mismatch, (unsigned)(((size_t)rows * k + 255) / 256), 256, 0, st, (const uint8_t *)q, (const uint8_t *)scale,
+                                                                             (const __nv_bfloat16 *)w, rows, k, bad);
+    cudaMemcpyAsync(&h, bad, 4, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    cudaFree(bad);
+    return h;
+}
+int stbl_mxfp4_pack(void *dst, const void *w, const void *s, size_t blocks, cudaStream_t st) {
+    launch(k_mxfp4_pack, (unsigned)GRID(blocks * 17, 256), 256, 0, st, (uint8_t *)dst, (const uint8_t *)w, (const uint8_t *)s,
+                                                                 blocks);
+    return (int)cudaGetLastError();
+}
+
+}  // extern "C"

@@ -1,19 +1,9 @@
 // split_engine.py: stbl/kernels.cu lines 241-539, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/expert_cols.cuh"
 
-// Several positions at once: column c reads x + c * xs and writes y + c * rows; the weights are loaded
-// once for all n <= kCols columns, and every column gets exactly the arithmetic of the one-column kernel.
-constexpr int kCols = 8;
-
-// Matrix blockIdx.y with its n[] columns (positions routed to the same expert): the weights are staged
-// and decoded once, each column computed exactly as k_gemv_mxfp4 computes one.
-struct MxCols {
-    const uint8_t *w[kMxBatch];
-    const uint8_t *s[kMxBatch];  // the checkpoint layout (k_gemv_mxfp4_cv<G, R, true>): the scales; w holds the codes
-    int n[kMxBatch];
-    const float *x[kMxBatch][kCols];
-    float *y[kMxBatch][kCols];
-};
+namespace {
 
 // The block sums go through shared memory and lane c adds column c's in block order (the same additions
 // as the one-column kernel's shuffle loop, without every lane repeating them for every column). The
@@ -299,3 +289,127 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
         if (l < G * R * ncol && r < rows) b.y[e][rc % ncol][r] = bf16r(acc[a]);
     }
 }
+
+}  // namespace
+
+// STBL_MX_FMA (default 1; 0: off): k_gemv_mxfp4_cv<..., F = true> (the same outputs for inputs of at most 22 significant bits).
+static bool mx_fma() {
+    static const bool v = [] {
+        const char *e = getenv("STBL_MX_FMA");
+        return !(e && e[0]) || atoi(e) != 0;
+    }();
+    return v;
+}
+
+// STBL_MX_SSM (default 1; 0: off): k_gemv_mxfp4_cv<..., SM = true> where it applies (the same outputs).
+static bool mx_ssm() {
+    static const bool v = [] {
+        const char *e = getenv("STBL_MX_SSM");
+        return !(e && e[0]) || atoi(e) != 0;
+    }();
+    return v;
+}
+constexpr int kSsmMax = 16384;  // SM: the largest scale tile (8 G R x k / 32 bytes) taken
+
+// k_gemv_mxfp4_cv with G groups of R rows per warp (dynamic shared memory: the widest matrix's input chunks; SM: the
+// block's scales before them).
+template <int G, int R, bool S = false, bool A8 = false, bool F = false, bool SM = false>
+static void mx_cv_f(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
+    static bool attr = false;
+    const int extra = SM ? (8 * G * R * (k / 32) + 15) / 16 * 16 : 0;
+    if (!attr) {
+        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S, A8, F, SM>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             kCols * 32 / G * 36 * (int)sizeof(float) + (SM ? kSsmMax : 0));
+        attr = true;
+    }
+    launch(k_gemv_mxfp4_cv<G, R, S, A8, F, SM>, dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float) + extra, st, b,
+           rows, k);
+}
+template <int G, int R, bool S = false, bool A8 = false>
+static void mx_cv(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
+    if constexpr (S && !A8) {
+        const int tile = 8 * G * R * (k / 32);
+        bool ok = mx_ssm() && rows % (8 * G * R) == 0 && tile % 16 == 0 && tile <= kSsmMax;
+        for (int j = 0; ok && j < n; j++) ok = !((uintptr_t)b.s[j] & 15);
+        if (ok) {
+            if (mx_fma()) return mx_cv_f<G, R, S, A8, true, true>(b, n, rows, k, widest, st);
+            return mx_cv_f<G, R, S, A8, false, true>(b, n, rows, k, widest, st);
+        }
+    }
+    if (mx_fma()) return mx_cv_f<G, R, S, A8, true>(b, n, rows, k, widest, st);
+    mx_cv_f<G, R, S, A8, false>(b, n, rows, k, widest, st);
+}
+
+extern "C" {
+
+void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *const *x, float *const *y, int n,
+                          int rows, int k, cudaStream_t st) {
+    MxCols b;
+    for (int j = 0; j < n; j++) {
+        b.w[j] = (const uint8_t *)w[j], b.n[j] = ncol[j];
+        for (int c = 0; c < ncol[j]; c++) b.x[j][c] = x[j * kCols + c], b.y[j][c] = y[j * kCols + c];
+    }
+    int widest = 1, sum = 0;
+    for (int j = 0; j < n; j++) widest = std::max(widest, ncol[j]), sum += ncol[j];
+    bool cv = !kernels_old(2) && (size_t)rows * (k / 32) * 17 % 16 == 0;
+    for (int j = 0; j < n; j++) cv = cv && !((uintptr_t)w[j] & 15);
+    if (cv) {  // the fastest grouping by shape and columns per matrix (bench_kern.py)
+        if (k / 32 % 32 ? sum >= 4 * n : sum > 4 * n) return mx_cv<4, 1>(b, n, rows, k, widest, st);
+        if (k / 32 % 32 == 0 && sum <= 2 * n) return mx_cv<1, 2>(b, n, rows, k, widest, st);
+        return mx_cv<2, 1>(b, n, rows, k, widest, st);
+    }
+    const int smem = widest * 32 * 36 * (int)sizeof(float);
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(k_gemv_mxfp4_c, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 * 36 * (int)sizeof(float));
+        attr = true;
+    }
+    launch(k_gemv_mxfp4_c, dim3(GRID(rows, 8), n), 256, smem, st, b, rows, k);
+}
+void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, const int *ncol, const float *const *x,
+                                float *const *y, int n, int rows, int k, cudaStream_t st) {
+    MxCols b;
+    for (int j = 0; j < n; j++) {
+        b.w[j] = (const uint8_t *)w[j], b.s[j] = (const uint8_t *)s[j], b.n[j] = ncol[j];
+        for (int c = 0; c < ncol[j]; c++) b.x[j][c] = x[j * kCols + c], b.y[j][c] = y[j * kCols + c];
+    }
+    int widest = 1, sum = 0;
+    for (int j = 0; j < n; j++) widest = std::max(widest, ncol[j]), sum += ncol[j];
+    static const int force = [] {  // STBL_MX_G=41 / 21 / 12 (A/B): always that grouping (G, R); 2 (default): the mx3 table
+        const char *e = getenv("STBL_MX_G");  // below; 0: the table after it
+        return e && e[0] ? atoi(e) : 2;
+    }();
+    bool a16 = true;  // codes 16-byte aligned (else the 8-byte loads: experts in STBL_NURSERY slots)
+    for (int j = 0; j < n; j++) a16 = a16 && !((uintptr_t)w[j] & 15);
+    if (!a16) {
+        if (k / 32 % 32 == 0) {
+            if (sum <= 2 * n) return mx_cv<1, 2, true, true>(b, n, rows, k, widest, st);
+            return mx_cv<4, 1, true, true>(b, n, rows, k, widest, st);
+        }
+        if (sum > n) return mx_cv<4, 1, true, true>(b, n, rows, k, widest, st);
+        return mx_cv<2, 1, true, true>(b, n, rows, k, widest, st);
+    }
+    if (force == 41) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
+    if (force == 21) return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
+    if (force == 12) return mx_cv<1, 2, true>(b, n, rows, k, widest, st);
+    if (force == 2 && (n > 1 || k / 32 % 32)) {  // STBL_MX_G=2: bench_mxbw disp2 (mx3) for the expert launches (not the draft
+                                                 // head's one matrix); 2 groups of 2 rows from 6 columns per matrix
+        if (sum >= 6 * n) return mx_cv<2, 2, true>(b, n, rows, k, widest, st);
+        if (k / 32 % 32 == 0) {
+            if (sum > 2 * n || (n <= 2 && sum == 2 * n)) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
+            return mx_cv<1, 2, true>(b, n, rows, k, widest, st);
+        }
+        if (2 * sum <= 3 * n || (sum <= 2 * n && n <= 4)) return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
+        return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
+    }
+    // the fastest grouping by shape and columns per matrix (mx2 scan, bench_split_g.py): chunks of 32 blocks (gate / up)
+    // two rows per lane up to 2 columns per matrix, else 4 groups; otherwise (down) 4 groups once any matrix has 2 columns
+    if (k / 32 % 32 == 0) {
+        if (sum <= 2 * n) return mx_cv<1, 2, true>(b, n, rows, k, widest, st);
+        return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
+    }
+    if (sum > n) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
+    return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
+}
+
+}  // extern "C"

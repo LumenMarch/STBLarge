@@ -1,5 +1,9 @@
 // split_engine.py: stbl/prefill_kernels.cuh lines 465-918, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/prefill_kernels.cuh (included by stbl/kernels.cu) includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/topk.cuh"
+
+namespace {
 
 // k_compress_pool for group blockIdx.y: rows y * ratio .. of kv / score ([.][width]), out + y * width.
 __global__ void k_pf_compress_pool(float *out, const float *kv, const float *score, int ratio, int width) {
@@ -454,3 +458,83 @@ __global__ void __launch_bounds__(1024) k_pf_topk_merge(int *picks, int pstride,
     const int *c = cand + (size_t)blockIdx.x * nseg * kc;
     topk_radix(picks, m, k, [&](int i) { return fkey(s[c[i]]); }, [&](int i) { return offset + c[i]; });
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_pf_compress_pool(float *out, const float *kv, const float *score, int ratio, int width, int groups, cudaStream_t st) {
+    k_pf_compress_pool<<<dim3(GRID(width, 256), groups), 256, 0, st>>>(out, kv, score, ratio, width);
+}
+void stbl_pf_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps, int n,
+                         cudaStream_t st) {
+    k_pf_engram_gate<<<dim3(hc, n), 256, 0, st>>>(h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)));
+}
+void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
+                         int heads, int nq, cudaStream_t st) {
+    if (max_n <= 0) return;
+    k_pf_index_score<<<dim3(GRID(max_n, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads);
+}
+void stbl_pf_index_score_q(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
+                           int heads, int nq, cudaStream_t st) {
+    if (max_n <= 0) return;
+    k_pf_index_score_q<<<GRID(max_n, 128), 128, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads, nq);
+}
+// STBL_IDX_TOPK_MB (default 1; 0: off): with rows of more than kTopkMbMin scores possible (lds), the top-k of k_pf_index_topk
+// (and of stbl_pf_cand's blocks) runs as k_pf_topk_seg (each kTopkSeg-score segment's top k in its own block) and
+// k_pf_topk_merge (the top k of those); the same picks. stbl_pf_index_topk_mode sets it (tests, benchmarks).
+static int g_idx_topk_mb = [] {
+    const char *e = getenv("STBL_IDX_TOPK_MB");
+    return e && e[0] ? atoi(e) : 1;
+}();
+void stbl_pf_index_topk_mode(int v) { g_idx_topk_mb = v; }
+static void pf_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
+                    cudaStream_t st) {
+    if (g_idx_topk_mb && lds > (size_t)kTopkMbMin + 8) {
+        static int *cand = nullptr;  // the segments' picks [nq][nseg][min(k, kTopkSeg)], grown outside graph captures
+        static size_t cap = 0;
+        const int nseg = (int)((lds + kTopkSeg - 1) / kTopkSeg);
+        const size_t need = (size_t)std::max(nq, 64) * nseg * std::min(k, kTopkSeg);
+        cudaStreamCaptureStatus cs;
+        if (need > cap && cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
+            if (cand) cudaFree(cand);  // waits for the launches that read it
+            cand = nullptr, cap = 0;
+            if (cudaMalloc(&cand, need * sizeof(int)) == cudaSuccess) cap = need;
+            else cand = nullptr, (void)cudaGetLastError();
+        }
+        if (need <= cap) {
+            k_pf_topk_seg<<<dim3(nseg, nq), kTopkSegThreads, 0, st>>>(cand, nseg, s, lds, n, k);
+            k_pf_topk_merge<<<nq, 1024, 0, st>>>(picks, pstride, s, lds, n, k, offset, cand, nseg);
+            return;
+        }
+    }
+    k_pf_index_topk<<<nq, 1024, 0, st>>>(picks, pstride, s, lds, n, k, offset);
+}
+void stbl_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
+                        cudaStream_t st) {
+    pf_topk(picks, pstride, s, lds, n, nq, k, offset, st);
+}
+void stbl_pf_cand(uint8_t *keep, size_t ldk, float *bs, size_t ldb, int *nb, int *cpicks, const float *s, size_t lds,
+                  const int *n, int max_n, int nq, int block, int blocks, cudaStream_t st) {
+    const int max_nb = (max_n + block - 1) / block;
+    k_pf_block_max<<<dim3(GRID(max_nb, 256), nq), 256, 0, st>>>(bs, ldb, nb, s, lds, n, block);
+    pf_topk(cpicks, blocks, bs, ldb, nb, nq, blocks, 0, st);
+    cudaMemsetAsync(keep, 0, ldk * nq, st);
+    k_pf_cand_set<<<dim3(GRID(std::min(max_nb, blocks), 256), nq), 256, 0, st>>>(keep, ldk, cpicks, blocks, bs, ldb, nb, blocks);
+}
+void stbl_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t ldk, const int *n, int max_n, int nq, int block,
+                       cudaStream_t st) {
+    if (max_n > 0) k_pf_cand_mask<<<dim3(GRID(max_n, 256), nq), 256, 0, st>>>(s, lds, keep, ldk, n, block);
+}
+void stbl_pf_index_cand(int *picks, int pstride, float *score, size_t lds, const float *q, const float *k, const float *w,
+                        const int *n, const int *m, const uint8_t *keep, size_t ldk, int *blist, int *bcnt, int max_l, int nq,
+                        int block, int blocks, int heads, int topk, int offset, cudaStream_t st) {
+    k_pf_cand_list<<<nq, 1024, 0, st>>>(blist, bcnt, keep, ldk, n, m, block, blocks);
+    if (max_l > 0)
+        k_pf_index_score_list<<<dim3(GRID(max_l, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(
+            score, lds, q, k, w, n, m, blist, bcnt, block, blocks, heads);
+    k_pf_index_topk_list<<<nq, 1024, 0, st>>>(picks, pstride, score, lds, n, m, blist, bcnt, keep, ldk, block, blocks, topk,
+                                              offset);
+}
+
+}  // extern "C"

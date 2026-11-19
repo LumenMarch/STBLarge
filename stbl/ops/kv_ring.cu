@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 1914-1931, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // generic: deepseek
 __global__ void k_attn_idx(int *aidx, int nwin, const int *picks, int npick) {
@@ -19,3 +22,17 @@ __global__ void k_win_write(float *win, int w, const float *kvs, float *undo, co
     if (undo) undo[(size_t)blockIdx.y * d + i] = *dst;
     *dst = kvs[(size_t)blockIdx.y * d + i];
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int n, int d,
+                    cudaStream_t st) {
+    launch(k_win_write, dim3(GRID(d, 256), n), 256, 0, st, win, w, kvs, undo, pos_dev, pos0, d);
+}
+void stbl_attn_idx(int *aidx, int nwin, const int *picks, int npick, cudaStream_t st) {
+    launch(k_attn_idx, GRID(nwin + npick, 256), 256, 0, st, aidx, nwin, picks, npick);
+}
+
+}  // extern "C"

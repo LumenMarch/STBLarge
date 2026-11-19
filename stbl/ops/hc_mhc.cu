@@ -1,12 +1,9 @@
 // split_engine.py: stbl/kernels.cu lines 1034-1267, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/hc_mhc.cuh"
 
-// Hyper-connection mixes: mixes[m] = (hc_fn[m] . x) * rsqrt(mean(x^2) + eps) over the flattened
-// hc*dim stream, then the official hc_split_sinkhorn. One block of 256 threads.
-// The mix dot products, one block per row (its first warp: lane-strided sums, then the warp tree), and
-// as row `mix` the sum of squares (256 threads, warp sums added in order): the order of the validated
-// single-block kernel, spread over mix + 1 blocks. One result buffer: the engine runs one stream.
-__device__ float g_hc_part[8 * 65];  // [position][row]; blockIdx.y / blockIdx.x of the kernels below
+namespace {
 
 __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
     pdl_wait();
@@ -32,82 +29,6 @@ __global__ void k_hc_dot(const float *x, const float *fn, int n, int mix) {
         float t = 0.f;
         for (int w = 0; w < (int)blockDim.x / 32; w++) t += part[w];
         part_out[mix] = t;
-    }
-}
-
-// k_hc_dot's sums with fn read once for all positions and the loads spread over the whole block: block m < mix takes row m
-// of fn for the NP positions, the row and the positions' x passing through shared memory kHcChunk values at a time (every
-// thread keeping the next chunks in flight in registers) while warp p adds position p's products (each lane its values
-// i = lane + 32t, in order, as before); block mix + p is position p's sum of squares, as before. Needs n % 4 == 0 and
-// 16-byte aligned fn and x.
-constexpr int kHcChunk = 1024;
-
-// block b of k_hc_dot_pos (also block b of k_hc_fused); its shared memory comes from the kernel (HcSmem)
-template <int NP>
-struct HcSmem {
-    float4 sf[kHcChunk / 4], sx[NP][kHcChunk / 4];
-    float part[8];
-};
-template <int NP>
-__device__ __forceinline__ void hc_dot_block(HcSmem<NP> &sm, const float *x, const float *fn, int n, int mix, int b) {
-    constexpr int A = 12 / (1 + NP) > 2 ? 12 / (1 + NP) : 2;  // chunks in flight
-    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    if (b >= mix) {
-        const int p = b - mix;
-        auto &part = sm.part;
-        x += (size_t)p * n;
-        float s = 0.f;
-#pragma unroll 40
-        for (int i = threadIdx.x; i < n; i += blockDim.x) s = fmaf(x[i], x[i], s);
-        s = warp_sum(s);
-        if (lane == 0) part[warp] = s;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            float t = 0.f;
-            for (int w = 0; w < (int)blockDim.x / 32; w++) t += part[w];
-            g_hc_part[p * 65 + mix] = t;
-        }
-        return;
-    }
-    const int m = b;
-    auto &sf = sm.sf;
-    auto &sx = sm.sx;
-    const float4 *f4 = (const float4 *)(fn + (size_t)m * n), *x4 = (const float4 *)x;
-    const int n4 = n / 4;
-    float4 rf[A], rx[A][NP];
-    auto load = [&](int d, int c4) {
-        const int i = c4 + threadIdx.x;  // kHcChunk / 4 == blockDim.x: one float4 of each per thread
-        if (i < n4) {
-            rf[d] = f4[i];
-#pragma unroll
-            for (int p = 0; p < NP; p++) rx[d][p] = x4[(size_t)p * n4 + i];
-        }
-    };
-#pragma unroll
-    for (int d = 0; d < A; d++) load(d, d * kHcChunk / 4);
-    float a = 0.f;
-    for (int c0 = 0; c0 < n; c0 += A * kHcChunk) {
-#pragma unroll
-        for (int d = 0; d < A; d++) {
-            const int cc = c0 + d * kHcChunk;
-            if (cc >= n) break;
-            __syncthreads();
-            sf[threadIdx.x] = rf[d];
-#pragma unroll
-            for (int p = 0; p < NP; p++) sx[p][threadIdx.x] = rx[d][p];
-            __syncthreads();
-            load(d, (cc + A * kHcChunk) / 4);
-            if (warp < NP) {
-                const float *pf = (const float *)sf, *px = (const float *)sx[warp];
-                const int cnt = min(kHcChunk, n - cc);
-#pragma unroll 16
-                for (int i = lane; i < cnt; i += 32) a = fmaf(pf[i], px[i], a);
-            }
-        }
-    }
-    if (warp < NP) {
-        a = warp_sum(a);
-        if (lane == 0) g_hc_part[warp * 65 + m] = a;
     }
 }
 
@@ -166,40 +87,6 @@ __global__ void k_lens_pre(float *pre, const float *scale, const float *base, in
     pre[p * hc + k] = 1.f / (1.f + expf(-(a * sq * scale[0] + base[k]))) + hc_eps;
 }
 
-// k_hc_mixes's arithmetic for one position by one warp from mixes (its dot products and sum of squares): lane j * hc + k
-// holds comb[j][k] and gathers its row or column by shuffles, adding in index order like the serial loops of the
-// reference. HC: hc known at compile time (0: hc_rt), so the shuffles of a sum go out together.
-template <int HC>
-__device__ __forceinline__ void hc_sinkhorn_warp(float *pre, float *post, float *comb, const float *mixes, const float *scale,
-                                                 const float *base, int hc_rt, int dim, int iters, float norm_eps, float hc_eps) {
-    const int hc = HC ? HC : hc_rt, n = hc * dim, mix = (2 + hc) * hc;
-    const int lane = threadIdx.x & 31, j = lane / hc, k = lane % hc;
-    const float sq = rsqrtf(mixes[mix] / n + norm_eps);
-    if (lane < hc) {
-        pre[lane] = 1.f / (1.f + expf(-__fadd_rn(__fmul_rn(mixes[lane] * sq, scale[0]), base[lane]))) + hc_eps;
-        post[lane] = 2.f / (1.f + expf(-__fadd_rn(__fmul_rn(mixes[lane + hc] * sq, scale[1]), base[lane + hc])));
-    }
-    const bool on = lane < hc * hc;
-    float c = on ? __fadd_rn(__fmul_rn(mixes[2 * hc + lane] * sq, scale[2]), base[2 * hc + lane]) : 0.f;
-    float mx = -INFINITY;
-    for (int q = 0; q < hc; q++) mx = fmaxf(mx, __shfl_sync(0xffffffffu, c, j * hc + q));
-    c = expf(c - mx);
-    float sum = 0.f;
-    for (int q = 0; q < hc; q++) sum += __shfl_sync(0xffffffffu, c, j * hc + q);
-    c = c / sum + hc_eps;
-    for (int it = 0; it < iters; it++) {
-        if (it > 0) {
-            sum = 0.f;
-            for (int q = 0; q < hc; q++) sum += __shfl_sync(0xffffffffu, c, j * hc + q);
-            c /= sum + hc_eps;
-        }
-        sum = 0.f;
-        for (int q = 0; q < hc; q++) sum += __shfl_sync(0xffffffffu, c, q * hc + k);
-        c /= sum + hc_eps;
-    }
-    if (on) comb[lane] = c;
-}
-
 __global__ void k_hc_mixes(float *pre, float *post, float *comb, const float *scale, const float *base, int hc,
                            int dim, int iters, float norm_eps, float hc_eps) {
     pdl_wait();
@@ -238,3 +125,50 @@ __global__ void k_hc_post(float *out, const float *x, const float *res, const fl
     for (int a = 0; a < hc; a++) s = __fadd_rn(s, __fmul_rn(comb[a * hc + j], res[(size_t)a * dim + d]));
     out[i] = bf16r(__fadd_rn(__fmul_rn(post[j], x[d]), s));
 }
+
+}  // namespace
+
+extern "C" {
+
+// n_pos <= 8 positions, each [hc][dim] in x, [hc] / [hc][hc] in pre, post, comb (bit for bit as one at a time).
+void stbl_hc_mixes_n(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
+                     const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, cudaStream_t st) {
+    const int n = hc * dim, mix = (2 + hc) * hc;  // mix <= 64
+    if (!kernels_old() && n % 4 == 0 && !(((uintptr_t)x | (uintptr_t)fn) & 15))
+        switch (n_pos) {
+#define HCP(c) case c: launch(k_hc_dot_pos<c>, mix + c, 256, 0, st, x, fn, n, mix); break;
+            HCP(1) HCP(2) HCP(3) HCP(4) HCP(5) HCP(6) HCP(7) HCP(8)
+#undef HCP
+        }
+    else
+        launch(k_hc_dot, dim3(mix + 1, n_pos), 256, 0, st, x, fn, n, mix);
+    launch(k_hc_mixes, n_pos, 96, 0, st, pre, post, comb, scale, base, hc, dim, iters, norm_eps, hc_eps);
+}
+int stbl_lens_pre(float *pre, const float *x, const float *fn, const float *scale, const float *base, int hc, int dim,
+                  float norm_eps, float hc_eps, int n_pos, cudaStream_t st) {
+    const int n = hc * dim;
+    if (hc > 4 || n_pos < 1 || n_pos > 8 || n % kLensCh) return 0;
+    launch(k_lens_dot, dim3(kLensCh, hc + 1), 256, 0, st, x, fn, n, hc, n_pos);
+    launch(k_lens_pre, 1, 32, 0, st, pre, scale, base, n, hc, n_pos, norm_eps, hc_eps);
+    return 1;
+}
+void stbl_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
+                   const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, cudaStream_t st) {
+    stbl_hc_mixes_n(pre, post, comb, x, fn, scale, base, hc, dim, iters, norm_eps, hc_eps, 1, st);
+}
+void stbl_hc_pre_n(float *out, const float *x, const float *pre, int hc, int dim, int n_pos, cudaStream_t st) {
+    launch(k_hc_pre, dim3(GRID(dim, 256), n_pos), 256, 0, st, out, x, pre, hc, dim);
+}
+void stbl_hc_pre(float *out, const float *x, const float *pre, int hc, int dim, cudaStream_t st) {
+    stbl_hc_pre_n(out, x, pre, hc, dim, 1, st);
+}
+void stbl_hc_post_n(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
+                    int dim, int n_pos, cudaStream_t st) {
+    launch(k_hc_post, dim3(GRID(hc * dim, 256), n_pos), 256, 0, st, out, x, res, post, comb, hc, dim);
+}
+void stbl_hc_post(float *out, const float *x, const float *res, const float *post, const float *comb, int hc,
+                  int dim, cudaStream_t st) {
+    stbl_hc_post_n(out, x, res, post, comb, hc, dim, 1, st);
+}
+
+}  // extern "C"

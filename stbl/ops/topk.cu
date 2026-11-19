@@ -1,11 +1,9 @@
 // split_engine.py: stbl/kernels.cu lines 1859-1913, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/topk.cuh"
 
-// Unsigned key in the order of the float (-0 and +0 equal).
-__device__ inline unsigned fkey(float f) {
-    const unsigned u = f == 0.f ? 0u : __float_as_uint(f);
-    return u & 0x80000000u ? ~u : u | 0x80000000u;
-}
+namespace {
 
 // picks[0..min(n, k)) = offset + the indices of the k largest s (the lowest index first among equal scores), in
 // ascending order. One block of 1024 threads: a 4-pass radix select finds the k-th largest key, then one ordered
@@ -55,3 +53,13 @@ __global__ void k_index_topk(int *picks, const float *s, int n, int k, int offse
         __syncthreads();
     }
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_index_topk(int *picks, const float *s, int n, int k, int offset, cudaStream_t st) {
+    launch(k_index_topk, 1, 1024, 0, st, picks, s, n, k, offset);
+}
+
+}  // extern "C"

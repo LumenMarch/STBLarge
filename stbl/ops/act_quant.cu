@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 67-108, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // ---- quantization -------------------------------------------------------------------------------
 
@@ -42,3 +45,20 @@ __global__ void k_round_bf16(float *x, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = bf16r(x[i]);
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_act_quant_fp8(float *x, int n, cudaStream_t st) {
+    launch(k_act_quant_fp8, GRID(n / 32, 8), 256, 0, st, x, x, n / 32);
+}
+void stbl_act_quant_fp8_to(float *dst, const float *src, int n, cudaStream_t st) {
+    launch(k_act_quant_fp8, GRID(n / 32, 8), 256, 0, st, dst, src, n / 32);
+}
+void stbl_act_quant_fp4(float *x, int n, int block, int e4m3_scale, cudaStream_t st) {
+    launch(k_act_quant_fp4, GRID(n, 256), 256, 0, st, x, n, block, e4m3_scale);
+}
+void stbl_round_bf16(float *x, int n, cudaStream_t st) { launch(k_round_bf16, GRID(n, 256), 256, 0, st, x, n); }
+
+}  // extern "C"

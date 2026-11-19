@@ -1,5 +1,9 @@
 // split_engine.py: stbl/prefill_kernels.cuh lines 1-388, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/prefill_kernels.cuh (included by stbl/kernels.cu) includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
+
 // ---- layer-wise prefill: many positions per launch, each output bit for bit the decode kernels' ----------------------
 // The matrix products below are GEMMs on the CUDA cores whose every output repeats the additions of the GEMV that decode
 // uses for it (tensor-core MMAs add in an order the hardware fixes, which no GEMV here reproduces).
@@ -388,3 +392,86 @@ __global__ void __launch_bounds__(256) k_pf_strided(float *y, const W *w, const 
             if (lane == (r * NC + c) % 32 && r0 + r < rows && c0 + c < n) y[(size_t)(c0 + c) * ldy + r0 + r] = round_out ? bf16r(a) : a;
         }
 }
+
+}  // namespace
+
+extern "C" {
+
+// STBL_PF_TREE2 (default 1; 0: k_pf_tree): the tree GEMMs of FP8 and checkpoint-layout MXFP4 weights run as k_pf_tree2
+// (pfg6: tau-bench first turn 3823 positions 24.7 -> 22.3 s, the same logits); stbl_pf_tree_mode sets it (benchmarks).
+static int g_pf_tree2 = [] {
+    const char *e = getenv("STBL_PF_TREE2");
+    return e && e[0] ? atoi(e) : 1;
+}();
+void stbl_pf_tree_mode(int tree2) { g_pf_tree2 = tree2; }
+
+void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
+                  int round_out, int out_bf16, cudaStream_t st) {
+    const PfMat *m = (const PfMat *)mats;
+    static const int ku = [] {  // STBL_PF_KU=0: one block per iteration (smaller code; slower in pf8, MXFP4 most)
+        const char *e = getenv("STBL_PF_KU");
+        return e && e[0] ? atoi(e) : 1;
+    }();
+    static const int occ = [] {  // STBL_PF_OCC=2: TR = 1 with registers for two blocks per SM (A/B)
+        const char *e = getenv("STBL_PF_OCC");
+        return e && e[0] ? atoi(e) : 1;
+    }();
+    const dim3 g(GRID(max_cols, kPfBC), GRID(rows, 64 * tr), nmats);
+#define PFT(F, T, U) k_pf_tree<F, T, U><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
+    if (g_pf_tree2 && fmt != 1 && occ != 2 && ku) {  // STBL_PF_TREE2: weights staged through shared memory
+        static bool attr = false;
+        if (!attr) {
+#define PFA(F, T) cudaFuncSetAttribute(k_pf_tree2<F, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(F, T))
+            PFA(0, 1), PFA(0, 2), PFA(2, 1), PFA(2, 2);
+#undef PFA
+            attr = true;
+        }
+#define PFT2(F, T) k_pf_tree2<F, T><<<g, 256, pf_tree2_smem(F, T), st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
+        if (fmt == 0) tr == 1 ? PFT2(0, 1) : PFT2(0, 2);
+        else tr == 1 ? PFT2(2, 1) : PFT2(2, 2);
+#undef PFT2
+    } else if (occ == 2) {
+        const dim3 g1(GRID(max_cols, kPfBC), GRID(rows, 64), nmats);
+        if (fmt == 0) k_pf_tree<0, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+        else if (fmt == 1) k_pf_tree<1, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+        else k_pf_tree<2, 1, false, 2><<<g1, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16);
+    } else if (ku) {
+        if (fmt == 0) tr == 1 ? PFT(0, 1, true) : PFT(0, 2, true);
+        else if (fmt == 1) tr == 1 ? PFT(1, 1, true) : PFT(1, 2, true);
+        else tr == 1 ? PFT(2, 1, true) : PFT(2, 2, true);
+    } else {
+        if (fmt == 0) tr == 1 ? PFT(0, 1, false) : PFT(0, 2, false);
+        else if (fmt == 1) tr == 1 ? PFT(1, 1, false) : PFT(1, 2, false);
+        else tr == 1 ? PFT(2, 1, false) : PFT(2, 2, false);
+    }
+#undef PFT
+}
+int stbl_pf_mat_bytes(void) { return (int)sizeof(PfMat); }
+void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,
+                     int n, int round_out, int group_rows, cudaStream_t st) {
+    static const int snc = [] {  // STBL_PF_SNC: columns per warp of the lane-strided GEMM (8 or 16; default 8 for FP8, 16 else)
+        const char *e = getenv("STBL_PF_SNC");
+        return e && e[0] ? atoi(e) : 0;
+    }();
+    const int nc = snc == 8 || snc == 16 ? snc : wtype == 2 ? 8 : 16;
+    static bool carve = false;  // STBL_PF_TREE2: its large shared memory need not leave these L1-bound kernels a small L1
+    if (g_pf_tree2 && !carve) {
+#define PFC(W, NC) cudaFuncSetAttribute(k_pf_strided<W, NC>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxL1)
+        PFC(float, 8), PFC(__nv_bfloat16, 8), PFC(uint8_t, 8), PFC(float, 16), PFC(__nv_bfloat16, 16), PFC(uint8_t, 16);
+#undef PFC
+        carve = true;
+    }
+#define PFS(W, NC) k_pf_strided<W, NC><<<dim3(GRID(n, NC), GRID(rows, 64)), 256, 0, st>>>(y, (const W *)w, (const uint8_t *)scale, x, ldx, ldy, rows, k, n, round_out, group_rows)
+    if (nc == 8) {
+        if (wtype == 0) PFS(float, 8);
+        else if (wtype == 1) PFS(__nv_bfloat16, 8);
+        else PFS(uint8_t, 8);
+    } else {
+        if (wtype == 0) PFS(float, 16);
+        else if (wtype == 1) PFS(__nv_bfloat16, 16);
+        else PFS(uint8_t, 16);
+    }
+#undef PFS
+}
+
+}  // extern "C"

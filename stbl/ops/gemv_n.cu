@@ -1,92 +1,13 @@
 // split_engine.py: stbl/kernels.cu lines 540-920, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/gemv_n.cuh"
+#include "ops/gemv_fp8_block.cuh"
+#include "ops/gemv_bf16.cuh"
+#include "ops/expert_cols.cuh"
 
-// k_gemv_fp8_n in the grouping of k_gemv_mxfp4_cv<2, 1>: the warp's two half-warps take rows rb and rb + 1, lane i of a
-// half block i of each 16-block chunk (its 32 bytes by two 16-byte loads), weights and inputs loaded a chunk ahead into
-// registers. Both rows read the same staged inputs, and the block's 8 warps share each chunk over 16 rows; the block
-// sums go through shared memory and lane h NC + c adds those of row rb + h, column c in block order. Products, trees and
-// additions are those of k_gemv_fp8_n. Its shared memory comes from the kernel (CvSmem; STBL_HC_RIDE shares it).
-template <int NC>
-struct CvSmem {
-    float ps[8][NC][33];
-    __align__(16) float xs[NC * 16 * 36];
-};
-template <int NC>
-__device__ __forceinline__ void gemv_fp8_cv(CvSmem<NC> &sm, float *y, const uint8_t *w, const uint8_t *scale, const float *x,
-                                            int rows, int k, int round_out, int bx) {
-    constexpr int NB = 16, XQ = (NC * NB * 8 + 255) / 256;
-    auto &ps = sm.ps;
-    auto &xs = sm.xs;
-    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, h = lane / NB, li = lane % NB;
-    const int rb = (bx * 8 + warp) * 2, nblk = k / 32, rr = min(rb + h, rows - 1);
-    const uint8_t *wr = w + (size_t)rr * k + 32 * li, *sr = scale + (size_t)(rr / 32) * nblk + li;
-    uint4 nx[2] = {};
-    uint8_t ns = 0;
-    auto load = [&](int kb0) {
-        if (li < nblk - kb0) {
-            const uint4 *q = (const uint4 *)(wr + (size_t)kb0 * 32);
-            nx[0] = __ldcs(q), nx[1] = __ldcs(q + 1), ns = sr[kb0];
-        }
-    };
-    float4 xn[XQ];
-    auto xload = [&](int kb0) {
-        const int nb = min(NB, nblk - kb0);
-#pragma unroll
-        for (int t = 0; t < XQ; t++) {
-            const int i = threadIdx.x + 256 * t, c = i / (nb * 8), j = i % (nb * 8);
-            if (i < NC * nb * 8) xn[t] = *(const float4 *)(x + (size_t)c * k + (size_t)(kb0 + j / 8) * 32 + j % 8 * 4);
-        }
-    };
-    float acc = 0.f;  // lane h NC + c < 2 NC: row rb + h, column c
-    load(0);  // weights only: before the previous kernel completes (STBL_PDL)
-    pdl_wait();
-    xload(0);
-    for (int kb0 = 0; kb0 < nblk; kb0 += NB) {
-        const int nb = min(NB, nblk - kb0);
-        const uint32_t wv[8] = {nx[0].x, nx[0].y, nx[0].z, nx[0].w, nx[1].x, nx[1].y, nx[1].z, nx[1].w};
-        const float s = e8m0(ns);
-        if (kb0 + NB < nblk) load(kb0 + NB);
-        __syncthreads();
-#pragma unroll
-        for (int t = 0; t < XQ; t++) {
-            const int i = threadIdx.x + 256 * t, c = i / (nb * 8), j = i % (nb * 8);
-            if (i < NC * nb * 8) *(float4 *)&xs[(c * NB + j / 8) * 36 + j % 8 * 4] = xn[t];
-        }
-        if (kb0 + NB < nblk) xload(kb0 + NB);
-        __syncthreads();
-        if (li < nb) {
-            float wf[32];
-#pragma unroll
-            for (int q = 0; q < 8; q++)
-#pragma unroll
-                for (int b = 0; b < 4; b++) wf[q * 4 + b] = e4m3_value((wv[q] >> (8 * b)) & 0xff);
-#pragma unroll
-            for (int c = 0; c < NC; c++) {
-                const float *xb = &xs[(c * NB + li) * 36];
-                float p[32];
-#pragma unroll
-                for (int q = 0; q < 8; q++) {
-                    const float4 xq = *(const float4 *)(xb + q * 4);
-                    p[q * 4] = __fmul_rn(xq.x, wf[q * 4]), p[q * 4 + 1] = __fmul_rn(xq.y, wf[q * 4 + 1]);
-                    p[q * 4 + 2] = __fmul_rn(xq.z, wf[q * 4 + 2]), p[q * 4 + 3] = __fmul_rn(xq.w, wf[q * 4 + 3]);
-                }
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1)
-#pragma unroll
-                    for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
-                ps[warp][c][lane] = p[0] * s;
-            }
-        }
-        __syncwarp();
-        if (lane < 2 * NC) {
-            const float *q = &ps[warp][lane % NC][lane / NC * NB];
-#pragma unroll 8
-            for (int bb = 0; bb < nb; bb++) acc = __fadd_rn(acc, q[bb]);
-        }
-    }
-    const int r = rb + lane / NC;
-    if (lane < 2 * NC && r < rows) y[(size_t)(lane % NC) * rows + r] = round_out ? bf16r(acc) : acc;
-}
+namespace {
+
 template <int NC>
 __global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv(float *y, const uint8_t *w, const uint8_t *scale, const float *x,
                                                         int rows, int k, int round_out) {
@@ -381,3 +302,106 @@ __global__ void __launch_bounds__(256, 2) k_gemv_wv_m(GemvM g, const float *x, s
     const GemvSel m = gm_pick(g);
     gemv_wv<NC, W>(m.y, (const W *)m.w, m.s, x, xs, m.rows, k, m.round_out, 0, m.bx);
 }
+__global__ void k_gemv_fp8_m(GemvM g, const float *x, int k) {
+    const GemvSel m = gm_pick(g);
+    gemv_fp8(m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
+}
+__global__ void k_gemv_bf16_m(GemvM g, const float *x, int k) {
+    const GemvSel m = gm_pick(g);
+    gemv_bf16(m.y, (const __nv_bfloat16 *)m.w, x, m.rows, k, m.round_out, 0, m.bx);
+}
+
+}  // namespace
+
+// k_gemv_wv for n columns (4 rows per warp; 64-thread blocks for small matrices, so that every SM gets rows).
+static bool wv_ok(const void *w, const void *s, const float *x, size_t xs, int rows, int k, int n) {
+    return !kernels_old() && !(((uintptr_t)w | (uintptr_t)s | (uintptr_t)x) & 15) && k % (32 * kWvT) == 0 && rows % 4 == 0 &&
+           xs % 4 == 0 && n >= 1 && n <= kCols;
+}
+template <typename W>
+static void gemv_wv(float *y, const W *w, const uint8_t *s, const float *x, size_t xs, int rows, int k, int round_out,
+                    int group_rows, int n, cudaStream_t st) {
+    const int threads = rows >= 4096 ? 256 : 64, smem = wv_smem<W>(threads);
+    switch (n) {
+#define WV(c) case c: launch(k_gemv_wv<c, W>, GRID(rows, threads / 8), threads, smem, st, y, w, s, x, xs, rows, k, round_out, group_rows); break;
+        WV(1) WV(2) WV(3) WV(4) WV(5) WV(6) WV(7) WV(8)
+#undef WV
+    }
+}
+
+extern "C" {
+
+void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x, int rows, int k, int round_out, int n,
+                     cudaStream_t st) {
+    if (n == 1) return stbl_gemv_fp8(y, w, scale, x, rows, k, round_out, st);
+    const uint8_t *wb = (const uint8_t *)w, *sb = (const uint8_t *)scale;
+    if (!kernels_old(2)) {
+        switch (n) {
+#define FP8C(c) case c: launch(k_gemv_fp8_cv<c>, GRID(rows, 16), 256, 0, st, y, wb, sb, x, rows, k, round_out); break;
+            FP8C(2) FP8C(3) FP8C(4) FP8C(5) FP8C(6) FP8C(7) FP8C(8)
+#undef FP8C
+        }
+        return;
+    }
+    switch (n) {
+#define FP8N(c) case c: launch(k_gemv_fp8_n<c>, GRID(rows, 8), 256, 0, st, y, wb, sb, x, rows, k, round_out); break;
+        FP8N(2) FP8N(3) FP8N(4) FP8N(5) FP8N(6) FP8N(7) FP8N(8)
+#undef FP8N
+    }
+}
+void stbl_gemv_bf16_n(float *y, const void *w, const float *x, size_t xs, int rows, int k, int round_out, int group_rows,
+                      int n, cudaStream_t st) {
+    if (n == 1) return stbl_gemv_bf16(y, w, x, rows, k, round_out, group_rows, st);
+    if (wv_ok(w, nullptr, x, xs, rows, k, n))
+        return gemv_wv(y, (const __nv_bfloat16 *)w, nullptr, x, xs, rows, k, round_out, group_rows, n, st);
+    launch(k_gemv_wide_n<__nv_bfloat16>, GRID(rows, 8), 256, 0, st, y, (const __nv_bfloat16 *)w, x, xs, rows, k, round_out, group_rows, n);
+}
+int stbl_gemv_multi(int fp8, int nm, float *const *y, const void *const *w, const void *const *s, const int *rows,
+                    const int *round_out, const float *x, size_t xs, int k, int n, cudaStream_t st) {
+    if (nm < 2 || nm > 3 || n < 1 || n > kCols) return 0;
+    const bool wv = !fp8 && n > 1;
+    const int threads = wv ? (rows[0] >= 4096 ? 256 : 64) : 256;
+    const int per = wv ? threads / 8 : fp8 && n > 1 ? 16 : 8;  // rows per block, as in the single-matrix launch
+    if (fp8 && n > 1 && kernels_old(2)) return 0;
+    GemvM g = {};
+    g.b0[0] = 0;
+    for (int i = 0; i < nm; i++) {
+        if (wv && (!wv_ok(w[i], nullptr, x, xs, rows[i], k, n) || (rows[i] >= 4096 ? 256 : 64) != threads)) return 0;
+        g.y[i] = y[i], g.w[i] = w[i], g.s[i] = fp8 ? (const uint8_t *)s[i] : nullptr;
+        g.rows[i] = rows[i], g.round_out[i] = round_out[i], g.b0[i + 1] = g.b0[i] + GRID(rows[i], per);
+    }
+    for (int i = nm + 1; i < 4; i++) g.b0[i] = g.b0[nm];
+    const int nb = g.b0[nm];
+    if (fp8 && n == 1) {
+        launch(k_gemv_fp8_m, nb, 256, 0, st, g, x, k);
+    } else if (fp8) {
+        switch (n) {
+#define FP8M(c) case c: launch(k_gemv_fp8_cv_m<c>, nb, 256, 0, st, g, x, k); break;
+            FP8M(2) FP8M(3) FP8M(4) FP8M(5) FP8M(6) FP8M(7) FP8M(8)
+#undef FP8M
+        }
+    } else if (n == 1) {
+        launch(k_gemv_bf16_m, nb, 256, 0, st, g, x, k);
+    } else {
+        const int smem = wv_smem<__nv_bfloat16>(threads);
+        switch (n) {
+#define WVM(c) case c: launch(k_gemv_wv_m<c, __nv_bfloat16>, nb, threads, smem, st, g, x, xs, k); break;
+            WVM(2) WVM(3) WVM(4) WVM(5) WVM(6) WVM(7) WVM(8)
+#undef WVM
+        }
+    }
+    return 1;
+}
+void stbl_gemv_f32_n(float *y, const float *w, const float *x, int rows, int k, int round_out, int n, cudaStream_t st) {
+    if (n == 1) return stbl_gemv_f32(y, w, x, rows, k, round_out, st);
+    launch(k_gemv_wide_n<float>, GRID(rows, 8), 256, 0, st, y, w, x, (size_t)k, rows, k, round_out, 0, n);
+}
+void stbl_gemv_fp8w_n(float *y, const void *w, const void *scale, const float *x, size_t xs, int rows, int k,
+                      int round_out, int group_rows, int n, cudaStream_t st) {
+    if (wv_ok(w, scale, x, xs, rows, k, n))
+        return gemv_wv(y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out, group_rows, n, st);
+    launch(k_gemv_fp8w_n, GRID(rows, 8), 256, 0, st, y, (const uint8_t *)w, (const uint8_t *)scale, x, xs, rows, k, round_out,
+                                                 group_rows, n);
+}
+
+}  // extern "C"

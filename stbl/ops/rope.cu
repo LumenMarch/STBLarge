@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 1015-1033, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // Rotary embedding on the last `rope` dims of each of `heads` rows of width `width`: adjacent pairs
 // are complex numbers multiplied by (cos, sin) (conjugated when inverse); result rounded to bf16.
@@ -19,3 +22,21 @@ __global__ void k_rope(float *x, const float *cos_sin, int heads, int width, int
     v[0] = bf16r(a * c - b * s);
     v[1] = bf16r(a * s + b * c);
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_rope(float *x, const float *cos_sin, int heads, int width, int rope, int inverse, cudaStream_t st) {
+    launch(k_rope, GRID(heads * rope / 2, 256), 256, 0, st, x, cos_sin, heads, width, rope, inverse, 0, nullptr);
+}
+void stbl_rope_n(float *x, size_t xstride, const float *cos_sin, int n, int heads, int width, int rope, int inverse,
+                 cudaStream_t st) {
+    launch(k_rope, dim3(GRID(heads * rope / 2, 256), n), 256, 0, st, x, cos_sin, heads, width, rope, inverse, xstride, nullptr);
+}
+void stbl_rope_n_at(float *x, size_t xstride, const float *table, const int *pos0, int n, int heads, int width, int rope,
+                    int inverse, cudaStream_t st) {
+    launch(k_rope, dim3(GRID(heads * rope / 2, 256), n), 256, 0, st, x, table, heads, width, rope, inverse, xstride, pos0);
+}
+
+}  // extern "C"

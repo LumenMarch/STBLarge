@@ -1,5 +1,9 @@
 // split_engine.py: stbl/kernels.cu lines 2302-2519, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, at file scope.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+#include "ops/argmax.cuh"
+#include "ops/gemv_mx6.cuh"
+#include "ops/head_screen.cuh"
 
 // ---- the drafts' output head screened by an MXFP4 copy of the FP8 copy (model.cu, STBL_DS_SCREEN) ----------------
 // The draft's score of row r is S_r = L_r + B_r: L_r the FP8 copy's computed value (k_gemv_fp8_n / _cv arithmetic on the
@@ -218,3 +222,36 @@ __global__ void k_ds_rows_6(float *val, const uint8_t *q6, int rows, const float
         if (lane == 0) val[i] = acc + bias[r];
     }
 }
+
+extern "C" {
+
+void stbl_quant_mx4(void *codes, void *s4, const void *q, const void *scale, int rows, int k, cudaStream_t st) {
+    if (!scale)
+        return launch(k_quant_mx4_6, (unsigned)GRID((size_t)rows * (k / 32), 8), 256, 0, st, (uint8_t *)codes, (uint8_t *)s4,
+                      (const uint8_t *)q, rows, k);
+    launch(k_quant_mx4, (unsigned)GRID((size_t)rows * (k / 32), 8), 256, 0, st, (uint8_t *)codes, (uint8_t *)s4, (const uint8_t *)q,
+                                                                         (const uint8_t *)scale, rows, k);
+}
+void stbl_ds_bound(float *cb, const void *q, const void *scale, const void *codes, const void *s4, int rows, int k,
+                   cudaStream_t st) {
+    if (!scale)
+        return launch(k_ds_bound_6, GRID(rows, 8), 256, 0, st, cb, (const uint8_t *)q, (const uint8_t *)codes, (const uint8_t *)s4,
+                      rows, k);
+    launch(k_ds_bound, GRID(rows, 8), 256, 0, st, cb, (const uint8_t *)q, (const uint8_t *)scale, (const uint8_t *)codes,
+                                              (const uint8_t *)s4, rows, k);
+}
+size_t stbl_ds_screen_scratch(int cap) { return (size_t)(2 * kScreenParts + 2 * cap) * 4 + 256; }
+void stbl_ds_screen(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *w,
+                    const void *scale, const float *x, const float *xnorm, float c, int rows, int k, int cap, void *scratch,
+                    cudaStream_t st) {
+    float *part = (float *)scratch, *val = part + 2 * kScreenParts;
+    int *cand = (int *)(val + cap);
+    cudaMemsetAsync(count, 0, sizeof(int), st);
+    launch(k_ds_lo, kScreenParts, 256, 0, st, part, a, bias, cb, xnorm, c, rows);
+    launch(k_ds_select, kScreenParts, 256, 0, st, cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, cap);
+    if (!scale) launch(k_ds_rows_6, 32, 256, 0, st, val, (const uint8_t *)w, rows, x, bias, k, cand, count, cap);
+    else launch(k_ds_rows, 32, 256, 0, st, val, (const uint8_t *)w, (const uint8_t *)scale, x, bias, k, cand, count, cap);
+    launch(k_ds_reduce, 1, 256, 0, st, out, vals, val, cand, count, cap);
+}
+
+}  // extern "C"

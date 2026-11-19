@@ -1,5 +1,8 @@
 // split_engine.py: stbl/kernels.cu lines 1582-1617, moved verbatim (S1 of the generic-engine migration).
-// split_engine.py: not a compile unit: stbl/kernels.cu includes it in the original order, inside the anonymous namespace.
+// A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
+#include "ops/common.cuh"
+
+namespace {
 
 // Router scores: s = sqrt(softplus(logit)) (softplus threshold 20 as torch).
 __global__ void k_sqrt_softplus(float *s, int n) {
@@ -36,3 +39,23 @@ __global__ void k_sqrt_softplus_to(float *h, const float *s, int n) {
     const float x = s[i];
     h[i] = sqrtf(x > 20.f ? x : log1pf(expf(x)));
 }
+
+}  // namespace
+
+extern "C" {
+
+void stbl_sqrt_softplus(float *s, int n, cudaStream_t st) { launch(k_sqrt_softplus, GRID(n, 256), 256, 0, st, s, n); }
+void stbl_rows_eq(int *eq, const float *a, const float *b, int rows, int dim, cudaStream_t st) {
+    if (rows > 0) k_rows_eq<<<rows, 256, 0, st>>>(eq, a, b, dim);
+}
+void stbl_rows_copy(float *dst, const float *src, const int *d, const int *s, int n, int dim, cudaStream_t st) {
+    if (n <= 0) return;
+    RowsMap mp;
+    for (int c = 0; c < n; c++) mp.d[c] = d[c], mp.s[c] = s[c];
+    k_rows_copy<<<dim3(4, n), 256, 0, st>>>(dst, src, mp, dim);
+}
+void stbl_sqrt_softplus_to(float *h, const float *s, int n, cudaStream_t st) {
+    launch(k_sqrt_softplus_to, GRID(n, 256), 256, 0, st, h, s, n);
+}
+
+}  // extern "C"

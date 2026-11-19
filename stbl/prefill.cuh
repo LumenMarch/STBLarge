@@ -2,7 +2,7 @@
 // eight positions per forward. Each layer reads its dense weights once for all positions and every routed expert the
 // positions route to once (the cached ones from the expert cache, the others streamed from SSD into a pool of cache
 // slots borrowed for the prefill, the next layer's likely ones read while this layer computes). Every value is computed
-// with the additions of the decode kernels (prefill_kernels.cuh), so the caches, the residual stream and the logits are
+// with the additions of the decode kernels (ops/prefill_*.cu), so the caches, the residual stream and the logits are
 // bit for bit those of feeding the same positions through stbl_step_n.
 // STBL_PREFILL_MAX (default 16384): positions per pass (longer prompts take several passes, each reading the experts
 // again). The work buffers (about 140 KB per position of the longest pass, device memory) live in a run of contiguous
