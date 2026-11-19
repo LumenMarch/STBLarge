@@ -86,7 +86,7 @@
 // STBL_PF_PROB=T / STBL_PF2_PROB=T2: the next layer's (layer after next's) prefetches read instead the uncached experts in some
 // position's top 16 whose hit rate reaches T (T2), most likely first, without caps; the hit rate is counted online over the
 // run by guess source, best rank over the positions and position count (1, 2, 3, 4+), with 1 / (1 + rank) until 32 samples.
-// STBL_PF_ADAPT (default 0: off): prefetch value accounting by bucket = guess source (0 the next layer's router / lens guess,
+// STBL_PF_ADAPT (default 2 with STBL_PA_CAL=24; 0: off): prefetch value accounting by bucket = guess source (0 the next layer's router / lens guess,
 // 1 the stall-time guess, 2 the router guess of the layer after next) x rank band (place in the guess list / positions: 0, 1,
 // 2, 3, 4-5, 6+) x positions (one, several). At its layer's routing each guess counts as routed on time (landed), late (being
 // read), taken (not started: read on demand, no cost, no gain) or unrouted, with its pieces started before the routing (useful
@@ -618,7 +618,7 @@ struct stbl_model {
     cudaEvent_t idle_ev = nullptr;
     uint64_t pf_staged = 0, pf_unused = 0, pf_idle_copied = 0;  // staged pieces, dropped unused, copied while the GPU waited
     uint64_t pf_promoted = 0;
-    int pf_adapt = 0;                // STBL_PF_ADAPT
+    int pf_adapt = 2;                // STBL_PF_ADAPT
     static constexpr int kPaB = 3 * 6 * 2;  // buckets: source x rank band x positions
     // per bucket, totals: issued, on time, late, taken, unrouted read, useful pieces, white pieces, white in flight at routing,
     // polluting misses, held back
@@ -631,8 +631,8 @@ struct stbl_model {
     // 3 [1 x z3], z3 = max(0, z - 3) (the drive serves about 3 pieces ahead of a demand read for free), and each guess's white
     // pieces in flight count by the routing's share above 3. +4: a useful guess's pieces still in flight at its routing count
     // half; +8: not at all (only landed pieces are useful); +16: gamma 0 (a white read costs only its bandwidth). All four fits
-    // run and print at close.
-    int pa_cal = 0;
+    // run and print at close. Default 24 (fit 0, +8, +16).
+    int pa_cal = 24;
     double pa_g[4][6][7] = {};       // the fits' decayed normal equations [features | y]
     double pa_fb[4][2] = {{0.15, 0.12}, {0.15, 0.12}, {0.15, 0.12}, {0.15, 0.12}};  // the fits' beta, gamma
     uint64_t pa_fly[kPaB] = {};      // per bucket: useful pieces still in flight at the routing
@@ -4983,7 +4983,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             while (*q && *q != ',') q++;
             if (*q == ',') q++;
         }
-        if (!m->pf_adapt) m->pf_adapt = 1;
+        if (const char *pa = getenv("STBL_PF_ADAPT"); !(pa && pa[0]) || !m->pf_adapt) m->pf_adapt = 1;
     }
     if (const char *v = getenv("STBL_PF_BW_MS"); v && v[0]) m->pa_bw = atof(v);
     if (const char *v = getenv("STBL_PF_PROB"); v && v[0]) m->pf_prob = (float)atof(v);
