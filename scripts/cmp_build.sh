@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
-# V0 of the generic-engine migration (S1, S10): build the engine from two trees and compare stbl/libstbl.so,
-# the host .text section byte for byte and every kernel's SASS, without a GPU.
+# V0 of the generic-engine migration (S1, S10): build the engine from two trees and compare stbl/libstbl.so without a
+# GPU: the host code instruction by instruction and every kernel's SASS.
 #
 #   scripts/cmp_build.sh build SRC DEST     export SRC into DEST/stbl and run make there (DEST must not exist)
-#   scripts/cmp_build.sh cmp DEST_A DEST_B  compare two builds: prints the report, exit 0 when the host .text and
-#                                           every kernel's SASS are the same, 1 when not
+#   scripts/cmp_build.sh cmp DEST_A DEST_B  compare two builds: prints the report, exit 0 when V0 passes, 1 when not
 #   scripts/cmp_build.sh SRC_A SRC_B OUT    both builds (OUT/A, OUT/B), then the comparison into OUT/report.txt
 #
 # SRC: a revision of this repository (git archive of its stbl/), or a directory holding a stbl/ tree (for example one
 # split with scripts/split_engine.py --line-directives). STBL_REPO: the repository (default: the one this script is in).
-# Where they differ, the report lists the host functions whose code differs (addresses taken out, so that a function
-# that only moved counts as the same) and the kernels whose SASS differs, raw and with the anonymous namespace's
-# per-compile-unit id taken out of the names.
+#
+# Two builds of the same source are not byte for byte the same: nvcc gives each compile unit's anonymous namespace a
+# random id (_GLOBAL__N__<8 hex>_8_model_cu_..., _INTERNAL_<8 hex>_...; in the kernel names, their registration strings
+# and the symbols), and
+# the linker's order of the .got slots moves with it. So V0 passes when
+#   - .text has the same size and every instruction is the same once each adrp-based address is replaced by what it
+#     points to (a .got slot by its dynamic relocation's target, any other address by symbol + offset; the random ids
+#     taken out of the names): the same code, calling and loading the same things;
+#   - the .got holds the same targets (in any order), and .rodata / .data.rel.ro / .data are the same bytes once the
+#     random ids are masked;
+#   - every kernel's SASS is the same, kernel names compared with the random id taken out.
+# The report says when the files, .text or SASS are identical outright, and otherwise what differs and where.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${STBL_REPO:-$(dirname "$HERE")}
@@ -39,25 +47,32 @@ build() {  # SRC DEST
 }
 
 dump() {  # DEST: the pieces the comparison reads
-    local d=$1 so=$1/stbl/libstbl.so
+    local d=$1 so=$1/stbl/libstbl.so s
     sha256sum "$so" | cut -d' ' -f1 > "$d/sha256"
     readelf -S -W "$so" > "$d/sections.txt"
-    objcopy -O binary --only-section=.text "$so" "$d/text.bin"
-    objdump -d --no-show-raw-insn -C "$so" --section=.text > "$d/text.asm"
+    readelf -r -W "$so" > "$d/relocs.txt"
+    nm -n --defined-only "$so" > "$d/nm.txt"
+    for s in .text .rodata .data.rel.ro .data; do
+        objcopy -O binary --only-section=$s "$so" "$d/sec$s.bin"
+    done
+    objdump -d --no-show-raw-insn "$so" --section=.text > "$d/text.asm"
     "$CUOBJDUMP" -sass "$so" > "$d/sass.txt" 2> "$d/sass.err"
 }
 
 cmp_builds() {  # DEST_A DEST_B
     local a=$1 b=$2
-    for d in "$a" "$b"; do [ -f "$d/text.bin" ] || dump "$d"; done
+    for d in "$a" "$b"; do [ -f "$d/sec.text.bin" ] && [ -f "$d/relocs.txt" ] || dump "$d"; done
     python3 - "$a" "$b" <<'EOF'
-import re, sys
+import bisect, collections, re, sys
 a, b = sys.argv[1:3]
 rd = lambda d, f: open(f"{d}/{f}", errors="replace").read()
+RID = re.compile(r"_(?:GLOBAL__N__|INTERNAL_)[0-9a-f]{8}_\d+_\w+?_[0-9a-f]{8}|tmpxft_[0-9a-f]+_[0-9a-f]+")
+RIDB = re.compile(RID.pattern.encode())
+unid = lambda s: RID.sub("<id>", s)
 out, bad = [], False
 out.append(f"A: {rd(a, 'source.txt').strip()} | B: {rd(b, 'source.txt').strip()}".replace("\n", ", "))
-same_so = rd(a, "sha256") == rd(b, "sha256")
-out.append(f"libstbl.so: {'identical file' if same_so else 'files differ'}")
+out.append(f"libstbl.so: {'identical file' if rd(a, 'sha256') == rd(b, 'sha256') else 'files differ'}")
+
 
 def sections(d):
     s = {}
@@ -66,39 +81,112 @@ def sections(d):
         if m:
             s[m.group(1)] = (int(m.group(2), 16), int(m.group(3), 16))
     return s
+
+
 sa, sb = sections(a), sections(b)
 diff_sec = [f"{n} {sa.get(n)} / {sb.get(n)}" for n in sorted(set(sa) | set(sb)) if sa.get(n) != sb.get(n)]
 out.append("sections (address, size): " + ("all the same" if not diff_sec else "differ: " + "; ".join(diff_sec)))
 
-ta, tb = open(f"{a}/text.bin", "rb").read(), open(f"{b}/text.bin", "rb").read()
-nd = sum(x != y for x, y in zip(ta, tb)) + abs(len(ta) - len(tb))
-out.append(f"host .text: {len(ta)} / {len(tb)} bytes, {'byte for byte the same' if ta == tb else f'{nd} bytes differ'}")
-if ta != tb:
-    bad = True
-    def funcs(d):  # function -> its instructions, addresses and address-derived operands taken out
-        f, cur = {}, None
-        for ln in rd(d, "text.asm").splitlines():
-            m = re.match(r"[0-9a-f]+ <(.+)>:$", ln)
-            if m:
-                cur = m.group(1); f[cur] = []; continue
-            if cur and "\t" in ln:
-                ins = ln.split("\t", 1)[1]
-                ins = re.sub(r"-?0x[0-9a-f]+\(%rip\)", "RIP", ins)
-                ins = re.sub(r"\b[0-9a-f]{4,}\b", "ADDR", ins)
-                ins = re.sub(r"<[^>]*>", "<SYM>", ins) if "rip" in ins else re.sub(r"\+0x[0-9a-f]+>", ">", ins)
-                f[cur].append(ins)
-        return f
-    fa, fb = funcs(a), funcs(b)
-    only = sorted(set(fa) ^ set(fb))
-    chg = sorted(n for n in set(fa) & set(fb) if fa[n] != fb[n])
-    out.append(f"  functions only on one side: {len(only)}" + "".join(f"\n    {n}" for n in only[:40]))
-    out.append(f"  functions whose code differs (addresses taken out): {len(chg)}" + "".join(f"\n    {n}" for n in chg[:60]))
+
+class Build:
+    def __init__(self, d, secs):
+        self.d = d
+        syms = sorted((int(f[0], 16), unid(f[2].strip())) for f in (ln.split(None, 2) for ln in open(f"{d}/nm.txt"))
+                      if len(f) == 3)
+        self.addrs, self.names = [x for x, _ in syms], [n for _, n in syms]
+        self.funcs = {x for x, n in syms}
+        g0, gn = secs.get(".got", (0, 0))
+        self.got = {}
+        for ln in open(f"{d}/relocs.txt"):
+            f = ln.split()
+            if len(f) >= 4 and f[2].startswith("R_") and g0 <= int(f[0], 16) < g0 + gn:
+                self.got[int(f[0], 16)] = ("rel " + self.sym(int(f[3], 16))) if f[2].endswith("_RELATIVE") \
+                    else f[2] + " " + unid(" ".join(f[4:]))
+        self.g = (g0, gn)
+
+    def sym(self, ea):
+        i = bisect.bisect_right(self.addrs, ea) - 1
+        return f"{self.names[i]}+{ea - self.addrs[i]:#x}" if i >= 0 else f"{ea:#x}"
+
+    def insns(self):
+        """[(address, instruction)] of .text, adrp-based addresses resolved (aarch64)."""
+        res, page = [], {}
+        nodest = ("st", "cmp", "cmn", "tst", "b", "cb", "tb", "ret", "br", "prfm", "fcmp", "ccmp", "dmb", "dsb", "isb", "nop")
+        for ln in open(f"{self.d}/text.asm"):
+            m = re.match(r"\s+([0-9a-f]+):\t(\S+)\s*(.*)$", ln.rstrip("\n"))
+            if not m:
+                continue
+            addr, op, args = int(m.group(1), 16), m.group(2), re.sub(r"\s*<[^>]*>$", "", re.sub(r"\s*//.*$", "", m.group(3))).strip()
+            if addr in self.funcs:
+                page = {}
+            if op in ("bl", "blr"):
+                page = {r: v for r, v in page.items() if int(r[1:]) > 18}
+            k = re.match(r"(x\d+), ([0-9a-f]+)$", args)
+            if op == "adrp" and k:
+                page[k.group(1)] = int(k.group(2), 16)
+                res.append((addr, f"adrp {k.group(1)}, <page>"))
+                continue
+            k = re.match(r"(\w+), \[(x\d+)(?:, #(\d+))?\]$", args) if op.startswith(("ldr", "str")) else \
+                re.match(r"(\w+), (x\d+), #0x([0-9a-f]+)$", args) if op == "add" else None
+            if k and k.group(2) in page:
+                ea = page[k.group(2)] + int(k.group(3) or "0", 16 if op == "add" else 10)
+                g0, gn = self.g
+                tgt = f"got[{self.got.get(ea, '?')}]" if g0 <= ea < g0 + gn else self.sym(ea)
+                res.append((addr, f"{op} {k.group(1)}, [{k.group(2)} -> {tgt}]"))
+            else:
+                res.append((addr, f"{op} {args}"))
+            if args and not op.startswith(nodest):
+                dst = args.split(",")[0].strip()
+                if dst[:1] in "xw" and dst[1:].isdigit():
+                    page.pop("x" + dst[1:], None)
+        return res
+
+
+ta, tb = open(f"{a}/sec.text.bin", "rb").read(), open(f"{b}/sec.text.bin", "rb").read()
+if ta == tb:
+    out.append(f"host .text: {len(ta)} bytes, byte for byte the same")
+else:
+    nd = sum(x != y for x, y in zip(ta, tb)) + abs(len(ta) - len(tb))
+    A, B = Build(a, sa), Build(b, sb)
+    ia, ib = A.insns(), B.insns()
+    if [p for p, _ in ia] != [p for p, _ in ib]:
+        bad = True
+        out.append(f"host .text: {len(ta)} / {len(tb)} bytes, {nd} differ; the instructions are not at the same addresses "
+                   "(code moved or changed): DIFFER")
+    else:
+        dif = [(p, i, j) for (p, i), (_, j) in zip(ia, ib) if i != j]
+        if dif:
+            bad = True
+            fn = collections.Counter(A.sym(p).rsplit("+", 1)[0] for p, _, _ in dif)
+            out.append(f"host .text: {len(ta)} bytes, {nd} differ; {len(dif)} instructions differ after resolving the "
+                       f"addresses, in {len(fn)} functions: DIFFER" + "".join(f"\n    {c} {n}" for n, c in fn.most_common(40))
+                       + "".join(f"\n    {p:x}: {i}  |  {j}" for p, i, j in dif[:20]))
+        else:
+            out.append(f"host .text: {len(ta)} bytes, {nd} bytes differ, all in address operands; with every adrp-based "
+                       f"address resolved, all {len(ia)} instructions are the same (layout only)")
+    ga, gb = collections.Counter(A.got.values()), collections.Counter(B.got.values())
+    moved = sum(1 for k in A.got if A.got[k] != B.got.get(k))
+    if ga != gb:
+        bad = True
+        out.append(f".got: the targets differ: {sorted((ga - gb).items())[:10]} / {sorted((gb - ga).items())[:10]}")
+    else:
+        out.append(f".got: the same {sum(ga.values())} targets, {moved} of them in other slots")
+for s in (".rodata", ".data.rel.ro", ".data"):
+    xa, xb = open(f"{a}/sec{s}.bin", "rb").read(), open(f"{b}/sec{s}.bin", "rb").read()
+    if xa == xb:
+        out.append(f"{s}: {len(xa)} bytes, the same")
+    elif RIDB.sub(lambda m: b"#" * len(m.group(0)), xa) == RIDB.sub(lambda m: b"#" * len(m.group(0)), xb):
+        out.append(f"{s}: {len(xa)} bytes, the same with the per-compile ids masked")
+    else:
+        bad = True
+        out.append(f"{s}: differs beyond the per-compile ids: DIFFER")
+
 
 def kernels(d, norm):
     k, cur = {}, None
     for ln in rd(d, "sass.txt").splitlines():
         if norm:
-            ln = re.sub(r"_GLOBAL__N__[0-9A-Za-z]+_\d+_\w+?_[0-9a-f]{8}", "_GLOBAL__N__", ln)
+            ln = unid(ln)
         m = re.match(r"\s*Function : (\S+)", ln)
         if m:
             cur = m.group(1); k[cur] = []; continue
@@ -106,17 +194,18 @@ def kernels(d, norm):
                                                                "host =", "compile_size", ".section", "...")):
             k[cur].append(ln.strip())
     return k
+
+
 if rd(a, "sass.err").strip() or rd(b, "sass.err").strip():
     out.append("cuobjdump: " + (rd(a, "sass.err") + rd(b, "sass.err")).strip()[:500])
-for norm in (False, True):
-    ka, kb = kernels(a, norm), kernels(b, norm)
-    only = sorted(set(ka) ^ set(kb))
-    chg = sorted(n for n in set(ka) & set(kb) if ka[n] != kb[n])
-    tag = "names with the anonymous-namespace id taken out" if norm else "raw names"
-    out.append(f"SASS ({tag}): {len(ka)} / {len(kb)} kernels, {len(only)} only on one side, {len(chg)} differ"
-               + "".join(f"\n    only: {n}" for n in only[:20]) + "".join(f"\n    differs: {n}" for n in chg[:40]))
-    if norm and (only or chg):
-        bad = True
+ka, kb = kernels(a, True), kernels(b, True)
+only = sorted(set(ka) ^ set(kb))
+chg = sorted(n for n in set(ka) & set(kb) if ka[n] != kb[n])
+raw_same = kernels(a, False) == kernels(b, False)
+out.append(f"SASS: {len(ka)} / {len(kb)} kernels, {len(only)} only on one side, {len(chg)} differ"
+           + (" (identical with raw names too)" if raw_same else " (names compared with the per-compile id taken out)")
+           + "".join(f"\n    only: {n}" for n in only[:20]) + "".join(f"\n    differs: {n}" for n in chg[:40]))
+bad |= bool(only or chg)
 out.append("V0 PASS" if not bad else "V0 DIFFER")
 print("\n".join(out))
 sys.exit(1 if bad else 0)
@@ -126,8 +215,8 @@ EOF
 case "${1:-}" in
     build) [ $# -eq 3 ] || exit 2; build "$2" "$3" ;;
     cmp) [ $# -eq 3 ] || exit 2; cmp_builds "$2" "$3" ;;
-    "" | -h | --help) sed -n '2,17p' "$0"; exit 2 ;;
-    *) [ $# -eq 3 ] || { sed -n '2,17p' "$0"; exit 2; }
+    "" | -h | --help) sed -n '2,24p' "$0"; exit 2 ;;
+    *) [ $# -eq 3 ] || { sed -n '2,24p' "$0"; exit 2; }
        build "$1" "$3/A" || exit 2
        build "$2" "$3/B" || exit 2
        cmp_builds "$3/A" "$3/B" | tee "$3/report.txt"
