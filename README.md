@@ -60,6 +60,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "Introduce yourself in one 
 - The model argument can be a Hugging Face repo name (downloaded automatically on first use) or a local directory; the official safetensors are read directly, with no format conversion.
 - `pip install -e .` installs only what running needs (tokenizers, numpy, huggingface_hub; no PyTorch). The engine reads `config.json` itself and the Engram hash layout from `stbl/meta/`, made in advance from the official tokenizer (for another checkpoint: `python stbl/ckpt_meta.py DIR --write`). Tests, benchmarks and the official reference implementation need the dev extra: `pip install -e ".[dev]"` (PyTorch and others).
 - Two modes with the same output: `--mode turbo` (STBLarge has the whole machine, fastest); `--mode agent` (leaves 15 GiB of memory for other services, the default for `serve`). The expert cache sizes itself from free memory.
+- The first load on a machine measures the SSD's read speed, the read latency and the GPU's read bandwidth once (well under a second) and keeps them in `calib.json` in the state directory (`~/.cache/stblarge`, or `--state-dir`); later loads read the file. Read-ahead depths follow from these numbers and the model's shape (`STBL_CALIB=redo` measures again, `STBL_DISK_GBPS` fixes the drive speed).
 
 ## Server
 
