@@ -46,8 +46,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         l.xop = &m->recipe->expert_op(il);
         // moe() has the branches for the other forms (core/expert_store.h); the stall-time wave (STBL_WAVE), the guesses'
         // approximate sums and the prefill's batch do not yet: two matrices and weights on the outputs are refused until they
-        // do, as are experts at another width than the model's (the routed sum is added to the shared FFN's output at one
-        // width: LatentMoE's up-projection has no hook yet)
+        // do. Experts at another width than the model's (LatentMoE) go through the recipe's expert_combine (moe_sum).
         const std::string at = "layer " + std::to_string(il) + ": ";
         if (l.xop->matrices != l.xs.matrices || (l.xop->matrices != 2 && l.xop->matrices != 3))
             throw std::runtime_error(at + "the experts' segment table and their arithmetic disagree on the matrices");
@@ -55,7 +54,6 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (l.xop->matrices == 2) throw std::runtime_error(at + "experts with gate and up in one matrix are not run by the core's loops yet");
         if (l.xop->at == WeightAt::kOnOutput)
             throw std::runtime_error(at + "routing weights on the experts' outputs are not run by the core's loops yet");
-        if (c.xw != c.dim) throw std::runtime_error(at + "experts at another width than the model's (LatentMoE) are not run by the core yet");
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) {  // before the cache is sized from free memory
@@ -104,6 +102,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
         if (m->L[0].kind == LayerKind::kDense)
             throw std::runtime_error("the layer-wise prefill does not run dense layers yet: STBL_PREFILL_LAYERWISE=0");
+        if (c.xw != c.dim)  // its sum (ExpertOp::pf_sum) adds the shared FFN at one width
+            throw std::runtime_error("the layer-wise prefill does not run experts at another width than the model's (LatentMoE) "
+                                     "yet: STBL_PREFILL_LAYERWISE=0");
         pf_alloc(m, p, p.cap, nullptr);  // counts only
         fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
                 p.bytes / (double)(1 << 30));
@@ -204,6 +205,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->moe_u = dalloc(NP * c.topk * c.inter); m->moe_mid = dalloc(NP * c.topk * c.inter);
     m->moe_out = dalloc(NP * c.dim);
     m->moe_eo = dalloc(NP * c.topk * c.xw);
+    if (c.xw != c.dim) m->moe_lat = dalloc(NP * c.xw);  // LatentMoE only
     if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
     m->router2 = m->router + NP * c.experts;
     m->router3 = m->router2 + NP * c.experts;

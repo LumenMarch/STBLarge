@@ -60,6 +60,12 @@ class Recipe {
     // (LatentMoE: its down-projection, queued on m->st; called before ExpertOp::in_quant).
     virtual int expert_width(const stbl_model *m) const { return 0; }  // 0: the model width
     virtual const float *expert_input(stbl_model *m, int il, const float *x, int n) { return x; }
+    // LatentMoE (expert_width() not the model width): the layer's routed experts' sum routed [n][xw] (ExpertOp::sum without the
+    // shared FFN) to the layer's FFN output out [n][dim]: its up-projection, the shared FFN's output shared [n][dim] added, and
+    // the recipe's norm of the result (Hy4-flash's combine_norm); queued on m->st (also on the guess's stream, as m->st).
+    virtual void expert_combine(stbl_model *m, int il, const float *routed, const float *shared, float *out, int n) {
+        throw std::runtime_error(std::string(name()) + ": experts at another width than the model's need expert_combine");
+    }
     // True when front (part 2) already left the routed experts' input of this forward's layer il in m->moe_xq, as
     // ExpertOp::in_quant would (DeepSeek: STBL_FUSE bit 2, the ffn norm's fused FP8 quantization); the core skips in_quant.
     virtual bool expert_input_ready(const stbl_model *m, int il) const { return false; }

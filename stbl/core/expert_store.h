@@ -84,7 +84,8 @@ struct ExpertOp {
     // matrices 2: cnt pairs' merged gate / up rows gu [cnt][2 inter] -> mid, as act
     void (*act2)(float *mid, const float *gu, const float *w, int cnt, float limit, int inter, bool q, cudaStream_t st);
     // out [n][dim] = shared [n][dim] + the pairs' outputs eo [n][K][dim] (DeepSeek: fp32, added in rank order); w: kOnOutput's
-    // routing weights [n][K] (host; else null); ids: with sum_ids the routed experts [n][K] in rank order (host; else null)
+    // routing weights [n][K] (host; else null); ids: with sum_ids the routed experts [n][K] in rank order (host; else null).
+    // LatentMoE (dim = Cfg::xw below the model width): shared is null, the recipe's expert_combine adds it (core moe_sum).
     void (*sum)(float *out, const float *eo, const float *shared, const float *w, const int *ids, int n, int K, int dim,
                 cudaStream_t st);
     // The layer-wise prefill's form (core/prefill_pass.cu), bit for bit the decode path's: a group of experts over many pairs

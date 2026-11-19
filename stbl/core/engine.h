@@ -22,6 +22,7 @@ struct stbl_model {
     // activations: [kMaxPos][...] per position
     float *t0;
     float *router, *moe_xq, *moe_g, *moe_u, *moe_mid, *moe_out, *moe_eo, *logits;
+    float *moe_lat = nullptr;  // LatentMoE (Cfg::xw != dim): the routed experts' sum at their width [kMaxPos][xw] (moe_sum)
     ExpertCache ec;
     // expert readers: one pinned stage and copy stream each; rfd: the shards' O_DIRECT descriptors when direct,
     // else f.fd (buffered)

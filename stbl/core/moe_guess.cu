@@ -62,7 +62,7 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
         for (int i = 0; i < K; i++)
             if (miss(order[j][i])) CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.xw, 0, (size_t)c.xw * 4, m->st));
     const std::vector<int> ids = sum_ids(m->L[il], order);
-    m->L[il].xop->sum(m->sp_sub0, m->moe_eo, m->moe_out, nullptr, ids.empty() ? nullptr : ids.data(), n, K, c.xw, m->st);
+    moe_sum(m, il, m->sp_sub0, nullptr, ids.empty() ? nullptr : ids.data(), n);
     m->recipe->guess_back(m, il, m->sp_sub0, n);
     spec_front(m, t, n);
 }
@@ -78,7 +78,7 @@ void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
             if (missing[std::find(routed_all.begin(), routed_all.end(), order[j][i]) - routed_all.begin()])
                 CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.xw, 0, (size_t)c.xw * 4, m->st));
     const std::vector<int> ids = sum_ids(m->L[il], order);
-    m->L[il].xop->sum(m->sp_sub0, m->moe_eo, m->moe_out, nullptr, ids.empty() ? nullptr : ids.data(), n, K, c.xw, m->st);
+    moe_sum(m, il, m->sp_sub0, nullptr, ids.empty() ? nullptr : ids.data(), n);
     m->recipe->guess_back(m, il, m->sp_sub0, n);
     CK(cudaEventRecord(m->sp_ready, m->st));
     cudaStream_t main = m->st;

@@ -222,6 +222,17 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
     m->wave_st[0]++, m->wave_st[1] += q, m->wave_st[7] += es.size();
 }
 
+// Layer il's FFN output out [n][dim]: its routed experts' outputs moe_eo [n][K][xw] summed with the shared FFN's moe_out
+// (ExpertOp::sum; w: kOnOutput's routing weights, ids: sum_ids' experts, both host [n][K] or null), or for LatentMoE summed at
+// their width into moe_lat and taken to out by the recipe's expert_combine (up-projection, shared FFN, norm).
+void moe_sum(stbl_model *m, int il, float *out, const float *w, const int *ids, int n) {
+    const Cfg &c = m->c;
+    const ExpertOp &xo = *m->L[il].xop;
+    if (c.xw == c.dim) return xo.sum(out, m->moe_eo, m->moe_out, w, ids, n, c.topk, c.xw, m->st);
+    xo.sum(m->moe_lat, m->moe_eo, nullptr, w, ids, n, c.topk, c.xw, m->st);
+    m->recipe->expert_combine(m, il, m->moe_lat, m->moe_out, out, n);
+}
+
 // generic: mixed
 void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
@@ -838,7 +849,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             if (onout) wk.push_back(route_weight(c.router, sc[(size_t)j * E + order[j][i]], sum[j]));
             if (xo.sum_ids) ids.push_back(order[j][i]);
         }
-    xo.sum(out, m->moe_eo, m->moe_out, onout ? wk.data() : nullptr, xo.sum_ids ? ids.data() : nullptr, n, K, XW, m->st);
+    moe_sum(m, il, out, onout ? wk.data() : nullptr, xo.sum_ids ? ids.data() : nullptr, n);
     if (spf) {  // the next layer's front half reuses the guess's scratch buffers
         if (!sp_done) {
             if (m->spec_late) {
