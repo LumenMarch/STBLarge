@@ -93,5 +93,7 @@ spec=(); [ -f "$new/stbl/core/router.h" ] && spec=(-DROUTER_SPEC="\"$new/stbl/co
     newonly draft_cfg "$out/meta.txt"
 # 6. (S9 on) the derived switches = the defaults before, the environment wins, calib.json
 [ -f "$new/stbl/core/knobs.cu" ] && newonly knobs "$out/meta.txt" "$out"
+# 7. (memguard) STBL_MEMGUARD's policy and the cache's bookkeeping through its shrinks and growths
+[ -f "$new/stbl/core/memguard.h" ] && newonly memguard
 
 exit $fail
