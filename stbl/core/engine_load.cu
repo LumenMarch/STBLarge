@@ -270,7 +270,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (!m->pf_adapt) m->pf_adapt = 1;
     }
     if (const char *v = getenv("STBL_PF_BW_MS"); v && v[0]) m->pa_bw = atof(v);
-    if (const char *v = getenv("STBL_PF_KEEP"); v && v[0]) m->pf_keep = atoi(v);
+    if (const char *v = getenv("STBL_PF_KEEPQ"); v && v[0]) m->pf_keep = atoi(v);
     if (const char *v = getenv("STBL_PF_NOTAKE"); v && v[0]) m->pf_notake = atoi(v);
     if (const char *v = getenv("STBL_PF_PIECE"); v && v[0])
         m->pf_piece = std::max<uint64_t>(64, std::min<uint64_t>(kPiece >> 10, (uint64_t)atoi(v))) << 10;

@@ -95,7 +95,7 @@
 // A/Bs. Counts and values per bucket at close; with STBL_TRACE, q (layer, bucket) follows each P.
 // The paper's ablation (default 0: off; each only changes when reads happen, never which bytes land where): STBL_PF_NOPRIO=1
 // (STBL_URING): demand pieces do not go first, pieces start in the order they were queued (the prefetch caps still apply);
-// STBL_PF_KEEP=1: at a layer's routing, its unrouted prefetches not yet started stay queued instead of being cancelled;
+// STBL_PF_KEEPQ=1: at a layer's routing, its unrouted prefetches not yet started stay queued instead of being cancelled;
 // STBL_PF_NOTAKE=1 (STBL_URING): a routed prefetch not yet started stays in the prefetch queue (not taken over by the demand
 // reads, not moved by STBL_PF_PROMOTE) and the layer waits for it.
 // STBL_COSTLOG=FILE: after each draft, every layer's router on the draft positions' streams (each layer's
@@ -167,8 +167,8 @@
 // STBL_READ_THREADS=N (default 4) reads the missing experts of a layer in 2 MiB pieces with N threads.
 // STBL_URING=1 (default; 0: the reader threads) does every expert read (demand and prefetch) on one
 // io_uring thread instead, with STBL_URING_DEPTH (default 16) pieces in flight, at most STBL_URING_PF
-// (default 8) of them prefetch pieces; demand pieces go first, and prefetch pieces are only
-// started while no demand piece is queued or in flight.
+// (default 8) of them prefetch pieces; a queued demand piece always starts before any prefetch piece, and while demand
+// pieces are in flight a prefetch piece starts only while fewer than STBL_PF_WITH_DEMAND (default 8) are busy (Read timing).
 // STBL_IO_SPIN=1 (default; 0: sleeps in io_uring_enter): while a demand piece is reading, that thread polls the completion
 // queue instead of sleeping (a CPU that sleeps through a demand read may sit in a deep idle state, whose wake-up delays
 // the completion); 2: while any piece is reading. STBL_IO_CPU=N pins that thread to CPU N.

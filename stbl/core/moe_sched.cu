@@ -448,7 +448,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 continue;
             }
             state = 0;
-            const bool keep = m->pf_keep && jb.layer == il;  // STBL_PF_KEEP: one not started stays queued
+            const bool keep = m->pf_keep && jb.layer == il;  // STBL_PF_KEEPQ: one not started stays queued
             if (drop(jb) && (keep ? (state = jb.state.load(), false) : jb.state.compare_exchange_strong(state, 3))) {
                 job_unmap(m, it->first, jb, true);
                 m->pf[3]++;
