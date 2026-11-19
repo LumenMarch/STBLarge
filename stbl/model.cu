@@ -1,6 +1,6 @@
 // STBLarge DeepSeek-V4.1 decode engine: the official inference/model.py forward, for one position or a
 // few consecutive positions at a time (bit for bit the same), on the official safetensors checkpoint directory (its
-// config.json, and the Engram layout from stbl/meta/: safetensors.cpp). Routed experts stay on SSD and are read into a
+// config.json, and the Engram layout from stbl/meta/: models/deepseek_v41/load.cu). Routed experts stay on SSD and are read into a
 // GPU LRU cache, each matrix in the checkpoint's layout (its FP4 codes, then its E8M0 scales; the expert kernels decode
 // that layout); Engram rows are read from the files on lookup;
 // the token embedding rows are read from the file when a token is embedded (STBL_EMBED_RESIDENT=1 keeps the table on
@@ -217,6 +217,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>

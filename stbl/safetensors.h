@@ -32,18 +32,27 @@ struct StDir {
     const uint8_t *data(const StTensor &t) const { return map[t.shard] + t.offset; }
 };
 
-// The numbers the engine needs from the checkpoint directory: its config.json (text_config, flattened as stbl/ckpt_meta.py
-// prints it) and the Engram hash layout from meta/<tokenizer.json's sha256, 16 hex digits>.engram next to this library
-// (made once by ckpt_meta.py --write; STBL_ENGRAM_META=FILE overrides), checked against the config. STBL_META_DUMP=FILE
+// The records the engine takes from the checkpoint directory, "key -> values as written": config.json's text_config (open:
+// numbers, strings, booleans as 1 / 0 and one-kind lists of them; an object's members as key.member), then the recipe's own
+// (Recipe::meta; DeepSeek-V4.1: compress_ratios cut to the main layers and the Engram hash layout from
+// stbl/meta/<tokenizer.json's sha256, 16 hex digits>.engram, models/deepseek_v41/load.cu). STBL_META_DUMP=FILE: dump()
 // writes every record (test hook).
 struct CkptMeta {
     std::map<std::string, std::vector<std::string>> kv;  // key -> its values as written
 
     bool open(const std::string &dir, std::string &err);
+    void dump() const;
     uint32_t u32(const std::string &key) const;
     float f32(const std::string &key) const;  // the value's double, rounded to float
     std::vector<uint64_t> uints(const std::string &key) const;
+    const std::vector<std::string> &strs(const std::string &key) const;  // the values as written (strings, word lists)
 };
+
+// For the recipes' own files: a file's bytes (throws when it cannot be read), SHA-256 as lowercase hex (as sha256sum prints
+// it), the directory of libstbl.so.
+std::vector<uint8_t> slurp(const std::string &path);
+std::string sha256_hex(const std::vector<uint8_t> &data);
+std::string lib_dir();
 
 // config.json's top-level model_type and architectures (either may be missing: empty), which pick the engine's model
 // recipe (core/registry.cu).

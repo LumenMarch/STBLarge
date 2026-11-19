@@ -45,6 +45,9 @@ class Recipe {
    public:
     virtual ~Recipe() = default;
     virtual const char *name() const = 0;  // the config.json model_type
+    // After config.json's records (CkptMeta::open), before the load: the recipe's own records from its files next to the
+    // checkpoint or the library (throws when one is missing or does not fit the config).
+    virtual void meta(CkptMeta &g, const std::string &dir) const {}
     // The load (core/engine_load.cu) calls load(m, g, step) at each step of LoadStep, in its order; g: config.json's records.
     virtual void load(stbl_model *m, const CkptMeta &g, LoadStep step) = 0;
     // Layer il's FFN (core/engine_types.h): kMoE (the core's routers, experts and shared FFN) or kDense (dense_ffn). The core

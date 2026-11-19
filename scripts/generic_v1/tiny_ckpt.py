@@ -3,12 +3,13 @@
     tiny_ckpt.py OUT_DIR
 
 Writes OUT_DIR/config.json, model.safetensors.index.json, one shard (all values zero) with every tensor the engine's load
-reads for the main layers (no draft head), and OUT_DIR/meta.txt: the records ckpt_meta.py would give (config.json's
-text_config plus the Engram layout), which load_order.cpp hands to CkptMeta in place of the Python call. The shapes are
+reads for the main layers (no draft head), a stand-in tokenizer.json and OUT_DIR/tiny.engram: the Engram layout file the
+engine reads and checks (STBL_ENGRAM_META; ckpt_meta.py --write's format, its primes laid out as EngramLayout does). The shapes are
 DeepSeek-V4.1's names and dtypes at small sizes; both trees load the same files, so only the order and the sizes of what
 they allocate are compared, not the model's.
 """
 
+import hashlib
 import json
 import os
 import struct
@@ -19,7 +20,24 @@ os.makedirs(out, exist_ok=True)
 V, D, I, L, E, K, HC = 512, 256, 128, 4, 16, 4, 4
 H, HD, ROPE, QR, OR, OG = 4, 128, 64, 64, 64, 2
 IH, ID = 4, 128
-ENG_LAYERS, NGRAM, ENG_HEADS, ENG_ROWS = [1, 2], 4, 8, 64
+ENG_LAYERS, NGRAM, ENG_HEADS, ENG_ROWS, ENG_VOCAB, ENG_CV = [1, 2], 4, 8, 64, 1000, 400
+
+
+def is_prime(x):
+    return x > 1 and all(x % d for d in range(2, int(x ** 0.5) + 1))
+
+
+PRIMES, seen = [], set()  # EngramLayout.from_args: per layer, n-gram size and head the smallest unused prime >= ENG_VOCAB
+for _ in ENG_LAYERS:
+    for _ in range(NGRAM - 1):
+        cur = ENG_VOCAB - 1
+        for _ in range(ENG_HEADS):
+            cur += 1
+            while not is_prime(cur) or cur in seen:
+                cur += 1
+            seen.add(cur)
+            PRIMES.append(cur)
+PER = (NGRAM - 1) * ENG_HEADS
 text = {
     "model_type": "deepseek_v41_text", "vocab_size": V, "hidden_size": D, "moe_intermediate_size": I, "num_hidden_layers": L,
     "num_attention_heads": H, "num_key_value_heads": 1, "head_dim": HD, "qk_rope_head_dim": ROPE, "q_lora_rank": QR,
@@ -30,7 +48,9 @@ text = {
     "sliding_window": 16, "compress_ratios": [0, 4, 1, 0], "compress_rope_theta": 160000, "kv_source_layer_ids": [1, 2],
     "index_source_layer_ids": [1, 2, 3], "index_n_heads": IH, "index_head_dim": ID, "index_topk": 32,
     "candidate_source_layer_id": 2, "candidate_topk_blocks": 64, "candidate_block_size": 8, "hc_mult": HC,
-    "hc_sinkhorn_iters": 20, "hc_eps": 1e-06, "engram_layer_ids": ENG_LAYERS,
+    "hc_sinkhorn_iters": 20, "hc_eps": 1e-06, "engram_layer_ids": ENG_LAYERS, "engram_compressed_vocab_size": ENG_CV,
+    "engram_pad_token_id": 2, "engram_max_ngram_size": NGRAM, "engram_vocab_size": ENG_VOCAB, "engram_n_heads": ENG_HEADS,
+    "engram_num_embeddings": [sum(PRIMES[i * PER:(i + 1) * PER]) for i in range(len(ENG_LAYERS))],
 }
 config = {"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "text_config": text}
 
@@ -109,18 +129,17 @@ with open(os.path.join(out, "model.safetensors.index.json"), "w") as f:
 with open(os.path.join(out, "config.json"), "w") as f:
     json.dump(config, f)
 
-# ckpt_meta.py's records: the numbers of text_config (rope_scaling.* flattened), then the Engram layout
-rec = dict(text)
-rec.update({f"rope_scaling.{k}": v for k, v in text["rope_scaling"].items()})
+# tokenizer.json (only its sha256 is used) and the Engram layout file
+tok = b'{"tiny": true}\n'
+with open(os.path.join(out, "tokenizer.json"), "wb") as f:
+    f.write(tok)
+rec = {"tokenizer.sha256": hashlib.sha256(tok).hexdigest()}
+rec.update({k: text[k] for k in ("vocab_size", "engram_compressed_vocab_size", "engram_pad_token_id", "engram_layer_ids",
+                                 "engram_max_ngram_size", "engram_vocab_size", "engram_n_heads", "engram_num_embeddings")})
 rec["engram.layer_ids"] = ENG_LAYERS
-rec["engram.primes"] = [1009 + 2 * i for i in range(len(ENG_LAYERS) * (NGRAM - 1) * ENG_HEADS)]
+rec["engram.primes"] = PRIMES
 rec["engram.multipliers"] = [3 + 2 * i for i in range(len(ENG_LAYERS) * NGRAM)]
-rec["engram.token_map"] = [i % 400 for i in range(V)]
 rec["engram.pad_id"] = 2
-lines = []
-for k, v in rec.items():
-    vals = v if isinstance(v, list) else [v]
-    if vals and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in vals):
-        lines.append(" ".join([k, *map(repr, vals)]))
-with open(os.path.join(out, "meta.txt"), "w") as f:
-    f.write("\n".join(lines) + "\n")
+rec["engram.token_map"] = [i % ENG_CV for i in range(V)]
+with open(os.path.join(out, "tiny.engram"), "w") as f:
+    f.write("# tiny_ckpt.py\n" + "".join(" ".join([k, *map(str, v if isinstance(v, list) else [v])]) + "\n" for k, v in rec.items()))

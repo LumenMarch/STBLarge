@@ -3,29 +3,11 @@
 // cudaMalloc / cudaMallocHost / cudaHostAlloc / cuMemAlloc / cudaFree, stream and event in order, with its bytes), opens the
 // tiny synthetic checkpoint of tiny_ckpt.py and prints the record, then the resident bytes (stbl_model::resident: the
 // memory account), the expert cache's slots and slot bytes, and the prefill's borrowed bytes; stbl_close follows. The
-// config's records come from DIR/meta.txt through a stand-in for the Python call of CkptMeta::open.
+// engine reads DIR/config.json and the Engram layout DIR/tiny.engram (STBL_ENGRAM_META) itself.
 //   load_order DIR [SLOTS]
 // Built once against each tree (run_v1.sh), the two outputs must be byte for byte equal: moving load's steps into the
 // recipe must not move or resize any buffer (their addresses, CUDA Graph's captured pointers and the memory account).
 #include "model.cu"
-
-#include <fstream>
-#include <sstream>
-
-// CkptMeta::open runs ckpt_meta.py's give() in the calling Python process: here the records of $V1_META
-extern "C" int PyGILState_Ensure() { return 0; }
-extern "C" void PyGILState_Release(int) {}
-extern "C" int PyRun_SimpleString(const char *code) {
-    const char *a = strrchr(code, '\'');  // ...('DIR', FN, OUT)
-    unsigned long long fn = 0, out = 0;
-    if (!a || sscanf(a, "', %llu, %llu)", &fn, &out) != 2) return 1;
-    std::ifstream in(getenv("V1_META"));
-    std::stringstream s;
-    s << in.rdbuf();
-    const std::string text = s.str();
-    ((void (*)(const char *, size_t, void *))(uintptr_t)fn)(text.data(), text.size(), (void *)(uintptr_t)out);
-    return 0;
-}
 
 // the kernel library's size queries load calls (the layer-wise prefill's buffers): sizeof(PfMat) (core/prefill.cu's PfMatH
 // has its layout) and kAttnMax (ops/attn_mqa.cu: 64 * 1024)
@@ -34,8 +16,8 @@ extern "C" size_t stbl_pf_attn_scores_per_query(void) { return 64 * 1024; }
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
-    const std::string meta = std::string(argv[1]) + "/meta.txt";
-    setenv("V1_META", meta.c_str(), 1);
+    const std::string meta = std::string(argv[1]) + "/tiny.engram";
+    setenv("STBL_ENGRAM_META", meta.c_str(), 1);
     // no measuring (the reference numbers), no NUMA slots, no io_uring (Linux only) and so no prefetch threads either (they
     // would run on the fake device memory)
     setenv("STBL_CALIB", "0", 1);

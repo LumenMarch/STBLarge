@@ -3,7 +3,91 @@
 // split (scripts/generic_v1/load_order.cpp compares the order and the sizes). Not a compile unit: stbl/model.cu includes
 // it inside the anonymous namespace, after models/deepseek_v41/recipe.cu.
 
-// config.json (ckpt_meta.py's records): the core's fields of Cfg and DsCfg.
+bool ds_is_prime(uint64_t x) {
+    if (x < 2) return false;
+    for (uint64_t d = 2; d * d <= x; d++)
+        if (x % d == 0) return false;
+    return true;
+}
+
+// DeepSeek-V4.1's records after config.json's (core: CkptMeta::open): compress_ratios cut to num_hidden_layers (the main
+// layers'), and the Engram layout (ckpt_meta.py --write makes it with the checkpoint's inference/engram.py): STBL_ENGRAM_META,
+// else meta/<the first 16 hex digits of tokenizer.json's sha256>.engram next to this library. Its config numbers must be
+// config.json's, and what can be recomputed here is.
+void DsRecipe::meta(CkptMeta &g, const std::string &dir) const {
+    if (auto it = g.kv.find("compress_ratios"); it != g.kv.end())
+        it->second.resize(std::min<size_t>(it->second.size(), g.u32("num_hidden_layers")));
+    const std::string sha = sha256_hex(slurp(dir + "/tokenizer.json"));
+    std::string path;
+    if (const char *e = getenv("STBL_ENGRAM_META"); e && e[0]) path = e;
+    else path = lib_dir() + "/meta/" + sha.substr(0, 16) + ".engram";
+    if (FILE *f = fopen(path.c_str(), "rb")) fclose(f);
+    else
+        throw std::runtime_error("no Engram layout for this checkpoint's tokenizer.json (sha256 " + sha + "): " + path +
+                                 " is missing. Make it with: python stbl/ckpt_meta.py " + dir +
+                                 " --write (needs pip install -e \".[dev]\")");
+    const std::vector<uint8_t> raw = slurp(path);
+    CkptMeta em;  // the file's records
+    std::istringstream in(std::string(raw.begin(), raw.end()));
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream ls(line);
+        std::string key;
+        if (!(ls >> key) || key[0] == '#') continue;
+        std::vector<std::string> &x = em.kv[key];
+        for (std::string t; ls >> t;) x.push_back(t);
+    }
+    if (em.kv["tokenizer.sha256"] != std::vector<std::string>{sha})
+        throw std::runtime_error(path + " was made from another tokenizer.json (this one's sha256 is " + sha + ")");
+    const auto file_uints = [&](const std::string &key) {
+        if (!em.kv.count(key)) throw std::runtime_error(path + ": missing " + key);
+        return em.uints(key);
+    };
+    for (const char *key : {"vocab_size", "engram_compressed_vocab_size", "engram_pad_token_id", "engram_layer_ids",
+                            "engram_max_ngram_size", "engram_vocab_size", "engram_n_heads", "engram_num_embeddings"})
+        if (file_uints(key) != g.uints(key)) throw std::runtime_error(path + ": " + key + " differs from config.json");
+    for (const char *key : {"engram.layer_ids", "engram.primes", "engram.multipliers", "engram.pad_id", "engram.token_map"}) {
+        file_uints(key);
+        g.kv[key] = em.kv[key];
+    }
+    // token_map: one compressed id per token, numbered in order of first appearance (build_compressed_token_map)
+    const std::vector<uint64_t> tm = g.uints("engram.token_map");
+    uint64_t next = 0;
+    for (uint64_t x : tm) {
+        if (x > next) throw std::runtime_error(path + ": token_map is not numbered in order of first appearance");
+        next += x == next;
+    }
+    if (tm.size() != g.u32("vocab_size") || next != g.u32("engram_compressed_vocab_size") ||
+        g.u32("engram.pad_id") != tm.at(g.u32("engram_pad_token_id")))
+        throw std::runtime_error(path + ": token_map does not fit config.json");
+    // primes: EngramLayout.from_args, each the smallest prime above engram_vocab_size - 1 not handed out yet
+    const std::vector<uint64_t> layers = g.uints("engram_layer_ids"), sizes = g.uints("engram_num_embeddings");
+    if (g.uints("engram.layer_ids") != layers || sizes.size() != layers.size())
+        throw std::runtime_error(path + ": engram layers differ from config.json");
+    const uint64_t ngram = g.u32("engram_max_ngram_size"), heads = g.u32("engram_n_heads");
+    std::unordered_map<uint64_t, bool> seen;
+    std::vector<uint64_t> primes;
+    for (size_t l = 0; l < layers.size(); l++) {
+        uint64_t sum = 0;
+        for (uint64_t n = 0; n + 1 < ngram; n++) {
+            uint64_t cur = g.u32("engram_vocab_size") - 1;
+            for (uint64_t h = 0; h < heads; h++) {
+                do cur++;
+                while (!ds_is_prime(cur) || seen.count(cur));
+                seen[cur] = true, primes.push_back(cur), sum += cur;
+            }
+        }
+        if (sum != sizes[l]) throw std::runtime_error("config: engram_num_embeddings differs from the hash bucket layout");
+    }
+    if (primes != g.uints("engram.primes")) throw std::runtime_error(path + ": primes differ from the hash bucket layout");
+    // multipliers (compute_hash_multipliers): per layer and lookback, odd, below 2 * max(1, int64 max // vocab // 2)
+    const std::vector<uint64_t> mult = g.uints("engram.multipliers");
+    const uint64_t bound = std::max<uint64_t>(1, (uint64_t)INT64_MAX / next / 2);
+    if (mult.size() != layers.size() * ngram) throw std::runtime_error(path + ": wrong number of multipliers");
+    for (uint64_t x : mult)
+        if (x % 2 == 0 || x >= 2 * bound) throw std::runtime_error(path + ": multiplier out of range");
+}
+
+// config.json (CkptMeta's records): the core's fields of Cfg and DsCfg.
 void ds_config(stbl_model *m, const CkptMeta &g) {
     m->rs = std::make_unique<DsState>();  // value-initialized (zeroed), as stbl_open's new stbl_model()
     m->c.rc = &ds_of(m)->c;

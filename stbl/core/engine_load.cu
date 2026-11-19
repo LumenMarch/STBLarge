@@ -14,8 +14,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->recipe = make_recipe(dir);
     if (!m->f.open(dir, e)) throw std::runtime_error(e);
     const StDir &f = m->f;
-    CkptMeta g;  // config.json and the Engram layout (safetensors.cpp)
+    CkptMeta g;  // config.json (safetensors.cpp), then the recipe's records (DeepSeek-V4.1: the Engram layout)
     if (!g.open(dir, e)) throw std::runtime_error(e);
+    m->recipe->meta(g, dir);
+    g.dump();
     Cfg &c = m->c;
     m->recipe->load(m, g, LoadStep::kConfig);
     c.router = m->recipe->router(g);
