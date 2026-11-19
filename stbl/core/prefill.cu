@@ -11,8 +11,8 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     p.pairs_cap = (int)std::min<size_t>(8192, N * c.topk);  // >= any expert's pairs (<= N); the grouping of 8192 when it fits
     p.bytes = 0;
     PfAlloc a{p, base};
-    p.eo = a.dev16(N * c.topk * c.dim);
-    p.xq = a.dev(N * c.dim), p.shared = a.dev(N * c.dim);
+    p.eo = a.dev16(N * c.topk * c.xw);
+    p.xq = a.dev(N * std::max(c.dim, c.xw)), p.shared = a.dev(N * c.dim);
     a.host(p.scores_h, N * c.experts * sizeof(float));
     a.host(p.scores2_h, N * c.experts * sizeof(float));
     p.xn = a.dev(S * c.dim);

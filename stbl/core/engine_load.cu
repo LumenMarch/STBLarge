@@ -44,6 +44,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     c.ds->hc_eps = g.f32("hc_eps");
     c.swiglu_limit = g.f32("swiglu_limit");
     c.router = m->recipe->router(g);
+    c.xw = m->recipe->expert_width(m);
+    if (!c.xw) c.xw = c.dim;
     if (c.router.n_group != 1 || c.router.topk_group != 1) throw std::runtime_error("grouped expert selection is not supported");
     if (c.router.fn != ScoreFn::kSqrtSoftplus) throw std::runtime_error("no kernel for the router's score function");
     for (uint64_t v : g.uints("compress_ratios")) c.ds->ratio.push_back((int)v);
@@ -159,10 +161,18 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
         check_layout(l.xs, "layer " + std::to_string(il));
         l.xop = &m->recipe->expert_op(il);
-        // the core's expert loops run gate, up, down with the weights in the activation (design 3.2: the other forms come
-        // with the first recipe that needs them)
-        if (l.xop->matrices != 3 || l.xs.matrices != 3 || l.xop->at != WeightAt::kInAct || c.router.at != WeightAt::kInAct)
-            throw std::runtime_error("layer " + std::to_string(il) + ": expert form not run by the core's MoE loops");
+        // moe() has the branches for the other forms (core/expert_store.h); the stall-time wave (STBL_WAVE), the guesses'
+        // approximate sums and the prefill's batch do not yet: two matrices and weights on the outputs are refused until they
+        // do, as are experts at another width than the model's (the routed sum is added to the shared FFN's output at one
+        // width: LatentMoE's up-projection has no hook yet)
+        const std::string at = "layer " + std::to_string(il) + ": ";
+        if (l.xop->matrices != l.xs.matrices || (l.xop->matrices != 2 && l.xop->matrices != 3))
+            throw std::runtime_error(at + "the experts' segment table and their arithmetic disagree on the matrices");
+        if (l.xop->at != c.router.at) throw std::runtime_error(at + "the routing rule and the experts' arithmetic disagree on where the weights go");
+        if (l.xop->matrices == 2) throw std::runtime_error(at + "experts with gate and up in one matrix are not run by the core's loops yet");
+        if (l.xop->at == WeightAt::kOnOutput)
+            throw std::runtime_error(at + "routing weights on the experts' outputs are not run by the core's loops yet");
+        if (c.xw != c.dim) throw std::runtime_error(at + "experts at another width than the model's (LatentMoE) are not run by the core yet");
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) {  // before the cache is sized from free memory
@@ -354,11 +364,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->ds->kvs = dalloc(NP * c.ds->head_dim); m->ds->compk = dalloc(NP * c.ds->head_dim); m->ds->compg = dalloc(NP * c.ds->head_dim);
     m->ds->low = dalloc(NP * c.ds->o_groups * c.ds->o_rank);
     m->ds->idx_q = dalloc(NP * c.ds->ih * c.ds->idim); m->ds->idx_w = dalloc(NP * c.ds->ih); m->ds->idx_score = dalloc(ctx);
-    m->router = dalloc(3 * NP * c.experts); m->moe_xq = dalloc(NP * c.dim);  // router, router2, router3 (moe_front)
-    m->moe_g = dalloc(NP * c.topk * c.inter);  // one row per (position, rank) pair; also the shared expert's
+    m->router = dalloc(3 * NP * c.experts); m->moe_xq = dalloc(NP * std::max(c.dim, c.xw));  // router, router2, router3 (moe_front)
+    size_t gi = c.inter;  // the gate / up outputs per pair (two matrices: both in moe_g)
+    for (const Layer &l : m->L) gi = l.xop && l.xop->matrices == 2 ? 2 * (size_t)c.inter : gi;
+    m->moe_g = dalloc(NP * c.topk * gi);  // one row per (position, rank) pair; also the shared expert's
     m->moe_u = dalloc(NP * c.topk * c.inter); m->moe_mid = dalloc(NP * c.topk * c.inter);
     m->moe_out = dalloc(NP * c.dim);
-    m->moe_eo = dalloc(NP * c.topk * c.dim);
+    m->moe_eo = dalloc(NP * c.topk * c.xw);
     if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
     m->router2 = m->router + NP * c.experts;
     m->router3 = m->router2 + NP * c.experts;
@@ -370,7 +382,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *wv = getenv("STBL_WAVE"); !wv || !wv[0] || atoi(wv)) {  // kMaxPos * topk pairs
         const size_t P = (size_t)kMaxPos * c.topk;
         m->wave = 1;
-        m->wave_x = dalloc((size_t)kMaxPos * c.dim), m->wave_xq = dalloc((size_t)kMaxPos * c.dim), m->wave_eo = dalloc(P * c.dim);
+        m->wave_x = dalloc((size_t)kMaxPos * c.dim), m->wave_xq = dalloc((size_t)kMaxPos * c.xw), m->wave_eo = dalloc(P * c.xw);
         m->wave_g = dalloc(P * c.inter), m->wave_u = dalloc(P * c.inter), m->wave_mid = dalloc(P * c.inter);
         CK(cudaMallocHost(&m->wave_eq, kMaxPos * sizeof(int)));
         CK(cudaEventCreateWithFlags(&m->wave_ev, cudaEventDisableTiming));

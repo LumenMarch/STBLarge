@@ -176,13 +176,14 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
         }
     }
     if (es.empty()) return;
-    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];
+    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];  // (three matrices, weights in the act: load checks)
     const bool fq = (m->fuse & 2) && c.inter % 32 == 0;
+    const int XW = c.xw;
     cudaStream_t main = m->st;
     m->st = m->sp_st;
     CK(cudaMemcpyAsync(m->wave_x, m->sp_xn, (size_t)P * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
     const ExpertOp &xo = *l.xop;
-    xo.in_quant(m->wave_xq, m->sp_xn, P * c.dim, m->st);
+    xo.in_quant(m->wave_xq, m->recipe->expert_input(m, t, m->sp_xn, P), P * XW, m->st);
     int q = 0;
     for (size_t u0 = 0; u0 < es.size(); u0 += kMxBatch / 2) {
         const int ne = (int)std::min<size_t>(kMxBatch / 2, es.size() - u0), q0 = q;
@@ -197,15 +198,15 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
             int col = 0;
             for (auto [j, wt] : by[e]) {
                 ws.push_back(wt);
-                x[g * 8 + col] = x[(ne + g) * 8 + col] = m->wave_xq + (size_t)j * c.dim;
+                x[g * 8 + col] = x[(ne + g) * 8 + col] = m->wave_xq + (size_t)j * XW;
                 y[g * 8 + col] = m->wave_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->wave_u + (size_t)q * c.inter;
-                xd[g * 8 + col] = m->wave_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->wave_eo + (size_t)q * c.dim;
+                xd[g * 8 + col] = m->wave_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->wave_eo + (size_t)q * XW;
                 m->wave_cols.emplace_back(j, e, wt);
                 col++, q++;
             }
             nc[g] = nc[ne + g] = col;
         }
-        xo.gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
+        xo.gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, XW);
         for (int a = q0; a < q; a += kMxBatch) {
             const int cnt = std::min<int>(kMxBatch, q - a);
             float *mid = m->wave_mid + (size_t)a * c.inter;
@@ -213,7 +214,7 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
             xo.act(mid, g, u, ws.data() + (a - q0), cnt, c.swiglu_limit, c.inter, fq, m->st);
         }
         if (!fq) xo.mid_quant(m->wave_mid + (size_t)q0 * c.inter, (q - q0) * c.inter, m->st);
-        xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
+        xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, XW, c.inter);
     }
     CK(cudaEventRecord(m->wave_ev, m->st));
     m->st = main;
@@ -480,8 +481,11 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     pfrom[U] = ps.size();
     const ExpertOp &xo = *l.xop;  // the routed experts' arithmetic
-    if (!moe_xq_early(m, l)) xo.in_quant(m->moe_xq, x, n * c.dim, m->st);
-    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];
+    const int XW = c.xw;          // their width
+    if (!moe_xq_early(m, l)) xo.in_quant(m->moe_xq, m->recipe->expert_input(m, il, x, n), n * XW, m->st);
+    // matrices 2: gate and up in matrix 0 (2 inter rows), down in matrix 1; kOnOutput: the weights go to sum, not act
+    const bool two = xo.matrices == 2, onout = xo.at == WeightAt::kOnOutput;
+    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[xo.matrices - 1];
     // the experts with missing == want, each taking its (position j, rank i) pairs as columns: gate and up
     // of up to kMxBatch / 2 experts per launch, then SwiGLU and quantization of their pairs, then down;
     // pair (j, i) lands in moe_eo[j][i] and the outputs are added in top-k order at the end, so the
@@ -489,13 +493,21 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     // phase 1: gate + up, SwiGLU and its quantization; 2: down. qb (STBL_EXPERT_EARLY): expert u's pairs at qb[u] (fixed, so that
     // its SwiGLU outputs wait for its down launch untouched), else from 0 in each launch
     std::vector<char> wskip((size_t)n * K, 0), wdone(U, 0);  // STBL_WAVE: pairs taken from the stall; experts with none left
+    // two: gate and up are one matrix per expert (rows 2 inter, into moe_g at GI floats a pair), act2 reads its halves
+    const int NM = two ? 1 : 2;                           // gate / up matrices per expert
+    const size_t GI = (size_t)(two ? 2 : 1) * c.inter;   // their output floats per pair in moe_g
+    const bool fq = (m->fuse & 2) && c.inter % 32 == 0;  // STBL_FUSE bit 2: SwiGLU and its quantization in one
+    auto act = [&](float *mid, size_t q0, const float *wq, int cnt) {  // cnt pairs from pair q0, their weights wq
+        if (two) xo.act2(mid, m->moe_g + q0 * GI, onout ? nullptr : wq, cnt, c.swiglu_limit, c.inter, fq, m->st);
+        else xo.act(mid, m->moe_g + q0 * c.inter, m->moe_u + q0 * c.inter, onout ? nullptr : wq, cnt, c.swiglu_limit, c.inter, fq, m->st);
+    };
     auto run_set = [&](const std::vector<int> &us, int phase = 3, const std::vector<int> *qb = nullptr) {
         for (size_t u0 = 0; u0 < us.size(); u0 += kMxBatch / 2) {
             const int ne = (int)std::min<size_t>(kMxBatch / 2, us.size() - u0);
-            std::vector<const void *> w(2 * ne), wd(ne);
-            std::vector<int> nc(2 * ne);
-            std::vector<const float *> x(2 * ne * 8), xd(ne * 8);
-            std::vector<float *> y(2 * ne * 8), yd(ne * 8);
+            std::vector<const void *> w(NM * ne), wd(ne);
+            std::vector<int> nc(NM * ne);
+            std::vector<const float *> x(NM * ne * 8), xd(ne * 8);
+            std::vector<float *> y(NM * ne * 8), yd(ne * 8);
             std::vector<float> ws;
             std::vector<std::pair<int, int>> seg;  // qb: each expert's first pair and its pairs
             int q = 0;
@@ -504,42 +516,38 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 if (qb) q = (*qb)[u];
                 seg.emplace_back(q, 0);
                 const uint8_t *we = ew[u];
-                w[g] = we, w[ne + g] = we + up, wd[g] = we + down;
+                w[g] = we, wd[g] = we + down;
+                if (!two) w[ne + g] = we + up;
                 int col = 0;
                 for (int j = 0; j < n; j++)
                     for (int i = 0; i < K; i++) {
                         if (order[j][i] != routed_all[u] || wskip[(size_t)j * K + i]) continue;
                         ws.push_back(route_weight(c.router, sc[(size_t)j * E + order[j][i]], sum[j]));
-                        x[g * 8 + col] = x[(ne + g) * 8 + col] = m->moe_xq + (size_t)j * c.dim;
-                        y[g * 8 + col] = m->moe_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->moe_u + (size_t)q * c.inter;
-                        xd[g * 8 + col] = m->moe_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->moe_eo + ((size_t)j * K + i) * c.dim;
+                        x[g * 8 + col] = m->moe_xq + (size_t)j * XW;
+                        y[g * 8 + col] = m->moe_g + (size_t)q * GI;
+                        if (!two) x[(ne + g) * 8 + col] = m->moe_xq + (size_t)j * XW, y[(ne + g) * 8 + col] = m->moe_u + (size_t)q * c.inter;
+                        xd[g * 8 + col] = m->moe_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->moe_eo + ((size_t)j * K + i) * XW;
                         col++, q++;
                     }
-                nc[g] = nc[ne + g] = col;
+                nc[g] = col;
+                if (!two) nc[ne + g] = col;
                 seg.back().second = col;
             }
-            const bool fq = (m->fuse & 2) && c.inter % 32 == 0;  // STBL_FUSE bit 2: SwiGLU and its quantization in one
             if (phase & 1) {
-                xo.gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, c.dim);
+                xo.gemv(m, w, nc.data(), x.data(), y.data(), NM * ne, (int)GI, XW);
                 if (!qb) {
-                    for (int q0 = 0; q0 < q; q0 += kMxBatch) {
-                        const int cnt = std::min<int>(kMxBatch, q - q0);
-                        float *mid = m->moe_mid + (size_t)q0 * c.inter;
-                        const float *g = m->moe_g + (size_t)q0 * c.inter, *u = m->moe_u + (size_t)q0 * c.inter;
-                        xo.act(mid, g, u, ws.data() + q0, cnt, c.swiglu_limit, c.inter, fq, m->st);
-                    }
+                    for (int q0 = 0; q0 < q; q0 += kMxBatch) act(m->moe_mid + (size_t)q0 * c.inter, q0, ws.data() + q0, std::min<int>(kMxBatch, q - q0));
                     if (!fq) xo.mid_quant(m->moe_mid, q * c.inter, m->st);
                 } else {
                     for (size_t g = 0, wi = 0; g < seg.size(); wi += seg[g++].second) {  // each expert's pairs (at most 8 <= kMxBatch)
                         const auto [q0, cnt] = seg[g];
                         float *mid = m->moe_mid + (size_t)q0 * c.inter;
-                        const float *gg = m->moe_g + (size_t)q0 * c.inter, *uu = m->moe_u + (size_t)q0 * c.inter;
-                        xo.act(mid, gg, uu, ws.data() + wi, cnt, c.swiglu_limit, c.inter, fq, m->st);
+                        act(mid, q0, ws.data() + wi, cnt);
                         if (!fq) xo.mid_quant(mid, cnt * c.inter, m->st);
                     }
                 }
             }
-            if (phase & 2) xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, c.dim, c.inter);
+            if (phase & 2) xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, XW, c.inter);
         }
     };
     std::vector<char> launched(U, 0);  // STBL_EXPERT_EARLY: missing experts' phases queued (bit 1 gate / up, bit 2 down)
@@ -573,7 +581,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             eleft[U + u] = 0;
             for (size_t i = pfrom[u]; i < pfrom[u + 1]; i++) {
                 per[i] = &eleft[u];
-                if (ps[i].mat < 2) per3[i] = &eleft[U + u], eleft[U + u]++;
+                if (ps[i].mat < xo.matrices - 1) per3[i] = &eleft[U + u], eleft[U + u]++;
             }
         }
     }
@@ -593,7 +601,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             if (!(launched[u] & 1)) {
                 int gu = 0;
                 if (jb)
-                    for (const Piece &pc : jb->ps) gu += pc.mat < 2;
+                    for (const Piece &pc : jb->ps) gu += pc.mat < xo.matrices - 1;
                 if (!(all || (jb ? jb->state.load() == 1 && jb->gu_done.load() >= gu : eleft[U + u].load() == 0))) continue;
                 launched[u] |= 1;
                 trace_ev(m, 'O', il, routed_all[u]);
@@ -636,7 +644,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         }
         if (!d.empty()) {
             CK(cudaStreamWaitEvent(m->st, m->wave_ev));
-            stbl_rows_copy(m->moe_eo, m->wave_eo, d.data(), s.data(), (int)d.size(), c.dim, m->st);
+            stbl_rows_copy(m->moe_eo, m->wave_eo, d.data(), s.data(), (int)d.size(), XW, m->st);
         }
     }
     mark(m, T_EXPERT);
@@ -823,7 +831,14 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     if (!early && (!spf || m->spec_stale || !sp_done) && !hold) prefetch_next();
     mark(m, T_EXPERT);
     run_experts(true);
-    xo.sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
+    std::vector<float> wk;  // kOnOutput: the routing weights [n][K]
+    std::vector<int> ids;   // sum_ids: the routed experts [n][K]
+    for (int j = 0; j < n && (onout || xo.sum_ids); j++)
+        for (int i = 0; i < K; i++) {
+            if (onout) wk.push_back(route_weight(c.router, sc[(size_t)j * E + order[j][i]], sum[j]));
+            if (xo.sum_ids) ids.push_back(order[j][i]);
+        }
+    xo.sum(out, m->moe_eo, m->moe_out, onout ? wk.data() : nullptr, xo.sum_ids ? ids.data() : nullptr, n, K, XW, m->st);
     if (spf) {  // the next layer's front half reuses the guess's scratch buffers
         if (!sp_done) {
             if (m->spec_late) {
@@ -857,4 +872,12 @@ bool bg_read(stbl_model *m, int g, int e) {
     m->pf_jobs[key] = jb;
     for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_bg.emplace_back(jb, pc);
     return true;
+}
+
+// ExpertOp::sum_ids: the routed experts [n][K] in rank order (empty when the layer's op does not take them).
+std::vector<int> sum_ids(const Layer &l, const std::vector<std::vector<int>> &order) {
+    std::vector<int> ids;
+    if (l.xop->sum_ids)
+        for (const std::vector<int> &o : order) ids.insert(ids.end(), o.begin(), o.end());
+    return ids;
 }

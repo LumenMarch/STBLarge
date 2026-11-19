@@ -159,6 +159,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             const Layer &L = l;
             std::vector<std::vector<std::pair<int, int>>> by(E);  // expert -> (position, rank)
             std::vector<int> routes;
+            std::vector<int> pids;  // ExpertOp::sum_ids: every position's routed experts [n][K]
             std::vector<float> wpair((size_t)n * K);
             keep_prev.swap(keep_cur);
             std::fill(keep_cur.begin(), keep_cur.end(), 0);
@@ -180,6 +181,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 float sum = 0.f;
                 for (int i = 0; i < K; i++) sum += sc[order[i]];
                 if (m->dump_moe) routes.insert(routes.end(), order.begin(), order.end());
+                if (L.xop->sum_ids) pids.insert(pids.end(), order.begin(), order.end());
                 for (int i = 0; i < K; i++) {
                     wpair[(size_t)j * K + i] = route_weight(c.router, sc[order[i]], sum);
                     by[order[i]].push_back({j, i});
@@ -360,7 +362,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // the experts' sum with the shared FFN's output, then the recipe's back half (the stream for the next layer)
             for (int j0 = 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
-                l.xop->pf_sum(p.sub_out, p.eo + (size_t)j0 * K * c.dim, p.shared + (size_t)j0 * c.dim, sn, K, c.dim, m->st);
+                l.xop->pf_sum(p.sub_out, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, pids.empty() ? nullptr : pids.data() + (size_t)j0 * K,
+                              sn, K, c.xw, m->st);
                 m->recipe->pf_back(m, p, il, j0, sn);
             }
             m->recipe->pf_layer_end(m, p, il);

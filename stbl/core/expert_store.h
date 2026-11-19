@@ -61,11 +61,17 @@ struct ExpertBatch {
 // wave_launch, the stall-time guess's sum; DeepSeek's draft head too). The core batches the routed (position, rank) pairs
 // by expert as columns; every op computes each column as a one-column call would, so the batching never changes a value.
 // Matrix k of an expert is at its slot + ExpertLayout::mat_at[k].
+// The experts work at width Cfg::xw (their input and output; the model width but for LatentMoE, Recipe::expert_width).
+// Forms (design 3.2; the core's MoE loop moe() has the branches, the load refuses what the other loops lack, see load):
+//   matrices 3: gate, up, down (the core runs gate and up of ne experts as 2 ne matrices of one launch);
+//            2: gate and up merged in one matrix of 2 inter rows (gate, then up; Hy4-flash), act2 reads its halves.
+//   at kInAct: act multiplies the routing weights in; kOnOutput: act gets none, sum multiplies them onto the outputs.
+//   sum_ids: sum takes the routed expert ids (Hy4-flash's reference adds by expert id, each output rounded to BF16 first).
 struct ExpertOp {
-    int matrices;   // 3: gate, up, down (the core runs gate and up of ne experts as 2 ne matrices of one launch); 2: gate
-                    // and up merged in one matrix (Hy4-flash: not run by the core's loops yet)
-    WeightAt at;    // where the routing weights go: kInAct (act multiplies them in); kOnOutput (not run by the core's loops yet)
+    int matrices;
+    WeightAt at;
     bool early_ok;  // STBL_EXPERT_EARLY: an expert's gate / up may run once their pieces are in, down once all are
+    bool sum_ids;   // sum (and pf_sum) get the routed ids
     // the experts' input from the FFN input x (count values), out of place (DeepSeek: FP8 per 32)
     void (*in_quant)(float *dst, const float *x, int count, cudaStream_t st);
     // n <= kMxBatch matrices of rows x k at w[j], matrix j with nc[j] <= 8 columns x[j * 8 + c] -> y[j * 8 + c]
@@ -75,13 +81,17 @@ struct ExpertOp {
     // quantized as the down projection reads it (STBL_FUSE bit 2), else mid_quant follows
     void (*act)(float *mid, const float *g, const float *u, const float *w, int cnt, float limit, int inter, bool q, cudaStream_t st);
     void (*mid_quant)(float *mid, int count, cudaStream_t st);
-    // out [n][dim] = shared [n][dim] + the pairs' outputs eo [n][K][dim] (DeepSeek: fp32, added in rank order)
-    void (*sum)(float *out, const float *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
+    // matrices 2: cnt pairs' merged gate / up rows gu [cnt][2 inter] -> mid, as act
+    void (*act2)(float *mid, const float *gu, const float *w, int cnt, float limit, int inter, bool q, cudaStream_t st);
+    // out [n][dim] = shared [n][dim] + the pairs' outputs eo [n][K][dim] (DeepSeek: fp32, added in rank order); w: kOnOutput's
+    // routing weights [n][K] (host; else null); ids: with sum_ids the routed experts [n][K] in rank order (host; else null)
+    void (*sum)(float *out, const float *eo, const float *shared, const float *w, const int *ids, int n, int K, int dim,
+                cudaStream_t st);
     // The layer-wise prefill's form (core/prefill_pass.cu), bit for bit the decode path's: a group of experts over many pairs
     // (ExpertBatch), each pair's output into its row of p.eo (bf16: the values the decode path's sum adds); and that sum,
     // out [n][dim] = shared + eo [n][K][dim] (bf16)
     void (*batch)(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);
-    void (*pf_sum)(float *out, const void *eo, const float *shared, int n, int K, int dim, cudaStream_t st);
+    void (*pf_sum)(float *out, const void *eo, const float *shared, const int *ids, int n, int K, int dim, cudaStream_t st);
 };
 
 struct ExpertCache {

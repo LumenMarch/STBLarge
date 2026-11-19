@@ -165,7 +165,7 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     gemv_n(m, l.sh_w3, m->moe_u, x, n, true, l.sh_w1.type == DT_F8_E4M3);
     stbl_swiglu(m->moe_mid, m->moe_g, m->moe_u, 1.f, c.swiglu_limit, n * c.inter, m->st);
     gemv_n(m, l.sh_w2, m->moe_out, m->moe_mid, n, true);
-    xo.sum(out, m->moe_eo, m->moe_out, n, K, c.dim, m->st);
+    xo.sum(out, m->moe_eo, m->moe_out, nullptr, nullptr, n, K, c.dim, m->st);  // (DeepSeek's op: weights in the act, rank order)
 }
 
 void ds_block(stbl_model *m, int L, int i, int n, int r0) {

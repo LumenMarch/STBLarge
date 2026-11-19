@@ -31,6 +31,10 @@ class Recipe {
     virtual void dense_ffn(stbl_model *m, int il, const float *x, int n) {
         throw std::runtime_error(std::string(name()) + ": no dense FFN");
     }
+    // The routed experts' width (Cfg::xw; LatentMoE: the latent width) and their input [n][xw] from the FFN input x
+    // (LatentMoE: its down-projection, queued on m->st; called before ExpertOp::in_quant).
+    virtual int expert_width(const stbl_model *m) const { return 0; }  // 0: the model width
+    virtual const float *expert_input(stbl_model *m, int il, const float *x, int n) { return x; }
     // The MoE layers' routing rule (core/router.h), from the checkpoint's config.
     virtual RouterSpec router(const CkptMeta &g) const = 0;
     // A forward's start (after the core's checks and undo log reset): embedding, row lookups, the stream's initial value.
