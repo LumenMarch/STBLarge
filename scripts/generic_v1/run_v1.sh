@@ -95,5 +95,7 @@ spec=(); [ -f "$new/stbl/core/router.h" ] && spec=(-DROUTER_SPEC="\"$new/stbl/co
 [ -f "$new/stbl/core/knobs.cu" ] && newonly knobs "$out/meta.txt" "$out"
 # 7. (ablprep on) the reader's order with STBL_PF_NOPRIO, a routed queued prefetch with STBL_PF_NOTAKE, stbl_io_bytes' counts
 grep -q STBL_PF_NOPRIO "$new/stbl/core/io_uring.cu" && newonly io_sched
+# 8. (memguard) STBL_MEMGUARD's policy and the cache's bookkeeping through its shrinks and growths
+[ -f "$new/stbl/core/memguard.h" ] && newonly memguard
 
 exit $fail

@@ -30,8 +30,11 @@ void io_piece(const stbl_model *m, const UrReq &rq, uint64_t n) {
     if (const int f = jb.fate.load()) g_io.b[f == 1 ? kIoPfUsed : kIoPfWasted].fetch_add(jb.rd.exchange(0), std::memory_order_relaxed);
 }
 
+CUdeviceptr mg_map_bands(stbl_model *m, size_t sz, size_t gran, int slots, uint64_t slot_bytes, const CUmemAllocationProp &prop,
+                         const CUmemAccessDesc *ad);  // STBL_MEMGUARD (core/memguard.cu)
+
 // STBL_DIRECT_SLOT: the expert cache in host NUMA memory when the checks pass (see dslot), else nullptr; on success the
-// prefill buffers' slots come off *slots and get device memory (pf_dev).
+// prefill buffers' slots come off *slots and get device memory (pf_dev). STBL_MEMGUARD: mapped in bands (mg_map_bands).
 uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &slots, uint64_t expert_bytes,
                      uint64_t pf_bytes) {
     auto no = [](const char *why) {
@@ -65,19 +68,23 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran)
         return no("no host NUMA allocation granularity");
     const size_t sz = ((size_t)(slots - take) * expert_bytes + gran - 1) / gran * gran;
-    CUmemGenericAllocationHandle h;
-    if (cuMemCreate(&h, sz, &prop, 0) != CUDA_SUCCESS) return no("cuMemCreate on the host NUMA node failed");
     CUdeviceptr ptr = 0;
     CUmemAccessDesc ad[2] = {};
     ad[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE, ad[0].location.id = 0, ad[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     ad[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, ad[1].location.id = 0, ad[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (cuMemAddressReserve(&ptr, sz, gran, 0, 0) != CUDA_SUCCESS || cuMemMap(ptr, sz, 0, h, 0) != CUDA_SUCCESS ||
-        cuMemSetAccess(ptr, sz, ad, 2) != CUDA_SUCCESS) {
-        if (ptr) cuMemUnmap(ptr, sz), cuMemAddressFree(ptr, sz);
-        cuMemRelease(h);
-        return no("mapping the host NUMA memory failed");
+    if (m->mg) {
+        if (!(ptr = mg_map_bands(m, sz, gran, slots - take, expert_bytes, prop, ad))) return no("mapping the host NUMA memory in bands failed");
+    } else {
+        CUmemGenericAllocationHandle h;
+        if (cuMemCreate(&h, sz, &prop, 0) != CUDA_SUCCESS) return no("cuMemCreate on the host NUMA node failed");
+        if (cuMemAddressReserve(&ptr, sz, gran, 0, 0) != CUDA_SUCCESS || cuMemMap(ptr, sz, 0, h, 0) != CUDA_SUCCESS ||
+            cuMemSetAccess(ptr, sz, ad, 2) != CUDA_SUCCESS) {
+            if (ptr) cuMemUnmap(ptr, sz), cuMemAddressFree(ptr, sz);
+            cuMemRelease(h);
+            return no("mapping the host NUMA memory failed");
+        }
+        cuMemRelease(h);  // freed with the mapping
     }
-    cuMemRelease(h);  // freed with the mapping
     if (pf_bytes) {
         m->pf_dev_bytes = pf_bytes;
         CK(cudaMalloc(&m->pf_dev, m->pf_dev_bytes));

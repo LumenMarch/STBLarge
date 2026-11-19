@@ -303,6 +303,7 @@ struct stbl_model {
     std::vector<uint32_t> ds_use;
     uint32_t ds_tick = 1;
     uint64_t ds_skip = 0;                   // take_slot: candidates skipped as read by the current call
+    MemGuard *mg = nullptr;                 // STBL_MEMGUARD (core/memguard.cu): the running memory guard, when on
     std::unordered_map<int, int> cc_fd;     // STBL_CACHE_CHECK=1: O_DIRECT descriptor -> buffered one
     std::atomic<uint64_t> cc_n{0}, cc_bad{0};  // STBL_CACHE_CHECK: direct pieces compared, differing
     int nur_copying = -1;  // the slot whose promotion copy is queued on nur_st (one at a time)

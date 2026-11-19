@@ -109,6 +109,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 p.bytes / (double)(1 << 30));
     }
     slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
+    double head_gib = -1;  // the headroom the cache was sized with (STBL_MEMGUARD's growth keeps it)
     if (slots <= 0) {
         // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
         // give back
@@ -125,6 +126,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         // STBL_CACHE_RESERVE_GIB more for host buffers the caller will fill later (serve.py: its saved sessions).
         const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB");
         const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0);
+        head_gib = head;
         const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
         if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && mx[0] && atof(mx) > 0)  // a fixed upper bound
@@ -143,11 +145,18 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
             posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
+    mg_open(m, head_gib);  // STBL_MEMGUARD: dslot_alloc maps the cache in bands
     if (const char *ds = getenv("STBL_DIRECT_SLOT"); !ds || !ds[0] || atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
     if (m->dslot) m->ds_use.assign(slots, 0);
+    if (m->mg && !m->mg->base) {  // the guard unmaps bands of the host NUMA cache only
+        fprintf(stderr, "stbl: STBL_MEMGUARD off: the expert cache is not STBL_DIRECT_SLOT's host NUMA memory\n");
+        if (m->mg->log) fclose(m->mg->log);
+        delete m->mg;
+        m->mg = nullptr;
+    }
     if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
     const char *rt = getenv("STBL_READ_THREADS");
     const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
@@ -450,4 +459,5 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     m->resident = (double)(g_uploaded - uploaded0);
     print_bound(m, moe_layers);
+    mg_start(m);  // STBL_MEMGUARD: its sampler, once the load is over
 }

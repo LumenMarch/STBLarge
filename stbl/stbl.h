@@ -34,6 +34,10 @@ int stbl_top1(const stbl_model *m, float *out);
 int stbl_rollback(stbl_model *m, int keep);
 // Start over at position 0 (the caches are rewritten as positions are fed again).
 void stbl_reset(stbl_model *m);
+// STBL_MEMGUARD (default off): carries out the running memory guard's pending shrink or growth of the expert cache (it is
+// otherwise done at the start of stbl_step / stbl_step_n / stbl_prefill); for a caller's idle loop. Returns the cache slots
+// that can hold an expert now; -1 with the guard off, -2 on error (see stbl_error).
+int stbl_memguard_poll(stbl_model *m);
 // Session state (session.cuh): the sequence so far, positions 0 .. pos - 1, as bytes in host memory: the model's state list
 // (DeepSeek-V4.1: Engram history, window KV rings, compressed KV and index keys, compressor state, the draft windows; 6,400
 // bytes per position + about 11 MiB). stbl_state_load of a saved state (this model and engine layout, format STBLSES2, a
