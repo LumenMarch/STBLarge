@@ -334,6 +334,15 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (m->ds->eng_direct && m->direct)
         for (int il : m->ds->eng_layers)
             for (int r = 0; r < 2; r++) m->L[il].ds->eng_rows.dfd[r] = m->rfd[m->L[il].ds->eng_rows.shard[r]];
+    // the switches derived from the model and the drive's speed (core/knobs.cu; set in the environment, a switch keeps its value)
+    m->disk_bpms = m->calib.disk_bpms();
+    int moe_layers = 0;
+    for (const Layer &l : m->L) moe_layers += l.kind == LayerKind::kMoE;
+    const Knobs kn = derive_knobs({moe_layers, c.experts, c.topk, (double)expert_bytes, m->calib.disk_gbps * 1e9});
+    fprintf(stderr, "stbl: switches from the model and D: SPEC_TOPK %d, HEAT_SOFT K %d, PREFETCH_VERIFY %d, PREFETCH %d, SPEC_CAP %d, "
+            "EVICT_TAIL %d, EVICT_LONG tail %d (each unless set)\n", kn.spec_topk, kn.heat_soft_k, kn.pf_verify, kn.prefetch, kn.spec_cap,
+            kn.evict_tail, kn.evict_long_tail);
+    m->ev_soft_k = kn.heat_soft_k;  // STBL_HEAT_SOFT's K: its environment below
     if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
         for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
@@ -404,9 +413,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         float *mem = dalloc(ulog);
         state_place_undo(m, mem, ulog, dalloc(uring));
     }
-    const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
+    const char *ahead = getenv("STBL_LOOKAHEAD");
     m->ahead = ahead && ahead[0] ? atoi(ahead) : 0;
-    m->prefetch = pf && pf[0] ? atoi(pf) : 5;
+    m->prefetch = knob_env("STBL_PREFETCH", kn.prefetch);
     const char *pf2 = getenv("STBL_PREFETCH2");
     m->prefetch2 = m->prefetch > 0 && pf2 && pf2[0] ? atoi(pf2) : 0;
     m->ahead = std::max(m->ahead, m->prefetch);
@@ -417,8 +426,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         CK(cudaMallocHost(&m->lens_h[0], 2 * NP * c.experts * sizeof(float)));
         m->lens_h[1] = m->lens_h[0] + NP * c.experts;
     }
-    const char *pfv = getenv("STBL_PREFETCH_VERIFY"), *pfd = getenv("STBL_PF_DEMOTE");
-    m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 12;
+    const char *pfd = getenv("STBL_PF_DEMOTE");
+    m->pf_verify = knob_env("STBL_PREFETCH_VERIFY", kn.pf_verify);
     m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 1;
     const char *pfe = getenv("STBL_PF_EARLY");
     m->pf_early = pfe && pfe[0] ? atoi(pfe) : 1;
@@ -447,13 +456,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->pf_piece = std::max<uint64_t>(64, std::min<uint64_t>(kPiece >> 10, (uint64_t)atoi(v))) << 10;
     const char *pth = getenv("STBL_PF_THRESH");
     m->pf_thresh = pth && pth[0] ? (float)atof(pth) : 0.f;
-    const char *evt = getenv("STBL_EVICT_TAIL"), *evh = getenv("STBL_EVICT_HALF");
-    m->ev_tail = evt && evt[0] ? atoi(evt) : 1024;
+    const char *evh = getenv("STBL_EVICT_HALF");
+    m->ev_tail = knob_env("STBL_EVICT_TAIL", kn.evict_tail);
     if (evh && evh[0]) m->ev_half = atof(evh);
     m->ev_tail0 = m->ev_tail, m->ev_half0 = m->ev_half;
     if (m->ev_tail > 0) {
         const char *v = getenv("STBL_EVICT_LONG");
-        double g = 1024, t = 4096, h = 256;
+        double g = 1024, t = kn.evict_long_tail, h = 256;
         const int k = v && v[0] ? sscanf(v, "%lf,%lf,%lf", &g, &t, &h) : 1;
         m->ev_long = k >= 1 ? (int)g : 0, m->ev_long_tail = (int)t, m->ev_long_half = h;
         if (m->ev_long > 0)
@@ -598,8 +607,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->spec_pf = sp && sp[0] ? std::max(0, atoi(sp)) : 4;
         m->spec_stale = ss && ss[0] && atoi(ss) != 0;
         if (const char *v = getenv("STBL_SPEC_RULE"); v && v[0]) m->spec_rule = atoi(v) != 0;
-        if (const char *v = getenv("STBL_SPEC_TOPK"); v && v[0]) m->spec_topk = std::max(1, atoi(v));
-        if (const char *v = getenv("STBL_SPEC_CAP"); v && v[0]) m->spec_cap = std::max(1, atoi(v));
+        m->spec_topk = std::max(1, knob_env("STBL_SPEC_TOPK", kn.spec_topk));
+        m->spec_cap = std::max(1, knob_env("STBL_SPEC_CAP", kn.spec_cap));
         if (const char *v = getenv("STBL_SPEC_LATE"); v && v[0]) m->spec_late = atoi(v) != 0;
         if (const char *v = getenv("STBL_SPEC_POLL"); v && v[0]) m->spec_poll = atoi(v) != 0;
         if (const char *v = getenv("STBL_EXPERT_EARLY"); v && v[0]) m->expert_early = std::max(0, std::min(2, atoi(v)));

@@ -653,11 +653,11 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (pred_due) make_pred();
         spec_guess(m, il, n, sc, order, routed_all, missing);
     }
-    auto read_ms = [&] {  // STBL_SPEC_WAIT: the reads this layer waits for at the device rate
+    auto read_ms = [&] {  // STBL_SPEC_WAIT: the reads this layer waits for at the drive's speed D (core/calib.cu)
         size_t pcs = ps.size();
         for (auto &jb : pending)
             if (jb) pcs += jb->ps.size() - std::min<size_t>(jb->ps.size(), (size_t)jb->done.load());
-        return (double)pcs * l.xs.piece_read / 12.3e6;
+        return (double)pcs * l.xs.piece_read / m->disk_bpms;
     };
     const int nmiss = (int)std::count(missing.begin(), missing.end(), 1);
     const int gate = il + 1 >= c.layers ? 0 : !nmiss ? 1 : nmiss < m->spec_min ? 2 : m->spec_wait > 0 && read_ms() < m->spec_wait ? 3 : 4;

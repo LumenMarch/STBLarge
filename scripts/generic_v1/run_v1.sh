@@ -83,5 +83,7 @@ spec=(); [ -f "$new/stbl/core/router.h" ] && spec=(-DROUTER_SPEC="\"$new/stbl/co
 # 4. (S8 on) the draft head's shape from config.json equals the constants before
 [ -f "$new/stbl/models/deepseek_v41/dspark_load.cu" ] && grep -q ds_draft_cfg "$new/stbl/models/deepseek_v41/dspark_load.cu" &&
     newonly draft_cfg "$out/meta.txt"
+# 5. (S9 on) the derived switches = the defaults before, the environment wins, calib.json
+[ -f "$new/stbl/core/knobs.cu" ] && newonly knobs "$out/meta.txt" "$out"
 
 exit $fail

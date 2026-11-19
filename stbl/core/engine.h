@@ -8,6 +8,7 @@ struct stbl_model {
     Cfg c;
     std::vector<Layer> L;
     std::vector<ExpertGroup> xg;  // the expert groups (core/expert_store.h): the layers, then the draft head's
+    Calib calib;  // the machine's numbers (core/calib.h; the reference values)
     void *embed = nullptr, *head = nullptr;  // embed: the table, or with emb.fd[0] >= 0 the rows of this forward [kMaxPos][dim]
     RowTable emb;                             // the table on the drive (core/row_table.h; fd[0] -1: resident), emb_stage pinned rows
     uint8_t *emb_stage = nullptr;
@@ -123,6 +124,7 @@ struct stbl_model {
     uint64_t sp_pf[3] = {};  // guesses on time, late, issued reads
     int spec_min = 1;        // STBL_SPEC_MIN
     float spec_wait = 0.f;   // STBL_SPEC_WAIT
+    double disk_bpms = 12.3e6;  // the drive's bytes per millisecond (calib.disk_bpms(), STBL_SPEC_WAIT's read estimate)
     bool spec_wait_auto = false;
     int spec_cap = 32, spec_late = 1, spec_poll = 1, spec_hold = 1, spec_stats = 0;  // STBL_SPEC_CAP / LATE / POLL / HOLD / STATS
     // STBL_SPEC_STATS, by n > 1 and gate (0 last layer, 1 nothing to read, 2 under STBL_SPEC_MIN, 3 under STBL_SPEC_WAIT,

@@ -210,11 +210,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <fstream>
 #include <future>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -240,6 +242,7 @@ namespace {
 #include "core/row_table.h"
 #include "core/moe_sched.h"
 #include "core/state_list.h"
+#include "core/calib.h"
 #include "core/drafter.h"
 #include "core/recipe.h"
 #include "models/deepseek_v41/state.h"
@@ -276,6 +279,7 @@ namespace {
 #include "core/engine_rollback.cu"
 
 #include "core/registry.cu"
+#include "core/knobs.cu"
 #include "prefill.cuh"
 #include "core/engine_load.cu"
 
