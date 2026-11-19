@@ -167,6 +167,17 @@ static void test_judge() {
     for (int i = 0; i < 200; i++) ss.push_back(smp(i * 0.25, 4.0, 5.1));
     CHECK(run(c1, ss, (int64_t)(90 * GiB), full).empty(), "MemAvailable 5.1 GiB (less than a band above 5): no growth");
     ss.clear();
+    // turbo: running at MemAvailable 2.7 GiB with the full cache, an episode, then 4.0 GiB: grows back (keeps 3.2), though
+    // below the load's headroom + 1 (5 GiB)
+    for (int i = 0; i < 400; i++) {
+        const double t = i * 0.25;
+        ss.push_back(t < 40 ? smp(t, 0.9, 2.7) : t < 45 ? smp(t, 0.7, 2.0, 14, 0, 0, (t - 40) * 40) : smp(t, 0.9, 4.0, 14, 0, 0, 200));
+    }
+    v = run(c1, ss, full, full, true);
+    CHECK(first_of(v, kMgSelf) >= 40 && first_of(v, kMgGrow) >= 44 + 30 - 1e-9,
+          "turbo at MemAvailable 2.7 GiB: an episode shrinks (%.2f s), MemAvailable 4.0 after it grows back (%.2f s)",
+          first_of(v, kMgSelf), first_of(v, kMgGrow));
+    ss.clear();
     for (int i = 0; i < 240; i++) ss.push_back(smp(i * 0.25, i < 40 ? 0.8 : 3.0, 12, 14, 0, 0, i < 40 ? i * 30.0 : 1200.0));
     v = run(c1, ss, (int64_t)(90 * GiB), full, true);
     CHECK(!v.empty() && v[0].second.why == kMgSelf && first_of(v, kMgGrow) >= 9.75 + 30 - 1e-9,

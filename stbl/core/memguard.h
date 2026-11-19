@@ -23,7 +23,10 @@ struct MgCfg {
     double lo_free = 1.0 * (1ull << 30); // STBL_MEMGUARD_FREE_GIB: a lack counts while the window's lowest MemFree is below this
                                          // (normal turbo runs go down to 0.64 - 1.0 GiB with the engine never swapped)
     double target_free = 2.0 * (1ull << 30);  // a shrink frees up to this MemFree
-    double grow_avail = 5.0 * (1ull << 30);   // a growth leaves at least this MemAvailable (the load's headroom + 1 GiB)
+    double grow_avail = 5.0 * (1ull << 30);   // a growth leaves at least this MemAvailable (the load's headroom + 1 GiB), or
+                                              // the running level (the median of the first base_s with the full cache) + 0.5
+                                              // GiB when lower (turbo runs sit at 2.7 - 2.9 GiB, agent ones at 13.4: stress2)
+    double base_s = 30.0;
     double self_swap = 2.0 * (1 << 20);       // the engine's VmSwap moving this much in the window (out or back in)
     double self_flt = 5000;                   // or its major faults per second (code pages thrashing; logged to calibrate)
     double sys_in = 2000;                     // mode 2: swap-ins per second of the other processes (pswpin less the engine's)
@@ -132,6 +135,8 @@ struct MgJudge {
     std::deque<MgSample> win;
     double last_action = -1e9, last_lack = -1e9;  // (last_lack starts at the first sample: a growth waits quiet_s from there)
     double last_grow = -1e9, quiet_mul = 1;
+    double t0 = -1, base_avail = -1;   // the first sample's time; the running MemAvailable with the full cache (-1: not yet)
+    std::vector<int64_t> early;        // MemAvailable of the first base_s, while the cache is full
 };
 
 inline MgRates mg_rates(const MgJudge &j) {
@@ -164,6 +169,15 @@ inline MgVerdict mg_judge(const MgCfg &c, MgJudge &j, const MgSample &s, int64_t
     MgVerdict v;
     if (!c.mode) return v;
     if (j.last_lack < -1e8) j.last_lack = s.t;
+    if (j.t0 < 0) j.t0 = s.t;
+    if (j.base_avail < 0) {
+        if (s.t - j.t0 < c.base_s) {
+            if (live == full && s.mem_avail >= 0) j.early.push_back(s.mem_avail);
+        } else if (!j.early.empty()) {
+            std::sort(j.early.begin(), j.early.end());
+            j.base_avail = (double)j.early[j.early.size() / 2];
+        }
+    }
     j.win.push_back(s);
     while (j.win.size() > 2 && s.t - j.win[1].t >= c.win_s) j.win.pop_front();
     const MgRates r = mg_rates(j);
@@ -188,7 +202,8 @@ inline MgVerdict mg_judge(const MgCfg &c, MgJudge &j, const MgSample &s, int64_t
     // growth: MemAvailable back above the load's headroom (MemFree alone stays near the watermarks in turbo, the page cache
     // filling what the guard gave back), no lack for quiet_s (times the back-off)
     if (live < full && s.mem_avail >= 0 && s.t - j.last_lack >= c.quiet_s * j.quiet_mul && s.t - j.last_action >= c.cooldown_s) {
-        const double room = (double)s.mem_avail - c.grow_avail;
+        const double keep = j.base_avail >= 0 ? std::min(c.grow_avail, j.base_avail + 0.5 * (1ull << 30)) : c.grow_avail;
+        const double room = (double)s.mem_avail - keep;
         if (room >= band) {
             v.bytes = -(int64_t)std::min<double>({room, c.max_step, (double)(full - live)});
             v.why = kMgGrow;
