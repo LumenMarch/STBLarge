@@ -34,7 +34,7 @@ struct stbl_model {
     // la = {uncached guesses, of them routed, misses at guessed layers, of them guessed}
     int ahead = 0, pred_layer = -1;
     float *router2 = nullptr;
-    // STBL_LENS (ds->lens): the look-ahead scores' events and pinned rows
+    // the look-ahead input (Recipe::lookahead; DeepSeek: STBL_LENS): its scores' events and pinned rows
     cudaEvent_t route2_ev[2] = {};  // by layer parity: the lens scores are in lens_h[parity]
     float *lens_h[2] = {};           // pinned: the lens scores [kMaxPos][experts] by layer parity
     bool lens_now[2] = {};           // by layer parity: moe_front queued the lens (block_front; not stbl_block_test)
@@ -82,10 +82,10 @@ struct stbl_model {
     cudaEvent_t route_ev[2] = {};  // by layer parity: the next layer's front half may be queued before this one is read
     // STBL_GRAPH: graph_now in a forward that replays them; d_pos its first position; gexec by gkey()
     bool graphs = true, graph_now = false, capturing = false;
-    // STBL_FUSE bits (default 3, =0 the plain kernels): 1 the attention side's small kernels fused (hc_pre + norm + quantization, q / kv norms with their
-    // quantization and RoPE, the output RoPE + quantization), 2 the FFN side's (the routed experts' input quantized by the
-    // ffn norm for the shared and the routed experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward; ds->xq_attn: m->xq holds x's quantization
-    // for attention part 0 (block_front); ds->xq2: q_norm's quantization.
+    // STBL_FUSE bits (default 3, =0 the plain kernels), read by the recipe's steps (DeepSeek: 1 the attention side's small
+    // kernels fused, hc_pre + norm + quantization, q / kv norms with their quantization and RoPE, the output RoPE +
+    // quantization; 2 the FFN side's, the routed experts' input quantized by the ffn norm for the shared and the routed
+    // experts, SwiGLU + quantization). fuse_xq: bit 2 in this forward (and the model width a multiple of 256).
     int fuse = 3;
     bool fuse_xq = false;
     // STBL_GEMV_MERGE bits: GEMVs that read the same input in one launch (stbl_gemv_multi, bit for bit the separate ones):
@@ -304,9 +304,9 @@ struct stbl_model {
     // demand reads, prefetch reads into the nursery, nursery hits, promoted, dropped unused, dropped below nur_promote, reads
     // that found no free slot (to the cache), promoted at a prefill's start
     uint64_t nur_stat[8] = {};
-    // the DeepSeek-V4.1 fields (models/deepseek_v41/state.h), made at the start of load; the last member, so the first
-    // destroyed (its Engram read future waits while the rest is still there)
-    std::unique_ptr<DsState> ds;
+    // the recipe's state (core/engine_types.h RecipeState; made at LoadStep::kConfig), destroyed right after the recipe, before
+    // every other member (DeepSeek's Engram read future waits while the rest is still there)
+    std::unique_ptr<RecipeState> rs;
     std::unique_ptr<Recipe> recipe;  // the model's recipe (core/registry.cu), made at the start of load
 };
 

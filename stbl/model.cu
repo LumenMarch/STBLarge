@@ -251,6 +251,7 @@ namespace {
 #include "core/engine.h"
 
 namespace {
+#include "models/deepseek_v41/access.h"
 #include "core/engine_upload.cu"
 #include "models/deepseek_v41/weights.cu"
 #include "core/engine_util.cu"

@@ -1,7 +1,8 @@
 // DeepSeek-V4.1 state (S2 of the generic-engine migration): the fields of stbl_model, Cfg and Layer that only this
-// model has. The core structures point here: stbl_model::ds (made at the start of load), Cfg::ds (= &ds->c) and
-// Layer::ds (main layers: &ds->layer_ds[il], draft blocks: &ds->draft_ds[s]). Not a compile unit: stbl/model.cu includes
-// it inside the anonymous namespace, after core/moe_sched.h.
+// model has. The core's recipe pointers hold them (core/engine_types.h RecipeState): stbl_model::rs is the DsState (made at
+// LoadStep::kConfig), Cfg::rc its DsCfg c, Layer::rl a DsLayer (main layers: layer_ds[il], draft blocks: draft_ds[s]); ds_of
+// gives each typed (models/deepseek_v41/access.h). Not a compile unit: stbl/model.cu includes it inside the anonymous
+// namespace, after core/recipe.h.
 
 struct DsCfg {
     int heads, head_dim, rope, q_rank, o_rank, o_groups, window;
@@ -65,7 +66,7 @@ struct DsPf {
     std::future<void> eng_read;
 };
 
-struct DsState {
+struct DsState : RecipeState {
     DsCfg c;
     std::vector<DsLayer> layer_ds, draft_ds;  // per main layer and per draft block; sized once, Layer::ds points into them
     // engram

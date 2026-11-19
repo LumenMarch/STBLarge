@@ -13,57 +13,57 @@
 
 // Writes the draft windows for positions ds_pos .. pos - 1, which belong to the last forward.
 void ds_flush(stbl_model *m) {
-    if (!m->ds->dspark || m->ds->ds_pos >= m->pos) return;
+    if (!ds_of(m)->dspark || ds_of(m)->ds_pos >= m->pos) return;
     const Cfg &c = m->c;
-    const int j0 = m->ds->ds_pos - m->batch_pos0, cnt = m->pos - m->ds->ds_pos;
+    const int j0 = ds_of(m)->ds_pos - m->batch_pos0, cnt = m->pos - ds_of(m)->ds_pos;
     if (j0 < 0) throw std::runtime_error("draft window has a gap");
-    gemv_n(m, m->ds->ds_proj, m->t0, m->ds->mh + (size_t)j0 * m->ds->dc.targets.size() * c.dim, cnt, true);
-    stbl_rms_norm(m->ds->ds_mx, m->t0, m->ds->ds_main_norm, cnt, c.dim, c.eps, m->st);
-    for (Layer &l : m->ds->D) {
-        gemv_n(m, l.ds->wkv, m->t0, m->ds->ds_mx, cnt, true);
-        stbl_rms_norm(m->ds->kvs, m->t0, l.ds->kv_norm, cnt, c.ds->head_dim, c.eps, m->st);
-        stbl_rope_n(m->ds->kvs, c.ds->head_dim, m->ds->rope_plain + (size_t)m->ds->ds_pos * c.ds->rope, cnt, 1, c.ds->head_dim, c.ds->rope, 0, m->st);
-        stbl_act_quant_fp8(m->ds->kvs, cnt * c.ds->head_dim, m->st);
+    gemv_n(m, ds_of(m)->ds_proj, m->t0, ds_of(m)->mh + (size_t)j0 * ds_of(m)->dc.targets.size() * c.dim, cnt, true);
+    stbl_rms_norm(ds_of(m)->ds_mx, m->t0, ds_of(m)->ds_main_norm, cnt, c.dim, c.eps, m->st);
+    for (Layer &l : ds_of(m)->D) {
+        gemv_n(m, ds_of(l)->wkv, m->t0, ds_of(m)->ds_mx, cnt, true);
+        stbl_rms_norm(ds_of(m)->kvs, m->t0, ds_of(l)->kv_norm, cnt, ds_of(c)->head_dim, c.eps, m->st);
+        stbl_rope_n(ds_of(m)->kvs, ds_of(c)->head_dim, ds_of(m)->rope_plain + (size_t)ds_of(m)->ds_pos * ds_of(c)->rope, cnt, 1, ds_of(c)->head_dim, ds_of(c)->rope, 0, m->st);
+        stbl_act_quant_fp8(ds_of(m)->kvs, cnt * ds_of(c)->head_dim, m->st);
         for (int j = 0; j < cnt; j++)
-            CK(cudaMemcpyAsync(l.ds->win_kv + (size_t)((m->ds->ds_pos + j) % c.ds->window) * c.ds->head_dim, m->ds->kvs + (size_t)j * c.ds->head_dim,
-                               (size_t)c.ds->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
+            CK(cudaMemcpyAsync(ds_of(l)->win_kv + (size_t)((ds_of(m)->ds_pos + j) % ds_of(c)->window) * ds_of(c)->head_dim, ds_of(m)->kvs + (size_t)j * ds_of(c)->head_dim,
+                               (size_t)ds_of(c)->head_dim * 4, cudaMemcpyDeviceToDevice, m->st));
     }
-    m->ds->ds_pos = m->pos;
+    ds_of(m)->ds_pos = m->pos;
 }
 
 // Draft attention for the n-position block at positions r0 .. r0 + n - 1 (r0 = i + 1, or later for a relay): each
 // query sees the window slots of positions <= i and the whole block.
 void ds_attention(stbl_model *m, Layer &l, int i, int n, int r0, const float *x, float *out) {
     const Cfg &c = m->c;
-    const size_t qd = (size_t)c.ds->heads * c.ds->head_dim;
-    auto cs = [&](int j) { return m->ds->rope_plain + (size_t)(r0 + j) * c.ds->rope; };
-    gemv_n(m, l.ds->wq_a, m->t0, x, n, true);
-    stbl_rms_norm(m->ds->qr, m->t0, l.ds->q_norm, n, c.ds->q_rank, c.eps, m->st);
-    gemv_n(m, l.ds->wkv, m->t0, x, n, true, l.ds->wq_a.type == DT_F8_E4M3);
-    stbl_rms_norm(m->ds->kvs, m->t0, l.ds->kv_norm, n, c.ds->head_dim, c.eps, m->st);
-    stbl_rope_n(m->ds->kvs, c.ds->head_dim, cs(0), n, 1, c.ds->head_dim, c.ds->rope, 0, m->st);
-    stbl_act_quant_fp8(m->ds->kvs, n * c.ds->head_dim, m->st);
-    gemv_n(m, l.ds->wq_b, m->ds->q, m->ds->qr, n, true);
-    stbl_rope_n(m->ds->q, qd, cs(0), n, c.ds->heads, c.ds->head_dim, c.ds->rope, 0, m->st);
+    const size_t qd = (size_t)ds_of(c)->heads * ds_of(c)->head_dim;
+    auto cs = [&](int j) { return ds_of(m)->rope_plain + (size_t)(r0 + j) * ds_of(c)->rope; };
+    gemv_n(m, ds_of(l)->wq_a, m->t0, x, n, true);
+    stbl_rms_norm(ds_of(m)->qr, m->t0, ds_of(l)->q_norm, n, ds_of(c)->q_rank, c.eps, m->st);
+    gemv_n(m, ds_of(l)->wkv, m->t0, x, n, true, ds_of(l)->wq_a.type == DT_F8_E4M3);
+    stbl_rms_norm(ds_of(m)->kvs, m->t0, ds_of(l)->kv_norm, n, ds_of(c)->head_dim, c.eps, m->st);
+    stbl_rope_n(ds_of(m)->kvs, ds_of(c)->head_dim, cs(0), n, 1, ds_of(c)->head_dim, ds_of(c)->rope, 0, m->st);
+    stbl_act_quant_fp8(ds_of(m)->kvs, n * ds_of(c)->head_dim, m->st);
+    gemv_n(m, ds_of(l)->wq_b, ds_of(m)->q, ds_of(m)->qr, n, true);
+    stbl_rope_n(ds_of(m)->q, qd, cs(0), n, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 0, m->st);
     std::vector<int> idx;
-    for (int s = 0; s < std::min(c.ds->window, i + 1); s++) idx.push_back(s);
-    for (int j = 0; j < n; j++) idx.push_back(c.ds->window + j);
-    CK(cudaMemcpyAsync(m->ds->attn_idx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice, m->st));
+    for (int s = 0; s < std::min(ds_of(c)->window, i + 1); s++) idx.push_back(s);
+    for (int j = 0; j < n; j++) idx.push_back(ds_of(c)->window + j);
+    CK(cudaMemcpyAsync(ds_of(m)->attn_idx, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice, m->st));
     for (int j = 0; j < n; j++)
-        stbl_sparse_attn(m->ds->o + (size_t)j * qd, m->ds->q + (size_t)j * qd, l.ds->win_kv, c.ds->window, m->ds->kvs, m->ds->attn_idx,
-                         (int)idx.size(), l.ds->sinks, c.ds->heads, c.ds->head_dim, (float)(1.0 / sqrt((double)c.ds->head_dim)), m->st);
+        stbl_sparse_attn(ds_of(m)->o + (size_t)j * qd, ds_of(m)->q + (size_t)j * qd, ds_of(l)->win_kv, ds_of(c)->window, ds_of(m)->kvs, ds_of(m)->attn_idx,
+                         (int)idx.size(), ds_of(l)->sinks, ds_of(c)->heads, ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)), m->st);
     CK(cudaStreamSynchronize(m->st));  // idx is a host vector
-    stbl_rope_n(m->ds->o, qd, cs(0), n, c.ds->heads, c.ds->head_dim, c.ds->rope, 1, m->st);
-    stbl_act_quant_fp8(m->ds->o, n * (int)qd, m->st);
+    stbl_rope_n(ds_of(m)->o, qd, cs(0), n, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 1, m->st);
+    stbl_act_quant_fp8(ds_of(m)->o, n * (int)qd, m->st);
     wo_a_gemv(m, l, n);
-    gemv_n(m, l.ds->wo_b, out, m->ds->low, n, true);
+    gemv_n(m, ds_of(l)->wo_b, out, ds_of(m)->low, n, true);
 }
 
 // Draft MoE: dspark_n_routed_experts (128), top dspark_num_experts_per_tok (3), plus the shared expert.
 void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     const Cfg &c = m->c;
-    Layer &l = m->ds->D[L];
-    const int E = m->ds->dc.experts, K = m->ds->dc.topk;
+    Layer &l = ds_of(m)->D[L];
+    const int E = ds_of(m)->dc.experts, K = ds_of(m)->dc.topk;
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);
@@ -87,15 +87,15 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     std::vector<const uint8_t *> ew(us.size());
     std::vector<char> zero(us.size(), 0);  // STBL_DS_NOWAIT: left out
     int nz = 0;
-    if (m->ds->ds_exp) {
-        for (size_t u = 0; u < us.size(); u++) ew[u] = m->ds->ds_exp + ((size_t)L * E + us[u]) * m->ec.slot_bytes;
+    if (ds_of(m)->ds_exp) {
+        for (size_t u = 0; u < us.size(); u++) ew[u] = ds_of(m)->ds_exp + ((size_t)L * E + us[u]) * m->ec.slot_bytes;
     } else {
         const int il = c.layers + L;
         m->ds_tick++;  // STBL_DIRECT_SLOT: to_host synced the stream
         const uint64_t h0 = m->ec.hits, m0 = m->ec.misses;
         if (m->nw_on && L < 3 && (m->nowait >> L & 1)) {  // by the draft's snapshot only (core/spec.cu)
             for (size_t u = 0; u < us.size(); u++) nz += zero[u] = !m->nw_have[(size_t)L * m->nw_stride + us[u]];
-            if (m->nowait_k > 0 && nz > m->nowait_k) m->ds->ds_nw[L][1] += nz, nz = 0, std::fill(zero.begin(), zero.end(), 0);
+            if (m->nowait_k > 0 && nz > m->nowait_k) ds_of(m)->ds_nw[L][1] += nz, nz = 0, std::fill(zero.begin(), zero.end(), 0);
         }
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
@@ -110,18 +110,18 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         read_pieces(m, ps);
         for (auto &jb : pending) {
             if (!jb) continue;
-            if (L < 3) m->ds->ds_nw[L][4]++;
+            if (L < 3) ds_of(m)->ds_nw[L][4]++;
             while (jb->state.load() == 1) std::this_thread::yield();
             if (jb->state.load() == 4) read_pieces(m, jb->ps);
         }
-        if (L < 3) m->ds->ds_nw[L][3] += m->ec.misses - m0;
-        m->ds->ds_hits += m->ec.hits - h0, m->ds->ds_misses += m->ec.misses - m0;  // apart from the main model's counts
+        if (L < 3) ds_of(m)->ds_nw[L][3] += m->ec.misses - m0;
+        ds_of(m)->ds_hits += m->ec.hits - h0, ds_of(m)->ds_misses += m->ec.misses - m0;  // apart from the main model's counts
         m->ec.hits = h0, m->ec.misses = m0;
         if (nz > 0) {  // STBL_DS_NOWAIT: the left-out experts are read in the background class, as prefetch jobs (core bg_read)
             std::lock_guard<std::mutex> lk(m->pf_mu);
             for (size_t u = 0; u < us.size(); u++)
-                if (zero[u] && bg_read(m, il, us[u])) m->ds->ds_nw[L][2]++;
-            m->ds->ds_nw[L][0] += nz;
+                if (zero[u] && bg_read(m, il, us[u])) ds_of(m)->ds_nw[L][2]++;
+            ds_of(m)->ds_nw[L][0] += nz;
             m->ur->cv.notify_all();
         }
     }
@@ -170,22 +170,22 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
 
 void ds_block(stbl_model *m, int L, int i, int n, int r0) {
     const Cfg &c = m->c;
-    Layer &l = m->ds->D[L];
-    stbl_hc_mixes_n(m->ds->pre_attn, m->ds->post, m->ds->comb, m->h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
-                    c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    stbl_hc_pre_n(m->t0, m->h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->xn, m->t0, l.ds->norm[0], n, c.dim, c.eps, m->st);
+    Layer &l = ds_of(m)->D[L];
+    stbl_hc_mixes_n(ds_of(m)->pre_attn, ds_of(m)->post, ds_of(m)->comb, m->h, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], c.hc, c.dim,
+                    ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, ds_of(m)->pre_mix, c.hc, c.dim, n, m->st);
+    stbl_rms_norm(m->xn, m->t0, ds_of(l)->norm[0], n, c.dim, c.eps, m->st);
     ds_attention(m, l, i, n, r0, m->xn, m->sub);
-    stbl_hc_post_n(m->res, m->sub, m->h, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    stbl_hc_post_n(m->res, m->sub, m->h, ds_of(m)->post, ds_of(m)->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
-    stbl_hc_mixes_n(m->ds->pre_ffn, m->ds->post, m->ds->comb, m->h, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1], c.hc, c.dim,
-                    c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    stbl_hc_pre_n(m->t0, m->h, m->ds->pre_attn, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->xn, m->t0, l.ds->norm[1], n, c.dim, c.eps, m->st);
+    stbl_hc_mixes_n(ds_of(m)->pre_ffn, ds_of(m)->post, ds_of(m)->comb, m->h, ds_of(l)->hc_fn[1], ds_of(l)->hc_scale[1], ds_of(l)->hc_base[1], c.hc, c.dim,
+                    ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->h, ds_of(m)->pre_attn, c.hc, c.dim, n, m->st);
+    stbl_rms_norm(m->xn, m->t0, ds_of(l)->norm[1], n, c.dim, c.eps, m->st);
     ds_moe(m, L, n, m->xn, m->sub);
-    stbl_hc_post_n(m->res, m->sub, m->h, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
+    stbl_hc_post_n(m->res, m->sub, m->h, ds_of(m)->post, ds_of(m)->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
-    std::swap(m->ds->pre_mix, m->ds->pre_ffn);  // pre_ffn is written afresh before its next read
+    std::swap(ds_of(m)->pre_mix, ds_of(m)->pre_ffn);  // pre_ffn is written afresh before its next read
 }
 
 // The DSpark draft head as the core's drafter (core/drafter.h); its weights and state are in DsState (made by load_dspark).
@@ -204,7 +204,7 @@ class DsDrafter final : public Drafter {
     void state(stbl_model *m, StateList &s) const override {
         const Cfg &c = m->c;
         for (size_t k = 0; k < ds_->D.size(); k++)
-            s.e.push_back({StateKind::kRing, c.layers + (int)k, ds_->D[k].ds->win_kv, (size_t)c.ds->head_dim, c.ds->window, 1, false});
+            s.e.push_back({StateKind::kRing, c.layers + (int)k, ds_of(ds_->D[k])->win_kv, (size_t)ds_of(c)->head_dim, ds_of(c)->window, 1, false});
     }
     // the draft head reads the attention input of its target layers (the mean of the stream's copies)
     void layer_input(stbl_model *m, int il, int n) override {
@@ -310,7 +310,7 @@ void DsDrafter::probe(stbl_model *m, int n) {
     m->dsg_pred.assign(c.layers, {});
     std::fill(m->cost_pred, m->cost_pred + kMaxPos, 0.f);
     for (int il = 0; il < c.layers; il++) {
-        stbl_rms_norm(m->moe_xq, m->t0, m->L[il].ds->norm[1], n, c.dim, c.eps, m->st);
+        stbl_rms_norm(m->moe_xq, m->t0, ds_of(m->L[il])->norm[1], n, c.dim, c.eps, m->st);
         router_gemv(m->L[il], m->router2, m->moe_xq, E, c.dim, n, m->st);
         stbl_sqrt_softplus(m->router2, n * E, m->st);
         const std::vector<float> s = to_host(m, m->router2, n * E);

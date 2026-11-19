@@ -10,31 +10,31 @@
 void ds_guess_front(stbl_model *m, int t, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[t];
-    if (l.ds->engram >= 0) {
+    if (ds_of(l)->engram >= 0) {
         float *h = m->h;
         m->h = m->sp_h;
         engram(m, t, n);
         m->h = h;
     }
-    stbl_hc_mixes_n(m->ds->sp_pre_attn, m->ds->sp_post, m->ds->sp_comb, m->sp_h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
-                    c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    stbl_hc_pre_n(m->t0, m->sp_h, m->ds->pre_mix, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->sp_xn, m->t0, l.ds->norm[0], n, c.dim, c.eps, m->st);
+    stbl_hc_mixes_n(ds_of(m)->sp_pre_attn, ds_of(m)->sp_post, ds_of(m)->sp_comb, m->sp_h, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], c.hc, c.dim,
+                    ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, m->sp_h, ds_of(m)->pre_mix, c.hc, c.dim, n, m->st);
+    stbl_rms_norm(m->sp_xn, m->t0, ds_of(l)->norm[0], n, c.dim, c.eps, m->st);
     guess_save(m, t, m->pos, n);
-    CK(cudaMemcpyAsync(m->ds->sp_picks, m->ds->picks, (size_t)kMaxPos * c.ds->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
+    CK(cudaMemcpyAsync(ds_of(m)->sp_picks, ds_of(m)->picks, (size_t)kMaxPos * ds_of(c)->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
     int npick[kMaxPos];
-    memcpy(npick, m->ds->npick, sizeof npick);
-    const std::vector<std::vector<char>> cand = m->ds->cand;
+    memcpy(npick, ds_of(m)->npick, sizeof npick);
+    const std::vector<std::vector<char>> cand = ds_of(m)->cand;
     const size_t undo_n = m->undo.size(), undo_used = m->undo_used;
-    for (int part = 0; part < 3; part++) attention(m, t, m->sp_xn, m->ds->sp_sub, n, part);
+    for (int part = 0; part < 3; part++) attention(m, t, m->sp_xn, ds_of(m)->sp_sub, n, part);
     guess_restore(m);
-    CK(cudaMemcpyAsync(m->ds->picks, m->ds->sp_picks, (size_t)kMaxPos * c.ds->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
-    memcpy(m->ds->npick, npick, sizeof npick);
-    m->ds->cand = cand;
+    CK(cudaMemcpyAsync(ds_of(m)->picks, ds_of(m)->sp_picks, (size_t)kMaxPos * ds_of(c)->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
+    memcpy(ds_of(m)->npick, npick, sizeof npick);
+    ds_of(m)->cand = cand;
     m->undo.resize(undo_n), m->undo_used = undo_used;
-    stbl_hc_post_n(m->ds->sp_res, m->ds->sp_sub, m->sp_h, m->ds->sp_post, m->ds->sp_comb, c.hc, c.dim, n, m->st);
-    stbl_hc_mixes_n(m->ds->sp_pre_ffn, m->ds->sp_post, m->ds->sp_comb, m->ds->sp_res, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1], c.hc, c.dim,
-                    c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    stbl_hc_pre_n(m->t0, m->ds->sp_res, m->ds->sp_pre_attn, c.hc, c.dim, n, m->st);
-    stbl_rms_norm(m->sp_xn, m->t0, l.ds->norm[1], n, c.dim, c.eps, m->st);
+    stbl_hc_post_n(ds_of(m)->sp_res, ds_of(m)->sp_sub, m->sp_h, ds_of(m)->sp_post, ds_of(m)->sp_comb, c.hc, c.dim, n, m->st);
+    stbl_hc_mixes_n(ds_of(m)->sp_pre_ffn, ds_of(m)->sp_post, ds_of(m)->sp_comb, ds_of(m)->sp_res, ds_of(l)->hc_fn[1], ds_of(l)->hc_scale[1], ds_of(l)->hc_base[1], c.hc, c.dim,
+                    ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, n, m->st);
+    stbl_hc_pre_n(m->t0, ds_of(m)->sp_res, ds_of(m)->sp_pre_attn, c.hc, c.dim, n, m->st);
+    stbl_rms_norm(m->sp_xn, m->t0, ds_of(l)->norm[1], n, c.dim, c.eps, m->st);
 }

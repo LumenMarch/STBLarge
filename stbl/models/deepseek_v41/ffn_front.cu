@@ -12,26 +12,26 @@ bool ds_xq_early(const stbl_model *m, const Layer &l) {
 void lens_input(stbl_model *m, int il, const float *res, int n) {
     const Cfg &c = m->c;
     const Layer &t = m->L[il + 1];
-    if (!stbl_lens_pre(m->ds->lens_pre, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim, c.eps, c.ds->hc_eps, n, m->st))
-        stbl_hc_mixes_n(m->ds->lens_pre, m->ds->lens_post, m->ds->lens_comb, res, t.ds->hc_fn[0], t.ds->hc_scale[0], t.ds->hc_base[0], c.hc, c.dim,
-                        c.ds->sinkhorn, c.eps, c.ds->hc_eps, n, m->st);
-    if (!stbl_hc_pre_norm(m->ds->lens_xn, nullptr, m->ds->lens_t0, res, m->ds->lens_pre, t.ds->norm[1], c.hc, c.dim, c.eps, n, m->st)) {
-        stbl_hc_pre_n(m->ds->lens_t0, res, m->ds->lens_pre, c.hc, c.dim, n, m->st);
-        stbl_rms_norm(m->ds->lens_xn, m->ds->lens_t0, t.ds->norm[1], n, c.dim, c.eps, m->st);
+    if (!stbl_lens_pre(ds_of(m)->lens_pre, res, ds_of(t)->hc_fn[0], ds_of(t)->hc_scale[0], ds_of(t)->hc_base[0], c.hc, c.dim, c.eps, ds_of(c)->hc_eps, n, m->st))
+        stbl_hc_mixes_n(ds_of(m)->lens_pre, ds_of(m)->lens_post, ds_of(m)->lens_comb, res, ds_of(t)->hc_fn[0], ds_of(t)->hc_scale[0], ds_of(t)->hc_base[0], c.hc, c.dim,
+                        ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, n, m->st);
+    if (!stbl_hc_pre_norm(ds_of(m)->lens_xn, nullptr, ds_of(m)->lens_t0, res, ds_of(m)->lens_pre, ds_of(t)->norm[1], c.hc, c.dim, c.eps, n, m->st)) {
+        stbl_hc_pre_n(ds_of(m)->lens_t0, res, ds_of(m)->lens_pre, c.hc, c.dim, n, m->st);
+        stbl_rms_norm(ds_of(m)->lens_xn, ds_of(m)->lens_t0, ds_of(t)->norm[1], n, c.dim, c.eps, m->st);
     }
 }
 
 // STBL_HC_RIDE: the pending hc blocks on their own when the GEMV meant to carry them did not
 void ride_flush(stbl_model *m, int n) {
-    if (!m->ds->ride_on) return;
-    m->ds->ride_on = false;
-    if (!stbl_hc_ride_alone(&m->ds->ride, n, m->st)) throw std::runtime_error("STBL_HC_RIDE: hc shape not covered");
+    if (!ds_of(m)->ride_on) return;
+    ds_of(m)->ride_on = false;
+    if (!stbl_hc_ride_alone(&ds_of(m)->ride, n, m->st)) throw std::runtime_error("STBL_HC_RIDE: hc shape not covered");
 }
 // STBL_HC_RIDE: whether this layer half's hc blocks ride (then pending in m->ride)
 bool ride_set(stbl_model *m, int n, float *pre, const float *x, const float *fn, const float *scale, const float *base) {
     const Cfg &c = m->c;
-    if (!(m->ds->hc_ride >> (n - 1) & 1) || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
-    m->ds->ride = {pre, m->ds->post, m->ds->comb, scale, base, x, fn, c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps};
-    m->ds->ride_on = true;
+    if (!(ds_of(m)->hc_ride >> (n - 1) & 1) || !stbl_hc_ride_ok(c.hc, c.dim, x, fn, n)) return false;
+    ds_of(m)->ride = {pre, ds_of(m)->post, ds_of(m)->comb, scale, base, x, fn, c.hc, c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps};
+    ds_of(m)->ride_on = true;
     return true;
 }

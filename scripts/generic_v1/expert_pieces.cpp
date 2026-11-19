@@ -12,7 +12,8 @@
 #include "model.cu"
 
 #if __has_include("models/deepseek_v41/state.h")
-#define DRAFTS m->ds->D
+#include "ds_compat.h"
+#define DRAFTS V1_DS(m)->D
 #else
 #define DRAFTS m->D
 #endif
@@ -46,8 +47,7 @@ static void put(std::string &out, const Piece &p) {
 int main(int argc, char **argv) {
     stbl_model *m = new stbl_model();
 #if __has_include("models/deepseek_v41/state.h")
-    m->ds = std::make_unique<DsState>();
-    m->c.ds = &m->ds->c;
+    V1_DS_MAKE(m);
 #endif
     StDir &f = m->f;
     int layers = 40, experts = 384, drafts = 3, dexperts = 128;
@@ -88,11 +88,11 @@ int main(int argc, char **argv) {
     c.layers = layers, c.experts = experts;
     m->L.resize(layers);
 #if __has_include("models/deepseek_v41/state.h")
-    m->ds->layer_ds.resize(layers);
-    for (int il = 0; il < layers; il++) m->L[il].ds = &m->ds->layer_ds[il];
-    m->ds->D.resize(drafts);
-    m->ds->draft_ds.resize(drafts);
-    for (int s = 0; s < drafts; s++) m->ds->D[s].ds = &m->ds->draft_ds[s];
+    V1_DS(m)->layer_ds.resize(layers);
+    for (int il = 0; il < layers; il++) V1_DS_LAYER(m->L[il], &V1_DS(m)->layer_ds[il]);
+    V1_DS(m)->D.resize(drafts);
+    V1_DS(m)->draft_ds.resize(drafts);
+    for (int s = 0; s < drafts; s++) V1_DS_LAYER(V1_DS(m)->D[s], &V1_DS(m)->draft_ds[s]);
 #else
     m->D.resize(drafts);
 #endif

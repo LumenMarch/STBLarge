@@ -26,30 +26,30 @@ DsDraftCfg ds_draft_cfg(const CkptMeta &g) {
 std::unique_ptr<Drafter> load_dspark(stbl_model *m, const CkptMeta &g, uint64_t slot) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
-    const DsDraftCfg &dc = m->ds->dc = ds_draft_cfg(g);
-    m->ds->D.resize(dc.blocks);
-    m->ds->draft_ds.resize(dc.blocks);
-    for (int s = 0; s < dc.blocks; s++) m->ds->D[s].ds = &m->ds->draft_ds[s];
+    const DsDraftCfg &dc = ds_of(m)->dc = ds_draft_cfg(g);
+    ds_of(m)->D.resize(dc.blocks);
+    ds_of(m)->draft_ds.resize(dc.blocks);
+    for (int s = 0; s < dc.blocks; s++) ds_of(m)->D[s].rl = &ds_of(m)->draft_ds[s];
     const char *res = getenv("STBL_DRAFT_RESIDENT");  // 1: the routed experts resident; else read into the expert cache
-    if (res && res[0] && atoi(res)) CK(cudaMalloc(&m->ds->ds_exp, (size_t)dc.blocks * dc.experts * slot));
+    if (res && res[0] && atoi(res)) CK(cudaMalloc(&ds_of(m)->ds_exp, (size_t)dc.blocks * dc.experts * slot));
     for (int s = 0; s < dc.blocks; s++) {
-        Layer &l = m->ds->D[s];
+        Layer &l = ds_of(m)->D[s];
         const std::string b = "mtp." + std::to_string(s) + ".";
         const char *site[2] = {"attn", "ffn"};
         for (int k = 0; k < 2; k++) {
-            l.ds->hc_fn[k] = upload_f32(f, b + "hc_" + site[k] + "_fn");
-            l.ds->hc_scale[k] = upload_f32(f, b + "hc_" + site[k] + "_scale");
-            l.ds->hc_base[k] = upload_f32(f, b + "hc_" + site[k] + "_base");
-            l.ds->norm[k] = upload_f32(f, b + site[k] + "_norm.weight");
+            ds_of(l)->hc_fn[k] = upload_f32(f, b + "hc_" + site[k] + "_fn");
+            ds_of(l)->hc_scale[k] = upload_f32(f, b + "hc_" + site[k] + "_scale");
+            ds_of(l)->hc_base[k] = upload_f32(f, b + "hc_" + site[k] + "_base");
+            ds_of(l)->norm[k] = upload_f32(f, b + site[k] + "_norm.weight");
         }
-        l.ds->sinks = upload_f32(f, b + "attn.attn_sink");
-        l.ds->q_norm = upload_f32(f, b + "attn.q_norm.weight");
-        l.ds->kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
-        l.ds->wq_a = load_linear(f, b + "attn.wq_a");
-        l.ds->wq_b = load_linear(f, b + "attn.wq_b");
-        l.ds->wkv = load_linear(f, b + "attn.wkv");
+        ds_of(l)->sinks = upload_f32(f, b + "attn.attn_sink");
+        ds_of(l)->q_norm = upload_f32(f, b + "attn.q_norm.weight");
+        ds_of(l)->kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
+        ds_of(l)->wq_a = load_linear(f, b + "attn.wq_a");
+        ds_of(l)->wq_b = load_linear(f, b + "attn.wq_b");
+        ds_of(l)->wkv = load_linear(f, b + "attn.wkv");
         load_wo_a(l, f, b + "attn.wo_a");
-        l.ds->wo_b = load_linear(f, b + "attn.wo_b");
+        ds_of(l)->wo_b = load_linear(f, b + "attn.wo_b");
         gate_bf16(l, f, b + "ffn.gate.weight", dc.experts, c.dim);
         l.bias_h = host_f32(f, b + "ffn.gate.bias");
         if ((int)l.bias_h.size() != dc.experts) throw std::runtime_error("unexpected draft expert count");
@@ -59,32 +59,32 @@ std::unique_ptr<Drafter> load_dspark(stbl_model *m, const CkptMeta &g, uint64_t 
         expert_srcs(f, l, b, dc.experts);
         if (!same_layout(l.xs, m->L[0].xs)) throw std::runtime_error("draft experts differ in size");
         l.xop = &kDsExpertOp;
-        l.ds->win_kv = dalloc((size_t)c.ds->window * c.ds->head_dim);
-        if (!m->ds->ds_exp) continue;
+        ds_of(l)->win_kv = dalloc((size_t)ds_of(c)->window * ds_of(c)->head_dim);
+        if (!ds_of(m)->ds_exp) continue;
         for (int p = 0; p < l.xs.nseg; p++) {
             const ExpSeg &g = l.xs.seg[p];
             for (int x = 0; x < dc.experts; x++) {
                 const ExpSrc &src = l.xs.src[p][x];
-                uint8_t *dst = m->ds->ds_exp + ((size_t)s * dc.experts + x) * slot;  // as read
+                uint8_t *dst = ds_of(m)->ds_exp + ((size_t)s * dc.experts + x) * slot;  // as read
                 CK(cudaMemcpy(dst + g.at, f.map[src.shard] + src.w, g.bytes, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(dst + g.scale_at, f.map[src.shard] + src.s, g.bytes / g.sdiv, cudaMemcpyHostToDevice));
             }
         }
         CK(cudaDeviceSynchronize());
     }
-    m->ds->ds_proj = load_linear(f, "mtp.0.main_proj");
-    if (m->ds->ds_proj.k != (int)(dc.targets.size() * c.dim)) throw std::runtime_error("draft main_proj does not read the target layers");
-    m->ds->ds_main_norm = upload_f32(f, "mtp.0.main_norm.weight");
+    ds_of(m)->ds_proj = load_linear(f, "mtp.0.main_proj");
+    if (ds_of(m)->ds_proj.k != (int)(dc.targets.size() * c.dim)) throw std::runtime_error("draft main_proj does not read the target layers");
+    ds_of(m)->ds_main_norm = upload_f32(f, "mtp.0.main_norm.weight");
     const std::string last = "mtp." + std::to_string(dc.blocks - 1) + ".";  // the head after the last block
-    m->ds->ds_norm = upload_f32(f, last + "norm.weight");
-    m->ds->ds_mk_embd = upload(f, need(f, last + "markov_head.embed.weight"));
-    m->ds->ds_mk_head = upload(f, need(f, last + "markov_head.head.weight"));
-    m->ds->ds_conf = host_f32(f, last + "confidence_head.proj.weight");
-    if (m->ds->ds_conf.size() != (size_t)c.dim + dc.rank) throw std::runtime_error("unexpected draft confidence head");
-    m->ds->mh = dalloc((size_t)kMaxPos * dc.targets.size() * c.dim);
-    m->ds->ds_mx = dalloc((size_t)kMaxPos * c.dim);
-    m->ds->ds_emb = dalloc(dc.rank);
-    m->ds->ds_bias = dalloc(c.vocab);
-    m->ds->dspark = true;
-    return std::make_unique<DsDrafter>(m->ds.get());
+    ds_of(m)->ds_norm = upload_f32(f, last + "norm.weight");
+    ds_of(m)->ds_mk_embd = upload(f, need(f, last + "markov_head.embed.weight"));
+    ds_of(m)->ds_mk_head = upload(f, need(f, last + "markov_head.head.weight"));
+    ds_of(m)->ds_conf = host_f32(f, last + "confidence_head.proj.weight");
+    if (ds_of(m)->ds_conf.size() != (size_t)c.dim + dc.rank) throw std::runtime_error("unexpected draft confidence head");
+    ds_of(m)->mh = dalloc((size_t)kMaxPos * dc.targets.size() * c.dim);
+    ds_of(m)->ds_mx = dalloc((size_t)kMaxPos * c.dim);
+    ds_of(m)->ds_emb = dalloc(dc.rank);
+    ds_of(m)->ds_bias = dalloc(c.vocab);
+    ds_of(m)->dspark = true;
+    return std::make_unique<DsDrafter>(ds_of(m));
 }

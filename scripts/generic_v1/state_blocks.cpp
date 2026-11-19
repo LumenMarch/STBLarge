@@ -12,10 +12,11 @@
 #include "model.cu"
 
 #if __has_include("models/deepseek_v41/state.h")
-#define CF(x) m->c.ds->x
-#define LF(l, x) (l).ds->x
-#define MF(x) m->ds->x
-#define DRAFTS m->ds->D
+#include "ds_compat.h"
+#define CF(x) V1_DSC(m->c)->x
+#define LF(l, x) V1_DSL(l)->x
+#define MF(x) V1_DS(m)->x
+#define DRAFTS V1_DS(m)->D
 #else
 #define CF(x) m->c.x
 #define LF(l, x) (l).x
@@ -33,8 +34,7 @@ static std::string at(const float *p) {  // buffer mark + float offset
 int main() {
     stbl_model *m = new stbl_model();
 #if __has_include("models/deepseek_v41/state.h")
-    m->ds = std::make_unique<DsState>();
-    m->c.ds = &m->ds->c;
+    V1_DS_MAKE(m);
 #endif
     Cfg &c = m->c;
     c.layers = 5, c.vocab = 1000, c.experts = 16, c.dim = 64, c.hc = 4;
@@ -45,11 +45,11 @@ int main() {
     m->ctx = 8192;
     m->L.resize(c.layers);
 #if __has_include("models/deepseek_v41/state.h")
-    m->ds->layer_ds.resize(c.layers);
-    for (int il = 0; il < c.layers; il++) m->L[il].ds = &m->ds->layer_ds[il];
-    m->ds->D.resize(3);
-    m->ds->draft_ds.resize(3);
-    for (int s = 0; s < 3; s++) m->ds->D[s].ds = &m->ds->draft_ds[s];
+    V1_DS(m)->layer_ds.resize(c.layers);
+    for (int il = 0; il < c.layers; il++) V1_DS_LAYER(m->L[il], &V1_DS(m)->layer_ds[il]);
+    V1_DS(m)->D.resize(3);
+    V1_DS(m)->draft_ds.resize(3);
+    for (int s = 0; s < 3; s++) V1_DS_LAYER(V1_DS(m)->D[s], &V1_DS(m)->draft_ds[s]);
 #else
     m->D.resize(3);
 #endif
@@ -66,7 +66,7 @@ int main() {
 #if __has_include("core/state_list.h")
     m->recipe = deepseek_v41_recipe();  // S6: the blocks come from the recipe's state list
 #if __has_include("core/drafter.h")
-    m->drafter = std::make_unique<DsDrafter>(m->ds.get());  // S8: the draft blocks' rings come from the drafter's list
+    m->drafter = std::make_unique<DsDrafter>(V1_DS(m));  // S8: the draft blocks' rings come from the drafter's list
     m->ext_next = false;
 #endif
     state_build(m);

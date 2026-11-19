@@ -1,10 +1,13 @@
 // split_engine.py: stbl/model.cu lines 240-287, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
-struct DsCfg;  // models/deepseek_v41/state.h
-struct DsLayer;
-struct DsState;
 class Recipe;  // core/recipe.h
+
+// A recipe's own data (models/<model_type>/; the core never looks inside): its state, made at LoadStep::kConfig and held by
+// stbl_model::rs, with Cfg::rc and Layer::rl pointing at its config fields and each layer's (main layers and the drafter's).
+struct RecipeState {
+    virtual ~RecipeState() = default;
+};
 
 // generic: mixed
 struct Cfg {
@@ -14,7 +17,7 @@ struct Cfg {
     int scratch = 0;  // the widest row of the recipe's steps in the shared scratch m->xq / m->t0 (DeepSeek: heads x head_dim)
     int xw = 0;  // the routed experts' width, their input and output (Recipe::expert_width: the model width but for LatentMoE)
     RouterSpec router;  // the routing rule (core/router.h), from the recipe
-    DsCfg *ds = nullptr;  // the DeepSeek-V4.1 fields (&stbl_model::ds->c)
+    void *rc = nullptr;  // the recipe's own config fields (in stbl_model::rs)
 };
 
 struct Linear {  // FP8 weight with E8M0 32x32 block scales, BF16 or F32
@@ -35,7 +38,7 @@ struct Layer {
     Linear sh_w1, sh_w2, sh_w3;
     ExpertLayout xs;  // the routed experts' segment table (core/expert_store.h)
     const ExpertOp *xop = nullptr;  // the routed experts' arithmetic (core/expert_store.h), from the recipe
-    DsLayer *ds = nullptr;  // the DeepSeek-V4.1 fields (in stbl_model::ds->layer_ds / draft_ds)
+    void *rl = nullptr;  // the recipe's own fields of the layer (in stbl_model::rs)
     LayerKind kind = LayerKind::kMoE;  // from the recipe (Recipe::layer_kind)
 };
 
