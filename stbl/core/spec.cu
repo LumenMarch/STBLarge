@@ -10,13 +10,12 @@ struct DraftRule {
 constexpr double kMgW[3] = {0.736, -0.837, 0.387}, kMgGate = 4.0;
 
 // generic: mixed
-// Drafts the kDsBlock tokens after `token`, the greedy token following the last position. ids[k] is
-// the guess for the position k + 1 after `token`; conf[k] its confidence logit. Returns kDsBlock; with a rule
+// Drafts the block's tokens after `token` (n of them; n 0: dspark_block_size), the greedy token following the last
+// position. ids[k] is the guess for the position k + 1 after `token`; conf[k] its confidence logit. Returns n; with a rule
 // (STBL_DRAFT_LAZY), only the drafts the rule verifies, their count (the rest: ids -1, conf NaN past the deciding one).
-// n (<= kMaxPos) other than kDsBlock: a longer block (more noise tokens); shift > 0: a relay, `token` taken to sit
+// n (<= kMaxPos) other than the block: a longer block (more noise tokens); shift > 0: a relay, `token` taken to sit
 // shift positions after the last position's successor (the window still ends at the last position).
-int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr, int n = kDsBlock,
-             int shift = 0) {
+int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule = nullptr, int n = 0, int shift = 0) {
     const Cfg &c = m->c;
     if (!m->ds->dspark) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
     if (m->pos < 2) throw std::runtime_error("draft needs at least two positions");
@@ -26,24 +25,25 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
     auto since = [](clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); };
     trace_ev(m, 'd', 0, 0);
     ds_flush(m);
-    const int i = m->pos - 1;
+    const int i = m->pos - 1, B = m->ds->dc.block, XE = m->ds->dc.experts;
+    if (n == 0) n = B;
     if (n < 1 || n > kMaxPos || shift < 0) throw std::runtime_error("bad draft block");
     const size_t H = (size_t)c.hc * c.dim;
     const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};
     int toks[kMaxPos];
-    for (int j = 0; j < n; j++) toks[j] = j == 0 ? token : kDsNoise;
+    for (int j = 0; j < n; j++) toks[j] = j == 0 ? token : m->ds->dc.noise;
     embed_rows(m, toks, n);
     for (int j = 0; j < n; j++) {
         stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : toks[j], c.dim, c.hc, m->st);
         CK(cudaMemcpyAsync(m->ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
-    m->ds->ds_nw_on = m->ds->ds_nowait && n == kDsBlock && !m->ds->ds_exp && m->ur;
+    m->ds->ds_nw_on = m->ds->ds_nowait && n == B && !m->ds->ds_exp && m->ur;
     if (m->ds->ds_nw_on) {  // STBL_DS_NOWAIT: which draft experts count as cached is fixed here, before any block runs
         m->ds->ds_nw_drafts++;
-        m->ds->ds_have.resize(m->ds->D.size() * kDsExperts);
+        m->ds->ds_have.resize(m->ds->D.size() * XE);
         for (size_t L = 0; L < m->ds->D.size(); L++)
-            for (int e = 0; e < kDsExperts; e++)
-                m->ds->ds_have[L * kDsExperts + e] = resident(m, (uint64_t)(c.layers + L) << 32 | (uint32_t)e);
+            for (int e = 0; e < XE; e++)
+                m->ds->ds_have[L * XE + e] = resident(m, (uint64_t)(c.layers + L) << 32 | (uint32_t)e);
     }
     for (int L = 0; L < (int)m->ds->D.size(); L++) ds_block(m, L, i, n, i + 1 + shift);
     m->ds->ds_nw_on = false;
@@ -63,7 +63,7 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
     if (!rule) head();
     const std::vector<float> xk = to_host(m, m->t0, n * c.dim);  // also completes the blocks (and the output head)
     trace_ev(m, 'h', 0, 0);
-    const int R = 256;
+    const int R = m->ds->dc.rank;  // the markov embedding's width
     auto confidence = [&](int k, const float *emb) {  // draft k's: its block output and the markov embedding of the token before
         double s = 0;
         for (int d = 0; d < c.dim; d++) s += (double)m->ds->ds_conf[d] * xk[(size_t)k * c.dim + d];
@@ -82,12 +82,13 @@ int ds_draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *r
             const double sec = draft + rule->a + rule->s * (nv + 1);
             return m->conf_price == 2 ? rate * sec - tokens : sec / tokens;
         };
-        auto p_right = [&](int k, float cf, double margin) {  // drafts past kDsBlock (STBL_DRAFT_EXT) with kDsExtBias
-            const double ext = k < kDsBlock ? 0.0 : kDsExtBias;
+        auto p_right = [&](int k, float cf, double margin) {  // drafts past the block (STBL_DRAFT_EXT) with kDsExtBias
+            const double ext = k < B ? 0.0 : kDsExtBias;
             return 1 / (1 + exp(-((mg ? kMgW[0] * cf + kMgW[1] + kMgW[2] * margin : 1.15 * cf - 0.1) + ext)));
         };
         const int V = m->draft_vocab > 0 && m->ds->ds_head8 ? std::min(m->draft_vocab, c.vocab) : c.vocab;  // rows scored
-        float hv[256 + 2];  // host: the markov embedding of the newest draft, then its top two values
+        std::vector<float> hvv(R + 2);  // host: the markov embedding of the newest draft, then its top two values
+        float *hv = hvv.data();
         int id[kMaxPos];
         std::copy_n(to_host(m, m->ds->ds_emb, R).data(), R, hv);
         int steps = 0;  // STBL_HEAD_DUMP: drafts whose argmax ran

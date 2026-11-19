@@ -10,6 +10,16 @@ struct DsCfg {
     std::vector<int> ratio, kv_source, index_source;
 };
 
+// The DSpark draft head's shape, from config.json (ds_draft_cfg in models/deepseek_v41/dspark_load.cu).
+struct DsDraftCfg {
+    int block = 0;             // dspark_block_size: positions of a draft block (the token and block - 1 noise tokens)
+    int noise = 0;             // dspark_noise_token_id
+    std::vector<int> targets;  // dspark_target_layer_ids: the main layers whose attention inputs it reads
+    int experts = 0, topk = 0; // dspark_n_routed_experts, dspark_num_experts_per_tok
+    int blocks = 0;            // num_nextn_predict_layers: its blocks (mtp.0 .. mtp.blocks - 1)
+    int rank = 0;              // dspark_markov_rank: the markov head's embedding width
+};
+
 struct DsLayer {
     void *wo_a8 = nullptr, *wo_a8s = nullptr;  // wo_a in its checkpoint FP8 (STBL_WOA8, default on; 0: wo_a in BF16)
     float *hc_fn[2], *hc_scale[2], *hc_base[2], *norm[2];  // [0] attention, [1] ffn
@@ -49,7 +59,7 @@ struct DsPf {
     size_t ldk = 0;
     float *cbs = nullptr;
     int *cnb = nullptr, *cpicks = nullptr;
-    float *mh = nullptr;  // DSpark: [128][3][dim], the last positions' target-layer inputs
+    float *mh = nullptr;  // DSpark: [128][targets][dim], the last positions' target-layer inputs
     // the pass's Engram rows, read in the background (pf_begin .. pf_end): eng_done[layer * n + j] 1 once in, 2 failed
     std::unique_ptr<std::atomic<uint8_t>[]> eng_done;
     std::future<void> eng_read;
@@ -78,8 +88,9 @@ struct DsState {
     int eng_direct = 3;
     // DSpark draft head (STBL_DSPARK, the checkpoint's mtp.*): layers, resident experts [3][128][slot] (STBL_DRAFT_RESIDENT=1;
     // else they live in the expert cache, and ds_hits / ds_misses count their lookups), main_x inputs mh
-    // [kMaxPos][3 targets][dim] of the last forward, draft windows filled through ds_pos
+    // [kMaxPos][targets][dim] of the last forward, draft windows filled through ds_pos
     bool dspark = false;
+    DsDraftCfg dc;  // its shape (config.json)
     std::vector<Layer> D;
     uint8_t *ds_exp = nullptr;
     uint64_t ds_hits = 0, ds_misses = 0;

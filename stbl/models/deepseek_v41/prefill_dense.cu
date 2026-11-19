@@ -37,7 +37,7 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
         d.cnb = a.devi(64);
         d.cpicks = a.devi((size_t)64 * c.ds->cand_blocks);
     }
-    d.mh = a.dev((size_t)128 * 3 * c.dim);
+    d.mh = a.dev((size_t)128 * std::max<size_t>(m->ds->dc.targets.size(), 1) * c.dim);
 }
 
 // The pass's start: the tokens' Engram history and rows (read in the background, first engram layer first, positions in
@@ -128,10 +128,11 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         pf_linear(m, p, l.ds->eng_kv, d.eng_kv, d.eng_vals, sn, true);
         stbl_pf_engram_gate(d.h, d.eng_kv, l.ds->eng_q, l.ds->eng_k, c.dim, c.hc, c.eps, sn, m->st);
     }
-    for (int t = 0; ds_n && t < 3; t++)
-        if (il == kDsTargets[t])
+    const std::vector<int> &tg = m->ds->dc.targets;
+    for (int t = 0; ds_n && t < (int)tg.size(); t++)
+        if (il == tg[t])
             for (int j = std::max(j0, n - ds_n); j < j0 + sn; j++)
-                stbl_hc_mean(d.mh + ((size_t)(j - (n - ds_n)) * 3 + t) * c.dim, d.h + (size_t)(j - j0) * H, c.hc, c.dim, m->st);
+                stbl_hc_mean(d.mh + ((size_t)(j - (n - ds_n)) * tg.size() + t) * c.dim, d.h + (size_t)(j - j0) * H, c.hc, c.dim, m->st);
     stbl_pf_hc_mixes(d.pre_attn, d.post, d.comb, d.h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
                      c.ds->sinkhorn, c.eps, c.ds->hc_eps, sn, d.part, m->st);
     stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);

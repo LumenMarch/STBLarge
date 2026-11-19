@@ -421,7 +421,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         m->ds->ds_pos = std::max(m->ds->ds_pos, P0 + n - ds_n);
         for (int a = 0; a < ds_n; a += kMaxPos) {
             const int cnt = std::min(kMaxPos, ds_n - a);
-            CK(cudaMemcpyAsync(m->ds->mh, d.mh + (size_t)a * 3 * c.dim, (size_t)cnt * 3 * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+            const size_t T = m->ds->dc.targets.size();
+            CK(cudaMemcpyAsync(m->ds->mh, d.mh + (size_t)a * T * c.dim, (size_t)cnt * T * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
             m->batch_pos0 = m->ds->ds_pos = P0 + n - ds_n + a;
             m->pos = m->batch_pos0 + cnt;
             ds_flush(m);

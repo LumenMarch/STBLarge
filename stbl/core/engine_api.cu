@@ -55,7 +55,7 @@ int stbl_rollback(stbl_model *m, int keep) {
             if (m->conf_log)
                 fprintf(m->conf_log, "K %d %.6f\n", keep, std::chrono::duration<double>(std::chrono::steady_clock::now() - m->round_t0).count());
         }
-        m->ext_next = m->ext_nv >= kDsBlock && keep > m->ext_nv;  // the round's 5 or more drafts all kept
+        m->ext_next = m->ds->dspark && m->ext_nv >= m->ds->dc.block && keep > m->ext_nv;  // the round's full block or more all kept
         m->ext_nv = 0;
         rollback(m, keep);
         return 0;
@@ -78,7 +78,7 @@ void stbl_reset(stbl_model *m) {
 }
 
 void stbl_draft_alt(const stbl_model *m, int *alt) {
-    std::copy(m->alt, m->alt + kDsBlock, alt);
+    std::copy(m->alt, m->alt + m->ds->dc.block, alt);
 }
 
 // generic: mixed
@@ -93,18 +93,19 @@ int stbl_draft(stbl_model *m, int token, int *ids, float *conf) {
             return d;
         };
         const int r = ds_draft(m, token, ids, conf);
-        if (m->draft_ext_log && m->pos + 1 + 5 + kDsBlock <= m->ctx) {  // STBL_DRAFT_EXT_LOG: the longer blocks and the relay too
-            float sec[4] = {lap()}, c6[6], c7[7], cr[kDsBlock];
-            int i6[6], i7[7], ir[kDsBlock];
-            ds_draft(m, token, i6, c6, nullptr, 6), sec[1] = lap();
-            ds_draft(m, token, i7, c7, nullptr, 7), sec[2] = lap();
-            ds_draft(m, ids[kDsBlock - 1], ir, cr, nullptr, kDsBlock, kDsBlock), sec[3] = lap();
+        const int B = r;  // the block (dspark_block_size)
+        if (m->draft_ext_log && B + 2 <= kMaxPos && m->pos + 1 + B + B <= m->ctx) {  // STBL_DRAFT_EXT_LOG: the longer blocks and the relay too
+            float sec[4] = {lap()}, c6[kMaxPos], c7[kMaxPos], cr[kMaxPos];
+            int i6[kMaxPos], i7[kMaxPos], ir[kMaxPos];
+            ds_draft(m, token, i6, c6, nullptr, B + 1), sec[1] = lap();
+            ds_draft(m, token, i7, c7, nullptr, B + 2), sec[2] = lap();
+            ds_draft(m, ids[B - 1], ir, cr, nullptr, B, B), sec[3] = lap();
             const int head[2] = {m->pos, token};
             fwrite(head, 4, 2, m->draft_ext_log);
-            fwrite(ids, 4, kDsBlock, m->draft_ext_log), fwrite(conf, 4, kDsBlock, m->draft_ext_log);
-            fwrite(i6, 4, 6, m->draft_ext_log), fwrite(c6, 4, 6, m->draft_ext_log);
-            fwrite(i7, 4, 7, m->draft_ext_log), fwrite(c7, 4, 7, m->draft_ext_log);
-            fwrite(ir, 4, kDsBlock, m->draft_ext_log), fwrite(cr, 4, kDsBlock, m->draft_ext_log);
+            fwrite(ids, 4, B, m->draft_ext_log), fwrite(conf, 4, B, m->draft_ext_log);
+            fwrite(i6, 4, B + 1, m->draft_ext_log), fwrite(c6, 4, B + 1, m->draft_ext_log);
+            fwrite(i7, 4, B + 2, m->draft_ext_log), fwrite(c7, 4, B + 2, m->draft_ext_log);
+            fwrite(ir, 4, B, m->draft_ext_log), fwrite(cr, 4, B, m->draft_ext_log);
             fwrite(sec, 4, 4, m->draft_ext_log);
         }
         return r;
@@ -126,7 +127,7 @@ int stbl_draft_lazy(const stbl_model *m) { return m->ds->dspark && m->draft_lazy
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {
         const DraftRule rule{a, s, draft_s};
-        int n = m->draft_ext && m->ext_next && m->pos + kDsExt <= m->ctx ? kDsExt : kDsBlock;
+        int n = m->draft_ext && m->ext_next && m->pos + kDsExt <= m->ctx ? kDsExt : m->ds->dc.block;
         if (m->conf_rounds < m->conf_force_blk.size() && m->conf_force_blk[m->conf_rounds] > 0 && m->pos + kDsExt <= m->ctx)
             n = m->conf_force_blk[m->conf_rounds];
         return ds_draft(m, token, ids, conf, &rule, n);

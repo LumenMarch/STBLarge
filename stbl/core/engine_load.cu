@@ -159,7 +159,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             throw std::runtime_error("layer " + std::to_string(il) + ": expert form not run by the core's MoE loops");
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
-    if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
+    if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, g, expert_bytes);  // before the cache is sized from free memory
     const char *hs = getenv("STBL_HEAD_SCREEN");
     m->head_screen = hs && hs[0] ? atoi(hs) : m->ds->ds_head8 || m->ds->ds_head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
@@ -424,7 +424,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (const char *k2 = strchr(hs, ',')) m->ev_soft_k = std::max(c.topk, std::min(atoi(k2 + 1), c.experts));
         if (m->ev_soft > 0) fprintf(stderr, "stbl: heat soft counts %g^(rank - %d) to rank %d\n", m->ev_soft, c.topk, m->ev_soft_k);
     }
-    m->ev_freq.assign((size_t)(c.layers + 3) * c.experts, 0.0);  // the draft blocks' too
+    m->ev_freq.assign((size_t)(c.layers + m->ds->D.size()) * c.experts, 0.0);  // the draft blocks' too
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_COSTLOG");
     // STBL_HEAD_DUMP=<dir>: the draft's FP8 head copy (head8.bin, head8_s.bin) and, per draft round with a rule
@@ -527,7 +527,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             const char *sl = strchr(c2, '/'), *cm = strchr(c2, ',');
             if (sl && (!cm || sl < cm)) {
                 const int b = atoi(sl + 1);
-                if (b != kDsBlock && b != kDsExt) throw std::runtime_error("bad STBL_CONF_FORCE block");
+                if (b != m->ds->dc.block && b != kDsExt) throw std::runtime_error("bad STBL_CONF_FORCE block");
                 m->conf_force_blk[i] = b;
             }
             const char *nx = strchr(c2, ',');

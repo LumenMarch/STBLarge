@@ -8,12 +8,11 @@
 // inputs of the target layers)); each draft layer keeps a 128-slot window of kv_norm(wkv(main_x_p)).
 // The window is filled lazily (ds_flush) so that positions a rollback drops never enter it.
 
-constexpr int kDsBlock = 5, kDsNoise = 128799, kDsExperts = 128, kDsTopk = 3;
-// STBL_DRAFT_EXT: a block of kDsExt positions (verify kDsExt + 1 <= kMaxPos); drafts past kDsBlock are accepted with
+// Its shape (block, noise token, target layers, experts, top k, blocks, markov rank) comes from config.json (DsDraftCfg).
+// STBL_DRAFT_EXT: a block of kDsExt positions (verify kDsExt + 1 <= kMaxPos); drafts past the block are accepted with
 // sigmoid(1.15 conf - 0.1 + kDsExtBias): their confidence runs high (~/research/stblarge/d7a-2026-11-10: 0.97 said, 0.89 right).
 constexpr int kDsExt = 7;
 constexpr double kDsExtBias = -0.5;
-constexpr int kDsTargets[3] = {37, 38, 39};
 
 // Writes the draft windows for positions ds_pos .. pos - 1, which belong to the last forward.
 void ds_flush(stbl_model *m) {
@@ -21,7 +20,7 @@ void ds_flush(stbl_model *m) {
     const Cfg &c = m->c;
     const int j0 = m->ds->ds_pos - m->batch_pos0, cnt = m->pos - m->ds->ds_pos;
     if (j0 < 0) throw std::runtime_error("draft window has a gap");
-    gemv_n(m, m->ds->ds_proj, m->t0, m->ds->mh + (size_t)j0 * 3 * c.dim, cnt, true);
+    gemv_n(m, m->ds->ds_proj, m->t0, m->ds->mh + (size_t)j0 * m->ds->dc.targets.size() * c.dim, cnt, true);
     stbl_rms_norm(m->ds->ds_mx, m->t0, m->ds->ds_main_norm, cnt, c.dim, c.eps, m->st);
     for (Layer &l : m->ds->D) {
         gemv_n(m, l.ds->wkv, m->t0, m->ds->ds_mx, cnt, true);
@@ -63,11 +62,11 @@ void ds_attention(stbl_model *m, Layer &l, int i, int n, int r0, const float *x,
     gemv_n(m, l.ds->wo_b, out, m->ds->low, n, true);
 }
 
-// Draft MoE: 128 experts, top 3, plus the shared expert.
+// Draft MoE: dspark_n_routed_experts (128), top dspark_num_experts_per_tok (3), plus the shared expert.
 void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
     const Cfg &c = m->c;
     Layer &l = m->ds->D[L];
-    const int E = kDsExperts, K = kDsTopk;
+    const int E = m->ds->dc.experts, K = m->ds->dc.topk;
     router_gemv(l, m->router, x, E, c.dim, n, m->st);
     stbl_sqrt_softplus(m->router, n * E, m->st);
     const std::vector<float> sc = to_host(m, m->router, n * E);

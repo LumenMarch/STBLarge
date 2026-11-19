@@ -62,9 +62,10 @@ void DsRecipe::layer_input(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     const size_t H = (size_t)c.hc * c.dim;
     if (m->L[il].ds->engram >= 0) engram(m, il, n);
-    for (int t = 0; m->ds->dspark && t < 3; t++)  // the draft head reads the attention input of its target layers
-        if (il == kDsTargets[t])
-            for (int j = 0; j < n; j++) stbl_hc_mean(m->ds->mh + ((size_t)j * 3 + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
+    const std::vector<int> &tg = m->ds->dc.targets;
+    for (int t = 0; m->ds->dspark && t < (int)tg.size(); t++)  // the draft head reads the attention input of its target layers
+        if (il == tg[t])
+            for (int j = 0; j < n; j++) stbl_hc_mean(m->ds->mh + ((size_t)j * tg.size() + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
 }
 
 // Part 0: the attention side's hc and norm, the attention's start; 1: its candidate blocks on the host; 2: the
