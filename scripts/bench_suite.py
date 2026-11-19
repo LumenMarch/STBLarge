@@ -187,6 +187,10 @@ def run(out_path, name, bench, lib_path, tokens=0):
     if tokens:  # --tokens：每轮生成上限再收紧（快速筛查；输出是完整跑法的前缀）
         cap = min(cap, tokens)
     ctx = -(-(sum(map(len, turns)) + len(turns) * (cap + 2) + 64) // 256) * 256
+    nospec = os.environ.get("SUITE_NOSPEC", "") not in ("", "0")  # SUITE_NOSPEC=1：不用草稿头，每轮只解一个 token（消融）
+    if nospec:  # 不载入草稿头；输出头筛选照常（默认它跟着草稿头开）
+        os.environ["STBL_DSPARK"] = "0"
+        os.environ.setdefault("STBL_HEAD_SCREEN", "1")
     os.environ.setdefault("STBL_DSPARK", "1")
 
     lib = ctypes.CDLL(lib_path)
@@ -324,7 +328,9 @@ def run(out_path, name, bench, lib_path, tokens=0):
         while len(out) < cap and out[-1] != eos:
             d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
             t1 = time.time()
-            if lazy:
+            if nospec:
+                n_d, t2 = 0, t1
+            elif lazy:
                 n_d = check(lib.stbl_draft_auto(m, out[-1], d, conf, *cost.fit(), draft_avg))
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
@@ -347,7 +353,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
                     sys.exit(f"suite: replay left its rounds at {rnd}")
                 keep = ref_keep[rnd]
             rnd += 1
-            check(lib.stbl_rollback(m, keep))  # 引擎里只留下已输出 token 之前的位置（最后一个输出 token 尚未喂入）
+            if not nospec:  # SUITE_NOSPEC：一个位置的前向没有要退回的
+                check(lib.stbl_rollback(m, keep))  # 引擎里只留下已输出 token 之前的位置（最后一个输出 token 尚未喂入）
             passes += 1
             if plog:
                 plog[-1][1] = k
@@ -385,7 +392,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
            "prefill_tok_s": round(sum(map(len, fed)) / pre, 2),
            "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
            "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3),
-           **counter_fields(dsum, max(gen, 1), sum(s["passes"] for s in stats))}
+           **counter_fields(dsum, max(gen, 1), sum(s["passes"] for s in stats)), **({"nospec": True} if nospec else {})}
     json.dump({"name": name, "fed_ids": fed, "gen_ids": gens, "top": "top1" if screen else "top2",
                "text": [tok.decode(g) for g in gens]}, open(f"{out_path}/{name}.ids.json", "w"), ensure_ascii=False)
     np.savez(f"{out_path}/{name}.top.npz", *top2)
