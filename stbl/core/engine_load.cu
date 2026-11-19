@@ -218,7 +218,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const size_t P = (size_t)kMaxPos * c.topk;
         m->wave = 1;
         m->wave_x = dalloc((size_t)kMaxPos * c.dim), m->wave_xq = dalloc((size_t)kMaxPos * c.xw), m->wave_eo = dalloc(P * c.xw);
-        m->wave_g = dalloc(P * c.inter), m->wave_u = dalloc(P * c.inter), m->wave_mid = dalloc(P * c.inter);
+        m->wave_g = dalloc(P * gi), m->wave_u = dalloc(P * c.inter), m->wave_mid = dalloc(P * c.inter);
         CK(cudaMallocHost(&m->wave_eq, kMaxPos * sizeof(int)));
         CK(cudaEventCreateWithFlags(&m->wave_ev, cudaEventDisableTiming));
     }

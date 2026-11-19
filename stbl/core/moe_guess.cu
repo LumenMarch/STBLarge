@@ -22,9 +22,9 @@ void spec_front(stbl_model *m, int t, int n) {
 
 // In layer il's back half once its cached experts are queued: layer il + 1's uncached set and stale-router scores now,
 // the cached share of il's routing weights; spec 1: the stream without the missing experts' outputs (their output
-// rows zeroed, the missing experts write them later) and the guess on it.
+// rows zeroed, the missing experts write them later) and the guess on it. wk: kOnOutput's routing weights [n][K] (else null).
 void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order,
-                const std::vector<int> &routed_all, const std::vector<char> &missing) {
+                const std::vector<int> &routed_all, const std::vector<char> &missing, const float *wk) {
     const Cfg &c = m->c;
     const int E = c.experts, K = c.topk, t = il + 1;
     m->sp_cold.assign(E, 0);
@@ -62,15 +62,15 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
         for (int i = 0; i < K; i++)
             if (miss(order[j][i])) CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.xw, 0, (size_t)c.xw * 4, m->st));
     const std::vector<int> ids = sum_ids(m->L[il], order);
-    moe_sum(m, il, m->sp_sub0, nullptr, ids.empty() ? nullptr : ids.data(), n);
+    moe_sum(m, il, m->sp_sub0, wk, ids.empty() ? nullptr : ids.data(), n);
     m->recipe->guess_back(m, il, m->sp_sub0, n);
     spec_front(m, t, n);
 }
 
 // STBL_SPEC_PF: the stream without layer il's missing experts on the main stream, then the guess for il + 1 on sp_st
-// (its kernels run beside the missing experts; it reads no buffer they write).
+// (its kernels run beside the missing experts; it reads no buffer they write). wk as spec_guess.
 void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int>> &order,
-                 const std::vector<int> &routed_all, const std::vector<char> &missing) {
+                 const std::vector<int> &routed_all, const std::vector<char> &missing, const float *wk) {
     const Cfg &c = m->c;
     const int K = c.topk;
     for (int j = 0; j < n; j++)
@@ -78,7 +78,7 @@ void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
             if (missing[std::find(routed_all.begin(), routed_all.end(), order[j][i]) - routed_all.begin()])
                 CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.xw, 0, (size_t)c.xw * 4, m->st));
     const std::vector<int> ids = sum_ids(m->L[il], order);
-    moe_sum(m, il, m->sp_sub0, nullptr, ids.empty() ? nullptr : ids.data(), n);
+    moe_sum(m, il, m->sp_sub0, wk, ids.empty() ? nullptr : ids.data(), n);
     m->recipe->guess_back(m, il, m->sp_sub0, n);
     CK(cudaEventRecord(m->sp_ready, m->st));
     cudaStream_t main = m->st;

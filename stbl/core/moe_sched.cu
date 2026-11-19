@@ -115,11 +115,11 @@ void moe_front(stbl_model *m, int il, const float *x, int n, const float *res = 
 
 // STBL_SPEC (defined after engram()).
 void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order,
-                const std::vector<int> &routed_all, const std::vector<char> &missing);
+                const std::vector<int> &routed_all, const std::vector<char> &missing, const float *wk);
 void spec_after(stbl_model *m, int il, int n, const float *out);
 void spec_record(stbl_model *m, int il, int n, const std::vector<float> &sc, const std::vector<std::vector<int>> &order);
 void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int>> &order,
-                 const std::vector<int> &routed_all, const std::vector<char> &missing);
+                 const std::vector<int> &routed_all, const std::vector<char> &missing, const float *wk);
 std::vector<int> spec_rank(const stbl_model *m, int t, int n);
 
 // The back half: routing on the host, the routed experts (reading the missing ones), the sum into out.
@@ -132,7 +132,6 @@ void wave_unpin(stbl_model *m) {
     m->wave_pin.clear();
 }
 
-// generic: mixed
 void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int>> &order, const std::vector<int> &routed_all,
                  const std::vector<char> &missing) {
     const Cfg &c = m->c;
@@ -176,42 +175,51 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
         }
     }
     if (es.empty()) return;
-    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[2];  // (three matrices, weights in the act: load checks)
+    const ExpertOp &xo = *l.xop;
+    // as moe()'s run_set: two matrices, gate and up in matrix 0 (2 inter rows a pair in wave_g, act2 reads its halves);
+    // kOnOutput: act gets no weights (moe()'s sum multiplies them onto the outputs it takes from wave_eo)
+    const bool two = xo.matrices == 2, onout = xo.at == WeightAt::kOnOutput;
+    const int NM = two ? 1 : 2;
+    const size_t GI = (size_t)(two ? 2 : 1) * c.inter;
+    const uint64_t up = l.xs.mat_at[1], down = l.xs.mat_at[xo.matrices - 1];
     const bool fq = (m->fuse & 2) && c.inter % 32 == 0;
     const int XW = c.xw;
     cudaStream_t main = m->st;
     m->st = m->sp_st;
     CK(cudaMemcpyAsync(m->wave_x, m->sp_xn, (size_t)P * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-    const ExpertOp &xo = *l.xop;
     xo.in_quant(m->wave_xq, m->recipe->expert_input(m, t, m->sp_xn, P), P * XW, m->st);
     int q = 0;
     for (size_t u0 = 0; u0 < es.size(); u0 += kMxBatch / 2) {
         const int ne = (int)std::min<size_t>(kMxBatch / 2, es.size() - u0), q0 = q;
-        std::vector<const void *> w(2 * ne), wd(ne);
-        std::vector<int> nc(2 * ne);
-        std::vector<const float *> x(2 * ne * 8), xd(ne * 8);
-        std::vector<float *> y(2 * ne * 8), yd(ne * 8);
+        std::vector<const void *> w(NM * ne), wd(ne);
+        std::vector<int> nc(NM * ne);
+        std::vector<const float *> x(NM * ne * 8), xd(ne * 8);
+        std::vector<float *> y(NM * ne * 8), yd(ne * 8);
         std::vector<float> ws;
         for (int g = 0; g < ne; g++) {
             const int e = es[u0 + g];
-            w[g] = ptr[e], w[ne + g] = ptr[e] + up, wd[g] = ptr[e] + down;
+            w[g] = ptr[e], wd[g] = ptr[e] + down;
+            if (!two) w[ne + g] = ptr[e] + up;
             int col = 0;
             for (auto [j, wt] : by[e]) {
                 ws.push_back(wt);
-                x[g * 8 + col] = x[(ne + g) * 8 + col] = m->wave_xq + (size_t)j * XW;
-                y[g * 8 + col] = m->wave_g + (size_t)q * c.inter, y[(ne + g) * 8 + col] = m->wave_u + (size_t)q * c.inter;
+                x[g * 8 + col] = m->wave_xq + (size_t)j * XW;
+                y[g * 8 + col] = m->wave_g + (size_t)q * GI;
+                if (!two) x[(ne + g) * 8 + col] = m->wave_xq + (size_t)j * XW, y[(ne + g) * 8 + col] = m->wave_u + (size_t)q * c.inter;
                 xd[g * 8 + col] = m->wave_mid + (size_t)q * c.inter, yd[g * 8 + col] = m->wave_eo + (size_t)q * XW;
                 m->wave_cols.emplace_back(j, e, wt);
                 col++, q++;
             }
-            nc[g] = nc[ne + g] = col;
+            nc[g] = col;
+            if (!two) nc[ne + g] = col;
         }
-        xo.gemv(m, w, nc.data(), x.data(), y.data(), 2 * ne, c.inter, XW);
+        xo.gemv(m, w, nc.data(), x.data(), y.data(), NM * ne, (int)GI, XW);
         for (int a = q0; a < q; a += kMxBatch) {
             const int cnt = std::min<int>(kMxBatch, q - a);
             float *mid = m->wave_mid + (size_t)a * c.inter;
-            const float *g = m->wave_g + (size_t)a * c.inter, *u = m->wave_u + (size_t)a * c.inter;
-            xo.act(mid, g, u, ws.data() + (a - q0), cnt, c.swiglu_limit, c.inter, fq, m->st);
+            const float *wq = onout ? nullptr : ws.data() + (a - q0);
+            if (two) xo.act2(mid, m->wave_g + (size_t)a * GI, wq, cnt, c.swiglu_limit, c.inter, fq, m->st);
+            else xo.act(mid, m->wave_g + (size_t)a * c.inter, m->wave_u + (size_t)a * c.inter, wq, cnt, c.swiglu_limit, c.inter, fq, m->st);
         }
         if (!fq) xo.mid_quant(m->wave_mid + (size_t)q0 * c.inter, (q - q0) * c.inter, m->st);
         xo.gemv(m, wd, nc.data(), xd.data(), yd.data(), ne, XW, c.inter);
@@ -220,6 +228,18 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
     m->st = main;
     m->wave_layer = t, m->wave_rows = P;
     m->wave_st[0]++, m->wave_st[1] += q, m->wave_st[7] += es.size();
+}
+
+// kOnOutput's routing weights [n][K] on the host (ExpertOp::sum's w), from the scores sc [n][E], the routed order and each
+// position's sum of its top-k scores; empty for weights in the act.
+std::vector<float> onout_weights(const stbl_model *m, int il, const std::vector<float> &sc, const std::vector<std::vector<int>> &order,
+                                 const std::vector<float> &sum) {
+    std::vector<float> wk;
+    if (m->L[il].xop->at != WeightAt::kOnOutput) return wk;
+    const int E = m->c.experts;
+    for (size_t j = 0; j < order.size(); j++)
+        for (int e : order[j]) wk.push_back(route_weight(m->c.router, sc[j * E + e], sum[j]));
+    return wk;
 }
 
 // Layer il's FFN output out [n][dim]: its routed experts' outputs moe_eo [n][K][xw] summed with the shared FFN's moe_out
@@ -660,9 +680,10 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     }
     mark(m, T_EXPERT);
     run_experts(false);
+    const std::vector<float> wsp = onout ? onout_weights(m, il, sc, order, sum) : std::vector<float>();  // the guesses' sums
     if (m->spec && il + 1 < c.layers) {
         if (pred_due) make_pred();
-        spec_guess(m, il, n, sc, order, routed_all, missing);
+        spec_guess(m, il, n, sc, order, routed_all, missing, onout ? wsp.data() : nullptr);
     }
     auto read_ms = [&] {  // STBL_SPEC_WAIT: the reads this layer waits for at the drive's speed D (core/calib.cu)
         size_t pcs = ps.size();
@@ -800,7 +821,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         UrWait w;
         uring_submit(m, ps, w, xe ? &per : nullptr, xe ? &per3 : nullptr);
         q0 = std::chrono::steady_clock::now();
-        spec_launch(m, il, n, order, routed_all, missing);
+        spec_launch(m, il, n, order, routed_all, missing, onout ? wsp.data() : nullptr);
         trace_ev(m, 'S', il, (int)std::min<long>(32767, std::chrono::duration_cast<std::chrono::microseconds>(
                                                                std::chrono::steady_clock::now() - q0).count()));
         while (w.left.load()) {
