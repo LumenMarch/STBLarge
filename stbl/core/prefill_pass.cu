@@ -22,6 +22,7 @@ void pf_dump_bf16(stbl_model *m, FILE *f, int il, int n, int pos, const float *x
 // One pass: positions m->pos .. m->pos + n - 1. Returns the greedy token after the last; logits (if given) its logits.
 int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_out) {
     const Cfg &c = m->c;
+    DsPf &d = m->ds->pf;
     const int P0 = m->pos, S = p.sub, E = c.experts, K = c.topk, hd = c.ds->head_dim;
     const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.ds->heads * c.ds->head_dim;
     auto t_last = std::chrono::steady_clock::now();
@@ -33,7 +34,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::future<void> eng_read;
     if (nl) {
         if (m->ds->eng_ring.ur) row_reap(m->ds->eng_ring, -1);
-        eng_read = std::async(std::launch::async, [m, &p, n, erows, nl, done = eng_done.get()] {
+        eng_read = std::async(std::launch::async, [m, &d, &p, n, erows, nl, done = eng_done.get()] {
             std::atomic<int> next{0};
             std::atomic<bool> ok{true};
             const int H0 = (int)m->ds->history.size() - n;
@@ -49,7 +50,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     const std::vector<int64_t> rows = engram_rows(m, li, H0 + j);
                     bool good = true;
                     for (int r = 0; r < erows; r++) {
-                        uint8_t *dst = p.eng_stage + (((size_t)li * p.ncap + j) * erows + r) * 264;
+                        uint8_t *dst = d.eng_stage + (((size_t)li * p.ncap + j) * erows + r) * 264;
                         if (!row_part_read(l.ds->eng_rows, 0, (uint64_t)rows[r], dst, bounce, A) ||
                             !row_part_read(l.ds->eng_rows, 1, (uint64_t)rows[r], dst + 256, bounce, A))
                             good = false;
@@ -70,7 +71,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     {
         std::vector<float> one((size_t)n * c.hc, 0.f);
         for (int j = 0; j < n; j++) one[(size_t)j * c.hc] = 1.f;
-        CK(cudaMemcpyAsync(p.pre_mix, one.data(), one.size() * 4, cudaMemcpyHostToDevice, m->st));
+        CK(cudaMemcpyAsync(d.pre_mix, one.data(), one.size() * 4, cudaMemcpyHostToDevice, m->st));
         for (int j0 = 0; j0 < n; j0 += S) {
             const int sn = std::min(S, n - j0);
             if (m->emb.fd[0] >= 0) {
@@ -80,11 +81,11 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     if (!row_read(m->emb, (uint64_t)tokens[j0 + j], (uint8_t *)p.emb_stage + j * row))
                         throw std::runtime_error("embedding row read failed");
                 CK(cudaMemcpyAsync(p.emb_dev, p.emb_stage, sn * row, cudaMemcpyHostToDevice, m->st));
-                stbl_pf_embed(p.h, p.emb_dev, nullptr, c.dim, c.hc, sn, m->st);
+                stbl_pf_embed(d.h, p.emb_dev, nullptr, c.dim, c.hc, sn, m->st);
             } else {
-                stbl_pf_embed(p.h, m->embed, p.tok_dev + j0, c.dim, c.hc, sn, m->st);
+                stbl_pf_embed(d.h, m->embed, p.tok_dev + j0, c.dim, c.hc, sn, m->st);
             }
-            stbl_f32_to_bf16_async(p.hb + (size_t)j0 * H, p.h, (size_t)sn * H, m->st);
+            stbl_f32_to_bf16_async(d.hb + (size_t)j0 * H, d.h, (size_t)sn * H, m->st);
         }
         CK(cudaStreamSynchronize(m->st));  // `one` goes out of scope
     }
@@ -212,13 +213,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // first group come from the state)
             const int lead = ratio > 1 ? P0 % ratio : 0;
             if (l.ds->kv_source && ratio > 1 && lead) {
-                CK(cudaMemcpyAsync(p.compk + (size_t)(8 - lead) * hd, l.ds->comp_state_kv, (size_t)lead * hd * 4, cudaMemcpyDeviceToDevice, m->st));
-                CK(cudaMemcpyAsync(p.compg + (size_t)(8 - lead) * hd, l.ds->comp_state_sc, (size_t)lead * hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                CK(cudaMemcpyAsync(d.compk + (size_t)(8 - lead) * hd, l.ds->comp_state_kv, (size_t)lead * hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                CK(cudaMemcpyAsync(d.compg + (size_t)(8 - lead) * hd, l.ds->comp_state_sc, (size_t)lead * hd * 4, cudaMemcpyDeviceToDevice, m->st));
             }
-            float *compk = p.compk + (size_t)8 * hd, *compg = p.compg + (size_t)8 * hd;  // row j: position P0 + j
+            float *compk = d.compk + (size_t)8 * hd, *compg = d.compg + (size_t)8 * hd;  // row j: position P0 + j
             for (int j0 = 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0), pos0 = P0 + j0;
-                stbl_bf16_to_f32_async(p.h, p.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
+                stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
                 if (l.ds->engram >= 0) {
                     const int li = l.ds->engram;
                     for (int j = j0; j < j0 + sn; j++) {  // this sub-chunk's rows
@@ -226,43 +227,43 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         while ((v = eng_done[(size_t)li * n + j].load()) == 0) std::this_thread::yield();
                         if (v == 2) throw std::runtime_error("engram row read failed");
                     }
-                    CK(cudaMemcpyAsync(p.eng_raw, p.eng_stage + ((size_t)li * p.ncap + j0) * erows * 264, (size_t)sn * erows * 264,
+                    CK(cudaMemcpyAsync(d.eng_raw, d.eng_stage + ((size_t)li * p.ncap + j0) * erows * 264, (size_t)sn * erows * 264,
                                        cudaMemcpyHostToDevice, m->st));
-                    stbl_engram_rows(p.eng_vals, p.eng_raw, sn * erows, m->st);
-                    pf_linear(m, p, l.ds->eng_kv, p.eng_kv, p.eng_vals, sn, true);
-                    stbl_pf_engram_gate(p.h, p.eng_kv, l.ds->eng_q, l.ds->eng_k, c.dim, c.hc, c.eps, sn, m->st);
+                    stbl_engram_rows(d.eng_vals, d.eng_raw, sn * erows, m->st);
+                    pf_linear(m, p, l.ds->eng_kv, d.eng_kv, d.eng_vals, sn, true);
+                    stbl_pf_engram_gate(d.h, d.eng_kv, l.ds->eng_q, l.ds->eng_k, c.dim, c.hc, c.eps, sn, m->st);
                 }
                 for (int t = 0; ds_n && t < 3; t++)
                     if (il == kDsTargets[t])
                         for (int j = std::max(j0, n - ds_n); j < j0 + sn; j++)
-                            stbl_hc_mean(p.mh + ((size_t)(j - (n - ds_n)) * 3 + t) * c.dim, p.h + (size_t)(j - j0) * H, c.hc, c.dim, m->st);
-                stbl_pf_hc_mixes(p.pre_attn, p.post, p.comb, p.h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
-                                 c.ds->sinkhorn, c.eps, c.ds->hc_eps, sn, p.part, m->st);
-                stbl_hc_pre_n(p.t0, p.h, p.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
-                if (m->dump_attn) pf_dump_bf16(m, m->dump_attn, il, sn, pos0, p.t0, nullptr, 0);
-                stbl_rms_norm(p.xn, p.t0, l.ds->norm[0], sn, c.dim, c.eps, m->st);
+                            stbl_hc_mean(d.mh + ((size_t)(j - (n - ds_n)) * 3 + t) * c.dim, d.h + (size_t)(j - j0) * H, c.hc, c.dim, m->st);
+                stbl_pf_hc_mixes(d.pre_attn, d.post, d.comb, d.h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
+                                 c.ds->sinkhorn, c.eps, c.ds->hc_eps, sn, d.part, m->st);
+                stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
+                if (m->dump_attn) pf_dump_bf16(m, m->dump_attn, il, sn, pos0, d.t0, nullptr, 0);
+                stbl_rms_norm(p.xn, d.t0, l.ds->norm[0], sn, c.dim, c.eps, m->st);
                 pf_mark(m, p, 0, t_last);
                 // attention products (attention() part 0)
-                float *kvs = p.kvs + (size_t)j0 * hd;
-                pf_linear(m, p, l.ds->wq_a, p.t0, p.xn, sn, true);
-                stbl_rms_norm(p.qr, p.t0, l.ds->q_norm, sn, c.ds->q_rank, c.eps, m->st);
-                pf_linear(m, p, l.ds->wkv, p.t0, p.xqs, sn, true, l.ds->wq_a.type == DT_F8_E4M3);
-                stbl_rms_norm(kvs, p.t0, l.ds->kv_norm, sn, hd, c.eps, m->st);
+                float *kvs = d.kvs + (size_t)j0 * hd;
+                pf_linear(m, p, l.ds->wq_a, d.t0, p.xn, sn, true);
+                stbl_rms_norm(d.qr, d.t0, l.ds->q_norm, sn, c.ds->q_rank, c.eps, m->st);
+                pf_linear(m, p, l.ds->wkv, d.t0, p.xqs, sn, true, l.ds->wq_a.type == DT_F8_E4M3);
+                stbl_rms_norm(kvs, d.t0, l.ds->kv_norm, sn, hd, c.eps, m->st);
                 stbl_rope_n(kvs, hd, rope_t + (size_t)pos0 * c.ds->rope, sn, 1, hd, c.ds->rope, 0, m->st);
                 stbl_act_quant_fp8(kvs, sn * hd, m->st);
-                pf_linear(m, p, l.ds->wq_b, p.q, p.qr, sn, true);
-                stbl_rope_n(p.q, qd, rope_t + (size_t)pos0 * c.ds->rope, sn, c.ds->heads, hd, c.ds->rope, 0, m->st);
+                pf_linear(m, p, l.ds->wq_b, d.q, d.qr, sn, true);
+                stbl_rope_n(d.q, qd, rope_t + (size_t)pos0 * c.ds->rope, sn, c.ds->heads, hd, c.ds->rope, 0, m->st);
                 if (ratio) {
                     if (l.ds->kv_source) {
                         pf_linear(m, p, l.ds->comp_wkv, compk + (size_t)j0 * hd, p.xn, sn, ratio == 1);
                         if (ratio > 1) pf_linear(m, p, l.ds->comp_gate, compg + (size_t)j0 * hd, p.xn, sn, false);
                     }
                     if (l.ds->index_source) {
-                        pf_linear(m, p, l.ds->idx_wq_b, p.idx_q, p.qr, sn, true);
-                        stbl_rope_n(p.idx_q, (size_t)c.ds->ih * c.ds->idim, rope_t + (size_t)pos0 * c.ds->rope, sn, c.ds->ih, c.ds->idim, c.ds->rope, 0, m->st);
-                        stbl_act_quant_fp4(p.idx_q, sn * c.ds->ih * c.ds->idim, 32, 0, m->st);
-                        pf_linear(m, p, l.ds->idx_proj, p.idx_w, p.xn, sn, true);
-                        stbl_scale_bf16(p.idx_w, (float)(1.0 / sqrt((double)c.ds->idim) * (1.0 / sqrt((double)c.ds->ih))), sn * c.ds->ih, m->st);
+                        pf_linear(m, p, l.ds->idx_wq_b, d.idx_q, d.qr, sn, true);
+                        stbl_rope_n(d.idx_q, (size_t)c.ds->ih * c.ds->idim, rope_t + (size_t)pos0 * c.ds->rope, sn, c.ds->ih, c.ds->idim, c.ds->rope, 0, m->st);
+                        stbl_act_quant_fp4(d.idx_q, sn * c.ds->ih * c.ds->idim, 32, 0, m->st);
+                        pf_linear(m, p, l.ds->idx_proj, d.idx_w, p.xn, sn, true);
+                        stbl_scale_bf16(d.idx_w, (float)(1.0 / sqrt((double)c.ds->idim) * (1.0 / sqrt((double)c.ds->ih))), sn * c.ds->ih, m->st);
                     }
                 }
                 pf_mark(m, p, 1, t_last);
@@ -277,13 +278,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                                 stbl_rms_norm(lat, compk + (size_t)(gs - P0) * hd, l.ds->comp_norm, ng, hd, c.eps, m->st);
                             } else {
                                 const long r0 = (long)gs * ratio - P0;  // row of the group's first position (>= -lead)
-                                stbl_pf_compress_pool(p.lat, compk + r0 * hd, compg + r0 * hd, ratio, hd, ng, m->st);
-                                stbl_rms_norm(lat, p.lat, l.ds->comp_norm, ng, hd, c.eps, m->st);
+                                stbl_pf_compress_pool(d.lat, compk + r0 * hd, compg + r0 * hd, ratio, hd, ng, m->st);
+                                stbl_rms_norm(lat, d.lat, l.ds->comp_norm, ng, hd, c.eps, m->st);
                             }
                             if (l.ds->index_source) {  // index keys from the latents before their RoPE
                                 float *key = l.ds->idx_k + (size_t)gs * c.ds->idim;
-                                pf_linear(m, p, l.ds->idx_wk, p.keys, lat, ng, true);
-                                stbl_rms_norm(key, p.keys, l.ds->idx_k_norm, ng, c.ds->idim, c.eps, m->st);
+                                pf_linear(m, p, l.ds->idx_wk, d.keys, lat, ng, true);
+                                stbl_rms_norm(key, d.keys, l.ds->idx_k_norm, ng, c.ds->idim, c.eps, m->st);
                                 stbl_pf_rope(key, c.ds->idim, m->ds->rope_comp, gs * ratio, ratio, ng, 1, c.ds->idim, c.ds->rope, 0, m->st);
                                 stbl_act_quant_fp4(key, ng * c.ds->idim, 32, 0, m->st);
                             }
@@ -297,31 +298,31 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 // sparse attention (part 2)
                 const int rs = ratio ? pick_ratio(c, il) : 0, last = pos0 + sn - 1;
                 const int nmax = std::min(c.ds->window, last + 1) + (ratio ? std::min(c.ds->index_topk, (last + 1) / rs) : 0);
-                stbl_pf_sparse_attn(p.o - (size_t)j0 * qd, p.q - (size_t)j0 * qd, l.ds->win_kv, c.ds->window,
-                                    ratio ? m->L[owner_of(c, il)].ds->comp_kv : l.ds->win_kv, p.kvs, p.picks, c.ds->index_topk, c.ds->index_topk,
-                                    rs, P0, j0, sn, nmax, l.ds->sinks, c.ds->heads, hd, (float)(1.0 / sqrt((double)hd)), p.attn_sc, m->st);
+                stbl_pf_sparse_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, l.ds->win_kv, c.ds->window,
+                                    ratio ? m->L[owner_of(c, il)].ds->comp_kv : l.ds->win_kv, d.kvs, d.picks, c.ds->index_topk, c.ds->index_topk,
+                                    rs, P0, j0, sn, nmax, l.ds->sinks, c.ds->heads, hd, (float)(1.0 / sqrt((double)hd)), d.attn_sc, m->st);
                 pf_mark(m, p, 3, t_last);
-                stbl_rope_n(p.o, qd, rope_t + (size_t)pos0 * c.ds->rope, sn, c.ds->heads, hd, c.ds->rope, 1, m->st);
-                stbl_act_quant_fp8(p.o, sn * (int)qd, m->st);
+                stbl_rope_n(d.o, qd, rope_t + (size_t)pos0 * c.ds->rope, sn, c.ds->heads, hd, c.ds->rope, 1, m->st);
+                stbl_act_quant_fp8(d.o, sn * (int)qd, m->st);
                 if (l.ds->wo_a8)
-                    stbl_pf_strided(p.low, l.ds->wo_a8, 2, l.ds->wo_a8s, p.o, (int)qd, c.ds->o_groups * c.ds->o_rank, c.ds->o_groups * c.ds->o_rank,
+                    stbl_pf_strided(d.low, l.ds->wo_a8, 2, l.ds->wo_a8s, d.o, (int)qd, c.ds->o_groups * c.ds->o_rank, c.ds->o_groups * c.ds->o_rank,
                                     (int)qd / c.ds->o_groups, sn, 1, c.ds->o_rank, m->st);
                 else
-                    stbl_pf_strided(p.low, l.ds->wo_a.w, 1, nullptr, p.o, (int)qd, c.ds->o_groups * c.ds->o_rank, c.ds->o_groups * c.ds->o_rank,
+                    stbl_pf_strided(d.low, l.ds->wo_a.w, 1, nullptr, d.o, (int)qd, c.ds->o_groups * c.ds->o_rank, c.ds->o_groups * c.ds->o_rank,
                                     (int)qd / c.ds->o_groups, sn, 1, c.ds->o_rank, m->st);
-                pf_linear(m, p, l.ds->wo_b, p.sub_out, p.low, sn, true);
+                pf_linear(m, p, l.ds->wo_b, p.sub_out, d.low, sn, true);
                 // the FFN input, the routers, the shared expert
-                stbl_hc_post_n(p.res, p.sub_out, p.h, p.post, p.comb, c.hc, c.dim, sn, m->st);
-                stbl_pf_hc_mixes(p.pre_ffn + (size_t)j0 * c.hc, p.post2 + (size_t)j0 * c.hc, p.comb2 + (size_t)j0 * c.hc * c.hc,
-                                 p.res, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1], c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps, sn,
-                                 p.part, m->st);
-                stbl_hc_pre_n(p.t0, p.res, p.pre_attn, c.hc, c.dim, sn, m->st);
-                stbl_rms_norm(p.xn, p.t0, l.ds->norm[1], sn, c.dim, c.eps, m->st);
+                stbl_hc_post_n(d.res, p.sub_out, d.h, d.post, d.comb, c.hc, c.dim, sn, m->st);
+                stbl_pf_hc_mixes(d.pre_ffn + (size_t)j0 * c.hc, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc,
+                                 d.res, l.ds->hc_fn[1], l.ds->hc_scale[1], l.ds->hc_base[1], c.hc, c.dim, c.ds->sinkhorn, c.eps, c.ds->hc_eps, sn,
+                                 d.part, m->st);
+                stbl_hc_pre_n(d.t0, d.res, d.pre_attn, c.hc, c.dim, sn, m->st);
+                stbl_rms_norm(p.xn, d.t0, l.ds->norm[1], sn, c.dim, c.eps, m->st);
                 if (m->dump_moe) {
                     const std::vector<float> xh = to_host(m, p.xn, sn * c.dim);
                     dbg_x.insert(dbg_x.end(), xh.begin(), xh.end());
                 }
-                stbl_f32_to_bf16_async(p.hb + (size_t)j0 * H, p.res, (size_t)sn * H, m->st);  // hb now holds res
+                stbl_f32_to_bf16_async(d.hb + (size_t)j0 * H, d.res, (size_t)sn * H, m->st);  // hb now holds res
                 if (l.gate16) stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                 else stbl_pf_strided(p.router, l.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
                 route_scores(c.router, p.router, sn * E, m->st);
@@ -334,15 +335,15 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 }
                 float *xq = p.xq + (size_t)j0 * c.dim;
                 stbl_act_quant_fp8_to(xq, p.xn, sn * c.dim, m->st);
-                pf_linear(m, p, l.sh_w1, p.moe_g_s, xq, sn, true, true);
-                pf_linear(m, p, l.sh_w3, p.moe_u_s, xq, sn, true, true);
-                stbl_swiglu(p.moe_mid_s, p.moe_g_s, p.moe_u_s, 1.f, c.swiglu_limit, sn * c.inter, m->st);
-                pf_linear(m, p, l.sh_w2, p.shared + (size_t)j0 * c.dim, p.moe_mid_s, sn, true);
+                pf_linear(m, p, l.sh_w1, d.moe_g_s, xq, sn, true, true);
+                pf_linear(m, p, l.sh_w3, d.moe_u_s, xq, sn, true, true);
+                stbl_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, 1.f, c.swiglu_limit, sn * c.inter, m->st);
+                pf_linear(m, p, l.sh_w2, p.shared + (size_t)j0 * c.dim, d.moe_mid_s, sn, true);
                 pf_mark(m, p, 4, t_last);
             }
             // the window ring and the compressor state as the decode leaves them after the last position
             const int wn = std::min(n, c.ds->window);
-            stbl_win_write(l.ds->win_kv, c.ds->window, p.kvs + (size_t)(n - wn) * hd, nullptr, nullptr, P0 + n - wn, wn, hd, m->st);
+            stbl_win_write(l.ds->win_kv, c.ds->window, d.kvs + (size_t)(n - wn) * hd, nullptr, nullptr, P0 + n - wn, wn, hd, m->st);
             if (l.ds->kv_source && ratio > 1)
                 for (int pos = std::max(P0, P0 + n - ratio); pos < P0 + n; pos++) {
                     CK(cudaMemcpyAsync(l.ds->comp_state_kv + (size_t)(pos % ratio) * hd, compk + (size_t)(pos - P0) * hd, hd * 4,
@@ -572,16 +573,16 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             for (int j0 = 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
                 stbl_pf_moe_sum(p.sub_out, p.eo + (size_t)j0 * K * c.dim, p.shared + (size_t)j0 * c.dim, sn, K, c.dim, m->st);
-                stbl_bf16_to_f32_async(p.res, p.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
-                stbl_hc_post_n(p.h, p.sub_out, p.res, p.post2 + (size_t)j0 * c.hc, p.comb2 + (size_t)j0 * c.hc * c.hc, c.hc,
+                stbl_bf16_to_f32_async(d.res, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
+                stbl_hc_post_n(d.h, p.sub_out, d.res, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc, c.hc,
                                c.dim, sn, m->st);
-                stbl_f32_to_bf16_async(p.hb + (size_t)j0 * H, p.h, (size_t)sn * H, m->st);
+                stbl_f32_to_bf16_async(d.hb + (size_t)j0 * H, d.h, (size_t)sn * H, m->st);
                 if (p.dump) {
-                    std::vector<float> hv = to_host(m, p.h, (int)(sn * H));
+                    std::vector<float> hv = to_host(m, d.h, (int)(sn * H));
                     fwrite(hv.data(), 4, hv.size(), p.dump);
                 }
             }
-            std::swap(p.pre_mix, p.pre_ffn);
+            std::swap(d.pre_mix, d.pre_ffn);
             pf_mark(m, p, 4, t_last);
         }
     } catch (...) {
@@ -628,9 +629,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());
     // the logits of the last position
     const int jl = n - 1;
-    stbl_bf16_to_f32_async(p.h, p.hb + (size_t)jl * H, H, m->st);
-    stbl_hc_pre_n(p.t0, p.h, p.pre_mix + (size_t)jl * c.hc, c.hc, c.dim, 1, m->st);
-    stbl_rms_norm(p.xn, p.t0, m->out_norm, 1, c.dim, c.eps, m->st);
+    stbl_bf16_to_f32_async(d.h, d.hb + (size_t)jl * H, H, m->st);
+    stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)jl * c.hc, c.hc, c.dim, 1, m->st);
+    stbl_rms_norm(p.xn, d.t0, m->out_norm, 1, c.dim, c.eps, m->st);
     stbl_gemv_bf16_n(m->logits, m->head, p.xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
     std::vector<float> lg = to_host(m, m->logits, c.vocab);
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
@@ -640,7 +641,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         m->ds->ds_pos = std::max(m->ds->ds_pos, P0 + n - ds_n);
         for (int a = 0; a < ds_n; a += kMaxPos) {
             const int cnt = std::min(kMaxPos, ds_n - a);
-            CK(cudaMemcpyAsync(m->ds->mh, p.mh + (size_t)a * 3 * c.dim, (size_t)cnt * 3 * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+            CK(cudaMemcpyAsync(m->ds->mh, d.mh + (size_t)a * 3 * c.dim, (size_t)cnt * 3 * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
             m->batch_pos0 = m->ds->ds_pos = P0 + n - ds_n + a;
             m->pos = m->batch_pos0 + cnt;
             ds_flush(m);

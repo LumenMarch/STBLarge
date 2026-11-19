@@ -2,79 +2,38 @@
 // split_engine.py: not a compile unit: stbl/prefill.cuh (included by stbl/model.cu) includes it in the original order, inside the anonymous namespace.
 
 // The buffers of a prefill whose passes take at most N positions: the device ones bump-allocated (256-byte aligned) from
-// `base` (null: only counted into p.bytes), the pinned host ones allocated (unless counting) and listed in p.pinned.
+// `base` (null: only counted into p.bytes), the pinned host ones allocated (unless counting) and listed in p.pinned; the
+// core's (routers, routed experts, embedding rows, tree GEMM records), then the recipe's (Recipe::pf_alloc).
 void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     const Cfg &c = m->c;
-    const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.ds->heads * c.ds->head_dim, N = N_, S = std::min(p.sub, N_);
+    const size_t N = N_, S = std::min(p.sub, N_);
     p.ncap = N_;
     p.pairs_cap = (int)std::min<size_t>(8192, N * c.topk);  // >= any expert's pairs (<= N); the grouping of 8192 when it fits
     p.bytes = 0;
-    auto raw = [&](size_t bytes) -> void * {
-        void *d = base ? base + p.bytes : nullptr;
-        p.bytes += (bytes + 255) & ~(size_t)255;
-        return d;
-    };
-    auto dev = [&](size_t n) { return (float *)raw(n * 4); };
-    auto dev16 = [&](size_t n) { return (__nv_bfloat16 *)raw(n * 2); };
-    auto devi = [&](size_t n) { return (int *)raw(n * sizeof(int)); };
-    auto host = [&](auto *&ptr, size_t bytes) {
-        ptr = nullptr;
-        if (!base) return;
-        void *h;
-        CK(cudaMallocHost(&h, bytes));
-        p.pinned.push_back(h);
-        ptr = (std::remove_reference_t<decltype(ptr)>)h;
-    };
-    p.hb = dev16(N * H);
-    p.eo = dev16(N * c.topk * c.dim);
-    p.xq = dev(N * c.dim), p.shared = dev(N * c.dim);
-    p.pre_mix = dev(N * c.hc), p.pre_ffn = dev(N * c.hc), p.post2 = dev(N * c.hc), p.comb2 = dev(N * c.hc * c.hc);
-    p.kvs = dev(N * c.ds->head_dim), p.compk = dev((N + 8) * c.ds->head_dim), p.compg = dev((N + 8) * c.ds->head_dim);
-    p.picks = devi(N * c.ds->index_topk);
-    host(p.scores_h, N * c.experts * sizeof(float));
-    host(p.scores2_h, N * c.experts * sizeof(float));
-    p.h = dev(S * H), p.res = dev(S * H), p.t0 = dev(S * std::max<size_t>(qd, H)), p.xn = dev(S * c.dim);
-    p.xqs = dev(S * std::max<size_t>(8192, 2 * c.dim));
-    p.qr = dev(S * c.ds->q_rank), p.q = dev(S * qd), p.o = dev(S * qd), p.low = dev(S * c.ds->o_groups * c.ds->o_rank);
-    p.sub_out = dev(S * c.dim), p.idx_q = dev(S * c.ds->ih * c.ds->idim), p.idx_w = dev(S * c.ds->ih), p.part = dev(S * 65);
-    p.pre_attn = dev(S * c.hc), p.post = dev(S * c.hc), p.comb = dev(S * c.hc * c.hc);
-    p.router = dev(S * c.experts), p.router2 = dev(S * c.experts);
-    p.attn_sc = dev(S * stbl_pf_attn_scores_per_query());
-    p.iscore = dev((size_t)64 * (m->ctx + 8));  // 64 queries at a time
-    p.lat = dev((N / 1 + 8) * c.ds->head_dim), p.keys = dev((N + 8) * c.ds->idim);
-    p.moe_g_s = dev(S * c.inter), p.moe_u_s = dev(S * c.inter), p.moe_mid_s = dev(S * c.inter);
-    const int rows = (m->ds->eng_ngram - 1) * m->ds->eng_heads, nl = (int)m->ds->eng_layers.size();
-    if (nl) {
-        p.eng_vals = dev(S * rows * 256), p.eng_kv = dev(S * (c.hc + 1) * c.dim);
-        p.eng_raw = (uint8_t *)raw(S * rows * 264);
-        host(p.eng_stage, (size_t)nl * N * rows * 264);
-    }
-    host(p.emb_stage, S * c.dim * 2);
-    p.emb_dev = raw(S * c.dim * 2);
-    p.tok_dev = devi(N);
-    p.nq_dev = devi(N);  // per position of the pass: a pinned row is never rewritten while queued
-    host(p.nq_h, N * sizeof(int));
-    p.nm_dev = devi(N);
-    host(p.nm_h, N * sizeof(int));
-    if (c.ds->cand_layer >= 0 && m->ctx > (int64_t)c.ds->cand_blocks * c.ds->cand_block) {
-        p.ldk = (size_t)m->ctx / c.ds->cand_block + 8;
-        p.ckeep = (uint8_t *)raw(N * p.ldk);
-        p.cbs = dev((size_t)64 * p.ldk);
-        p.cnb = devi(64);
-        p.cpicks = devi((size_t)64 * c.ds->cand_blocks);
-    }
-    p.mh = dev((size_t)128 * 3 * c.dim);
-    p.g = dev((size_t)p.pairs_cap * c.inter), p.u = dev((size_t)p.pairs_cap * c.inter), p.mid = dev((size_t)p.pairs_cap * c.inter);
-    p.wts = dev(p.pairs_cap);
-    p.xi = devi(p.pairs_cap);
-    p.yi = devi(p.pairs_cap);
-    host(p.wts_h, p.pairs_cap * sizeof(float));
-    host(p.xi_h, p.pairs_cap * sizeof(int));
-    host(p.yi_h, p.pairs_cap * sizeof(int));
+    PfAlloc a{p, base};
+    p.eo = a.dev16(N * c.topk * c.dim);
+    p.xq = a.dev(N * c.dim), p.shared = a.dev(N * c.dim);
+    a.host(p.scores_h, N * c.experts * sizeof(float));
+    a.host(p.scores2_h, N * c.experts * sizeof(float));
+    p.xn = a.dev(S * c.dim);
+    p.xqs = a.dev(S * std::max<size_t>(8192, 2 * c.dim));
+    p.sub_out = a.dev(S * c.dim);
+    p.router = a.dev(S * c.experts), p.router2 = a.dev(S * c.experts);
+    a.host(p.emb_stage, S * c.dim * 2);
+    p.emb_dev = a.raw(S * c.dim * 2);
+    p.tok_dev = a.devi(N);
+    p.g = a.dev((size_t)p.pairs_cap * c.inter), p.u = a.dev((size_t)p.pairs_cap * c.inter), p.mid = a.dev((size_t)p.pairs_cap * c.inter);
+    p.wts = a.dev(p.pairs_cap);
+    p.xi = a.devi(p.pairs_cap);
+    p.yi = a.devi(p.pairs_cap);
+    a.host(p.wts_h, p.pairs_cap * sizeof(float));
+    a.host(p.xi_h, p.pairs_cap * sizeof(int));
+    a.host(p.yi_h, p.pairs_cap * sizeof(int));
     const size_t mb = (size_t)stbl_pf_mat_bytes() * p.mats_cap;
-    host(p.mats_h, mb);
-    p.mats_d = (uint8_t *)raw(mb);
+    a.host(p.mats_h, mb);
+    p.mats_d = (uint8_t *)a.raw(mb);
     p.mats_used = 0;
+    m->recipe->pf_alloc(m, p, a);
     if (base) CK(cudaMemsetAsync(base, 0, p.bytes, m->st));  // zeroed, as cudaMalloc + memset gave them
 }
 

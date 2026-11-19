@@ -227,6 +227,9 @@
 #include "stbl.h"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
+struct PfState;  // core/prefill.h
+struct PfAlloc;
+
 #define CU(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) throw std::runtime_error(std::string(#x) + ": driver error " + std::to_string(e_)); } while (0)
 
 namespace {

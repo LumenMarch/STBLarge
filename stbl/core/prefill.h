@@ -1,6 +1,9 @@
 // split_engine.py: stbl/prefill.cuh lines 46-90, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/prefill.cuh (included by stbl/model.cu) includes it in the original order, at file scope.
 
+// The layer-wise prefill's own state and the buffers the core uses (S7 of the generic-engine migration): the routers, the
+// routed experts' inputs, pairs and outputs, the embedding rows, the tree GEMM records. The recipe keeps the buffers of its
+// dense part itself (DeepSeek-V4.1: DsPf in models/deepseek_v41/state.h), allocated through PfAlloc (Recipe::pf_alloc).
 struct PfState {
     int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 1, ahead = 512;
     int timing = 0;
@@ -8,30 +11,19 @@ struct PfState {
     int ncap = 0;                  // positions the buffers of this prefill hold (min(prompt, cap))
     int slot0 = -1, nslots = 0;    // the borrowed cache slots holding the device buffers
     std::vector<void *> pinned;    // the pinned host buffers of this prefill
-    FILE *dump = nullptr;
+    FILE *dump = nullptr;          // STBL_PF_DUMP (the recipe's pf_back writes the stream)
     // per position of a pass
-    __nv_bfloat16 *hb = nullptr, *eo = nullptr;  // [cap][hc * dim] residual stream, [cap][topk][dim] expert outputs
-    float *xq = nullptr, *shared = nullptr;      // [cap][dim]: MoE input (FP8-quantized), shared expert output
-    float *pre_mix = nullptr, *pre_ffn = nullptr, *post2 = nullptr, *comb2 = nullptr;  // [cap][hc], [cap][hc * hc]
-    float *kvs = nullptr, *compk = nullptr, *compg = nullptr;  // [cap (+ 8 leading rows)][head_dim]
-    int *picks = nullptr;                                      // [cap][index_topk]
-    float *scores_h = nullptr, *scores2_h = nullptr;           // pinned [cap][experts]: router, next layer's router
+    uint16_t *eo = nullptr;                  // [cap][topk][dim] bf16: the routed experts' outputs
+    float *xq = nullptr, *shared = nullptr;  // [cap][dim]: the routed experts' input (ExpertOp::in_quant's), the shared FFN's output
+    float *scores_h = nullptr, *scores2_h = nullptr;  // pinned [cap][experts]: router, next layer's router
     // per sub-chunk
-    float *h = nullptr, *res = nullptr, *t0 = nullptr, *xn = nullptr, *xqs = nullptr, *qr = nullptr, *q = nullptr, *o = nullptr;
-    float *low = nullptr, *sub_out = nullptr, *idx_q = nullptr, *idx_w = nullptr, *part = nullptr, *pre_attn = nullptr;
-    float *post = nullptr, *comb = nullptr, *router = nullptr, *router2 = nullptr, *attn_sc = nullptr, *iscore = nullptr;
-    float *lat = nullptr, *keys = nullptr, *moe_mid_s = nullptr, *moe_g_s = nullptr, *moe_u_s = nullptr;
-    float *eng_vals = nullptr, *eng_kv = nullptr;
-    uint8_t *eng_raw = nullptr, *eng_stage = nullptr;  // device [sub][rows][264]; pinned [layer][cap][rows][264]
-    uint16_t *emb_stage = nullptr;                     // pinned [sub][dim]
-    void *emb_dev = nullptr;                           // [sub][dim] bf16
-    int *tok_dev = nullptr, *nq_dev = nullptr, *nq_h = nullptr, *nm_dev = nullptr, *nm_h = nullptr;
-    // candidate blocks (positions past cand_blocks * cand_block): kept blocks per position [cap][ldk]; scratch per query group
-    uint8_t *ckeep = nullptr;
-    size_t ldk = 0;
-    float *cbs = nullptr;
-    int *cnb = nullptr, *cpicks = nullptr;
-    float *mh = nullptr;  // DSpark: [128][3][dim], the last positions' target-layer inputs
+    float *xn = nullptr;       // [sub][dim]: the FFN input (the routers'), the output head's input (pf_final)
+    float *xqs = nullptr;      // pf_linear's quantized input
+    float *sub_out = nullptr;  // [sub][dim]: the experts' sum with the shared FFN (pf_back's input)
+    float *router = nullptr, *router2 = nullptr;
+    uint16_t *emb_stage = nullptr;  // pinned [sub][dim]
+    void *emb_dev = nullptr;        // [sub][dim] bf16
+    int *tok_dev = nullptr;
     // routed experts: pair buffers
     int pairs_cap = 8192;
     float *g = nullptr, *u = nullptr, *mid = nullptr, *wts = nullptr;
@@ -44,4 +36,29 @@ struct PfState {
     size_t bytes = 0;
     double t[8] = {};
     double read_wait = 0;  // STBL_PF_TIMING: host time waiting for expert reads before a group's GEMMs
+    std::chrono::steady_clock::time_point t_last;  // STBL_PF_TIMING: the last pf_mark
+};
+
+// The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted
+// into p.bytes), pinned host buffers allocated (unless counting) and listed in p.pinned.
+struct PfAlloc {
+    PfState &p;
+    uint8_t *base;
+    void *raw(size_t bytes) {
+        void *d = base ? base + p.bytes : nullptr;
+        p.bytes += (bytes + 255) & ~(size_t)255;
+        return d;
+    }
+    float *dev(size_t n) { return (float *)raw(n * 4); }
+    uint16_t *dev16(size_t n) { return (uint16_t *)raw(n * 2); }
+    int *devi(size_t n) { return (int *)raw(n * sizeof(int)); }
+    template <class T>
+    void host(T *&ptr, size_t bytes) {
+        ptr = nullptr;
+        if (!base) return;
+        void *h;
+        CK(cudaMallocHost(&h, bytes));
+        p.pinned.push_back(h);
+        ptr = (T *)h;
+    }
 };

@@ -49,6 +49,9 @@ class Recipe {
     virtual void final_hidden(stbl_model *m, int n) = 0;
     // Part of gkey (0..3): the graph segments' buffers that alternate between forwards.
     virtual uint32_t graph_variant(const stbl_model *m, int il) const { return 0; }
+    // The layer-wise prefill (core/prefill_pass.cu): the buffers of the recipe's dense part, allocated through a (whose
+    // p.ncap / p.sub give the positions of a pass / of a sub-chunk); called once at load to count them, then per prefill.
+    virtual void pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {}
     // stbl_block_test: one layer at position pos on the caller's stream (its layout is the recipe's); returns 0.
     virtual int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                            float *pre_out, int stage) {

@@ -20,6 +20,7 @@ class DsRecipe final : public Recipe {
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;
     uint32_t graph_variant(const stbl_model *m, int il) const override;
+    void pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) override;
     int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                    float *pre_out, int stage) override;
 };

@@ -28,6 +28,30 @@ struct DsLayer {
     float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window ring's undo rows [kMaxPos][head_dim] (the core's: state_place_undo)
 };
 
+// The layer-wise prefill's buffers of DeepSeek-V4.1's dense part (allocated by DsRecipe::pf_alloc in the prefill's memory,
+// core/prefill.h PfAlloc; per position of a pass or per sub-chunk).
+struct DsPf {
+    // per position of a pass
+    uint16_t *hb = nullptr;  // [cap][hc * dim] bf16: the residual stream
+    float *pre_mix = nullptr, *pre_ffn = nullptr, *post2 = nullptr, *comb2 = nullptr;  // [cap][hc], [cap][hc * hc]
+    float *kvs = nullptr, *compk = nullptr, *compg = nullptr;  // [cap (+ 8 leading rows)][head_dim]
+    int *picks = nullptr;                                      // [cap][index_topk]
+    // per sub-chunk
+    float *h = nullptr, *res = nullptr, *t0 = nullptr, *qr = nullptr, *q = nullptr, *o = nullptr;
+    float *low = nullptr, *idx_q = nullptr, *idx_w = nullptr, *part = nullptr, *pre_attn = nullptr;
+    float *post = nullptr, *comb = nullptr, *attn_sc = nullptr, *iscore = nullptr;
+    float *lat = nullptr, *keys = nullptr, *moe_mid_s = nullptr, *moe_g_s = nullptr, *moe_u_s = nullptr;
+    float *eng_vals = nullptr, *eng_kv = nullptr;
+    uint8_t *eng_raw = nullptr, *eng_stage = nullptr;  // device [sub][rows][264]; pinned [layer][cap][rows][264]
+    int *nq_dev = nullptr, *nq_h = nullptr, *nm_dev = nullptr, *nm_h = nullptr;
+    // candidate blocks (positions past cand_blocks * cand_block): kept blocks per position [cap][ldk]; scratch per query group
+    uint8_t *ckeep = nullptr;
+    size_t ldk = 0;
+    float *cbs = nullptr;
+    int *cnb = nullptr, *cpicks = nullptr;
+    float *mh = nullptr;  // DSpark: [128][3][dim], the last positions' target-layer inputs
+};
+
 struct DsState {
     DsCfg c;
     std::vector<DsLayer> layer_ds, draft_ds;  // per main layer and per draft block; sized once, Layer::ds points into them
@@ -125,4 +149,5 @@ struct DsState {
     float *sp_pre_attn = nullptr, *sp_pre_ffn = nullptr, *sp_post = nullptr, *sp_comb = nullptr;
     int *sp_picks = nullptr;
     std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
+    DsPf pf;  // the layer-wise prefill's buffers of the dense part
 };

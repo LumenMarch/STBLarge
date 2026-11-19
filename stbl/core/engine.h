@@ -1,7 +1,6 @@
 // split_engine.py: stbl/model.cu lines 402-817, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, at file scope.
 
-struct PfState;  // prefill.cuh
 
 // generic: mixed
 struct stbl_model {
