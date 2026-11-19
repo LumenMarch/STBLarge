@@ -70,7 +70,7 @@ class Session:
 class Engine:
     def __init__(self, a):
         self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
-        self.eos = self.tok.eos_token_id
+        self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
         os.environ.setdefault("STBL_DSPARK", "1")
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
         lib = self.lib = ctypes.CDLL(a.lib)
@@ -229,7 +229,7 @@ class Engine:
         if emit:
             emit(out)
         t0 = time.time()
-        while len(out) < cap and out[-1] != self.eos:
+        while len(out) < cap and out[-1] not in self.eos_ids:
             d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # 8: the most a round gives (STBL_DRAFT_EXT)
             t1 = time.time()
             if self.lazy:
@@ -246,7 +246,7 @@ class Engine:
             k = 0
             while k < n_d and d[k] == g[k]:
                 k += 1
-            keep = min(next((q + 1 for q in range(k + 1) if g[q] == self.eos), k + 1), cap - len(out))
+            keep = min(next((q + 1 for q in range(k + 1) if g[q] in self.eos_ids), k + 1), cap - len(out))
             self.check(self.lib.stbl_rollback(self.m, keep))
             passes += 1
             out += g[:keep]
@@ -260,11 +260,11 @@ class Engine:
         c["prefill_s"] += pre_s
         c["decode_s"] += dec_s
         self.hits_misses, self.last_tok_s = (h1, m1), (len(out) - 1) / dec_s if dec_s > 0 else 0.0
-        sess.pending = [out[-1]] + ([] if out[-1] == self.eos else [self.eos])  # as bench_suite.py: a cut turn ends with EOS
+        sess.pending = [out[-1]] + ([] if out[-1] in self.eos_ids else [self.eos])  # as bench_suite.py: a cut turn ends with EOS
         sess.turns += 1
         return out, {"prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "gen_tokens": len(out), "decode_s": round(dec_s, 3),
                      "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None, "passes": passes,
-                     "misses_per_token": round((m1 - m0) / max(len(out) - 1, 1), 2), "eos": out[-1] == self.eos,
+                     "misses_per_token": round((m1 - m0) / max(len(out) - 1, 1), 2), "eos": out[-1] in self.eos_ids,
                      "pos": self.pos() + len(sess.pending)}
 
     # ---- chat
@@ -310,7 +310,7 @@ class Engine:
         text = self.tok.decode(out)
         eos = self.E.eos_token
         try:
-            msg = self.E.parse(text if out[-1] == self.eos else text + eos, think)
+            msg = self.E.parse(text if out[-1] in self.eos_ids else text + eos, think)
         except Exception:  # noqa: BLE001  (not the model's format: the raw text)
             msg = {"role": "assistant", "content": text[:-len(eos)] if text.endswith(eos) else text, "reasoning_content": "", "tool_calls": []}
         for i, c in enumerate(msg.get("tool_calls") or []):
@@ -694,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                 m["tool_calls"] = msg["tool_calls"]
             return self.reply(200, {"id": cid, "object": "chat.completion", "created": created, "model": MODEL, "conversation_id": sid,
                                     "choices": [{"index": 0, "message": m, "finish_reason": finish}], "usage": usage, **extra})
-        for k, v in sm.deltas(out + ([] if out[-1] == eng.eos else [eng.eos])):  # what was held back, now final
+        for k, v in sm.deltas(out + ([] if out[-1] in eng.eos_ids else [eng.eos])):  # what was held back, now final
             self.sse({**base, "choices": [{"index": 0, "delta": {k: v}, "finish_reason": None}]})
         if msg.get("tool_calls"):
             self.sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": msg["tool_calls"]}, "finish_reason": None}]})
@@ -709,7 +709,7 @@ class Handler(BaseHTTPRequestHandler):
         sent, emit = [0], None
 
         def text(out):
-            return eng.tok.decode(out[:-1] if out and out[-1] == eng.eos else out)
+            return eng.tok.decode(out[:-1] if out and out[-1] in eng.eos_ids else out)
         if stream:
             self.start_stream()
 
@@ -776,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
             content = ([{"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""}] if msg.get("reasoning_content") else []) + \
                       ([{"type": "text", "text": msg["content"]}] if msg.get("content") else []) + calls
             return self.reply(200, {**head, "content": content, "stop_reason": stop, "stop_sequence": None, "usage": usage, "stbl": st})
-        emit(out + ([] if out[-1] == eng.eos else [eng.eos]))  # what was held back, now final
+        emit(out + ([] if out[-1] in eng.eos_ids else [eng.eos]))  # what was held back, now final
         close()
         for c in calls:
             cur[1] += 1

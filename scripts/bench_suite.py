@@ -181,7 +181,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
     from run import Tok, VerifyCost, drafts_to_verify
     tok = Tok(CKPT)
-    eos = tok.eos_token_id
+    eos, eos_ids = tok.eos_token_id, tok.eos_ids  # 补在截断一轮末尾的 EOS；任一个都结束生成
     spec = json.load(open(f"{bench}/inputs/{name}.json"))
     turns, cap = [t["ids"] for t in spec["turns"]], spec["tokens"]
     if tokens:  # --tokens：每轮生成上限再收紧（快速筛查；输出是完整跑法的前缀）
@@ -325,7 +325,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         cost, draft_avg = VerifyCost(), 0.022
         plog = []  # SUITE_PASSES=1：每轮（验证草稿数, 接受数, 草稿 ms, 验证 ms, 置信度）存进 json
         t0 = time.time()
-        while len(out) < cap and out[-1] != eos:
+        while len(out) < cap and out[-1] not in eos_ids:
             d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
             t1 = time.time()
             if nospec:
@@ -347,7 +347,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
             k = 0
             while k < n_d and d[k] == g[k]:
                 k += 1
-            keep = min(next((q + 1 for q in range(k + 1) if g[q] == eos), k + 1), cap - len(out))
+            keep = min(next((q + 1 for q in range(k + 1) if g[q] in eos_ids), k + 1), cap - len(out))
             if ref_keep:  # SUITE_REPLAY
                 if rnd >= len(ref_keep) or keep < ref_keep[rnd]:
                     sys.exit(f"suite: replay left its rounds at {rnd}")
@@ -374,14 +374,14 @@ def run(out_path, name, bench, lib_path, tokens=0):
               "draft_ms": round(t_draft / max(passes, 1) * 1000, 1), "verify_ms": round(t_verify / max(passes, 1) * 1000, 1),
               "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
               **counter_fields(dc, steps, passes, delta(c0, c1)),
-              **({"passes_log": plog} if plog else {}), "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
+              **({"passes_log": plog} if plog else {}), "eos": out[-1] in eos_ids, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
         stats.append(st)
         print(f"suite: turn {t} prefill {len(feed)} tokens {pre_s:.1f}s ({len(feed) / pre_s:.1f} tok/s); "
               f"decode {len(out)} tokens {dec_s:.1f}s ({st['decode_tok_s']} tok/s), {st['tokens_per_pass']} tokens/pass, "
               f"verify {st['verify_ms']} ms, {st['misses_per_token']} misses/token, eos {st['eos']}", flush=True)
         gens.append(out)
         top2.append(np.stack(tops).astype(np.float16))
-        pending = [out[-1]] + ([] if out[-1] == eos else [eos])  # 最后一个输出 token 未喂；截断的一轮补 EOS 收尾
+        pending = [out[-1]] + ([] if out[-1] in eos_ids else [eos])  # 最后一个输出 token 未喂；截断的一轮补 EOS 收尾
     lib.stbl_close(m)
     gen = sum(len(g) - 1 for g in gens)
     dec = sum(s["decode_s"] for s in stats)

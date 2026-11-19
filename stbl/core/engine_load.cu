@@ -214,7 +214,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->moe_out = dalloc(NP * c.dim);
     m->moe_eo = dalloc(NP * c.topk * c.xw);
     if (c.xw != c.dim) m->moe_lat = dalloc(NP * c.xw);  // LatentMoE only
-    if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
+    // the expert loops launch kMxBatch / 2 experts (their gate and up: kMxBatch matrices) and SwiGLU over kMxBatch pairs at a
+    // time, whatever the top k; an expert's columns are its positions
+    if (kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
     m->router2 = m->router + NP * c.experts;
     m->router3 = m->router2 + NP * c.experts;
     CK(cudaMallocHost(&m->route_h, 3 * NP * c.experts * sizeof(float)));

@@ -1,5 +1,8 @@
-NVCC ?= $(if $(shell command -v nvcc),nvcc,/usr/local/cuda/bin/nvcc)
-ARCH ?= sm_121
+CUDA_HOME ?= /usr/local/cuda
+NVCC ?= $(if $(shell command -v nvcc),nvcc,$(CUDA_HOME)/bin/nvcc)
+# the GPU's architecture (nvidia-smi's compute capability, 12.1 -> sm_121; sm_121 when it cannot say). The kernels need
+# sm_90 or later (programmatic dependent launch).
+ARCH ?= $(or $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .' | sed -n 's/^\([0-9][0-9]*\)$$/sm_\1/p'),sm_121)
 FLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC -I.
 
 # the kernels: a compile unit per file (S10 of the generic-engine migration), their shared device code in ops/*.cuh

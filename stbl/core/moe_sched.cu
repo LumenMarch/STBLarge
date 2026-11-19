@@ -679,7 +679,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         }
         if (!d.empty()) {
             CK(cudaStreamWaitEvent(m->st, m->wave_ev));
-            stbl_rows_copy(m->moe_eo, m->wave_eo, d.data(), s.data(), (int)d.size(), XW, m->st);
+            // stbl_rows_copy takes at most 64 rows a launch (n x topk pairs can be more: Hy4-flash's 8 x 16); distinct rows
+            for (size_t r0 = 0; r0 < d.size(); r0 += 64)
+                stbl_rows_copy(m->moe_eo, m->wave_eo, d.data() + r0, s.data() + r0, (int)std::min<size_t>(64, d.size() - r0), XW, m->st);
         }
     }
     mark(m, T_EXPERT);

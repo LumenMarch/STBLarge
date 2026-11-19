@@ -51,6 +51,14 @@ Linear load_linear(const StDir &f, const std::string &name) {
     l.type = t.type;
     l.k = (int)t.dims[0];
     l.rows = (int)t.dims[1];
+    if (t.type == DT_F8_E4M3) {  // the FP8 GEMVs (ops/gemv_fp8_block) read one E8M0 scale per 32 x 32 block
+        const StTensor *s = f.tensor(name + ".scale");
+        if (!s && f.tensor(name + ".weight_scale_inv"))
+            throw std::runtime_error(name + ": FP8 with weight_scale_inv block scales: no FP8 GEMV for them yet");
+        if (s && (s->type != DT_F8_E8M0 || s->dims.size() != 2 || s->dims[0] != (uint64_t)(l.k + 31) / 32 ||
+                  s->dims[1] != (uint64_t)(l.rows + 31) / 32))
+            throw std::runtime_error(name + ".scale: not E8M0 per 32 x 32 block");
+    }
     l.w = upload(f, t);
     if (t.type == DT_F8_E4M3) l.s = upload(f, need(f, name + ".scale"));
     else if (t.type != DT_BF16 && t.type != DT_F32) throw std::runtime_error(name + ": unexpected type");

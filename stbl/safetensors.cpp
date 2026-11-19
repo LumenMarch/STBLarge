@@ -284,7 +284,8 @@ const StTensor *StDir::tensor(const std::string &name) const {
 bool CkptMeta::open(const std::string &dir, std::string &err) {
     try {
         // config.json's text_config, flattened: an object's members as key.member (DeepSeek-V4.1: rope_scaling.*), the values
-        // Json::scalars keeps; the recipe adds its own records after (Recipe::meta)
+        // Json::scalars keeps; the recipe adds its own records after (Recipe::meta). A config without text_config (a text-only
+        // checkpoint) is read the same way from its top level.
         const std::vector<uint8_t> cfg = slurp(dir + "/config.json");
         Json j{(const char *)cfg.data(), (const char *)cfg.data() + cfg.size()};
         std::vector<std::string> v;
@@ -293,10 +294,16 @@ bool CkptMeta::open(const std::string &dir, std::string &err) {
             if (j.scalars(v)) kv[key] = v;
             else kv.erase(key);
         };
+        bool text = false;
         j.object([&](const std::string &top) {
             if (top != "text_config") return j.skip();
+            text = true;
             j.object(value);
         });
+        if (!text) {
+            j.p = (const char *)cfg.data();
+            j.object(value);
+        }
         return true;
     } catch (const std::exception &e) {
         err = e.what();
