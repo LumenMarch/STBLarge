@@ -112,6 +112,8 @@ class Recipe {
     // The draft head (STBL_DSPARK at open; core/drafter.h), made once the main layers are loaded, before the expert cache is
     // sized (its resident weights count): nullptr when the model has none. slot: the bytes of a cache slot.
     virtual std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) { return nullptr; }
+    // stbl_close, once the core's read threads have stopped: the recipe's own rings and threads.
+    virtual void close(stbl_model *m) {}
     // stbl_block_test: one layer at position pos on the caller's stream (its layout is the recipe's); returns 0.
     virtual int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                            float *pre_out, int stage) {

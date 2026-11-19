@@ -309,7 +309,7 @@ void stbl_close(stbl_model *m) {
             m->ur->th.join();
             close(m->ur->fd);
         }
-        if (m->ds->eng_ring.ur) close(m->ds->eng_ring.ur->fd);
+        if (m->recipe) m->recipe->close(m);
     }
     if (m && m->direct)
         for (int d : m->rfd) close(d);

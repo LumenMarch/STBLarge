@@ -33,6 +33,9 @@ class DsRecipe final : public Recipe {
     void pf_layer_end(stbl_model *m, PfState &p, int il) override;
     void pf_final(stbl_model *m, PfState &p, int j) override;
     void pf_end(stbl_model *m, PfState &p, bool ok) override;
+    void close(stbl_model *m) override {
+        if (m->ds && m->ds->eng_ring.ur) ::close(m->ds->eng_ring.ur->fd);  // STBL_ENGRAM_URING's ring
+    }
     int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                    float *pre_out, int stage) override;
 };
