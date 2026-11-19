@@ -34,37 +34,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::future<void> eng_read;
     if (nl) {
         if (m->ds->eng_ring.ur) row_reap(m->ds->eng_ring, -1);
-        eng_read = std::async(std::launch::async, [m, &d, &p, n, erows, nl, done = eng_done.get()] {
-            std::atomic<int> next{0};
-            std::atomic<bool> ok{true};
-            const int H0 = (int)m->ds->history.size() - n;
-            auto work = [&] {
-                // STBL_ENG_DIRECT & 1: a row (r 0) or its scales (r 1) are read as the dio_align-aligned blocks around them
-                // (no page cache: a pass's reads land on pages of their own, which filled the headroom and pushed this
-                // process into swap); a failed direct read is read again through the page cache
-                const uint64_t A = m->dio_align;
-                uint8_t *bounce = (m->ds->eng_direct & 1) ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
-                for (int t; ok && (t = next++) < nl * n;) {
-                    const int li = t / n, j = t % n;
-                    const Layer &l = m->L[m->ds->eng_layers[li]];
-                    const std::vector<int64_t> rows = engram_rows(m, li, H0 + j);
-                    bool good = true;
-                    for (int r = 0; r < erows; r++) {
-                        uint8_t *dst = d.eng_stage + (((size_t)li * p.ncap + j) * erows + r) * 264;
-                        if (!row_part_read(l.ds->eng_rows, 0, (uint64_t)rows[r], dst, bounce, A) ||
-                            !row_part_read(l.ds->eng_rows, 1, (uint64_t)rows[r], dst + 256, bounce, A))
-                            good = false;
-                    }
-                    if (!good) ok = false;
-                    done[t].store(good ? 1 : 2);
-                }
-                free(bounce);
-            };
-            std::vector<std::thread> pool;
-            for (int t = 0; t < 64; t++) pool.emplace_back(work);
-            for (auto &t : pool) t.join();
-            if (!ok) throw std::runtime_error("engram row read failed");
-        });
+        RowBatch rb;  // STBL_ENG_DIRECT & 1: O_DIRECT
+        for (int li = 0; li < nl; li++) rb.tab.push_back(&m->L[m->ds->eng_layers[li]].ds->eng_rows);
+        rb.n = n, rb.rows = erows, rb.ncap = (size_t)p.ncap, rb.stage = d.eng_stage;
+        rb.first = (int64_t)m->ds->history.size() - n;
+        rb.rows_of = [](const void *ctx, int li, int64_t q) { return engram_rows((const stbl_model *)ctx, li, (int)q); };
+        rb.ctx = m, rb.direct = (m->ds->eng_direct & 1) != 0, rb.align = m->dio_align;
+        eng_read = row_batch_read(rb, eng_done.get());
     }
     CK(cudaMemcpyAsync(p.tok_dev, tokens, n * sizeof(int), cudaMemcpyHostToDevice, m->st));
     // embedding and the one-hot pre_mix, sub-chunk by sub-chunk into hb

@@ -85,6 +85,42 @@ void row_reap(RowRing &rr, int g) {
     if (rr.bad) throw std::runtime_error("engram row read failed");
 }
 
+// Starts reading batch b (core/row_table.h) in the background, groups first to last, positions in order; the future throws
+// once its threads are done if a read failed.
+std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) {
+    return std::async(std::launch::async, [b, done] {
+        std::atomic<int> next{0};
+        std::atomic<bool> ok{true};
+        const int items = (int)b.tab.size() * b.n;
+        auto work = [&] {
+            // direct: a row (part 0) or its companion (part 1) is read as the align-aligned blocks around it (no page cache:
+            // a pass's reads land on pages of their own, which filled the headroom and pushed this process into swap); a
+            // failed direct read is read again through the page cache
+            uint8_t *bounce = b.direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
+            for (int t; ok && (t = next++) < items;) {
+                const int g = t / b.n, j = t % b.n;
+                const RowTable &tb = *b.tab[g];
+                const size_t stride = (size_t)tb.bytes[0] + tb.bytes[1];
+                const std::vector<int64_t> rows = b.rows_of(b.ctx, g, b.first + j);
+                bool good = true;
+                for (int r = 0; r < b.rows; r++) {
+                    uint8_t *dst = b.stage + (((size_t)g * b.ncap + j) * b.rows + r) * stride;
+                    if (!row_part_read(tb, 0, (uint64_t)rows[r], dst, bounce, b.align) ||
+                        (tb.bytes[1] && !row_part_read(tb, 1, (uint64_t)rows[r], dst + tb.bytes[0], bounce, b.align)))
+                        good = false;
+                }
+                if (!good) ok = false;
+                done[t].store(good ? 1 : 2);
+            }
+            free(bounce);
+        };
+        std::vector<std::thread> pool;
+        for (int t = 0; t < b.threads; t++) pool.emplace_back(work);
+        for (auto &t : pool) t.join();
+        if (!ok) throw std::runtime_error("row read failed");
+    });
+}
+
 // With the embedding table on SSD, reads the rows of tokens[0..n) into embed[0..n), so that token j is row j there
 // (the same kernel then reads the same bytes).
 void embed_rows(stbl_model *m, const int *tokens, int n) {

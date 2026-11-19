@@ -15,6 +15,23 @@ struct RowTable {
     uint64_t at(int r, uint64_t row) const { return off[r] + row * bytes[r]; }
 };
 
+// A batch of rows read on a pool of threads (row_batch_read; the layer-wise prefill's Engram rows): item t = g * n + j, group
+// g's table at the batch's position j, is the `rows` rows rows_of(ctx, g, first + j) gives, staged (each its bytes, then its
+// companion's) at stage + ((g * ncap + j) * rows + r) * stride, stride = its table's bytes[0] + bytes[1]; done[t] turns 1 once
+// they are in (2: a read failed).
+struct RowBatch {
+    std::vector<const RowTable *> tab;  // per group
+    int n = 0, rows = 0;
+    size_t ncap = 0;
+    uint8_t *stage = nullptr;
+    int64_t first = 0;
+    std::vector<int64_t> (*rows_of)(const void *ctx, int g, int64_t p) = nullptr;
+    const void *ctx = nullptr;
+    bool direct = false;  // O_DIRECT through a bounce buffer where the table has the descriptors (row_part_read)
+    uint64_t align = 512;
+    int threads = 64;
+};
+
 // A ring read of whole O_DIRECT blocks, and where its bytes go once it has completed.
 struct RowCopy {
     uint8_t *dst;
