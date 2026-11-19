@@ -233,6 +233,9 @@
 #include "kernels.h"
 #include "safetensors.h"
 #include "stbl.h"
+#include "core/parts.h"  // the models' parts of this compile unit (build/models.gen.cuh)
+#define STBL_MODEL_PART STBL_PART_GLOBAL
+#include "build/models.gen.cuh"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
 struct PfState;  // core/prefill.h
@@ -252,15 +255,18 @@ namespace {
 #include "core/calib.h"
 #include "core/drafter.h"
 #include "core/recipe.h"
-#include "models/deepseek_v41/state.h"
+#define STBL_MODEL_PART STBL_PART_TYPES
+#include "build/models.gen.cuh"
 
 }  // namespace
 #include "core/engine.h"
 
 namespace {
-#include "models/deepseek_v41/access.h"
+#define STBL_MODEL_PART STBL_PART_ACCESS
+#include "build/models.gen.cuh"
 #include "core/engine_upload.cu"
-#include "models/deepseek_v41/weights.cu"
+#define STBL_MODEL_PART STBL_PART_UPLOAD
+#include "build/models.gen.cuh"
 #include "core/engine_util.cu"
 #include "core/io_uring.cu"
 #include "core/expert_store.cu"
@@ -268,22 +274,27 @@ namespace {
 #include "core/engine_multipos.cu"
 #include "core/state_list.cu"
 #include "core/experimental.cu"
-#include "models/deepseek_v41/ffn_front.cu"
+#define STBL_MODEL_PART STBL_PART_MOE
+#include "build/models.gen.cuh"
 #include "core/moe_sched.cu"
-#include "models/deepseek_v41/attn_dsa.cu"
+#define STBL_MODEL_PART STBL_PART_ATTN
+#include "build/models.gen.cuh"
 #include "core/row_table.cu"
-#include "models/deepseek_v41/engram.cu"
-#include "models/deepseek_v41/guess_front.cu"
+#define STBL_MODEL_PART STBL_PART_ROWS
+#include "build/models.gen.cuh"
 #include "core/moe_guess.cu"
-#include "models/deepseek_v41/dspark.cu"
+#define STBL_MODEL_PART STBL_PART_GUESS
+#include "build/models.gen.cuh"
 #include "core/spec.cu"
 #include "core/moe_predictor.cu"
-#include "models/deepseek_v41/experts.cu"
+#define STBL_MODEL_PART STBL_PART_SPEC
+#include "build/models.gen.cuh"
 #include "core/head.cu"
-#include "models/deepseek_v41/dspark_load.cu"
+#define STBL_MODEL_PART STBL_PART_HEAD
+#include "build/models.gen.cuh"
 #include "core/engine_graph.cu"
-#include "models/deepseek_v41/recipe.cu"
-#include "models/deepseek_v41/load.cu"
+#define STBL_MODEL_PART STBL_PART_RECIPE
+#include "build/models.gen.cuh"
 #include "core/engine_forward.cu"
 #include "core/head_screen.cu"
 #include "core/engine_rollback.cu"

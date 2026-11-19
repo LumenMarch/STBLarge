@@ -1,7 +1,9 @@
 """The per-model Python layer (S11 of the generic-engine migration; design 3.7): config.json's model_type (else its
 architectures[0]) names the model, as it names the engine's recipe (stbl/core/registry.cu). Its directory
-stbl/models/<model_type>/ holds chat.py (Chat: the chat encoding) and tools.py (Tools: a completion's reasoning, content
-and tool calls); Format(ckpt) puts the two together for run.py, serve.py and scripts/bench_suite.py."""
+stbl/models/<model_type>/ holds model.json (its architectures[0], default checkpoint directory, Hugging Face repo and
+download size; "default": true for the model without --model / a MODEL argument), chat.py (Chat: the chat encoding) and
+tools.py (Tools: a completion's reasoning, content and tool calls); Format(ckpt) puts the two together for run.py,
+serve.py and scripts/bench_suite.py. The models are the directories that have a model.json, found when this module loads."""
 
 import importlib.util
 import json
@@ -9,12 +11,20 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# model_type -> its architectures[0], the default checkpoint directory, its Hugging Face repo and download size
-MODELS = {
-    "deepseek_v41": {"architecture": "DeepseekV41ForCausalLM", "dir": "~/models/DeepSeek-V4.1-Flash-1017",
-                     "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "download": "about 476 GB"},
-}
-DEFAULT = "deepseek_v41"  # the model without --model / a MODEL argument
+
+def _models():
+    """model_type -> its model.json, the directories in name order."""
+    found, root = {}, os.path.join(HERE, "models")
+    for t in sorted(os.listdir(root)):
+        path = os.path.join(root, t, "model.json")
+        if os.path.isfile(path):
+            with open(path) as f:
+                found[t] = json.load(f)
+    return found
+
+
+MODELS = _models()
+DEFAULT = next((t for t, v in MODELS.items() if v.get("default")), next(iter(MODELS), None))  # without --model
 
 
 def default_dir():

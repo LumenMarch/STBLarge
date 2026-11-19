@@ -1,8 +1,8 @@
 // The recipe registry (S3 of the generic-engine migration; design 4.1): config.json's model_type, or without one its
-// architectures[0], names the model's recipe. A static table: a new model adds its line and its factory. Not a compile
-// unit: stbl/model.cu includes it inside the anonymous namespace, before core/engine_load.cu.
-
-std::unique_ptr<Recipe> deepseek_v41_recipe();  // models/deepseek_v41/recipe.cu
+// architectures[0], names the model's recipe. A static table whose lines come from the models' directories: each
+// models/<model_type>/model.cuh gives its line at STBL_PART_REGISTRY (core/parts.h), its factory defined at
+// STBL_PART_RECIPE. Not a compile unit: stbl/model.cu includes it inside the anonymous namespace, before
+// core/engine_load.cu.
 
 struct RecipeEntry {
     const char *model_type, *architecture;
@@ -10,7 +10,8 @@ struct RecipeEntry {
 };
 
 const RecipeEntry kRecipes[] = {
-    {"deepseek_v41", "DeepseekV41ForCausalLM", deepseek_v41_recipe},
+#define STBL_MODEL_PART STBL_PART_REGISTRY
+#include "../build/models.gen.cuh"
 };
 
 std::unique_ptr<Recipe> make_recipe(const std::string &dir) {
