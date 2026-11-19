@@ -1,7 +1,6 @@
 // split_engine.py: stbl/model.cu lines 4593-5191, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
-// generic: mixed
 void load(stbl_model *m, const char *path, int ctx, int slots) {
     // eager module loading: no kernel's first launch waits for the device under lazy loading
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);

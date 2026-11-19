@@ -253,7 +253,6 @@ void moe_sum(stbl_model *m, int il, float *out, const float *w, const int *ids, 
     m->recipe->expert_combine(m, il, m->moe_lat, m->moe_out, out, n);
 }
 
-// generic: mixed
 void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];

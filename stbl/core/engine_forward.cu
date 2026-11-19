@@ -1,7 +1,6 @@
 // split_engine.py: stbl/model.cu lines 4424-4556, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
-// generic: mixed
 // Positions pos .. pos + n - 1 with tokens[0..n): logits_out (if given) gets [n][vocab], next[j] the
 // greedy token after position j.
 void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *next) {

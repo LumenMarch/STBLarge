@@ -77,11 +77,10 @@ void check_layout(const ExpertLayout &xs, const std::string &what) {
     if (!ok) throw std::runtime_error(what + ": unexpected expert segment table");
 }
 
-// generic: mixed
 // Appends the reads of expert e of a layer to `ps`, landing at dst, segment by segment (its segment table, Layer::xs): runs
 // of at most `piece` code bytes, each with its codes' scales when the segment has them (DeepSeek: at most piece / 16
 // blocks of 32 values, each its FP4 codes and their scales; a matrix's region of the slot holds its codes, then its scales).
-// STBL_NURSERY (ns): dst is ns->base, the scales go to ns->scale.
+// STBL_NURSERY (ns; generic: experimental, core/nursery.cu): dst is ns->base, the scales go to ns->scale.
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece,
                    const NurSlot *ns = nullptr) {
     const ExpertLayout &xs = *m->xg[layer].xs;  // the draft head's groups follow the layers
