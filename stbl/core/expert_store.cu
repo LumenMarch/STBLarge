@@ -49,7 +49,10 @@ int take_slot(stbl_model *m) {
         if (m->pa_evicted.size() >= 8192) m->pa_evicted.clear();
         m->pa_evicted[key] = {m->pa_by, m->pa_evn};
     }
-    if (auto job = m->pf_jobs.find(key); job != m->pf_jobs.end()) m->pf_jobs.erase(job);
+    if (auto job = m->pf_jobs.find(key); job != m->pf_jobs.end()) {
+        pf_fate(m, *job->second, 2);  // evicted before its layer routed it
+        m->pf_jobs.erase(job);
+    }
     const int s = ec.where[key].first;
     ec.where.erase(key);
     ec.lru.erase(best);
@@ -218,19 +221,23 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         std::shared_ptr<PfJob> jb = jt->second;
         m->pf_jobs.erase(jt);
         int state = 0;
+        const bool main = layer < m->c.layers;
         if (jb->state.compare_exchange_strong(state, 5) || state == 4) {  // not started, or failed
             ps.insert(ps.end(), jb->ps.begin(), jb->ps.end());
             ec.misses++;
+            m->blk[1] += main;
             trace_ev(m, 'T', layer, e);
             return 1;
         }
         ec.hits++;
+        pf_fate(m, *jb, 1);
         if (state == 2) {
             m->pf[1]++;
             trace_ev(m, 'A', layer, e);
             return 0;
         }
         m->pf[2]++;
+        m->blk[2] += main;
         trace_ev(m, 'I', layer, e);
         if (m->pf_defer) {
             jb->urgent = true;
@@ -258,6 +265,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
             }
             m->pa_evicted.erase(pt);
         }
+    m->blk[0] += layer < m->c.layers;
     trace_ev(m, 'M', layer, e);
     if (nursery && m->nur_n && nur_fits(m, layer, e)) {
         if (const int s = nur_take(m); s >= 0) {

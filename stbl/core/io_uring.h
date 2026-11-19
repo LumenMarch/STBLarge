@@ -30,7 +30,23 @@ struct PfJob {
     std::atomic<int> gu_done{0};  // STBL_EXPERT_EARLY: gate / up pieces landed
     int8_t bk = -1;             // STBL_PF_ADAPT: bucket (source x rank band x positions)
     bool seen = false;          // STBL_PF_ADAPT: counted at its layer's routing
+    std::atomic<uint64_t> rd{0};  // stbl_io_bytes: bytes read and not yet given to a fate (pf_piece_read / pf_fate)
+    std::atomic<int> fate{0};     // stbl_io_bytes: 0 not yet known, 1 its layer routed it (used), 2 its layer did not (wasted)
 };
+
+// stbl_io_bytes: the drive's bytes by class (process-wide, since the library loaded; the row tables' reads have no model at
+// hand). Classes 0 .. kIoPrefill partition the counted reads; kIoPfUsed / kIoPfWasted split the main model's prefetch class
+// by fate. Each count is one relaxed atomic add per completed read.
+enum IoClass { kIoDemand, kIoPrefetch, kIoBackground, kIoDraft, kIoRows, kIoPrefill, kIoPfUsed, kIoPfWasted, kIoN };
+struct IoStats {
+    std::atomic<uint64_t> b[kIoN]{};
+    std::atomic<int> prefill{0};  // inside stbl_prefill: every read counts as kIoPrefill
+    void read(int k, uint64_t n) {
+        if (prefill.load(std::memory_order_relaxed)) k = kIoPrefill;
+        b[k].fetch_add(n, std::memory_order_relaxed);
+    }
+};
+IoStats g_io;
 
 // STBL_URING: a piece to read, for a read_pieces call (left / ok) or a prefetch job.
 struct UrReq {
@@ -60,6 +76,7 @@ struct Uring {
         cudaStream_t st = nullptr;
         cudaEvent_t ev = nullptr;
         int state = 0, reads = 0;  // reads still in flight
+        uint64_t got = 0;          // bytes its reads returned (stbl_io_bytes)
         bool bad = false;
         uint64_t need[6] = {};  // bytes each read must return (STBL_DIRECT_SLOT: up to 6 reads per piece)
         uint8_t *fdst[4] = {};  // STBL_DIRECT_SLOT: the unaligned head / tail bytes, read into the stage and copied by the CPU

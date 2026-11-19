@@ -35,6 +35,10 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
 }
 
 int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
+    struct InPrefill {  // stbl_io_bytes: the reads till it returns count as kIoPrefill
+        InPrefill() { g_io.prefill = 1; }
+        ~InPrefill() { g_io.prefill = 0; }
+    } in_prefill;
     try {
         ev_long_set(m, false);
         const int r = prefill(m, tokens, n, logits);
@@ -163,6 +167,20 @@ const char *stbl_error(const stbl_model *m) { return m->err.c_str(); }
 
 void stbl_prefetch(const stbl_model *m, uint64_t *out) {
     for (int i = 0; i < 4; i++) out[i] = m->pf[i];
+}
+
+int stbl_io_bytes(const stbl_model *, uint64_t *out, int n) {
+    for (int i = 0; i < n && i < kIoN; i++) out[i] = g_io.b[i].load(std::memory_order_relaxed);
+    return kIoN;
+}
+
+int stbl_read_wait(const stbl_model *m, uint64_t *out, int n) {
+    std::copy(m->rwait.begin(), m->rwait.begin() + std::min<size_t>(std::max(n, 0), m->rwait.size()), out);
+    return m->c.layers;
+}
+
+void stbl_blocking(const stbl_model *m, uint64_t *out) {
+    for (int i = 0; i < 3; i++) out[i] = m->blk[i];
 }
 
 void stbl_lookahead(const stbl_model *m, uint64_t *out) {

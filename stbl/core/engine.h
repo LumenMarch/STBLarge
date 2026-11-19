@@ -188,6 +188,12 @@ struct stbl_model {
     std::unique_ptr<Uring> ur;  // STBL_URING
     std::atomic<int> demand{0};  // demand reads in flight; prefetch readers wait while it is non-zero
     uint64_t pf[4] = {};         // issued, routed and landed, routed and still reading, cancelled
+    // stbl_blocking (always on): the main model's routed experts that were not there to compute: not cached and no prefetch,
+    // a prefetch not started taken as demand reads, a prefetch routed before it landed
+    uint64_t blk[3] = {};
+    // stbl_read_wait (always on): per layer [layers][4], moe()'s waits for its expert reads (queuing them to all in), the
+    // stalls among them (over kStallNs), and their nanoseconds
+    std::vector<uint64_t> rwait;
     // the last forward's positions, and the log of the slots it overwrote (position j, saved copy)
     struct UndoRec {
         float *dst, *saved;

@@ -78,6 +78,24 @@ void stbl_lookahead(const stbl_model *m, uint64_t *out);
 void stbl_dsguess(const stbl_model *m, uint64_t *out);
 // STBL_PREFETCH counters: issued, routed and landed in time, routed and still reading, cancelled.
 void stbl_prefetch(const stbl_model *m, uint64_t *out);
+// Always-on measurement counters, cumulative (take differences around a phase); a relaxed atomic add or a few integer
+// adds each, no locks or allocations.
+// Bytes the drive returned for the io_uring reader's expert reads and the row tables' reads, process-wide since the library
+// loaded, kIoN = 8 values (out holds n): expert reads of the main model in the demand class; in the prefetch class
+// (STBL_PREFETCH, STBL_SPEC_PF; also the pieces STBL_PF_PROMOTE moves to the demand queue); the draft head's experts read in
+// the background class (STBL_DS_NOWAIT); the draft head's demand reads; row tables (Engram rows, embedding rows); every
+// read inside stbl_prefill (experts and rows); then of the main model's prefetch class, the bytes of prefetches their layer
+// routed (used) and of those it did not (wasted: cancelled, stopped, evicted or left unused; pieces read before a stop and
+// pieces landing after count too). Bytes of a prefetch not yet decided are in neither. Reads of STBL_URING=0 and of the
+// load are not counted. Returns kIoN.
+int stbl_io_bytes(const stbl_model *m, uint64_t *out, int n);
+// Per main layer, 4 values [layers][4] (out holds n): the MoE's waits for its expert reads (from queuing them to all in,
+// trace W -> X), the stalls among them (over 50 us), the wait and stall nanoseconds. Returns the layers.
+int stbl_read_wait(const stbl_model *m, uint64_t *out, int n);
+// The main model's routed experts not there to compute: not cached with no prefetch (a miss), a prefetch not started
+// taken as demand reads, a prefetch routed before it landed. Outside the layer-wise prefill the first two add up to
+// stbl_stats' misses.
+void stbl_blocking(const stbl_model *m, uint64_t *out);
 // Test hook: run Engram (if layer il has one) and block il alone at position pos, on the given residual
 // stream h_in (hc*dim fp32) and incoming pre_mix (hc); writes h_out and the outgoing pre_mix. Only that
 // layer's caches advance, so call it for positions 0, 1, 2, ... of one sequence. Returns 0, or -1.

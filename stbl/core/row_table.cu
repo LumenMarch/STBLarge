@@ -4,8 +4,10 @@
 
 // Row `row` of table t into dst (its bytes, then its companion's) through the buffered descriptors.
 bool row_read(const RowTable &t, uint64_t row, uint8_t *dst) {
-    for (int r = 0; r < 2 && t.bytes[r]; r++)
+    for (int r = 0; r < 2 && t.bytes[r]; r++) {
         if (pread(t.fd[r], dst + (r ? t.bytes[0] : 0), t.bytes[r], (off_t)t.at(r, row)) != (ssize_t)t.bytes[r]) return false;
+        g_io.read(kIoRows, t.bytes[r]);
+    }
     return true;
 }
 
@@ -15,12 +17,18 @@ bool row_part_read(const RowTable &t, int r, uint64_t row, uint8_t *dst, uint8_t
     const uint64_t off = t.at(r, row), len = t.bytes[r];
     if (bounce && t.dfd[r] >= 0) {
         const uint64_t a0 = off / A * A, a1 = (off + len + A - 1) / A * A;
-        if (a1 - a0 <= 8192 && pread(t.dfd[r], bounce, a1 - a0, (off_t)a0) >= (ssize_t)(off + len - a0)) {
-            memcpy(dst, bounce + (off - a0), len);
-            return true;
+        if (a1 - a0 <= 8192) {
+            const ssize_t n = pread(t.dfd[r], bounce, a1 - a0, (off_t)a0);
+            if (n > 0) g_io.read(kIoRows, (uint64_t)n);
+            if (n >= (ssize_t)(off + len - a0)) {
+                memcpy(dst, bounce + (off - a0), len);
+                return true;
+            }
         }
     }
-    return pread(t.fd[r], dst, len, (off_t)off) == (ssize_t)len;
+    if (pread(t.fd[r], dst, len, (off_t)off) != (ssize_t)len) return false;
+    g_io.read(kIoRows, len);
+    return true;
 }
 
 // Queues the reads of row `row` of t into dst (its bytes, then its companion's) on ring rr, counted as group g's: a read
@@ -70,10 +78,12 @@ void row_reap(RowRing &rr, int g) {
         unsigned head = *u.cq_head;
         while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
             const io_uring_cqe &c = u.cqes[head & *u.cq_mask];  // user_data: length << 32 | group
+            if (c.res > 0) g_io.read(kIoRows, (uint64_t)c.res);
             if (c.user_data >> 63) {  // an O_DIRECT read: 1 << 63 | read slot << 32 | group
                 const RowCopy &x = rr.cp[(c.user_data >> 32) & 0x7fffffff];
                 if (c.res >= (int)x.need) memcpy(x.dst, x.src, x.len);
                 else if (pread(x.fd, x.dst, x.len, (off_t)x.off) != (ssize_t)x.len) rr.bad = true;  // again, buffered
+                else g_io.read(kIoRows, x.len);
             } else if (c.res != (int)(c.user_data >> 32)) rr.bad = true;
             rr.left[(uint32_t)c.user_data]--, rr.inflight--, head++;
         }

@@ -29,6 +29,9 @@ std::vector<int> interleave_topk(const std::vector<float> &s, const std::vector<
 // The ranks a guess looks at without STBL_SPEC_RULE (spec_rank).
 constexpr int kRankMax = 16;
 
+// stbl_read_wait: a layer's wait for its expert reads longer than this is a stall (as the trace tools count W -> X).
+constexpr uint64_t kStallNs = 50000;
+
 // The router's scores from its logits in place (n values), by the model's rule (core/router.h).
 void route_scores(const RouterSpec &r, float *s, int n, cudaStream_t st) {
     switch (r.fn) {
@@ -434,6 +437,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
             PfJob &jb = *it->second;
             int state = 0;
+            if (drop(jb)) pf_fate(m, jb, 2);  // its layer did not route it: wasted, with whatever of it is read
             if (m->pf_abandon && drop(jb) && (state = 1, jb.state.compare_exchange_strong(state, 6))) {
                 // partly read: its other pieces are skipped; the slot is freed once the pieces being read have landed
                 job_unmap(m, it->first, jb, jb.inflight == 0);
@@ -853,6 +857,12 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     if (m->pf_adapt && pa_x + pa_xp > 0)
         pa_fit(m, pa_x, pa_xp, pa_ahead, n > 1,
                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count());
+    {  // stbl_read_wait
+        const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tw).count();
+        uint64_t *rw = &m->rwait[(size_t)il * 4];
+        rw[0]++, rw[2] += ns;
+        if (ns > kStallNs) rw[1]++, rw[3] += ns;
+    }
     if (m->spec_stats && m->spec_pf > 0 && !m->spec && m->ur) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
         m->sp_gate[n > 1][gate]++, m->sp_gstall[n > 1][gate] += ms > 0.05, m->sp_gms[n > 1][gate] += ms;

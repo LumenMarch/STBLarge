@@ -10,6 +10,26 @@ void trace_ev(stbl_model *m, char k, int layer, int e) {
     m->tr.push_back({t, k, (int16_t)layer, (int16_t)e});
 }
 
+// stbl_io_bytes: a main-model prefetch's fate (1 used, 2 wasted), decided once; the bytes it has read go to that count, and
+// so do those of its pieces that land later (pf_piece_read). A prefetch decided neither way keeps its bytes uncounted.
+void pf_fate(const stbl_model *m, PfJob &jb, int f) {
+    int z = 0;
+    if (jb.bg || jb.layer >= m->c.layers || !jb.fate.compare_exchange_strong(z, f)) return;
+    g_io.b[f == 1 ? kIoPfUsed : kIoPfWasted].fetch_add(jb.rd.exchange(0), std::memory_order_relaxed);
+}
+
+// stbl_io_bytes: a piece of rq (all its reads in, n bytes) by class; a main-model prefetch's bytes also by its fate. (The
+// reader adds, then looks at the fate; pf_fate sets the fate, then takes the bytes: either way no byte is lost or counted
+// twice.)
+void io_piece(const stbl_model *m, const UrReq &rq, uint64_t n) {
+    const bool draft = rq.pc.layer >= m->c.layers;  // the draft head's expert groups follow the layers
+    g_io.read(rq.left ? (draft ? kIoDraft : kIoDemand) : rq.bg || draft ? kIoBackground : kIoPrefetch, n);
+    if (rq.left || rq.bg || draft) return;
+    PfJob &jb = *rq.job;
+    jb.rd.fetch_add(n);
+    if (const int f = jb.fate.load()) g_io.b[f == 1 ? kIoPfUsed : kIoPfWasted].fetch_add(jb.rd.exchange(0), std::memory_order_relaxed);
+}
+
 // STBL_DIRECT_SLOT: the expert cache in host NUMA memory when the checks pass (see dslot), else nullptr; on success the
 // prefill buffers' slots come off *slots and get device memory (pf_dev).
 uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &slots, uint64_t expert_bytes,
@@ -415,7 +435,7 @@ void uring_loop(stbl_model *m) {
                 }
                 sub(buf, start, m->direct ? (need + kAlign - 1) & ~(kAlign - 1) : need, need, bi);
             }
-            bf.state = 1, bf.reads = nr, bf.bad = false;
+            bf.state = 1, bf.reads = nr, bf.bad = false, bf.got = 0;
             if (dbg && dbg_n++ < 400)
                 fprintf(stderr, "stbl: ds-debug piece buf %d layer %d e %d dir %d reads %d nf %d\n", i, pc.layer, pc.e, (int)pc.dir, nr, bf.nf);
             trace_ev(m, bf.rq.left ? 'D' : bf.rq.bg ? 'B' : 'Q', pc.layer, pc.e);
@@ -451,11 +471,13 @@ void uring_loop(stbl_model *m) {
             Uring::Buf &bf = u.b[c.user_data / 8];
             head++, reaped++, reading--, extra -= c.user_data % 8 >= 2;
             if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 8]) bf.bad = true;
+            if (c.res > 0) bf.got += (uint64_t)c.res;
             if (dbg && (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 8] || dbg_n++ < 400))
                 fprintf(stderr, "stbl: ds-debug cqe buf %llu read %llu res %d need %llu reads left %d reading %d\n",
                         (unsigned long long)(c.user_data / 8), (unsigned long long)(c.user_data % 8), c.res,
                         (unsigned long long)bf.need[c.user_data % 8], bf.reads - 1, reading);
             if (--bf.reads) continue;
+            io_piece(m, bf.rq, bf.got);
             trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
             if (bf.rq.pc.dir && !bf.bad)  // STBL_DIRECT_SLOT: the head / tail bytes from the stage
                 for (int k = 0; k < bf.nf; k++) memcpy(bf.fdst[k], bf.fsrc[k], bf.flen[k]);

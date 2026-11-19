@@ -313,6 +313,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *dg = getenv("STBL_DSGUESS");
     m->dsguess = dg && dg[0] ? atoi(dg) : 0;
     m->dsg.assign((size_t)c.layers * 6, 0);
+    m->rwait.assign((size_t)c.layers * 4, 0);
     const char *pt = getenv("STBL_PREFETCH_THREADS");
     const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH"), *up = getenv("STBL_URING_PF");
     if (!ur || !ur[0] || atoi(ur)) {
