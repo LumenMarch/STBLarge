@@ -21,6 +21,10 @@ struct Linear {  // FP8 weight with E8M0 32x32 block scales, BF16 or F32
     int rows = 0, k = 0;
 };
 
+// A layer's FFN (design 3.2 ModelDesc::kind): routed experts (the core's MoE), or the recipe's dense FFN (Hy4-flash's layer 0,
+// GLM-5.3's layers 0 .. 2).
+enum class LayerKind : uint8_t { kMoE, kDense };
+
 // generic: mixed
 struct Layer {
     float *gate_w, *gate_b;
@@ -30,6 +34,7 @@ struct Layer {
     ExpertLayout xs;  // the routed experts' segment table (core/expert_store.h)
     const ExpertOp *xop = nullptr;  // the routed experts' arithmetic (core/expert_store.h), from the recipe
     DsLayer *ds = nullptr;  // the DeepSeek-V4.1 fields (in stbl_model::ds->layer_ds / draft_ds)
+    LayerKind kind = LayerKind::kMoE;  // from the recipe (Recipe::layer_kind)
 };
 
 constexpr int kMaxPos = 8;  // positions per forward

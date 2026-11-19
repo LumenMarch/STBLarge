@@ -35,25 +35,27 @@ uint64_t gkey(const stbl_model *m, int il, int n, int part) {
     return (((uint64_t)il * 16 + n) * 2 + part) * 4 + m->recipe->graph_variant(m, il);
 }
 
-// generic: mixed
 // The front half of a layer (core/recipe.h): the recipe's parts 0 and 2 in graph segments around its host part 1, the
-// routers and the shared expert (moe_front) at the end of the second segment.
+// routers and the shared expert (moe_front) at the end of the second segment; a dense layer's FFN there instead.
 void block_front(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
     Recipe &r = *m->recipe;
+    const bool moe_layer = m->L[il].kind == LayerKind::kMoE;
     graph_part(m, gkey(m, il, n, 0), [&] { r.front(m, il, n, 0); });
     r.front(m, il, n, 1);
     // the new stream goes into res (the back half's input), the back half's output into h
-    m->lens_now[il & 1] = r.lookahead(m) && m->ahead > 0 && il + 1 < c.layers;  // STBL_LENS: moe_front queues the lens
+    m->lens_now[il & 1] = moe_layer && r.lookahead(m) && m->ahead > 0 && il + 1 < c.layers;  // STBL_LENS: moe_front queues the lens
     graph_part(m, gkey(m, il, n, 1), [&] {
         r.front(m, il, n, 2);
-        moe_front(m, il, m->xn, n, m->res);
+        if (moe_layer) moe_front(m, il, m->xn, n, m->res);
+        else r.dense_ffn(m, il, m->xn, n);
     });
     r.front_end(m, il, n);
 }
 
-// The back half: the MoE (routing, the routed experts, their sum into sub), then the recipe's merge into the stream.
+// The back half: the MoE (routing, the routed experts, their sum into sub; a dense layer's output is there already), then
+// the recipe's merge into the stream.
 void block_back(stbl_model *m, int il, int n) {
-    moe(m, il, m->xn, m->sub, n);
+    if (m->L[il].kind == LayerKind::kMoE) moe(m, il, m->xn, m->sub, n);
     m->recipe->back(m, il, n);
 }

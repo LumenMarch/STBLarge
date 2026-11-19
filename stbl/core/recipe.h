@@ -22,6 +22,15 @@ class Recipe {
    public:
     virtual ~Recipe() = default;
     virtual const char *name() const = 0;  // the config.json model_type
+    // Layer il's FFN (core/engine_types.h): kMoE (the core's routers, experts and shared FFN) or kDense (dense_ffn). The core
+    // runs dense layers only before the first MoE layer (the look-ahead and the guesses target the next MoE layer) and not
+    // in the layer-wise prefill yet (load refuses other layouts).
+    virtual LayerKind layer_kind(const stbl_model *m, int il) const { return LayerKind::kMoE; }
+    // A dense layer's FFN on its FFN input x (in block_front's second graph segment, where moe_front would run: may only
+    // queue work on m->st): its output [n][dim] into m->sub, which back reads.
+    virtual void dense_ffn(stbl_model *m, int il, const float *x, int n) {
+        throw std::runtime_error(std::string(name()) + ": no dense FFN");
+    }
     // The MoE layers' routing rule (core/router.h), from the checkpoint's config.
     virtual RouterSpec router(const CkptMeta &g) const = 0;
     // A forward's start (after the core's checks and undo log reset): embedding, row lookups, the stream's initial value.

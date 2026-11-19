@@ -151,6 +151,12 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     for (int il = 0; il < c.layers; il++) {
         Layer &l = m->L[il];
+        l.kind = m->recipe->layer_kind(m, il);
+        if (l.kind == LayerKind::kDense) {  // the core's look-ahead and guesses target the next layer as an MoE layer
+            if (il > 0 && m->L[il - 1].kind != LayerKind::kDense)
+                throw std::runtime_error("layer " + std::to_string(il) + ": a dense layer after an MoE layer is not run by the core");
+            continue;
+        }
         check_layout(l.xs, "layer " + std::to_string(il));
         l.xop = &m->recipe->expert_op(il);
         // the core's expert loops run gate, up, down with the weights in the activation (design 3.2: the other forms come
@@ -203,6 +209,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.par = std::max(1, env("STBL_PF_PAR", 8));
         p.timing = env("STBL_PF_TIMING", 0);
         if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
+        if (m->L[0].kind == LayerKind::kDense)
+            throw std::runtime_error("the layer-wise prefill does not run dense layers yet: STBL_PREFILL_LAYERWISE=0");
         pf_alloc(m, p, p.cap, nullptr);  // counts only
         fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
                 p.bytes / (double)(1 << 30));
