@@ -229,6 +229,46 @@ def run(out_path, name, bench, lib_path, tokens=0):
         lib.stbl_stats(m, ctypes.byref(h), ctypes.byref(mi))
         return mi.value
 
+    lib.stbl_prefetch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    has_io = hasattr(lib, "stbl_io_bytes")  # 常开计数（stbl.h）；旧库没有时 json 只多 pf
+    if has_io:
+        for f in (lib.stbl_io_bytes, lib.stbl_read_wait):
+            f.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        lib.stbl_blocking.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    def counters():  # 累计值：pf 预读 4 项、io 读盘字节 8 类、rw 每层 [次数, 停顿, 等 ns, 停顿 ns]、blk 阻塞缺失 3 项
+        pf = (ctypes.c_uint64 * 4)()
+        lib.stbl_prefetch(m, pf)
+        c = {"pf": list(pf)}
+        if has_io:
+            io, nl = (ctypes.c_uint64 * 8)(), lib.stbl_read_wait(m, None, 0)
+            rw, blk = (ctypes.c_uint64 * (4 * nl))(), (ctypes.c_uint64 * 3)()
+            lib.stbl_io_bytes(m, io, 8), lib.stbl_read_wait(m, rw, 4 * nl), lib.stbl_blocking(m, blk)
+            c.update(io=list(io), rw=list(rw), blk=list(blk))
+        return c
+
+    def delta(a, b):
+        return {k: [y - x for x, y in zip(a[k], b[k])] for k in a}
+
+    IO = ["demand", "prefetch", "background", "draft", "rows", "prefill", "pf_used", "pf_wasted"]
+
+    def counter_fields(d, steps, passes, pre=None):  # 解码期的差值 -> json 字段（pre：预填段的差值；None 时给每层等读盘）
+        pf = d["pf"]
+        st = {"pf": dict(zip(["issued", "routed_landed", "routed_reading", "cancelled"], pf))}
+        if "io" in d:
+            rw, blk = d["rw"], d["blk"]
+            st.update(blocking=dict(zip(["miss", "taken", "reading"], blk)), blocking_per_token=round(sum(blk) / steps, 2),
+                      read_wait_ms_per_token=round(sum(rw[2::4]) / 1e6 / steps, 3),
+                      stall_ms_per_token=round(sum(rw[3::4]) / 1e6 / steps, 3), stalls_per_token=round(sum(rw[1::4]) / steps, 3),
+                      io_mib={k: round(v / 2**20, 1) for k, v in zip(IO, d["io"])},
+                      wasted_mib_per_pass=round(d["io"][7] / 2**20 / max(passes, 1), 2))
+            if pre is not None:
+                st["prefill_io_mib"] = round(sum(pre["io"][:6]) / 2**20, 1)
+            else:  # 每层 [等读盘次数, 停顿次数, 等读盘 ms, 停顿 ms]
+                st["read_wait_layers"] = [[rw[i], rw[i + 1], round(rw[i + 2] / 1e6, 1), round(rw[i + 3] / 1e6, 1)]
+                                          for i in range(0, len(rw), 4)]
+        return st
+
     # SUITE_REPLAY=<STBL_CONF_LOG of an earlier run>（测量用）：每轮的草稿块与验证草稿数照它来（STBL_CONF_FORCE），
     # SUITE_EXTRA=k 每轮多验 k 个草稿（不超过草稿块），但留下的 token 不超过那次的，走的轮次与那次完全相同
     ref_keep = []
@@ -260,8 +300,10 @@ def run(out_path, name, bench, lib_path, tokens=0):
     print(f"suite: {name} loaded in {time.time() - t0:.0f}s, ctx {ctx}, {len(turns)} turns, cap {cap}", flush=True)
 
     fed, gens, top2, stats, pending = [], [], [], [], []
+    dsum = None  # 各轮解码期计数差值之和
     for t, ids in enumerate(turns):
         feed = pending + ids
+        c0 = counters()
         t0 = time.time()
         if layerwise:
             buf = np.empty((1, vocab), np.float32)
@@ -272,6 +314,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         pre_s = time.time() - t0
         fed.append(feed)
         out, tops = [nx[-1]], [top(buf[-1])]
+        c1 = counters()
         m0, passes, t_draft, t_verify, verified = misses(), 0, 0.0, 0.0, 0
         dh0, dm0 = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh0), ctypes.byref(dm0))
@@ -311,6 +354,9 @@ def run(out_path, name, bench, lib_path, tokens=0):
             out += g[:keep]
             tops += [top(buf[q]) for q in range(keep)]
         dec_s = time.time() - t0
+        c2 = counters()
+        dc = delta(c1, c2)
+        dsum = dc if dsum is None else {k: [x + y for x, y in zip(dsum[k], dc[k])] for k in dc}
         dh, dm = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh), ctypes.byref(dm))
         steps = max(len(out) - 1, 1)
@@ -320,6 +366,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
               "drafts_verified_per_pass": round(verified / max(passes, 1), 3),
               "draft_ms": round(t_draft / max(passes, 1) * 1000, 1), "verify_ms": round(t_verify / max(passes, 1) * 1000, 1),
               "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
+              **counter_fields(dc, steps, passes, delta(c0, c1)),
               **({"passes_log": plog} if plog else {}), "eos": out[-1] == eos, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
         stats.append(st)
         print(f"suite: turn {t} prefill {len(feed)} tokens {pre_s:.1f}s ({len(feed) / pre_s:.1f} tok/s); "
@@ -337,7 +384,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
            "prefill_tokens": sum(map(len, fed)), "prefill_s": round(pre, 1), "decode_s": round(dec, 1),
            "prefill_tok_s": round(sum(map(len, fed)) / pre, 2),
            "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
-           "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3)}
+           "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3),
+           **counter_fields(dsum, max(gen, 1), sum(s["passes"] for s in stats))}
     json.dump({"name": name, "fed_ids": fed, "gen_ids": gens, "top": "top1" if screen else "top2",
                "text": [tok.decode(g) for g in gens]}, open(f"{out_path}/{name}.ids.json", "w"), ensure_ascii=False)
     np.savez(f"{out_path}/{name}.top.npz", *top2)
