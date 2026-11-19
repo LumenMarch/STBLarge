@@ -51,14 +51,27 @@ def use_model(path):
 
 class Tok:
     """The checkpoint's tokenizer (tokenizer.json, through the tokenizers package as transformers' fast tokenizer runs it:
-    no clean-up of spaces, special tokens kept when decoding), with the few calls the frontends use."""
+    no clean-up of spaces, special tokens kept when decoding), with the few calls the frontends use. eos_token_id: the
+    tokenizer_config's eos_token (else generation_config's first), which closes a cut turn; eos_ids: it and every
+    generation_config eos_token_id, any of which ends a generation (GLM-5.3-Flash lists three)."""
 
     def __init__(self, ckpt):
         from tokenizers import Tokenizer
         self.t = Tokenizer.from_file(os.path.join(ckpt, "tokenizer.json"))
-        with open(os.path.join(ckpt, "tokenizer_config.json")) as f:
-            eos = json.load(f)["eos_token"]
-        self.eos_token_id = self.t.token_to_id(eos["content"] if isinstance(eos, dict) else eos)
+
+        def cfg(name):
+            path = os.path.join(ckpt, name)
+            if not os.path.isfile(path):
+                return {}
+            with open(path) as f:
+                return json.load(f)
+        gen = cfg("generation_config.json").get("eos_token_id")
+        ids = gen if isinstance(gen, list) else [] if gen is None else [gen]
+        eos = cfg("tokenizer_config.json").get("eos_token")
+        if eos is None and not ids:
+            sys.exit(f"{ckpt}: no eos_token in tokenizer_config.json nor eos_token_id in generation_config.json")
+        self.eos_token_id = ids[0] if eos is None else self.t.token_to_id(eos["content"] if isinstance(eos, dict) else eos)
+        self.eos_ids = frozenset([self.eos_token_id, *ids])
 
     def encode(self, text, add_special_tokens=True):
         return self.t.encode(text, add_special_tokens=add_special_tokens).ids
@@ -205,7 +218,7 @@ def main():
     while a.spec and len(out_ids) < a.tokens:  # out_ids[-1] / logits: the newest token and what chose it
         if not out_ids:
             out_ids.append(nxt), all_logits.append(logits.copy())
-        if out_ids[-1] == tok.eos_token_id:
+        if out_ids[-1] in tok.eos_ids:
             break
         d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: DSpark's long block (STBL_DRAFT_EXT); the json keeps 7
         t1 = time.time()
@@ -247,7 +260,7 @@ def main():
         for q in range(k + 1):
             out_ids.append(g[q]), all_logits.append(buf[q].copy())
             print(f"stbl: step {len(out_ids) - 1} token {g[q]} {tok.decode([g[q]])!r}", flush=True)
-            if g[q] == tok.eos_token_id:
+            if g[q] in tok.eos_ids:
                 break
     if a.spec:
         del out_ids[a.tokens:], all_logits[a.tokens:]
@@ -264,7 +277,7 @@ def main():
         out_ids.append(nxt)
         all_logits.append(logits.copy())
         print(f"stbl: step {step} token {nxt} {tok.decode([nxt])!r}", flush=True)
-        if nxt == tok.eos_token_id or step == a.tokens - 1:
+        if nxt in tok.eos_ids or step == a.tokens - 1:
             break
         nxt = lib.stbl_step(m, nxt, ctypes.c_void_p(logits.ctypes.data))
         if nxt < 0:

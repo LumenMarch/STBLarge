@@ -83,7 +83,7 @@ def chat(argv):
                     print("\n[answer] ", end="")
                 print(v, end="", flush=True)
         out, st = eng.chat({"messages": msgs, "max_tokens": a.max_tokens, "thinking_mode": think}, "cli", emit)
-        emit(out + ([] if out[-1] == eng.eos else [eng.eos]))
+        emit(out + ([] if out[-1] in eng.eos_ids else [eng.eos]))
         msg = eng.parse(out, think)
         print(flush=True)
         print(f"stblarge: {st['gen_tokens']} tokens, {st['decode_tok_s'] or 0} tok/s, prefill {st['prefill_tokens']} tokens "
