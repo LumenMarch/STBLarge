@@ -16,14 +16,16 @@ mac=(); [ "$(uname)" = Darwin ] && mac=(-I"$hc/inc-mac")
 fail=0
 
 # A unit test (NAME.cpp next to this script) built against each tree, its outputs compared; PATTERN counts the cases.
+# unit_inc: include directories searched before the hostcheck stubs (load_order: the recording ones).
 #   unit NAME PATTERN NOUN [args]
+unit_inc=()
 unit() {
     local name=$1 pat=$2 noun=$3 side root; shift 3
     for side in old new; do
         root=$([ $side = old ] && echo "$old" || echo "$new")
         # the kernels' C API (kernels.cu, device code) is not built: every stbl_* function the unit uses gets an aborting stub
-        "$cxx" -O1 -std=c++17 -w -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$root/stbl" -c -x c++ \
-            "$here/$name.cpp" -o "$out/${name}_$side.o" || { echo "$name: build against $side failed"; exit 2; }
+        "$cxx" -O1 -std=c++17 -w ${unit_inc[@]+"${unit_inc[@]}"} -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$root/stbl" -c \
+            -x c++ "$here/$name.cpp" -o "$out/${name}_$side.o" || { echo "$name: build against $side failed"; exit 2; }
         "$cxx" -O1 -std=c++17 -w -I"$root/stbl" -c "$root/stbl/safetensors.cpp" -o "$out/safetensors_$side.o" || exit 2
         { echo '#include <stdlib.h>'; nm -u "$out/${name}_$side.o" | awk '{print $NF}' | sed 's/^_stbl_/stbl_/' |
             grep '^stbl_' | sort -u | sed 's/.*/extern "C" void &() { abort(); }/'; } > "$out/kernel_stubs_${name}_$side.cpp"
@@ -45,6 +47,12 @@ unit state_blocks '^pos \|^guess \|^undo ' 'cases (positions, guesses, undo logs
 grep -h '^format:' "$out/state_blocks_new.err" | sed 's/^/state_blocks: /'  # the new tree's own format check (S6 on)
 # 2. every routed expert's read pieces (expert_pieces.cpp; V1_CKPT: the real checkpoint directory, else a synthetic one)
 unit expert_pieces '^x ' 'expert piece lists' ${V1_CKPT:+"$V1_CKPT"}
+
+# 3. what stbl_open allocates, in order and size, on tiny_ckpt.py's checkpoint (load_order.cpp; recording stubs in inc-rec/)
+python3 "$here/tiny_ckpt.py" "$out/tiny-ckpt" || { echo "tiny_ckpt: failed"; exit 2; }
+unit_inc=(-I"$here/inc-rec")
+unit load_order '^alloc ' 'allocations, two switch sets' "$out/tiny-ckpt"
+unit_inc=()
 
 # A unit test of the new tree alone (NAME.cpp next to this script), its own checks deciding: newonly NAME [args]
 newonly() {
@@ -74,16 +82,16 @@ for k, v in r.items():
     if vs and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in vs): print(k, *map(repr, vs))' "$cfg" > "$out/meta.txt" ||
     { echo "config records: failed"; exit 2; }
 
-# 3. the routing weights, bit for bit (built as the engine's host code: -O2, ISO C++17)
+# 4. the routing weights, bit for bit (built as the engine's host code: -O2, ISO C++17)
 # the new tree's route_weight (core/router.h, S4 on) against the old expressions; without it the two old forms
 spec=(); [ -f "$new/stbl/core/router.h" ] && spec=(-DROUTER_SPEC="\"$new/stbl/core/router.h\"")
 "$cxx" -O2 -std=c++17 "${spec[@]}" "$here/route_weights.cpp" -o "$out/route_weights" || { echo "route_weights: build failed"; exit 2; }
 "$out/route_weights" $log || fail=1
 
-# 4. (S8 on) the draft head's shape from config.json equals the constants before
+# 5. (S8 on) the draft head's shape from config.json equals the constants before
 [ -f "$new/stbl/models/deepseek_v41/dspark_load.cu" ] && grep -q ds_draft_cfg "$new/stbl/models/deepseek_v41/dspark_load.cu" &&
     newonly draft_cfg "$out/meta.txt"
-# 5. (S9 on) the derived switches = the defaults before, the environment wins, calib.json
+# 6. (S9 on) the derived switches = the defaults before, the environment wins, calib.json
 [ -f "$new/stbl/core/knobs.cu" ] && newonly knobs "$out/meta.txt" "$out"
 
 exit $fail
