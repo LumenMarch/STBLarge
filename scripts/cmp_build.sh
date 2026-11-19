@@ -20,6 +20,12 @@
 #     random ids are masked;
 #   - every kernel's SASS is the same, kernel names compared with the random id taken out.
 # The report says when the files, .text or SASS are identical outright, and otherwise what differs and where.
+# V0_KERNELS_ONLY=1 (S10: the kernels split into compile units of their own, so the host code and the sections change):
+# the host code and the sections are reported, not judged; V0 passes when every kernel is on both sides and its SASS is the
+# same, or the same once the addresses of the module's __device__ variables are taken out: those are slots of the
+# constant bank c[0x4] whose numbering follows each compile unit's variables, so a kernel passes when its c[0x4] slots map
+# one to one (by first use) and every instruction is otherwise the same (the encodings of the instructions with such a
+# slot left out).
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${STBL_REPO:-$(dirname "$HERE")}
@@ -69,6 +75,8 @@ rd = lambda d, f: open(f"{d}/{f}", errors="replace").read()
 RID = re.compile(r"_(?:GLOBAL__N__|INTERNAL_)[0-9a-f]{8}_\d+_\w+?_[0-9a-f]{8}|tmpxft_[0-9a-f]+_[0-9a-f]+")
 RIDB = re.compile(RID.pattern.encode())
 unid = lambda s: RID.sub("<id>", s)
+import os
+kernels_only = os.environ.get("V0_KERNELS_ONLY") == "1"
 out, bad = [], False
 out.append(f"A: {rd(a, 'source.txt').strip()} | B: {rd(b, 'source.txt').strip()}".replace("\n", ", "))
 out.append(f"libstbl.so: {'identical file' if rd(a, 'sha256') == rd(b, 'sha256') else 'files differ'}")
@@ -205,7 +213,36 @@ raw_same = kernels(a, False) == kernels(b, False)
 out.append(f"SASS: {len(ka)} / {len(kb)} kernels, {len(only)} only on one side, {len(chg)} differ"
            + (" (identical with raw names too)" if raw_same else " (names compared with the per-compile id taken out)")
            + "".join(f"\n    only: {n}" for n in only[:20]) + "".join(f"\n    differs: {n}" for n in chg[:40]))
-bad |= bool(only or chg)
+if kernels_only:  # the host side was reported above; the kernels decide
+    bad = False
+    if bad_host_note := [ln for ln in out if "DIFFER" in ln]:
+        out.append(f"(V0_KERNELS_ONLY: {len(bad_host_note)} host / section line(s) above not judged)")
+SLOT = re.compile(r"c\[0x4\]\[(0x[0-9a-f]+)\]")
+ENC = re.compile(r"\s*/\* 0x[0-9a-f]{16} \*/")
+
+
+def slots_out(lines):
+    """The SASS with each kernel's c[0x4] slots renumbered by first use; those instructions' encodings dropped."""
+    res, m, drop_next = [], {}, False
+    for ln in lines:
+        if drop_next and re.fullmatch(r"/\* 0x[0-9a-f]{16} \*/", ln):
+            res.append("<enc>")
+            drop_next = False
+            continue
+        drop_next = False
+        if "c[0x4][" in ln:
+            ln = SLOT.sub(lambda g: "c[0x4][s%d]" % m.setdefault(g.group(1), len(m)), ENC.sub("", ln))
+            drop_next = True
+        res.append(ln)
+    return res
+
+
+chg2 = [n for n in chg if slots_out(ka[n]) != slots_out(kb[n])]
+if chg:
+    out.append(f"SASS: of the {len(chg)} that differ, {len(chg) - len(chg2)} are the same once their c[0x4] slots (the "
+               f"module's __device__ variables' addresses) are mapped one to one; {len(chg2)} still differ"
+               + "".join(f"\n    differs: {n}" for n in chg2[:40]))
+bad |= bool(only or (chg2 if kernels_only else chg))
 out.append("V0 PASS" if not bad else "V0 DIFFER")
 print("\n".join(out))
 sys.exit(1 if bad else 0)
