@@ -263,7 +263,7 @@ struct stbl_model {
     double tsum[T_N] = {};
     std::chrono::steady_clock::time_point tlast;
     PfState *lwp = nullptr;  // layer-wise prefill, unless STBL_PREFILL_LAYERWISE=0 (prefill.cuh)
-    // STBL_NURSERY=<slots> (default 0: off; 64 as measured): experts read from the drive land in pinned nursery slots (cudaMallocHost in chunks, counted against
+    // generic: experimental (core/nursery.cu). STBL_NURSERY=<slots> (default 0: off; 64 as measured): experts read from the drive land in pinned nursery slots (cudaMallocHost in chunks, counted against
     // the cache's memory) and the expert kernels read them there; while the host waits for reads with the GPU idle, the oldest
     // nursery experts used at least nur_promote times are copied into cache slots (promoted) and the others dropped, so that
     // nur_keep slots stay free. STBL_NURSERY_PF=0: demand reads only; STBL_NURSERY_PROMOTE (1), STBL_NURSERY_FREE (slots / 8),
@@ -280,6 +280,7 @@ struct stbl_model {
     uint64_t dio_align = 512;
     uint8_t *pf_dev = nullptr;
     uint64_t pf_dev_bytes = 0;
+    // generic: experimental (core/nursery.cu): STBL_NURSERY's slots, maps and counters, through nur_stat below
     uint64_t nur_slot_bytes = 0;
     std::vector<std::pair<uint8_t *, size_t>> nur_chunk;  // the pinned chunks (16 slots each)
     std::vector<NurSlot> nur;

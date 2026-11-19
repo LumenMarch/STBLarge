@@ -277,12 +277,7 @@ void stbl_close(stbl_model *m) {
     if (m && (m->pf_abandon || m->pf_refine))
         fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted from background %llu\n",
                 (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promoted);
-    if (m && m->nur_n)
-        fprintf(stderr, "stbl: nursery: demand reads %llu, prefetch reads %llu, hits %llu, promoted %llu (%llu at prefills), dropped "
-                "unused %llu, dropped below %d uses %llu, reads to the cache (no free slot) %llu\n", (unsigned long long)m->nur_stat[0],
-                (unsigned long long)m->nur_stat[1], (unsigned long long)m->nur_stat[2], (unsigned long long)m->nur_stat[3],
-                (unsigned long long)m->nur_stat[7], (unsigned long long)m->nur_stat[4], m->nur_promote,
-                (unsigned long long)m->nur_stat[5], (unsigned long long)m->nur_stat[6]);
+    if (m) nursery_stats(m);  // STBL_NURSERY (experimental)
     if (m && m->pf_defer)
         fprintf(stderr, "stbl: prefetch staging: staged pieces %llu, dropped unused %llu, copied while the GPU waited %llu\n",
                 (unsigned long long)m->pf_staged, (unsigned long long)m->pf_unused, (unsigned long long)m->pf_idle_copied);

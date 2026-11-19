@@ -256,6 +256,7 @@ namespace {
 #include "core/engine_util.cu"
 #include "core/io_uring.cu"
 #include "core/expert_store.cu"
+#include "core/nursery.cu"
 #include "core/engine_multipos.cu"
 #include "core/state_list.cu"
 #include "core/experimental.cu"

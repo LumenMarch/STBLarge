@@ -108,48 +108,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
                 p.bytes / (double)(1 << 30));
     }
-    {  // STBL_NURSERY: pinned slots in chunks of 16 (large pinned blocks can stall on GB10), before the cache takes the rest
-        const char *nv = getenv("STBL_NURSERY"), *ur = getenv("STBL_URING");
-        const int want = nv && nv[0] ? std::max(0, atoi(nv)) : 0;  // default off (milestone 13-sample A/B); 64: nurs4 / nurs5
-        bool same = !ur || !ur[0] || atoi(ur);
-        same = same && m->L[0].xs.nseg == 3;  // three matrices with their scales
-        for (int p = 0; same && p < 3; p++) same = m->L[0].xs.seg[p].sdiv > 0;
-        for (int il = 1; il < c.layers; il++) same = same && same_layout(m->L[il].xs, m->L[0].xs);
-        if (want > 0 && !same && nv && nv[0]) fprintf(stderr, "stbl: STBL_NURSERY needs io_uring, the checkpoint layout and equal experts: off\n");
-        if (want > 0 && same) {
-            const ExpertLayout &xs = m->L[0].xs;
-            m->nur_slot_bytes = xs.slot + kAlign;
-            for (int p = 0; p < 3; p++) m->nur_slot_bytes += (xs.seg[p].bytes / xs.seg[p].sdiv + 2 * kAlign - 1) & ~(kAlign - 1);
-            m->nur.resize(want);
-            for (int s0 = 0; s0 < want; s0 += 16) {
-                const int k = std::min(16, want - s0);
-                uint8_t *chunk;
-                CK(cudaMallocHost(&chunk, (size_t)k * m->nur_slot_bytes));
-                m->nur_chunk.emplace_back(chunk, (size_t)k * m->nur_slot_bytes);
-                if ((uintptr_t)chunk % kAlign) throw std::runtime_error("nursery chunk is not page aligned");
-                for (int i = 0; i < k; i++) m->nur[s0 + i].start = chunk + (size_t)i * m->nur_slot_bytes;
-            }
-            for (int s0 = want - 1; s0 >= 0; s0--) m->nur_free.push_back(s0);
-            m->nur_n = want;
-            auto env = [](const char *k, int d) {
-                const char *v = getenv(k);
-                return v && v[0] ? atoi(v) : d;
-            };
-            m->nur_pf = env("STBL_NURSERY_PF", 1) != 0;
-            m->nur_promote = std::max(1, env("STBL_NURSERY_PROMOTE", 1));
-            m->nur_keep = std::max(1, std::min(env("STBL_NURSERY_FREE", std::max(8, want / 8)), want));
-            m->nur_idle = env("STBL_NURSERY_IDLE", 1) != 0;
-            int lo, hi;
-            CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
-            CK(cudaStreamCreateWithPriority(&m->nur_st, cudaStreamNonBlocking, lo));
-            CK(cudaEventCreateWithFlags(&m->nur_ev, cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&m->nur_cev, cudaEventDisableTiming));
-            if (slots > 0) slots = std::max(c.topk, slots - (int)((uint64_t)want * m->nur_slot_bytes / expert_bytes));
-            fprintf(stderr, "stbl: nursery %d slots (%.1f GiB pinned), promote at %d uses, %d kept free%s%s\n", want,
-                    want * (double)m->nur_slot_bytes / (1 << 30), m->nur_promote, m->nur_keep, m->nur_pf ? "" : ", demand reads only",
-                    m->nur_idle ? "" : ", copies without waiting for an idle GPU");
-        }
-    }
+    slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
     if (slots <= 0) {
         // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
         // give back

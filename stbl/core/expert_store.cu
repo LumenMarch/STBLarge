@@ -99,20 +99,14 @@ void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vec
     }
 }
 
-// ---- STBL_NURSERY ---------------------------------------------------------------------------------
-// Slots are filled only from moe(), after its cudaEventSynchronize(route_ev): every kernel of the layers before has run, so
-// a slot whose expert this call has not routed (tick) is read by no queued kernel, except through a promotion copy (cslot).
+// STBL_NURSERY (experimental, default off; core/nursery.cu)
+void nur_unmap(stbl_model *m, int s);
+bool nur_fits(const stbl_model *m, int layer, int e);
+NurSlot &nur_assign(stbl_model *m, int s, int layer, int e, int uses);
+int nur_take(stbl_model *m);
 
+// An expert is in the cache or (STBL_NURSERY) the nursery.
 bool resident(const stbl_model *m, uint64_t key) { return m->ec.where.count(key) || m->nur_where.count(key); }
-
-// The expert leaves the nursery's map; its slot is free once nur_free has it.
-void nur_unmap(stbl_model *m, int s) {
-    NurSlot &x = m->nur[s];
-    if (x.key == ~0ull) return;
-    m->nur_where.erase(x.key);
-    for (int p = 0; p < 3; p++) m->nur_sc.erase(x.base + m->L[0].xs.seg[p].at);
-    x.key = ~0ull, x.cslot = -1;
-}
 
 // A prefetch's expert leaves the cache or the nursery, its slot free now or (abandoned reads) once its pieces have landed.
 void job_unmap(stbl_model *m, uint64_t key, const PfJob &jb, bool now) {
@@ -125,152 +119,6 @@ void job_unmap(stbl_model *m, uint64_t key, const PfJob &jb, bool now) {
     if (now) m->free_slots.push_back(w->second.first);
     m->ec.lru.erase(w->second.second);
     m->ec.where.erase(w);
-}
-
-// Expert e of a main layer goes into free nursery slot s (its three matrices' codes must share their place within a page).
-bool nur_fits(const stbl_model *m, int layer, int e) {
-    const Layer &l = m->L[layer];
-    const uint64_t ph = l.xs.src[0][e].w & (kAlign - 1);
-    return !(ph & 7) && (l.xs.src[1][e].w & (kAlign - 1)) == ph && (l.xs.src[2][e].w & (kAlign - 1)) == ph;
-}
-
-NurSlot &nur_assign(stbl_model *m, int s, int layer, int e, int uses) {
-    const Layer &l = m->L[layer];
-    NurSlot &x = m->nur[s];
-    x.key = (uint64_t)layer << 32 | (uint32_t)e, x.uses = uses, x.tick = m->nur_tick, x.gen++, x.cslot = -1;
-    x.base = x.start + (l.xs.src[0][e].w & (kAlign - 1));
-    uint8_t *area = x.start + l.xs.slot + kAlign;
-    for (int p = 0; p < 3; p++) {  // three matrices with their scales (load checks the layout)
-        const ExpSeg &g = l.xs.seg[p];
-        x.scale[p] = area + (l.xs.src[p][e].s & (kAlign - 1));
-        area += (g.bytes / g.sdiv + 2 * kAlign - 1) & ~(kAlign - 1);
-        m->nur_sc[x.base + g.at] = x.scale[p];
-    }
-    m->nur_where[x.key] = s;
-    m->nur_age.emplace_back(s, x.gen);
-    return x;
-}
-
-// The oldest nursery expert that nothing reads or holds (no prefetch job, not routed by this call, not being copied).
-std::deque<std::pair<int, uint32_t>>::iterator nur_oldest(stbl_model *m, bool promotable) {
-    for (auto it = m->nur_age.begin(); it != m->nur_age.end();) {
-        const NurSlot &x = m->nur[it->first];
-        if (x.gen != it->second || x.key == ~0ull) {  // stale
-            it = m->nur_age.erase(it);
-            continue;
-        }
-        if (x.tick != m->nur_tick && x.cslot < 0 && !m->pf_jobs.count(x.key) && (promotable || x.uses < m->nur_promote)) return it;
-        ++it;
-    }
-    return m->nur_age.end();
-}
-
-// A slot for a read: a free one, else the oldest expert below the promotion count is dropped; -1: none (the read goes to the
-// cache, as without the nursery).
-int nur_take(stbl_model *m) {
-    if (m->nur_free.empty()) {
-        auto it = nur_oldest(m, false);
-        if (it == m->nur_age.end()) return -1;
-        const int s = it->first;
-        m->nur_stat[m->nur[s].uses ? 5 : 4]++;
-        trace_ev(m, 'd', (int)(m->nur[s].key >> 32), (int)(uint32_t)m->nur[s].key);
-        nur_unmap(m, s);
-        m->nur_age.erase(it);
-        return s;
-    }
-    const int s = m->nur_free.back();
-    m->nur_free.pop_back();
-    return s;
-}
-
-// Queues the copy of nursery slot s into a cache slot on nur_st.
-void nur_copy(stbl_model *m, int s) {
-    NurSlot &x = m->nur[s];
-    const Layer &l = m->L[x.key >> 32];
-    x.cslot = take_slot(m);
-    uint8_t *dst = m->ec.mem + (uint64_t)x.cslot * m->ec.slot_bytes;
-    for (int p = 0; p < 3; p++) {
-        const ExpSeg &g = l.xs.seg[p];
-        CK(cudaMemcpyAsync(dst + g.at, x.base + g.at, g.bytes, cudaMemcpyHostToDevice, m->nur_st));
-        CK(cudaMemcpyAsync(dst + g.scale_at, x.scale[p], g.bytes / g.sdiv, cudaMemcpyHostToDevice, m->nur_st));
-    }
-    CK(cudaEventRecord(m->nur_cev, m->nur_st));
-    trace_ev(m, 'p', (int)(x.key >> 32), (int)(uint32_t)x.key);
-}
-
-// The copied expert joins the cache; its nursery slot is free.
-void nur_commit(stbl_model *m, int s) {
-    NurSlot &x = m->nur[s];
-    m->ec.lru.push_front(x.key);
-    m->ec.where[x.key] = {x.cslot, m->ec.lru.begin()};
-    m->nur_stat[3]++;
-    trace_ev(m, 'c', (int)(x.key >> 32), (int)(uint32_t)x.key);
-    (x.tick == m->nur_tick ? m->nur_hold : m->nur_free).push_back(s);
-    nur_unmap(m, s);
-}
-
-// While the host waits for reads: a finished promotion copy is committed; once the GPU is idle (event `idle` has passed; or
-// STBL_NURSERY_IDLE=0), the oldest experts are dropped (below the promotion count) or one is copied, until nur_keep slots are
-// free.
-void nur_service(stbl_model *m, cudaEvent_t idle) {
-    if (m->nur_copying >= 0) {
-        if (cudaEventQuery(m->nur_cev) != cudaSuccess) return;
-        nur_commit(m, m->nur_copying);
-        m->nur_copying = -1;
-    }
-    if ((int)m->nur_free.size() >= m->nur_keep || (m->nur_idle && (!idle || cudaEventQuery(idle) != cudaSuccess))) return;
-    while ((int)m->nur_free.size() < m->nur_keep) {
-        auto it = nur_oldest(m, true);
-        if (it == m->nur_age.end()) return;
-        const int s = it->first;
-        m->nur_age.erase(it);
-        if (m->nur[s].uses < m->nur_promote) {
-            m->nur_stat[m->nur[s].uses ? 5 : 4]++;
-            trace_ev(m, 'd', (int)(m->nur[s].key >> 32), (int)(uint32_t)m->nur[s].key);
-            nur_unmap(m, s);
-            m->nur_free.push_back(s);
-            continue;
-        }
-        nur_copy(m, s);
-        m->nur_copying = s;
-        return;
-    }
-}
-
-// Before a prefill: the nursery empties into the cache (the experts used at least nur_promote times, copied one after another
-// while the GPU is idle) or is dropped, so that the prefill and its retention see only the cache.
-void nur_flush(stbl_model *m) {
-    if (!m->nur_n) return;
-    if (m->nur_copying >= 0) {
-        CK(cudaEventSynchronize(m->nur_cev));
-        nur_commit(m, m->nur_copying);
-        m->nur_copying = -1;
-    }
-    m->nur_tick++;
-    m->nur_free.insert(m->nur_free.end(), m->nur_hold.begin(), m->nur_hold.end());
-    m->nur_hold.clear();
-    for (const auto &[s, gen] : std::vector<std::pair<int, uint32_t>>(m->nur_age.begin(), m->nur_age.end())) {
-        NurSlot &x = m->nur[s];
-        if (x.gen != gen || x.key == ~0ull) continue;
-        if (x.uses >= m->nur_promote) {
-            nur_copy(m, s);
-            CK(cudaEventSynchronize(m->nur_cev));
-            m->nur_stat[7]++;
-            nur_commit(m, s);
-        } else {
-            m->nur_stat[x.uses ? 5 : 4]++;
-            nur_unmap(m, s);
-            m->nur_free.push_back(s);
-        }
-    }
-    m->nur_age.clear();
-}
-
-// STBL_NURSERY: where a nursery expert's matrix with codes at w keeps its scales (nullptr: the codes' own slot has them).
-const uint8_t *nur_scales(const stbl_model *m, const void *w) {
-    if (!m->nur_n) return nullptr;
-    auto f = m->nur_sc.find(w);
-    return f == m->nur_sc.end() ? nullptr : f->second;
 }
 
 // STBL_PF_ADAPT: a bucket's decayed counts take one more observation (issued, useful pieces, white pieces, white in flight,
