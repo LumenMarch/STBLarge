@@ -1,0 +1,602 @@
+// split_engine.py: stbl/model.cu lines 4593-5191, moved verbatim (S1 of the generic-engine migration).
+// split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
+
+// generic: mixed
+void load(stbl_model *m, const char *path, int ctx, int slots) {
+    // early fronts need eager module loading: a kernel's first launch under lazy loading waits for the device,
+    // and a front half queued behind the flag never finishes before the back half that launches it
+    setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+    // and a stream of its own per hardware queue: a front half waiting on s2 must not hold up the read copies
+    // of a stream that would share its queue (18+ streams with the io_uring copy streams; 8 queues by default)
+    setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+    std::string e;
+    std::string dir = path;
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    if (!m->f.open(dir, e)) throw std::runtime_error(e);
+    const StDir &f = m->f;
+    CkptMeta g;  // config.json and the Engram layout (safetensors.cpp)
+    if (!g.open(dir, e)) throw std::runtime_error(e);
+    Cfg &c = m->c;
+    if (const char *mp = getenv("STBL_MX_PACK"); mp && mp[0]) m->mx_split = !atoi(mp);
+    c.vocab = g.u32("vocab_size");
+    c.dim = g.u32("hidden_size");
+    c.inter = g.u32("moe_intermediate_size");
+    c.layers = g.u32("num_hidden_layers");
+    c.heads = g.u32("num_attention_heads");
+    c.head_dim = g.u32("head_dim");
+    c.rope = g.u32("qk_rope_head_dim");
+    c.q_rank = g.u32("q_lora_rank");
+    c.o_rank = g.u32("o_lora_rank");
+    c.o_groups = g.u32("o_groups");
+    c.experts = g.u32("n_routed_experts");
+    c.topk = g.u32("num_experts_per_tok");
+    c.window = g.u32("sliding_window");
+    c.ih = g.u32("index_n_heads");
+    c.idim = g.u32("index_head_dim");
+    c.index_topk = g.u32("index_topk");
+    c.cand_layer = (int)g.u32("candidate_source_layer_id");
+    c.cand_blocks = g.u32("candidate_topk_blocks");
+    c.cand_block = g.u32("candidate_block_size");
+    c.hc = g.u32("hc_mult");
+    c.sinkhorn = g.u32("hc_sinkhorn_iters");
+    c.eps = g.f32("rms_norm_eps");
+    c.hc_eps = g.f32("hc_eps");
+    c.swiglu_limit = g.f32("swiglu_limit");
+    c.route_scale = g.f32("routed_scaling_factor");
+    for (uint64_t v : g.uints("compress_ratios")) c.ratio.push_back((int)v);
+    for (uint64_t v : g.uints("kv_source_layer_ids")) c.kv_source.push_back((int)v);
+    for (uint64_t v : g.uints("index_source_layer_ids")) c.index_source.push_back((int)v);
+    if (c.hc != 4) throw std::runtime_error("hc_mult must be 4");
+    m->ctx = ctx;
+    // the compute stream at the highest priority: the expert reads' repacking kernels (STBL_MX_PACK=1: stbl_mxfp4_pack, on
+    // the copy streams) only take the SMs it leaves
+    int prio_lo, prio_hi;
+    CK(cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi));
+    CK(cudaStreamCreateWithPriority(&m->st, cudaStreamNonBlocking, prio_hi));
+
+    m->rope_plain = rope_table(c.rope, ctx, 0, g.u32("rope_theta"), 1, 0, 0);
+    m->rope_comp = rope_table(c.rope, ctx, g.f32("rope_scaling.original_max_position_embeddings"),
+                              g.u32("compress_rope_theta"), g.f32("rope_scaling.factor"),
+                              g.f32("rope_scaling.beta_fast"), g.f32("rope_scaling.beta_slow"));
+
+    for (uint64_t v : g.uints("engram.layer_ids")) m->eng_layers.push_back((int)v);
+    m->token_map = g.uints("engram.token_map");
+    m->primes = g.uints("engram.primes");
+    m->mult = g.uints("engram.multipliers");
+    m->eng_pad = g.u32("engram.pad_id");
+    m->eng_ngram = (int)(m->mult.size() / m->eng_layers.size());
+    m->eng_heads = (int)(m->primes.size() / m->eng_layers.size() / (m->eng_ngram - 1));
+
+    const StTensor &emb = need(f, "embed.weight");
+    if (emb.type != DT_BF16 || emb.dims[0] != (uint64_t)c.dim) throw std::runtime_error("unexpected token embedding");
+    const char *er = getenv("STBL_EMBED_RESIDENT");  // set and not 0: the whole table on the GPU
+    if (er && er[0] && strcmp(er, "0")) {
+        m->embed = upload(f, emb);
+    } else {
+        m->emb_fd = f.fd[emb.shard], m->emb_off = emb.offset;
+        CK(cudaMalloc(&m->embed, (size_t)kMaxPos * c.dim * 2));
+        CK(cudaMallocHost(&m->emb_stage, (size_t)kMaxPos * c.dim * 2));
+    }
+    m->head = upload(f, need(f, "head.weight"));
+    m->out_norm = upload_f32(f, "norm.weight");
+    m->L.resize(c.layers);
+    uint64_t expert_bytes = 0;
+    for (int il = 0; il < c.layers; il++) {
+        Layer &l = m->L[il];
+        const std::string b = "layers." + std::to_string(il) + ".";
+        const char *site[2] = {"attn", "ffn"};
+        for (int s = 0; s < 2; s++) {
+            l.hc_fn[s] = upload_f32(f, b + "hc_" + site[s] + "_fn");
+            l.hc_scale[s] = upload_f32(f, b + "hc_" + site[s] + "_scale");
+            l.hc_base[s] = upload_f32(f, b + "hc_" + site[s] + "_base");
+            l.norm[s] = upload_f32(f, b + site[s] + "_norm.weight");
+        }
+        l.sinks = upload_f32(f, b + "attn.attn_sink");
+        l.q_norm = upload_f32(f, b + "attn.q_norm.weight");
+        l.kv_norm = upload_f32(f, b + "attn.kv_norm.weight");
+        l.wq_a = load_linear(f, b + "attn.wq_a");
+        l.wq_b = load_linear(f, b + "attn.wq_b");
+        l.wkv = load_linear(f, b + "attn.wkv");
+        load_wo_a(l, f, b + "attn.wo_a");
+        l.wo_b = load_linear(f, b + "attn.wo_b");
+        l.kv_source = std::find(c.kv_source.begin(), c.kv_source.end(), il) != c.kv_source.end();
+        l.index_source = std::find(c.index_source.begin(), c.index_source.end(), il) != c.index_source.end();
+        const int ratio = c.ratio[il];
+        if (l.kv_source) {
+            l.comp_wkv = load_linear(f, b + "attn.compressor.wkv");
+            l.comp_norm = upload_f32(f, b + "attn.compressor.norm.weight");
+            l.idx_wk = load_linear(f, b + "attn.indexer.wk");
+            l.idx_k_norm = upload_f32(f, b + "attn.indexer.k_norm.weight");
+            if (ratio > 1) {
+                l.comp_gate = load_linear(f, b + "attn.compressor.wgate");
+                l.comp_state_kv = dalloc((size_t)ratio * c.head_dim);
+                l.comp_state_sc = dalloc((size_t)ratio * c.head_dim);
+                std::vector<float> ninf((size_t)ratio * c.head_dim, -INFINITY);
+                CK(cudaMemcpy(l.comp_state_sc, ninf.data(), ninf.size() * 4, cudaMemcpyHostToDevice));
+            }
+            l.comp_kv = dalloc((size_t)(ctx / ratio + 1) * c.head_dim);
+            l.idx_k = dalloc((size_t)(ctx / ratio + 1) * c.idim);
+        }
+        if (l.index_source) {
+            l.idx_wq_b = load_linear(f, b + "attn.indexer.wq_b");
+            l.idx_proj = load_linear(f, b + "attn.indexer.weights_proj");
+        }
+        gate_bf16(l, f, b + "ffn.gate.weight", c.experts, c.dim);
+        l.gate_b = upload_f32(f, b + "ffn.gate.bias");
+        l.bias_h = host_f32(f, b + "ffn.gate.bias");
+        l.sh_w1 = load_linear(f, b + "ffn.shared_experts.w1");
+        l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
+        l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
+        expert_bytes = std::max(expert_bytes, expert_srcs(f, l, "layers." + std::to_string(il) + ".", c.experts));
+        auto eit = std::find(m->eng_layers.begin(), m->eng_layers.end(), il);
+        if (eit != m->eng_layers.end()) {
+            l.engram = (int)(eit - m->eng_layers.begin());
+            l.eng_kv = load_linear(f, b + "engram.wkv");
+            l.eng_q = upload_f32(f, b + "engram.q_weight");
+            l.eng_k = upload_f32(f, b + "engram.k_weight");
+            const StTensor &ew = need(f, b + "engram.embed.weight"), &es = need(f, b + "engram.embed.scale");
+            if (ew.type != DT_F8_E4M3 || es.type != DT_F8_E8M0 || ew.dims[0] != 256 || es.dims[0] != 8 ||
+                ew.dims[1] != es.dims[1])
+                throw std::runtime_error("unexpected Engram table in layer " + std::to_string(il));
+            l.eng_rows_off = ew.offset, l.eng_scale_off = es.offset;
+            l.eng_fd[0] = f.fd[ew.shard], l.eng_fd[1] = f.fd[es.shard];
+            l.eng_shard[0] = (int)ew.shard, l.eng_shard[1] = (int)es.shard;
+        }
+        l.win_kv = dalloc((size_t)c.window * c.head_dim);
+    }
+    const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
+    if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, expert_bytes);  // before the cache is sized from free memory
+    const char *hs = getenv("STBL_HEAD_SCREEN");
+    m->head_screen = hs && hs[0] ? atoi(hs) : m->ds_head8 || m->ds_head6 ? 1 : 0;
+    if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
+    if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
+        m->lwp = new PfState();
+        PfState &p = *m->lwp;
+        auto env = [](const char *k, int d) {
+            const char *v = getenv(k);
+            return v && v[0] ? atoi(v) : d;
+        };
+        p.cap = std::max(1, std::min(env("STBL_PREFILL_MAX", 16384), ctx));
+        p.sub = std::max(8, std::min(env("STBL_PF_SUB", 256), p.cap));
+        p.pool_n = env("STBL_PF_POOL", 1024);
+        p.lazy = env("STBL_PF_LAZY", 1);
+        p.ahead = env("STBL_PF_AHEAD", 512);
+        p.tr = env("STBL_PF_TR", 2) == 1 ? 1 : 2;
+        p.min_n = env("STBL_PF_MIN", 64);
+        p.keep = env("STBL_PF_KEEP", 64);
+        p.all_n = env("STBL_PF_ALL", 0);
+        p.retain = env("STBL_PF_RETAIN", 1);
+        p.par = std::max(1, env("STBL_PF_PAR", 8));
+        p.timing = env("STBL_PF_TIMING", 0);
+        if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
+        pf_alloc(m, p, p.cap, nullptr);  // counts only
+        fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
+                p.bytes / (double)(1 << 30));
+    }
+    {  // STBL_NURSERY: pinned slots in chunks of 16 (large pinned blocks can stall on GB10), before the cache takes the rest
+        const char *nv = getenv("STBL_NURSERY"), *ur = getenv("STBL_URING");
+        const int want = nv && nv[0] ? std::max(0, atoi(nv)) : 0;  // default off (milestone 13-sample A/B); 64: nurs4 / nurs5
+        bool same = m->mx_split && (!ur || !ur[0] || atoi(ur));
+        for (int il = 1; il < c.layers; il++)
+            for (int p = 0; p < 3; p++) same = same && m->L[il].exp_bytes[p] == m->L[0].exp_bytes[p];
+        if (want > 0 && !same && nv && nv[0]) fprintf(stderr, "stbl: STBL_NURSERY needs io_uring, the checkpoint layout and equal experts: off\n");
+        if (want > 0 && same) {
+            const uint64_t *eb = m->L[0].exp_bytes;
+            m->nur_slot_bytes = eb[0] + eb[1] + eb[2] + kAlign;
+            for (int p = 0; p < 3; p++) m->nur_slot_bytes += (eb[p] / 17 + 2 * kAlign - 1) & ~(kAlign - 1);
+            m->nur.resize(want);
+            for (int s0 = 0; s0 < want; s0 += 16) {
+                const int k = std::min(16, want - s0);
+                uint8_t *chunk;
+                CK(cudaMallocHost(&chunk, (size_t)k * m->nur_slot_bytes));
+                m->nur_chunk.emplace_back(chunk, (size_t)k * m->nur_slot_bytes);
+                if ((uintptr_t)chunk % kAlign) throw std::runtime_error("nursery chunk is not page aligned");
+                for (int i = 0; i < k; i++) m->nur[s0 + i].start = chunk + (size_t)i * m->nur_slot_bytes;
+            }
+            for (int s0 = want - 1; s0 >= 0; s0--) m->nur_free.push_back(s0);
+            m->nur_n = want;
+            auto env = [](const char *k, int d) {
+                const char *v = getenv(k);
+                return v && v[0] ? atoi(v) : d;
+            };
+            m->nur_pf = env("STBL_NURSERY_PF", 1) != 0;
+            m->nur_promote = std::max(1, env("STBL_NURSERY_PROMOTE", 1));
+            m->nur_keep = std::max(1, std::min(env("STBL_NURSERY_FREE", std::max(8, want / 8)), want));
+            m->nur_idle = env("STBL_NURSERY_IDLE", 1) != 0;
+            int lo, hi;
+            CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+            CK(cudaStreamCreateWithPriority(&m->nur_st, cudaStreamNonBlocking, lo));
+            CK(cudaEventCreateWithFlags(&m->nur_ev, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&m->nur_cev, cudaEventDisableTiming));
+            if (slots > 0) slots = std::max(c.topk, slots - (int)((uint64_t)want * m->nur_slot_bytes / expert_bytes));
+            fprintf(stderr, "stbl: nursery %d slots (%.1f GiB pinned), promote at %d uses, %d kept free%s%s\n", want,
+                    want * (double)m->nur_slot_bytes / (1 << 30), m->nur_promote, m->nur_keep, m->nur_pf ? "" : ", demand reads only",
+                    m->nur_idle ? "" : ", copies without waiting for an idle GPU");
+        }
+    }
+    if (slots <= 0) {
+        // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
+        // give back
+        uint64_t avail_kb = 0;
+        if (FILE *mi = fopen("/proc/meminfo", "r")) {
+            char line[128];
+            while (fgets(line, sizeof line, mi))
+                if (sscanf(line, "MemAvailable: %lu kB", &avail_kb) == 1) break;
+            fclose(mi);
+        }
+        // Headroom left to the rest of the process and the system: STBL_CACHE_HEADROOM_GIB, or by default (turbo: the machine
+        // is ours) kTurboBaseGiB plus the host memory that grows with the sequence (Engram history, the caller's token lists:
+        // kHostPerPos bytes per position of ctx); the KV buffers of ctx are allocated above, so MemAvailable already lacks them.
+        // STBL_CACHE_RESERVE_GIB more for host buffers the caller will fill later (serve.py: its saved sessions).
+        const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB");
+        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0);
+        const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
+        slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
+        if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && mx[0] && atof(mx) > 0)  // a fixed upper bound
+            slots = (int)std::min<int64_t>(slots, (int64_t)(atof(mx) * (1LL << 30)) / (int64_t)expert_bytes);
+        if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
+        fprintf(stderr, "stbl: expert cache %d slots (%.1f GiB)\n", slots, slots * (double)expert_bytes / (1 << 30));
+    }
+    m->ec.slots = slots;
+    m->ec.slot_bytes = expert_bytes;
+    // The load read the resident weights through the shards' mappings (about 10 GiB of mapped page cache, which reclaim can only
+    // take by unmapping). Dropped here (STBL_LOAD_DROPCACHE=0: kept): unmapped from the process, then out of the page cache, so the
+    // cache allocation right below finds free memory instead of making the kernel reclaim in a hurry, which swaps out anonymous
+    // pages (0.6 - 0.9 GiB per load, serve3 / serve4). Anything read from the mappings or files later faults in again.
+    if (const char *dc = getenv("STBL_LOAD_DROPCACHE"); !dc || !dc[0] || atoi(dc))
+        for (size_t i = 0; i < f.fd.size(); i++) {
+            if (i < f.map.size()) madvise((void *)f.map[i], f.size[i], MADV_DONTNEED);
+            posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
+        }
+    if (const char *ds = getenv("STBL_DIRECT_SLOT"); !ds || !ds[0] || atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
+                                                                                        m->lwp ? m->lwp->bytes : 0);
+    m->ec.slots = slots;
+    if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
+    if (m->dslot) m->ds_use.assign(slots, 0);
+    if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
+    const char *rt = getenv("STBL_READ_THREADS");
+    const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
+    m->rstage.resize(readers);
+    m->rstream.resize(readers);
+    for (int w = 0; w < readers; w++) {
+        CK(cudaMallocHost(&m->rstage[w], kStage));
+        if ((uintptr_t)m->rstage[w] % kAlign) throw std::runtime_error("reader stage is not page aligned");  // O_DIRECT needs it
+        CK(cudaStreamCreateWithFlags(&m->rstream[w], cudaStreamNonBlocking));
+    }
+    m->direct = true;  // O_DIRECT descriptors for the expert reads, or buffered ones where the file system refuses it
+    for (const std::string &p : f.paths) {
+        m->rfd.push_back(open(p.c_str(), O_RDONLY | O_DIRECT));
+        if (m->rfd.back() < 0) m->direct = false;
+    }
+    if (!m->direct && m->dslot) {  // STBL_DIRECT_SLOT: the pieces are copied from the stage into the host NUMA slots
+        m->dslot = false;
+        fprintf(stderr, "stbl: STBL_DIRECT_SLOT: no O_DIRECT descriptors, reads go through the stage\n");
+    }
+    if (!m->direct) {
+        for (int d : m->rfd)
+            if (d >= 0) close(d);
+        m->rfd = f.fd;
+    }
+    if (const char *ed = getenv("STBL_ENG_DIRECT"); ed && ed[0]) m->eng_direct = atoi(ed);
+    if (m->eng_direct && m->direct)
+        for (int il : m->eng_layers)
+            for (int r = 0; r < 2; r++) m->L[il].eng_dfd[r] = m->rfd[m->L[il].eng_shard[r]];
+    if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
+        for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
+        fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
+    }
+    if ((m->eng_ngram - 1) * m->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
+    CK(cudaMallocHost(&m->eng_stage, (size_t)kMaxPos * std::max<size_t>(m->eng_layers.size(), 1) * 64 * 264));
+    CK(cudaMalloc(&m->eng_raw, (size_t)kMaxPos * 64 * 264));
+    const char *eu = getenv("STBL_ENGRAM_URING");
+    if (!m->eng_layers.empty() && (!eu || !eu[0] || atoi(eu))) {
+        m->eur = std::make_unique<Uring>();
+        ring_setup(*m->eur, (unsigned)(kMaxPos * m->eng_layers.size() * 64 * 2));
+        m->eng_left.assign(m->eng_layers.size(), 0);
+        if ((m->eng_direct & 2) && m->direct && m->dio_align >= 256) {  // a row or its scales span at most 2 blocks
+            m->eng_cp.resize(kMaxPos * m->eng_layers.size() * 64 * 2);
+            m->eng_dio = (uint8_t *)aligned_alloc(4096, (m->eng_cp.size() * 2 * m->dio_align + 4095) / 4096 * 4096);
+        }
+    }
+
+    const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.heads * c.head_dim, NP = kMaxPos;
+    m->h = dalloc(NP * n); m->h2 = dalloc(NP * n); m->res = dalloc(NP * n);
+    m->xn = dalloc(NP * c.dim); m->sub = dalloc(NP * c.dim);
+    m->xq = dalloc(NP * std::max<size_t>(qd, 32768));
+    m->pre_mix = dalloc(NP * c.hc); m->pre_attn = dalloc(NP * c.hc); m->pre_ffn = dalloc(NP * c.hc);
+    m->post = dalloc(NP * c.hc); m->comb = dalloc(NP * c.hc * c.hc);
+    m->t0 = dalloc(NP * std::max<size_t>(c.dim, qd)); m->qr = dalloc(NP * c.q_rank); m->q = dalloc(NP * qd);
+    m->o = dalloc(NP * qd);
+    m->kvs = dalloc(NP * c.head_dim); m->compk = dalloc(NP * c.head_dim); m->compg = dalloc(NP * c.head_dim);
+    m->low = dalloc(NP * c.o_groups * c.o_rank);
+    m->idx_q = dalloc(NP * c.ih * c.idim); m->idx_w = dalloc(NP * c.ih); m->idx_score = dalloc(ctx);
+    m->router = dalloc(3 * NP * c.experts); m->moe_xq = dalloc(NP * c.dim);  // router, router2, router3 (moe_front)
+    m->moe_g = dalloc(NP * c.topk * c.inter);  // one row per (position, rank) pair; also the shared expert's
+    m->moe_u = dalloc(NP * c.topk * c.inter); m->moe_mid = dalloc(NP * c.topk * c.inter);
+    m->moe_out = dalloc(NP * c.dim);
+    m->moe_eo = dalloc(NP * c.topk * c.dim);
+    if (2 * c.topk > kMxBatch || kMaxPos > kMxBatch / 2) throw std::runtime_error("batched expert kernels too narrow");
+    m->router2 = m->router + NP * c.experts;
+    m->router3 = m->router2 + NP * c.experts;
+    CK(cudaMallocHost(&m->route_h, 3 * NP * c.experts * sizeof(float)));
+    for (int i = 0; i < 2; i++) {
+        CK(cudaEventCreateWithFlags(&m->route_ev[i], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&m->route2_ev[i], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&m->front_ev[i], cudaEventDisableTiming));
+    }
+    CK(cudaStreamCreateWithFlags(&m->s2, cudaStreamNonBlocking));
+    CU(cuMemAlloc(&m->flag, 4));
+    CU(cuMemsetD32(m->flag, 0, 1));
+    if (const char *ea = getenv("STBL_EARLY"); ea && ea[0]) m->early_on = atoi(ea) != 0;
+    if (const char *wv = getenv("STBL_WAVE"); !wv || !wv[0] || atoi(wv)) {  // kMaxPos * topk pairs
+        const size_t P = (size_t)kMaxPos * c.topk;
+        m->wave = 1;
+        m->wave_x = dalloc((size_t)kMaxPos * c.dim), m->wave_xq = dalloc((size_t)kMaxPos * c.dim), m->wave_eo = dalloc(P * c.dim);
+        m->wave_g = dalloc(P * c.inter), m->wave_u = dalloc(P * c.inter), m->wave_mid = dalloc(P * c.inter);
+        CK(cudaMallocHost(&m->wave_eq, kMaxPos * sizeof(int)));
+        CK(cudaEventCreateWithFlags(&m->wave_ev, cudaEventDisableTiming));
+    }
+    if (const char *gr = getenv("STBL_GRAPH"); gr && gr[0]) m->graphs = atoi(gr) != 0;
+    if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) m->attn_batch = atoi(ab) != 0;
+    if (const char *fz = getenv("STBL_FUSE"); fz && fz[0]) m->fuse = atoi(fz) & 3;
+    if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) m->fuse_skip = atoi(fs);
+    if (const char *gm = getenv("STBL_GEMV_MERGE"); gm && gm[0]) m->gmerge = atoi(gm) & 15;
+    if (const char *hf = getenv("STBL_HC_FUSE"); hf && hf[0]) m->hc_fuse = atoi(hf) != 0;
+    if (const char *hr = getenv("STBL_HC_RIDE"); hr && hr[0]) m->hc_ride = atoi(hr) & 255;
+    m->xq2 = dalloc(NP * c.q_rank);
+    CU(cuMemAlloc(&m->d_pos, 4));
+    m->pre_mix0 = m->pre_mix, m->h0 = m->h;
+    if (const char *et = getenv("STBL_EARLY_TRACE"); et && et[0]) m->etrace = atoi(et) != 0;
+    CUmoduleLoadingMode lm;
+    CU(cuModuleGetLoadingMode(&lm));
+    if (m->early_on && lm == CU_MODULE_LAZY_LOADING) {  // CUDA was set up before this library (lazy): plain sequence
+        m->early_on = false;
+        fprintf(stderr, "stbl: lazy CUDA module loading, early fronts off\n");
+    }
+    m->undo_cap = (size_t)c.layers * NP * 3 * c.head_dim;
+    m->undo_mem = dalloc(m->undo_cap);
+    m->undo_win = dalloc((size_t)c.layers * kMaxPos * c.head_dim);
+    const char *ahead = getenv("STBL_LOOKAHEAD"), *pf = getenv("STBL_PREFETCH");
+    m->ahead = ahead && ahead[0] ? atoi(ahead) : 0;
+    m->prefetch = pf && pf[0] ? atoi(pf) : 5;
+    const char *pf2 = getenv("STBL_PREFETCH2");
+    m->prefetch2 = m->prefetch > 0 && pf2 && pf2[0] ? atoi(pf2) : 0;
+    m->ahead = std::max(m->ahead, m->prefetch);
+    if (const char *ln = getenv("STBL_LENS"); ln && ln[0]) m->lens = atoi(ln) != 0;
+    if (m->lens) {
+        m->lens_pre = dalloc(NP * c.hc), m->lens_post = dalloc(NP * c.hc), m->lens_comb = dalloc(NP * c.hc * c.hc);
+        m->lens_t0 = dalloc(NP * c.dim), m->lens_xn = dalloc(NP * c.dim);
+        CK(cudaMallocHost(&m->lens_h[0], 2 * NP * c.experts * sizeof(float)));
+        m->lens_h[1] = m->lens_h[0] + NP * c.experts;
+    }
+    const char *pfv = getenv("STBL_PREFETCH_VERIFY"), *pfd = getenv("STBL_PF_DEMOTE");
+    m->pf_verify = pfv && pfv[0] ? atoi(pfv) : 12;
+    m->pf_demote = pfd && pfd[0] ? atoi(pfd) : 1;
+    const char *pfe = getenv("STBL_PF_EARLY"), *pfb = getenv("STBL_PF_BG");
+    m->pf_early = pfe && pfe[0] ? atoi(pfe) : 1;
+    m->pf_bgn = pfb && pfb[0] ? atoi(pfb) : 0;
+    if (const char *v = getenv("STBL_PF_ABANDON"); v && v[0]) m->pf_abandon = atoi(v);
+    if (const char *v = getenv("STBL_PF_REFINE"); v && v[0]) m->pf_refine = atoi(v);
+    if (const char *v = getenv("STBL_PF2_BG"); v && v[0]) m->pf2_bg = atoi(v);
+    if (const char *v = getenv("STBL_PF_PROMOTE"); v && v[0]) m->pf_dem = atoi(v);
+    if (const char *v = getenv("STBL_PF_ADAPT"); v && v[0]) m->pf_adapt = atoi(v);
+    if (const char *v = getenv("STBL_PA_CAL"); v && v[0]) m->pa_cal = atoi(v);
+    if (m->pa_cal & 16) m->pa_gamma = 0;
+    if (const char *v = getenv("STBL_PF_OFF"); v && v[0]) {  // c:b[:p],...
+        for (const char *q = v; *q;) {
+            int c = -1, b = -1, pp = -1, k = 0;
+            if (sscanf(q, "%d:%d%n", &c, &b, &k) >= 2) {
+                q += k;
+                if (*q == ':') pp = (int)strtol(q + 1, (char **)&q, 10);
+                for (int x = 0; x < 2; x++)
+                    if (c >= 0 && c < 3 && b >= 0 && b < 6 && (pp < 0 || pp == x)) m->pa_off[(c * 6 + b) * 2 + x] = true;
+            }
+            while (*q && *q != ',') q++;
+            if (*q == ',') q++;
+        }
+        if (!m->pf_adapt) m->pf_adapt = 1;
+    }
+    if (const char *v = getenv("STBL_PF_BW_MS"); v && v[0]) m->pa_bw = atof(v);
+    if (const char *v = getenv("STBL_PF_PROB"); v && v[0]) m->pf_prob = (float)atof(v);
+    if (const char *v = getenv("STBL_PF2_PROB"); v && v[0]) m->pf2_prob = (float)atof(v);
+    for (int src = 0; src < 2; src++) m->hr_cand[src].assign(c.layers, {}), m->hr_n[src].assign(c.layers, 1);
+    if (const char *v = getenv("STBL_PF_PIECE"); v && v[0])
+        m->pf_piece = std::max<uint64_t>(64, std::min<uint64_t>(kPiece >> 10, (uint64_t)atoi(v))) << 10;
+    const char *pth = getenv("STBL_PF_THRESH");
+    m->pf_thresh = pth && pth[0] ? (float)atof(pth) : 0.f;
+    const char *evt = getenv("STBL_EVICT_TAIL"), *evh = getenv("STBL_EVICT_HALF");
+    m->ev_tail = evt && evt[0] ? atoi(evt) : 1024;
+    if (evh && evh[0]) m->ev_half = atof(evh);
+    m->ev_tail0 = m->ev_tail, m->ev_half0 = m->ev_half;
+    if (m->ev_tail > 0) {
+        const char *v = getenv("STBL_EVICT_LONG");
+        double g = 1024, t = 4096, h = 256;
+        const int k = v && v[0] ? sscanf(v, "%lf,%lf,%lf", &g, &t, &h) : 1;
+        m->ev_long = k >= 1 ? (int)g : 0, m->ev_long_tail = (int)t, m->ev_long_half = h;
+        if (m->ev_long > 0)
+            fprintf(stderr, "stbl: evict long: after %d positions, tail %d, half-life %g\n", m->ev_long, m->ev_long_tail, m->ev_long_half);
+    }
+    if (const char *hs = getenv("STBL_HEAT_SOFT"); hs && hs[0]) {
+        m->ev_soft = atof(hs);
+        if (const char *k2 = strchr(hs, ',')) m->ev_soft_k = std::max(c.topk, std::min(atoi(k2 + 1), c.experts));
+        if (m->ev_soft > 0) fprintf(stderr, "stbl: heat soft counts %g^(rank - %d) to rank %d\n", m->ev_soft, c.topk, m->ev_soft_k);
+    }
+    m->ev_freq.assign((size_t)(c.layers + 3) * c.experts, 0.0);  // the draft blocks' too
+    if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
+        throw std::runtime_error("cannot open STBL_COSTLOG");
+    // STBL_HEAD_DUMP=<dir>: the draft's FP8 head copy (head8.bin, head8_s.bin) and, per draft round with a rule
+    // (draft.bin) and per screened forward (main.bin), the output head's inputs, for sim/head_screen4.py
+    if (const char *hd = getenv("STBL_HEAD_DUMP"); hd && hd[0] && m->ds_head8) {
+        const std::string d = hd;
+        auto put = [&](const char *name, const void *p, size_t bytes) {
+            std::vector<uint8_t> h(bytes);
+            CK(cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
+            FILE *f = fopen((d + name).c_str(), "wb");
+            if (!f || fwrite(h.data(), 1, bytes, f) != bytes) throw std::runtime_error("cannot write STBL_HEAD_DUMP");
+            fclose(f);
+        };
+        put("/head8.bin", m->ds_head8, (size_t)c.vocab * c.dim);
+        put("/head8_s.bin", m->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32));
+        m->hd_draft = fopen((d + "/draft.bin").c_str(), "wb"), m->hd_main = fopen((d + "/main.bin").c_str(), "wb");
+        if (!m->hd_draft || !m->hd_main) throw std::runtime_error("cannot open STBL_HEAD_DUMP");
+    }
+    const char *dg = getenv("STBL_DSGUESS");
+    m->dsguess = dg && dg[0] ? atoi(dg) : 0;
+    m->dsg.assign((size_t)c.layers * 6, 0);
+    const char *pt = getenv("STBL_PREFETCH_THREADS");
+    const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH"), *up = getenv("STBL_URING_PF");
+    if (!ur || !ur[0] || atoi(ur)) {
+        const int depth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
+        if (const char *v = getenv("STBL_PF_DEFER"); v && v[0]) m->pf_defer = std::max(0, std::min(atoi(v), 512));
+        if (m->pf_defer) CK(cudaEventCreateWithFlags(&m->idle_ev, cudaEventDisableTiming));
+        if (const char *v = getenv("STBL_PF_DEFER_FROM"); v && v[0]) m->pf_defer_from = std::max(0, atoi(v));
+        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8), m->pf_defer);
+    }
+    const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
+    for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
+    m->eng_vals = dalloc(NP * 64 * 256); m->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
+    m->logits = dalloc(NP * c.vocab);
+    CK(cudaMalloc(&m->attn_idx, NP * (c.window + c.index_topk + 8) * sizeof(int)));
+    CK(cudaMalloc(&m->picks, NP * c.index_topk * sizeof(int)));
+    if (const char *v = getenv("STBL_IDX_BATCH"); v && v[0]) m->idx_batch = atoi(v) != 0;
+    if (const char *v = getenv("STBL_IDX_SHARE"); v && v[0]) m->idx_share = atoi(v) != 0;
+    if (c.idim != 128) m->idx_batch = false;  // stbl_pf_index_score's width
+    if (const char *v = getenv("STBL_IDX_CAND"); v && v[0]) m->idx_cand = atoi(v) != 0;
+    // fewer kept keys than picks possible past the threshold: the masked full row
+    if ((int64_t)(c.cand_blocks - 1) * c.cand_block + 1 < c.index_topk) m->idx_cand = false;
+    if (m->idx_batch && m->attn_batch) {
+        m->ib_score = dalloc(NP * ((size_t)m->ctx + 8));
+        CK(cudaMalloc(&m->ib_nd, (size_t)c.layers * 2 * NP * sizeof(int)));
+        CK(cudaMallocHost(&m->ib_nh, (size_t)c.layers * 2 * NP * sizeof(int)));
+        if (c.cand_layer >= 0 && m->ctx > (int64_t)c.cand_blocks * c.cand_block) {
+            m->ib_ldk = (size_t)m->ctx / c.cand_block + 8;
+            CK(cudaMalloc(&m->ib_keep, NP * m->ib_ldk));
+            m->ib_bs = dalloc(NP * m->ib_ldk);
+            CK(cudaMalloc(&m->ib_nb, NP * sizeof(int)));
+            CK(cudaMalloc(&m->ib_cpicks, NP * c.cand_blocks * sizeof(int)));
+        }
+    }
+    CK(cudaDeviceSynchronize());  // the uploads and memsets above ran on the legacy stream, which m->st does not wait for
+    const char *timing = getenv("STBL_TIMING");
+    m->timing = timing && timing[0] ? atoi(timing) : 0;
+    m->tlast = std::chrono::steady_clock::now();
+    const char *dump = getenv("STBL_DUMP");
+    if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
+    const char *routes = getenv("STBL_DUMP_ROUTES");
+    if (routes && routes[0] && !(m->dump_routes = fopen(routes, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_ROUTES");
+    if (const char *orc = getenv("STBL_ORACLE"); orc && orc[0]) {
+        FILE *f = fopen(orc, "rb");
+        if (!f) throw std::runtime_error("cannot open STBL_ORACLE");
+        fseek(f, 0, SEEK_END);
+        m->oracle.resize(ftell(f) / 4);
+        fseek(f, 0, SEEK_SET);
+        if (fread(m->oracle.data(), 4, m->oracle.size(), f) != m->oracle.size()) throw std::runtime_error("short STBL_ORACLE");
+        fclose(f);
+    }
+    if (const char *pf = getenv("STBL_PREDICTOR"); pf && pf[0]) {
+        m->pr_xs = dalloc(NP * c.dim);
+        std::vector<float> one(c.dim, 1.f);
+        m->pr_one = dalloc(c.dim);
+        CK(cudaMemcpy(m->pr_one, one.data(), c.dim * 4, cudaMemcpyHostToDevice));
+        std::string list = pf;
+        for (size_t at = 0; at <= list.size();) {
+            const size_t end = std::min(list.find(',', at), list.size());
+            load_predictor(m, list.substr(at, end - at));
+            at = end + 1;
+        }
+        int rank = 0;
+        for (const Predictor &p : m->pr) rank = std::max(rank, p.rank);
+        m->pr_h = dalloc(NP * rank);
+    }
+    if (const char *da = getenv("STBL_DRAFT_ALT"); da && da[0] && atoi(da)) m->draft_alt = true;
+    if (const char *dt = getenv("STBL_DRAFT_TOPK"); dt && dt[0] && !(m->draft_topk = fopen(dt, "wb")))
+        throw std::runtime_error("cannot open STBL_DRAFT_TOPK");
+    const char *dl = getenv("STBL_DRAFT_LAZY");
+    m->draft_lazy = !dl || !dl[0] || atoi(dl);
+    if (const char *de = getenv("STBL_DRAFT_EXT"); de && de[0]) m->draft_ext = atoi(de) != 0;
+    if (const char *v = getenv("STBL_DS_NOWAIT"); v && v[0]) m->ds_nowait = atoi(v) & 7;
+    if (const char *v = getenv("STBL_DS_NOWAIT_K"); v && v[0]) m->ds_nowait_k = std::max(0, atoi(v));
+    if (const char *dx = getenv("STBL_DRAFT_EXT_LOG"); dx && dx[0] && !(m->draft_ext_log = fopen(dx, "wb")))
+        throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
+    if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
+    if (const char *cp = getenv("STBL_CONF_PRICE"); cp && cp[0]) m->conf_price = atoi(cp);
+    if (const char *cl = getenv("STBL_CONF_LOG"); cl && cl[0] && !(m->conf_log = fopen(cl, "w")))
+        throw std::runtime_error("cannot open STBL_CONF_LOG");
+    if (const char *cf = getenv("STBL_CONF_FORCE"); cf && cf[0])
+        for (const char *q = cf; *q;) {
+            const int i = atoi(q);
+            const char *c2 = strchr(q, ':');
+            if (!c2 || i < 0) throw std::runtime_error("bad STBL_CONF_FORCE");
+            if ((int)m->conf_force.size() <= i) m->conf_force.resize(i + 1, -1), m->conf_force_blk.resize(i + 1, 0);
+            m->conf_force[i] = atoi(c2 + 1);
+            const char *sl = strchr(c2, '/'), *cm = strchr(c2, ',');
+            if (sl && (!cm || sl < cm)) {
+                const int b = atoi(sl + 1);
+                if (b != kDsBlock && b != kDsExt) throw std::runtime_error("bad STBL_CONF_FORCE block");
+                m->conf_force_blk[i] = b;
+            }
+            const char *nx = strchr(c2, ',');
+            q = nx ? nx + 1 : c2 + strlen(c2);
+        }
+    if (const char *cm = getenv("STBL_CONF_MARGIN"); cm && cm[0]) m->conf_margin = atoi(cm);
+    if (const char *dv = getenv("STBL_DRAFT_VOCAB"); dv && dv[0]) m->draft_vocab = atoi(dv) / 32 * 32;
+    if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
+    const char *dmoe = getenv("STBL_DUMP_MOE");
+    if (dmoe && dmoe[0] && !(m->dump_moe = fopen(dmoe, "wb"))) throw std::runtime_error("cannot open STBL_DUMP_MOE");
+    if (const char *da = getenv("STBL_DUMP_ATTN"); da && da[0] && !(m->dump_attn = fopen(da, "wb")))
+        throw std::runtime_error("cannot open STBL_DUMP_ATTN");
+    if (const char *gl = getenv("STBL_GUESS_LOG"); gl && gl[0]) {
+        if (!(m->guess_log = fopen(gl, "wb"))) throw std::runtime_error("cannot open STBL_GUESS_LOG");
+        const int hdr[3] = {c.layers, c.experts, c.topk};
+        fwrite(hdr, 4, 3, m->guess_log);
+        for (int il = 0; il < c.layers; il++) {
+            std::vector<float> b = m->L[il].bias_h;
+            b.resize(c.experts, 0.f);
+            fwrite(b.data(), 4, c.experts, m->guess_log);
+        }
+    }
+    {
+        const char *sl = getenv("STBL_SPEC_LOG"), *sk = getenv("STBL_SPEC_CHECK");
+        if (sl && sl[0] && !(m->spec_log = fopen(sl, "wb"))) throw std::runtime_error("cannot open STBL_SPEC_LOG");
+        m->spec = sk && sk[0] && atoi(sk) ? 2 : m->spec_log ? 1 : 0;
+        const char *sp = getenv("STBL_SPEC_PF"), *ss = getenv("STBL_SPEC_STALE");
+        m->spec_pf = sp && sp[0] ? std::max(0, atoi(sp)) : 4;
+        m->spec_stale = ss && ss[0] && atoi(ss) != 0;
+        if (const char *v = getenv("STBL_SPEC_RULE"); v && v[0]) m->spec_rule = atoi(v) != 0;
+        if (const char *v = getenv("STBL_SPEC_TOPK"); v && v[0]) m->spec_topk = std::max(1, atoi(v));
+        if (const char *v = getenv("STBL_SPEC_CAP"); v && v[0]) m->spec_cap = std::max(1, atoi(v));
+        if (const char *v = getenv("STBL_SPEC_LATE"); v && v[0]) m->spec_late = atoi(v) != 0;
+        if (const char *v = getenv("STBL_SPEC_POLL"); v && v[0]) m->spec_poll = atoi(v) != 0;
+        if (const char *v = getenv("STBL_EXPERT_EARLY"); v && v[0]) m->expert_early = std::max(0, std::min(2, atoi(v)));
+        if (const char *v = getenv("STBL_SPEC_HOLD"); v && v[0]) m->spec_hold = atoi(v) != 0;
+        if (const char *v = getenv("STBL_SPEC_STATS"); v && v[0]) m->spec_stats = atoi(v) != 0;
+        if (const char *sm = getenv("STBL_SPEC_MIN"); sm && sm[0]) m->spec_min = std::max(1, atoi(sm));
+        const char *sw = getenv("STBL_SPEC_WAIT");
+        m->spec_wait_auto = !sw || !sw[0] || !strcmp(sw, "auto");
+        m->spec_wait = m->spec_wait_auto ? 3.f : (float)atof(sw);
+    }
+    if (m->spec || m->spec_pf) {
+        int lo, hi;
+        CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+        CK(cudaStreamCreateWithPriority(&m->sp_st, cudaStreamNonBlocking, lo));
+        CK(cudaEventCreateWithFlags(&m->sp_ready, cudaEventDisableTiming));
+        int rmax = 1;
+        for (int r : c.ratio) rmax = std::max(rmax, r);
+        m->sp_h = dalloc(NP * n), m->sp_res = dalloc(NP * n);
+        m->sp_sub = dalloc(NP * c.dim), m->sp_sub0 = dalloc(NP * c.dim), m->sp_xn = dalloc(NP * c.dim);
+        m->sp_pre_attn = dalloc(NP * c.hc), m->sp_pre_ffn = dalloc(NP * c.hc), m->sp_post = dalloc(NP * c.hc);
+        m->sp_comb = dalloc(NP * c.hc * c.hc), m->sp_router = dalloc(NP * c.experts);
+        m->sp_cap = (NP + 2 * rmax + NP + 1) * (size_t)c.head_dim + (NP + 1) * (size_t)c.idim;
+        m->sp_save = dalloc(m->sp_cap);
+        CK(cudaMalloc(&m->sp_picks, NP * c.index_topk * sizeof(int)));
+        CK(cudaMallocHost(&m->sp_rh, NP * c.experts * sizeof(float)));
+        m->sp_router2 = dalloc(NP * c.experts);
+        for (int i = 0; i < 2; i++) {
+            CK(cudaMallocHost(&m->sp_rh2[i], NP * c.experts * sizeof(float)));
+            CK(cudaMallocHost(&m->sp_st2h[i], NP * c.experts * sizeof(float)));
+        }
+        CK(cudaEventCreate(&m->sp_t0));
+        CK(cudaEventCreate(&m->sp_t1));
+        CK(cudaDeviceSynchronize());
+    }
+}

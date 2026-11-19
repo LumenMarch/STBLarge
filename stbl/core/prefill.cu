@@ -1,0 +1,314 @@
+// split_engine.py: stbl/prefill.cuh lines 93-404, moved verbatim (S1 of the generic-engine migration).
+// split_engine.py: not a compile unit: stbl/prefill.cuh (included by stbl/model.cu) includes it in the original order, inside the anonymous namespace.
+
+// The buffers of a prefill whose passes take at most N positions: the device ones bump-allocated (256-byte aligned) from
+// `base` (null: only counted into p.bytes), the pinned host ones allocated (unless counting) and listed in p.pinned.
+void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
+    const Cfg &c = m->c;
+    const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.heads * c.head_dim, N = N_, S = std::min(p.sub, N_);
+    p.ncap = N_;
+    p.pairs_cap = (int)std::min<size_t>(8192, N * c.topk);  // >= any expert's pairs (<= N); the grouping of 8192 when it fits
+    p.bytes = 0;
+    auto raw = [&](size_t bytes) -> void * {
+        void *d = base ? base + p.bytes : nullptr;
+        p.bytes += (bytes + 255) & ~(size_t)255;
+        return d;
+    };
+    auto dev = [&](size_t n) { return (float *)raw(n * 4); };
+    auto dev16 = [&](size_t n) { return (__nv_bfloat16 *)raw(n * 2); };
+    auto devi = [&](size_t n) { return (int *)raw(n * sizeof(int)); };
+    auto host = [&](auto *&ptr, size_t bytes) {
+        ptr = nullptr;
+        if (!base) return;
+        void *h;
+        CK(cudaMallocHost(&h, bytes));
+        p.pinned.push_back(h);
+        ptr = (std::remove_reference_t<decltype(ptr)>)h;
+    };
+    p.hb = dev16(N * H);
+    p.eo = dev16(N * c.topk * c.dim);
+    p.xq = dev(N * c.dim), p.shared = dev(N * c.dim);
+    p.pre_mix = dev(N * c.hc), p.pre_ffn = dev(N * c.hc), p.post2 = dev(N * c.hc), p.comb2 = dev(N * c.hc * c.hc);
+    p.kvs = dev(N * c.head_dim), p.compk = dev((N + 8) * c.head_dim), p.compg = dev((N + 8) * c.head_dim);
+    p.picks = devi(N * c.index_topk);
+    host(p.scores_h, N * c.experts * sizeof(float));
+    host(p.scores2_h, N * c.experts * sizeof(float));
+    p.h = dev(S * H), p.res = dev(S * H), p.t0 = dev(S * std::max<size_t>(qd, H)), p.xn = dev(S * c.dim);
+    p.xqs = dev(S * std::max<size_t>(8192, 2 * c.dim));
+    p.qr = dev(S * c.q_rank), p.q = dev(S * qd), p.o = dev(S * qd), p.low = dev(S * c.o_groups * c.o_rank);
+    p.sub_out = dev(S * c.dim), p.idx_q = dev(S * c.ih * c.idim), p.idx_w = dev(S * c.ih), p.part = dev(S * 65);
+    p.pre_attn = dev(S * c.hc), p.post = dev(S * c.hc), p.comb = dev(S * c.hc * c.hc);
+    p.router = dev(S * c.experts), p.router2 = dev(S * c.experts);
+    p.attn_sc = dev(S * stbl_pf_attn_scores_per_query());
+    p.iscore = dev((size_t)64 * (m->ctx + 8));  // 64 queries at a time
+    p.lat = dev((N / 1 + 8) * c.head_dim), p.keys = dev((N + 8) * c.idim);
+    p.moe_g_s = dev(S * c.inter), p.moe_u_s = dev(S * c.inter), p.moe_mid_s = dev(S * c.inter);
+    const int rows = (m->eng_ngram - 1) * m->eng_heads, nl = (int)m->eng_layers.size();
+    if (nl) {
+        p.eng_vals = dev(S * rows * 256), p.eng_kv = dev(S * (c.hc + 1) * c.dim);
+        p.eng_raw = (uint8_t *)raw(S * rows * 264);
+        host(p.eng_stage, (size_t)nl * N * rows * 264);
+    }
+    host(p.emb_stage, S * c.dim * 2);
+    p.emb_dev = raw(S * c.dim * 2);
+    p.tok_dev = devi(N);
+    p.nq_dev = devi(N);  // per position of the pass: a pinned row is never rewritten while queued
+    host(p.nq_h, N * sizeof(int));
+    p.nm_dev = devi(N);
+    host(p.nm_h, N * sizeof(int));
+    if (c.cand_layer >= 0 && m->ctx > (int64_t)c.cand_blocks * c.cand_block) {
+        p.ldk = (size_t)m->ctx / c.cand_block + 8;
+        p.ckeep = (uint8_t *)raw(N * p.ldk);
+        p.cbs = dev((size_t)64 * p.ldk);
+        p.cnb = devi(64);
+        p.cpicks = devi((size_t)64 * c.cand_blocks);
+    }
+    p.mh = dev((size_t)128 * 3 * c.dim);
+    p.g = dev((size_t)p.pairs_cap * c.inter), p.u = dev((size_t)p.pairs_cap * c.inter), p.mid = dev((size_t)p.pairs_cap * c.inter);
+    p.wts = dev(p.pairs_cap);
+    p.xi = devi(p.pairs_cap);
+    p.yi = devi(p.pairs_cap);
+    host(p.wts_h, p.pairs_cap * sizeof(float));
+    host(p.xi_h, p.pairs_cap * sizeof(int));
+    host(p.yi_h, p.pairs_cap * sizeof(int));
+    const size_t mb = (size_t)stbl_pf_mat_bytes() * p.mats_cap;
+    host(p.mats_h, mb);
+    p.mats_d = (uint8_t *)raw(mb);
+    p.mats_used = 0;
+    if (base) CK(cudaMemsetAsync(base, 0, p.bytes, m->st));  // zeroed, as cudaMalloc + memset gave them
+}
+
+// Prefetches of the decode path still queued are cancelled (their slots freed) and the ones being read are waited for, so
+// every expert in the cache has landed and no read lands in a slot the prefill takes; abandoned prefetches' slots whose
+// reads are over are freed (the ones still being read stay out of every list). STBL_NURSERY: then the nursery empties.
+void pf_settle(stbl_model *m) {
+    if (m->pf_jobs.empty() && m->pf_free.empty() && m->nur_freed.empty()) return nur_flush(m);
+    for (auto it = m->pf_jobs.begin(); it != m->pf_jobs.end();) {
+        PfJob &jb = *it->second;
+        int state = 0;
+        if (jb.state.compare_exchange_strong(state, 3)) {
+            job_unmap(m, it->first, jb, true);
+            m->pf[3]++;
+        } else {
+            if (m->pf_defer) {  // its staged pieces land now
+                jb.urgent = true;
+                m->ur->cv.notify_all();
+            }
+            while ((state = jb.state.load()) == 1) std::this_thread::yield();
+            if (state == 4) job_unmap(m, it->first, jb, false);  // a failed read: the expert leaves; its slot (pieces may still land) stays out of use
+        }
+        it = m->pf_jobs.erase(it);
+    }
+    {
+        std::lock_guard<std::mutex> lk(m->pf_mu);
+        m->free_slots.insert(m->free_slots.end(), m->pf_free.begin(), m->pf_free.end());
+        m->pf_free.clear();
+        m->nur_free.insert(m->nur_free.end(), m->nur_freed.begin(), m->nur_freed.end());
+        m->nur_freed.clear();
+    }
+    nur_flush(m);  // STBL_NURSERY: the prefill and its retention see only the cache
+}
+
+// Borrows the run of p.nslots contiguous cache slots whose cached experts are the least used (free or never used slots
+// cost nothing; slots in no list, i.e. abandoned prefetches still being read, are never taken), drops their experts, and
+// allocates the buffers of a prefill of passes of at most N positions in them.
+void pf_borrow(stbl_model *m, PfState &p, int N) {
+    ExpertCache &ec = m->ec;
+    pf_alloc(m, p, N, nullptr);
+    if (m->pf_dev) {  // STBL_DIRECT_SLOT: device memory of their own
+        if (p.bytes > m->pf_dev_bytes) throw std::runtime_error("prefill buffers exceed their device memory");
+        p.slot0 = -1, p.nslots = 0;
+        pf_alloc(m, p, N, m->pf_dev);
+        return;
+    }
+    const int k = (int)((p.bytes + ec.slot_bytes - 1) / ec.slot_bytes);
+    if (k > ec.slots / 4) throw std::runtime_error("prefill buffers need more than a quarter of the expert cache");
+    std::vector<double> cost(ec.slots, INFINITY);
+    std::vector<uint64_t> key_of(ec.slots, ~0ull);
+    for (int s = m->next_slot; s < ec.slots; s++) cost[s] = 0;
+    for (int s : m->free_slots) cost[s] = 0;
+    for (auto &kv : ec.where) {
+        const uint64_t key = kv.first;
+        key_of[kv.second.first] = key;
+        cost[kv.second.first] = 1 + (m->ev_tail > 0 ? m->ev_freq[(size_t)(key >> 32) * m->c.experts + (uint32_t)key] /
+                                                      exp((ev_clock(m) - m->ev_pos0) / m->ev_half) : 0.0);
+    }
+    double run = 0, best = INFINITY;
+    int a = -1, barred = 0;  // barred: slots of the window that cannot be taken
+    for (int s = ec.slots - 1; s >= 0; s--) {  // windows [s, s + k), the highest first
+        if (std::isinf(cost[s])) barred++;
+        else run += cost[s];
+        if (s + k < ec.slots) {
+            if (std::isinf(cost[s + k])) barred--;
+            else run -= cost[s + k];
+        }
+        if (s + k <= ec.slots && !barred && run < best) best = run, a = s;
+    }
+    if (a < 0) throw std::runtime_error("no run of expert cache slots for the prefill buffers");
+    // never used slots outside the run join the free list, so that next_slot cannot hand out the run
+    for (int s = m->next_slot; s < ec.slots; s++)
+        if (s < a || s >= a + k) m->free_slots.push_back(s);
+    m->next_slot = ec.slots;
+    m->free_slots.erase(std::remove_if(m->free_slots.begin(), m->free_slots.end(), [&](int s) { return s >= a && s < a + k; }),
+                        m->free_slots.end());
+    for (int s = a; s < a + k; s++)
+        if (key_of[s] != ~0ull) {
+            auto w = ec.where.find(key_of[s]);
+            trace_ev(m, 'V', (int)(key_of[s] >> 32), (int)(uint32_t)key_of[s]);
+            ec.lru.erase(w->second.second);
+            ec.where.erase(w);
+        }
+    p.slot0 = a, p.nslots = k;
+    pf_alloc(m, p, N, ec.mem + (uint64_t)a * ec.slot_bytes);
+}
+
+// The borrowed slots go back to the free list, the pinned buffers are freed (after the stream has drained).
+void pf_return(stbl_model *m, PfState &p) {
+    CK(cudaStreamSynchronize(m->st));
+    for (void *h : p.pinned) CK(cudaFreeHost(h));
+    p.pinned.clear();
+    for (int s = p.slot0; s < p.slot0 + p.nslots; s++) m->free_slots.push_back(s);
+    p.slot0 = -1, p.nslots = 0;
+}
+
+struct PfMatH {  // the layout of PfMat (prefill_kernels.cuh)
+    const void *w, *s;
+    const float *x;
+    const int *xi;
+    void *y;
+    const int *yi;
+    int n;
+};
+
+// Copies the records to the device ring; returns their device address.
+const void *pf_mats(stbl_model *m, PfState &p, const std::vector<PfMatH> &v) {
+    const size_t mb = stbl_pf_mat_bytes();
+    if (p.mats_used + (int)v.size() > p.mats_cap) {  // the ring is full: wait for the copies queued so far
+        CK(cudaStreamSynchronize(m->st));
+        p.mats_used = 0;
+    }
+    uint8_t *h = p.mats_h + p.mats_used * mb, *d = p.mats_d + p.mats_used * mb;
+    for (size_t i = 0; i < v.size(); i++) memcpy(h + i * mb, &v[i], sizeof(PfMatH));
+    CK(cudaMemcpyAsync(d, h, v.size() * mb, cudaMemcpyHostToDevice, m->st));
+    p.mats_used += (int)v.size();
+    return d;
+}
+
+// f(0) .. f(n - 1) on `threads` threads, in contiguous ranges.
+template <class F>
+void pf_par(int threads, int n, F f) {
+    std::vector<std::thread> th;
+    const int per = (n + threads - 1) / threads;
+    for (int a = 0; a < n; a += per)
+        th.emplace_back([&, a] {
+            for (int j = a; j < std::min(n, a + per); j++) f(j);
+        });
+    for (auto &t : th) t.join();
+}
+
+void pf_sync(stbl_model *m, PfState &p) {
+    CK(cudaStreamSynchronize(m->st));
+    p.mats_used = 0;
+}
+
+// gemv_n for n positions: FP8 weights quantize x (row stride l.k) into p.xqs unless xq_ready (then x is quantized).
+void pf_linear(stbl_model *m, PfState &p, const Linear &l, float *y, const float *x, int n, bool round_out,
+               bool xq_ready = false) {
+    if (l.type == DT_F8_E4M3) {
+        const float *xq = x;
+        if (!xq_ready) {
+            stbl_act_quant_fp8_to(p.xqs, x, n * l.k, m->st);
+            xq = p.xqs;
+        }
+        const void *mt = pf_mats(m, p, {{l.w, l.s, xq, nullptr, y, nullptr, n}});
+        stbl_pf_tree(mt, 1, n, 0, p.tr, l.rows, l.k, l.k, l.rows, round_out, 0, m->st);
+    } else {
+        stbl_pf_strided(y, l.w, l.type == DT_BF16 ? 1 : 0, nullptr, x, l.k, l.rows, l.rows, l.k, n, round_out, 0, m->st);
+    }
+}
+
+void pf_mark(stbl_model *m, PfState &p, int cat, std::chrono::steady_clock::time_point &t) {
+    if (!p.timing) return;
+    CK(cudaStreamSynchronize(m->st));
+    const auto now = std::chrono::steady_clock::now();
+    p.t[cat] += std::chrono::duration<double>(now - t).count();
+    t = now;
+}
+
+// The expert reads of a prefill: a reader thread takes (layer, expert) jobs in order and reads each into its pool slot.
+struct PfReader {
+    struct Job {
+        int layer, e;
+        uint8_t *dst;
+        std::atomic<int> done{0};  // 1 landed, 2 failed
+    };
+    std::deque<std::shared_ptr<Job>> q, qp;  // demand reads, reads ahead (taken only while no demand read waits)
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop = false;
+    std::thread th;
+    uint64_t reads = 0;
+};
+
+void pf_reader_loop(stbl_model *m, PfReader *r) {
+    if (!m->ur) {  // the reader threads: a few experts per read_pieces call
+        for (;;) {
+            std::vector<std::shared_ptr<PfReader::Job>> batch;
+            {
+                std::unique_lock<std::mutex> lk(r->mu);
+                r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty(); });
+                if (r->stop) return;
+                auto &from = r->q.empty() ? r->qp : r->q;
+                while (!from.empty() && batch.size() < 4) batch.push_back(from.front()), from.pop_front();
+            }
+            std::vector<Piece> ps;
+            for (auto &j : batch) expert_pieces(m, j->layer, j->e, j->dst, ps);
+            int ok = 1;
+            try {
+                read_pieces(m, ps);
+            } catch (const std::exception &) {
+                ok = 2;
+            }
+            for (auto &j : batch) j->done.store(ok);
+            r->reads += batch.size();
+        }
+    }
+    // io_uring: up to kInFlight experts submitted at a time (their pieces queue as demand pieces), the next one submitted
+    // as soon as one lands, so the drive always has a full queue
+    constexpr int kInFlight = 6;
+    struct Fl {
+        std::shared_ptr<PfReader::Job> j;
+        std::unique_ptr<UrWait> w;
+    };
+    std::vector<Fl> fl;
+    for (;;) {
+        for (size_t i = 0; i < fl.size();) {
+            if (fl[i].w->left.load() == 0) {
+                fl[i].j->done.store(fl[i].w->ok ? 1 : 2);
+                r->reads++;
+                fl.erase(fl.begin() + i);
+            } else {
+                i++;
+            }
+        }
+        std::shared_ptr<PfReader::Job> next;
+        {
+            std::unique_lock<std::mutex> lk(r->mu);
+            if (r->stop && fl.empty()) return;
+            if ((int)fl.size() < kInFlight) {
+                if (fl.empty()) r->cv.wait(lk, [&] { return r->stop || !r->q.empty() || !r->qp.empty(); });
+                if (r->stop && fl.empty()) return;
+                auto &from = r->q.empty() ? r->qp : r->q;
+                if (!r->stop && !from.empty()) next = from.front(), from.pop_front();
+            }
+        }
+        if (next) {
+            std::vector<Piece> ps;
+            expert_pieces(m, next->layer, next->e, next->dst, ps);
+            fl.push_back({next, std::make_unique<UrWait>()});
+            uring_submit(m, ps, *fl.back().w);
+        } else if (!fl.empty()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+}
