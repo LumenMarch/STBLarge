@@ -17,7 +17,7 @@
 //                           lookahead_input(il) for the next layer's router, shared_ffn(il)
 //   front_end(il)           host, after the segments
 //   back(il)                after the core's moe (the experts' sum in m->sub): the stream for the next layer
-// The layer-wise prefill (S7) has hooks of its own (pf_*, below). Still to come: the draft head (Drafter: S8).
+// The layer-wise prefill (S7) has hooks of its own (pf_*, below); the draft head is a Drafter of its own (core/drafter.h, S8).
 class Recipe {
    public:
     virtual ~Recipe() = default;
@@ -54,13 +54,14 @@ class Recipe {
     // A pass of n positions from m->pos (m->pos stays there until the pass ends), in the arithmetic of the recipe's decode path
     // (the prefill must be bit for bit the decode path's). pf_begin: the stream's initial value (p.tok_dev holds the tokens),
     // the row reads started; pf_end (ok false: after an exception) waits for them. Per layer: pf_layer, then per sub-chunk of
-    // rows j0 .. j0 + sn - 1 (sn <= p.sub) pf_front, which leaves the FFN input in p.xn [sn][dim] (the core's routers read it),
+    // rows j0 .. j0 + sn - 1 (sn <= p.sub) pf_input, the drafter's pf_layer_input, pf_front, which leaves the FFN input in p.xn [sn][dim] (the core's routers read it),
     // and pf_shared: the routed experts' input (ExpertOp::in_quant of p.xn) into p.xq rows j0.., the shared FFN's output
     // into p.shared rows j0..; then the core writes the state the layer leaves after the pass's last position (pf_rows), routes and
     // computes the routed experts, and per sub-chunk pf_back takes their sum with the shared FFN (p.sub_out [sn][dim]) into
     // the stream; pf_layer_end. pf_final: the output head's input of row j into p.xn.
     virtual void pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) = 0;
     virtual void pf_layer(stbl_model *m, PfState &p, int il, int n) {}
+    virtual void pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {}  // as layer_input
     virtual void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) = 0;
     virtual void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) = 0;
     // The pass's rows of layer il's state entry s (kRing / kSlot): row j = position m->pos + j, or nullptr (not written by the
@@ -70,6 +71,9 @@ class Recipe {
     virtual void pf_layer_end(stbl_model *m, PfState &p, int il) {}
     virtual void pf_final(stbl_model *m, PfState &p, int j) = 0;
     virtual void pf_end(stbl_model *m, PfState &p, bool ok) {}
+    // The draft head (STBL_DSPARK at open; core/drafter.h), made once the main layers are loaded, before the expert cache is
+    // sized (its resident weights count): nullptr when the model has none. slot: the bytes of a cache slot.
+    virtual std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) { return nullptr; }
     // stbl_block_test: one layer at position pos on the caller's stream (its layout is the recipe's); returns 0.
     virtual int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                            float *pre_out, int stage) {

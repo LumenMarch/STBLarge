@@ -54,9 +54,8 @@ size_t state_size(stbl_model *m, int64_t pos) {
     return n;
 }
 
-// generic: mixed (the draft head's window flush: S8)
 size_t state_save(stbl_model *m, void *dst, size_t cap) {
-    ds_flush(m);  // the draft windows of the last forward's kept positions (the next forward would write the same)
+    if (m->drafter) m->drafter->flush(m);  // the last forward's kept positions (the next forward would write the same)
     const size_t need = state_size(m, m->pos);
     if (cap < need) throw std::runtime_error("state buffer too small");
     uint8_t *o = (uint8_t *)dst;
@@ -78,7 +77,6 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
     return need;
 }
 
-// generic: mixed (the draft head's ds_pos: S8)
 void state_load(stbl_model *m, const void *src, size_t len) {
     const int64_t *h = (const int64_t *)src;
     if (len < kStateHdr * 8) throw std::runtime_error("state too short");
@@ -104,7 +102,7 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     m->pos = (int)pos;
     m->batch_pos0 = m->pos, m->batch_n = 0;
     m->undo.clear(), m->undo_used = 0;
-    m->ds->ds_pos = m->pos;  // saved flushed
+    if (m->drafter) m->drafter->sync(m);  // saved flushed
     m->top1_n = -1;
     m->round_open = false;  // saved after a rollback: no draft round open
     m->ext_next = h[kStateHdr - 1] & 1, m->ext_nv = 0;

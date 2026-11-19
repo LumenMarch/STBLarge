@@ -240,6 +240,7 @@ namespace {
 #include "core/row_table.h"
 #include "core/moe_sched.h"
 #include "core/state_list.h"
+#include "core/drafter.h"
 #include "core/recipe.h"
 #include "models/deepseek_v41/state.h"
 

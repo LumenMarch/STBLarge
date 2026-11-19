@@ -21,7 +21,9 @@ DsDraftCfg ds_draft_cfg(const CkptMeta &g) {
     return d;
 }
 
-void load_dspark(stbl_model *m, const CkptMeta &g, uint64_t slot) {
+// The DSpark draft head (STBL_DSPARK): its blocks, the main projection and norm of the target layers' inputs, the markov
+// and confidence heads after the last block (the core makes the draft output head: draft_head_init).
+std::unique_ptr<Drafter> load_dspark(stbl_model *m, const CkptMeta &g, uint64_t slot) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
     const DsDraftCfg &dc = m->ds->dc = ds_draft_cfg(g);
@@ -83,39 +85,6 @@ void load_dspark(stbl_model *m, const CkptMeta &g, uint64_t slot) {
     m->ds->ds_mx = dalloc((size_t)kMaxPos * c.dim);
     m->ds->ds_emb = dalloc(dc.rank);
     m->ds->ds_bias = dalloc(c.vocab);
-    m->ds->ds_embs = dalloc((size_t)kMaxPos * dc.rank), m->ds->ds_pv = dalloc(256), m->ds->ds_pv2 = dalloc(256);
-    m->ds->ds_top2 = dalloc(2 * kMaxPos);
-    CK(cudaMalloc(&m->ds->ds_ids, kMaxPos * sizeof(int)));
-    CK(cudaMalloc(&m->ds->ds_pi, 256 * sizeof(int)));
-    if (const char *h8 = getenv("STBL_DS_HEAD8"); !h8 || !h8[0] || atoi(h8)) {  // the draft's output head in FP8 (=0: BF16)
-        if (head6_make(m, 2)) {  // STBL_HEAD_MX6=2: MXFP6 instead
-            m->ds->ds_head6 = m->head6;
-        } else {
-            CK(cudaMalloc(&m->ds->ds_head8, (size_t)c.vocab * c.dim));
-            CK(cudaMalloc(&m->ds->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32)));
-            stbl_quant_fp8_tiles(m->ds->ds_head8, m->ds->ds_head8_s, m->head, c.vocab, c.dim, m->st);
-        }
-        CK(cudaStreamSynchronize(m->st));
-        // STBL_DS_SCREEN=1: the drafts' head scored by an MXFP4 copy of the FP8 copy, exact (FP8) on the rows within
-        // STBL_DS_SCREEN_C (default 0.1) times their error bound of the top two; =2 also counts the drafts where the full
-        // FP8 head picks otherwise
-        const char *dse = getenv("STBL_DS_SCREEN");
-        if (const int ds = dse && dse[0] ? atoi(dse) : 1; ds) {
-            if (const char *sc = getenv("STBL_DS_SCREEN_C"); sc && sc[0]) m->ds->ds_screen_c = (float)atof(sc);
-            CK(cudaMalloc(&m->ds->ds_q4, (size_t)c.vocab * c.dim / 2));
-            CK(cudaMalloc(&m->ds->ds_q4_s, (size_t)c.vocab * (c.dim / 32)));
-            m->ds->ds_cb = dalloc(c.vocab), m->ds->ds_xnorm = dalloc(kMaxPos);
-            CK(cudaMalloc(&m->ds->ds_scr, stbl_ds_screen_scratch(kScreenCap)));
-            CK(cudaMalloc(&m->ds->ds_cnt, kMaxPos * sizeof(int)));
-            const void *hq = m->ds->ds_head6 ? (const void *)m->ds->ds_head6 : m->ds->ds_head8, *hs = m->ds->ds_head6 ? nullptr : m->ds->ds_head8_s;
-            stbl_quant_mx4(m->ds->ds_q4, m->ds->ds_q4_s, hq, hs, c.vocab, c.dim, m->st);
-            stbl_ds_bound(m->ds->ds_cb, hq, hs, m->ds->ds_q4, m->ds->ds_q4_s, c.vocab, c.dim, m->st);
-            if (ds == 2) {
-                m->ds->ds_chk = dalloc((size_t)kMaxPos * c.vocab);
-                CK(cudaMalloc(&m->ds->ds_chk_id, 4 * sizeof(int)));
-            }
-            CK(cudaStreamSynchronize(m->st));
-        }
-    }
     m->ds->dspark = true;
+    return std::make_unique<DsDrafter>(m->ds.get());
 }

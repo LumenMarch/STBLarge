@@ -841,3 +841,20 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     if (pred_due) make_pred();  // a layer that issued only the stall-time guess's prefetches
     mark(m, T_HC);
 }
+
+// STBL_DS_NOWAIT: expert e of expert group g read in the background class, as a prefetch job (pf_mu held by the caller,
+// who notifies the reader once its jobs are queued; take_slot skips the slots the current call's kernels read); false when it
+// is cached already.
+bool bg_read(stbl_model *m, int g, int e) {
+    const uint64_t key = (uint64_t)g << 32 | (uint32_t)e;
+    if (resident(m, key)) return false;
+    auto jb = std::make_shared<PfJob>();
+    jb->layer = g, jb->e = e, jb->bg = true;
+    jb->slot = take_slot(m);
+    expert_pieces(m, g, e, m->ec.mem + (uint64_t)jb->slot * m->ec.slot_bytes, jb->ps);
+    m->ec.lru.push_front(key);
+    m->ec.where[key] = {jb->slot, m->ec.lru.begin()};
+    m->pf_jobs[key] = jb;
+    for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_bg.emplace_back(jb, pc);
+    return true;
+}

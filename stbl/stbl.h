@@ -52,18 +52,19 @@ int stbl_pos(const stbl_model *m);
 int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap);
 int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n);
 int stbl_cache_free_slots(const stbl_model *m);
-// DSpark (STBL_DSPARK=1 at open: the checkpoint's mtp.* draft head): the 5 tokens drafted after `token`, the greedy token that
-// follows the last position; conf[k] is the draft head's confidence logit. Returns 5, or -1.
+// The draft head (STBL_DSPARK=1 at open; DeepSeek-V4.1: the checkpoint's mtp.* DSpark head): the tokens drafted after `token`,
+// the greedy token that follows the last position, a block of them (DSpark: dspark_block_size, 5); conf[k] is the draft
+// head's confidence logit. Returns their count, or -1. ids / conf need room for 8 (kMaxPos).
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
 // STBL_DRAFT_LAZY (default 1; 0 off) at open and no draft measurement on: 1, and stbl_draft_auto is the way to draft.
 int stbl_draft_lazy(const stbl_model *m);
 // stbl_draft with run.py's --conf auto rule decided inside (verify seconds ~ a + s * positions, draft_s seconds per draft):
-// computes the drafts up to the last one worth verifying (none: no output head) and returns their count 0..5; ids / conf
-// past them are -1 / NaN (conf is set up to the draft that decided). STBL_CONF_PRICE / STBL_CONF_MARGIN (model.cu) change
+// computes the drafts up to the last one worth verifying (none: no output head) and returns their count (0 .. the block);
+// ids / conf past them are -1 / NaN (conf is set up to the draft that decided). STBL_CONF_PRICE / STBL_CONF_MARGIN (model.cu) change
 // the rule; with STBL_CONF_PRICE the engine prices the draft itself and draft_s is unused.
-// STBL_DRAFT_EXT=1 (model.cu): up to 7 drafts, so ids / conf need room for 7.
+// STBL_DRAFT_EXT=1 (model.cu): up to the drafter's long block (DSpark: 7), so ids / conf need room for 8.
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
-// STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's 5 positions.
+// STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's block positions (as many as stbl_draft returned).
 void stbl_draft_alt(const stbl_model *m, int *alt);
 // The draft head's expert cache lookups (0 with STBL_DRAFT_RESIDENT=1); not in stbl_stats.
 void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);

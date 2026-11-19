@@ -1,8 +1,8 @@
 // split_engine.py: stbl/model.cu lines 4346-4423, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
-// The DeepSeek-V4.1 recipe (core/recipe.h): mHC around each layer half, the DSA attention, Engram, the DSpark draft
-// head's inputs.
+// The DeepSeek-V4.1 recipe (core/recipe.h): mHC around each layer half, the DSA attention, Engram; its draft head is
+// DSpark (DsDrafter, models/deepseek_v41/dspark.cu).
 class DsRecipe final : public Recipe {
    public:
     const char *name() const override { return "deepseek_v41"; }
@@ -23,7 +23,9 @@ class DsRecipe final : public Recipe {
     void pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) override;
     void pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) override;
     void pf_layer(stbl_model *m, PfState &p, int il, int n) override;
+    void pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override;
     void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override;
+    std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override { return load_dspark(m, g, slot); }
     void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) override;
     const float *pf_rows(stbl_model *m, PfState &p, int il, const StateEntry &s) override;
     void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override;
@@ -59,13 +61,7 @@ void DsRecipe::begin(stbl_model *m, const int *tokens, int n) {
 }
 
 void DsRecipe::layer_input(stbl_model *m, int il, int n) {
-    const Cfg &c = m->c;
-    const size_t H = (size_t)c.hc * c.dim;
     if (m->L[il].ds->engram >= 0) engram(m, il, n);
-    const std::vector<int> &tg = m->ds->dc.targets;
-    for (int t = 0; m->ds->dspark && t < (int)tg.size(); t++)  // the draft head reads the attention input of its target layers
-        if (il == tg[t])
-            for (int j = 0; j < n; j++) stbl_hc_mean(m->ds->mh + ((size_t)j * tg.size() + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
 }
 
 // Part 0: the attention side's hc and norm, the attention's start; 1: its candidate blocks on the host; 2: the
@@ -206,7 +202,7 @@ void DsRecipe::final_hidden(stbl_model *m, int n) {
 
 // Every layer's window ring; the kv source layers' compressed KV and index key rows (one per `ratio` positions; the index
 // keys written only by the index source layers) and with ratio > 1 the compressor's half-block state; the draft blocks'
-// window rings (written by ds_flush, not by a layer's forward); the Engram history.
+// the Engram history. (The draft blocks' window rings: DsDrafter::state.)
 void DsRecipe::state(stbl_model *m, StateList &s) const {
     const Cfg &c = m->c;
     const size_t hd = c.ds->head_dim;
@@ -223,8 +219,6 @@ void DsRecipe::state(stbl_model *m, StateList &s) const {
             s.e.push_back({StateKind::kSlot, il, d.comp_state_sc, hd, c.ds->ratio[il]});
         }
     }
-    for (size_t k = 0; k < m->ds->D.size(); k++)
-        s.e.push_back({StateKind::kRing, c.layers + (int)k, m->ds->D[k].ds->win_kv, hd, c.ds->window, 1, false});
     s.hist = &m->ds->history;
 }
 

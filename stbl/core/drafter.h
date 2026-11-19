@@ -1,0 +1,102 @@
+// The draft head (S8 of the generic-engine migration; design 3.2): what proposes the tokens a multi-position forward
+// verifies. The recipe makes it at load (Recipe::drafter; DeepSeek-V4.1: DSpark, models/deepseek_v41/dspark.cu). The core
+// runs a draft round (core/spec.cu draft): the drafter's blocks leave each draft position's output-head input; the core's
+// draft output head (DraftHead: FP8 / MXFP6 copies of the output head, STBL_DS_SCREEN's MXFP4 screen) scores it, the
+// drafter's bias (DSpark: its markov head) is added and the argmax picks; with run.py's --conf auto rule (STBL_DRAFT_LAZY)
+// the core decides draft by draft how many are worth verifying, from the drafter's confidence and its calibration
+// (DraftCalib), pricing the round (STBL_CONF_PRICE). STBL_DRAFT_EXT's long block and STBL_DS_NOWAIT's snapshot of the
+// drafter's cached experts are the core's too.
+// A drafter that writes the main model's state (Hy4-flash's DFly writes the main KV) logs what it overwrites with
+// state_undo, as a multi-position forward does, so that stbl_rollback undoes it.
+// Not a compile unit: stbl/model.cu includes it inside the anonymous namespace, before core/recipe.h.
+
+// run.py's --conf auto: verify seconds ~ a + s * positions, draft_s the draft's seconds.
+struct DraftRule {
+    double a, s, draft_s;
+};
+
+// A drafter's calibration (design 4.2): data fitted per draft head by a calibration script, not code. The defaults are
+// DeepSeek-V4.1's DSpark (sim/conf_price_eval.py on the rerank1 runs of en-essay, zh-story and en-chat, none in the speed
+// suite; ~/research/stblarge/d7a-2026-11-10 for the long block).
+struct DraftCalib {
+    // P(draft right | the drafts before it right) = sigmoid(acc_a conf + acc_b); with STBL_CONF_MARGIN
+    // sigmoid(mg_w[0] conf + mg_w[1] + mg_w[2] margin), margin = top 1 - top 2 of logits + bias. mg_gate: the margin the
+    // first draft is priced at before the output head is read (even then not worth it: no head at all).
+    double acc_a = 1.15, acc_b = -0.1;
+    double mg_w[3] = {0.736, -0.837, 0.387};
+    double mg_gate = 4.0;
+    // STBL_DRAFT_EXT: the long block's positions (its verify, ext + 1, fits kMaxPos), and the logit added to the drafts past
+    // the block the head was trained on (their confidence runs high: 0.97 said, 0.89 right)
+    int ext = 7;
+    double ext_bias = -0.5;
+    // STBL_DS_SCREEN_C's default: the screen computes exactly the rows within this many times their error bound of the top two
+    float screen_c = 0.1f;
+    // STBL_CONF_PRICE's priors (seconds; moving averages from there): the blocks, the first draft's step (output head + bias),
+    // a later step; STBL_CONF_PRICE=2's rate prior (tokens / seconds over the recent rounds)
+    double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004;
+    double rt_tok = 3.2, rt_sec = 0.22;
+};
+
+// The core's draft output head (core/spec.cu; made by draft_head_init in core/head.cu): the output head's FP8 copy
+// (STBL_DS_HEAD8, which STBL_HEAD_SCREEN borrows) or with STBL_HEAD_MX6=2 its MXFP6 copy, STBL_DS_SCREEN's MXFP4 copy of that
+// with its row bounds, and the picks' buffers.
+struct DraftHead {
+    uint8_t *head8 = nullptr, *head8_s = nullptr;
+    uint8_t *head6 = nullptr;
+    // STBL_DS_SCREEN: the MXFP4 copy (codes, scales), its row bounds, the drafts' input norms, scratch, candidate counts per
+    // position (device), per screened draft its count, the full-head fallbacks and (=2) disagreements
+    uint8_t *q4 = nullptr, *q4_s = nullptr;
+    float *cb = nullptr, *xnorm = nullptr, screen_c = 0.1f;
+    void *scr = nullptr;
+    int *cnt = nullptr;
+    std::vector<int> counts;
+    uint64_t full = 0, bad = 0;
+    float *chk = nullptr;  // =2: the full head's logits [kMaxPos][vocab], its pick {id, -, top, second}
+    int *chk_id = nullptr;
+    // the drafts' ids, argmax scratch, per draft the top two of logits + bias; each draft's context [kMaxPos][ctx_dim]
+    int *ids = nullptr, *pi = nullptr;
+    float *pv = nullptr, *pv2 = nullptr, *top2 = nullptr, *ctxs = nullptr;
+};
+
+class Drafter {
+   public:
+    virtual ~Drafter() = default;
+    virtual const char *name() const = 0;
+    DraftCalib cal;
+    // The positions of a draft block (DSpark: dspark_block_size).
+    virtual int block() const = 0;
+    // Its routed experts' groups (core/expert_store.h), numbered after the main layers (DSpark: a group per block); its
+    // state entries (core/state_list.h; layer = layers + block), after the recipe's.
+    virtual std::vector<ExpertGroup> groups(const stbl_model *m) const { return {}; }
+    virtual void state(stbl_model *m, StateList &s) const {}
+    // The main model's forward: before layer il's front half (DSpark: the attention inputs of its target layers).
+    virtual void layer_input(stbl_model *m, int il, int n) {}
+    // flush: the last forward's kept positions into the drafter's state, before a forward, a draft, a state save and a
+    // prefill (DSpark: its window rows); sync: after stbl_state_load / stbl_reset, its state stands for positions < m->pos.
+    virtual void flush(stbl_model *m) {}
+    virtual void sync(stbl_model *m) {}
+    // The layer-wise prefill (core/prefill_pass.cu): rows j0 .. j0 + sn - 1 of a pass of n positions at layer il's input
+    // (Recipe::pf_input done), and after the pass (m->pos still at its first position) its state of the pass's positions.
+    virtual void pf_layer_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {}
+    virtual void pf_end(stbl_model *m, PfState &p, int n) {}
+    // A draft round: blocks of n positions for the drafts after `token` (shift > 0: a relay, `token` taken to sit shift
+    // positions after the last position's successor), each position's output-head input into m->xn [n][dim]; features:
+    // what confidence reads of them, to the host (syncs the stream, so also completes the blocks).
+    virtual void blocks(stbl_model *m, int token, int n, int shift) = 0;
+    virtual void features(stbl_model *m, int n) = 0;
+    // The draft context (DSpark: the markov head's embedding of the token before a draft, ctx_dim() floats at ctx_dev()),
+    // queued from a token on the host or a drafted id on the device; bias: queues the context's bias over the vocabulary
+    // and returns it (device; DSpark: the markov head), added to the logits before the argmax.
+    virtual int ctx_dim() const = 0;
+    virtual const float *ctx_dev() const = 0;
+    virtual void ctx_token(stbl_model *m, int token) = 0;
+    virtual void ctx_draft(stbl_model *m, const int *dev_id) = 0;
+    virtual const float *bias(stbl_model *m) = 0;
+    // Draft k's confidence logit from the features and its context (ctx_dim() floats on the host).
+    virtual float confidence(int k, const float *ctx) const = 0;
+    // (experimental: STBL_DSGUESS / STBL_COSTLOG) after features, in a round without a rule
+    virtual void probe(stbl_model *m, int n) {}
+    // Its counters at close; its expert cache lookups (stbl_draft_stats).
+    virtual void close(stbl_model *m) {}
+    virtual void lookups(const stbl_model *m, uint64_t *hits, uint64_t *misses) const { *hits = *misses = 0; }
+};

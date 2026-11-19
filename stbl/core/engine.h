@@ -201,7 +201,7 @@ struct stbl_model {
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;
     size_t undo_cap = 0, undo_used = 0;
-    // STBL_HEAD_SCREEN: the FP8 head copy (ds_head8's or its own), per-row bounds, scratch, results [kMaxPos][4]; the
+    // STBL_HEAD_SCREEN: the FP8 head copy (the draft head's, dh.head8, or its own), per-row bounds, scratch, results [kMaxPos][4]; the
     // last screened forward's top logits (top1_n positions, -1: none); candidate counts per position, fallbacks, and
     // (=2) positions where screening and the full head disagree
     int head_screen = 0, top1_n = -1;
@@ -213,6 +213,14 @@ struct stbl_model {
     float top1[kMaxPos] = {};
     std::vector<int> hs_counts;
     uint64_t hs_fallback = 0, hs_bad = 0;
+    // the draft head (core/drafter.h): the recipe's drafter (STBL_DSPARK) and the core's draft output head
+    std::unique_ptr<Drafter> drafter;
+    DraftHead dh;
+    // STBL_DS_NOWAIT=mask (bit b: the drafter's group b + 1) and K: on for the current draft; its start's snapshot [group -
+    // layers][expert] (nw_stride apart; 0: the drafter has no cached experts) of the experts in the cache
+    int nowait = 7, nowait_k = 0, nw_stride = 0;
+    bool nw_on = false;
+    std::vector<char> nw_have;
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
     // STBL_CONF_PRICE / STBL_CONF_MARGIN: seconds of the draft's blocks, of the first draft's step (output head + markov)
     // and of a later markov step (moving averages), the rounds' tokens and seconds (decaying sums) and the open round's start

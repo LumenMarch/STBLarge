@@ -1,11 +1,9 @@
 // split_engine.py: stbl/prefill.cuh lines 453-1157, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/prefill.cuh (included by stbl/model.cu) includes it in the original order, inside the anonymous namespace.
 
-// generic: mixed
 // One pass: positions m->pos .. m->pos + n - 1. Returns the greedy token after the last; logits (if given) its logits.
 int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_out) {
     const Cfg &c = m->c;
-    DsPf &d = m->ds->pf;  // (the draft windows at the end: S8)
     const int P0 = m->pos, S = p.sub, E = c.experts, K = c.topk;
     p.t_last = std::chrono::steady_clock::now();
     CK(cudaMemcpyAsync(p.tok_dev, tokens, n * sizeof(int), cudaMemcpyHostToDevice, m->st));
@@ -128,7 +126,6 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         pool_free.push_back(s);
     };
     std::vector<float> dbg_x;  // STBL_DUMP_MOE: the layer's router inputs
-    const int ds_n = m->ds->dspark ? std::min(n, 128) : 0;  // the last positions whose draft windows the prefill fills
     try {
         for (int il = 0; il < c.layers; il++) {
             Layer &l = m->L[il];
@@ -136,6 +133,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             m->recipe->pf_layer(m, p, il, n);
             for (int j0 = 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
+                m->recipe->pf_input(m, p, il, j0, sn, n);
+                if (m->drafter) m->drafter->pf_layer_input(m, p, il, j0, sn, n);
                 m->recipe->pf_front(m, p, il, j0, sn, n);
                 if (m->dump_moe) {
                     const std::vector<float> xh = to_host(m, p.xn, sn * c.dim);
@@ -415,20 +414,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     stbl_gemv_bf16_n(m->logits, m->head, p.xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
     std::vector<float> lg = to_host(m, m->logits, c.vocab);
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
-    // positions done: the draft windows of the last ds_n positions (ds_flush, eight at a time)
+    // positions done; the drafter's state of them (DSpark: the draft windows of the last positions)
     m->undo.clear(), m->undo_used = 0, m->batch_n = 0;
-    if (ds_n) {
-        m->ds->ds_pos = std::max(m->ds->ds_pos, P0 + n - ds_n);
-        for (int a = 0; a < ds_n; a += kMaxPos) {
-            const int cnt = std::min(kMaxPos, ds_n - a);
-            const size_t T = m->ds->dc.targets.size();
-            CK(cudaMemcpyAsync(m->ds->mh, d.mh + (size_t)a * T * c.dim, (size_t)cnt * T * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-            m->batch_pos0 = m->ds->ds_pos = P0 + n - ds_n + a;
-            m->pos = m->batch_pos0 + cnt;
-            ds_flush(m);
-        }
-        CK(cudaStreamSynchronize(m->st));
-    }
+    if (m->drafter) m->drafter->pf_end(m, p, n);
     m->pos = P0 + n;
     m->batch_pos0 = m->pos;
     return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
@@ -450,7 +438,7 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         }
         return last;
     }
-    ds_flush(m);  // the last forward's positions, if any
+    if (m->drafter) m->drafter->flush(m);  // the last forward's positions, if any
     pf_settle(m);
     pf_borrow(m, *p, std::min(p->cap, n));
     int last = -1;

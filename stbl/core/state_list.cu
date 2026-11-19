@@ -6,6 +6,7 @@ void state_build(stbl_model *m) {
     StateList &s = m->state;
     s = StateList();
     m->recipe->state(m, s);
+    if (m->drafter) m->drafter->state(m, s);  // the draft head's (layers + block), after the recipe's
     int layers = m->c.layers;
     for (const StateEntry &e : s.e) {
         if (e.kind == StateKind::kRecurrent) throw std::runtime_error("recurrent state is not handled by the core yet");

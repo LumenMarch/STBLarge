@@ -101,19 +101,13 @@ void DsRecipe::pf_layer(stbl_model *m, PfState &p, int il, int n) {
     }
 }
 
-// Rows j0 .. j0 + sn - 1: Engram, the draft head's inputs (the last positions), mHC, the attention (its products, the
-// compressor's latents and index keys of the groups completing here, the picks, the sparse attention, the output), hc_post
-// into hb, the FFN side's mHC and norm into p.xn.
-void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
+// Rows j0 .. j0 + sn - 1 of layer il's input: the stream from hb into h (where the drafter reads it), Engram.
+void DsRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
     const Cfg &c = m->c;
     DsPf &d = m->ds->pf;
     const Layer &l = m->L[il];
-    const int P0 = m->pos, pos0 = P0 + j0, ratio = c.ds->ratio[il], hd = c.ds->head_dim;
-    const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.ds->heads * c.ds->head_dim;
-    const float *rope_t = ratio ? m->ds->rope_comp : m->ds->rope_plain;
+    const size_t H = (size_t)c.hc * c.dim;
     const int erows = (m->ds->eng_ngram - 1) * m->ds->eng_heads;
-    const int ds_n = m->ds->dspark ? std::min(n, 128) : 0;  // the last positions whose draft windows the prefill fills
-    float *compk = d.compk + (size_t)8 * hd, *compg = d.compg + (size_t)8 * hd;  // row j: position P0 + j
     stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
     if (l.ds->engram >= 0) {
         const int li = l.ds->engram;
@@ -128,11 +122,18 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         pf_linear(m, p, l.ds->eng_kv, d.eng_kv, d.eng_vals, sn, true);
         stbl_pf_engram_gate(d.h, d.eng_kv, l.ds->eng_q, l.ds->eng_k, c.dim, c.hc, c.eps, sn, m->st);
     }
-    const std::vector<int> &tg = m->ds->dc.targets;
-    for (int t = 0; ds_n && t < (int)tg.size(); t++)
-        if (il == tg[t])
-            for (int j = std::max(j0, n - ds_n); j < j0 + sn; j++)
-                stbl_hc_mean(d.mh + ((size_t)(j - (n - ds_n)) * tg.size() + t) * c.dim, d.h + (size_t)(j - j0) * H, c.hc, c.dim, m->st);
+}
+
+// Rows j0 .. j0 + sn - 1 from h: mHC, the attention (its products, the compressor's latents and index keys of the groups
+// completing here, the picks, the sparse attention, the output), hc_post into hb, the FFN side's mHC and norm into p.xn.
+void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
+    const Cfg &c = m->c;
+    DsPf &d = m->ds->pf;
+    const Layer &l = m->L[il];
+    const int P0 = m->pos, pos0 = P0 + j0, ratio = c.ds->ratio[il], hd = c.ds->head_dim;
+    const size_t H = (size_t)c.hc * c.dim, qd = (size_t)c.ds->heads * c.ds->head_dim;
+    const float *rope_t = ratio ? m->ds->rope_comp : m->ds->rope_plain;
+    float *compk = d.compk + (size_t)8 * hd, *compg = d.compg + (size_t)8 * hd;  // row j: position P0 + j
     stbl_pf_hc_mixes(d.pre_attn, d.post, d.comb, d.h, l.ds->hc_fn[0], l.ds->hc_scale[0], l.ds->hc_base[0], c.hc, c.dim,
                      c.ds->sinkhorn, c.eps, c.ds->hc_eps, sn, d.part, m->st);
     stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);

@@ -8,11 +8,8 @@
 // inputs of the target layers)); each draft layer keeps a 128-slot window of kv_norm(wkv(main_x_p)).
 // The window is filled lazily (ds_flush) so that positions a rollback drops never enter it.
 
-// Its shape (block, noise token, target layers, experts, top k, blocks, markov rank) comes from config.json (DsDraftCfg).
-// STBL_DRAFT_EXT: a block of kDsExt positions (verify kDsExt + 1 <= kMaxPos); drafts past the block are accepted with
-// sigmoid(1.15 conf - 0.1 + kDsExtBias): their confidence runs high (~/research/stblarge/d7a-2026-11-10: 0.97 said, 0.89 right).
-constexpr int kDsExt = 7;
-constexpr double kDsExtBias = -0.5;
+// Its shape (block, noise token, target layers, experts, top k, blocks, markov rank) comes from config.json (DsDraftCfg);
+// the core runs its rounds (core/drafter.h, core/spec.cu) with its calibration (DraftCalib's defaults are DSpark's).
 
 // Writes the draft windows for positions ds_pos .. pos - 1, which belong to the last forward.
 void ds_flush(stbl_model *m) {
@@ -96,9 +93,9 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         const int il = c.layers + L;
         m->ds_tick++;  // STBL_DIRECT_SLOT: to_host synced the stream
         const uint64_t h0 = m->ec.hits, m0 = m->ec.misses;
-        if (m->ds->ds_nw_on && L < 3 && (m->ds->ds_nowait >> L & 1)) {  // by the draft's snapshot only
-            for (size_t u = 0; u < us.size(); u++) nz += zero[u] = !m->ds->ds_have[(size_t)L * E + us[u]];
-            if (m->ds->ds_nowait_k > 0 && nz > m->ds->ds_nowait_k) m->ds->ds_nw[L][1] += nz, nz = 0, std::fill(zero.begin(), zero.end(), 0);
+        if (m->nw_on && L < 3 && (m->nowait >> L & 1)) {  // by the draft's snapshot only (core/spec.cu)
+            for (size_t u = 0; u < us.size(); u++) nz += zero[u] = !m->nw_have[(size_t)L * m->nw_stride + us[u]];
+            if (m->nowait_k > 0 && nz > m->nowait_k) m->ds->ds_nw[L][1] += nz, nz = 0, std::fill(zero.begin(), zero.end(), 0);
         }
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
@@ -120,22 +117,10 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         if (L < 3) m->ds->ds_nw[L][3] += m->ec.misses - m0;
         m->ds->ds_hits += m->ec.hits - h0, m->ds->ds_misses += m->ec.misses - m0;  // apart from the main model's counts
         m->ec.hits = h0, m->ec.misses = m0;
-        if (nz > 0) {  // STBL_DS_NOWAIT: the left-out experts are read in the background class, as a prefetch job (slots the
-                       // kernels of this call read are skipped by take_slot)
+        if (nz > 0) {  // STBL_DS_NOWAIT: the left-out experts are read in the background class, as prefetch jobs (core bg_read)
             std::lock_guard<std::mutex> lk(m->pf_mu);
-            for (size_t u = 0; u < us.size(); u++) {
-                const uint64_t key = (uint64_t)il << 32 | (uint32_t)us[u];
-                if (!zero[u] || resident(m, key)) continue;
-                auto jb = std::make_shared<PfJob>();
-                jb->layer = il, jb->e = us[u], jb->bg = true;
-                jb->slot = take_slot(m);
-                expert_pieces(m, il, us[u], m->ec.mem + (uint64_t)jb->slot * m->ec.slot_bytes, jb->ps);
-                m->ec.lru.push_front(key);
-                m->ec.where[key] = {jb->slot, m->ec.lru.begin()};
-                m->pf_jobs[key] = jb;
-                for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_bg.emplace_back(jb, pc);
-                m->ds->ds_nw[L][2]++;
-            }
+            for (size_t u = 0; u < us.size(); u++)
+                if (zero[u] && bg_read(m, il, us[u])) m->ds->ds_nw[L][2]++;
             m->ds->ds_nw[L][0] += nz;
             m->ur->cv.notify_all();
         }
@@ -201,4 +186,147 @@ void ds_block(stbl_model *m, int L, int i, int n, int r0) {
     stbl_hc_post_n(m->res, m->sub, m->h, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);  // the new stream into the other buffer
     std::swap(m->h, m->res);
     std::swap(m->ds->pre_mix, m->ds->pre_ffn);  // pre_ffn is written afresh before its next read
+}
+
+// The DSpark draft head as the core's drafter (core/drafter.h); its weights and state are in DsState (made by load_dspark).
+class DsDrafter final : public Drafter {
+   public:
+    explicit DsDrafter(DsState *ds) : ds_(ds) {}
+    const char *name() const override { return "dspark"; }
+    int block() const override { return ds_->dc.block; }
+    // a group per block, keyed layers + block, unless STBL_DRAFT_RESIDENT keeps them resident
+    std::vector<ExpertGroup> groups(const stbl_model *m) const override {
+        std::vector<ExpertGroup> g;
+        for (const Layer &l : ds_->D) g.push_back({&l.xs, ds_->dc.experts, ds_->ds_exp != nullptr});
+        return g;
+    }
+    // the blocks' window rings, written by flush (ds_flush), not by a layer's forward
+    void state(stbl_model *m, StateList &s) const override {
+        const Cfg &c = m->c;
+        for (size_t k = 0; k < ds_->D.size(); k++)
+            s.e.push_back({StateKind::kRing, c.layers + (int)k, ds_->D[k].ds->win_kv, (size_t)c.ds->head_dim, c.ds->window, 1, false});
+    }
+    // the draft head reads the attention input of its target layers (the mean of the stream's copies)
+    void layer_input(stbl_model *m, int il, int n) override {
+        const Cfg &c = m->c;
+        const size_t H = (size_t)c.hc * c.dim;
+        const std::vector<int> &tg = ds_->dc.targets;
+        for (int t = 0; t < (int)tg.size(); t++)
+            if (il == tg[t])
+                for (int j = 0; j < n; j++) stbl_hc_mean(ds_->mh + ((size_t)j * tg.size() + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
+    }
+    void flush(stbl_model *m) override { ds_flush(m); }
+    void sync(stbl_model *m) override { ds_->ds_pos = m->pos; }
+    // the prefill's: the last 128 positions' target-layer inputs (DsPf::mh), their windows written after the pass
+    void pf_layer_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override {
+        const Cfg &c = m->c;
+        const size_t H = (size_t)c.hc * c.dim;
+        const DsPf &d = ds_->pf;
+        const int ds_n = std::min(n, 128);  // the last positions whose draft windows the prefill fills
+        const std::vector<int> &tg = ds_->dc.targets;
+        for (int t = 0; t < (int)tg.size(); t++)
+            if (il == tg[t])
+                for (int j = std::max(j0, n - ds_n); j < j0 + sn; j++)
+                    stbl_hc_mean(d.mh + ((size_t)(j - (n - ds_n)) * tg.size() + t) * c.dim, d.h + (size_t)(j - j0) * H, c.hc, c.dim, m->st);
+    }
+    // the draft windows of the pass's last positions (ds_flush, eight at a time)
+    void pf_end(stbl_model *m, PfState &p, int n) override {
+        const Cfg &c = m->c;
+        const int P0 = m->pos, ds_n = std::min(n, 128);
+        ds_->ds_pos = std::max(ds_->ds_pos, P0 + n - ds_n);
+        for (int a = 0; a < ds_n; a += kMaxPos) {
+            const int cnt = std::min(kMaxPos, ds_n - a);
+            const size_t T = ds_->dc.targets.size();
+            CK(cudaMemcpyAsync(ds_->mh, ds_->pf.mh + (size_t)a * T * c.dim, (size_t)cnt * T * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+            m->batch_pos0 = ds_->ds_pos = P0 + n - ds_n + a;
+            m->pos = m->batch_pos0 + cnt;
+            ds_flush(m);
+        }
+        CK(cudaStreamSynchronize(m->st));
+    }
+    // the token and dspark_block_size - 1 noise tokens, one-hot pre_mix, the blocks over the window ending at the last
+    // position, hc_pre and the norm after the last block
+    void blocks(stbl_model *m, int token, int n, int shift) override {
+        const Cfg &c = m->c;
+        const int i = m->pos - 1;
+        const size_t H = (size_t)c.hc * c.dim;
+        static const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};  // static: the copies may still read it after this returns
+        int toks[kMaxPos];
+        for (int j = 0; j < n; j++) toks[j] = j == 0 ? token : ds_->dc.noise;
+        embed_rows(m, toks, n);
+        for (int j = 0; j < n; j++) {
+            stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : toks[j], c.dim, c.hc, m->st);
+            CK(cudaMemcpyAsync(ds_->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
+        }
+        if (m->nw_on) ds_->ds_nw_drafts++;
+        for (int L = 0; L < (int)ds_->D.size(); L++) ds_block(m, L, i, n, i + 1 + shift);
+        stbl_hc_pre_n(m->t0, m->h, ds_->pre_mix, c.hc, c.dim, n, m->st);
+        stbl_rms_norm(m->xn, m->t0, ds_->ds_norm, n, c.dim, c.eps, m->st);
+    }
+    // the confidence head reads the blocks' output before the norm
+    void features(stbl_model *m, int n) override { ds_->xk = to_host(m, m->t0, n * m->c.dim); }
+    // the markov head: an embedding (dspark_markov_rank) of the token before the draft, its bias over the vocabulary
+    int ctx_dim() const override { return ds_->dc.rank; }
+    const float *ctx_dev() const override { return ds_->ds_emb; }
+    void ctx_token(stbl_model *m, int token) override { stbl_embed(ds_->ds_emb, ds_->ds_mk_embd, token, ds_->dc.rank, 1, m->st); }
+    void ctx_draft(stbl_model *m, const int *dev_id) override {
+        stbl_embed_dev(ds_->ds_emb, ds_->ds_mk_embd, dev_id, ds_->dc.rank, m->st);
+    }
+    const float *bias(stbl_model *m) override {
+        stbl_gemv_bf16(ds_->ds_bias, ds_->ds_mk_head, ds_->ds_emb, m->c.vocab, ds_->dc.rank, 0, 0, m->st);
+        return ds_->ds_bias;
+    }
+    // draft k's: its block output and the markov embedding of the token before it
+    float confidence(int k, const float *emb) const override {
+        const int dim = (int)(ds_->ds_conf.size() - ds_->dc.rank), R = ds_->dc.rank;
+        double s = 0;
+        for (int d = 0; d < dim; d++) s += (double)ds_->ds_conf[d] * ds_->xk[(size_t)k * dim + d];
+        for (int d = 0; d < R; d++) s += (double)ds_->ds_conf[dim + d] * emb[d];
+        return (float)s;
+    }
+    void probe(stbl_model *m, int n) override;
+    void close(stbl_model *m) override {
+        if (!m->nowait) return;
+        auto f = [&](int k) {
+            return std::to_string(ds_->ds_nw[0][k]) + "/" + std::to_string(ds_->ds_nw[1][k]) + "/" + std::to_string(ds_->ds_nw[2][k]);
+        };
+        fprintf(stderr, "stbl: draft no-wait (mask %d, K %d): %llu drafts; per block 1/2/3: left out %s, over K waited %s, background "
+                "reads %s, misses read at once %s, waited in flight %s\n", m->nowait, m->nowait_k,
+                (unsigned long long)ds_->ds_nw_drafts, f(0).c_str(), f(1).c_str(), f(2).c_str(), f(3).c_str(), f(4).c_str());
+    }
+    void lookups(const stbl_model *m, uint64_t *hits, uint64_t *misses) const override {
+        *hits = ds_->ds_hits, *misses = ds_->ds_misses;
+    }
+
+   private:
+    DsState *ds_;
+};
+
+// generic: experimental (STBL_DSGUESS, STBL_COSTLOG)
+// STBL_DSGUESS / STBL_COSTLOG: every layer's router on the draft streams (each layer's FFN norm on the blocks' output).
+void DsDrafter::probe(stbl_model *m, int n) {
+    const Cfg &c = m->c;
+    const int E = c.experts;
+    m->dsg_pred.assign(c.layers, {});
+    std::fill(m->cost_pred, m->cost_pred + kMaxPos, 0.f);
+    for (int il = 0; il < c.layers; il++) {
+        stbl_rms_norm(m->moe_xq, m->t0, m->L[il].ds->norm[1], n, c.dim, c.eps, m->st);
+        router_gemv(m->L[il], m->router2, m->moe_xq, E, c.dim, n, m->st);
+        stbl_sqrt_softplus(m->router2, n * E, m->st);
+        const std::vector<float> s = to_host(m, m->router2, n * E);
+        for (int j = 0; j < n; j++) {
+            const float *r = s.data() + (size_t)j * E;
+            if (m->dsguess > 0) m->dsg_pred[il].push_back(top_k(r, m->L[il].bias_h, E, std::min(m->dsguess, E)));
+            if (!m->costlog) continue;
+            double mx = -1e30, sum = 0, exp_cold = 0;
+            for (int e = 0; e < E; e++) mx = std::max(mx, 4.0 * (r[e] + m->L[il].bias_h[e]));
+            std::vector<double> w(E);
+            for (int e = 0; e < E; e++) sum += w[e] = exp(4.0 * (r[e] + m->L[il].bias_h[e]) - mx);
+            for (int e = 0; e < E; e++)
+                if (!resident(m, (uint64_t)il << 32 | (uint32_t)e)) exp_cold += std::min(1.0, 6 * w[e] / sum);
+            m->cost_pred[j] += (float)exp_cold;
+        }
+    }
+    m->cost_ready = m->costlog != nullptr;
+    std::fill(m->cost_act, m->cost_act + kMaxPos, 0);
 }

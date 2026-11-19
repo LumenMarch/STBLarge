@@ -159,13 +159,29 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             throw std::runtime_error("layer " + std::to_string(il) + ": expert form not run by the core's MoE loops");
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
-    if (dsp && dsp[0] && strcmp(dsp, "0")) load_dspark(m, g, expert_bytes);  // before the cache is sized from free memory
-    for (Layer &l : m->L) m->xg.push_back({&l.xs, c.experts, false});  // the expert groups: the layers, the draft blocks
-    for (Layer &l : m->ds->D) m->xg.push_back({&l.xs, m->ds->dc.experts, m->ds->ds_exp != nullptr});
+    if (dsp && dsp[0] && strcmp(dsp, "0")) {  // before the cache is sized from free memory
+        m->drafter = m->recipe->drafter(m, g, expert_bytes);
+        if (!m->drafter) throw std::runtime_error(std::string("STBL_DSPARK: ") + m->recipe->name() + " has no draft head");
+        draft_head_init(m);
+        const DraftCalib &k = m->drafter->cal;  // the conf auto rule's priors
+        m->dc_b = k.dc_b, m->dc_hm = k.dc_hm, m->dc_m = k.dc_m, m->rt_tok = k.rt_tok, m->rt_sec = k.rt_sec;
+    }
+    for (Layer &l : m->L) m->xg.push_back({&l.xs, c.experts, false});  // the expert groups: the layers, the drafter's
+    if (m->drafter)
+        for (const ExpertGroup &x : m->drafter->groups(m)) m->xg.push_back(x);
     for (const ExpertGroup &x : m->xg)
         if (x.experts > c.experts) throw std::runtime_error("a draft expert group larger than a layer's");  // ev_freq's stride
+    {  // STBL_DS_NOWAIT: the drafter's groups, when they are in the cache and of one size
+        int stride = 0;
+        bool ok = m->xg.size() > (size_t)c.layers;
+        for (size_t g = c.layers; g < m->xg.size(); g++) {
+            if (m->xg[g].resident || (stride && m->xg[g].experts != stride)) ok = false;
+            stride = m->xg[g].experts;
+        }
+        m->nw_stride = ok ? stride : 0;
+    }
     const char *hs = getenv("STBL_HEAD_SCREEN");
-    m->head_screen = hs && hs[0] ? atoi(hs) : m->ds->ds_head8 || m->ds->ds_head6 ? 1 : 0;
+    m->head_screen = hs && hs[0] ? atoi(hs) : m->dh.head8 || m->dh.head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
     if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
         m->lwp = new PfState();
@@ -433,7 +449,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         throw std::runtime_error("cannot open STBL_COSTLOG");
     // STBL_HEAD_DUMP=<dir>: the draft's FP8 head copy (head8.bin, head8_s.bin) and, per draft round with a rule
     // (draft.bin) and per screened forward (main.bin), the output head's inputs, for sim/head_screen4.py
-    if (const char *hd = getenv("STBL_HEAD_DUMP"); hd && hd[0] && m->ds->ds_head8) {
+    if (const char *hd = getenv("STBL_HEAD_DUMP"); hd && hd[0] && m->dh.head8) {
         const std::string d = hd;
         auto put = [&](const char *name, const void *p, size_t bytes) {
             std::vector<uint8_t> h(bytes);
@@ -442,8 +458,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (!f || fwrite(h.data(), 1, bytes, f) != bytes) throw std::runtime_error("cannot write STBL_HEAD_DUMP");
             fclose(f);
         };
-        put("/head8.bin", m->ds->ds_head8, (size_t)c.vocab * c.dim);
-        put("/head8_s.bin", m->ds->ds_head8_s, (size_t)c.vocab / 32 * (c.dim / 32));
+        put("/head8.bin", m->dh.head8, (size_t)c.vocab * c.dim);
+        put("/head8_s.bin", m->dh.head8_s, (size_t)c.vocab / 32 * (c.dim / 32));
         m->hd_draft = fopen((d + "/draft.bin").c_str(), "wb"), m->hd_main = fopen((d + "/main.bin").c_str(), "wb");
         if (!m->hd_draft || !m->hd_main) throw std::runtime_error("cannot open STBL_HEAD_DUMP");
     }
@@ -513,8 +529,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *dl = getenv("STBL_DRAFT_LAZY");
     m->draft_lazy = !dl || !dl[0] || atoi(dl);
     if (const char *de = getenv("STBL_DRAFT_EXT"); de && de[0]) m->draft_ext = atoi(de) != 0;
-    if (const char *v = getenv("STBL_DS_NOWAIT"); v && v[0]) m->ds->ds_nowait = atoi(v) & 7;
-    if (const char *v = getenv("STBL_DS_NOWAIT_K"); v && v[0]) m->ds->ds_nowait_k = std::max(0, atoi(v));
+    if (const char *v = getenv("STBL_DS_NOWAIT"); v && v[0]) m->nowait = atoi(v) & 7;
+    if (const char *v = getenv("STBL_DS_NOWAIT_K"); v && v[0]) m->nowait_k = std::max(0, atoi(v));
     if (const char *dx = getenv("STBL_DRAFT_EXT_LOG"); dx && dx[0] && !(m->draft_ext_log = fopen(dx, "wb")))
         throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
     if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
@@ -531,7 +547,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             const char *sl = strchr(c2, '/'), *cm = strchr(c2, ',');
             if (sl && (!cm || sl < cm)) {
                 const int b = atoi(sl + 1);
-                if (b != m->ds->dc.block && b != kDsExt) throw std::runtime_error("bad STBL_CONF_FORCE block");
+                if (m->drafter && b != m->drafter->block() && b != m->drafter->cal.ext) throw std::runtime_error("bad STBL_CONF_FORCE block");
                 m->conf_force_blk[i] = b;
             }
             const char *nx = strchr(c2, ',');

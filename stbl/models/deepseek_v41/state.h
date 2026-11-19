@@ -94,31 +94,14 @@ struct DsState {
     std::vector<Layer> D;
     uint8_t *ds_exp = nullptr;
     uint64_t ds_hits = 0, ds_misses = 0;
-    // STBL_DS_NOWAIT: block mask and K; on for the current draft; its start's snapshot [block][expert] of cached experts;
-    // per block: experts left out, experts over K waited for, background reads issued, misses read at once, in-flight waits
-    int ds_nowait = 7, ds_nowait_k = 0;
-    bool ds_nw_on = false;
-    std::vector<char> ds_have;
+    // STBL_DS_NOWAIT (the core's nowait / nw_on / nw_have): per block, experts left out, experts over K waited for, background
+    // reads issued, misses read at once, in-flight waits; drafts that left experts out
     uint64_t ds_nw[3][5] = {}, ds_nw_drafts = 0;
     Linear ds_proj;
     float *ds_main_norm = nullptr, *ds_norm = nullptr, *mh = nullptr, *ds_mx = nullptr, *ds_emb = nullptr, *ds_bias = nullptr;
     void *ds_mk_embd = nullptr, *ds_mk_head = nullptr;
-    float *ds_embs = nullptr, *ds_pv = nullptr, *ds_pv2 = nullptr;  // markov embeddings of the drafts; argmax scratch
-    float *ds_top2 = nullptr;  // per draft: the top two of logits + markov bias
-    uint8_t *ds_head8 = nullptr, *ds_head8_s = nullptr;  // STBL_DS_HEAD8: FP8 copy of the output head for the drafts
-    // STBL_DS_SCREEN: MXFP4 copy of ds_head8 (codes, scales), its row bounds, the drafts' input norms, scratch, candidate
-    // counts per position (device), and per screened draft its count
-    uint8_t *ds_q4 = nullptr, *ds_q4_s = nullptr;
-    float *ds_cb = nullptr, *ds_xnorm = nullptr, ds_screen_c = 0.1f;  // and STBL_DS_SCREEN_C, the window factor
-    void *ds_scr = nullptr;
-    int *ds_cnt = nullptr;
-    std::vector<int> dss_counts;
-    uint64_t dss_full = 0, dss_bad = 0;
-    float *ds_chk = nullptr;  // =2: the full head's logits [kMaxPos][vocab], its pick {id, -, top, second}
-    int *ds_chk_id = nullptr;
-    int *ds_ids = nullptr, *ds_pi = nullptr;
-    uint8_t *ds_head6 = nullptr;  // STBL_HEAD_MX6=2: head6, read by the draft's head in place of ds_head8
     std::vector<float> ds_conf;
+    std::vector<float> xk;  // a draft's block outputs before the norm [n][dim] on the host (the confidence head's input)
     int ds_pos = 0;
     // rope tables [ctx][rope/2][cos, sin]
     float *rope_plain = nullptr, *rope_comp = nullptr;

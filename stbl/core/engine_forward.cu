@@ -13,7 +13,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         if (tokens[j] < 0 || tokens[j] >= c.vocab) throw std::runtime_error("token out of range");
     if (m->timing == 2) m->tev_n = 0, mark(m, T_HC);
     trace_ev(m, 'F', n, m->pos);
-    ds_flush(m);  // the previous forward's kept positions, before mh is overwritten
+    if (m->drafter) m->drafter->flush(m);  // the previous forward's kept positions, before the drafter's inputs are overwritten
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
     r.begin(m, tokens, n);
@@ -23,6 +23,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     if (m->graph_now) CU(cuStreamWriteValue32((CUstream)m->st, m->d_pos, (uint32_t)m->pos, CU_STREAM_WRITE_VALUE_DEFAULT));
     auto run_front = [&](int il) {
         r.layer_input(m, il, n);
+        if (m->drafter) m->drafter->layer_input(m, il, n);
         block_front(m, il, n);
     };
     run_front(0);

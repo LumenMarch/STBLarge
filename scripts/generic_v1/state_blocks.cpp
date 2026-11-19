@@ -65,6 +65,10 @@ int main() {
     for (int s = 0; s < 3; s++) LF(DRAFTS[s], win_kv) = mark_ptr(100 + s);
 #if __has_include("core/state_list.h")
     m->recipe = deepseek_v41_recipe();  // S6: the blocks come from the recipe's state list
+#if __has_include("core/drafter.h")
+    m->drafter = std::make_unique<DsDrafter>(m->ds.get());  // S8: the draft blocks' rings come from the drafter's list
+    m->ext_next = false;
+#endif
     state_build(m);
 #endif
     for (int ext = 0; ext < 2; ext++) {
