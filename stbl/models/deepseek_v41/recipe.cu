@@ -16,6 +16,12 @@ class DsRecipe final : public Recipe {
     bool lookahead(const stbl_model *m) const override { return m->ds->lens; }
     const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
     void shared_ffn(stbl_model *m, int il, const float *x, int n) override;
+    bool guesses() const override { return true; }
+    void guess_back(stbl_model *m, int il, const float *sum, int n) override {  // mHC's post on the guess's sum
+        const Cfg &c = m->c;
+        stbl_hc_post_n(m->sp_h, sum, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
+    }
+    void guess_front(stbl_model *m, int t, int n) override { ds_guess_front(m, t, n); }
     void state(stbl_model *m, StateList &s) const override;
     const ExpertOp &expert_op(int il) const override { return kDsExpertOp; }
     void back(stbl_model *m, int il, int n) override;

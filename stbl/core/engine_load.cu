@@ -457,6 +457,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const char *sw = getenv("STBL_SPEC_WAIT");
         m->spec_wait_auto = !sw || !sw[0] || !strcmp(sw, "auto");
         m->spec_wait = m->spec_wait_auto ? 3.f : (float)atof(sw);
+        if (!m->recipe->guesses()) {  // the stall-time guess needs the recipe's guess_back / guess_front
+            if (m->spec) throw std::runtime_error(std::string("STBL_SPEC_LOG / STBL_SPEC_CHECK: ") + m->recipe->name() + " has no stall-time guess");
+            m->spec_pf = 0;
+        }
     }
     if (m->spec || m->spec_pf) {
         int lo, hi;

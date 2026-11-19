@@ -1,7 +1,25 @@
 // split_engine.py: stbl/model.cu lines 3541-3680, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
-// generic: mixed
+// Layer t's front half for the n positions on the guessed stream sp_h (Recipe::guess_front, into sp_xn), then its router; the
+// scores go to sp_rh (spec 1: also layer t + 1's router on it, into sp_rh2).
+void spec_front(stbl_model *m, int t, int n) {
+    const Cfg &c = m->c;
+    const int E = c.experts;
+    CK(cudaEventRecord(m->sp_t0, m->st));
+    m->recipe->guess_front(m, t, n);
+    router_gemv(m->L[t], m->sp_router, m->sp_xn, E, c.dim, n, m->st);
+    route_scores(c.router, m->sp_router, n * E, m->st);
+    CK(cudaMemcpyAsync(m->sp_rh, m->sp_router, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    if (m->spec == 1 && t + 1 < c.layers) {
+        router_gemv(m->L[t + 1], m->sp_router2, m->sp_xn, E, c.dim, n, m->st);
+        route_scores(c.router, m->sp_router2, n * E, m->st);
+        CK(cudaMemcpyAsync(m->sp_rh2[(t + 1) & 1], m->sp_router2, (size_t)n * E * 4, cudaMemcpyDeviceToHost, m->st));
+    }
+    CK(cudaEventRecord(m->sp_t1, m->st));
+    m->sp_ran = true;
+}
+
 // In layer il's back half once its cached experts are queued: layer il + 1's uncached set and stale-router scores now,
 // the cached share of il's routing weights; spec 1: the stream without the missing experts' outputs (their output
 // rows zeroed, the missing experts write them later) and the guess on it.
@@ -45,11 +63,10 @@ void spec_guess(stbl_model *m, int il, int n, const std::vector<float> &sc, cons
             if (miss(order[j][i])) CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.xw, 0, (size_t)c.xw * 4, m->st));
     const std::vector<int> ids = sum_ids(m->L[il], order);
     m->L[il].xop->sum(m->sp_sub0, m->moe_eo, m->moe_out, nullptr, ids.empty() ? nullptr : ids.data(), n, K, c.xw, m->st);
-    stbl_hc_post_n(m->sp_h, m->sp_sub0, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
+    m->recipe->guess_back(m, il, m->sp_sub0, n);
     spec_front(m, t, n);
 }
 
-// generic: mixed
 // STBL_SPEC_PF: the stream without layer il's missing experts on the main stream, then the guess for il + 1 on sp_st
 // (its kernels run beside the missing experts; it reads no buffer they write).
 void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int>> &order,
@@ -62,7 +79,7 @@ void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
                 CK(cudaMemsetAsync(m->moe_eo + ((size_t)j * K + i) * c.xw, 0, (size_t)c.xw * 4, m->st));
     const std::vector<int> ids = sum_ids(m->L[il], order);
     m->L[il].xop->sum(m->sp_sub0, m->moe_eo, m->moe_out, nullptr, ids.empty() ? nullptr : ids.data(), n, K, c.xw, m->st);
-    stbl_hc_post_n(m->sp_h, m->sp_sub0, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
+    m->recipe->guess_back(m, il, m->sp_sub0, n);
     CK(cudaEventRecord(m->sp_ready, m->st));
     cudaStream_t main = m->st;
     m->st = m->sp_st;
@@ -90,7 +107,7 @@ std::vector<int> spec_rank(const stbl_model *m, int t, int n) {
 void spec_after(stbl_model *m, int il, int n, const float *out) {
     const Cfg &c = m->c;
     if (m->spec == 2) {
-        stbl_hc_post_n(m->sp_h, out, m->ds->b_in, m->ds->post, m->ds->comb, c.hc, c.dim, n, m->st);
+        m->recipe->guess_back(m, il, out, n);
         spec_front(m, il + 1, n);
         return;
     }

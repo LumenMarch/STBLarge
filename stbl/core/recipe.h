@@ -77,6 +77,19 @@ class Recipe {
     // The shared FFN of layer il on its FFN input x (moe_front, after the router scores' event, in the second graph
     // segment; it runs on the GPU while the host routes): its output [n][dim] into m->moe_out, which the experts' sum adds.
     virtual void shared_ffn(stbl_model *m, int il, const float *x, int n) = 0;
+    // The stall-time guess (core/moe_guess.cu; STBL_SPEC_PF, STBL_SPEC_LOG / _CHECK) when guesses(): guess_back puts the stream
+    // after layer il into m->sp_h from a sum of its experts (sum [n][dim]; the guess's: without the missing experts' outputs),
+    // as back would (queued on m->st); guess_front runs layer t's front half on m->sp_h as front does, on scratch buffers (the
+    // state it writes saved and put back with the core's guess_save / guess_restore of the state list, its undo records
+    // dropped), and leaves the FFN input in m->sp_xn, which the core's routers score. Without guesses() the load turns the
+    // guess off (STBL_SPEC_PF) or refuses it (STBL_SPEC_LOG / _CHECK).
+    virtual bool guesses() const { return false; }
+    virtual void guess_back(stbl_model *m, int il, const float *sum, int n) {
+        throw std::runtime_error(std::string(name()) + ": no stall-time guess");
+    }
+    virtual void guess_front(stbl_model *m, int t, int n) {
+        throw std::runtime_error(std::string(name()) + ": no stall-time guess");
+    }
     // Every buffer later positions read (core/state_list.h), in session order: called once at load, after the buffers exist.
     virtual void state(stbl_model *m, StateList &s) const = 0;
     // The routed experts' arithmetic of layer il (core/expert_store.h), taken once at load into Layer::xop.
