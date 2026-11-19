@@ -136,6 +136,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 m->recipe->pf_input(m, p, il, j0, sn, n);
                 if (m->drafter) m->drafter->pf_layer_input(m, p, il, j0, sn, n);
                 m->recipe->pf_front(m, p, il, j0, sn, n);
+                if (l.kind == LayerKind::kDense) {  // its FFN instead of the routers and the shared FFN
+                    m->recipe->pf_dense(m, p, il, j0, sn);
+                    continue;
+                }
                 if (m->dump_moe) {
                     const std::vector<float> xh = to_host(m, p.xn, sn * c.dim);
                     dbg_x.insert(dbg_x.end(), xh.begin(), xh.end());
@@ -155,6 +159,16 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             pf_write_state(m, p, il, n);
             pf_sync(m, p);  // the router scores are on the host
             pf_mark(m, p, 5);
+            if (l.kind == LayerKind::kDense) {  // (only before the first MoE layer: no pooled experts yet) the recipe's back half
+                for (int j0 = 0; j0 < n; j0 += S) {
+                    const int sn = std::min(S, n - j0);
+                    CK(cudaMemcpyAsync(p.sub_out, p.shared + (size_t)j0 * c.dim, (size_t)sn * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+                    m->recipe->pf_back(m, p, il, j0, sn);
+                }
+                m->recipe->pf_layer_end(m, p, il);
+                pf_mark(m, p, 4);
+                continue;
+            }
             // ---- stage 2: routing, the routed experts by expert, the sum and hc_post
             const Layer &L = l;
             std::vector<std::vector<std::pair<int, int>>> by(E);  // expert -> (position, rank)
@@ -362,8 +376,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // the experts' sum with the shared FFN's output, then the recipe's back half (the stream for the next layer)
             for (int j0 = 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
-                l.xop->pf_sum(p.sub_out, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, pids.empty() ? nullptr : pids.data() + (size_t)j0 * K,
-                              sn, K, c.xw, m->st);
+                const float *wo = L.xop->at == WeightAt::kOnOutput ? wpair.data() + (size_t)j0 * K : nullptr;  // kOnOutput
+                l.xop->pf_sum(p.sub_out, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, wo,
+                              pids.empty() ? nullptr : pids.data() + (size_t)j0 * K, sn, K, c.xw, m->st);
                 m->recipe->pf_back(m, p, il, j0, sn);
             }
             m->recipe->pf_layer_end(m, p, il);

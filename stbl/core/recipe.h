@@ -48,8 +48,8 @@ class Recipe {
     // The load (core/engine_load.cu) calls load(m, g, step) at each step of LoadStep, in its order; g: config.json's records.
     virtual void load(stbl_model *m, const CkptMeta &g, LoadStep step) = 0;
     // Layer il's FFN (core/engine_types.h): kMoE (the core's routers, experts and shared FFN) or kDense (dense_ffn). The core
-    // runs dense layers only before the first MoE layer (the look-ahead and the guesses target the next MoE layer) and not
-    // in the layer-wise prefill yet (load refuses other layouts).
+    // runs dense layers only before the first MoE layer (the look-ahead and the guesses target the next MoE layer; load
+    // refuses other layouts); in the layer-wise prefill through pf_dense.
     virtual LayerKind layer_kind(const stbl_model *m, int il) const { return LayerKind::kMoE; }
     // A dense layer's FFN on its FFN input x (in block_front's second graph segment, where moe_front would run: may only
     // queue work on m->st): its output [n][dim] into m->sub, which back reads.
@@ -128,6 +128,13 @@ class Recipe {
     // pass); the core writes the last positions' rows into the entry after the layer (pf_write_state).
     virtual const float *pf_rows(stbl_model *m, PfState &p, int il, const StateEntry &s) { return nullptr; }
     virtual void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) = 0;
+    // A dense layer (layer_kind kDense) in the layer-wise prefill, when pf_dense_layers(): per sub-chunk after pf_front, its FFN
+    // on p.xn [sn][dim] into p.shared rows j0.. (bit for bit dense_ffn's); no routers, no routed experts; the core copies the
+    // rows into p.sub_out for pf_back. Without pf_dense_layers() the load refuses the prefill for a model with dense layers.
+    virtual bool pf_dense_layers() const { return false; }
+    virtual void pf_dense(stbl_model *m, PfState &p, int il, int j0, int sn) {
+        throw std::runtime_error(std::string(name()) + ": no dense layers in the layer-wise prefill");
+    }
     virtual void pf_layer_end(stbl_model *m, PfState &p, int il) {}
     virtual void pf_final(stbl_model *m, PfState &p, int j) = 0;
     virtual void pf_end(stbl_model *m, PfState &p, bool ok) {}

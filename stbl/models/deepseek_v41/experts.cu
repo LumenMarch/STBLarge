@@ -46,7 +46,8 @@ void ds_expert_sum(float *out, const float *eo, const float *shared, const float
     stbl_moe_sum(out, eo, shared, n, K, dim, st);
 }
 
-void ds_expert_pf_sum(float *out, const void *eo, const float *shared, const int *ids, int n, int K, int dim, cudaStream_t st) {
+void ds_expert_pf_sum(float *out, const void *eo, const float *shared, const float *w, const int *ids, int n, int K, int dim,
+                      cudaStream_t st) {
     stbl_pf_moe_sum(out, eo, shared, n, K, dim, st);
 }
 void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill_dense.cu
