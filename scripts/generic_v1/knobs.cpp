@@ -3,7 +3,7 @@
 // STBL_HEAT_SOFT K 12, STBL_PREFETCH_VERIFY 12, STBL_PREFETCH 5, STBL_SPEC_CAP 32, STBL_EVICT_TAIL 1024, STBL_EVICT_LONG tail
 // 4096); a switch set in the environment wins; STBL_DISK_GBPS=12.3 gives STBL_SPEC_WAIT's read estimate the divisor 12.3e6
 // bit for bit; calib.json keeps the other machines' entries when one is written.
-//   knobs META DIR   (META: config.json's records as for draft_cfg; DIR: a scratch directory)
+//   knobs META DIR   (META: config.json's records as for draft_cfg; DIR: a scratch directory for calib.json)
 #include "model.cu"
 
 #include <fstream>
@@ -55,5 +55,24 @@ int main(int argc, char **argv) {
     cal.disk_gbps = atof("12.3");
     check("disk_bpms(12.3) == 12.3e6", cal.disk_bpms() == 12.3e6, 1);
     check("reference disk_bpms == 12.3e6", Calib().disk_bpms() == 12.3e6, 1);
+    // calib.json: two machines, the first rewritten, the second kept
+    const std::string path = std::string(argv[2]) + "/sub/calib.json";
+    unlink(path.c_str());
+    Calib a, b, r;
+    a.disk_gbps = 11.875, a.t0_ms = 0.3125, a.b_dev_gbps = 238.5, a.b_host_gbps = 231.5, a.wake_us = 144.5;
+    b.disk_gbps = 6.5, b.t0_ms = 0.25, b.b_dev_gbps = 100.5, b.b_host_gbps = 0, b.wake_us = 60.5;
+    check("calib write a", calib_write(path, "spark | 259:1 Samsung | NVIDIA GB10", a), 1);
+    check("calib write b", calib_write(path, "other | 8:0 | GPU", b), 1);
+    a.disk_gbps = 12.25;
+    check("calib rewrite a", calib_write(path, "spark | 259:1 Samsung | NVIDIA GB10", a), 1);
+    check("calib read a", calib_read(path, "spark | 259:1 Samsung | NVIDIA GB10", r), 1);
+    check("calib a disk", r.disk_gbps, 12.25);
+    check("calib a wake", r.wake_us, 144.5);
+    check("calib read b", calib_read(path, "other | 8:0 | GPU", r), 1);
+    check("calib b t0", r.t0_ms, 0.25);
+    check("calib read missing", calib_read(path, "none", r), 0);
+    std::ifstream f(path);
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    check("calib.json entries", (double)std::count(text.begin(), text.end(), '\n'), 4);  // {, two entries, }
     return bad ? 1 : 0;
 }

@@ -280,6 +280,7 @@ namespace {
 
 #include "core/registry.cu"
 #include "core/knobs.cu"
+#include "core/calib.cu"
 #include "prefill.cuh"
 #include "core/engine_load.cu"
 

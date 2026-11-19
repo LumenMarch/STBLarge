@@ -8,6 +8,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     // and a hardware queue per stream: a stream must not hold up the read copies of a stream that would share its queue
     // (18+ streams with the io_uring copy streams; 8 queues by default)
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+    const size_t uploaded0 = g_uploaded;  // this load's resident weights (stbl_model::resident)
     m->ds = std::make_unique<DsState>();  // value-initialized (zeroed), as stbl_open's new stbl_model()
     m->c.ds = &m->ds->c;
     std::string e;
@@ -334,7 +335,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (m->ds->eng_direct && m->direct)
         for (int il : m->ds->eng_layers)
             for (int r = 0; r < 2; r++) m->L[il].ds->eng_rows.dfd[r] = m->rfd[m->L[il].ds->eng_rows.shard[r]];
-    // the switches derived from the model and the drive's speed (core/knobs.cu; set in the environment, a switch keeps its value)
+    // the machine's numbers (core/calib.cu: calib.json, or measured once) and the switches derived from them and the model
+    // (core/knobs.cu; set in the environment, a switch keeps its value)
+    calibrate(m);
     m->disk_bpms = m->calib.disk_bpms();
     int moe_layers = 0;
     for (const Layer &l : m->L) moe_layers += l.kind == LayerKind::kMoE;
@@ -641,4 +644,6 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         CK(cudaEventCreate(&m->sp_t1));
         CK(cudaDeviceSynchronize());
     }
+    m->resident = (double)(g_uploaded - uploaded0);
+    print_bound(m, moe_layers);
 }

@@ -8,7 +8,8 @@ struct stbl_model {
     Cfg c;
     std::vector<Layer> L;
     std::vector<ExpertGroup> xg;  // the expert groups (core/expert_store.h): the layers, then the draft head's
-    Calib calib;  // the machine's numbers (core/calib.h; the reference values)
+    Calib calib;          // the machine's numbers (core/calib.h, measured once into calib.json)
+    double resident = 0;  // bytes of the weights the load uploaded (read once per forward: the bound's estimate)
     void *embed = nullptr, *head = nullptr;  // embed: the table, or with emb.fd[0] >= 0 the rows of this forward [kMaxPos][dim]
     RowTable emb;                             // the table on the drive (core/row_table.h; fd[0] -1: resident), emb_stage pinned rows
     uint8_t *emb_stage = nullptr;

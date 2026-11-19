@@ -90,6 +90,7 @@ class Engine:
         self.ctx, self.state_dir = a.ctx, a.state_dir
         self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
         err = ctypes.create_string_buffer(512)
+        os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
         t0 = time.time()
         self.m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
         if not self.m:

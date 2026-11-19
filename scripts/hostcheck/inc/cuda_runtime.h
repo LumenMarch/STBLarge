@@ -12,6 +12,9 @@ enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cu
 enum { cudaStreamNonBlocking = 1, cudaEventDisableTiming = 2, cudaEventRecordExternal = 1 };
 enum cudaStreamCaptureMode { cudaStreamCaptureModeThreadLocal = 1 };
 const char *cudaGetErrorString(cudaError_t);
+struct cudaDeviceProp {
+    char name[256];
+};
 #define STUB(name) template <class... A> inline cudaError_t name(A...) { return 0; }
 STUB(cudaDeviceGetStreamPriorityRange) STUB(cudaDeviceSynchronize) STUB(cudaEventCreate) STUB(cudaEventCreateWithFlags)
 STUB(cudaEventElapsedTime) STUB(cudaEventQuery) STUB(cudaEventRecord) STUB(cudaEventRecordWithFlags) STUB(cudaEventSynchronize)
@@ -20,4 +23,5 @@ STUB(cudaMallocHost) STUB(cudaMemcpy) STUB(cudaMemcpyAsync) STUB(cudaMemGetInfo)
 STUB(cudaStreamBeginCapture) STUB(cudaStreamCreateWithFlags) STUB(cudaStreamCreateWithPriority) STUB(cudaStreamDestroy)
 STUB(cudaStreamEndCapture) STUB(cudaStreamSynchronize) STUB(cudaStreamWaitEvent) STUB(cudaEventDestroy)
 STUB(cudaHostAlloc) STUB(cudaGetLastError) STUB(cudaStreamQuery) STUB(cudaGraphExecDestroy) STUB(cudaSetDevice)
+STUB(cudaGetDeviceProperties)
 #undef STUB

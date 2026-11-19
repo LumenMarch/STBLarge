@@ -1,0 +1,278 @@
+// Load-time measurements (S9 of the generic-engine migration; design 4.3; core/calib.h). Measured once per (machine, drive,
+// GPU) and kept in <state dir>/calib.json (STBL_STATE_DIR, default ~/.cache/stblarge; serve.py sets it to its --state-dir):
+// a later load reads the file and measures nothing, so the switches derived from it (core/knobs.cu) do not move from load
+// to load with the measuring noise.
+//   D   the drive's speed for expert pieces: 64 random 2 MiB reads of expert segments, O_DIRECT, io_uring depth 16, median of
+//       three passes (STBL_SPEC_WAIT's read estimate; STBL_PREFETCH / STBL_SPEC_CAP's defaults);
+//   t0  a read's start-up latency: 64 random 4 KiB reads one at a time, the median;
+//   B   the GPU's read bandwidth: the BF16 GEMV over the output head, 5 times (device memory), and over the expert cache's
+//       memory when it is host NUMA memory (STBL_DIRECT_SLOT);
+//   wake  a sleeping thread's wake-up: 200 handovers between two threads, the median (STBL_IO_SPIN's reason).
+// STBL_CALIB=redo measures again and prints the old values beside the new; STBL_CALIB=0 measures nothing and keeps the
+// reference values (this Spark's: 12.3 GB/s, 0.35 ms, 240 GB/s, 145 us). STBL_DISK_GBPS=X forces D whatever the file says
+// (X = 12.3: the read estimate and the derived switches as before S9). Not a compile unit: stbl/model.cu includes it inside
+// the anonymous namespace, after core/knobs.cu.
+
+std::string state_dir() {
+    if (const char *d = getenv("STBL_STATE_DIR"); d && d[0]) return d;
+    const char *home = getenv("HOME");
+    return std::string(home && home[0] ? home : ".") + "/.cache/stblarge";
+}
+
+// (machine, drive, GPU): the host name, the checkpoint's block device (major:minor and its model when sysfs names it), the
+// GPU's name; quotes and backslashes left out (it is a JSON key).
+std::string calib_key(const stbl_model *m) {
+    char host[256] = {};
+    gethostname(host, sizeof host - 1);
+    std::string drive = "?";
+    struct stat st;
+    if (!m->f.paths.empty() && stat(m->f.paths[0].c_str(), &st) == 0) {
+        const unsigned ma = (unsigned)(st.st_dev >> 8) & 0xfff, mi = (unsigned)((st.st_dev & 0xff) | ((st.st_dev >> 12) & 0xfff00));
+        drive = std::to_string(ma) + ":" + std::to_string(mi);
+        for (const char *sub : {"/device/model", "/../device/model"}) {
+            char model[128] = {};
+            if (FILE *f = fopen(("/sys/dev/block/" + drive + sub).c_str(), "r")) {
+                if (fgets(model, sizeof model, f)) {
+                    std::string s = model;
+                    while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
+                    if (!s.empty()) drive += " " + s;
+                }
+                fclose(f);
+                break;
+            }
+        }
+    }
+    cudaDeviceProp prop;
+    std::string gpu = cudaGetDeviceProperties(&prop, 0) == cudaSuccess ? prop.name : "?";
+    std::string k = std::string(host) + " | " + drive + " | " + gpu;
+    k.erase(std::remove_if(k.begin(), k.end(), [](char ch) { return ch == '"' || ch == '\\' || ch == '\n'; }), k.end());
+    return k;
+}
+
+// calib.json: one entry per line, "key": {"disk_gbps": .., "t0_ms": .., "b_dev_gbps": .., "b_host_gbps": .., "wake_us": ..}.
+bool calib_parse(const std::string &line, std::string &key, Calib &c) {
+    const size_t a = line.find('"'), b = a == std::string::npos ? a : line.find('"', a + 1);
+    if (b == std::string::npos || line.find('{', b) == std::string::npos) return false;
+    key = line.substr(a + 1, b - a - 1);
+    auto num = [&](const char *name, double &v) {
+        const size_t at = line.find(std::string("\"") + name + "\":", b);
+        if (at == std::string::npos) return false;
+        v = strtod(line.c_str() + at + strlen(name) + 3, nullptr);
+        return true;
+    };
+    return num("disk_gbps", c.disk_gbps) && num("t0_ms", c.t0_ms) && num("b_dev_gbps", c.b_dev_gbps) &&
+           num("b_host_gbps", c.b_host_gbps) && num("wake_us", c.wake_us);
+}
+
+std::string calib_line(const std::string &key, const Calib &c) {
+    char v[256];
+    snprintf(v, sizeof v, "{\"disk_gbps\": %.3f, \"t0_ms\": %.4f, \"b_dev_gbps\": %.1f, \"b_host_gbps\": %.1f, \"wake_us\": %.1f}",
+             c.disk_gbps, c.t0_ms, c.b_dev_gbps, c.b_host_gbps, c.wake_us);
+    return "\"" + key + "\": " + v;
+}
+
+bool calib_read(const std::string &path, const std::string &key, Calib &c) {
+    std::ifstream in(path);
+    for (std::string line; std::getline(in, line);) {
+        std::string k;
+        Calib v;
+        if (calib_parse(line, k, v) && k == key) {
+            c.disk_gbps = v.disk_gbps, c.t0_ms = v.t0_ms, c.b_dev_gbps = v.b_dev_gbps, c.b_host_gbps = v.b_host_gbps, c.wake_us = v.wake_us;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Writes the entry of key (the other machines' entries kept), through a temporary file renamed over the old one.
+bool calib_write(const std::string &path, const std::string &key, const Calib &c) {
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(path);
+        for (std::string line; std::getline(in, line);) {
+            std::string k;
+            Calib v;
+            if (calib_parse(line, k, v) && k != key) lines.push_back(calib_line(k, v));
+        }
+    }
+    lines.push_back(calib_line(key, c));
+    for (size_t at = 1; (at = path.find('/', at)) != std::string::npos; at++) mkdir(path.substr(0, at).c_str(), 0755);
+    const std::string tmp = path + ".tmp." + std::to_string(getpid());
+    FILE *f = fopen(tmp.c_str(), "w");
+    if (!f) return false;
+    fprintf(f, "{\n");
+    for (size_t i = 0; i < lines.size(); i++) fprintf(f, "%s%s\n", lines[i].c_str(), i + 1 < lines.size() ? "," : "");
+    fprintf(f, "}\n");
+    const bool ok = fclose(f) == 0 && rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok) unlink(tmp.c_str());
+    return ok;
+}
+
+// D and t0 (core/calib.h) from random reads of the main layers' expert segments through the O_DIRECT descriptors.
+void calib_disk(stbl_model *m, Calib &cal) {
+    constexpr int kDepth = 16, kReads = 64;
+    constexpr uint64_t kPieceBytes = 2ull << 20, kSmall = 4096;
+    std::mt19937_64 rng(0x5eed);
+    std::vector<std::pair<int, uint64_t>> where;  // (shard, aligned offset) of random pieces
+    auto pick = [&](uint64_t len) {
+        for (;;) {
+            const ExpertGroup &g = m->xg[rng() % m->c.layers];
+            if (!g.xs || !g.xs->nseg || g.resident) continue;
+            const int p = (int)(rng() % g.xs->nseg), e = (int)(rng() % g.experts);
+            const ExpSeg &sg = g.xs->seg[p];
+            const ExpSrc &x = g.xs->src[p][e];
+            const uint64_t off = (x.w + (sg.bytes > len ? rng() % (sg.bytes - len) : 0)) / 4096 * 4096;
+            if (off + len <= m->f.size[x.shard]) return std::make_pair(x.shard, off);
+        }
+    };
+    uint8_t *buf = (uint8_t *)aligned_alloc(4096, kDepth * kPieceBytes);
+    if (!buf) throw std::runtime_error("calib: no read buffer");
+    Uring u;
+    ring_setup(u, 2 * kDepth);
+    auto pass = [&]() {  // seconds for kReads pieces at depth kDepth
+        where.clear();
+        for (int i = 0; i < kReads; i++) where.push_back(pick(kPieceBytes));
+        unsigned tail = *u.sq_tail;
+        int next = 0, done = 0, inflight = 0;
+        bool bad = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (done < kReads) {
+            unsigned submit = 0;
+            for (; inflight < kDepth && next < kReads; next++, inflight++, submit++) {
+                io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
+                memset(e, 0, sizeof *e);
+                e->opcode = IORING_OP_READ;
+                e->fd = m->rfd[where[next].first];
+                e->off = where[next].second;
+                e->addr = (uint64_t)(buf + (size_t)(next % kDepth) * kPieceBytes);
+                e->len = (uint32_t)kPieceBytes;
+                u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
+                tail++;
+            }
+            __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
+            if (syscall(__NR_io_uring_enter, u.fd, submit, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR)
+                throw std::runtime_error("calib: io_uring_enter failed");
+            unsigned head = *u.cq_head;
+            for (; head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE); head++, done++, inflight--)
+                bad = bad || u.cqes[head & *u.cq_mask].res != (int)kPieceBytes;
+            __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
+        }
+        if (bad) throw std::runtime_error("calib: an expert read failed");
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    std::vector<double> gbps;
+    for (int r = 0; r < 3; r++) gbps.push_back(kReads * (double)kPieceBytes / pass() / 1e9);
+    close(u.fd);
+    std::sort(gbps.begin(), gbps.end());
+    cal.disk_gbps = gbps[1];
+    std::vector<double> ms;
+    for (int i = 0; i < kReads; i++) {
+        const auto [sh, off] = pick(kSmall);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (pread(m->rfd[sh], buf, kSmall, (off_t)off) != (ssize_t)kSmall) throw std::runtime_error("calib: a small read failed");
+        ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    free(buf);
+    std::sort(ms.begin(), ms.end());
+    cal.t0_ms = ms[ms.size() / 2];
+}
+
+// GB/s of the BF16 GEMV of [vocab][dim] at w (one position), over 5 launches after one to warm up.
+double calib_gemv(stbl_model *m, const void *w) {
+    const Cfg &c = m->c;
+    float *x, *y;
+    CK(cudaMalloc(&x, (size_t)c.dim * 4));
+    CK(cudaMalloc(&y, (size_t)c.vocab * 4));
+    CK(cudaMemsetAsync(x, 0, (size_t)c.dim * 4, m->st));
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    stbl_gemv_bf16_n(y, w, x, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
+    CK(cudaEventRecord(e0, m->st));
+    for (int i = 0; i < 5; i++) stbl_gemv_bf16_n(y, w, x, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
+    CK(cudaEventRecord(e1, m->st));
+    CK(cudaEventSynchronize(e1));
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, e0, e1));
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+    CK(cudaFree(x));
+    CK(cudaFree(y));
+    return ms > 0 ? 5.0 * c.vocab * c.dim * 2 / (ms / 1e3) / 1e9 : 0.0;
+}
+
+// Microseconds a thread sleeping on a condition variable takes to run once woken: the median of 200 handovers.
+double calib_wake() {
+    std::mutex mu;
+    std::condition_variable cv;
+    int turn = 0;
+    std::vector<double> us;
+    std::chrono::steady_clock::time_point sent;
+    std::thread other([&] {
+        for (int i = 0; i < 200; i++) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return turn == 1; });
+            us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - sent).count());
+            turn = 0;
+            cv.notify_all();
+        }
+    });
+    for (int i = 0; i < 200; i++) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));  // the other thread is asleep by now
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            turn = 1, sent = std::chrono::steady_clock::now();
+        }
+        cv.notify_all();
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return turn == 0; });
+    }
+    other.join();
+    std::sort(us.begin(), us.end());
+    return us[us.size() / 2];
+}
+
+// m->calib (core/calib.h): from calib.json, measured (and written there), or the reference; then STBL_DISK_GBPS. Needs the
+// expert groups, the O_DIRECT descriptors, the expert cache and the output head.
+void calibrate(stbl_model *m) {
+    Calib &cal = m->calib;
+    const char *mode = getenv("STBL_CALIB");
+    const bool off = mode && !strcmp(mode, "0"), redo = mode && !strcmp(mode, "redo");
+    const std::string path = state_dir() + "/calib.json", key = off ? "" : calib_key(m);
+    Calib old;
+    const bool had = !off && calib_read(path, key, old);
+    if (had && !redo) {
+        cal = old, cal.from = "calib.json";
+    } else if (!off) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (m->direct) calib_disk(m, cal);  // (without O_DIRECT descriptors the page cache would be measured: the reference)
+        cal.b_dev_gbps = calib_gemv(m, m->head);
+        const uint64_t hb = (uint64_t)m->c.vocab * m->c.dim * 2;
+        cal.b_host_gbps = m->dslot && (uint64_t)m->ec.slots * m->ec.slot_bytes >= hb ? calib_gemv(m, m->ec.mem) : 0.0;
+        cal.wake_us = calib_wake();
+        cal.from = "measured";
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (had)
+            fprintf(stderr, "stbl: calib redone (%.0f ms): D %.2f -> %.2f GB/s, t0 %.3f -> %.3f ms, B %.0f -> %.0f GB/s (host %.0f -> %.0f), "
+                    "wake %.0f -> %.0f us\n", ms, old.disk_gbps, cal.disk_gbps, old.t0_ms, cal.t0_ms, old.b_dev_gbps, cal.b_dev_gbps,
+                    old.b_host_gbps, cal.b_host_gbps, old.wake_us, cal.wake_us);
+        else
+            fprintf(stderr, "stbl: calib measured in %.0f ms%s\n", ms, m->direct ? "" : " (no O_DIRECT: D and t0 are the reference)");
+        if (!calib_write(path, key, cal)) fprintf(stderr, "stbl: cannot write %s (the next load measures again)\n", path.c_str());
+    }
+    if (const char *d = getenv("STBL_DISK_GBPS"); d && d[0] && atof(d) > 0) cal.disk_gbps = atof(d), cal.forced = true;
+}
+
+// One line of the model and the machine, and the read-bytes bound (design 4.3; an estimate from the resident weights read
+// once per forward and the routed experts each position reads, at B).
+void print_bound(const stbl_model *m, int moe_layers) {
+    const Cfg &c = m->c;
+    const Calib &k = m->calib;
+    const double E = (double)m->ec.slot_bytes, W = m->resident, all = (double)moe_layers * c.experts;
+    fprintf(stderr, "stbl: %s | E %.1f MB x %d x %d | resident %.1f GB | cache %d slots (%.0f%%) | D %.2f GB/s%s t0 %.2f ms B %.0f GB/s "
+            "(%s)\n", m->recipe->name(), E / 1e6, moe_layers, c.experts, W / 1e9, m->ec.slots, all > 0 ? 100.0 * m->ec.slots / all : 0.0,
+            k.disk_gbps, k.forced ? " (STBL_DISK_GBPS)" : "", k.t0_ms, k.b_dev_gbps, k.from.c_str());
+    const double B = k.b_dev_gbps * 1e9, one = W + (double)moe_layers * c.topk * E, two = W + (double)moe_layers * 1.62 * c.topk * E;
+    fprintf(stderr, "stbl: bound (estimate): no drafts <= B / (resident + L topk E) = %.1f tok/s; 2 positions a round, k 1.64, "
+            "u(2) 1.62 topk (DeepSeek's) <= %.1f tok/s\n", B / one, 1.64 * B / two);
+}
