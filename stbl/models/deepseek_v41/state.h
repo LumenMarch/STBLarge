@@ -137,6 +137,7 @@ struct DsState : RecipeState {
     // STBL_HC_RIDE=mask (default 254: 2..8 positions; 0: off; bit n - 1: forwards of n positions): a layer half's hc dot products + Sinkhorn
     // (stbl_hc_fused's blocks writing pre / post / comb) ride in front of a later GEMV's grid, attention: wq_b, ffn: the shared
     // expert's w1 + w3 (stbl_gemv_*_hc, bit for bit); stbl_hc_pre_norm alone stays in place. ride: queued by that GEMV.
+    // STBL_KOLD (the earlier kernels) implies 0 unless STBL_HC_RIDE is set; both non-zero is refused at load.
     int hc_ride = 254;
     StblHcRide ride = {};
     bool ride_on = false;
