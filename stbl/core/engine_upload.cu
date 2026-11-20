@@ -9,11 +9,13 @@ const StTensor &need(const StDir &f, const std::string &name) {
 
 // Bytes upload / upload_f32 put on the device in this process (load counts its own: stbl_model::resident).
 size_t g_uploaded = 0;
+std::vector<std::pair<const void *, size_t>> g_up_list;  // what they put there, in order (STBL_BW_PROBE: core/bw_probe.cu)
 
 void *upload(const StDir &f, const StTensor &t) {
     g_uploaded += t.nbytes;
     void *d;
     CK(cudaMalloc(&d, t.nbytes));
+    g_up_list.emplace_back(d, t.nbytes);
     CK(cudaMemcpy(d, f.data(t), t.nbytes, cudaMemcpyHostToDevice));
     return d;
 }
@@ -40,6 +42,7 @@ float *upload_f32(const StDir &f, const std::string &name) {
     g_uploaded += v.size() * 4;
     float *d;
     CK(cudaMalloc(&d, v.size() * 4));
+    g_up_list.emplace_back(d, v.size() * 4);
     CK(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
     return d;
 }

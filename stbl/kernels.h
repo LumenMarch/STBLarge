@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 void stbl_act_quant_fp8(float *x, int n, cudaStream_t st);
+// A measurement (ops/bw_probe.cu): microseconds of one cold read of `bytes` at p after a read of `flush`, the median of reps.
+double stbl_bw_read_us(const void *p, size_t bytes, const void *flush, size_t flush_bytes, int blocks, int reps, cudaStream_t st);
 // dst = act_quant_fp8(src), out of place.
 void stbl_act_quant_fp8_to(float *dst, const float *src, int n, cudaStream_t st);
 void stbl_act_quant_fp4(float *x, int n, int block, int e4m3_scale, cudaStream_t st);

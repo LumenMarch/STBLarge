@@ -461,5 +461,6 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     m->resident = (double)(g_uploaded - uploaded0);
     print_bound(m, moe_layers);
+    bw_probe(m);  // STBL_BW_PROBE (a measurement, default off)
     mg_start(m);  // STBL_MEMGUARD: its sampler, once the load is over
 }

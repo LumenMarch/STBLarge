@@ -304,6 +304,7 @@ namespace {
 #include "core/calib.cu"
 #include "prefill.cuh"
 #include "core/memguard.cu"
+#include "core/bw_probe.cu"
 #include "core/engine_load.cu"
 
 }  // namespace
