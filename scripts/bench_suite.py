@@ -268,6 +268,16 @@ def run(out_path, name, bench, lib_path, tokens=0):
         for f in (lib.stbl_io_bytes, lib.stbl_read_wait):
             f.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         lib.stbl_blocking.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    has_gs = hasattr(lib, "stbl_guess_stats")  # 猜测计数与输出头筛选分布（stbl.h）
+    if has_gs:
+        lib.stbl_guess_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        lib.stbl_head_screen_stats.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p]
+
+    def hstats(frm):  # 输出头筛选：[位置数, 中位, P90, P99, 最大, 累计位置数, 筛选前向, 退回完整头, 不一致]
+        h = (ctypes.c_uint64 * 9)()
+        if has_gs:
+            lib.stbl_head_screen_stats(m, frm, h)
+        return list(h)
 
     def counters():  # 累计值：pf 预读 4 项、io 读盘字节 8 类、rw 每层 [次数, 停顿, 等 ns, 停顿 ns]、blk 阻塞缺失 3 项
         pf = (ctypes.c_uint64 * 4)()
@@ -278,7 +288,16 @@ def run(out_path, name, bench, lib_path, tokens=0):
             rw, blk = (ctypes.c_uint64 * (4 * nl))(), (ctypes.c_uint64 * 3)()
             lib.stbl_io_bytes(m, io, 8), lib.stbl_read_wait(m, rw, 4 * nl), lib.stbl_blocking(m, blk)
             c.update(io=list(io), rw=list(rw), blk=list(blk))
+        if has_gs:
+            gs = (ctypes.c_uint64 * 209)()
+            lib.stbl_guess_stats(m, gs, 209)
+            c["gs"] = list(gs)
         return c
+
+    def hs_fields(h, h0):  # 输出头筛选：候选数分布（h0 之后的位置）、退回完整输出头的比例
+        fwd, fb = h[6] - h0[6], h[7] - h0[7]
+        return {"positions": h[0], "median": h[1], "p90": h[2], "p99": h[3], "max": h[4], "forwards": fwd, "fallbacks": fb,
+                "fallback_rate": round(fb / fwd, 4) if fwd else None}
 
     def delta(a, b):
         return {k: [y - x for x, y in zip(a[k], b[k])] for k in a}
@@ -300,7 +319,33 @@ def run(out_path, name, bench, lib_path, tokens=0):
             else:  # 每层 [等读盘次数, 停顿次数, 等读盘 ms, 停顿 ms]
                 st["read_wait_layers"] = [[rw[i], rw[i + 1], round(rw[i + 2] / 1e6, 1), round(rw[i + 3] / 1e6, 1)]
                                           for i in range(0, len(rw), 4)]
+        if "gs" in d:
+            st["guess"] = guess_fields(d["gs"])
         return st
+
+    SRC = ["router", "stall", "both", "ahead2"]
+    BANDS = ["0", "1", "2", "3", "4-5", "6+"]
+
+    def guess_fields(g):  # stbl_guess_stats 的差值 -> 覆盖率（全部层 / 停顿层）、按名次命中率、提前量、停顿期猜测晚到率与耗时
+        at = lambda sd, s, b, o: g[((sd * 4 + s) * 6 + b) * 4 + o]  # noqa: E731
+        out = {}
+        for tag, sds in (("all", (0, 1)), ("stalled", (1,))):
+            routed = {SRC[s]: sum(at(sd, s, b, o) for sd in sds for b in range(6) for o in range(3)) for s in range(4)}
+            miss = sum(g[200 + sd] for sd in sds)
+            need = sum(routed.values()) + miss  # 本层要读的路由专家：有预读的 + 没预读的缺失
+            out[tag] = {"need": need, "miss": miss,
+                        "coverage": {k: round(v / need, 4) if need else None for k, v in routed.items()},
+                        "coverage_any": round(sum(routed.values()) / need, 4) if need else None,
+                        "by_source": {SRC[s]: [sum(at(sd, s, b, o) for sd in sds for b in range(6)) for o in range(4)] for s in range(4)},
+                        "lead_ms": {SRC[s]: round(sum(g[192 + sd * 4 + s] for sd in sds) / 1e6 / routed[SRC[s]], 3) if routed[SRC[s]] else None
+                                    for s in range(4)}}
+        out["hit_by_rank"] = {SRC[s]: {BANDS[b]: [sum(at(sd, s, b, o) for sd in (0, 1) for o in range(3)),
+                                                  sum(at(sd, s, b, o) for sd in (0, 1) for o in range(4))] for b in range(6)} for s in range(4)}
+        on, late, gpu_us, gpu_n, host_us = g[202], g[203], g[205], g[206], g[207]
+        out["stall_guess"] = {"on_time": on, "late": late, "late_rate": round(late / (on + late), 4) if on + late else None,
+                              "reads_issued": g[204], "gpu_ms_each": round(gpu_us / 1e3 / gpu_n, 3) if gpu_n else None,
+                              "host_ms_each_on_time": round(host_us / 1e3 / on, 3) if on else None, "dropped": g[208]}
+        return out
 
     # SUITE_REPLAY=<STBL_CONF_LOG of an earlier run>（测量用）：每轮的草稿块与验证草稿数照它来（STBL_CONF_FORCE），
     # SUITE_EXTRA=k 每轮多验 k 个草稿（不超过草稿块），但留下的 token 不超过那次的，走的轮次与那次完全相同
@@ -353,8 +398,11 @@ def run(out_path, name, bench, lib_path, tokens=0):
         pre_s = time.time() - t0
         fed.append(feed)
         out, tops = [nx[-1]], [top(buf[-1])]
-        c1 = counters()
+        c1, h1 = counters(), hstats(0)
+        if t == 0:
+            h_run = h1
         m0, passes, t_draft, t_verify, verified = misses(), 0, 0.0, 0.0, 0
+        n_hist, res_n, res_s, res_ss, t256, n256 = [0] * 8, 0, 0.0, 0.0, None, 0  # 验证长度分布、代价拟合残差、前 256 token
         dh0, dm0 = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh0), ctypes.byref(dm0))
         cost, draft_avg = VerifyCost(), 0.022
@@ -362,6 +410,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         t0 = time.time()
         while len(out) < cap and out[-1] not in eos_ids:
             d, conf = (ctypes.c_int * 7)(), (ctypes.c_float * 7)()  # 7: STBL_DRAFT_EXT
+            ca, cs = cost.fit()  # 代价拟合残差：这一轮之前的拟合对这一轮验证秒数的预测（计时外）
             t1 = time.time()
             if nospec:
                 n_d, t2 = 0, t1
@@ -375,7 +424,11 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
                 n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
             buf, g = step_n([out[-1]] + list(d)[:n_d])
-            cost.add(n_d + 1, time.time() - t2)
+            dt = time.time() - t2
+            cost.add(n_d + 1, dt)
+            n_hist[min(n_d, 7)] += 1
+            r = dt - (ca + cs * (n_d + 1))
+            res_n, res_s, res_ss = res_n + 1, res_s + r, res_ss + r * r
             if os.environ.get("SUITE_PASSES"):
                 plog.append([n_d, 0, round((t2 - t1) * 1000, 2), round((time.time() - t2) * 1000, 2), [round(x, 3) for x in conf]])
             t_draft, t_verify, verified = t_draft + t2 - t1, t_verify + time.time() - t2, verified + n_d
@@ -395,8 +448,10 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 plog[-1][1] = k
             out += g[:keep]
             tops += [top(buf[q]) for q in range(keep)]
+            if t256 is None and len(out) - 1 >= 256:
+                t256, n256 = time.time(), len(out) - 1
         dec_s = time.time() - t0
-        c2 = counters()
+        c2, h2 = counters(), hstats(h1[5])
         dc = delta(c1, c2)
         dsum = dc if dsum is None else {k: [x + y for x, y in zip(dsum[k], dc[k])] for k in dc}
         dh, dm = ctypes.c_uint64(), ctypes.c_uint64()
@@ -409,6 +464,12 @@ def run(out_path, name, bench, lib_path, tokens=0):
               "draft_ms": round(t_draft / max(passes, 1) * 1000, 1), "verify_ms": round(t_verify / max(passes, 1) * 1000, 1),
               "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
               **counter_fields(dc, steps, passes, delta(c0, c1)),
+              "verify_n_hist": n_hist,
+              "cost_fit_resid_ms": {"rounds": res_n, "mean": round(res_s / res_n * 1e3, 3) if res_n else None,
+                                    "rms": round((res_ss / res_n) ** 0.5 * 1e3, 3) if res_n else None},
+              "first256_tok_s": round(n256 / (t256 - t0), 3) if t256 else None,
+              "after256_tok_s": round((len(out) - 1 - n256) / (t0 + dec_s - t256), 3) if t256 and len(out) - 1 > n256 else None,
+              **({"head_screen": hs_fields(h2, h1)} if has_gs else {}),
               **({"passes_log": plog} if plog else {}), "eos": out[-1] in eos_ids, "context_end": sum(map(len, fed)) + sum(len(g) - 1 for g in gens) + len(out) - 1}
         stats.append(st)
         print(f"suite: turn {t} prefill {len(feed)} tokens {pre_s:.1f}s ({len(feed) / pre_s:.1f} tok/s); "
@@ -417,6 +478,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         gens.append(out)
         top2.append(np.stack(tops).astype(np.float16))
         pending = [out[-1]] + ([] if out[-1] in eos_ids else [eos])  # 最后一个输出 token 未喂；截断的一轮补 EOS 收尾
+    h_end = hstats(h_run[5])  # (before close)
     lib.stbl_close(m)
     gen = sum(len(g) - 1 for g in gens)
     dec = sum(s["decode_s"] for s in stats)
@@ -428,6 +490,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
            "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
            "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3),
            **counter_fields(dsum, max(gen, 1), sum(s["passes"] for s in stats)), **({"nospec": True} if nospec else {}),
+           "verify_n_hist": [sum(s["verify_n_hist"][i] for s in stats) for i in range(8)],
+           **({"head_screen": hs_fields(h_end, h_run)} if has_gs else {}),
            "machine": machine}
     json.dump({"name": name, "fed_ids": fed, "gen_ids": gens, "top": "top1" if screen else "top2",
                "text": [tok.decode(g) for g in gens]}, open(f"{out_path}/{name}.ids.json", "w"), ensure_ascii=False)
