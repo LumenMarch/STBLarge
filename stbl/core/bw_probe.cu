@@ -4,8 +4,8 @@
 //      expert cache slots picked at random (fixed seed), each the median of 5: one line per buffer to stderr, "stbl: bw probe
 //      dense|slot ORDER BYTES US GB/s", then a summary (about 1 s);
 //   =2 the machine's state in one line (scripts/bench_suite.py sets it, and puts it in each sample's results through
-//      stbl_bw_state): /proc/buddyinfo's free memory by block size, the resident tensors (>= 1 MiB) read once each, 8 random
-//      cache slots (about 0.3 s).
+//      stbl_bw_state): /proc/buddyinfo's free memory by block size, the resident tensors (>= 1 MiB) and 8 random cache slots,
+//      each read twice and the second read timed (a buffer's first GPU read since allocation is slower; about 0.6 s).
 // The GPU reads faster from memory carved out of large free physical blocks (research/stblarge/bwfrag-2026-11-19: 8% on the
 // resident tensors after a reboot). Not a compile unit: stbl/model.cu includes it inside the anonymous namespace.
 
@@ -62,12 +62,16 @@ void bw_probe(stbl_model *m) {
         double b = 0, t = 0, sb = 0, st = 0, *o = m->bw_state;
         buddy_gib(o);
         for (const auto &[p, bytes] : g_up_list)
-            if (bytes >= (size_t)1 << 20) b += bytes / 16 * 16, t += stbl_bw_read_us(p, bytes / 16 * 16, flush, fb, blocks, 1, m->st) - base;
+            if (bytes >= (size_t)1 << 20) {  // a first read, then the timed one: the first GPU touch of fresh memory is slower
+                stbl_bw_read_us(p, bytes / 16 * 16, flush, fb, blocks, 1, m->st);
+                b += bytes / 16 * 16, t += stbl_bw_read_us(p, bytes / 16 * 16, flush, fb, blocks, 1, m->st) - base;
+            }
         std::mt19937 rng(1);
         for (int i = 0; i < 8 && m->ec.mem && m->ec.slots; i++) {
             const size_t bytes = m->ec.slot_bytes / 16 * 16;
-            sb += bytes, st += stbl_bw_read_us(m->ec.mem + (size_t)(rng() % (uint32_t)m->ec.slots) * m->ec.slot_bytes, bytes, flush,
-                                               fb, blocks, 1, m->st) - base;
+            const uint8_t *p = m->ec.mem + (size_t)(rng() % (uint32_t)m->ec.slots) * m->ec.slot_bytes;
+            stbl_bw_read_us(p, bytes, flush, fb, blocks, 1, m->st);
+            sb += bytes, st += stbl_bw_read_us(p, bytes, flush, fb, blocks, 1, m->st) - base;
         }
         o[3] = b / 1e9, o[4] = t > 0 ? b / t / 1e3 : 0, o[5] = st > 0 ? sb / st / 1e3 : 0;
         m->bw_measured = true;
