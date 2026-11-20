@@ -193,7 +193,17 @@ def machine_state():
         runs = sum(1 for _ in open(path))
     except OSError:
         runs = None
-    return {"uptime_h": round(up / 3600, 2), "bench_runs_since_boot": runs}
+    free = [0.0, 0.0, 0.0]  # 载入前的空闲内存按块大小（GiB）：< 16 MiB、16 MiB、32 MiB（4 KiB 页的阶 0～11、12、13）
+    try:
+        for ln in open("/proc/buddyinfo"):
+            f = ln.split()
+            if "Normal" in f:
+                for k, n in enumerate(f[f.index("Normal") + 1:]):
+                    free[0 if k < 12 else 1 if k == 12 else 2] += int(n) * (4096 << k) / 2**30
+    except OSError:
+        pass
+    return {"uptime_h": round(up / 3600, 2), "bench_runs_since_boot": runs, "free_lt16_gib": round(free[0], 2),
+            "free16_gib": round(free[1], 2), "free32_gib": round(free[2], 2)}
 
 
 def run(out_path, name, bench, lib_path, tokens=0):
@@ -307,7 +317,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 ref_keep.append(int(f[1]))
         os.environ["STBL_CONF_FORCE"] = ",".join(force)
     rnd = 0
-    machine = machine_state()  # 机器状态（载入阶段，不进计时）：开机时长、开机以来测速进程数，引擎载入时再量内存块与读速
+    machine = machine_state()  # 机器状态（载入阶段，不进计时）：开机时长、开机以来测速进程数、载入前的空闲块；引擎载入末尾量读速
     os.environ.setdefault("STBL_BW_PROBE", "2")
     err = ctypes.create_string_buffer(512)
     t0 = time.time()
@@ -317,8 +327,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
     if hasattr(lib, "stbl_bw_state"):
         bw = (ctypes.c_double * 6)()
         if lib.stbl_bw_state(ctypes.c_void_p(m), bw) == 0:
-            machine.update(zip(["free_lt16_gib", "free16_gib", "free32_gib", "resident_gb", "resident_gbps", "slot_gbps"],
-                               [round(x, 2) for x in bw]))
+            machine.update(zip(["resident_gb", "resident_gbps", "slot_gbps"], [round(x, 2) for x in bw[3:]]))
     vocab = lib.stbl_vocab(m)
     lazy = hasattr(lib, "stbl_draft_lazy") and lib.stbl_draft_lazy(m)
     screen = hasattr(lib, "stbl_head_screen_mode") and lib.stbl_head_screen_mode(m) == 1  # STBL_HEAD_SCREEN：验证不取全量 logits
