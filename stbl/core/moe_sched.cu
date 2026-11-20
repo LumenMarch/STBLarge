@@ -389,6 +389,19 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             const int st = jb.state.load();
             m->sp_use[routed(jb.e) ? (st == 2 ? 0 : 1) : (st == 0 ? 3 : 2)]++;
         }
+    uint32_t gl[4][6][4] = {};  // stbl_guess_stats: this layer's prefetches at its routing (added to gs at X, by stall)
+    uint64_t gl_lead[4] = {};
+    if (!m->pf_jobs.empty()) {
+        const auto now = std::chrono::steady_clock::now();  // (pf_jobs and these fields: the host thread's own)
+        for (auto &kv : m->pf_jobs) {
+            PfJob &jb = *kv.second;
+            if (jb.layer != il || jb.gseen || jb.bg || !jb.src) continue;
+            jb.gseen = true;
+            const int s = (jb.src & 3) ? (jb.src & 3) - 1 : 3, st = jb.state.load(), r = routed(jb.e);
+            gl[s][jb.band][!r ? 3 : st == 2 ? 0 : st == 1 ? 1 : 2]++;
+            if (r) gl_lead[s] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now - jb.t_iss).count();
+        }
+    }
     int pa_ahead = 0;  // STBL_PF_ADAPT: white pieces in flight at this routing
     std::vector<std::pair<int, int>> pa_ahead_bk;  // STBL_PA_CAL fit 3: per guess, its bucket and white pieces in flight
     if (m->prefetch > 0) {  // this layer's unrouted guesses: cancel the ones not started; forget landed older ones
@@ -510,10 +523,12 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     std::vector<char> missing(U);
     std::vector<std::shared_ptr<PfJob>> pending(U);
     std::vector<size_t> pfrom(U + 1, 0);  // STBL_EXPERT_EARLY: expert u's demand pieces are ps[pfrom[u] .. pfrom[u + 1])
+    const uint64_t miss0 = m->blk[0];  // stbl_guess_stats: this layer's misses
     for (int u = 0; u < U; u++) {
         pfrom[u] = ps.size();
         missing[u] = expert(m, il, routed_all[u], ps, &ew[u], &pending[u], true) != 0;
     }
+    const uint64_t gl_miss = m->blk[0] - miss0;
     pfrom[U] = ps.size();
     const ExpertOp &xo = *l.xop;  // the routed experts' arithmetic
     const int XW = c.xw;          // their width
@@ -711,6 +726,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             auto jb = std::make_shared<PfJob>();
             jb->layer = layer, jb->e = guess[i];
             if (m->pf_adapt) jb->bk = (int8_t)kb, m->pa_cnt[kb][0]++, m->pa_evicted.erase(key), m->pa_by = kb;
+            jb->src = (uint8_t)(1 << cls), jb->band = (int8_t)band, jb->t_iss = std::chrono::steady_clock::now();  // stbl_guess_stats
             jb->urgent = i < m->pf_defer_from;  // STBL_PF_DEFER_FROM: the likeliest land at once
             const int ns = m->nur_n && m->nur_pf && nur_fits(m, layer, jb->e) ? nur_take(m) : -1;
             if (ns >= 0) {  // STBL_NURSERY
@@ -784,7 +800,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     };
     auto spec_issue = [&] {  // the guess's B most likely uncached experts of il + 1, ahead of the stale ones
         sp_done = true;
-        if (float ms = 0; m->spec_stats && cudaEventElapsedTime(&ms, m->sp_t0, m->sp_t1) == cudaSuccess) m->sp_gpu_ms += ms, m->sp_gpu_n++;
+        if (float ms = 0; cudaEventElapsedTime(&ms, m->sp_t0, m->sp_t1) == cudaSuccess) m->sp_gpu_ms += ms, m->sp_gpu_n++;
         std::vector<int> g = spec_rank(m, il + 1, n);
         g.resize(std::min<size_t>(g.size(), m->spec_rule ? m->spec_cap : m->spec_pf));
         std::lock_guard<std::mutex> lk(m->pf_mu);
@@ -806,6 +822,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             const uint64_t key = (uint64_t)(il + 1) << 32 | (uint32_t)e;
             if (auto jb = m->pf_jobs.find(key); jb != m->pf_jobs.end()) {
                 jb->second->spec = true;
+                jb->second->src |= 2;  // stbl_guess_stats: the stall-time guess ranks it too
                 continue;
             }
             if (resident(m, key)) continue;
@@ -820,7 +837,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         if (sp_done || cudaEventQuery(m->sp_t1) != cudaSuccess) return false;
         m->sp_pf[0]++, spec_issue(), trace_ev(m, 'G', il, 1);
         if (m->wave) wave_launch(m, il, n, order, routed_all, missing);
-        if (m->spec_stats) m->sp_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - q0).count();
+        m->sp_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - q0).count();
         if (m->spec_wait_auto) m->spec_wait = std::max(0.5f, m->spec_wait - 0.025f);  // on time: a little lower
         return true;
     };
@@ -866,6 +883,13 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         uint64_t *rw = &m->rwait[(size_t)il * 4];
         rw[0]++, rw[2] += ns;
         if (ns > kStallNs) rw[1]++, rw[3] += ns;
+        const int sd = ns > kStallNs;  // stbl_guess_stats
+        for (int s = 0; s < 4; s++) {
+            m->gs_lead[sd][s] += gl_lead[s];
+            for (int b = 0; b < 6; b++)
+                for (int o = 0; o < 4; o++) m->gs[sd][s][b][o] += gl[s][b][o];
+        }
+        m->gs_miss[sd] += gl_miss;
     }
     if (m->spec_stats && m->spec_pf > 0 && !m->spec && m->ur) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();

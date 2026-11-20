@@ -54,6 +54,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
             if (hs[j][1] < 1 || hs[j][1] > kScreenCap) full = true;
         }
         if (full) m->hs_fallback++;
+        m->hs_fwd++;
         if (m->head_screen == 2) full = true;
         if (m->hd_main) {  // STBL_HEAD_DUMP: {pos, n, (row, count) [kMaxPos]}, xn [n][dim]
             int hdr[2 + 2 * kMaxPos] = {m->pos, n};

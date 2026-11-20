@@ -197,6 +197,12 @@ struct stbl_model {
     // stbl_read_wait (always on): per layer [layers][4], moe()'s waits for its expert reads (queuing them to all in), the
     // stalls among them (over kStallNs), and their nanoseconds
     std::vector<uint64_t> rwait;
+    // stbl_guess_stats (always on), by whether the layer stalled (its read wait over kStallNs): the layer's prefetches at its
+    // routing [stalled][source: router guess, stall-time guess, both, two ahead][rank band 0, 1, 2, 3, 4-5, 6+][routed and
+    // landed, routed still reading, routed not started, unrouted]; the routed ones' lead (routing - issue, ns) by source;
+    // the routed experts with no prefetch that had to be read (misses)
+    uint64_t gs[2][4][6][4] = {}, gs_lead[2][4] = {}, gs_miss[2] = {};
+    uint64_t hs_fwd = 0;  // stbl_head_screen_stats: screened forwards
     // the last forward's positions, and the log of the slots it overwrote (position j, saved copy)
     struct UndoRec {
         float *dst, *saved;

@@ -104,6 +104,19 @@ int stbl_read_wait(const stbl_model *m, uint64_t *out, int n);
 // taken as demand reads, a prefetch routed before it landed. Outside the layer-wise prefill the first two add up to
 // stbl_stats' misses.
 void stbl_blocking(const stbl_model *m, uint64_t *out);
+// The guesses, always on, cumulative; 209 values (out holds n), by whether the layer stalled (its read wait over 50 us; 0 no,
+// 1 yes): [0, 192) its prefetches counted at its routing, [stalled][source][rank band][outcome] -- source 0 the next layer's
+// router / lens guess, 1 the stall-time guess (STBL_SPEC_PF), 2 both (the stall-time guess ranked a router guess's prefetch),
+// 3 the guess two layers ahead; rank band (the guess's place / positions) 0, 1, 2, 3, 4-5, 6+; outcome routed and landed,
+// routed still reading, routed not started, unrouted; [192, 200) the routed ones' lead (routing time - issue time, ns)
+// [stalled][source]; [200, 202) routed experts read with no prefetch [stalled]; then the stall-time guesses on time, late,
+// their reads issued; their GPU time (us) and count; host time queued -> issued of the on-time ones (us); late ones dropped
+// (STBL_SPEC_LATE=0). Returns 209.
+int stbl_guess_stats(const stbl_model *m, uint64_t *out, int n);
+// STBL_HEAD_SCREEN: the candidate counts of the screened positions from the from-th on (stbl_head_screen_stats's [5] of an
+// earlier call), 9 values: positions, median, P90, P99, max; then all positions so far, screened forwards, forwards that fell
+// back to the full head, mismatches (=2). Returns 9.
+int stbl_head_screen_stats(const stbl_model *m, uint64_t from, uint64_t *out);
 // Test hook: run Engram (if layer il has one) and block il alone at position pos, on the given residual
 // stream h_in (hc*dim fp32) and incoming pre_mix (hc); writes h_out and the outgoing pre_mix. Only that
 // layer's caches advance, so call it for positions 0, 1, 2, ... of one sequence. Returns 0, or -1.

@@ -189,5 +189,16 @@ int main() {
         }
         CHECK(io(kIoPfUsed) == u0 + 200 * 50);
     }
+    {  // 11. stbl_guess_stats' layout and stbl_head_screen_stats' quantiles (from an index on)
+        m->gs[1][2][4][1] = 7, m->gs_lead[1][3] = 11, m->gs_miss[1] = 13, m->sp_pf[1] = 17, m->sp_gpu_ms = 0.5, m->sp_drop = 19;
+        uint64_t g[209] = {};
+        CHECK(stbl_guess_stats(m, g, 209) == 209 && g[((1 * 4 + 2) * 6 + 4) * 4 + 1] == 7 && g[192 + 4 + 3] == 11 && g[201] == 13 &&
+              g[203] == 17 && g[205] == 500 && g[208] == 19);
+        for (int v : {50, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}) m->hs_counts.push_back(v);
+        m->hs_fwd = 4, m->hs_fallback = 1;
+        uint64_t h[9];
+        CHECK(stbl_head_screen_stats(m, 1, h) == 9 && h[0] == 10 && h[1] == 6 && h[3] == 10 && h[4] == 10 && h[5] == 11 &&
+              h[6] == 4 && h[7] == 1);
+    }
     return 0;
 }

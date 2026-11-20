@@ -33,6 +33,12 @@ struct PfJob {
     std::atomic<uint64_t> rd{0};  // stbl_io_bytes: bytes read and not yet given to a fate (pf_piece_read / pf_fate)
     std::atomic<int> fate{0};     // stbl_io_bytes: 0 not yet known, 1 its layer routed it (used), 2 its layer did not (wasted)
     uint64_t seq = 0;             // STBL_PF_NOPRIO: its place in the order pieces were queued (Uring::qseq)
+    // stbl_guess_stats: which guesses asked for it (bit 0 the next layer's router / lens guess, bit 1 the stall-time guess,
+    // bit 2 the guess two layers ahead), its rank band, counted at its layer's routing, when it was issued
+    uint8_t src = 0;
+    int8_t band = 0;
+    bool gseen = false;
+    std::chrono::steady_clock::time_point t_iss;
 };
 
 // stbl_io_bytes: the drive's bytes by class (process-wide, since the library loaded; the row tables' reads have no model at

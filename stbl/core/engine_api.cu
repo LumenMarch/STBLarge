@@ -197,6 +197,25 @@ void stbl_blocking(const stbl_model *m, uint64_t *out) {
     for (int i = 0; i < 3; i++) out[i] = m->blk[i];
 }
 
+int stbl_guess_stats(const stbl_model *m, uint64_t *out, int n) {
+    std::vector<uint64_t> v((const uint64_t *)m->gs, (const uint64_t *)m->gs + 192);
+    v.insert(v.end(), (const uint64_t *)m->gs_lead, (const uint64_t *)m->gs_lead + 8);
+    v.insert(v.end(), {m->gs_miss[0], m->gs_miss[1], m->sp_pf[0], m->sp_pf[1], m->sp_pf[2], (uint64_t)(m->sp_gpu_ms * 1e3),
+                       m->sp_gpu_n, (uint64_t)(m->sp_host_ms * 1e3), m->sp_drop});
+    std::copy(v.begin(), v.begin() + std::min<size_t>(std::max(n, 0), v.size()), out);
+    return (int)v.size();
+}
+
+int stbl_head_screen_stats(const stbl_model *m, uint64_t from, uint64_t *out) {
+    const size_t all = m->hs_counts.size(), a = std::min<size_t>(from, all);
+    std::vector<int> v(m->hs_counts.begin() + a, m->hs_counts.end());
+    std::sort(v.begin(), v.end());
+    auto q = [&](double f) { return v.empty() ? 0 : (uint64_t)v[std::min(v.size() - 1, (size_t)(f * v.size()))]; };
+    const uint64_t r[9] = {v.size(), q(0.5), q(0.9), q(0.99), v.empty() ? 0 : (uint64_t)v.back(), all, m->hs_fwd, m->hs_fallback, m->hs_bad};
+    std::copy(r, r + 9, out);
+    return 9;
+}
+
 void stbl_lookahead(const stbl_model *m, uint64_t *out) {
     for (int i = 0; i < 4; i++) out[i] = m->la[i];
 }
