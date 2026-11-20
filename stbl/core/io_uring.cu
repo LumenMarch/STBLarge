@@ -252,14 +252,25 @@ void prefetch_worker(stbl_model *m) {
             m->pf_queue.pop_front();
         }
         while (m->demand.load() > 0) std::this_thread::yield();
-        int state = 0;
-        if (!job->state.compare_exchange_strong(state, 1) && state != 1) continue;  // cancelled, failed or taken
-        if (!land_piece(m, stage, job->ps[piece], st) || cudaStreamSynchronize(st) != cudaSuccess) {
-            job->state = 4;
+        {  // as uring_next: the state check and the in-flight count under pf_mu, so that an abandon (STBL_PF_ABANDON, moe under
+           // pf_mu) leaves the slot taken until this piece has landed instead of freeing it under the read
+            std::lock_guard<std::mutex> lk(m->pf_mu);
+            int state = 0;
+            if (!job->state.compare_exchange_strong(state, 1) && state != 1) continue;  // cancelled, failed or taken
+            job->inflight++;
+        }
+        const bool ok = land_piece(m, stage, job->ps[piece], st) && cudaStreamSynchronize(st) == cudaSuccess;
+        {  // as uring_done: the last piece in flight of an abandoned job frees its slot
+            std::lock_guard<std::mutex> lk(m->pf_mu);
+            if (--job->inflight == 0 && job->state.load() == 6) (job->nur ? m->nur_freed : m->pf_free).push_back(job->slot);
+        }
+        if (!ok) {
+            int st4 = job->state.load();
+            while (st4 != 6 && !job->state.compare_exchange_weak(st4, 4)) {}
             continue;
         }
         if (++job->done == (int)job->ps.size()) {
-            state = 1;
+            int state = 1;
             job->state.compare_exchange_strong(state, 2);
         }
     }
