@@ -72,13 +72,17 @@ int main(int argc, char **argv) {
     CK(cudaGetDeviceProperties(&pr, 0));
     printf("probe_frag: %s, %d SMs, L2 %d MiB\n", pr.name, pr.multiProcessorCount, pr.l2CacheSize >> 20);
     CK(cudaMalloc(&g_out, 4));
-    CK(cudaEventCreate(&g_a)), CK(cudaEventCreate(&g_b));
+    CK(cudaEventCreate(&g_a));
+    CK(cudaEventCreate(&g_b));
     buddy("before the probe's allocations");
 
     // ---- 1. blocks ----
     const size_t gib = (size_t)1 << 30;
     void *b3[3];
-    for (void *&p : b3) CK(cudaMalloc(&p, gib)), CK(cudaMemset(p, 1, gib));
+    for (void *&p : b3) {
+        CK(cudaMalloc(&p, gib));
+        CK(cudaMemset(p, 1, gib));
+    }
     for (int blocks : {96, 144, 192, 288, 384, 576, 768, 1536}) {
         double best = 0;
         for (int r = 0; r < 6; r++) best = std::max(best, gib / (ms_read(b3[r % 3], gib, blocks) * 1e-3) / 1e9);
@@ -114,7 +118,10 @@ int main(int argc, char **argv) {
     const size_t fb = (size_t)96 << 20;
     CK(cudaMalloc(&flush, fb + 4096));
     std::vector<void *> sp(count);
-    for (void *&p : sp) CK(cudaMalloc(&p, small)), CK(cudaMemset(p, 1, small));
+    for (void *&p : sp) {
+        CK(cudaMalloc(&p, small));
+        CK(cudaMemset(p, 1, small));
+    }
     const int blocks = 4 * pr.multiProcessorCount;
     auto cold = [&](const void *p, size_t bytes) {
         std::vector<double> t;
