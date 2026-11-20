@@ -205,6 +205,12 @@ void stbl_dsguess(const stbl_model *m, uint64_t *out) {
     std::copy(m->dsg.begin(), m->dsg.end(), out);
 }
 
+int stbl_bw_state(const stbl_model *m, double *out) {
+    if (!m->bw_measured) return -1;
+    for (int i = 0; i < 6; i++) out[i] = m->bw_state[i];
+    return 0;
+}
+
 void stbl_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
     *hits = m->ec.hits;
     *misses = m->ec.misses;

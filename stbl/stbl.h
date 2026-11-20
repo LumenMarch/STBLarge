@@ -75,6 +75,10 @@ void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
 int stbl_vocab(const stbl_model *m);
 const char *stbl_error(const stbl_model *m);
 void stbl_stats(const stbl_model *m, uint64_t *expert_hits, uint64_t *expert_misses);
+// With STBL_BW_PROBE=2 (a measurement at the load; scripts/bench_suite.py sets it): the machine's state then, out[6] = free GiB
+// in blocks below 16 MiB, of 16 MiB, of 32 MiB and more (/proc/buddyinfo); the resident weights' GB and their cold read GB/s;
+// 8 random expert cache slots' cold read GB/s. Returns 0, or -1 when it was not measured.
+int stbl_bw_state(const stbl_model *m, double *out);
 // STBL_LOOKAHEAD counters: uncached guesses, of them routed, misses at guessed layers, of them guessed.
 void stbl_lookahead(const stbl_model *m, uint64_t *out);
 // STBL_DSGUESS counters, 6 per layer: draft-position guesses, of them routed, routed, stale-router

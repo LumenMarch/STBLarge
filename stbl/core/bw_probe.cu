@@ -1,15 +1,40 @@
-// STBL_BW_PROBE=1 (default off; a measurement, nothing else changes): at the end of the load, the GPU's cold read rate of
-// every resident tensor upload / upload_f32 put on the device, in allocation order, and of STBL_BW_PROBE_SLOTS (default 64)
-// expert cache slots picked at random (fixed seed), each read alone right after an L2 flush, the median of 5 (ops/bw_probe.cu).
-// One line per buffer to stderr, "stbl: bw probe dense|slot ORDER BYTES US GB/s", the GB/s with the launch's own cost (a
-// 4 KiB read's time) taken out, then a summary. Not a compile unit: stbl/model.cu includes it inside the anonymous namespace.
+// STBL_BW_PROBE (default off; a measurement at the end of the load, nothing else changes; ops/bw_probe.cu reads a buffer cold,
+// right after an L2 flush, and the launch's own cost, a 4 KiB read's time, is taken out of each rate):
+//   =1 every resident tensor upload / upload_f32 put on the device, in allocation order, and STBL_BW_PROBE_SLOTS (default 64)
+//      expert cache slots picked at random (fixed seed), each the median of 5: one line per buffer to stderr, "stbl: bw probe
+//      dense|slot ORDER BYTES US GB/s", then a summary (about 1 s);
+//   =2 the machine's state in one line (scripts/bench_suite.py sets it, and puts it in each sample's results through
+//      stbl_bw_state): /proc/buddyinfo's free memory by block size, the resident tensors (>= 1 MiB) read once each, 8 random
+//      cache slots (about 0.3 s).
+// The GPU reads faster from memory carved out of large free physical blocks (research/stblarge/bwfrag-2026-11-19: 8% on the
+// resident tensors after a reboot). Not a compile unit: stbl/model.cu includes it inside the anonymous namespace.
+
+// /proc/buddyinfo's Normal zones (4 KiB pages: order 12 = 16 MiB, 13 = 32 MiB): GiB free in blocks below 16 MiB, of 16 MiB,
+// of 32 MiB and more; all 0 when it cannot be read.
+void buddy_gib(double out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    FILE *f = fopen("/proc/buddyinfo", "r");
+    char l[512];
+    while (f && fgets(l, sizeof l, f)) {
+        const char *z = strstr(l, "Normal");
+        if (!z) continue;
+        z += 6;
+        long n;
+        int k = 0, used;
+        while (sscanf(z, "%ld%n", &n, &used) == 1) {
+            const double gib = n * (4096.0 * (1ull << k)) / (1ull << 30);
+            out[k < 12 ? 0 : k == 12 ? 1 : 2] += gib;
+            z += used, k++;
+        }
+    }
+    if (f) fclose(f);
+}
 
 void bw_probe(stbl_model *m) {
     const char *v = getenv("STBL_BW_PROBE");
-    if (!v || !v[0] || !atoi(v)) return;
-    int sms = 0;
-    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-    const int blocks = 4 * sms, reps = 5;
+    const int mode = v && v[0] ? atoi(v) : 0;
+    if (mode != 1 && mode != 2) return;
+    const int blocks = 0, reps = 5;  // blocks 0: four per SM (ops/bw_probe.cu)
     const size_t fb = (size_t)96 << 20;  // flush: four times the L2
     void *flush;
     CK(cudaMalloc(&flush, fb + 4096));
@@ -33,7 +58,25 @@ void bw_probe(stbl_model *m) {
                 "median %.1f p90 %.1f max %.1f GB/s\n", what, g.size(), min_bytes >> 20, b / 1e9, b / t / 1e3, g.front(),
                 g[g.size() / 10], g[g.size() / 2], g[g.size() * 9 / 10], g.back());
     };
-    fprintf(stderr, "stbl: bw probe: %d blocks x 256 threads, L2 flush %zu MiB, median of %d, launch cost %.2f us\n", blocks,
+    if (mode == 2) {  // the light record: each buffer once
+        double b = 0, t = 0, sb = 0, st = 0, *o = m->bw_state;
+        buddy_gib(o);
+        for (const auto &[p, bytes] : g_up_list)
+            if (bytes >= (size_t)1 << 20) b += bytes / 16 * 16, t += stbl_bw_read_us(p, bytes / 16 * 16, flush, fb, blocks, 1, m->st) - base;
+        std::mt19937 rng(1);
+        for (int i = 0; i < 8 && m->ec.mem && m->ec.slots; i++) {
+            const size_t bytes = m->ec.slot_bytes / 16 * 16;
+            sb += bytes, st += stbl_bw_read_us(m->ec.mem + (size_t)(rng() % (uint32_t)m->ec.slots) * m->ec.slot_bytes, bytes, flush,
+                                               fb, blocks, 1, m->st) - base;
+        }
+        o[3] = b / 1e9, o[4] = t > 0 ? b / t / 1e3 : 0, o[5] = st > 0 ? sb / st / 1e3 : 0;
+        m->bw_measured = true;
+        fprintf(stderr, "stbl: bw state: free GiB in blocks < 16 MiB %.1f, 16 MiB %.1f, 32 MiB %.1f; resident %.2f GB read at %.1f GB/s; "
+                "8 cache slots %.1f GB/s\n", o[0], o[1], o[2], o[3], o[4], o[5]);
+        CK(cudaFree(flush));
+        return;
+    }
+    fprintf(stderr, "stbl: bw probe: 4 blocks per SM x 256 threads, L2 flush %zu MiB, median of %d, launch cost %.2f us\n",
             fb >> 20, reps, base);
     std::vector<Row> dense, slots;
     for (size_t i = 0; i < g_up_list.size(); i++) {

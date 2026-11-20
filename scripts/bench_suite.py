@@ -177,6 +177,25 @@ def build(bench):
               f"(first {len(ids[0])}, later max {max(map(len, ids[1:]), default=0)})")
 
 
+def machine_state():
+    """开机时长与开机以来本机跑过的测速进程数（每次 run 往 /dev/shm 里按 boot_id 命名的文件追加一行，重启即清零；
+    只数 bench_suite，不数 serve / run.py / 单测）。GPU 读带宽分档随开机以来的引擎启动次数变（bwfrag-2026-11-19），
+    所以每个样本的结果都带上它。"""
+    up = float(open("/proc/uptime").read().split()[0])
+    try:
+        boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+        path = f"/dev/shm/stblarge-bench-runs-{boot}"
+        new = not os.path.exists(path)
+        with open(path, "a") as f:
+            f.write(f"{time.time():.0f} {os.getpid()}\n")
+        if new:
+            os.chmod(path, 0o666)
+        runs = sum(1 for _ in open(path))
+    except OSError:
+        runs = None
+    return {"uptime_h": round(up / 3600, 2), "bench_runs_since_boot": runs}
+
+
 def run(out_path, name, bench, lib_path, tokens=0):
     sys.path[:0] = [os.path.dirname(os.path.abspath(lib_path)), os.path.join(APP, "stbl")]  # 与库同一提交的 run.py 优先
     from run import Tok, VerifyCost, drafts_to_verify
@@ -288,11 +307,18 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 ref_keep.append(int(f[1]))
         os.environ["STBL_CONF_FORCE"] = ",".join(force)
     rnd = 0
+    machine = machine_state()  # 机器状态（载入阶段，不进计时）：开机时长、开机以来测速进程数，引擎载入时再量内存块与读速
+    os.environ.setdefault("STBL_BW_PROBE", "2")
     err = ctypes.create_string_buffer(512)
     t0 = time.time()
     m = lib.stbl_open(CKPT.encode(), ctx, 0, err, 512)
     if not m:
         sys.exit(f"stbl: {err.value.decode()}")
+    if hasattr(lib, "stbl_bw_state"):
+        bw = (ctypes.c_double * 6)()
+        if lib.stbl_bw_state(ctypes.c_void_p(m), bw) == 0:
+            machine.update(zip(["free_lt16_gib", "free16_gib", "free32_gib", "resident_gb", "resident_gbps", "slot_gbps"],
+                               [round(x, 2) for x in bw]))
     vocab = lib.stbl_vocab(m)
     lazy = hasattr(lib, "stbl_draft_lazy") and lib.stbl_draft_lazy(m)
     screen = hasattr(lib, "stbl_head_screen_mode") and lib.stbl_head_screen_mode(m) == 1  # STBL_HEAD_SCREEN：验证不取全量 logits
@@ -392,7 +418,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
            "prefill_tok_s": round(sum(map(len, fed)) / pre, 2),
            "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
            "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3),
-           **counter_fields(dsum, max(gen, 1), sum(s["passes"] for s in stats)), **({"nospec": True} if nospec else {})}
+           **counter_fields(dsum, max(gen, 1), sum(s["passes"] for s in stats)), **({"nospec": True} if nospec else {}),
+           "machine": machine}
     json.dump({"name": name, "fed_ids": fed, "gen_ids": gens, "top": "top1" if screen else "top2",
                "text": [tok.decode(g) for g in gens]}, open(f"{out_path}/{name}.ids.json", "w"), ensure_ascii=False)
     np.savez(f"{out_path}/{name}.top.npz", *top2)
