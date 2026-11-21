@@ -157,7 +157,16 @@ void cache_check(stbl_model *m, const Piece &pc) {
     std::vector<uint8_t> b(pc.bytes + pc.sbytes);
     const bool rd = pread(it->second, b.data(), pc.bytes, pc.off) == (ssize_t)pc.bytes &&
                     (!pc.sbytes || pread(it->second, b.data() + pc.bytes, pc.sbytes, pc.soff) == (ssize_t)pc.sbytes);
-    const bool bad = !rd || memcmp(b.data(), pc.dst, pc.bytes) || (pc.sbytes && memcmp(b.data() + pc.bytes, pc.sdst, pc.sbytes));
+    const uint8_t *w = pc.dst, *s = pc.sdst;
+    std::vector<uint8_t> d;  // a staged read: the slot is device memory, read back after its copy
+    if (!pc.dir) {
+        d.resize(pc.bytes + pc.sbytes);
+        if (cudaMemcpy(d.data(), pc.dst, pc.bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            (pc.sbytes && cudaMemcpy(d.data() + pc.bytes, pc.sdst, pc.sbytes, cudaMemcpyDeviceToHost) != cudaSuccess))
+            d.assign(d.size(), 0);
+        w = d.data(), s = d.data() + pc.bytes;
+    }
+    const bool bad = !rd || memcmp(b.data(), w, pc.bytes) || (pc.sbytes && memcmp(b.data() + pc.bytes, s, pc.sbytes));
     m->cc_n++;
     if (bad && m->cc_bad++ < 8)
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: layer %d expert %d piece at %llu differs\n", pc.layer, pc.e, (unsigned long long)pc.off);
@@ -383,6 +392,7 @@ void uring_loop(stbl_model *m) {
                 copying = true;
                 continue;
             }
+            if (q == cudaSuccess && !m->cc_fd.empty()) cache_check(m, bf.rq.pc);  // STBL_CACHE_CHECK: the staged piece in its slot
             uring_done(m, bf.rq, q == cudaSuccess);
             bf.state = 0;
         }

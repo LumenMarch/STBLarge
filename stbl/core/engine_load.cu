@@ -193,9 +193,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             "EVICT_TAIL %d, EVICT_LONG tail %d (each unless set)\n", kn.spec_topk, kn.heat_soft_k, kn.pf_verify, kn.prefetch, kn.spec_cap,
             kn.evict_tail, kn.evict_long_tail);
     m->ev_soft_k = kn.heat_soft_k;  // STBL_HEAT_SOFT's K: its environment below
-    if (const char *cc = getenv("STBL_CACHE_CHECK"); m->dslot && cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
+    if (const char *cc = getenv("STBL_CACHE_CHECK"); cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
         for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
-        fprintf(stderr, "stbl: STBL_CACHE_CHECK: every direct read compared with the file\n");
+        fprintf(stderr, "stbl: STBL_CACHE_CHECK: every piece the io_uring reader lands compared with the file (%s); not checked: "
+                "STBL_URING=0's staged reads (land_piece), the layer-wise prefill's expert pool\n",
+                m->dslot ? "direct reads, in the host NUMA slot" : "staged reads, read back from the device slot after their copy");
     }
     m->recipe->load(m, g, LoadStep::kRows);
 
