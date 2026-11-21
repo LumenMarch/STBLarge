@@ -307,8 +307,10 @@ struct stbl_model {
     std::vector<int> nur_freed;  // pf_mu: slots of abandoned nursery prefetches whose last piece has landed
     std::vector<int> nur_hold;   // promoted experts that this moe() call routed (its kernels may read them): free at the next
     uint32_t nur_tick = 0;
-    // STBL_DIRECT_SLOT: per cache slot, the ds_tick of the last moe() / ds_moe() call whose kernels read it; take_slot
-    // skips a slot of the current call (its kernels may still be queued: a direct read is outside the stream order)
+    // Per cache slot, the ds_tick of the last moe() / ds_moe() call whose kernels read it; take_slot skips a slot of the
+    // current call (its kernels may still be queued, and the read that refills a slot is outside the stream order: a direct
+    // read, or a staged read's copy on its reader stream). The touch-to-front of the call's experts alone is not enough
+    // once the eviction scan (STBL_EVICT_TAIL / STBL_EVICT_LONG's tail) reaches the front of the LRU list.
     std::vector<uint32_t> ds_use;
     uint32_t ds_tick = 1;
     uint64_t ds_skip = 0;                   // take_slot: candidates skipped as read by the current call

@@ -161,6 +161,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             }
             pf_write_state(m, p, il, n);
             pf_sync(m, p);  // the router scores are on the host
+            m->ds_tick++;  // the kernels of the layers before have run: their cached experts may be evicted again
             pf_mark(m, p, 5);
             if (l.kind == LayerKind::kDense) {  // (only before the first MoE layer: no pooled experts yet) the recipe's back half
                 for (int j0 = 0; j0 < n; j0 += S) {
@@ -245,6 +246,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 auto it = m->ec.where.find(key);
                 if (it != m->ec.where.end()) {
                     m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+                    m->ds_use[it->second.first] = m->ds_tick;  // read by this layer's kernels: take_slot skips it (pool, adopt)
                     wslot[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
                     m->ec.hits++;
                     if (p.retain && m->ev_tail > 0) m->ev_freq[(size_t)il * E + e] += use_cur[e];  // (now not cold)

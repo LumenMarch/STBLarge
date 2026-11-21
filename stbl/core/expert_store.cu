@@ -18,7 +18,7 @@ int take_slot(stbl_model *m) {
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
         if (!m->wave_pin.empty() && std::find(m->wave_pin.begin(), m->wave_pin.end(), *it) != m->wave_pin.end()) continue;
-        if (m->dslot && m->ds_use[ec.where.find(*it)->second.first] == m->ds_tick) {  // STBL_DIRECT_SLOT: still read
+        if (m->ds_use[ec.where.find(*it)->second.first] == m->ds_tick) {  // read by the current call's kernels
             m->ds_skip++;
             continue;
         }
@@ -209,6 +209,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
             *ptr = ns->base;
         } else {
             ec.lru.splice(ec.lru.begin(), ec.lru, it->second.second);
+            m->ds_use[it->second.first] = m->ds_tick;  // read by the current call (its callers mark it too)
             *ptr = ec.mem + (uint64_t)it->second.first * ec.slot_bytes;
         }
         auto jt = m->pf_jobs.find(key);
@@ -284,7 +285,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
     expert_pieces(m, layer, e, dst, ps);
     ec.lru.push_front(key);
     ec.where[key] = {(int)((dst - ec.mem) / ec.slot_bytes), ec.lru.begin()};
-    if (m->dslot) m->ds_use[(dst - ec.mem) / ec.slot_bytes] = m->ds_tick;
+    m->ds_use[(dst - ec.mem) / ec.slot_bytes] = m->ds_tick;
     *ptr = dst;
     return 1;
 }

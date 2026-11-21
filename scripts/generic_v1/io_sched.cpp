@@ -81,6 +81,7 @@ int main() {
 
     // expert() on a routed prefetch not yet started (cache slot 0, key layer 2 expert 1)
     m->ec.slots = 4, m->ec.slot_bytes = 64;
+    m->ds_use.assign(4, 0);  // as load sizes it (take_slot and expert() read it on both read paths)
     std::vector<uint8_t> mem(4 * 64);
     m->ec.mem = mem.data();
     m->next_slot = 1;

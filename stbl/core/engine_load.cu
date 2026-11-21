@@ -150,7 +150,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
-    if (m->dslot) m->ds_use.assign(slots, 0);
+    m->ds_use.assign(slots, 0);
     if (m->mg && !m->mg->base) {  // the guard unmaps bands of the host NUMA cache only
         fprintf(stderr, "stbl: STBL_MEMGUARD off: the expert cache is not STBL_DIRECT_SLOT's host NUMA memory\n");
         if (m->mg->log) fclose(m->mg->log);

@@ -489,7 +489,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
         if (it != m->ec.where.end()) {
             m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
-            if (m->dslot) m->ds_use[it->second.first] = m->ds_tick;
+            m->ds_use[it->second.first] = m->ds_tick;
         } else if (auto nt = m->nur_where.find((uint64_t)il << 32 | (uint32_t)e); nt != m->nur_where.end()) m->nur[nt->second].tick = m->nur_tick;
     }
     if (m->ev_long > 0 && !m->ev_long_on && m->pos - m->ev_long_from >= m->ev_long) ev_long_set(m, true);

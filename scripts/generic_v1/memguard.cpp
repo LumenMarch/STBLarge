@@ -291,6 +291,7 @@ static stbl_model *make(int slots, int held) {
     stbl_model *m = new stbl_model();
     m->c.experts = 1 << 20;
     m->ec.slots = slots, m->ec.slot_bytes = 18800640;
+    m->ds_use.assign(slots, 0);  // as load sizes it (take_slot reads it on both read paths)
     m->ec.mem = (uint8_t *)(uintptr_t)(1ull << 40);
     for (int s = 0; s < held; s++) {
         const uint64_t key = (uint64_t)s;
