@@ -1,12 +1,12 @@
 // Derived switches (S9 of the generic-engine migration; design 4.2; core/calib.h): the defaults of the switches that follow
 // from the model's shape and the drive's speed, so that a model of another shape starts from fitting values. The constants
 // are DeepSeek-V4.1-Flash's defaults turned into times: STBL_PREFETCH's 5 experts and STBL_SPEC_CAP's 32 of 18.8 MB at
-// 12.3 GB/s. A switch set in the environment wins (knob_env). Not a compile unit: stbl/model.cu includes it inside the
-// anonymous namespace, before core/engine_load.cu.
+// the reference drive's D (core/calib.h). A switch set in the environment wins (knob_env). Not a compile unit: stbl/model.cu
+// includes it inside the anonymous namespace, before core/engine_load.cu.
 
-constexpr double kRefExpertBytes = 18800640.0, kRefDiskBps = 12.3e9;  // DeepSeek-V4.1-Flash's expert slot, this drive
-constexpr double kPfWindow = 5 * kRefExpertBytes / kRefDiskBps;       // 7.64 ms: a layer's prefetch reads
-constexpr double kSpecWindow = 32 * kRefExpertBytes / kRefDiskBps;    // 48.9 ms: a stall-time guess's prefetch reads
+constexpr double kRefExpertBytes = 18800640.0, kRefDiskBps = kRefDiskGbps * 1e9;  // DeepSeek-V4.1-Flash's expert slot, this drive
+constexpr double kPfWindow = 5 * kRefExpertBytes / kRefDiskBps;       // 8.77 ms: a layer's prefetch reads
+constexpr double kSpecWindow = 32 * kRefExpertBytes / kRefDiskBps;    // 56.1 ms: a stall-time guess's prefetch reads
 
 Knobs derive_knobs(const KnobIn &k) {
     Knobs o;

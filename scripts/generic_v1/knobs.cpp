@@ -1,8 +1,8 @@
 // V1 (generic-engine migration, S9): the derived switches (core/knobs.cu) and the calibration file (core/calib.cu), new tree
-// only. DeepSeek-V4.1-Flash's shape from config.json at 12.3 GB/s must give the engine's defaults before S9 (STBL_SPEC_TOPK 6,
-// STBL_HEAT_SOFT K 12, STBL_PREFETCH_VERIFY 12, STBL_PREFETCH 5, STBL_SPEC_CAP 32, STBL_EVICT_TAIL 1024, STBL_EVICT_LONG tail
-// 4096); a switch set in the environment wins; STBL_DISK_GBPS=12.3 gives STBL_SPEC_WAIT's read estimate the divisor 12.3e6
-// bit for bit; calib.json keeps the other machines' entries when one is written.
+// only. DeepSeek-V4.1-Flash's shape from config.json at the reference D (10.72 GB/s) must give the engine's defaults before
+// S9 (STBL_SPEC_TOPK 6, STBL_HEAT_SOFT K 12, STBL_PREFETCH_VERIFY 12, STBL_PREFETCH 5, STBL_SPEC_CAP 32, STBL_EVICT_TAIL 1024,
+// STBL_EVICT_LONG tail 4096); a switch set in the environment wins; STBL_DISK_GBPS=10.72 gives STBL_SPEC_WAIT's read
+// estimate the divisor 12.3e6 bit for bit; calib.json keeps the other machines' entries when one is written.
 //   knobs META DIR   (META: config.json's records as for draft_cfg; DIR: a scratch directory for calib.json)
 #include "model.cu"
 
@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     const double inter = g.u32("moe_intermediate_size"), dim = g.u32("hidden_size");
     const double E = 3 * (inter * dim / 2 + inter * dim / 32);
     check("expert bytes", E, 18800640);
-    KnobIn k{(int)g.u32("num_hidden_layers"), (int)g.u32("n_routed_experts"), (int)g.u32("num_experts_per_tok"), E, 12.3e9};
+    KnobIn k{(int)g.u32("num_hidden_layers"), (int)g.u32("n_routed_experts"), (int)g.u32("num_experts_per_tok"), E, 10.72e9};
     const Knobs o = derive_knobs(k);
     check("SPEC_TOPK", o.spec_topk, 6);
     check("HEAT_SOFT K", o.heat_soft_k, 12);
@@ -38,9 +38,9 @@ int main(int argc, char **argv) {
     check("SPEC_CAP", o.spec_cap, 32);
     check("EVICT_TAIL", o.evict_tail, 1024);
     check("EVICT_LONG tail", o.evict_long_tail, 4096);
-    for (double d : {11.1e9, 13.5e9}) {  // design 4.2: PREFETCH stays 5 for D in 11.1 .. 13.5 GB/s
+    for (double d : {9.7e9, 11.7e9}) {  // design 4.2: PREFETCH stays 5 for D in 9.7 .. 11.7 GB/s
         k.disk_bps = d;
-        check(d < 12e9 ? "PREFETCH at 11.1 GB/s" : "PREFETCH at 13.5 GB/s", derive_knobs(k).prefetch, 5);
+        check(d < 10e9 ? "PREFETCH at 9.7 GB/s" : "PREFETCH at 11.7 GB/s", derive_knobs(k).prefetch, 5);
         printf("knobs (info) SPEC_CAP at %.1f GB/s: %d\n", d / 1e9, derive_knobs(k).spec_cap);
     }
     // the environment wins (load reads these switches through knob_env)
@@ -50,10 +50,10 @@ int main(int argc, char **argv) {
     check("STBL_PREFETCH empty", knob_env("STBL_PREFETCH", o.prefetch), 5);
     unsetenv("STBL_PREFETCH");
     check("STBL_PREFETCH unset", knob_env("STBL_PREFETCH", o.prefetch), 5);
-    // STBL_DISK_GBPS=12.3: the read estimate's divisor is the literal it replaced
+    // STBL_DISK_GBPS=10.72: the read estimate's divisor is the literal it replaced
     Calib cal;
-    cal.disk_gbps = atof("12.3");
-    check("disk_bpms(12.3) == 12.3e6", cal.disk_bpms() == 12.3e6, 1);
+    cal.disk_gbps = atof("10.72");
+    check("disk_bpms(10.72) == 12.3e6", cal.disk_bpms() == 12.3e6, 1);
     check("reference disk_bpms == 12.3e6", Calib().disk_bpms() == 12.3e6, 1);
     // calib.json: two machines, the first rewritten, the second kept
     const std::string path = std::string(argv[2]) + "/sub/calib.json";

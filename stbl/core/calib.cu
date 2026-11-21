@@ -10,9 +10,9 @@
 //       memory when it is host NUMA memory (STBL_DIRECT_SLOT);
 //   wake  a sleeping thread's wake-up: 200 handovers between two threads, the median (STBL_IO_SPIN's reason).
 // STBL_CALIB=redo measures again and prints the old values beside the new; STBL_CALIB=0 measures nothing and keeps the
-// reference values (this Spark's: 12.3 GB/s, 0.35 ms, 240 GB/s, 145 us). STBL_DISK_GBPS=X forces D whatever the file says
-// (X = 12.3: the read estimate and the derived switches as before S9). Not a compile unit: stbl/model.cu includes it inside
-// the anonymous namespace, after core/knobs.cu.
+// reference values (this Spark's: 10.72 GB/s, 0.35 ms, 240 GB/s, 145 us). STBL_DISK_GBPS=X forces D whatever the file says
+// (X = 10.72, the reference D: the read estimate and the derived switches as before S9). Not a compile unit: stbl/model.cu
+// includes it inside the anonymous namespace, after core/knobs.cu.
 
 std::string state_dir() {
     if (const char *d = getenv("STBL_STATE_DIR"); d && d[0]) return d;
