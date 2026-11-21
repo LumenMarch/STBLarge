@@ -4,51 +4,57 @@
 
 <p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
 
-DeepSeek-V4.1-Flash-1017 at full precision on a single DGX Spark (GB10, 121 GiB unified memory, one NVMe drive): the routed experts are streamed from the SSD, and the output is token-for-token identical to the official model (greedy decoding).
+DeepSeek-V4.1-Flash-1017 at full precision on a single DGX Spark (GB10, 121 GiB unified memory, one NVMe drive): the routed experts are streamed from the SSD, and the output (greedy decoding) agrees with the official implementation to within the official code's own summation-order differences ([Correctness](#correctness)).
 
 ## Measured speed
 
-Commit 5e3a183, turbo mode (`--mode turbo`). Every sample starts cold and runs to its natural length, and **every run matches the official output token for token**. Generation speed is the highest measured at that commit with the default configuration, and excludes prefill.
+Commit 9b57399, turbo mode (`--mode turbo`). Every sample starts cold and runs to its natural length, and **every run is token-for-token identical to the engine's anchor outputs**. Generation speed is the highest of five runs of the default configuration at that commit, and excludes prefill.
 
 | Category | Sample | Input tokens | Generated tokens | Tokens per forward pass | Generation tok/s |
 | --- | --- | --- | --- | --- | --- |
 | Code | `c-hashtable` | 37 | 910 | 6.3 | 30.3 |
-| Code | `py-lru` | 31 | 1024 | 4.6 | 25.6 |
+| Code | `py-lru` | 31 | 1024 | 4.6 | 25.7 |
 | Tool calling (BFCL v4) | `bfcl-simple_python_0` | 365 | 82 | 5.9 | 23.0 |
-| Tool calling (BFCL v4) | `bfcl-parallel_0` | 357 | 114 | 5.7 | 22.2 |
-| Tool calling (BFCL v4) | `bfcl-multiple_0` | 685 | 95 | 5.3 | 20.8 |
-| Multi-turn agent (τ-bench) | `tau-airline-113` | 5267 | 3549 | 3.4 | 20.7 |
+| Tool calling (BFCL v4) | `bfcl-parallel_0` | 357 | 114 | 5.7 | 22.1 |
+| Tool calling (BFCL v4) | `bfcl-multiple_0` | 685 | 95 | 5.6 | 21.3 |
+| Multi-turn agent (τ-bench) | `tau-airline-113` | 5267 | 3549 | 3.4 | 20.6 |
 | Chat | `chat` | 28 | 736 | 2.1 | 20.1 |
-| Long input (LongBench v2) | `lbv2-66fcf2f2` | 22435 | 512 | 2.8 | 19.7 |
+| Long input (LongBench v2) | `lbv2-66fcf2f2` | 22435 | 512 | 2.8 | 19.8 |
 | Long input (LongBench v2) | `lbv2-66f39aa7` | 15834 | 512 | 2.5 | 18.5 |
 | Long output (LongBench-Write) | `lbw-en-98` | 15 | 4594 | 1.9 | 18.0 |
 | Long output (LongBench-Write) | `lbw-zh-95` | 40 | 3272 | 1.6 | 17.7 |
-| Prose | `zh-essay` | 24 | 632 | 1.7 | 17.7 |
+| Prose | `zh-essay` | 24 | 632 | 1.7 | 17.6 |
 | Prose | `en-story` | 29 | 1024 | 1.6 | 17.2 |
-| **Mean of 13 samples** |  |  |  |  | **20.89** |
+| **Mean of 13 samples** |  |  |  |  | **20.92** |
 
+- The five runs' 13-sample means were 20.322 / 20.811 / 20.791 / 20.881 / 20.498 (mean 20.66), all measured more than a day after boot, on the machine's steady plateau.
 - "Tokens per forward pass" is the average number of tokens each forward pass produces: the draft head guesses several tokens, the main model verifies them in one forward pass, and every correct guess is kept. Code and tool calls have regular formats that are easy to guess, at 5 to 6 tokens per pass, so they are the fastest (`c-hashtable` at 30.3 tok/s); prose has free word choice, at about 1.6 tokens per pass, so it is the slowest.
 - Variation: repeated runs of the same configuration usually differ by 1–2% per sample, and by about ±2.5% on long-input samples. A sample of only a few dozen tokens can differ by about 8%, since one more or one fewer accepted draft token adds or removes a whole pass.
 - Long uptime: after the machine has been up for many days the same build can run about 5% slower (seen after 12 days; a reboot restored it). Compare speeds only between runs taken close together, and reboot before measuring if the numbers look low. Long contexts and agent mode (smaller expert cache) are slower by design, not by drift.
-- Prefill: about 195 tok/s at around 20k tokens (`lbv2-66fcf2f2`, 22.4k tokens in 115 s).
+- Prefill: about 196 tok/s at around 20k tokens (`lbv2-66fcf2f2`, 22.4k tokens in 114 s).
 - 1M-token context: prefill averages about 110 tok/s, about 2.5 hours in total (commit d746fda). It slows down as the context grows (about 141 tok/s over the first 512k tokens, about 81 tok/s over the last 232k), because the sparse-attention indexer (the scorer that picks which past blocks to attend to) scans the whole existing context at every position. Generation on a full context reaches 14.6 tok/s (commit 52089ff).
+
+## Correctness
+
+- The 13 benchmark samples are token-for-token identical to the engine's anchor outputs (greedy decoding, full length).
+- The engine was checked layer by layer against a pure-PyTorch reference of the official model (`ref/`). The reference and the official implementation (the official `model.py` with its TileLang kernels) differ by as much as the official code does when only the order of sums changes. Teacher-forced over 128 positions of `en-story`: the anchor token's logit differs by a median of 0.52 (sums reordered: 0.57), and the top token differs at 12 of 128 positions (sums reordered: 13). The two sets of kernels compute the same arithmetic; the small summation-order differences grow through FP8 activation quantization and router flips.
 
 ## Optimizations
 
 None of the optimizations change the output (bit-for-bit or token-for-token identical). Most can be turned off one by one with `STBL_*` environment variables.
 
-- **SSD streaming + expert cache**: io_uring reads at about 12.3 GB/s, and experts land in cache slots in the official layout, unchanged. Eviction goes by decayed usage, with a different eviction policy for long outputs. The cache slots live in host NUMA memory, and io_uring reads experts straight into them with O_DIRECT, which saves one staging copy (`STBL_DIRECT_SLOT=0` to turn off).
+- **SSD streaming + expert cache**: io_uring reads experts at 11–12 GB/s, and experts land in cache slots in the official layout, unchanged. Eviction goes by decayed usage, with a different eviction policy for long outputs. The cache slots live in host NUMA memory, and io_uring reads experts straight into them with O_DIRECT, which saves one staging copy; its net effect on speed is within run-to-run noise (`STBL_DIRECT_SLOT=0` to turn off). Without io_uring (`STBL_URING=0`), a pool of reader threads reads the same pieces with plain O_DIRECT reads.
 - **Prediction and scheduling**: the next layer's router guesses the experts it will need ahead of time and prefetches them; a wrong guess stops its read at once. Demand reads come first, and prefetches yield as needed.
 - **Putting the wait to use**: while waiting on the disk, the engine computes the next layer's routing and the experts already in the cache; a missing expert's gate / up matrices are computed as soon as they land.
 - **Dynamic MTP (draft head)**: the official DSpark draft head guesses several tokens at once, and confidence plus an online cost measurement decide how many to verify; uncertain drafts are skipped. When a draft needs an expert that is not in the cache, the draft does not wait for the disk: that expert counts as zero this time and is read in the background (`STBL_DS_NOWAIT=0` to turn off).
 - **Screened output head**: a low-precision copy (MXFP6, built from the official BF16 head at load time and shared by the main and draft heads) scores every row, an error bound proves the candidate range, and only the candidate rows are computed exactly (`STBL_HEAD_MX6=0` to go back to the FP8 copy).
-- **GPU kernels**: small-kernel fusion, segmented CUDA Graphs and programmatic dependent launch; the expert kernels and GEMVs run close to memory bandwidth. The mHC coefficients of the next sublayer (dot products + Sinkhorn) ride in the grid of a later large GEMV, off the critical path (`STBL_HC_RIDE=0` to turn off).
+- **GPU kernels**: small-kernel fusion, segmented CUDA Graphs and programmatic dependent launch; the expert kernels and GEMVs run close to memory bandwidth. The mHC coefficients of the next sublayer (dot products + Sinkhorn) ride in the grid of a later large GEMV, off the critical path (`STBL_HC_RIDE=0` to turn off; `STBL_KOLD`, the older kernels, turns it off by itself).
 - **Long input and long context**: layer-wise prefill (5–6× faster on long inputs); prefill and decoding read the Engram table with O_DIRECT, so it takes no page cache and the engine's own pages are not pushed into swap (`STBL_ENG_DIRECT=0` to turn off, `=1` for prefill only). The indexer scores in batches and only scores candidate blocks.
 - **Resident server**: session state is swapped between GPU memory and host memory, and a resumed session is bit-for-bit identical to one that never switched.
 
 ## Usage
 
-Requires a DGX Spark (CUDA 13, `sm_121`), Python 3.12, and about 500 GB of NVMe space for the official weights (476 GB).
+Requires a DGX Spark (CUDA 13, `sm_121`), Python 3.12, and about 520 GB of NVMe space for the official weights (475 GiB, 510 GB).
 
 ```bash
 git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
@@ -60,7 +66,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "Introduce yourself in one 
 - The model argument can be a Hugging Face repo name (downloaded automatically on first use) or a local directory; the official safetensors are read directly, with no format conversion.
 - `pip install -e .` installs only what running needs (tokenizers, numpy, huggingface_hub; no PyTorch). The engine reads `config.json` itself and the Engram hash layout from `stbl/meta/`, made in advance from the official tokenizer (for another checkpoint: `python stbl/ckpt_meta.py DIR --write`). Tests, benchmarks and the official reference implementation need the dev extra: `pip install -e ".[dev]"` (PyTorch and others).
 - Two modes with the same output: `--mode turbo` (STBLarge has the whole machine, fastest); `--mode agent` (leaves 15 GiB of memory for other services, the default for `serve`). The expert cache sizes itself from free memory.
-- The first load on a machine measures the SSD's read speed, the read latency and the GPU's read bandwidth once (well under a second) and keeps them in `calib.json` in the state directory (`~/.cache/stblarge`, or `--state-dir`); later loads read the file. Read-ahead depths follow from these numbers and the model's shape (`STBL_CALIB=redo` measures again, `STBL_DISK_GBPS` fixes the drive speed).
+- The first load on a machine measures the SSD's read speed, the read latency and the GPU's read bandwidth once (about 0.8 s) and keeps them in `calib.json` in the state directory (`~/.cache/stblarge`, or `--state-dir`); later loads read the file. The drive speed is measured with 2 MiB O_DIRECT reads at random places in the experts, at the io_uring depth, 5 to 10 passes of 1 GiB; if something else was using the drive meanwhile, or the passes disagree, the value is used for that load only and measured again at the next. Read-ahead depths follow from these numbers and the model's shape (`STBL_CALIB=redo` measures again; `STBL_DISK_GBPS` fixes the drive speed, in GB/s as this self-test measures it: 10.72 on the reference Spark).
 
 ## Server
 
