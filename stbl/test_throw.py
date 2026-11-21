@@ -2,7 +2,8 @@
 alone on the machine).
 
 usage: test_throw.py ANCHOR.ids.json [--tokens N] [--throw-at K ...]
-ANCHOR is a bench_suite result (NAME.ids.json: fed_ids, gen_ids of the first turn). The prompt is prefilled, then N tokens are
+ANCHOR is a bench_suite result (NAME.ids.json: fed_ids, gen_ids of the first turn). The prompt is prefilled (a short prompt by
+forwards in chunks, so a small K fails inside the prefill: it is retried from the position reached), then N tokens are
 decoded one at a time (stbl_step). With STBL_TEST_THROW=K the K-th forward throws right after the recipe's begin (its Engram
 history appended, the background row read started: STBL_ENGRAM_URING=0 here, so that read is a thread that may still run);
 the step is retried with the same token. The tokens must equal the anchor's first N, and every injected failure must have
@@ -33,10 +34,18 @@ def child(a):
     m = lib.stbl_open(CKPT.encode(), len(fed) + a.tokens + 64, 0, err, 512)
     if not m:
         sys.exit(f"stbl: {err.value.decode()}")
-    t = lib.stbl_prefill(m, (ctypes.c_int * len(fed))(*fed), len(fed), None)
-    if t < 0:
-        sys.exit(f"prefill: {lib.stbl_error(m).decode()}")
-    got, thrown = [t], []
+    thrown = []
+    while True:  # a short prompt is prefilled by forwards in chunks: an injected failure there is retried from the position reached
+        pos = lib.stbl_pos(m)
+        rest = fed[pos:]
+        t = lib.stbl_prefill(m, (ctypes.c_int * len(rest))(*rest), len(rest), None)
+        if t >= 0:
+            break
+        e = lib.stbl_error(m).decode()
+        if "STBL_TEST_THROW" not in e or lib.stbl_pos(m) >= len(fed):
+            sys.exit(f"prefill at position {pos}: {e} (position now {lib.stbl_pos(m)})")
+        thrown.append(lib.stbl_pos(m))
+    got = [t]
     while len(got) < len(want):
         pos = lib.stbl_pos(m)
         r = lib.stbl_step(m, got[-1], None)
