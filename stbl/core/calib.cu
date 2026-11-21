@@ -2,8 +2,9 @@
 // GPU) and kept in <state dir>/calib.json (STBL_STATE_DIR, default ~/.cache/stblarge; serve.py sets it to its --state-dir):
 // a later load reads the file and measures nothing, so the switches derived from it (core/knobs.cu) do not move from load
 // to load with the measuring noise.
-//   D   the drive's speed for expert pieces: 64 random 2 MiB reads of expert segments, O_DIRECT, io_uring depth 16, median of
-//       three passes (STBL_SPEC_WAIT's read estimate; STBL_PREFETCH / STBL_SPEC_CAP's defaults);
+//   D   the drive's speed for expert pieces, as the engine reads them (2 MiB pieces of expert segments, O_DIRECT, io_uring at
+//       STBL_URING_DEPTH): the mean of the two best of 5..10 passes of 1 GiB (STBL_SPEC_WAIT's read estimate; STBL_PREFETCH /
+//       STBL_SPEC_CAP's defaults); provisional, measured again at the next load, when the drive was busy or the passes unsteady;
 //   t0  a read's start-up latency: 64 random 4 KiB reads one at a time, the median;
 //   B   the GPU's read bandwidth: the BF16 GEMV over the output head, 5 times (device memory), and over the expert cache's
 //       memory when it is host NUMA memory (STBL_DIRECT_SLOT);
@@ -60,14 +61,16 @@ bool calib_parse(const std::string &line, std::string &key, Calib &c) {
         v = strtod(line.c_str() + at + strlen(name) + 3, nullptr);
         return true;
     };
+    double prov = 0;
+    if (num("provisional", prov)) c.provisional = prov != 0;  // (absent in files written before it: a settled value)
     return num("disk_gbps", c.disk_gbps) && num("t0_ms", c.t0_ms) && num("b_dev_gbps", c.b_dev_gbps) &&
            num("b_host_gbps", c.b_host_gbps) && num("wake_us", c.wake_us);
 }
 
 std::string calib_line(const std::string &key, const Calib &c) {
     char v[256];
-    snprintf(v, sizeof v, "{\"disk_gbps\": %.3f, \"t0_ms\": %.4f, \"b_dev_gbps\": %.1f, \"b_host_gbps\": %.1f, \"wake_us\": %.1f}",
-             c.disk_gbps, c.t0_ms, c.b_dev_gbps, c.b_host_gbps, c.wake_us);
+    snprintf(v, sizeof v, "{\"disk_gbps\": %.3f, \"t0_ms\": %.4f, \"b_dev_gbps\": %.1f, \"b_host_gbps\": %.1f, \"wake_us\": %.1f, "
+             "\"provisional\": %d}", c.disk_gbps, c.t0_ms, c.b_dev_gbps, c.b_host_gbps, c.wake_us, c.provisional ? 1 : 0);
     return "\"" + key + "\": " + v;
 }
 
@@ -78,6 +81,7 @@ bool calib_read(const std::string &path, const std::string &key, Calib &c) {
         Calib v;
         if (calib_parse(line, k, v) && k == key) {
             c.disk_gbps = v.disk_gbps, c.t0_ms = v.t0_ms, c.b_dev_gbps = v.b_dev_gbps, c.b_host_gbps = v.b_host_gbps, c.wake_us = v.wake_us;
+            c.provisional = v.provisional;
             return true;
         }
     }
@@ -108,9 +112,33 @@ bool calib_write(const std::string &path, const std::string &key, const Calib &c
     return ok;
 }
 
-// D and t0 (core/calib.h) from random reads of the main layers' expert segments through the O_DIRECT descriptors.
+// The block device's sectors read and written so far (/proc/diskstats, the line of dev's major:minor); false when not found.
+bool disk_sectors(dev_t dev, uint64_t &rd, uint64_t &wr) {
+    const unsigned ma = (unsigned)(dev >> 8) & 0xfff, mi = (unsigned)((dev & 0xff) | ((dev >> 12) & 0xfff00));
+    std::ifstream in("/proc/diskstats");
+    for (std::string line; std::getline(in, line);) {
+        unsigned a, b;
+        char name[64];
+        unsigned long long f[11];
+        if (sscanf(line.c_str(), "%u %u %63s %llu %llu %llu %llu %llu %llu %llu %llu", &a, &b, name, &f[0], &f[1], &f[2], &f[3],
+                   &f[4], &f[5], &f[6], &f[7]) == 11 && a == ma && b == mi) {
+            rd = f[2], wr = f[6];
+            return true;
+        }
+    }
+    return false;
+}
+
+// D and t0 (core/calib.h) from random reads of the main layers' expert segments through the O_DIRECT descriptors, the way the
+// engine reads experts (2 MiB pieces, io_uring depth STBL_URING_DEPTH, default 16, O_DIRECT). D is a capability: anything
+// else on the drive only lowers it, so D is the mean of the two best of 5 passes of 1 GiB each after one pass not counted,
+// with up to 5 more passes while the passes differ by more than 10%. The drive's own counters (/proc/diskstats) tell
+// whether something else read or wrote it meanwhile: then, or when the passes stay unsteady, the value is provisional
+// (cal.provisional: used for this load, measured again at the next).
 void calib_disk(stbl_model *m, Calib &cal) {
-    constexpr int kDepth = 16, kReads = 64;
+    const char *ud = getenv("STBL_URING_DEPTH");
+    const int kDepth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
+    constexpr int kReads = 512;  // 1 GiB a pass, about 0.1 s
     constexpr uint64_t kPieceBytes = 2ull << 20, kSmall = 4096;
     std::mt19937_64 rng(0x5eed);
     std::vector<std::pair<int, uint64_t>> where;  // (shard, aligned offset) of random pieces
@@ -160,13 +188,30 @@ void calib_disk(stbl_model *m, Calib &cal) {
         if (bad) throw std::runtime_error("calib: an expert read failed");
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
+    struct stat sst;
+    const bool have_dev = !m->f.paths.empty() && stat(m->f.paths[0].c_str(), &sst) == 0;
+    uint64_t rd0 = 0, wr0 = 0, rd1 = 0, wr1 = 0;
+    pass();  // not counted: the path warmed up
+    const bool counted = have_dev && disk_sectors(sst.st_dev, rd0, wr0);
     std::vector<double> gbps;
-    for (int r = 0; r < 3; r++) gbps.push_back(kReads * (double)kPieceBytes / pass() / 1e9);
+    for (int r = 0; r < 10 && (r < 5 || *std::max_element(gbps.begin(), gbps.end()) > 1.1 * *std::min_element(gbps.begin(), gbps.end())); r++)
+        gbps.push_back(kReads * (double)kPieceBytes / pass() / 1e9);
     close(u.fd);
-    std::sort(gbps.begin(), gbps.end());
-    cal.disk_gbps = gbps[1];
+    const double ours = (double)gbps.size() * kReads * kPieceBytes;
+    double other_rd = 0, other_wr = 0;  // bytes the drive moved besides these reads
+    if (counted && disk_sectors(sst.st_dev, rd1, wr1)) other_rd = std::max(0.0, (rd1 - rd0) * 512.0 - ours), other_wr = (wr1 - wr0) * 512.0;
+    std::vector<double> sorted = gbps;
+    std::sort(sorted.begin(), sorted.end());
+    cal.disk_gbps = (sorted[sorted.size() - 1] + sorted[sorted.size() - 2]) / 2;
+    const bool unsteady = sorted.back() > 1.1 * sorted.front(), busy = other_rd > 0.1 * ours || other_wr > 64.0 * (1 << 20);
+    cal.provisional = unsteady || busy;
+    std::string all;
+    for (double g : gbps) all += (all.empty() ? "" : " ") + std::to_string(g).substr(0, 5);
+    fprintf(stderr, "stbl: calib: D passes %s GB/s (depth %d, 1 GiB each), D %.2f%s%s%s\n", all.c_str(), kDepth, cal.disk_gbps,
+            counted ? "" : "; /proc/diskstats not readable", busy ? "; the drive was busy (other reads / writes): provisional" : "",
+            unsteady && !busy ? "; passes unsteady: provisional" : "");
     std::vector<double> ms;
-    for (int i = 0; i < kReads; i++) {
+    for (int i = 0; i < 64; i++) {
         const auto [sh, off] = pick(kSmall);
         const auto t0 = std::chrono::steady_clock::now();
         if (pread(m->rfd[sh], buf, kSmall, (off_t)off) != (ssize_t)kSmall) throw std::runtime_error("calib: a small read failed");
@@ -241,7 +286,7 @@ void calibrate(stbl_model *m) {
     const std::string path = state_dir() + "/calib.json", key = off ? "" : calib_key(m);
     Calib old;
     const bool had = !off && calib_read(path, key, old);
-    if (had && !redo) {
+    if (had && !redo && !old.provisional) {
         cal = old, cal.from = "calib.json";
     } else if (!off) {
         const auto t0 = std::chrono::steady_clock::now();

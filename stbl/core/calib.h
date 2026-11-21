@@ -9,6 +9,7 @@ struct Calib {
     double disk_gbps = 12.3, t0_ms = 0.35, b_dev_gbps = 240, b_host_gbps = 0, wake_us = 145;  // the reference: this Spark
     std::string from = "reference";  // "calib.json", "measured", "reference" (STBL_CALIB=0 or nothing to measure with)
     bool forced = false;             // STBL_DISK_GBPS set: disk_gbps is that
+    bool provisional = false;        // measured while the drive was busy or unsteady: kept for this load, measured again at the next
     double disk_bpms() const { return disk_gbps * 1e9 / 1e3; }  // bytes per millisecond (12.3 GB/s: 12.3e6 exactly)
 };
 
