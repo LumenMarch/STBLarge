@@ -262,7 +262,20 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) ds_of(m)->attn_batch = atoi(ab) != 0;
         if (const char *fs = getenv("STBL_FUSE_SKIP"); fs && fs[0]) ds_of(m)->fuse_skip = atoi(fs);
         if (const char *hf = getenv("STBL_HC_FUSE"); hf && hf[0]) ds_of(m)->hc_fuse = atoi(hf) != 0;
-        if (const char *hr = getenv("STBL_HC_RIDE"); hr && hr[0]) ds_of(m)->hc_ride = atoi(hr) & 255;
+        // STBL_KOLD (the earlier kernels, ops/common.cuh): the hc blocks ride only on the current ones, so STBL_KOLD implies
+        // STBL_HC_RIDE=0 unless STBL_HC_RIDE is set, and both set non-zero is a contradiction
+        if (const char *ko = getenv("STBL_KOLD"), *hr = getenv("STBL_HC_RIDE"); true) {
+            const int kold = ko && ko[0] ? atoi(ko) : 0;
+            if (hr && hr[0]) {
+                ds_of(m)->hc_ride = atoi(hr) & 255;
+                if (kold && ds_of(m)->hc_ride)
+                    throw std::runtime_error(std::string("STBL_HC_RIDE=") + hr + " with STBL_KOLD=" + ko + ": the hc blocks ride only on "
+                                             "the current kernels, which STBL_KOLD replaces; set STBL_HC_RIDE=0 or leave STBL_KOLD unset");
+            } else if (kold) {
+                ds_of(m)->hc_ride = 0;
+                fprintf(stderr, "stbl: STBL_KOLD=%d: STBL_HC_RIDE off (the hc blocks ride only on the current kernels)\n", kold);
+            }
+        }
         ds_of(m)->xq2 = dalloc(NP * ds_of(c)->q_rank);
         ds_of(m)->pre_mix0 = ds_of(m)->pre_mix, ds_of(m)->h0 = m->h;
         break;
