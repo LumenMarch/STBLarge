@@ -146,7 +146,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
     mg_open(m, head_gib);  // STBL_MEMGUARD: dslot_alloc maps the cache in bands
-    if (const char *ds = getenv("STBL_DIRECT_SLOT"); !ds || !ds[0] || atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
+    if (const char *ds = getenv("STBL_DIRECT_SLOT"); ds && ds[0] && atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));

@@ -287,7 +287,7 @@ struct stbl_model {
     int nur_n = 0, nur_promote = 1, nur_keep = 0;
     bool nur_pf = true, nur_idle = true;
     int expert_early = 2;  // STBL_EXPERT_EARLY
-    // STBL_DIRECT_SLOT (default on; STBL_DIRECT_SLOT=0 turns it off): the expert cache is host NUMA memory (cuMemCreate, mapped for the GPU and the CPU)
+    // STBL_DIRECT_SLOT (default off; STBL_DIRECT_SLOT=1 turns it on): the expert cache is host NUMA memory (cuMemCreate, mapped for the GPU and the CPU)
     // and the drive reads experts straight into their slots (O_DIRECT; per range the dio_align-aligned middle in place, the
     // unaligned head and tail blocks through the stage, copied by the CPU); a piece has landed at its last completion. The
     // prefill buffers get device memory of their own (pf_dev) instead of borrowed slots. Checked at load (O_DIRECT memory
