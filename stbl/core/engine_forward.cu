@@ -15,6 +15,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     if (m->drafter) m->drafter->flush(m);  // the previous forward's kept positions, before the drafter's inputs are overwritten
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
+    // a forward that threw left the recipe's host history (Engram) ahead of m->pos: cut it back before this one appends
+    if (m->state.hist && m->state.hist->size() > (size_t)m->pos) m->state.hist->resize(m->pos);
     r.begin(m, tokens, n);
     const size_t H = (size_t)c.hc * c.dim;
     m->graph_now = m->graphs && !m->timing && !m->dump_attn;
