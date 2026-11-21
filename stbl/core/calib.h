@@ -5,11 +5,18 @@
 
 // The machine's numbers (core/calib.cu): the drive's read speed for expert pieces D, a read's start-up latency t0, the GPU's
 // read bandwidth B (device memory; host NUMA memory, 0: not measured), a sleeping thread's wake-up latency.
+// The reference drive's D as core/calib.cu measures it (this Spark's, 12.3 GB/s by fio): the derived switches (core/knobs.cu)
+// and STBL_SPEC_WAIT's read estimate were tuned on it.
+constexpr double kRefDiskGbps = 10.72;
+
 struct Calib {
-    double disk_gbps = 12.3, t0_ms = 0.35, b_dev_gbps = 240, b_host_gbps = 0, wake_us = 145;  // the reference: this Spark
+    double disk_gbps = kRefDiskGbps, t0_ms = 0.35, b_dev_gbps = 240, b_host_gbps = 0, wake_us = 145;  // the reference: this Spark
     std::string from = "reference";  // "calib.json", "measured", "reference" (STBL_CALIB=0 or nothing to measure with)
     bool forced = false;             // STBL_DISK_GBPS set: disk_gbps is that
-    double disk_bpms() const { return disk_gbps * 1e9 / 1e3; }  // bytes per millisecond (12.3 GB/s: 12.3e6 exactly)
+    bool provisional = false;        // measured while the drive was busy or unsteady: kept for this load, measured again at the next
+    // STBL_SPEC_WAIT's read estimate in bytes per millisecond: D on the 12.3e6 it was tuned with at the reference drive
+    // (the reference: 12.3e6 exactly)
+    double disk_bpms() const { return disk_gbps / kRefDiskGbps * 12.3e6; }
 };
 
 // The shape the switches are derived from: the MoE layers, experts and top k per layer, an expert's bytes (its cache slot),
@@ -19,14 +26,14 @@ struct KnobIn {
     double expert_bytes = 0, disk_bps = 0;
 };
 
-// The derived defaults (design 4.2); DeepSeek-V4.1-Flash at 12.3 GB/s gives the values the engine had (6, 12, 12, 5, 32, 1024,
-// 4096; scripts/generic_v1/knobs.cpp checks).
+// The derived defaults (design 4.2); DeepSeek-V4.1-Flash at the reference D gives the values the engine had (6, 12, 12, 5,
+// 32, 1024, 4096; scripts/generic_v1/knobs.cpp checks).
 struct Knobs {
     int spec_topk = 0;        // STBL_SPEC_TOPK = topk
     int heat_soft_k = 0;      // STBL_HEAT_SOFT's K = 2 topk
     int pf_verify = 0;        // STBL_PREFETCH_VERIFY = 2 topk
-    int prefetch = 0;         // STBL_PREFETCH = round(7.64 ms x D / E)
-    int spec_cap = 0;         // STBL_SPEC_CAP = round(48.9 ms x D / E)
+    int prefetch = 0;         // STBL_PREFETCH = round(8.77 ms x D / E)
+    int spec_cap = 0;         // STBL_SPEC_CAP = round(56.1 ms x D / E)
     int evict_tail = 0;       // STBL_EVICT_TAIL = L E / 15, to a multiple of 128
     int evict_long_tail = 0;  // STBL_EVICT_LONG's tail = 4 STBL_EVICT_TAIL
 };
