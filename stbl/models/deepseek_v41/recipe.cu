@@ -41,6 +41,13 @@ class DsRecipe final : public Recipe {
     void pf_layer_end(stbl_model *m, PfState &p, int il) override;
     void pf_final(stbl_model *m, PfState &p, int j) override;
     void pf_end(stbl_model *m, PfState &p, bool ok) override;
+    void quiesce(stbl_model *m) override {  // a thrown forward's Engram read (std::async) still running: wait, its error dropped
+        if (!ds_of(m)->eng_read.valid()) return;
+        try {
+            ds_of(m)->eng_read.get();
+        } catch (...) {
+        }
+    }
     void close(stbl_model *m) override {
         if (m->rs && ds_of(m)->eng_ring.ur) ::close(ds_of(m)->eng_ring.ur->fd);  // STBL_ENGRAM_URING's ring
     }

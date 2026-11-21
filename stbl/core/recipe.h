@@ -141,6 +141,9 @@ class Recipe {
     virtual void pf_layer_end(stbl_model *m, PfState &p, int il) {}
     virtual void pf_final(stbl_model *m, PfState &p, int j) = 0;
     virtual void pf_end(stbl_model *m, PfState &p, bool ok) {}
+    // Before a forward or a prefill pass touches the host history: wait for the recipe's background work of a forward that
+    // threw (DeepSeek: the Engram row read of STBL_ENGRAM_URING=0), so that it does not race the history being cut back.
+    virtual void quiesce(stbl_model *m) {}
     // The draft head (STBL_DSPARK at open; core/drafter.h), made once the main layers are loaded, before the expert cache is
     // sized (its resident weights count): nullptr when the model has none. slot: the bytes of a cache slot.
     virtual std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) { return nullptr; }

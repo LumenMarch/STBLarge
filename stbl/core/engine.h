@@ -271,6 +271,7 @@ struct stbl_model {
     std::chrono::steady_clock::time_point tr0 = std::chrono::steady_clock::now();
     // STBL_TIMING
     int timing = 0;
+    int test_throw = 0;  // STBL_TEST_THROW=K (stbl/test_throw.py): the K-th forward throws right after Recipe::begin
     std::vector<cudaEvent_t> tev;  // STBL_TIMING=2: this forward's section events and their sections
     std::vector<int> tev_cat;
     size_t tev_n = 0;

@@ -16,8 +16,10 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     m->batch_pos0 = m->pos, m->batch_n = n;
     m->undo.clear(), m->undo_used = 0;
     // a forward that threw left the recipe's host history (Engram) ahead of m->pos: cut it back before this one appends
+    r.quiesce(m);
     if (m->state.hist && m->state.hist->size() > (size_t)m->pos) m->state.hist->resize(m->pos);
     r.begin(m, tokens, n);
+    if (m->test_throw > 0 && --m->test_throw == 0) throw std::runtime_error("STBL_TEST_THROW: injected failure after the recipe's begin");
     const size_t H = (size_t)c.hc * c.dim;
     m->graph_now = m->graphs && !m->timing && !m->dump_attn;
     m->fuse_xq = (m->fuse & 2) && c.dim % 256 == 0;

@@ -8,6 +8,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     p.t_last = std::chrono::steady_clock::now();
     CK(cudaMemcpyAsync(p.tok_dev, tokens, n * sizeof(int), cudaMemcpyHostToDevice, m->st));
     // a forward that threw left the recipe's host history (Engram) ahead of m->pos: cut it back before this pass appends
+    m->recipe->quiesce(m);
     if (m->state.hist && m->state.hist->size() > (size_t)P0) m->state.hist->resize(P0);
     try {  // the stream's initial value, the recipe's row reads started
         m->recipe->pf_begin(m, p, tokens, n);

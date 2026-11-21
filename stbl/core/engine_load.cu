@@ -345,6 +345,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CK(cudaDeviceSynchronize());  // the uploads and memsets above ran on the legacy stream, which m->st does not wait for
     const char *timing = getenv("STBL_TIMING");
     m->timing = timing && timing[0] ? atoi(timing) : 0;
+    if (const char *tt = getenv("STBL_TEST_THROW"); tt && tt[0]) m->test_throw = atoi(tt);
     m->tlast = std::chrono::steady_clock::now();
     const char *dump = getenv("STBL_DUMP");
     if (dump && dump[0] && !(m->dump = fopen(dump, "wb"))) throw std::runtime_error("cannot open STBL_DUMP");
