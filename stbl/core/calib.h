@@ -5,8 +5,9 @@
 
 // The machine's numbers (core/calib.cu): the drive's read speed for expert pieces D, a read's start-up latency t0, the GPU's
 // read bandwidth B (device memory; host NUMA memory, 0: not measured), a sleeping thread's wake-up latency.
-// The reference drive's D as core/calib.cu measures it (this Spark's, 12.3 GB/s by fio): the derived switches (core/knobs.cu)
-// and STBL_SPEC_WAIT's read estimate were tuned on it.
+// The reference Spark's D by this self-test (isolated 2 MiB random reads); its sequential runs read about 11.6 GB/s and the
+// engine's expert reads with their scales about 11.3. The derived switches (core/knobs.cu) and STBL_SPEC_WAIT's read
+// estimate were tuned on it.
 constexpr double kRefDiskGbps = 10.72;
 
 struct Calib {
