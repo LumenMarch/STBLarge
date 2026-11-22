@@ -474,6 +474,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 it = m->pf_jobs.erase(it);
             } else if (m->pf_demote && !jb.nur && jb.layer == il && !routed(jb.e) && (state == 1 || state == 2)) {
                 m->ec.lru.splice(m->ec.lru.end(), m->ec.lru, m->ec.where.find(it->first)->second.second);
+                m->pf_demoted++;
                 ++it;
             } else if (jb.layer < il && jb.state.load() == 2) {
                 it = m->pf_jobs.erase(it);
@@ -859,7 +860,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     } else if (early) {  // the demand pieces go first, the next layer's prefetches queue behind them
         UrWait w;
         uring_submit(m, ps, w, xe ? &per : nullptr, xe ? &per3 : nullptr);
+        const uint64_t i0 = m->pf[0];
         prefetch_next();
+        m->pf_early_n += m->pf[0] - i0;  // stbl_pf_disposition
         wait_reads(w);
     } else if (m->nur_n) {
         UrWait w;

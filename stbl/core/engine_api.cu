@@ -197,6 +197,13 @@ void stbl_blocking(const stbl_model *m, uint64_t *out) {
     for (int i = 0; i < 3; i++) out[i] = m->blk[i];
 }
 
+int stbl_pf_disposition(const stbl_model *m, uint64_t *out, int n) {
+    const uint64_t v[8] = {m->pf_abandoned, m->pf_promo_dem, m->pf_promo_bg, m->pf_demoted, m->pf_early_n,
+                           m->ur ? m->ur->held_wd.load() : 0, m->ur ? m->ur->held_max.load() : 0, m->pf_refined};
+    for (int i = 0; i < n && i < 8; i++) out[i] = v[i];
+    return 8;
+}
+
 int stbl_guess_stats(const stbl_model *m, uint64_t *out, int n) {
     std::vector<uint64_t> v((const uint64_t *)m->gs, (const uint64_t *)m->gs + 192);
     v.insert(v.end(), (const uint64_t *)m->gs_lead, (const uint64_t *)m->gs_lead + 8);
@@ -336,9 +343,12 @@ void stbl_close(stbl_model *m) {
                     (unsigned long long)m->pa_fly[k], pa_value(m, k), m->pa_off[k] ? " (off)" : "");
         }
     }
-    if (m && (m->pf_abandon || m->pf_refine))
-        fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted from background %llu\n",
-                (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promoted);
+    if (m)
+        fprintf(stderr, "stbl: prefetch abandoned %llu, dropped by the next guess %llu, promoted to demand %llu, promoted from background %llu, "
+                "demoted %llu, issued early %llu; reader checks stopped at a prefetch cap: beside demand %llu, in flight %llu\n",
+                (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promo_dem,
+                (unsigned long long)m->pf_promo_bg, (unsigned long long)m->pf_demoted, (unsigned long long)m->pf_early_n,
+                (unsigned long long)(m->ur ? m->ur->held_wd.load() : 0), (unsigned long long)(m->ur ? m->ur->held_max.load() : 0));
     if (m) nursery_stats(m);  // STBL_NURSERY (experimental)
     if (m && m->pf_defer)
         fprintf(stderr, "stbl: prefetch staging: staged pieces %llu, dropped unused %llu, copied while the GPU waited %llu\n",

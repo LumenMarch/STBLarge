@@ -305,6 +305,7 @@ bool uring_next(stbl_model *m, UrReq &rq) {
             if (!u.noprio) return pop_demand();
             dseq = u.demand.front().seq;
         } else if (u.demand_busy > 0 && u.pf_busy >= u.with_demand) {
+            u.held_wd.fetch_add(1, std::memory_order_relaxed);  // (stbl_pf_disposition: a check stopped at the cap)
             return false;
         }
     }
@@ -325,13 +326,20 @@ bool uring_next(stbl_model *m, UrReq &rq) {
     };
     if (dseq) {  // STBL_PF_NOPRIO (only the reader thread takes from either queue, so the demand front stays)
         while (!m->pf_queue.empty() && m->pf_queue.front().first->state.load() > 1) m->pf_queue.pop_front();  // not to read
-        if (!m->pf_queue.empty() && m->pf_queue.front().first->seq < dseq)
-            return !(u.demand_busy > 0 && u.pf_busy >= u.with_demand) && u.pf_busy < u.pf_max && take(m->pf_queue, false);
+        if (!m->pf_queue.empty() && m->pf_queue.front().first->seq < dseq) {
+            const bool wd = u.demand_busy > 0 && u.pf_busy >= u.with_demand, mx = u.pf_busy >= u.pf_max;
+            if (wd || mx) (wd ? u.held_wd : u.held_max).fetch_add(1, std::memory_order_relaxed);  // (stbl_pf_disposition)
+            return !wd && !mx && take(m->pf_queue, false);
+        }
         lk.unlock();
         std::lock_guard<std::mutex> dl(u.mu);
         return pop_demand();
     }
-    if (u.pf_busy < u.pf_max && take(m->pf_queue, false)) return true;
+    if (u.pf_busy < u.pf_max) {
+        if (take(m->pf_queue, false)) return true;
+    } else {
+        u.held_max.fetch_add(1, std::memory_order_relaxed);  // (stbl_pf_disposition: a check stopped at the cap)
+    }
     return idle && m->pf_queue.empty() && u.bg_busy < u.bg_max && take(m->pf_bg, true);
 }
 
@@ -622,6 +630,7 @@ void pf_promote(stbl_model *m, const std::shared_ptr<PfJob> &jb, bool front) {
     }
     jb->bg = false;
     m->pf_promoted++;
+    m->pf_promo_bg++;
     m->pf_queue.insert(front ? m->pf_queue.begin() : m->pf_queue.end(), mv.begin(), mv.end());
 }
 
@@ -643,6 +652,7 @@ void pf_demand(stbl_model *m, const std::shared_ptr<PfJob> &jb) {
     }
     if (mv.empty()) return;
     m->pf_promoted++;
+    m->pf_promo_dem++;
     {
         std::lock_guard<std::mutex> lk(m->ur->mu);
         m->ur->demand.insert(m->ur->demand.end(), mv.begin(), mv.end());

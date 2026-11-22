@@ -269,6 +269,9 @@ def run(out_path, name, bench, lib_path, tokens=0):
             f.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         lib.stbl_blocking.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     has_gs = hasattr(lib, "stbl_guess_stats")  # 猜测计数与输出头筛选分布（stbl.h）
+    has_pd = hasattr(lib, "stbl_pf_disposition")  # 预读处置与并发上限挡住的次数（stbl.h）
+    if has_pd:
+        lib.stbl_pf_disposition.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
     if has_gs:
         lib.stbl_guess_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
         lib.stbl_head_screen_stats.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p]
@@ -292,6 +295,10 @@ def run(out_path, name, bench, lib_path, tokens=0):
             gs = (ctypes.c_uint64 * 209)()
             lib.stbl_guess_stats(m, gs, 209)
             c["gs"] = list(gs)
+        if has_pd:
+            pd = (ctypes.c_uint64 * 8)()
+            lib.stbl_pf_disposition(m, pd, 8)
+            c["pd"] = list(pd)
         return c
 
     def hs_fields(h, h0):  # 输出头筛选：候选数分布（h0 之后的位置）、退回完整输出头的比例
@@ -303,6 +310,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
         return {k: [y - x for x, y in zip(a[k], b[k])] for k in a}
 
     IO = ["demand", "prefetch", "background", "draft", "rows", "prefill", "pf_used", "pf_wasted"]
+    PD = ["abandoned", "promoted_demand", "promoted_background", "demoted", "issued_early", "cap_checks_beside_demand", "cap_checks_inflight",
+          "dropped_next_guess"]
 
     def counter_fields(d, steps, passes, pre=None):  # 解码期的差值 -> json 字段（pre：预填段的差值；None 时给每层等读盘）
         pf = d["pf"]
@@ -321,6 +330,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
                                           for i in range(0, len(rw), 4)]
         if "gs" in d:
             st["guess"] = guess_fields(d["gs"])
+        if "pd" in d:  # 预读处置（次数）：放弃、提升为需求读、从后台类提升、降级、早发的预读、读盘线程找活时停在预读并发上限的检查次数（需求在读时 / 在途上限；不看有没有预读在排队，不是被挡住的预读数）、被下一次猜测撤掉
+            st["pf_disposition"] = dict(zip(PD, d["pd"]))
         return st
 
     SRC = ["router", "stall", "both", "ahead2"]

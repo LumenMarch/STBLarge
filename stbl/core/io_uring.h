@@ -110,4 +110,7 @@ struct Uring {
     std::thread th;
     bool noprio = false;              // STBL_PF_NOPRIO
     std::atomic<uint64_t> qseq{0};    // demand pieces and prefetch jobs numbered as queued (seq)
+    // stbl_pf_disposition: uring_next's checks stopped at a prefetch cap (whether or not a prefetch piece was queued: no
+    // lock is taken to look): demand pieces busy with STBL_PF_WITH_DEMAND prefetch pieces, STBL_URING_PF prefetch pieces busy
+    std::atomic<uint64_t> held_wd{0}, held_max{0};
 };

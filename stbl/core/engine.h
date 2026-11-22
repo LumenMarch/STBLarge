@@ -161,6 +161,9 @@ struct stbl_model {
     cudaEvent_t idle_ev = nullptr;
     uint64_t pf_staged = 0, pf_unused = 0, pf_idle_copied = 0;  // staged pieces, dropped unused, copied while the GPU waited
     uint64_t pf_promoted = 0;
+    // stbl_pf_disposition (counters only): pf_promoted split into STBL_PF_PROMOTE's pf_demand and the background class's
+    // pf_promote; STBL_PF_DEMOTE's moves to the LRU end; prefetch jobs STBL_PF_EARLY issued before the layer's wait
+    uint64_t pf_promo_dem = 0, pf_promo_bg = 0, pf_demoted = 0, pf_early_n = 0;
     int pf_adapt = 0;                // STBL_PF_ADAPT
     static constexpr int kPaB = 3 * 6 * 2;  // buckets: source x rank band x positions
     // per bucket, totals: issued, on time, late, taken, unrouted read, useful pieces, white pieces, white in flight at routing,
