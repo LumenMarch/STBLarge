@@ -8,27 +8,27 @@ DeepSeek-V4.1-Flash-1017 at full precision on a single DGX Spark (GB10, 121 GiB 
 
 ## Measured speed
 
-Commit 9b57399, turbo mode (`--mode turbo`). Every sample starts cold and runs to its natural length, and **every run is token-for-token identical to the engine's anchor outputs**. Generation speed is the highest of five runs of the default configuration at that commit, and excludes prefill.
+Commit fe04c8a, turbo mode (`--mode turbo`). Every sample starts cold and runs to its natural length, and **every run is token-for-token identical to the engine's anchor outputs**. Generation speed is the highest of three runs of the default configuration, and excludes prefill. The three runs were measured at c0a2531; fe04c8a only adds a check that keeps eviction off expert-cache slots still in use, which never fired in the default configuration (an extra run at fe04c8a: all 13 samples token-identical, no slot skipped, mean 20.64).
 
 | Category | Sample | Input tokens | Generated tokens | Tokens per forward pass | Generation tok/s |
 | --- | --- | --- | --- | --- | --- |
-| Code | `c-hashtable` | 37 | 910 | 6.3 | 30.3 |
-| Code | `py-lru` | 31 | 1024 | 4.6 | 25.7 |
-| Tool calling (BFCL v4) | `bfcl-simple_python_0` | 365 | 82 | 5.9 | 23.0 |
-| Tool calling (BFCL v4) | `bfcl-parallel_0` | 357 | 114 | 5.7 | 22.1 |
-| Tool calling (BFCL v4) | `bfcl-multiple_0` | 685 | 95 | 5.6 | 21.3 |
-| Multi-turn agent (τ-bench) | `tau-airline-113` | 5267 | 3549 | 3.4 | 20.6 |
-| Chat | `chat` | 28 | 736 | 2.1 | 20.1 |
-| Long input (LongBench v2) | `lbv2-66fcf2f2` | 22435 | 512 | 2.8 | 19.8 |
+| Code | `c-hashtable` | 37 | 910 | 6.3 | 30.0 |
+| Code | `py-lru` | 31 | 1024 | 4.6 | 25.4 |
+| Tool calling (BFCL v4) | `bfcl-simple_python_0` | 365 | 82 | 5.8 | 22.6 |
+| Tool calling (BFCL v4) | `bfcl-parallel_0` | 357 | 114 | 5.7 | 21.9 |
+| Multi-turn agent (τ-bench) | `tau-airline-113` | 5267 | 3549 | 3.4 | 20.9 |
+| Tool calling (BFCL v4) | `bfcl-multiple_0` | 685 | 95 | 5.2 | 20.7 |
+| Long input (LongBench v2) | `lbv2-66fcf2f2` | 22435 | 512 | 2.8 | 19.9 |
+| Chat | `chat` | 28 | 736 | 2.1 | 19.8 |
 | Long input (LongBench v2) | `lbv2-66f39aa7` | 15834 | 512 | 2.5 | 18.5 |
-| Long output (LongBench-Write) | `lbw-en-98` | 15 | 4594 | 1.9 | 18.0 |
-| Long output (LongBench-Write) | `lbw-zh-95` | 40 | 3272 | 1.6 | 17.7 |
-| Prose | `zh-essay` | 24 | 632 | 1.7 | 17.6 |
-| Prose | `en-story` | 29 | 1024 | 1.6 | 17.2 |
-| **Mean of 13 samples** |  |  |  |  | **20.92** |
+| Long output (LongBench-Write) | `lbw-en-98` | 15 | 4594 | 1.9 | 17.9 |
+| Long output (LongBench-Write) | `lbw-zh-95` | 40 | 3272 | 1.6 | 17.6 |
+| Prose | `zh-essay` | 24 | 632 | 1.7 | 17.4 |
+| Prose | `en-story` | 29 | 1024 | 1.6 | 17.1 |
+| **Mean of 13 samples** |  |  |  |  | **20.76** |
 
-- The five runs' 13-sample means were 20.322 / 20.811 / 20.791 / 20.881 / 20.498 (mean 20.66), all measured more than a day after boot, on the machine's steady plateau.
-- "Tokens per forward pass" is the average number of tokens each forward pass produces: the draft head guesses several tokens, the main model verifies them in one forward pass, and every correct guess is kept. Code and tool calls have regular formats that are easy to guess, at 5 to 6 tokens per pass, so they are the fastest (`c-hashtable` at 30.3 tok/s); prose has free word choice, at about 1.6 tokens per pass, so it is the slowest.
+- The three runs' 13-sample means were 20.728 / 20.690 / 20.720 (mean 20.71), all measured more than a day after boot, on the machine's steady plateau.
+- "Tokens per forward pass" is the average number of tokens each forward pass produces: the draft head guesses several tokens, the main model verifies them in one forward pass, and every correct guess is kept. Code and tool calls have regular formats that are easy to guess, at 5 to 6 tokens per pass, so they are the fastest (`c-hashtable` at 30.0 tok/s); prose has free word choice, at about 1.6 tokens per pass, so it is the slowest.
 - Variation: repeated runs of the same configuration usually differ by 1–2% per sample, and by about ±2.5% on long-input samples. A sample of only a few dozen tokens can differ by about 8%, since one more or one fewer accepted draft token adds or removes a whole pass.
 - Long uptime: after the machine has been up for many days the same build can run about 5% slower (seen after 12 days; a reboot restored it). Compare speeds only between runs taken close together, and reboot before measuring if the numbers look low. Long contexts and agent mode (smaller expert cache) are slower by design, not by drift.
 - Prefill: about 196 tok/s at around 20k tokens (`lbv2-66fcf2f2`, 22.4k tokens in 114 s).
