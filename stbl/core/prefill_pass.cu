@@ -241,6 +241,106 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::stable_sort(need.begin(), need.end(), [&](int a, int b) { return by[a].size() > by[b].size(); });
             std::vector<const uint8_t *> wslot(E, nullptr);
             std::vector<std::shared_ptr<PfReader::Job>> wjob(E);
+            std::vector<char> ran(E, 0);  // a short pool's batches: experts already run (and their pool slots freed)
+            const ExpertOp &xo = *L.xop;
+            // work items: an expert's (position, rank) pairs in slices of at most 2048, so no item outgrows the pair buffers
+            auto run = [&](const std::vector<int> &es) {
+                std::vector<std::tuple<int, int, int>> items;  // expert, first pair, pairs
+                for (int e : es)
+                    for (int a0 = 0; a0 < (int)by[e].size(); a0 += 2048) items.emplace_back(e, a0, std::min<int>(2048, (int)by[e].size() - a0));
+                for (size_t a = 0; a < items.size();) {
+                    std::vector<std::tuple<int, int, int>> grp;
+                    int np = 0, widest = 0;
+                    while (a < items.size() && grp.size() < 64 && np + std::get<2>(items[a]) <= p.pairs_cap) {
+                        np += std::get<2>(items[a]);
+                        widest = std::max(widest, std::get<2>(items[a]));
+                        grp.push_back(items[a++]);
+                    }
+                    const auto tw = std::chrono::steady_clock::now();
+                    for (auto &it : grp) {
+                        const int e = std::get<0>(it);
+                        if (wjob[e]) {
+                            while (wjob[e]->done.load() == 0) std::this_thread::yield();
+                            if (wjob[e]->done.load() == 2) throw std::runtime_error("expert read failed");
+                        }
+                    }
+                    if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+                    CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
+                    p.mats_used = 0;
+                    // the pairs: input row (position), output row (position * K + rank), routing weight; the ExpertOp's batch
+                    std::vector<const uint8_t *> gslot;
+                    std::vector<int> gq0, gcnt;
+                    int q = 0;
+                    for (auto &[e, a0, cnt] : grp) {
+                        gslot.push_back(wslot[e]), gq0.push_back(q), gcnt.push_back(cnt);
+                        for (int t = a0; t < a0 + cnt; t++) {
+                            const auto [j, i] = by[e][t];
+                            p.xi_h[q] = j, p.yi_h[q] = j * K + i, p.wts_h[q] = wpair[(size_t)j * K + i];
+                            q++;
+                        }
+                    }
+                    CK(cudaMemcpyAsync(p.xi, p.xi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
+                    CK(cudaMemcpyAsync(p.yi, p.yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
+                    CK(cudaMemcpyAsync(p.wts, p.wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
+                    const ExpertBatch b{(int)grp.size(), widest, q, gslot.data(), gq0.data(), gcnt.data()};
+                    xo.batch(m, p, L.xs, b, c.swiglu_limit, m->st);
+                }
+            };
+            // the pool cannot take this layer's next missing expert (small caches: pool_n = slots / 4): 1 the previous layer's
+            // experts that join the cache join it now (this layer's cached experts touched first: none is evicted), the read-ahead
+            // not started is dropped; 2 this layer's experts with a slot are run and their pool slots freed, then the reads in
+            // flight are waited for and freed. Slower, and the cache keeps other experts after the prefill than with a large pool.
+            auto make_room = [&](int e) {
+                p.short_free++;
+                for (int x : need)
+                    if (auto w = m->ec.where.find((uint64_t)il << 32 | (uint32_t)x); w != m->ec.where.end())
+                        m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, w->second.second), m->ds_use[w->second.first] = m->ds_tick;
+                for (uint64_t key : convert) {
+                    adopt(key, keep_prev[(uint32_t)key], use_prev[(uint32_t)key]);
+                    if (auto it = pooled.find(key); it != pooled.end()) {  // no room in the cache: back to the pool (its kernels ran)
+                        if (p.retain) stale.push_back({key, it->second.first, use_prev[(uint32_t)key]});
+                        else pool_free.push_back(it->second.first);
+                        pooled.erase(it);
+                    }
+                }
+                convert.clear();
+                std::deque<std::shared_ptr<PfReader::Job>> qp;
+                {
+                    std::lock_guard<std::mutex> lk(rd.mu);
+                    qp.swap(rd.qp);
+                }
+                for (auto &j : qp)
+                    if (auto it = pooled.find((uint64_t)j->layer << 32 | (uint32_t)j->e); it != pooled.end() && it->second.second == j)
+                        pool_free.push_back(it->second.first), pooled.erase(it);
+                if (queue_read(il, e, false)) return;
+                p.short_batch++;
+                std::vector<int> got;
+                for (int x : need)
+                    if (x != e && wslot[x] && !ran[x]) got.push_back(x);
+                run(got);
+                CK(cudaStreamSynchronize(m->st));
+                for (int x : got) {
+                    ran[x] = 1;
+                    if (!wjob[x]) continue;  // cached
+                    auto it = pooled.find((uint64_t)il << 32 | (uint32_t)x);
+                    pool_free.push_back(it->second.first);
+                    pooled.erase(it);
+                    wjob[x] = nullptr;  // (not kept in the cache)
+                }
+                for (auto it = pooled.begin(); it != pooled.end();) {  // the other layers' reads: landed or in flight
+                    if ((int)(it->first >> 32) == il) {
+                        ++it;
+                        continue;
+                    }
+                    while (it->second.second->done.load() == 0) std::this_thread::yield();
+                    pool_free.push_back(it->second.first);
+                    it = pooled.erase(it);
+                }
+                if (!queue_read(il, e, false))
+                    throw std::runtime_error("prefill expert pool too small: " + std::to_string(p.pool_n) + " slots (a quarter of the expert " +
+                                             "cache's " + std::to_string(m->ec.slots) + "); it needs at least 1: a larger " +
+                                             "STBL_CACHE_MAX_GIB, or STBL_PREFILL_LAYERWISE=0");
+            };
             for (int e : need) {
                 const uint64_t key = (uint64_t)il << 32 | (uint32_t)e;
                 auto it = m->ec.where.find(key);
@@ -258,7 +358,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     auto f = std::find(rd.qp.begin(), rd.qp.end(), pq->second.second);
                     if (f != rd.qp.end()) rd.qp.erase(f), rd.q.push_back(pq->second.second);
                 }
-                if (!queue_read(il, e, false)) throw std::runtime_error("prefill expert pool too small");
+                if (!queue_read(il, e, false)) make_room(e);
                 auto &pe = pooled[key];
                 wslot[e] = m->ec.mem + (uint64_t)pe.first * m->ec.slot_bytes;
                 wjob[e] = pe.second;
@@ -329,51 +429,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             pf_mark(m, p, 6);
             // experts already in place first, then the rest in read order
             std::vector<int> ready, later;
-            for (int e : need) (wjob[e] && wjob[e]->done.load() == 0 ? later : ready).push_back(e);
-            const ExpertOp &xo = *L.xop;
-            // work items: an expert's (position, rank) pairs in slices of at most 2048, so no item outgrows the pair buffers
-            auto run = [&](const std::vector<int> &es) {
-                std::vector<std::tuple<int, int, int>> items;  // expert, first pair, pairs
-                for (int e : es)
-                    for (int a0 = 0; a0 < (int)by[e].size(); a0 += 2048) items.emplace_back(e, a0, std::min<int>(2048, (int)by[e].size() - a0));
-                for (size_t a = 0; a < items.size();) {
-                    std::vector<std::tuple<int, int, int>> grp;
-                    int np = 0, widest = 0;
-                    while (a < items.size() && grp.size() < 64 && np + std::get<2>(items[a]) <= p.pairs_cap) {
-                        np += std::get<2>(items[a]);
-                        widest = std::max(widest, std::get<2>(items[a]));
-                        grp.push_back(items[a++]);
-                    }
-                    const auto tw = std::chrono::steady_clock::now();
-                    for (auto &it : grp) {
-                        const int e = std::get<0>(it);
-                        if (wjob[e]) {
-                            while (wjob[e]->done.load() == 0) std::this_thread::yield();
-                            if (wjob[e]->done.load() == 2) throw std::runtime_error("expert read failed");
-                        }
-                    }
-                    if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
-                    CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
-                    p.mats_used = 0;
-                    // the pairs: input row (position), output row (position * K + rank), routing weight; the ExpertOp's batch
-                    std::vector<const uint8_t *> gslot;
-                    std::vector<int> gq0, gcnt;
-                    int q = 0;
-                    for (auto &[e, a0, cnt] : grp) {
-                        gslot.push_back(wslot[e]), gq0.push_back(q), gcnt.push_back(cnt);
-                        for (int t = a0; t < a0 + cnt; t++) {
-                            const auto [j, i] = by[e][t];
-                            p.xi_h[q] = j, p.yi_h[q] = j * K + i, p.wts_h[q] = wpair[(size_t)j * K + i];
-                            q++;
-                        }
-                    }
-                    CK(cudaMemcpyAsync(p.xi, p.xi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
-                    CK(cudaMemcpyAsync(p.yi, p.yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
-                    CK(cudaMemcpyAsync(p.wts, p.wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
-                    const ExpertBatch b{(int)grp.size(), widest, q, gslot.data(), gq0.data(), gcnt.data()};
-                    xo.batch(m, p, L.xs, b, c.swiglu_limit, m->st);
-                }
-            };
+            for (int e : need)
+                if (!ran[e]) (wjob[e] && wjob[e]->done.load() == 0 ? later : ready).push_back(e);
             run(ready);
             pf_mark(m, p, 7);
             run(later);

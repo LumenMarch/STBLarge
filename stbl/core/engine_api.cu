@@ -309,6 +309,10 @@ void stbl_close(stbl_model *m) {
         if (m->spec_log) fclose(m->spec_log);
     }
     if (m && m->ev_long > 0) fprintf(stderr, "stbl: evict long: switched on %llu times\n", (unsigned long long)m->ev_long_switches);
+    if (m && m->lwp)
+        fprintf(stderr, "stbl: prefill pool %d slots: short for a layer %llu times (room made; %llu batches of experts run early)%s\n",
+                m->lwp->pool_n, (unsigned long long)m->lwp->short_free, (unsigned long long)m->lwp->short_batch,
+                m->lwp->short_free ? ": slower, and the cache keeps other experts after the prefill than with a large pool" : "");
     if (m && (m->dslot || !m->cc_fd.empty()))
         fprintf(stderr, "stbl: direct slot: %llu eviction candidates skipped as still read; cache check %llu pieces, %llu differ\n",
                 (unsigned long long)m->ds_skip, (unsigned long long)m->cc_n.load(), (unsigned long long)m->cc_bad.load());

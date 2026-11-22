@@ -7,6 +7,7 @@
 struct PfState {
     int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 1, ahead = 512;
     int timing = 0;
+    uint64_t short_free = 0, short_batch = 0;  // pf_pass's make_room: the pool short for a layer (room made / experts run in batches)
     int par = 8;                   // STBL_PF_PAR: threads for the routing on the host
     int ncap = 0;                  // positions the buffers of this prefill hold (min(prompt, cap))
     int slot0 = -1, nslots = 0;    // the borrowed cache slots holding the device buffers
