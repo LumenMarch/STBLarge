@@ -6,9 +6,11 @@
 
 DeepSeek-V4.1-Flash-1017 at full precision on a single DGX Spark (GB10, 121 GiB unified memory, one NVMe drive): the routed experts are streamed from the SSD, and the output (greedy decoding) agrees with the official implementation to within the official code's own summation-order differences ([Correctness](#correctness)).
 
+The engine is one core shared by every model plus a recipe per model (`stbl/models/<model_type>/`). DeepSeek-V4.1-Flash-1017's recipe is on main; the recipes for Hy4-flash and GLM-5.3-Flash are on separate branches.
+
 ## Measured speed
 
-Commit fe04c8a, turbo mode (`--mode turbo`). Every sample starts cold and runs to its natural length, and **every run is token-for-token identical to the engine's anchor outputs**. Generation speed is the highest of three runs of the default configuration, and excludes prefill. The three runs were measured at c0a2531; fe04c8a only adds a check that keeps eviction off expert-cache slots still in use, which never fired in the default configuration (an extra run at fe04c8a: all 13 samples token-identical, no slot skipped, mean 20.64).
+Commit 678a1b9, turbo mode (`--mode turbo`). Every sample starts cold and runs to its natural length, and **every run is token-for-token identical to the engine's anchor outputs**. Generation speed is the highest of three runs of the default configuration, and excludes prefill. The table's three runs were measured at c0a2531; three runs at 678a1b9 replace them once done. Since c0a2531, 678a1b9 adds: eviction skips expert-cache slots still in use; small caches whose layer-wise prefill pool runs short make room instead of stopping; prefetch outcome counters; load-time checks (failed kernel launches, too few cache slots for one forward, an output head that is not BF16); the core shared with the other models' recipes; and the draft head's acceptance curve and long-block offset refitted on prompts outside the speed suite. In the default configuration the skip, the small-cache path and the checks never fire, and outputs stay token-for-token identical; on four samples (two runs each) the refitted values are within 0.2% of the build before it, +0.01% on average.
 
 | Category | Sample | Input tokens | Generated tokens | Tokens per forward pass | Generation tok/s |
 | --- | --- | --- | --- | --- | --- |
