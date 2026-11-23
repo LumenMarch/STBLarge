@@ -13,6 +13,8 @@ struct Piece {
     int8_t mat = 0;    // its matrix: 0 gate, 1 up, 2 down (STBL_EXPERT_EARLY)
     bool dir = false;  // STBL_DIRECT_SLOT: dst / sdst are in a host NUMA cache slot: read straight there, nothing to copy
     uint64_t sbytes = 0;  // scale bytes (bytes / the segment's sdiv)
+    const uint8_t *shost = nullptr;  // resident companion scales (ExpSeg::cs_bytes): sbytes copied from here to sdst once the
+                                     // codes are in, instead of read from the file
 };
 
 // STBL_PREFETCH: a background read of a guessed expert into its cache slot. Its pieces are spread over

@@ -19,6 +19,11 @@ struct ExpSeg {
     uint32_t sdiv = 0;      // code bytes per scale byte (16: MXFP4, 32 values per E8M0 byte); 0: no scales. At least 16
                             // (a piece's scales fit the reader stage's kPiece / 16)
     int8_t mat = 0;         // the matrix it belongs to (STBL_EXPERT_EARLY: gate / up before down)
+    // Resident companion scales (GLM-5.3: FP8 128 x 128 block scales, stored far from their codes in the shard): cs_bytes per
+    // expert from the host table ExpertLayout::cs_host[segment] (pinned, [experts][cs_bytes]), copied to the slot at cs_at
+    // when the segment's first piece lands (the reads take the codes only). 0: none.
+    uint64_t cs_at = 0;
+    uint32_t cs_bytes = 0;
 };
 
 struct ExpSrc {
@@ -33,6 +38,7 @@ struct ExpertLayout {
     uint64_t mat_at[3] = {};            // each matrix's offset in the slot (the expert kernels read matrix k at slot + mat_at[k])
     uint64_t slot = 0;                  // bytes of an expert in the slot
     uint64_t piece_read = 0;            // bytes a full piece reads (codes and scales; STBL_SPEC_WAIT's estimate)
+    const uint8_t *cs_host[kExpSegs] = {};  // the segments' resident companion scales (ExpSeg::cs_bytes), [expert][cs_bytes]
 };
 
 // An expert group (design 3.5): the experts the cache keys under one number (key = group << 32 | expert): the main model's

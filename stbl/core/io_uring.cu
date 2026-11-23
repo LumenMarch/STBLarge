@@ -156,7 +156,8 @@ void cache_check(stbl_model *m, const Piece &pc) {
     if (it == m->cc_fd.end()) return;
     std::vector<uint8_t> b(pc.bytes + pc.sbytes);
     const bool rd = pread(it->second, b.data(), pc.bytes, pc.off) == (ssize_t)pc.bytes &&
-                    (!pc.sbytes || pread(it->second, b.data() + pc.bytes, pc.sbytes, pc.soff) == (ssize_t)pc.sbytes);
+                    (!pc.sbytes || (pc.shost ? (memcpy(b.data() + pc.bytes, pc.shost, pc.sbytes), true)
+                                             : pread(it->second, b.data() + pc.bytes, pc.sbytes, pc.soff) == (ssize_t)pc.sbytes));
     const uint8_t *w = pc.dst, *s = pc.sdst;
     std::vector<uint8_t> d;  // a staged read: the slot is device memory, read back after its copy
     if (!pc.dir) {
@@ -177,12 +178,13 @@ void cache_check(stbl_model *m, const Piece &pc) {
 bool land_piece(stbl_model *m, uint8_t *stage, const Piece &pc, cudaStream_t st) {
     if (pc.dir) {
         const bool ok = read_direct(m, stage, pc.fd, pc.off, pc.bytes, pc.dst) &&
-                        (!pc.sbytes || read_direct(m, stage, pc.fd, pc.soff, pc.sbytes, pc.sdst));
+                        (!pc.sbytes || (pc.shost ? (memcpy(pc.sdst, pc.shost, pc.sbytes), true)
+                                                 : read_direct(m, stage, pc.fd, pc.soff, pc.sbytes, pc.sdst)));
         if (ok && !m->cc_fd.empty()) cache_check(m, pc);
         return ok;
     }
     const uint8_t *w = read_range(m, stage, pc.fd, pc.off, pc.bytes);
-    const uint8_t *s = w && pc.sbytes ? read_range(m, stage + kScaleAt, pc.fd, pc.soff, pc.sbytes) : w;
+    const uint8_t *s = w && pc.sbytes ? pc.shost ? pc.shost : read_range(m, stage + kScaleAt, pc.fd, pc.soff, pc.sbytes) : w;
     return s && land_copy(pc, w, s, st) == 0;
 }
 
@@ -460,7 +462,8 @@ void uring_loop(stbl_model *m) {
                 tail++, queued++, qextra += nr >= 2, nr++;
             };
             bf.nf = 0;
-            for (int r = 0; r < (pc.sbytes ? 2 : 1); r++) {  // codes, scales
+            bf.src[1] = pc.shost;  // resident companion scales: copied, not read
+            for (int r = 0; r < (pc.sbytes && !pc.shost ? 2 : 1); r++) {  // codes, scales
                 const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.sbytes : pc.bytes;
                 if (pc.dir) {  // STBL_DIRECT_SLOT: the aligned middle into the slot, the head / tail blocks into the stage
                     uint8_t *dst = r ? pc.sdst : pc.dst;
@@ -534,8 +537,10 @@ void uring_loop(stbl_model *m) {
             if (--bf.reads) continue;
             io_piece(m, bf.rq, bf.got);
             trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
-            if (bf.rq.pc.dir && !bf.bad)  // STBL_DIRECT_SLOT: the head / tail bytes from the stage
+            if (bf.rq.pc.dir && !bf.bad) {  // STBL_DIRECT_SLOT: the head / tail bytes from the stage
                 for (int k = 0; k < bf.nf; k++) memcpy(bf.fdst[k], bf.fsrc[k], bf.flen[k]);
+                if (bf.rq.pc.shost) memcpy(bf.rq.pc.sdst, bf.rq.pc.shost, bf.rq.pc.sbytes);  // resident companion scales
+            }
             if (bf.rq.pc.dir && !bf.bad && !m->cc_fd.empty()) cache_check(m, bf.rq.pc);
             if (bf.rq.pc.nur || bf.rq.pc.dir) {  // STBL_NURSERY / STBL_DIRECT_SLOT: read in place, nothing to copy
                 uring_done(m, bf.rq, !bf.bad);

@@ -68,7 +68,9 @@ bool same_layout(const ExpertLayout &a, const ExpertLayout &b) {
     if (a.nseg != b.nseg || a.matrices != b.matrices || a.slot != b.slot) return false;
     for (int p = 0; p < a.nseg; p++) {
         const ExpSeg &x = a.seg[p], &y = b.seg[p];
-        if (x.at != y.at || x.bytes != y.bytes || x.scale_at != y.scale_at || x.sdiv != y.sdiv || x.mat != y.mat) return false;
+        if (x.at != y.at || x.bytes != y.bytes || x.scale_at != y.scale_at || x.sdiv != y.sdiv || x.mat != y.mat ||
+            x.cs_at != y.cs_at || x.cs_bytes != y.cs_bytes)
+            return false;
     }
     return true;
 }
@@ -79,7 +81,8 @@ void check_layout(const ExpertLayout &xs, const std::string &what) {
     for (int p = 0; ok && p < xs.nseg; p++) {
         const ExpSeg &g = xs.seg[p];
         ok = (g.sdiv == 0 || (g.sdiv >= 16 && g.bytes % g.sdiv == 0)) && g.at + g.bytes <= xs.slot &&
-             (!g.sdiv || g.scale_at + g.bytes / g.sdiv <= xs.slot) && g.mat >= 0 && g.mat < xs.matrices;
+             (!g.sdiv || g.scale_at + g.bytes / g.sdiv <= xs.slot) && g.mat >= 0 && g.mat < xs.matrices &&
+             (!g.cs_bytes || (!g.sdiv && xs.cs_host[p] && g.cs_at + g.cs_bytes <= xs.slot));
     }
     if (!ok) throw std::runtime_error(what + ": unexpected expert segment table");
 }
@@ -102,11 +105,16 @@ void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vec
             step = (units + n - 1) / n;
             step = (step + 4095) / 4096 * 4096;
         }
+        if (g.cs_bytes && ns) throw std::runtime_error("STBL_NURSERY: experts with resident companion scales are not supported");
         for (uint64_t b = 0; b < units; b += step) {
             const uint64_t nb = std::min(step, units - b);
             ps.push_back({dst + g.at + b * u, m->rfd[x.shard], x.w + b * u, nb * u, g.sdiv ? x.s + b : 0, (int16_t)layer,
                           (int16_t)e, !g.sdiv ? nullptr : ns ? ns->scale[p] + b : dst + g.scale_at + b, ns != nullptr, g.mat,
                           dir, g.sdiv ? nb : 0});
+            if (g.cs_bytes && b == 0) {  // the segment's resident companion scales land with its first piece
+                Piece &pc = ps.back();
+                pc.sdst = dst + g.cs_at, pc.sbytes = g.cs_bytes, pc.shost = xs.cs_host[p] + (uint64_t)e * g.cs_bytes;
+            }
         }
     }
 }
