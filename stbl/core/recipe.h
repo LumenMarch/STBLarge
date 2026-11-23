@@ -77,6 +77,9 @@ class Recipe {
     // A forward's start (after the core's checks and undo log reset): embedding, row lookups, the stream's initial value.
     virtual void begin(stbl_model *m, const int *tokens, int n) = 0;
     virtual void layer_input(stbl_model *m, int il, int n) {}
+    // STBL_DUMP (diagnostic): true, the stream after layer il is written before layer il + 1's layer_input (a reference's layer
+    // output, when layer_input adds to the stream: Hy4-flash's Engram); false (DeepSeek-V4.1's dumps), after it.
+    virtual bool dump_before_input() const { return false; }
     virtual void front(stbl_model *m, int il, int n, int part) = 0;
     virtual void front_end(stbl_model *m, int il, int n) {}
     // Host work once layer 0's front half is queued.

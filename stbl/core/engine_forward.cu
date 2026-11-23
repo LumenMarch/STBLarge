@@ -31,10 +31,15 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     };
     run_front(0);
     r.begin_late(m, n);
+    const bool dump_first = m->dump && r.dump_before_input();  // STBL_DUMP: the stream after layer il, before or after il + 1's input
     for (int il = 0; il < c.layers; il++) {
         block_back(m, il, n);
+        if (m->dump && n == 1 && dump_first) {
+            std::vector<float> h = to_host(m, m->h, (int)H);
+            fwrite(h.data(), 4, h.size(), m->dump);
+        }
         if (il + 1 < c.layers) run_front(il + 1);
-        if (m->dump && n == 1) {
+        if (m->dump && n == 1 && !dump_first) {
             std::vector<float> h = to_host(m, m->h, (int)H);
             fwrite(h.data(), 4, h.size(), m->dump);
         }
