@@ -367,7 +367,9 @@ void uring_done(stbl_model *m, UrReq &rq, bool ok) {
             int st = rq.job->state.load();
             while (st != 6 && !rq.job->state.compare_exchange_weak(st, 4)) {}
         } else {
-            if (rq.pc.mat < 2) rq.job->gu_done++;
+            int down = 0;  // the last matrix (down): the pieces before it are gate / up (2 or 3 matrices)
+            for (const Piece &p : rq.job->ps) down = std::max(down, (int)p.mat);
+            if (rq.pc.mat < down) rq.job->gu_done++;
             if (++rq.job->done == (int)rq.job->ps.size()) {
                 int state = 1;
                 if (rq.job->state.compare_exchange_strong(state, 2)) trace_ev(m, 'L', rq.job->layer, rq.job->e);
