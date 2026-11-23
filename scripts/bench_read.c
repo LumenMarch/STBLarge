@@ -1,6 +1,7 @@
 // Aggregate O_DIRECT read throughput for expert-sized random regions: threads x pread vs one io_uring.
 //
-// usage: bench_read FILE [seconds]   (reads only; run alone on the machine so nothing else uses the SSD)
+// usage: bench_read FILE [seconds [PIECE_MIB DEPTH]]   (reads only; run alone on the machine so nothing else uses the SSD;
+//        with PIECE_MIB DEPTH only that io_uring configuration)
 // Each read job is a random 4 KiB-aligned region of 6,266,880 bytes (one expert part: gate, up or down)
 // read in pieces of P bytes. pread: T threads each read pieces back to back. io_uring: one thread keeps
 // QD pieces in flight with registered buffers (IORING_OP_READ_FIXED). Prints GB/s per configuration.
@@ -137,6 +138,11 @@ int main(int argc, char **argv) {
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) return perror(argv[1]), 1;
     fsize = st.st_size;
+    if (argc > 4) {  // one io_uring configuration: PIECE_MIB DEPTH (the engine's: 2 16)
+        const uint64_t piece = (uint64_t)(atof(argv[3]) * 1048576);
+        printf("io_uring piece %5.2f MiB  depth   %2d: %6.2f GB/s\n", piece / 1048576.0, atoi(argv[4]), run_uring(atoi(argv[4]), piece));
+        return 0;
+    }
     const uint64_t pieces[] = {512 << 10, 1 << 20, 2 << 20, 4 << 20, REGION};
     for (int p = 0; p < 5; p++) {
         for (int t = 4; t <= 24; t += t < 8 ? 4 : t < 16 ? 4 : 8)
