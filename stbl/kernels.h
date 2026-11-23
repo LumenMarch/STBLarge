@@ -286,6 +286,52 @@ void stbl_moe_sum_w(float *out, const float *eo, const float *shared, const floa
 // shared is added (GLM-5.3-Flash: 3). The core's sum for ExpertOp::sum_order kTorchTopk (core/moe_sched.cu op_sum).
 void stbl_moe_sum_wx(float *out, const float *eo, const uint16_t *eo16, const float *shared, const float *w, const int *r, int n,
                      int K, int dim, int lanes, int flags, cudaStream_t st);
+// ---- absorbed MLA attention (ops/attn_mla.cu; first for Hy4-flash, also GLM-5.3-Flash's: the stbl_hy_ names are kept): latent
+// KV rows [rank + rope] (Hy4-flash: [kv_a_layernorm(kv_pass) 512 | roped k_rot 64]), BF16
+// The keys of up to 8 query positions: position j's keys are tokens lo[j] .. lo[j] + nk[j] - 1 (ng[j] 0), or the tokens of
+// the ng[j] groups grp[j][..] (4 each, in that order) then own[j] .. own[j] + nk[j] - 4 ng[j] - 1. Token t reads row
+// kvs[t - pos0] when t >= pos0 (this forward's own rows), else cache[ring ? t % ring : t].
+// dpos (device, a CUDA graph's replay): the keys from the position q = *dpos + j as hy_keys makes them (lo, ng, own, grp and
+// pos0 unused; nk[0] / nk[1]: the host's hints of the key count the scores' / the weighted sum's form is chosen by): dense_max 0, a sliding layer's window of win keys up to q; dense_max > 0, an indexed layer's: below
+// dense_max every key up to q, from it the gng groups at picks + j gng, then q's own group up to q.
+struct HyKeys {
+    int nk[8], lo[8], ng[8], own[8];
+    const int *grp[8];
+    const int *dpos;
+    int win;
+    int dense_max, gng;
+    const int *picks;
+};
+// RoPE (stbl_rope_il's arithmetic) at positions p0 + j, p0 = dpos ? *dpos : pos0, on the rope columns past `rank` of the absorbed
+// query qa [n][heads][rank + rope] and of the latent rows kv [n][rank + rope], the rows then as BF16 into kvs: what
+// hy_attn_rope does in three launches, in one.
+void stbl_hy_attn_rope(float *qa, float *kv, uint16_t *kvs, const float *table, const int *dpos, int pos0, int n, int heads, int rank,
+                       int rope, cudaStream_t st);
+// The scores' and the weighted sum's heads per thread (register-blocked forms: 2 or 4; 0: one chain a thread); for bench_hy4.py.
+void stbl_hy_attn_tune(int scores_hpt, int value_hpt);
+// qa [n][heads][rank + rope]: W_UK^T q_nope (fp32, the kv_b rows h (nope + vdim) .. + nope) then q_rot as it is.
+void stbl_hy_q_absorb(float *qa, const float *q, const void *kvb, int n, int heads, int nope, int rope, int vdim, int rank, cudaStream_t st);
+// S[j][h][i] = bf16(qa[j][h] . key_i) * scaling (the reference's BF16 matmul output times scaling); hy_attn_softmax: the
+// softmax over the keys and the sink (fp32: x - max, exp, / sum), the probabilities rounded to BF16, in place; sinks null
+// (GLM-5.3-Flash): no sink.
+void stbl_hy_attn_scores(float *S, size_t lds, const float *qa, const uint16_t *cache, int ring, const uint16_t *kvs, int pos0,
+                    const HyKeys *keys, int n, int heads, int rank, int rope, float scaling, cudaStream_t st);
+void stbl_hy_attn_softmax(float *S, size_t lds, const float *sinks, const HyKeys *keys, int n, int heads, cudaStream_t st);
+// olat [n][heads][rank] = sum over keys (in order) of S * the key's latent (fp32).
+void stbl_hy_attn_value(float *olat, const float *S, size_t lds, const uint16_t *cache, int ring, const uint16_t *kvs, int pos0,
+                   const HyKeys *keys, int n, int heads, int rank, int rope, cudaStream_t st);
+// out [n][heads][vdim] = bf16(bf16(W_UV olat) * bf16(sigmoid(gate))): the attention output times the output gate; gate null
+// (GLM-5.3-Flash): bf16(W_UV olat).
+// STBL_HY_EAGER (diagnostic): the reference's unabsorbed eager attention, scores and the value side with the gate.
+void stbl_hy_eager_scores(float *S, size_t lds, const float *q, const float *qa, const void *kvb, const uint16_t *cache, int ring,
+                          const uint16_t *kvs, int pos0, const HyKeys *keys, int n, int heads, int nope, int rope, int vdim, int rank,
+                          float scaling, cudaStream_t st);
+void stbl_hy_eager_value_gate(float *out, const float *S, size_t lds, const void *kvb, const float *gate, const uint16_t *cache,
+                              int ring, const uint16_t *kvs, int pos0, const HyKeys *keys, int n, int heads, int nope, int rope,
+                              int vdim, int rank, cudaStream_t st);
+void stbl_hy_attn_vup_gate(float *out, const float *olat, const void *kvb, const float *gate, int n, int heads, int nope, int vdim,
+                      int rank, cudaStream_t st);
+
 // h[j] = hc copies of table row tokens[j] (tokens null: row j), n positions.
 void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st);
 // measurement only: e4m3 block sums by MMA and by the tree; FP8 MMA (mma 1) or FP32 FMA throughput.
