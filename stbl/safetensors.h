@@ -46,6 +46,9 @@ struct CkptMeta {
     float f32(const std::string &key) const;  // the value's double, rounded to float
     std::vector<uint64_t> uints(const std::string &key) const;
     const std::vector<std::string> &strs(const std::string &key) const;  // the values as written (strings, word lists)
+    // For a recipe's meta: the records of a JSON file's member object (empty: the top level), flattened as open flattens
+    // text_config, and nested lists of scalars too (row-major: a list of lists -> all the values in order); keys prefixed.
+    void add_json(const std::string &path, const std::string &member, const std::string &prefix);
 };
 
 // For the recipes' own files: a file's bytes (throws when it cannot be read), SHA-256 as lowercase hex (as sha256sum prints

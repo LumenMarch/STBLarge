@@ -311,6 +311,37 @@ bool CkptMeta::open(const std::string &dir, std::string &err) {
     }
 }
 
+void CkptMeta::add_json(const std::string &path, const std::string &member, const std::string &prefix) {
+    const std::vector<uint8_t> text = slurp(path);
+    Json j{(const char *)text.data(), (const char *)text.data() + text.size()};
+    std::function<void(const std::string &)> value = [&](const std::string &key) {
+        if (j.peek('{')) return j.object([&](const std::string &sub) { value(key.empty() ? sub : key + "." + sub); });
+        std::vector<std::string> v;
+        bool ok = true;
+        std::function<void()> item = [&] {
+            if (!j.peek('[')) {
+                std::string s;
+                if (j.scalar(s) >= 0) v.push_back(s);
+                else j.skip(), ok = false;
+                return;
+            }
+            j.p++;
+            while (!j.peek(']')) {
+                item();
+                if (j.peek(',')) j.p++;
+            }
+            j.p++;
+        };
+        item();
+        if (ok) kv[prefix + key] = v;
+    };
+    if (member.empty()) return value("");
+    j.object([&](const std::string &top) {
+        if (top != member) return j.skip();
+        value("");
+    });
+}
+
 void CkptMeta::dump() const {
     const char *d = getenv("STBL_META_DUMP");
     if (!d || !d[0]) return;
