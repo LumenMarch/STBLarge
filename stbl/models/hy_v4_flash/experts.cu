@@ -33,5 +33,15 @@ void hy_expert_mid(float *mid, int count, cudaStream_t st) {}
 // expert_combine adds it). The layer-wise prefill's BF16 outputs the same way.
 void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill.cu
 
+// STBL_F12 (core/f12_store.cu): the same products read from f12 blocks, each column bit for bit hy_expert_gemv's on the decoded
+// matrix; the f12 kernel covers every expert shape of the checkpoint (the converter takes no other), so no column-by-column path.
+void hy_expert_gemv_f12(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y,
+                        int n, int rows, int k) {
+    if (!stbl_gemv_f12_cols(w.data(), nc, x, y, n, rows, k, m->f12->esc, 1, m->st))
+        throw std::runtime_error("STBL_F12: the f12 kernel does not cover " + std::to_string(rows) + " x " + std::to_string(k));
+}
+
+const ExpertOp kHyExpertOpF12 = {2, WeightAt::kOnOutput, true, true, hy_expert_in, hy_expert_gemv_f12, nullptr, hy_expert_mid,
+                                 hy_expert_act2, nullptr, hy_expert_batch, nullptr, SumOrder::kTorchTopk, 4, 0};
 const ExpertOp kHyExpertOp = {2,       WeightAt::kOnOutput, true,    true, hy_expert_in, hy_expert_gemv, nullptr, hy_expert_mid,
-                              hy_expert_act2, nullptr, hy_expert_batch, nullptr, SumOrder::kTorchTopk, 4, 0};
+                              hy_expert_act2, nullptr, hy_expert_batch, nullptr, SumOrder::kTorchTopk, 4, 0, &kHyExpertOpF12};

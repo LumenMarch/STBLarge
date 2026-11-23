@@ -175,18 +175,20 @@ void HyRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
 
 // The layer-wise prefill's form (core/prefill_pass.cu): a group of experts over many pairs (host p.xi_h / p.yi_h, device p.yi),
 // each pair's gate_up, SwiGLU and down as the decode path computes its column (the same multi-column kernel: every column as
-// stbl_gemv_bf16 alone), its BF16 output into p.eo row yi (the routing weight goes to pf_sum: kOnOutput).
+// stbl_gemv_bf16 alone), its BF16 output into p.eo row yi (the routing weight goes to pf_sum: kOnOutput). STBL_F12 (xs.enc): the
+// f12 kernel, as the decode path's.
 void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
     const Cfg &c = m->c;
     HyPf &f = hy_of(m)->pf;
     const int XW = c.xw, I = c.inter, GI = 2 * I;
+    const auto gemv = xs.enc ? hy_expert_gemv_f12 : hy_expert_gemv;
     auto cols = [&](uint64_t at, int rows, int k, auto xof, auto yof) {  // per expert its pairs, 8 columns a matrix entry
         std::vector<const void *> w;
         std::vector<int> nc;
         std::vector<const float *> x;
         std::vector<float *> y;
         auto flush = [&] {
-            if (!w.empty()) hy_expert_gemv(m, w, nc.data(), x.data(), y.data(), (int)w.size(), rows, k);
+            if (!w.empty()) gemv(m, w, nc.data(), x.data(), y.data(), (int)w.size(), rows, k);
             w.clear(), nc.clear(), x.clear(), y.clear();
         };
         for (int g = 0; g < b.ne; g++)
