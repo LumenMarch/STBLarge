@@ -64,6 +64,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             throw std::runtime_error(at + "the experts' segment table and their arithmetic disagree on the matrices");
         if (l.xop->at != c.router.at) throw std::runtime_error(at + "the routing rule and the experts' arithmetic disagree on where the weights go");
         if (l.xop->matrices == 2 && !l.xop->act2) throw std::runtime_error(at + "two matrices need ExpertOp::act2");
+        if (l.xop->sum_order == SumOrder::kTorchTopk && (l.xop->at != WeightAt::kOnOutput || !l.xop->sum_ids))
+            throw std::runtime_error(at + std::string(m->recipe->name()) + ": ExpertOp::sum_order kTorchTopk needs the weights on the "
+                                     "outputs (kOnOutput) and the routed ids (sum_ids)");
     }
     const char *dsp = getenv("STBL_DSPARK");  // set and not 0: the draft head too
     if (dsp && dsp[0] && strcmp(dsp, "0")) {  // before the cache is sized from free memory

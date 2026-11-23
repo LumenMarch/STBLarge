@@ -246,14 +246,32 @@ std::vector<float> onout_weights(const stbl_model *m, int il, const std::vector<
     return wk;
 }
 
+// The routed experts' sum by ExpertOp::sum_order: kRecipe, its sum (eo) or pf_sum (eo16, the layer-wise prefill's BF16
+// outputs); kTorchTopk, the core's: each position's terms in topk_hand_order, stbl_moe_sum_wx with the op's lanes and flags.
+void op_sum(const ExpertOp &xo, float *out, const float *eo, const uint16_t *eo16, const float *shared, const float *w, const int *ids,
+            int n, int K, int dim, cudaStream_t st) {
+    if (xo.sum_order == SumOrder::kRecipe) {
+        if (eo16) return xo.pf_sum(out, eo16, shared, w, ids, n, K, dim, st);
+        return xo.sum(out, eo, shared, w, ids, n, K, dim, st);
+    }
+    std::vector<float> ws((size_t)n * K);
+    std::vector<int> rk((size_t)n * K);
+    for (int j = 0; j < n; j++) {
+        int *r = rk.data() + (size_t)j * K;
+        topk_hand_order(ids + (size_t)j * K, K, r);
+        for (int t = 0; t < K; t++) ws[(size_t)j * K + t] = w[(size_t)j * K + r[t]];
+    }
+    stbl_moe_sum_wx(out, eo16 ? nullptr : eo, eo16, shared, ws.data(), rk.data(), n, K, dim, xo.sum_lanes, xo.sum_flags, st);
+}
+
 // Layer il's FFN output out [n][dim]: its routed experts' outputs moe_eo [n][K][xw] summed with the shared FFN's moe_out
-// (ExpertOp::sum; w: kOnOutput's routing weights, ids: sum_ids' experts, both host [n][K] or null), or for LatentMoE summed at
+// (op_sum; w: kOnOutput's routing weights, ids: sum_ids' experts, both host [n][K] or null), or for LatentMoE summed at
 // their width into moe_lat and taken to out by the recipe's expert_combine (up-projection, shared FFN, norm).
 void moe_sum(stbl_model *m, int il, float *out, const float *w, const int *ids, int n) {
     const Cfg &c = m->c;
     const ExpertOp &xo = *m->L[il].xop;
-    if (c.xw == c.dim) return xo.sum(out, m->moe_eo, m->moe_out, w, ids, n, c.topk, c.xw, m->st);
-    xo.sum(m->moe_lat, m->moe_eo, nullptr, w, ids, n, c.topk, c.xw, m->st);
+    if (c.xw == c.dim) return op_sum(xo, out, m->moe_eo, nullptr, m->moe_out, w, ids, n, c.topk, c.xw, m->st);
+    op_sum(xo, m->moe_lat, m->moe_eo, nullptr, nullptr, w, ids, n, c.topk, c.xw, m->st);
     m->recipe->expert_combine(m, il, m->moe_lat, m->moe_out, out, n);
 }
 

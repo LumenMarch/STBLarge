@@ -438,8 +438,8 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             for (int j0 = 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
                 const float *wo = L.xop->at == WeightAt::kOnOutput ? wpair.data() + (size_t)j0 * K : nullptr;  // kOnOutput
-                l.xop->pf_sum(p.sub_out, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, wo,
-                              pids.empty() ? nullptr : pids.data() + (size_t)j0 * K, sn, K, c.xw, m->st);
+                op_sum(*l.xop, p.sub_out, nullptr, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, wo,
+                       pids.empty() ? nullptr : pids.data() + (size_t)j0 * K, sn, K, c.xw, m->st);
                 m->recipe->pf_back(m, p, il, j0, sn);
             }
             m->recipe->pf_layer_end(m, p, il);

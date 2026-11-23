@@ -67,6 +67,16 @@ struct ExpertBatch {
 //            2: gate and up merged in one matrix of 2 inter rows (gate, then up; Hy4-flash), act2 reads its halves.
 //   at kInAct: act multiplies the routing weights in; kOnOutput: act gets none, sum multiplies them onto the outputs.
 //   sum_ids: sum takes the routed expert ids (Hy4-flash's reference adds by expert id, each output rounded to BF16 first).
+//   sum_order: kRecipe, the recipe's sum and pf_sum; kTorchTopk, the core's (core/moe_sched.cu op_sum, sum and pf_sum null).
+
+// The order the routed experts' outputs are added in (ExpertOp::sum_order).
+enum class SumOrder : uint8_t {
+    kRecipe,     // the recipe's ExpertOp::sum / pf_sum (DeepSeek-V4.1: fp32, rank order, its own kernels)
+    kTorchTopk,  // the core's: per position the terms in topk_hand_order (core/router.h; the order torch.topk(sorted=False)
+                 // hands them over, as Transformers' grouped_mm experts add them), eo * w (kOnOutput, sum_ids) in sum_lanes
+                 // accumulators with sum_flags (stbl_moe_sum_wx), shared added last; Hy4-flash, GLM-5.3-Flash
+};
+
 struct ExpertOp {
     int matrices;
     WeightAt at;
@@ -95,6 +105,10 @@ struct ExpertOp {
     // (kOnOutput: batch leaves the weights out, pf_sum gets them as sum does, w host [n][K])
     void (*pf_sum)(float *out, const void *eo, const float *shared, const float *w, const int *ids, int n, int K, int dim,
                    cudaStream_t st);
+    SumOrder sum_order = SumOrder::kRecipe;
+    // kTorchTopk: the accumulators torch's sum(dim=1) keeps on the GPU (Hy4-flash, GLM-5.3-Flash: 4, measured by
+    // test_hy4_ops.py / test_glm_ops.py) and stbl_moe_sum_wx's flags (1 BF16 terms, 2 the sum in BF16 before the shared FFN)
+    int sum_lanes = 1, sum_flags = 0;
 };
 
 struct ExpertCache {

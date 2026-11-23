@@ -269,6 +269,14 @@ void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t s
 // Router scores s = sigmoid(logit) in fp32 (core/router.h kSigmoid); _to: into pinned host memory h.
 void stbl_sigmoid(float *s, int n, cudaStream_t st);
 void stbl_sigmoid_to(float *h, const float *s, int n, cudaStream_t st);
+// out[j] = bf16(sum over t of eo[j][r[j][t]] * w[j][t] in fp32, in `lanes` accumulators (term t into t % lanes, then the lanes
+// in order; 1: in t order) (+ shared[j] last when given)); w, r host [n][K], any n, K <= 256 (ops/moe_sum_w.cu).
+void stbl_moe_sum_w(float *out, const float *eo, const float *shared, const float *w, const int *r, int n, int K, int dim,
+                    int lanes, cudaStream_t st);
+// The same with eo16 (BF16 storage; else eo) and flags: 1 BF16 terms bf16(eo * bf16(w)); 2 the sum rounded to BF16 before
+// shared is added (GLM-5.3-Flash: 3). The core's sum for ExpertOp::sum_order kTorchTopk (core/moe_sched.cu op_sum).
+void stbl_moe_sum_wx(float *out, const float *eo, const uint16_t *eo16, const float *shared, const float *w, const int *r, int n,
+                     int K, int dim, int lanes, int flags, cudaStream_t st);
 // h[j] = hc copies of table row tokens[j] (tokens null: row j), n positions.
 void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st);
 // measurement only: e4m3 block sums by MMA and by the tree; FP8 MMA (mma 1) or FP32 FMA throughput.
