@@ -213,6 +213,9 @@ struct stbl_model {
         int j;
     };
     StateList state;  // the recipe's state list (core/state_list.h)
+    // kRecurrent (core/state_list.h): positions of the last forward recorded and kept but not yet folded into the committed
+    // recurrent states (a rollback lowers it), and the parity of the record buffers that hold them (each forward flips it)
+    int rec_pend = 0, rec_par = 0;
     // STBL_SPEC_LOG / STBL_SPEC_CHECK / STBL_SPEC_PF: the rows of the state a guess's front half writes, saved first and put
     // back after (guess_save / guess_restore): the save area and its records (destination, saved copy, floats)
     float *guess_mem = nullptr;

@@ -500,6 +500,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
     // positions done; the drafter's state of them (DSpark: the draft windows of the last positions)
     m->undo.clear(), m->undo_used = 0, m->batch_n = 0;
+    m->rec_pend = 0;  // kRecurrent: the pass folded the last forward's positions and committed its own
     if (m->drafter) m->drafter->pf_end(m, p, n);
     m->pos = P0 + n;
     m->batch_pos0 = m->pos;

@@ -9,7 +9,10 @@ void state_build(stbl_model *m) {
     if (m->drafter) m->drafter->state(m, s);  // the draft head's (layers + block), after the recipe's
     int layers = m->c.layers;
     for (const StateEntry &e : s.e) {
-        if (e.kind == StateKind::kRecurrent) throw std::runtime_error("recurrent state is not handled by the core yet");
+        if (e.kind == StateKind::kRecurrent) {
+            if (e.written) throw std::runtime_error("a recurrent state is never written by a stall-time guess (written false)");
+            s.recurrent = true;
+        }
         layers = std::max(layers, e.layer + 1);
     }
     s.of.assign(layers, {});
@@ -60,7 +63,7 @@ size_t guess_cap(const stbl_model *m) {
         size_t n = 0;
         for (int i : m->state.of[il]) {
             const StateEntry &e = m->state.e[i];
-            if (!e.written) continue;
+            if (!e.written || e.kind == StateKind::kRecurrent) continue;
             const size_t rows = e.kind == StateKind::kRing ? kMaxPos : e.kind == StateKind::kSlot ? (size_t)e.rows
                                                                       : (size_t)((kMaxPos - 1 + e.per - 1) / e.per + 1);
             n += rows * e.row;

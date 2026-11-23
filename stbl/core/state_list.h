@@ -9,8 +9,13 @@ enum class StateKind : uint8_t {
     kAppend,     // position p in row p / per, never rewritten (DeepSeek's compressed KV and index keys, per = the ratio): a
                  // session holds the rows up to the position; a rollback only moves the position back
     kSlot,       // `rows` rows rewritten in place, position p in row p % rows (DeepSeek's compressor half-block state)
-    kRecurrent,  // one state every position updates (GLM-5.3's KDA: snapshot and replay); no recipe declares one yet, and
-                 // the core's undo log and guesses do not handle it (load refuses it)
+    kRecurrent,  // one state (`rows` x `row` floats, whole in a session) that every position updates (GLM-5.3's KDA), kept by
+                 // deferred commit: the buffer always holds the committed state; a forward's kernels read it, first fold into it
+                 // the positions the last forward recorded and kept (stbl_model::rec_pend, from the record buffers of parity
+                 // rec_par), write it back, and record their own positions in the other parity's buffers without committing
+                 // them. So a rollback only lowers rec_pend (no copy), a stall-time guess reads it without writing (its
+                 // `written` is false: nothing to save), a session save folds first (Recipe::state_fold) and the layer-wise
+                 // prefill commits every position it runs. The recipe owns the record buffers.
 };
 
 struct StateEntry {
@@ -31,4 +36,5 @@ struct StateList {
     std::vector<std::vector<int>> of;       // per layer (main, then draft blocks): its entries' indices
     std::vector<int64_t> *hist = nullptr;   // a word per position on the host (DeepSeek: the Engram history): saved, truncated
                                             // by a rollback
+    bool recurrent = false;                 // some entry is kRecurrent (the core keeps rec_pend / rec_par)
 };

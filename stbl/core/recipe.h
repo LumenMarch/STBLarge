@@ -104,6 +104,12 @@ class Recipe {
     }
     // Every buffer later positions read (core/state_list.h), in session order: called once at load, after the buffers exist.
     virtual void state(stbl_model *m, StateList &s) const = 0;
+    // kRecurrent states (core/state_list.h): queue on m->st the fold of the last forward's kept positions (m->rec_pend of them,
+    // in the record buffers of parity m->rec_par) into the committed states, as the recipe's next forward would; the core
+    // calls it before a session save and then sets rec_pend to 0.
+    virtual void state_fold(stbl_model *m) {
+        throw std::runtime_error(std::string(name()) + ": recurrent state without state_fold");
+    }
     // The routed experts' arithmetic of layer il (core/expert_store.h), taken once at load into Layer::xop.
     virtual const ExpertOp &expert_op(int il) const = 0;
     virtual void back(stbl_model *m, int il, int n) = 0;

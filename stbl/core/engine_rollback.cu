@@ -10,6 +10,7 @@ void rollback(stbl_model *m, int keep) {
         CK(cudaStreamSynchronize(m->st));
     }
     m->pos = m->batch_pos0 + keep;
+    m->rec_pend = std::min(m->rec_pend, keep);  // kRecurrent: the dropped positions are never folded (no copy)
     if (m->state.hist) m->state.hist->resize(m->pos);
     m->batch_n = keep;
     m->undo.clear(), m->undo_used = 0;

@@ -89,6 +89,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         m->cost_ready = false;
     }
     m->pos += n;
+    if (m->state.recurrent) m->rec_par ^= 1, m->rec_pend = n;  // kRecurrent: this forward's positions recorded, not yet folded
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
     m->top1_n = screen && m->head_screen == 1 ? n : -1;
     for (int j = 0; j < n; j++) {
