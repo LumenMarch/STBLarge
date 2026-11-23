@@ -367,6 +367,23 @@ void stbl_hy_eager_value_gate(float *out, const float *S, size_t lds, const void
 void stbl_hy_attn_vup_gate(float *out, const float *olat, const void *kvb, const float *gate, int n, int heads, int nope, int vdim,
                       int rank, cudaStream_t st);
 
+// ---- FP8 128 x 128 block-scaled linear layers with dynamic per-128 activation quantization (ops/gemv_fp8_b128.cu; GLM-5.3-Flash).
+// QA128: a k-vector's e4m3 codes (k bytes), then its k / 128 fp32 scales at byte offset k; stbl_qa128_floats(k) floats.
+size_t stbl_qa128_floats(int k);
+// The dot-1 decode kernels (up to 8 columns) for measuring (STBL_FP8B_DEC): 0 one warp per 8 rows over all K, 1 the K-split
+// kernel with scattered fragment loads, 2 (default) with staged 16-byte loads; all bit for bit the same values.
+void stbl_fp8b_set_dec(int v);
+// n columns x + j * xs (floats) quantized into dst + j * ds (floats; ds >= stbl_qa128_floats(k)); k % 128 == 0.
+void stbl_act_quant_b128(float *dst, size_t ds, const float *x, size_t xs, int k, int n, cudaStream_t st);
+// y + j * ys = W (codes [rows][k], block scales ws [ceil(rows / 128)][k / 128]) times QA128 column xq + j * xs, n columns
+// (any n); each column bit for bit the one-column call's. dot: the 128 block's dot product, 1 the official Triton kernel's
+// chain of four m16n8k32 e4m3 MMAs (GLM-5.3-Flash), 0 an fp32 adder tree (ops/gemv_fp8_b128.cu).
+void stbl_gemv_fp8b_n(float *y, size_t ys, const void *w, const float *ws, const float *xq, size_t xs, int rows, int k,
+                      int round_out, int n, int dot, cudaStream_t st);
+// n matrices w[j] (codes [rows][k], their block scales right after at w[j] + rows * k), matrix j with nc[j] <= 8 QA128 columns
+// x[j * 8 + c] -> y[j * 8 + c]; each column bit for bit stbl_gemv_fp8b_n's. 0 (nothing queued): rows or k not multiples of 128.
+int stbl_gemv_fp8b_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k,
+                        int round_out, int dot, cudaStream_t st);
 // h[j] = hc copies of table row tokens[j] (tokens null: row j), n positions.
 void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st);
 // measurement only: e4m3 block sums by MMA and by the tree; FP8 MMA (mma 1) or FP32 FMA throughput.

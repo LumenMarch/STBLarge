@@ -104,6 +104,28 @@ static void launch(void (*k)(E...), dim3 grid, dim3 block, size_t smem, cudaStre
                                  "not a machine fault; report it with the model and the settings");
 }
 
+// The FP8 128-block activation quantization's divisions as the official Triton kernel (kernels-community/finegrained-fp8 v4,
+// fp8_act_quant_inline) compiles them: div.full.f32 (the approximate division; measured by glm-ref's stblarge-glm-fp8chk-1119:
+// the scales equal max|a| * fp32(1/448) at 9,344 of 9,344). STBL_FP8_ACT_DIV=1 (for comparison only): IEEE divisions.
+static int fp8_act_div() {
+    static const int v = [] {
+        const char *e = getenv("STBL_FP8_ACT_DIV");
+        return e && e[0] ? atoi(e) : 0;
+    }();
+    return v;
+}
+__device__ __forceinline__ float div_full(float a, float b) {
+    float r;
+    asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+__device__ __forceinline__ float fp8_act_scale(float amax, int div) { return div ? __fdiv_rn(amax, 448.f) : div_full(amax, 448.f); }
+// a / max(a_s, 1e-12) (the scale as max.f32 floors it), then the e4m3 conversion (cvt.rn.satfinite: saturating at +-448).
+__device__ __forceinline__ uint32_t fp8_act_code(float a, float s, int div) {
+    const float d = fmaxf(s, 1e-12f);
+    return (uint32_t)__nv_fp8_e4m3(div ? __fdiv_rn(a, d) : div_full(a, d)).__x;
+}
+
 // STBL_KOLD=1: the earlier kernels where a faster one with the same arithmetic replaced them (A/B runs); STBL_KOLD=2:
 // only those of the latest round (k_gemv_mxfp4_cv, k_gemv_fp8_cv), which kernels_old(2) asks for.
 static bool kernels_old(int round = 1) {
