@@ -286,6 +286,18 @@ void stbl_moe_sum_w(float *out, const float *eo, const float *shared, const floa
 // shared is added (GLM-5.3-Flash: 3). The core's sum for ExpertOp::sum_order kTorchTopk (core/moe_sched.cu op_sum).
 void stbl_moe_sum_wx(float *out, const float *eo, const uint16_t *eo16, const float *shared, const float *w, const int *r, int n,
                      int K, int dim, int lanes, int flags, cudaStream_t st);
+// ---- small BF16-model operators (ops/bf16_small.cu; first for Hy4-flash, also GLM-5.3-Flash's: the stbl_hy_ names are kept)
+// The reference's RMSNorm on BF16 rows: out = bf16(w * bf16(x * rsqrt(mean(x^2) + eps))), the mean as torch's (fp32 sum times
+// fp32(1 / dim)); row r at x + r * xs, out + r * os.
+void stbl_hy_rms_norm(float *out, size_t os, const float *x, size_t xs, const float *w, int rows, int dim, float eps, cudaStream_t st);
+// x = fp32(x * a), n values (no rounding).
+void stbl_hy_scale(float *x, float a, int n, cudaStream_t st);
+// fp32 BF16 values [n] to BF16 storage, and back.
+void stbl_hy_to_bf16(uint16_t *out, const float *x, int n, cudaStream_t st);
+void stbl_hy_from_bf16(float *out, const uint16_t *x, int n, cudaStream_t st);
+// The hyper-connection's pre mix on n positions' streams S [n][hc][dim]: out [n][dim] = bf16(sum over c of pre[c] * S[c]) (fp32
+// products, added in stream order).
+void stbl_hy_ihc_pre(float *out, const float *S, const float *pre, int hc, int dim, int n, cudaStream_t st);
 // ---- absorbed MLA attention (ops/attn_mla.cu; first for Hy4-flash, also GLM-5.3-Flash's: the stbl_hy_ names are kept): latent
 // KV rows [rank + rope] (Hy4-flash: [kv_a_layernorm(kv_pass) 512 | roped k_rot 64]), BF16
 // The keys of up to 8 query positions: position j's keys are tokens lo[j] .. lo[j] + nk[j] - 1 (ng[j] 0), or the tokens of
