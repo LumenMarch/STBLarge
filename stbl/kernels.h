@@ -273,6 +273,10 @@ void stbl_sigmoid_to(float *h, const float *s, int n, cudaStream_t st);
 // for bit stbl_gemv_bf16(y, w, x, rows, k, round_out, 0). 0 = shape not covered (rows % 4, k % 512, 16-byte alignment).
 int stbl_gemv_bf16_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k,
                         int round_out, cudaStream_t st);
+// The same on f12 blocks (STBL_F12; core/f12_format.h) w[j] with the escape list esc: each column bit for bit
+// stbl_gemv_bf16_cols on the decoded matrix. 0 = shape not covered (rows % 4, k % 512, k > 2040, 16-byte alignment).
+int stbl_gemv_f12_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k,
+                       const uint16_t *esc, int round_out, cudaStream_t st);
 // cnt pairs of merged gate / up rows gu [cnt][2 inter] -> mid [cnt][inter] = bf16(bf16(silu(gate')) * up'), gate' = min(gate,
 // limit), up' = up clamped to +-limit (limit <= 0: no clamp).
 void stbl_swiglu2_bf16(float *mid, const float *gu, int cnt, int inter, float limit, cudaStream_t st);
