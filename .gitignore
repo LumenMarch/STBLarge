@@ -5,3 +5,4 @@ __pycache__/
 *.egg-info/
 /stbl/build/
 /stbl/entconv
+/stbl/f12conv

@@ -20,5 +20,9 @@ libstbl.so: $(KERNEL_SRCS) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.cp
 entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h core/ent_format.h core/crc32c.h
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. entconv.cpp safetensors.cpp -o $@
 
+# the f12 converter (STBL_F12; host only): `stblarge f12-convert` runs it
+f12conv: f12conv.cpp safetensors.cpp safetensors.h core/f12_format.h
+	$(CXX) -O2 -std=c++17 -pthread -I. f12conv.cpp safetensors.cpp -o $@
+
 clean:
 	rm -f libstbl.so
