@@ -42,7 +42,11 @@ int take_slot(stbl_model *m) {
     }
     m->ev_scan_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     m->ev_scans++, m->ev_seen += seen;
-    if (best == ec.lru.end()) throw std::runtime_error("every expert cache slot is being read into");
+    if (best == ec.lru.end())
+        throw std::runtime_error("every expert cache slot is being read into: none of the " + std::to_string(ec.slots) + " slots can be "
+                                 "evicted (the current call's experts, STBL_WAVE's pinned next-layer experts, prefetches still "
+                                 "reading, or lent to the layer-wise prefill); a larger "
+                                 "STBL_CACHE_MAX_GIB, or fewer prefetches (STBL_PREFETCH, STBL_SPEC_CAP)");
     const uint64_t key = *best;
     trace_ev(m, 'V', (int)(key >> 32), (int)(uint32_t)key);
     if (m->pf_adapt && ++m->pa_evn && m->pa_by >= 0) {  // STBL_PF_ADAPT: evicted for a prefetch

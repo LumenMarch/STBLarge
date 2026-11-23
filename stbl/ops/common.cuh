@@ -10,6 +10,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include <stdexcept>
+#include <string>
+
 namespace {
 
 // STBL_PDL (Programmatic Dependent Launch): a kernel may be launched while the one before it on the stream is still
@@ -80,15 +83,25 @@ static bool pdl_on() {
     }();
     return v;
 }
+// An empty grid (no work) is not launched, as before when such a launch failed unnoticed; any other failed launch throws
+// (the kernel would not run and its outputs keep their old values). Not covered: the <<<>>> launches outside launch().
 template <typename... E, typename... A>
 static void launch(void (*k)(E...), dim3 grid, dim3 block, size_t smem, cudaStream_t st, A &&...a) {
+    if (!grid.x || !grid.y || !grid.z) return;
     cudaLaunchAttribute at[1];
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid, cfg.blockDim = block, cfg.dynamicSmemBytes = smem, cfg.stream = st;
     cfg.attrs = at, cfg.numAttrs = pdl_on() ? 1 : 0;
-    cudaLaunchKernelEx(&cfg, k, static_cast<A &&>(a)...);
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, k, static_cast<A &&>(a)...);
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("kernel launch failed: ") + cudaGetErrorName(e) + " (grid " + std::to_string(grid.x) + "x" +
+                                 std::to_string(grid.y) + "x" + std::to_string(grid.z) + ", block " + std::to_string(block.x) + "x" +
+                                 std::to_string(block.y) + "x" + std::to_string(block.z) + ", " + std::to_string(smem) +
+                                 " bytes of dynamic shared memory): the kernel got a shape it was not written for (e.g. more "
+                                 "than 48 KiB of shared memory without raising its limit, or a grid dimension over the limit), "
+                                 "not a machine fault; report it with the model and the settings");
 }
 
 // STBL_KOLD=1: the earlier kernels where a faster one with the same arithmetic replaced them (A/B runs); STBL_KOLD=2:

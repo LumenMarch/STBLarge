@@ -33,6 +33,13 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
 
     m->L.resize(c.layers);
     m->recipe->load(m, g, LoadStep::kWeights);  // the resident weights: upload / upload_f32 count them (stbl_model::resident)
+    {  // the output head: the core reads it as BF16 [vocab][dim] (engine_forward, prefill_pass, spec, head, calib); by its bytes
+        auto u = std::find_if(g_up_list.rbegin(), g_up_list.rend(), [&](const std::pair<const void *, size_t> &x) { return x.first == m->head; });
+        if (!m->head || u == g_up_list.rend() || u->second != (size_t)c.vocab * c.dim * 2)
+            throw std::runtime_error(std::string(m->recipe->name()) + ": the output head is not " + std::to_string((size_t)c.vocab * c.dim * 2) +
+                                     " uploaded bytes: the core reads it as BF16 [vocab][dim] (an F16 head of the same bytes is not told "
+                                     "apart by this check); a head of another type needs its own GEMV in the core");
+    }
     uint64_t expert_bytes = 0;  // a cache slot: the largest expert of any layer
     for (const Layer &l : m->L) expert_bytes = std::max(expert_bytes, l.xs.slot);
     for (int il = 0; il < c.layers; il++) {
@@ -238,6 +245,18 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *fz = getenv("STBL_FUSE"); fz && fz[0]) m->fuse = atoi(fz) & 3;
     if (const char *gm = getenv("STBL_GEMV_MERGE"); gm && gm[0]) m->gmerge = atoi(gm) & 15;
     m->recipe->load(m, g, LoadStep::kSwitches);
+    {  // a necessary condition (take_slot): a forward of kMaxPos positions may hold this layer's routed experts and, with
+       // STBL_WAVE, the next layer's pinned ones at once, and needs one more slot to read into
+        const int need = (m->wave ? 2 : 1) * std::min(kMaxPos * c.topk, c.experts) + 1;
+        if (m->ec.slots < need) {
+            char why[512];
+            snprintf(why, sizeof why, "expert cache too small: %d slots; a forward of %d positions may need %d at once (its routed experts%s "
+                     "and one to read into), %.1f GiB: a larger STBL_CACHE_MAX_GIB (or more slots). A necessary condition only: with "
+                     "it met, a large backlog of prefetches can still use up the cache (take_slot's error)", m->ec.slots, kMaxPos, need,
+                     m->wave ? ", STBL_WAVE's pinned next-layer experts" : "", need * (double)m->ec.slot_bytes / (1 << 30));
+            throw std::runtime_error(why);
+        }
+    }
     CU(cuMemAlloc(&m->d_pos, 4));
     state_build(m);  // every state buffer exists now (the draft head's too)
     {

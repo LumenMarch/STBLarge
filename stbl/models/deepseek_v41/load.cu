@@ -144,7 +144,9 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
     ds_of(m)->eng_heads = (int)(ds_of(m)->primes.size() / ds_of(m)->eng_layers.size() / (ds_of(m)->eng_ngram - 1));
 
     embed_open(m, need(f, "embed.weight"));
-    m->head = upload(f, need(f, "head.weight"));
+    const StTensor &head = need(f, "head.weight");
+    if (head.type != DT_BF16 || head.dims[0] != (uint64_t)c.dim || head.dims[1] != (uint64_t)c.vocab) throw std::runtime_error("unexpected head.weight: the core reads the output head as BF16 [vocab][dim]");
+    m->head = upload(f, head);
     m->out_norm = upload_f32(f, "norm.weight");
     ds_of(m)->layer_ds.resize(c.layers);
     for (int il = 0; il < c.layers; il++) m->L[il].rl = &ds_of(m)->layer_ds[il];
