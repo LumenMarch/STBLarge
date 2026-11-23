@@ -675,10 +675,12 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 if (!(all || (jb ? jb->state.load() == 1 && jb->gu_done.load() >= gu : eleft[U + u].load() == 0))) continue;
                 launched[u] |= 1;
                 trace_ev(m, 'O', il, routed_all[u]);
+                m->land_gu += !all;  // (stbl_pf_disposition) gate / up before the expert's last piece landed
                 run_set(std::vector<int>{u}, 1, &qb);
             }
             if (all && !(launched[u] & 2)) {
                 launched[u] |= 2;
+                m->land_down++;  // (stbl_pf_disposition)
                 run_set(std::vector<int>{u}, 2, &qb);
             }
         }

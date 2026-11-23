@@ -199,10 +199,10 @@ void stbl_blocking(const stbl_model *m, uint64_t *out) {
 }
 
 int stbl_pf_disposition(const stbl_model *m, uint64_t *out, int n) {
-    const uint64_t v[8] = {m->pf_abandoned, m->pf_promo_dem, m->pf_promo_bg, m->pf_demoted, m->pf_early_n,
-                           m->ur ? m->ur->held_wd.load() : 0, m->ur ? m->ur->held_max.load() : 0, m->pf_refined};
-    for (int i = 0; i < n && i < 8; i++) out[i] = v[i];
-    return 8;
+    const uint64_t v[10] = {m->pf_abandoned, m->pf_promo_dem, m->pf_promo_bg, m->pf_demoted, m->pf_early_n,
+                            m->ur ? m->ur->held_wd.load() : 0, m->ur ? m->ur->held_max.load() : 0, m->pf_refined, m->land_gu, m->land_down};
+    for (int i = 0; i < n && i < 10; i++) out[i] = v[i];
+    return 10;
 }
 
 int stbl_guess_stats(const stbl_model *m, uint64_t *out, int n) {
@@ -350,6 +350,9 @@ void stbl_close(stbl_model *m) {
                 (unsigned long long)m->pf_abandoned, (unsigned long long)m->pf_refined, (unsigned long long)m->pf_promo_dem,
                 (unsigned long long)m->pf_promo_bg, (unsigned long long)m->pf_demoted, (unsigned long long)m->pf_early_n,
                 (unsigned long long)(m->ur ? m->ur->held_wd.load() : 0), (unsigned long long)(m->ur ? m->ur->held_max.load() : 0));
+    if (m)
+        fprintf(stderr, "stbl: land-and-compute: gate / up launches before the expert's last piece %llu, early down launches %llu\n",
+                (unsigned long long)m->land_gu, (unsigned long long)m->land_down);
     if (m) nursery_stats(m);  // STBL_NURSERY (experimental)
     if (m && m->pf_defer)
         fprintf(stderr, "stbl: prefetch staging: staged pieces %llu, dropped unused %llu, copied while the GPU waited %llu\n",

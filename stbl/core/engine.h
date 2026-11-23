@@ -164,6 +164,9 @@ struct stbl_model {
     // stbl_pf_disposition (counters only): pf_promoted split into STBL_PF_PROMOTE's pf_demand and the background class's
     // pf_promote; STBL_PF_DEMOTE's moves to the LRU end; prefetch jobs STBL_PF_EARLY issued before the layer's wait
     uint64_t pf_promo_dem = 0, pf_promo_bg = 0, pf_demoted = 0, pf_early_n = 0;
+    // STBL_EXPERT_EARLY=2 (land-and-compute; counters only, the host thread's): gate / up launched before the expert's last
+    // piece landed; down launched as soon as the rest landed, ahead of the layer's other missing experts
+    uint64_t land_gu = 0, land_down = 0;
     int pf_adapt = 0;                // STBL_PF_ADAPT
     static constexpr int kPaB = 3 * 6 * 2;  // buckets: source x rank band x positions
     // per bucket, totals: issued, on time, late, taken, unrouted read, useful pieces, white pieces, white in flight at routing,

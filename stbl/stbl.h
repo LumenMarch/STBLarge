@@ -104,12 +104,14 @@ int stbl_read_wait(const stbl_model *m, uint64_t *out, int n);
 // taken as demand reads, a prefetch routed before it landed. Outside the layer-wise prefill the first two add up to
 // stbl_stats' misses.
 void stbl_blocking(const stbl_model *m, uint64_t *out);
-// The prefetches' fates and holds, always on, cumulative; 8 values (out holds n): abandoned (STBL_PF_ABANDON), promoted to
+// The prefetches' fates and holds, always on, cumulative; 10 values (out holds n): abandoned (STBL_PF_ABANDON), promoted to
 // demand (STBL_PF_PROMOTE), promoted from the background class (STBL_DS_NOWAIT's reads its layer waits for), demoted to the
 // LRU end (STBL_PF_DEMOTE), prefetch jobs issued before the layer's wait (STBL_PF_EARLY), the io_uring reader's checks for
 // a piece to start that stopped at a prefetch cap (counted per check, whether or not a prefetch piece was queued; not the
 // number of prefetches held): beside demand pieces (STBL_PF_WITH_DEMAND), at the in-flight cap (STBL_URING_PF); dropped by
-// the next guess (STBL_PF_REFINE). Taken and cancelled ones are in stbl_blocking / stbl_prefetch. Returns 8.
+// the next guess (STBL_PF_REFINE); then STBL_EXPERT_EARLY=2's launches (land-and-compute): an expert's gate / up before its
+// last piece landed, its down as soon as the rest landed. Taken and cancelled ones are in stbl_blocking / stbl_prefetch.
+// Returns 10.
 int stbl_pf_disposition(const stbl_model *m, uint64_t *out, int n);
 // The guesses, always on, cumulative; 209 values (out holds n), by whether the layer stalled (its read wait over 50 us; 0 no,
 // 1 yes): [0, 192) its prefetches counted at its routing, [stalled][source][rank band][outcome] -- source 0 the next layer's

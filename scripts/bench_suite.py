@@ -297,8 +297,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
             lib.stbl_guess_stats(m, gs, 209)
             c["gs"] = list(gs)
         if has_pd:
-            pd = (ctypes.c_uint64 * 8)()
-            lib.stbl_pf_disposition(m, pd, 8)
+            pd = (ctypes.c_uint64 * 10)()
+            lib.stbl_pf_disposition(m, pd, 10)
             c["pd"] = list(pd)
         return c
 
@@ -312,7 +312,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
 
     IO = ["demand", "prefetch", "background", "draft", "rows", "prefill", "pf_used", "pf_wasted"]
     PD = ["abandoned", "promoted_demand", "promoted_background", "demoted", "issued_early", "cap_checks_beside_demand", "cap_checks_inflight",
-          "dropped_next_guess"]
+          "dropped_next_guess", "land_gate_up_early", "land_down_early"]
 
     def counter_fields(d, steps, passes, pre=None):  # 解码期的差值 -> json 字段（pre：预填段的差值；None 时给每层等读盘）
         pf = d["pf"]
