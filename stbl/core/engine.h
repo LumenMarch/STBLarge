@@ -29,6 +29,7 @@ struct stbl_model {
     // else f.fd (buffered)
     std::vector<int> rfd;
     bool direct = false;
+    F12Store *f12 = nullptr;  // STBL_F12 (core/f12_store.cu): the experts' f12 form, when the load took it
     std::vector<uint8_t *> rstage;
     std::vector<cudaStream_t> rstream;
     std::vector<int> last_route;

@@ -386,5 +386,10 @@ void stbl_close(stbl_model *m) {
     }
     if (m && m->direct)
         for (int d : m->rfd) close(d);
+    if (m && m->f12) {  // STBL_F12: buffered descriptors are the f12 files' own (the shards' are m->f's)
+        if (!m->direct)
+            for (size_t i = m->f12->shard0; i < m->rfd.size(); i++) close(m->rfd[i]);
+        delete m->f12;
+    }
     delete m;  // device memory is released with the process
 }

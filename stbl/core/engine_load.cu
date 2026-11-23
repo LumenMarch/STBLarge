@@ -44,6 +44,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                                      " uploaded bytes: the core reads it as BF16 [vocab][dim] (an F16 head of the same bytes is not told "
                                      "apart by this check); a head of another type needs its own GEMV in the core");
     }
+    m->f12 = f12_open(m, dir);  // STBL_F12: the MoE layers' segments turned to the f12 directory's blocks (core/f12_store.cu)
     uint64_t expert_bytes = 0;  // a cache slot: the largest expert of any layer
     for (const Layer &l : m->L) expert_bytes = std::max(expert_bytes, l.xs.slot);
     for (int il = 0; il < c.layers; il++) {
@@ -56,6 +57,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
         check_layout(l.xs, "layer " + std::to_string(il));
         l.xop = &m->recipe->expert_op(il);
+        if (l.xs.enc) {  // STBL_F12: the recipe's arithmetic on f12 blocks
+            if (!l.xop->f12) throw std::runtime_error(std::string("STBL_F12: ") + m->recipe->name() + " has no f12 form of its experts' arithmetic (ExpertOp::f12)");
+            l.xop = l.xop->f12;
+        }
         // the core's expert loops (moe, the stall-time wave, the guesses' approximate sums, the prefill's sum) have the branches
         // for the forms of core/expert_store.h: two or three matrices, the weights in the act or on the outputs; experts at
         // another width than the model's (LatentMoE) go through the recipe's expert_combine (moe_sum)
@@ -125,6 +130,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 p.bytes / (double)(1 << 30));
     }
     slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
+    if (m->f12 && m->nur_n) throw std::runtime_error("STBL_F12 with STBL_NURSERY is not supported");
     double head_gib = -1;  // the headroom the cache was sized with (STBL_MEMGUARD's growth keeps it)
     if (slots <= 0) {
         // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
@@ -197,6 +203,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             if (d >= 0) close(d);
         m->rfd = f.fd;
     }
+    if (m->f12) f12_fds(m);  // the f12 files' descriptors after the shards'
     m->recipe->load(m, g, LoadStep::kFiles);
     // the machine's numbers (core/calib.cu: calib.json, or measured once) and the switches derived from them and the model
     // (core/knobs.cu; set in the environment, a switch keeps its value)
@@ -210,7 +217,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             kn.evict_tail, kn.evict_long_tail);
     m->ev_soft_k = kn.heat_soft_k;  // STBL_HEAT_SOFT's K: its environment below
     if (const char *cc = getenv("STBL_CACHE_CHECK"); cc && cc[0] && atoi(cc)) {  // keyed by the pieces' O_DIRECT fds
-        for (size_t i = 0; i < m->rfd.size(); i++) m->cc_fd[m->rfd[i]] = open(f.paths[i].c_str(), O_RDONLY);
+        for (size_t i = 0; i < m->rfd.size(); i++)
+            m->cc_fd[m->rfd[i]] = open((i < f.paths.size() ? f.paths[i] : m->f12->paths[i - f.paths.size()]).c_str(), O_RDONLY);
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: every piece the io_uring reader lands compared with the file (%s); not checked: "
                 "STBL_URING=0's staged reads (land_piece), the layer-wise prefill's expert pool\n",
                 m->dslot ? "direct reads, in the host NUMA slot" : "staged reads, read back from the device slot after their copy");

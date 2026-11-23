@@ -65,7 +65,7 @@ int take_slot(stbl_model *m) {
 
 // Whether two layers' experts have the same segments (the file offsets aside).
 bool same_layout(const ExpertLayout &a, const ExpertLayout &b) {
-    if (a.nseg != b.nseg || a.matrices != b.matrices || a.slot != b.slot) return false;
+    if (a.nseg != b.nseg || a.matrices != b.matrices || a.slot != b.slot || a.enc != b.enc) return false;
     for (int p = 0; p < a.nseg; p++) {
         const ExpSeg &x = a.seg[p], &y = b.seg[p];
         if (x.at != y.at || x.bytes != y.bytes || x.scale_at != y.scale_at || x.sdiv != y.sdiv || x.mat != y.mat ||

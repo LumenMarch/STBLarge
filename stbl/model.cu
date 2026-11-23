@@ -245,6 +245,7 @@ struct PfAlloc;
 
 namespace {
 #include "core/router.h"
+#include "core/f12_format.h"
 #include "core/expert_store.h"
 #include "core/memguard.h"
 #include "core/engine_types.h"
@@ -307,6 +308,7 @@ namespace {
 #include "prefill.cuh"
 #include "core/memguard.cu"
 #include "core/bw_probe.cu"
+#include "core/f12_store.cu"
 #include "core/engine_load.cu"
 
 }  // namespace
