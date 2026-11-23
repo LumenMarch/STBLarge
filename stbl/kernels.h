@@ -269,6 +269,15 @@ void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t s
 // Router scores s = sigmoid(logit) in fp32 (core/router.h kSigmoid); _to: into pinned host memory h.
 void stbl_sigmoid(float *s, int n, cudaStream_t st);
 void stbl_sigmoid_to(float *h, const float *s, int n, cudaStream_t st);
+// n <= kMxBatch BF16 matrices w[j] (rows x k), matrix j with nc[j] <= 8 columns x[j * 8 + c] -> y[j * 8 + c]; each column bit
+// for bit stbl_gemv_bf16(y, w, x, rows, k, round_out, 0). 0 = shape not covered (rows % 4, k % 512, 16-byte alignment).
+int stbl_gemv_bf16_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k,
+                        int round_out, cudaStream_t st);
+// cnt pairs of merged gate / up rows gu [cnt][2 inter] -> mid [cnt][inter] = bf16(bf16(silu(gate')) * up'), gate' = min(gate,
+// limit), up' = up clamped to +-limit (limit <= 0: no clamp).
+void stbl_swiglu2_bf16(float *mid, const float *gu, int cnt, int inter, float limit, cudaStream_t st);
+// out = bf16(bf16(silu(g)) * u), n values.
+void stbl_silu_mul_bf16(float *out, const float *g, const float *u, int n, cudaStream_t st);
 // out[j] = bf16(sum over t of eo[j][r[j][t]] * w[j][t] in fp32, in `lanes` accumulators (term t into t % lanes, then the lanes
 // in order; 1: in t order) (+ shared[j] last when given)); w, r host [n][K], any n, K <= 256 (ops/moe_sum_w.cu).
 void stbl_moe_sum_w(float *out, const float *eo, const float *shared, const float *w, const int *r, int n, int K, int dim,
