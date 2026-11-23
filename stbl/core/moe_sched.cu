@@ -163,8 +163,7 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
         for (int j = 0; j < P; j++) {
             const float *s = m->sp_rh + (size_t)j * E;
             const std::vector<int> o = top_k(s, l.bias_h, E, K);
-            float sum = 0.f;
-            for (int e : o) sum += s[e];
+            const float sum = route_sum(c.router, s, o.data(), K);
             for (int e : o) {
                 const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
                 auto it = m->ec.where.find(key);
@@ -296,7 +295,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     std::vector<int> routed_all;  // distinct experts of all positions, by position then rank
     for (int j = 0; j < n; j++) {
         order[j] = top_k(sc.data() + (size_t)j * E, l.bias_h, E, K);
-        for (int i = 0; i < K; i++) sum[j] += sc[(size_t)j * E + order[j][i]];
+        sum[j] = route_sum(c.router, sc.data() + (size_t)j * E, order[j].data(), K);
         for (int e : order[j])
             if (std::find(routed_all.begin(), routed_all.end(), e) == routed_all.end()) routed_all.push_back(e);
     }

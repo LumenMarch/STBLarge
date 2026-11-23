@@ -196,8 +196,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                                                          : top_k(sc, L.bias_h, E, K);
                 if (j >= n - p.keep)
                     for (int e : order) keep_cur[e] = 1;
-                float sum = 0.f;
-                for (int i = 0; i < K; i++) sum += sc[order[i]];
+                const float sum = route_sum(c.router, sc, order.data(), K);
                 if (m->dump_moe) routes.insert(routes.end(), order.begin(), order.end());
                 if (L.xop->sum_ids) pids.insert(pids.end(), order.begin(), order.end());
                 for (int i = 0; i < K; i++) {

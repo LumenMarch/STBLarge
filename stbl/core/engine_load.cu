@@ -25,6 +25,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (!c.xw) c.xw = c.dim;
     if (c.router.n_group != 1 || c.router.topk_group != 1) throw std::runtime_error("grouped expert selection is not supported");
     if (c.router.fn != ScoreFn::kSqrtSoftplus && c.router.fn != ScoreFn::kSigmoid) throw std::runtime_error("no kernel for the router's score function");
+    if (c.router.sum_rule == SumRule::kPairTree && (c.topk < 1 || c.topk > 64 || (c.topk & (c.topk - 1))))
+        throw std::runtime_error(std::string(m->recipe->name()) + ": the router's pair-tree sum (RouterSpec::sum_rule kPairTree) takes a power "
+                                 "of 2 up to 64 routed experts; the checkpoint's routed experts per token (Cfg::topk, from the config's "
+                                 "num_experts_per_tok) is " + std::to_string(c.topk));
     m->ctx = ctx;
     // the compute stream at the highest priority: work on the copy streams only takes the SMs it leaves
     int prio_lo, prio_hi;
