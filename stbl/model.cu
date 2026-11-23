@@ -277,6 +277,7 @@ namespace {
 #define STBL_MODEL_PART STBL_PART_MOE
 #include "build/models.gen.cuh"
 #include "core/moe_sched.cu"
+#include "core/draft_moe.cu"  // a draft head's MoE layer through the core's cache (group_moe)
 #define STBL_MODEL_PART STBL_PART_ATTN
 #include "build/models.gen.cuh"
 #include "core/row_table.cu"
