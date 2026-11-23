@@ -2,6 +2,8 @@
 // A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
 #include "ops/common.cuh"
 
+#include <algorithm>
+
 namespace {
 
 // Router scores: s = sqrt(softplus(logit)) (softplus threshold 20 as torch).
@@ -49,10 +51,12 @@ void stbl_rows_eq(int *eq, const float *a, const float *b, int rows, int dim, cu
     if (rows > 0) k_rows_eq<<<rows, 256, 0, st>>>(eq, a, b, dim);
 }
 void stbl_rows_copy(float *dst, const float *src, const int *d, const int *s, int n, int dim, cudaStream_t st) {
-    if (n <= 0) return;
-    RowsMap mp;
-    for (int c = 0; c < n; c++) mp.d[c] = d[c], mp.s[c] = s[c];
-    k_rows_copy<<<dim3(4, n), 256, 0, st>>>(dst, src, mp, dim);
+    for (int r0 = 0; r0 < n; r0 += 64) {  // RowsMap holds 64 rows: one launch per 64 (any n)
+        const int k = std::min(64, n - r0);
+        RowsMap mp;
+        for (int c = 0; c < k; c++) mp.d[c] = d[r0 + c], mp.s[c] = s[r0 + c];
+        k_rows_copy<<<dim3(4, k), 256, 0, st>>>(dst, src, mp, dim);
+    }
 }
 void stbl_sqrt_softplus_to(float *h, const float *s, int n, cudaStream_t st) {
     launch(k_sqrt_softplus_to, GRID(n, 256), 256, 0, st, h, s, n);

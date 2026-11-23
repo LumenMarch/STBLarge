@@ -487,7 +487,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     for (int s : pool_free) m->free_slots.push_back(s);
     if (p.timing) {
         fprintf(stderr, "stbl: prefill reads %lu experts (%.1f GB), host waits for them %.2fs\n", (unsigned long)rd.reads,
-                rd.reads * (double)m->L[0].xs.slot / 1e9, p.read_wait);
+                rd.reads * (double)m->ec.slot_bytes / 1e9, p.read_wait);
         p.read_wait = 0;
     }
     if (p.retain)

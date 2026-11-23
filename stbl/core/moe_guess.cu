@@ -88,14 +88,14 @@ void spec_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
     m->st = main;
 }
 
-// Layer t's uncached (or still being prefetched) experts among the positions' top kRankMax under the guess (sp_rh + bias),
+// Layer t's uncached (or still being prefetched) experts among the positions' top max(kRankMax, 2 topk) under the guess (sp_rh + bias),
 // in each position's rank among all experts, interleaved by rank (interleave_topk; a softmax over the uncached ones only
 // would put a position's 7th or 8th expert first whenever its top-k are all cached).
 std::vector<int> spec_rank(const stbl_model *m, int t, int n) {
     const int E = m->c.experts;
     const std::vector<float> s(m->sp_rh, m->sp_rh + (size_t)n * E);
     std::vector<int> out;
-    for (int e : interleave_topk(s, m->L[t].bias_h, n, E, std::min(E, m->spec_rule ? m->spec_topk : kRankMax))) {
+    for (int e : interleave_topk(s, m->L[t].bias_h, n, E, std::min(E, m->spec_rule ? m->spec_topk : std::max(kRankMax, 2 * m->c.topk)))) {
         const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
         auto jb = m->pf_jobs.find(key);
         if (!resident(m, key) || (jb != m->pf_jobs.end() && jb->second->state.load() < 2)) out.push_back(e);
