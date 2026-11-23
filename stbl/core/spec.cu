@@ -47,7 +47,35 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             stbl_gemv_bf16_n(m->logits, m->head, m->xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, n, m->st);
         }
     };
-    if (!rule) head();
+    // Drafter::serial_head (Hy4-flash's DFly): draft k's row of the output head alone, once head_input has put its input in
+    // row k of m->xn (head1: as head on that row; screen1: as the STBL_DS_SCREEN scores below on that row)
+    const bool serial = dr->serial_head();
+    auto head1 = [&](int k) {
+        const float *x = m->xn + (size_t)k * c.dim;
+        float *xq = m->xq + (size_t)k * c.dim, *y = m->logits + (size_t)k * c.vocab;
+        if (dh.head8) {
+            stbl_act_quant_fp8_to(xq, x, c.dim, m->st);
+            stbl_gemv_fp8_n(y, dh.head8, dh.head8_s, xq, c.vocab, c.dim, 0, 1, m->st);
+        } else if (dh.head6) {
+            stbl_act_quant_fp8_to(xq, x, c.dim, m->st);
+            stbl_gemv_mx6_n(y, dh.head6, xq, (size_t)c.dim, c.vocab, c.dim, 1, m->st);
+        } else {
+            stbl_gemv_bf16_n(y, m->head, x, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
+        }
+    };
+    auto screen1 = [&](int k) {
+        float *xq = m->xq + (size_t)k * c.dim;
+        stbl_act_quant_fp8_to(xq, m->xn + (size_t)k * c.dim, c.dim, m->st);
+        const void *wp = dh.q4, *sp = dh.q4_s;
+        const float *xs[1] = {xq};
+        float *ys[1] = {m->logits + (size_t)k * c.vocab};
+        const int one = 1;
+        stbl_gemv_mxfp4_cols_split(&wp, &sp, &one, xs, ys, 1, c.vocab, c.dim, m->st);
+        stbl_norm_ru(dh.xnorm + k, xq, 1, c.dim, m->st);
+        if (dh.chk && dh.head6) stbl_gemv_mx6_n(dh.chk + (size_t)k * c.vocab, dh.head6, xq, (size_t)c.dim, c.vocab, c.dim, 1, m->st);
+        else if (dh.chk) stbl_gemv_fp8_n(dh.chk + (size_t)k * c.vocab, dh.head8, dh.head8_s, xq, c.vocab, c.dim, 0, 1, m->st);
+    };
+    if (!rule && !serial) head();
     dr->features(m, n);  // also completes the blocks (and the output head)
     trace_ev(m, 'h', 0, 0);
     const int R = dr->ctx_dim();  // the draft context's width (DSpark: the markov embedding's)
@@ -69,7 +97,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             const double ext = k < B ? 0.0 : cl.ext_bias;
             return 1 / (1 + exp(-((mg ? cl.mg_w[0] * cf + cl.mg_w[1] + cl.mg_w[2] * margin : cl.acc_a * cf + cl.acc_b) + ext)));
         };
-        const int V = m->draft_vocab > 0 && dh.head8 ? std::min(m->draft_vocab, c.vocab) : c.vocab;  // rows scored
+        const int V = !serial && m->draft_vocab > 0 && dh.head8 ? std::min(m->draft_vocab, c.vocab) : c.vocab;  // rows scored
         std::vector<float> hvv(R + 2);  // host: the context of the newest draft, then its top two values
         float *hv = hvv.data();
         int id[kMaxPos];
@@ -81,7 +109,11 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         auto step = [&](int k) {  // draft k: (with the first, the output head,) the bias, argmax and the next context
             const auto t0 = clk::now();
             steps++;
-            if (k == 0 && V == c.vocab) {
+            if (serial) {
+                dr->head_input(m, k);
+                if (exact) head1(k);
+                else screen1(k);
+            } else if (k == 0 && V == c.vocab) {
                 if (exact) head();
                 else {
                     stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
@@ -131,7 +163,8 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
                 if (cnt > kScreenCap) {  // too many candidates: the full head from here on
                     dh.full++;
                     exact = true;
-                    head();
+                    if (serial) head1(k);
+                    else head();
                     pick();  // the bias is still that of draft k; the next embedding comes from the new id
                     CK(cudaStreamSynchronize(m->st));
                 }
@@ -179,6 +212,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
     for (int k = 0; k < n; k++) {  // on the device: the bias of the previous token's context, then argmax
         if (k == 0) dr->ctx_token(m, token);
         else dr->ctx_draft(m, dh.ids + k - 1);
+        if (serial) dr->head_input(m, k), head1(k);
         CK(cudaMemcpyAsync(dh.ctxs + (size_t)k * R, dr->ctx_dev(), R * 4, cudaMemcpyDeviceToDevice, m->st));
         const float *bias = dr->bias(m);
         stbl_argmax_add(dh.ids + k, m->logits + (size_t)k * c.vocab, bias, c.vocab, dh.pv, dh.pi, m->st);

@@ -97,6 +97,12 @@ class Drafter {
     virtual void ctx_token(stbl_model *m, int token) = 0;
     virtual void ctx_draft(stbl_model *m, const int *dev_id) = 0;
     virtual const float *bias(stbl_model *m) = 0;
+    // A drafter whose draft k's output-head input depends on draft k - 1 (serial_head(); Hy4-flash's DFly: its hidden
+    // correction reads the embedding of the token before the draft): blocks leaves nothing in m->xn, and before draft k's
+    // output head the core calls head_input(m, k), which queues row k of m->xn from the context ctx_token / ctx_draft set
+    // last (the token before draft k); the core then runs the output head row by row (STBL_DRAFT_VOCAB unused).
+    virtual bool serial_head() const { return false; }
+    virtual void head_input(stbl_model *m, int k) {}
     // Draft k's confidence logit from the features and its context (ctx_dim() floats on the host).
     virtual float confidence(int k, const float *ctx) const = 0;
     // (experimental: STBL_DSGUESS / STBL_COSTLOG) after features, in a round without a rule
