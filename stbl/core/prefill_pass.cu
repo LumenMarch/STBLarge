@@ -438,8 +438,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             for (int j0 = 0; j0 < n; j0 += S) {
                 const int sn = std::min(S, n - j0);
                 const float *wo = L.xop->at == WeightAt::kOnOutput ? wpair.data() + (size_t)j0 * K : nullptr;  // kOnOutput
-                op_sum(*l.xop, p.sub_out, nullptr, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, wo,
-                       pids.empty() ? nullptr : pids.data() + (size_t)j0 * K, sn, K, c.xw, m->st);
+                const int *ids = pids.empty() ? nullptr : pids.data() + (size_t)j0 * K;
+                if (c.xw == c.dim) {
+                    op_sum(*l.xop, p.sub_out, nullptr, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, wo, ids, sn, K, c.xw, m->st);
+                } else {  // LatentMoE: the sum at the experts' width, then the recipe's combine (as moe_sum and expert_combine)
+                    op_sum(*l.xop, p.lat, nullptr, p.eo + (size_t)j0 * K * c.xw, nullptr, wo, ids, sn, K, c.xw, m->st);
+                    m->recipe->pf_combine(m, p, il, j0, sn);
+                }
                 m->recipe->pf_back(m, p, il, j0, sn);
             }
             m->recipe->pf_layer_end(m, p, il);

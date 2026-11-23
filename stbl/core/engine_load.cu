@@ -93,7 +93,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *hs = getenv("STBL_HEAD_SCREEN");
     m->head_screen = hs && hs[0] ? atoi(hs) : m->dh.head8 || m->dh.head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
-    if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
+    if (!m->recipe->pf_layerwise())
+        fprintf(stderr, "stbl: %s has no layer-wise prefill: prompts run as forwards of %d positions\n", m->recipe->name(), kMaxPos);
+    else if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
         m->lwp = new PfState();
         PfState &p = *m->lwp;
         auto env = [](const char *k, int d) {
@@ -115,9 +117,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
         if (m->L[0].kind == LayerKind::kDense && !m->recipe->pf_dense_layers())
             throw std::runtime_error(std::string(m->recipe->name()) + ": no dense layers in the layer-wise prefill: STBL_PREFILL_LAYERWISE=0");
-        if (c.xw != c.dim)  // its sum (ExpertOp::pf_sum) adds the shared FFN at one width
-            throw std::runtime_error("the layer-wise prefill does not run experts at another width than the model's (LatentMoE) "
-                                     "yet: STBL_PREFILL_LAYERWISE=0");
+        if (c.xw != c.dim && !m->recipe->pf_combines())  // its sum (ExpertOp::pf_sum) adds the shared FFN at one width
+            throw std::runtime_error(std::string(m->recipe->name()) + ": no LatentMoE combine in the layer-wise prefill: STBL_PREFILL_LAYERWISE=0");
         pf_alloc(m, p, p.cap, nullptr);  // counts only
         fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
                 p.bytes / (double)(1 << 30));

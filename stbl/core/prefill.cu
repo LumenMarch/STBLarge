@@ -33,6 +33,7 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     a.host(p.mats_h, mb);
     p.mats_d = (uint8_t *)a.raw(mb);
     p.mats_used = 0;
+    if (c.xw != c.dim) p.lat = a.dev(S * c.xw);  // LatentMoE only (Recipe::pf_combine)
     m->recipe->pf_alloc(m, p, a);
     if (base) CK(cudaMemsetAsync(base, 0, p.bytes, m->st));  // zeroed, as cudaMalloc + memset gave them
 }

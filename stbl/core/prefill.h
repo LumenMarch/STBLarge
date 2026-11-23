@@ -21,6 +21,7 @@ struct PfState {
     float *xn = nullptr;       // [sub][dim]: the FFN input (the routers'), the output head's input (pf_final)
     float *xqs = nullptr;      // pf_linear's quantized input
     float *sub_out = nullptr;  // [sub][dim]: the experts' sum with the shared FFN (pf_back's input)
+    float *lat = nullptr;      // [sub][xw]: LatentMoE (Cfg::xw != dim): the routed experts' sum at their width (pf_combine's input)
     float *router = nullptr, *router2 = nullptr;
     uint16_t *emb_stage = nullptr;  // pinned [sub][dim]
     void *emb_dev = nullptr;        // [sub][dim] bf16

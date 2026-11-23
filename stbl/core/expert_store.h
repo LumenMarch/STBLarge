@@ -102,7 +102,8 @@ struct ExpertOp {
     // (ExpertBatch), each pair's output into its row of p.eo (bf16: the values the decode path's sum adds); and that sum,
     // out [n][dim] = shared + eo [n][K][dim] (bf16)
     void (*batch)(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);
-    // (kOnOutput: batch leaves the weights out, pf_sum gets them as sum does, w host [n][K])
+    // (kOnOutput: batch leaves the weights out, pf_sum gets them as sum does, w host [n][K]; LatentMoE: shared null, the
+    // recipe's pf_combine adds it)
     void (*pf_sum)(float *out, const void *eo, const float *shared, const float *w, const int *ids, int n, int K, int dim,
                    cudaStream_t st);
     SumOrder sum_order = SumOrder::kRecipe;

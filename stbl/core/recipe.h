@@ -138,6 +138,15 @@ class Recipe {
     virtual void pf_dense(stbl_model *m, PfState &p, int il, int j0, int sn) {
         throw std::runtime_error(std::string(name()) + ": no dense layers in the layer-wise prefill");
     }
+    // LatentMoE (expert_width() not the model width) in the layer-wise prefill, when pf_combines(): per sub-chunk the routed
+    // experts' sum p.lat [sn][xw] (ExpertOp::pf_sum without the shared FFN) with the shared FFN's output (p.shared rows j0..)
+    // into p.sub_out [sn][dim], bit for bit expert_combine's. Without pf_combines() the load refuses the prefill for such a model.
+    virtual bool pf_combines() const { return false; }
+    virtual void pf_combine(stbl_model *m, PfState &p, int il, int j0, int sn) {
+        throw std::runtime_error(std::string(name()) + ": no LatentMoE combine in the layer-wise prefill");
+    }
+    // false: the recipe has no layer-wise prefill; the load leaves it off and stbl_prefill runs forwards of kMaxPos positions.
+    virtual bool pf_layerwise() const { return true; }
     virtual void pf_layer_end(stbl_model *m, PfState &p, int il) {}
     virtual void pf_final(stbl_model *m, PfState &p, int j) = 0;
     virtual void pf_end(stbl_model *m, PfState &p, bool ok) {}
