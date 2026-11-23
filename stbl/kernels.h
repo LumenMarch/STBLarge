@@ -286,6 +286,29 @@ void stbl_moe_sum_w(float *out, const float *eo, const float *shared, const floa
 // shared is added (GLM-5.3-Flash: 3). The core's sum for ExpertOp::sum_order kTorchTopk (core/moe_sched.cu op_sum).
 void stbl_moe_sum_wx(float *out, const float *eo, const uint16_t *eo16, const float *shared, const float *w, const int *r, int n,
                      int K, int dim, int lanes, int flags, cudaStream_t st);
+// Interleaved RoPE: table [ctx][rope / 2][cos, sin] (BF16 values) from inv_freq [rope / 2] (device); stbl_rope_il rotates,
+// in rows x + j * xstride of n positions pos0 + j, `heads` heads of `width` floats, the rope floats from `off`, BF16 results.
+void stbl_rope_table_il(float *table, const float *inv_freq, int rope, int ctx, cudaStream_t st);
+void stbl_rope_il(float *x, size_t xstride, int n, int heads, int width, int off, int rope, const float *table, int pos0,
+                  cudaStream_t st);
+void stbl_rope_il_dev(float *x, size_t xstride, int n, int heads, int width, int off, int rope, const float *table, const int *dpos,
+                      cudaStream_t st);
+// 4-token groups g0 .. g0 + count - 1 of BF16 index keys tk [positions][128] pooled (gated softmax over the slots, key norm,
+// RoPE at the group's first position) into out [g][128] (BF16 values); and nq <= 8 queries' group scores (sum over heads of
+// w * relu(q . key)) of groups 0 .. n[y] - 1 into score + y * lds.
+void stbl_pool4_keys(float *out, const void *tk, int g0, int count, const float *wkv, const float *wg, const float *ape,
+                     const float *kw, float eps, const float *table, int rope, cudaStream_t st);
+void stbl_group_score(float *score, size_t lds, const float *q, const float *w, const float *keys, const int *n, int max_n, int nq,
+                      int heads, cudaStream_t st);
+// The same with the positions from the device (a CUDA graph's replay): the groups completed by positions *dpos .. *dpos + npos -
+// 1; query y's count (*dpos + y) / 4 from dense_max on, else 0, max_n bounding them.
+void stbl_pool4_keys_dev(float *out, const void *tk, const int *dpos, int npos, const float *wkv, const float *wg, const float *ape,
+                         const float *kw, float eps, const float *table, int rope, cudaStream_t st);
+void stbl_group_score_dev(float *score, size_t lds, const float *q, const float *w, const float *keys, const int *dpos, int dense_max,
+                          int max_n, int nq, int heads, cudaStream_t st);
+// stbl_group_score with each dot product times qk_scale (fp32) before the relu (GLM-5.3-Flash's k-pool indexer).
+void stbl_group_score_s(float *score, size_t lds, const float *q, const float *w, const float *keys, const int *n, int max_n,
+                        int nq, int heads, float qk_scale, cudaStream_t st);
 // ---- small BF16-model operators (ops/bf16_small.cu; first for Hy4-flash, also GLM-5.3-Flash's: the stbl_hy_ names are kept)
 // The reference's RMSNorm on BF16 rows: out = bf16(w * bf16(x * rsqrt(mean(x^2) + eps))), the mean as torch's (fp32 sum times
 // fp32(1 / dim)); row r at x + r * xs, out + r * os.
