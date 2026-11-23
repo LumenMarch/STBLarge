@@ -31,8 +31,10 @@ echo '{"architecture": "ZzFakeForCausalLM", "dir": "~/models/zz-fake", "repo": "
 sh "$tree/stbl/gen_models.sh" || { echo "autoreg: gen_models failed"; exit 2; }
 fail=0
 got=$(grep '^#include' "$tree/stbl/build/models.gen.cuh" | tr '\n' ' ')
-want='#include "../models/deepseek_v41/model.cuh" #include "../models/zz_fake/model.cuh" '
-if [ "$got" = "$want" ]; then echo "autoreg: models.gen.cuh collects deepseek_v41, zz_fake"; else echo "autoreg: models.gen.cuh: $got"; fail=1; fi
+types=$(cd "$tree/stbl/models" && LC_ALL=C; for d in */; do [ -f "$d/model.cuh" ] && printf '%s,' "${d%/}"; done)
+types=${types%,}  # every model directory of the tree (deepseek_v41 and any recipe branch's), zz_fake among them
+want=$(for t in $(echo "$types" | tr ',' ' '); do printf '#include "../models/%s/model.cuh" ' "$t"; done)
+if [ "$got" = "$want" ]; then echo "autoreg: models.gen.cuh collects $types"; else echo "autoreg: models.gen.cuh: $got"; fail=1; fi
 for t in zz_fake nobody; do mkdir -p "$out/ckpt-$t" && echo "{\"model_type\": \"$t\"}" > "$out/ckpt-$t/config.json"; done
 mkdir -p "$out/ckpt-arch" && echo '{"architectures": ["ZzFakeForCausalLM"]}' > "$out/ckpt-arch/config.json"
 mkdir -p "$out/ckpt-ds" && echo '{"model_type": "deepseek_v41"}' > "$out/ckpt-ds/config.json"
@@ -45,7 +47,7 @@ mkdir -p "$out/ckpt-ds" && echo '{"model_type": "deepseek_v41"}' > "$out/ckpt-ds
 "$cxx" -c "$out/kernel_stubs_autoreg.cpp" -o "$out/kernel_stubs_autoreg.o" &&
     "$cxx" "$out/autoreg.o" "$out/safetensors_autoreg.o" "$out/kernel_stubs_autoreg.o" -ldl -lpthread -o "$out/autoreg" ||
     { echo "autoreg: link failed"; exit 2; }
-"$out/autoreg" "$out" || fail=1
+"$out/autoreg" "$out" "$types" || fail=1
 py=$(python3 - "$tree/stbl" "$out/ckpt-zz_fake" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -53,6 +55,6 @@ import model_registry as r
 print(",".join(r.MODELS), r.DEFAULT, r.model_type(sys.argv[2]))
 PY
 )
-if [ "$py" = "deepseek_v41,zz_fake deepseek_v41 zz_fake" ]; then echo "autoreg: model_registry finds zz_fake (default still deepseek_v41)"
+if [ "$py" = "$types deepseek_v41 zz_fake" ]; then echo "autoreg: model_registry finds zz_fake (default still deepseek_v41)"
 else echo "autoreg: model_registry: $py"; fail=1; fi
 exit $fail

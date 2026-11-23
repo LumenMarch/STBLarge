@@ -153,10 +153,11 @@ def build(bench):
             turns = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
             meta = {"task_id": ep["task_id"], "trial": ep["trial"], "reward": ep["reward"]}
             texts, prev = [], ""
+            seg = getattr(fmt.chat, "segment", None)  # 模型自己的切段规则（GLM：轮末的角色 token 由模型生成，已在上下文里）
             for i in turns:
                 full = enc(msgs[:i])  # 到这一轮助手之前，以 <｜Assistant｜></think> 结尾
                 assert full.startswith(prev), f"{s['name']}: turn at message {i} does not extend the history"
-                texts.append(full[len(prev):])
+                texts.append(seg(prev, full) if seg and prev else full[len(prev):])
                 prev = enc(msgs[:i + 1])  # 含数据集的这一轮助手，只为取下一段的前缀
         elif src[0] == "lbv2":
             row = json.load(open(f"{bench}/longbench-v2/{src[2]}.json"))["rows"][0]["row"]
