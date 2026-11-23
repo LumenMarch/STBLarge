@@ -16,19 +16,23 @@ struct DraftRule {
 };
 
 // A drafter's calibration (design 4.2): data fitted per draft head by a calibration script, not code. The defaults are
-// DeepSeek-V4.1's DSpark (sim/conf_price_eval.py on the rerank1 runs of en-essay, zh-story and en-chat, none in the speed
-// suite; ~/research/stblarge/d7a-2026-11-10 for the long block).
+// DeepSeek-V4.1's DSpark. mg_w and ext_bias: logistic fits (mean log loss) on 91 prompts of scripts/prompts_train.json, the
+// five that share a topic with the speed suite or the held-out ablation prompts left out, 192 tokens each, every round
+// verifying all its drafts (notes scripts/generic/dscal3/, data ~/research/stblarge/dscal3-2026-11-22): mg_w on 13,984
+// drafts of the 5-position block (log loss 0.3984; leave-one-kind-out 0.3988), ext_bias on 1,157 sixth and seventh drafts
+// of the 7-position block (95% interval -0.40 .. -0.10). acc_a / acc_b: ~/research/stblarge/calib-2026-11-06; mg_gate:
+// sim/conf_price_eval.py.
 struct DraftCalib {
     // P(draft right | the drafts before it right) = sigmoid(acc_a conf + acc_b); with STBL_CONF_MARGIN
     // sigmoid(mg_w[0] conf + mg_w[1] + mg_w[2] margin), margin = top 1 - top 2 of logits + bias. mg_gate: the margin the
     // first draft is priced at before the output head is read (even then not worth it: no head at all).
     double acc_a = 1.15, acc_b = -0.1;
-    double mg_w[3] = {0.736, -0.837, 0.387};
+    double mg_w[3] = {0.6607, -0.8429, 0.4208};
     double mg_gate = 4.0;
     // STBL_DRAFT_EXT: the long block's positions (its verify, ext + 1, fits kMaxPos), and the logit added to the drafts past
-    // the block the head was trained on (their confidence runs high: 0.97 said, 0.89 right)
+    // the block the head was trained on (with the curve alone their acceptance comes out high: 0.682 said, 0.646 right)
     int ext = 7;
-    double ext_bias = -0.5;
+    double ext_bias = -0.25;
     // STBL_DS_SCREEN_C's default: the screen computes exactly the rows within this many times their error bound of the top two
     float screen_c = 0.1f;
     // STBL_CONF_PRICE's priors (seconds; moving averages from there): the blocks, the first draft's step (output head + bias),
