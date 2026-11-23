@@ -95,7 +95,13 @@ void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vec
     for (int p = 0; p < xs.nseg; p++) {
         const ExpSeg &g = xs.seg[p];
         const ExpSrc &x = xs.src[p][e];
-        const uint64_t u = g.sdiv ? g.sdiv : 1, units = g.bytes / u, step = piece / u;  // units: scale bytes (or bytes)
+        const uint64_t u = g.sdiv ? g.sdiv : 1, units = g.bytes / u;  // units: scale bytes (or bytes)
+        uint64_t step = piece / u;
+        if (!g.sdiv && units % step && units % step <= step / 2) {  // a short last piece (Hy4-flash's 4.5 MiB down: 2 + 2 + 0.5 MiB):
+            const uint64_t n = units / step + 1;                    // n even pieces instead, 4 KiB multiples
+            step = (units + n - 1) / n;
+            step = (step + 4095) / 4096 * 4096;
+        }
         for (uint64_t b = 0; b < units; b += step) {
             const uint64_t nb = std::min(step, units - b);
             ps.push_back({dst + g.at + b * u, m->rfd[x.shard], x.w + b * u, nb * u, g.sdiv ? x.s + b : 0, (int16_t)layer,
