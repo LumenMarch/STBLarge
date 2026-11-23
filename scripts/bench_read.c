@@ -21,7 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef REGION  // -DREGION=<bytes>: another model's expert segment (Hy4-flash: 9437184 gate_up, 4718592 down)
 #define REGION 6266880ull
+#endif
 #define ALIGN 4096ull
 
 static int fd;
