@@ -36,6 +36,7 @@ constexpr uint64_t kStallNs = 50000;
 void route_scores(const RouterSpec &r, float *s, int n, cudaStream_t st) {
     switch (r.fn) {
         case ScoreFn::kSqrtSoftplus: return stbl_sqrt_softplus(s, n, st);
+        case ScoreFn::kSigmoid: return stbl_sigmoid(s, n, st);
         default: throw std::runtime_error("no kernel for the router's score function");
     }
 }
@@ -44,6 +45,7 @@ void route_scores(const RouterSpec &r, float *s, int n, cudaStream_t st) {
 void route_scores_to(const RouterSpec &r, float *h, const float *s, int n, cudaStream_t st) {
     switch (r.fn) {
         case ScoreFn::kSqrtSoftplus: return stbl_sqrt_softplus_to(h, s, n, st);
+        case ScoreFn::kSigmoid: return stbl_sigmoid_to(h, s, n, st);
         default: throw std::runtime_error("no kernel for the router's score function");
     }
 }

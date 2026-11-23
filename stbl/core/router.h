@@ -7,7 +7,7 @@
 
 enum class ScoreFn : uint8_t {
     kSqrtSoftplus,  // sqrt(softplus(logit)): DeepSeek-V4.1
-    kSigmoid,       // sigmoid(logit): Hy4-flash, GLM-5.3-Flash (no kernel yet: route_scores refuses it)
+    kSigmoid,       // sigmoid(logit) in fp32: Hy4-flash, GLM-5.3-Flash (ops/router_sigmoid.cu)
 };
 
 enum class NormRule : uint8_t {

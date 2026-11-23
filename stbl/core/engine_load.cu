@@ -24,7 +24,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     c.xw = m->recipe->expert_width(m);
     if (!c.xw) c.xw = c.dim;
     if (c.router.n_group != 1 || c.router.topk_group != 1) throw std::runtime_error("grouped expert selection is not supported");
-    if (c.router.fn != ScoreFn::kSqrtSoftplus) throw std::runtime_error("no kernel for the router's score function");
+    if (c.router.fn != ScoreFn::kSqrtSoftplus && c.router.fn != ScoreFn::kSigmoid) throw std::runtime_error("no kernel for the router's score function");
     m->ctx = ctx;
     // the compute stream at the highest priority: work on the copy streams only takes the SMs it leaves
     int prio_lo, prio_hi;

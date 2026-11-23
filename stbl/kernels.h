@@ -264,6 +264,11 @@ size_t stbl_ds_screen_scratch(int cap);
 // bf16 copies of fp32 values that are bf16 values, and back (exact).
 void stbl_f32_to_bf16_async(void *out, const float *in, size_t n, cudaStream_t st);
 void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t st);
+// ---- operators first written for Hy4-flash / GLM-5.3-Flash and shared by the recipes; each states the reference arithmetic
+// it follows.
+// Router scores s = sigmoid(logit) in fp32 (core/router.h kSigmoid); _to: into pinned host memory h.
+void stbl_sigmoid(float *s, int n, cudaStream_t st);
+void stbl_sigmoid_to(float *h, const float *s, int n, cudaStream_t st);
 // h[j] = hc copies of table row tokens[j] (tokens null: row j), n positions.
 void stbl_pf_embed(float *h, const void *table, const int *tokens, int dim, int hc, int n, cudaStream_t st);
 // measurement only: e4m3 block sums by MMA and by the tree; FP8 MMA (mma 1) or FP32 FMA throughput.
