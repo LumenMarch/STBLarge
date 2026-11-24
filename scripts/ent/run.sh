@@ -4,6 +4,9 @@
 #   2. the converter on a small stand-in checkpoint (fake_small.py: GLM names and shapes, layers 3 and 45, 4 experts): a whole
 #      run, entcheck over every piece; a run stopped after one layer, refused while a layer .part is left, then resumed: the
 #      same bytes as the whole run; a rerun of a finished directory does nothing; a changed source byte is caught by entcheck.
+#   3. the io_uring reader with the decode (uring_loop_ent) is uring_loop line for line outside its ENT hooks.
+# The load checks against a whole stand-in checkpoint: scripts/glm_v1/run.sh, then fake_ent.py on its fake-ckpt and the smoke with
+# STBL_ENT=<that> STBL_ENT_SAMPLE=0 (the load passes ent_open and stops at "needs STBL_URING", the smoke's setting).
 #   run.sh CONFIG_JSON OUT [FILE...]   (OUT is rebuilt: give a fresh directory)
 set -u
 cfg="$(cd "$(dirname "${1:?CONFIG_JSON}")" && pwd)/$(basename "$1")"; out="${2:?OUT}"; shift 2
@@ -46,4 +49,5 @@ PY
 "$out/entcheck" "$out/a" "$out/ckpt" --threads 2 > "$out/a-check2.txt"; rc=$?
 [ $rc != 0 ] && grep -q "DIFFERS: layer 3 expert 2" "$out/a-check2.txt" && echo "2d a changed source byte: caught ($(grep '^checked' "$out/a-check2.txt"))" ||
     { echo "2d changed source byte: NOT CAUGHT"; fail=1; }
+"$py" -B "$here/check_loop_copy.py" "$root" > "$out/loop.txt" && echo "3 $(cat "$out/loop.txt")" || { echo "3 $(cat "$out/loop.txt")"; fail=1; }
 exit $fail

@@ -90,6 +90,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
         m->nw_stride = ok ? stride : 0;
     }
+    m->ent = ent_open(m, dir);  // STBL_ENT: the groups' segment tables to the derived files (nullptr: off)
     const char *hs = getenv("STBL_HEAD_SCREEN");
     m->head_screen = hs && hs[0] ? atoi(hs) : m->dh.head8 || m->dh.head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
@@ -203,7 +204,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->disk_bpms = m->calib.disk_bpms();
     int moe_layers = 0;
     for (const Layer &l : m->L) moe_layers += l.kind == LayerKind::kMoE;
-    const Knobs kn = derive_knobs({moe_layers, c.experts, c.topk, (double)expert_bytes, m->calib.disk_gbps * 1e9});
+    const Knobs kn = derive_knobs({moe_layers, c.experts, c.topk, (double)(m->ent ? ent_expert_disk_bytes(m) : expert_bytes), m->calib.disk_gbps * 1e9});
     fprintf(stderr, "stbl: switches from the model and D: SPEC_TOPK %d, HEAT_SOFT K %d, PREFETCH_VERIFY %d, PREFETCH %d, SPEC_CAP %d, "
             "EVICT_TAIL %d, EVICT_LONG tail %d (each unless set)\n", kn.spec_topk, kn.heat_soft_k, kn.pf_verify, kn.prefetch, kn.spec_cap,
             kn.evict_tail, kn.evict_long_tail);
@@ -214,6 +215,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 "STBL_URING=0's staged reads (land_piece), the layer-wise prefill's expert pool\n",
                 m->dslot ? "direct reads, in the host NUMA slot" : "staged reads, read back from the device slot after their copy");
     }
+    if (m->ent) ent_fds(m);  // STBL_ENT: after the shards' descriptors (and STBL_CACHE_CHECK's, which are the shards' only)
     m->recipe->load(m, g, LoadStep::kRows);
 
     const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.scratch, NP = kMaxPos;
@@ -357,6 +359,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->dsg.assign((size_t)c.layers * 6, 0);
     m->rwait.assign((size_t)c.layers * 4, 0);
     const char *pt = getenv("STBL_PREFETCH_THREADS");
+    if (m->ent) ent_late(m);  // STBL_ENT: refuses the switches it does not run with
     const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH"), *up = getenv("STBL_URING_PF");
     if (!ur || !ur[0] || atoi(ur)) {
         const int depth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));

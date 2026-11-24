@@ -336,6 +336,7 @@ struct stbl_model {
     // every other member (DeepSeek's Engram read future waits while the rest is still there)
     std::unique_ptr<RecipeState> rs;
     std::unique_ptr<Recipe> recipe;  // the model's recipe (core/registry.cu), made at the start of load
+    EntStore *ent = nullptr;  // STBL_ENT (core/ent_store.cu): the experts read entropy-coded and decoded as they land
 };
 
 // The eviction decay clock (see ev_off).

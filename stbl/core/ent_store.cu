@@ -1,0 +1,679 @@
+// STBL_ENT: the routed experts read in their entropy-coded form and decoded by CPU threads as they land (core/ent_format.h; design:
+// notes 设计-GLM无损熵编码-2026-11-23.md). A directory written by the converter (stbl/entconv.cpp, `stblarge ent-convert`) holds, per
+// expert group, a file with every expert at its offset as is and every 2 MiB piece at its own offset as is, coded (the rest of
+// the 2 MiB a hole). The load points the expert groups' segment tables at those files: the pieces, the cache slots and the
+// expert kernels are as without it. The io_uring reader (uring_loop_ent, a copy of uring_loop with the hooks marked ENT) reads
+// a piece's coded bytes only, hands its sub-blocks to the decode threads, and lands the decoded piece from a pinned buffer of its
+// own with the usual copy. The cache holds the checkpoint's bytes. Default off: STBL_ENT unset or 0 leaves everything as it was.
+//   STBL_ENT=1          the directory beside the checkpoint: its path + ".ent"
+//   STBL_ENT=DIR        that directory
+//   STBL_ENT_SAMPLE=N   experts decoded at load and compared with the checkpoint's bytes (default 4; 0: none)
+//   STBL_ENT_THREADS=N  decode threads (default 6)
+//   STBL_ENT_CPUS=a,b,. their CPUs (default: the N fastest by cpu_capacity, the first two of those left out when enough remain;
+//                       none pinned when the kernel does not say)
+// The manifest (ent.manifest) must name this checkpoint (model_type, config.json's CRC32C, every source shard's size and header
+// CRC32C) and give, for every expert of every group read from the drive, the very source offsets of the recipe's segment table.
+// Anything else is an error (no quiet fall back). With STBL_CACHE_CHECK=1 every decoded piece in its slot is compared with the
+// checkpoint's bytes. Needs STBL_URING (default), refuses STBL_NURSERY, STBL_DIRECT_SLOT and STBL_PF_PIECE.
+// Not a compile unit: stbl/model.cu includes it at its end, inside an anonymous namespace (core/ent_format.h before it).
+
+struct EntBuf {  // the decode of one reader buffer's piece
+    uint8_t *dec = nullptr;  // pinned, the decoded piece
+    const uint8_t *src = nullptr;
+    ent::PieceHdr h{};
+    std::atomic<int> left{0};  // work items not done
+    bool bad = false;
+};
+
+struct EntWork {
+    EntBuf *b;
+    int sb0, sb1;
+};
+
+struct EntStore {
+    std::string dir, tag;
+    int shard0 = 0;                          // the derived files' first index in m->rfd (ExpSrc::shard)
+    std::vector<std::string> paths;          // per derived file
+    std::vector<int> fd2file;                // read descriptor -> derived file, -1
+    std::vector<std::vector<uint32_t>> len;  // per derived file, per 2 MiB of it: coded bytes, bit 31 set: as is
+    std::vector<ExpertLayout> orig;          // per derived file: its group's segment table as the recipe made it (the checks)
+    std::vector<uint64_t> dseg_at, dseg_bytes;  // a segment's offset and bytes in an expert of a derived file
+    uint64_t stride = 0, disk_bytes = 0, experts = 0;  // disk_bytes: the files' coded bytes padded to 4 KiB
+    std::vector<ent::Table> tables;
+    // decode threads
+    std::vector<std::thread> th;
+    std::vector<int> cpus;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<EntWork> q;
+    bool stop = false;
+    int items = 6;  // work items a piece is cut into
+    std::unique_ptr<EntBuf[]> buf;
+    int nbuf = 0;
+    std::atomic<uint64_t> n_dec{0}, n_raw{0}, busy_ns{0}, n_bad{0};
+};
+
+namespace ents {
+
+std::runtime_error bad(const std::string &dir, const std::string &why) { return std::runtime_error("STBL_ENT: " + dir + ": " + why); }
+
+std::string base_name(const std::string &p) {
+    const size_t s = p.rfind('/');
+    return s == std::string::npos ? p : p.substr(s + 1);
+}
+
+bool slurp(const std::string &path, std::vector<uint8_t> &out) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    uint8_t b[1 << 16];
+    for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) out.insert(out.end(), b, b + n);
+    fclose(f);
+    return true;
+}
+
+std::string hex8(uint32_t v) {
+    char s[16];
+    snprintf(s, sizeof s, "%08x", v);
+    return s;
+}
+
+void worker(EntStore *s, int cpu) {
+    if (cpu >= 0) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(cpu, &cs);
+        pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+    }
+    std::vector<uint8_t> tmp(ent::kSubVals + 16);
+    for (;;) {
+        EntWork w;
+        {
+            std::unique_lock<std::mutex> lk(s->mu);
+            s->cv.wait(lk, [&] { return s->stop || !s->q.empty(); });
+            if (s->q.empty()) return;  // stop
+            w = s->q.front();
+            s->q.pop_front();
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const ent::Table &t = s->tables[w.b->h.table];
+        for (int sb = w.sb0; sb < w.sb1; sb++) ent::decode_sub(w.b->src, w.b->h, t, sb, w.b->dec, tmp.data());
+        s->busy_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                             std::memory_order_relaxed);
+        w.b->left.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+// The decode CPUs: STBL_ENT_CPUS, else the n fastest by cpu_capacity (the first two left out when 2 + n remain), else none.
+std::vector<int> pick_cpus(int n) {
+    std::vector<int> out;
+    if (const char *v = getenv("STBL_ENT_CPUS"); v && v[0]) {
+        for (const char *q = v; *q;) {
+            out.push_back((int)strtol(q, (char **)&q, 10));
+            while (*q == ',' || *q == ' ') q++;
+        }
+        return out;
+    }
+    std::vector<std::pair<int, int>> cap;  // (-capacity, cpu)
+    for (int c = 0; c < 1024; c++) {
+        FILE *f = fopen(("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpu_capacity").c_str(), "r");
+        if (!f) {
+            if (c > 0 && cap.empty()) break;
+            if (c > 0) break;
+            continue;
+        }
+        int k = 0;
+        if (fscanf(f, "%d", &k) == 1) cap.push_back({-k, c});
+        fclose(f);
+    }
+    if ((int)cap.size() < n) return out;
+    std::sort(cap.begin(), cap.end());
+    const int skip = (int)cap.size() >= n + 2 ? 2 : 0;
+    for (int i = skip; i < skip + n; i++) out.push_back(cap[i].second);
+    return out;
+}
+
+}  // namespace ents
+
+EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
+    using namespace ents;
+    const char *v = getenv("STBL_ENT");
+    if (!v || !v[0] || !strcmp(v, "0")) return nullptr;
+    const std::string dir = strcmp(v, "1") ? std::string(v) : ckpt + ".ent";
+    const StDir &f = m->f;
+    std::vector<uint8_t> raw;
+    if (!slurp(dir + "/ent.manifest", raw))
+        throw bad(dir, "no ent.manifest (the converter writes it last: `stblarge ent-convert` on the checkpoint, or a finished run)");
+    std::istringstream in(std::string(raw.begin(), raw.end()));
+    std::unique_ptr<EntStore> s(new EntStore);
+    s->dir = dir, s->shard0 = (int)f.paths.size();
+    std::map<std::string, std::pair<uint64_t, std::string>> shards;  // name -> size, header CRC32C
+    struct Lay {
+        std::string file;
+        int ord = 0;
+    };
+    std::map<int, Lay> lay;
+    std::map<std::tuple<int, int, int>, std::pair<std::string, uint64_t>> src;  // (layer, segment, expert) -> shard, offset
+    uint64_t PE = 0;
+    int ns = 0;
+    bool head = false, end = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream ls(line);
+        std::string key;
+        ls >> key;
+        if (key.empty()) continue;
+        if (!head) {
+            int ver = 0;
+            if (key != "stbl-ent" || !(ls >> ver) || ver != (int)ent::kVersion)
+                throw bad(dir, "ent.manifest is not format " + std::to_string(ent::kVersion) + " (first line: " + line + ")");
+            head = true;
+        } else if (key == "tag") {
+            ls >> s->tag;
+        } else if (key == "model_type") {
+            std::string t;
+            ls >> t;
+            if (t != m->recipe->name()) throw bad(dir, "made for model_type " + t + ", the checkpoint is " + m->recipe->name());
+        } else if (key == "config_crc32c") {
+            std::string want;
+            ls >> want;
+            std::vector<uint8_t> cfg;
+            if (!slurp(ckpt + "/config.json", cfg)) throw bad(dir, "cannot read " + ckpt + "/config.json");
+            const std::string got = hex8(stblcrc::crc32c(0, cfg.data(), cfg.size()));
+            if (want != got) throw bad(dir, "made from another config.json (CRC32C " + want + ", this checkpoint's " + got + ")");
+        } else if (key == "shard") {
+            std::string name, crc;
+            uint64_t size = 0;
+            ls >> name >> size >> crc;
+            shards[name] = {size, crc};
+        } else if (key == "experts") {
+            ls >> s->experts;
+        } else if (key == "expert_stride") {
+            ls >> s->stride;
+        } else if (key == "pieces") {
+            ls >> PE;
+        } else if (key == "segs") {
+            ls >> ns;
+        } else if (key == "seg") {
+            int p;
+            std::string pat;
+            uint64_t b, r, c, at;
+            ls >> p >> pat >> b >> r >> c >> at;
+            s->dseg_at.push_back(at), s->dseg_bytes.push_back(b);
+        } else if (key == "layer") {
+            int L;
+            Lay x;
+            ls >> L >> x.file >> x.ord;
+            lay[L] = x;
+        } else if (key == "src") {
+            int L, p, e;
+            std::string sh;
+            uint64_t off;
+            ls >> L >> p >> e >> sh >> off;
+            src[{L, p, e}] = {sh, off};
+        } else if (key == "end") {
+            end = true;
+        }
+    }
+    if (!head || !end || !s->experts || !s->stride || !PE || (int)s->dseg_at.size() != ns || s->stride != PE * ent::kPiece)
+        throw bad(dir, "ent.manifest incomplete");
+    // the shards the experts come from: the same files (name, size, header)
+    std::map<std::string, int> sidx;
+    for (size_t i = 0; i < f.paths.size(); i++) sidx[base_name(f.paths[i])] = (int)i;
+    for (const auto &kv : shards) {
+        auto it = sidx.find(kv.first);
+        if (it == sidx.end()) throw bad(dir, "the checkpoint has no shard " + kv.first);
+        const int i = it->second;
+        uint64_t hlen;
+        memcpy(&hlen, f.map[i], 8);
+        const std::string crc = hex8(stblcrc::crc32c(0, f.map[i], 8 + hlen));
+        if (f.size[i] != kv.second.first || kv.second.second != crc)
+            throw bad(dir, kv.first + " differs from the shard it was made from (size " + std::to_string(f.size[i]) + " / " +
+                               std::to_string(kv.second.first) + ", header CRC32C " + crc + " / " + kv.second.second + ")");
+    }
+    // the code tables and the index
+    std::vector<uint8_t> lens, idx;
+    if (!slurp(dir + "/tables.bin", lens) || lens.size() != lay.size() * ns * 16) throw bad(dir, "tables.bin missing or of another size");
+    s->tables.resize(lens.size() / 16);
+    for (size_t i = 0; i < s->tables.size(); i++)
+        if (!ent::build_table(lens.data() + 16 * i, s->tables[i])) throw bad(dir, "code table " + std::to_string(i) + " is not a code");
+    if (!slurp(dir + "/index.bin", idx) || idx.size() != lay.size() * s->experts * PE * 16) throw bad(dir, "index.bin missing or of another size");
+    // every expert group read from the drive: the manifest layer whose sources are its segment table's, then the derived file
+    std::map<int, int> used;  // manifest layer -> expert group
+    int groups = 0;
+    for (size_t gi = 0; gi < m->xg.size(); gi++) {
+        const ExpertGroup &xg = m->xg[gi];
+        if (xg.resident || !xg.xs || !xg.xs->nseg) continue;
+        ExpertLayout &xs = const_cast<ExpertLayout &>(*xg.xs);  // the layer's (or the drafter's) own table, rewritten in place
+        const std::string at = "expert group " + std::to_string(gi) + ": ";
+        if (xs.nseg != ns || (uint64_t)xg.experts != s->experts) throw bad(dir, at + "another number of segments or experts than the manifest's");
+        int found = -1;
+        for (const auto &kv : lay) {
+            auto it = src.find({kv.first, 0, 0});
+            if (it != src.end() && it->second.first == base_name(f.paths[xs.src[0][0].shard]) && it->second.second == xs.src[0][0].w) found = kv.first;
+        }
+        if (found < 0) throw bad(dir, at + "its experts are not in ent.manifest");
+        if (!used.emplace(found, (int)gi).second) throw bad(dir, at + "a manifest layer read by two expert groups");
+        for (int p = 0; p < ns; p++) {
+            const ExpSeg &g = xs.seg[p];
+            if (g.sdiv || g.bytes != s->dseg_bytes[p]) throw bad(dir, at + "segment " + std::to_string(p) + " is not the manifest's (bytes, or scales read with the codes)");
+            for (uint64_t e = 0; e < s->experts; e++) {
+                auto it = src.find({found, p, (int)e});
+                if (it == src.end() || it->second.first != base_name(f.paths[xs.src[p][e].shard]) || it->second.second != xs.src[p][e].w)
+                    throw bad(dir, at + "expert " + std::to_string(e) + " segment " + std::to_string(p) + " is not at the manifest's source");
+            }
+        }
+        const Lay &ly = lay[found];
+        const std::string path = dir + "/" + ly.file;
+        struct stat st;
+        if (stat(path.c_str(), &st) || (uint64_t)st.st_size != s->experts * s->stride) throw bad(dir, at + ly.file + " missing or not " + std::to_string(s->experts * s->stride) + " bytes");
+        const int fi = (int)s->paths.size();
+        std::vector<uint32_t> ln(s->experts * PE);
+        uint64_t sum = 0;
+        for (uint64_t k = 0; k < ln.size(); k++) {
+            uint32_t ent4[4];
+            memcpy(ent4, idx.data() + ((uint64_t)ly.ord * s->experts * PE + k) * 16, 16);
+            if (ent4[0] > ent::kPiece || ((ent4[1] & 1) && ent4[0] != ent::kPiece)) throw bad(dir, "index.bin: a bad entry in " + ly.file);
+            ln[k] = ent4[0] | (ent4[1] & 1 ? 0x80000000u : 0u);
+            sum += ((uint64_t)ent4[0] + 4095) / 4096 * 4096;
+        }
+        s->len.push_back(std::move(ln));
+        s->paths.push_back(path);
+        s->orig.push_back(xs);
+        s->disk_bytes += sum;
+        for (int p = 0; p < ns; p++)
+            for (uint64_t e = 0; e < s->experts; e++) xs.src[p][e] = {s->shard0 + fi, e * s->stride + s->dseg_at[p], 0};
+        xs.piece_read = sum / (s->experts * PE);
+        groups++;
+    }
+    if (!groups) throw bad(dir, "no expert group read from the drive");
+    // the sample check: experts read from the derived files and decoded, against the checkpoint's bytes
+    int sample = 4;
+    if (const char *sv = getenv("STBL_ENT_SAMPLE"); sv && sv[0]) sample = std::max(0, atoi(sv));
+    std::mt19937_64 rng(std::random_device{}());
+    std::string picks;
+    std::vector<uint8_t> blob(ent::kPiece + 4096), dec(ent::kPiece), tmp(ent::kSubVals + 16);
+    for (int i = 0; i < sample; i++) {
+        const int fi = (int)(rng() % s->paths.size());
+        const uint64_t e = rng() % s->experts;
+        const int fd = ::open(s->paths[fi].c_str(), O_RDONLY);
+        for (int p = 0; p < ns; p++)
+            for (uint64_t o = 0; o < s->dseg_bytes[p]; o += ent::kPiece) {
+                const uint64_t doff = e * s->stride + s->dseg_at[p] + o;
+                const uint32_t lv = s->len[fi][doff / ent::kPiece], nb = lv & 0x7fffffffu;
+                const ExpSrc &os = s->orig[fi].src[p][e];
+                const uint8_t *orig = f.map[os.shard] + os.w + o;
+                const bool rd = fd >= 0 && pread(fd, blob.data(), nb, (off_t)doff) == (ssize_t)nb;
+                bool ok = rd;
+                if (ok && (lv & 0x80000000u)) ok = !memcmp(blob.data(), orig, ent::kPiece);
+                else if (ok) ok = ent::decode(blob.data(), nb, s->tables.data(), (int)s->tables.size(), dec.data(), tmp.data()) &&
+                                  !memcmp(dec.data(), orig, ent::kPiece);
+                if (!ok)
+                    throw bad(dir, s->paths[fi] + " expert " + std::to_string(e) + " at " + std::to_string(doff) + ": " +
+                                       (rd ? "decoded, not the checkpoint's bytes" : "cannot be read"));
+            }
+        if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), close(fd);
+        picks += (picks.empty() ? "" : ", ") + base_name(s->paths[fi]) + "/" + std::to_string(e);
+    }
+    // the decode threads
+    int nt = 6;
+    if (const char *tv = getenv("STBL_ENT_THREADS"); tv && tv[0]) nt = std::max(1, std::min(atoi(tv), 32));
+    s->cpus = pick_cpus(nt);
+    s->items = nt;
+    std::string cl;
+    for (int c : s->cpus) cl += (cl.empty() ? "" : ",") + std::to_string(c);
+    fprintf(stderr, "stbl: STBL_ENT: %s (format %u, converter %s): %d expert groups, an expert %.2f MB on the drive (%.4f of %llu), "
+            "%d decode threads on CPUs %s; sample check %d experts decoded identical to the checkpoint%s%s%s\n", dir.c_str(), ent::kVersion,
+            s->tag.c_str(), groups, (double)s->disk_bytes / (groups * s->experts) / 1e6, (double)s->disk_bytes / (groups * s->experts * s->stride),
+            (unsigned long long)s->stride, nt, cl.empty() ? "(not pinned)" : cl.c_str(), sample, sample ? " (" : "", picks.c_str(), sample ? ")" : "");
+    return s.release();
+}
+
+uint64_t ent_expert_disk_bytes(const stbl_model *m) { return m->ent->disk_bytes / (m->ent->paths.size() * m->ent->experts); }
+
+void ent_fds(stbl_model *m) {
+    EntStore &s = *m->ent;
+    if ((int)m->rfd.size() != s.shard0) throw std::runtime_error("STBL_ENT: read descriptors out of order");
+    for (size_t i = 0; i < s.paths.size(); i++) {
+        const int d = ::open(s.paths[i].c_str(), O_RDONLY | (m->direct ? O_DIRECT : 0));
+        if (d < 0) throw std::runtime_error("STBL_ENT: cannot open " + s.paths[i]);
+        m->rfd.push_back(d);
+        if ((size_t)d >= s.fd2file.size()) s.fd2file.resize(d + 1, -1);
+        s.fd2file[d] = (int)i;
+    }
+}
+
+void ent_late(stbl_model *m) {
+    const char *ur = getenv("STBL_URING");
+    if (ur && ur[0] && !atoi(ur)) throw std::runtime_error("STBL_ENT: needs STBL_URING (the io_uring reader decodes the pieces)");
+    if (m->nur_n) throw std::runtime_error("STBL_ENT: not with STBL_NURSERY");
+    if (m->dslot) throw std::runtime_error("STBL_ENT: not with STBL_DIRECT_SLOT (the decoded pieces land by copy)");
+    if (m->pf_piece && m->pf_piece != kPiece) throw std::runtime_error("STBL_ENT: not with STBL_PF_PIECE (the coded pieces are 2 MiB)");
+}
+
+// A piece's bytes to read: its coded bytes padded to 4 KiB in a derived file, else its bytes.
+uint64_t ent_read_bytes(const stbl_model *m, const Piece &pc) {
+    const EntStore &s = *m->ent;
+    if (pc.fd < 0 || (size_t)pc.fd >= s.fd2file.size() || s.fd2file[pc.fd] < 0) return pc.bytes;
+    const uint32_t v = s.len[s.fd2file[pc.fd]][pc.off / ent::kPiece] & 0x7fffffffu;
+    return ((uint64_t)v + 4095) / 4096 * 4096;
+}
+
+// A read piece in buffer i: a coded piece of a derived file goes to the decode threads (true; the buffer waits in state 5);
+// a piece as is, or of the checkpoint, lands as read (false).
+bool ent_start(stbl_model *m, int i, const Uring::Buf &bf) {
+    EntStore &s = *m->ent;
+    const Piece &pc = bf.rq.pc;
+    if (pc.fd < 0 || (size_t)pc.fd >= s.fd2file.size() || s.fd2file[pc.fd] < 0) return false;
+    const uint32_t v = s.len[s.fd2file[pc.fd]][pc.off / ent::kPiece];
+    if (v & 0x80000000u) {
+        s.n_raw.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    EntBuf &b = s.buf[i];
+    b.src = bf.src[0], b.bad = !ent::header(b.src, v, b.h) || b.h.n != pc.bytes || b.h.table >= s.tables.size();
+    if (b.bad) {
+        s.n_bad.fetch_add(1, std::memory_order_relaxed);
+        fprintf(stderr, "stbl: STBL_ENT: layer %d expert %d at %llu: not a coded piece\n", pc.layer, pc.e, (unsigned long long)pc.off);
+        b.left.store(0);
+        return true;
+    }
+    const int n = std::min<int>(s.items, b.h.nsub);
+    b.left.store(n, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        for (int k = 0; k < n; k++) s.q.push_back({&b, b.h.nsub * k / n, b.h.nsub * (k + 1) / n});
+    }
+    s.cv.notify_all();
+    s.n_dec.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// STBL_CACHE_CHECK: a landed piece of a derived file against the checkpoint's bytes (and its resident scales); any other as cache_check.
+void ent_cache_check(stbl_model *m, const Piece &pc) {
+    if (m->cc_fd.empty()) return;
+    const EntStore &s = *m->ent;
+    if (pc.fd < 0 || (size_t)pc.fd >= s.fd2file.size() || s.fd2file[pc.fd] < 0) return cache_check(m, pc);
+    const int fi = s.fd2file[pc.fd];
+    const uint64_t e = pc.off / s.stride, rem = pc.off % s.stride;
+    int p = 0;
+    while (p + 1 < (int)s.dseg_at.size() && s.dseg_at[p + 1] <= rem) p++;
+    const ExpSrc &os = s.orig[fi].src[p][e];
+    auto it = m->cc_fd.find(m->rfd[os.shard]);
+    if (it == m->cc_fd.end()) return;
+    std::vector<uint8_t> want(pc.bytes), got(pc.bytes + pc.sbytes);
+    const bool rd = pread(it->second, want.data(), pc.bytes, (off_t)(os.w + rem - s.dseg_at[p])) == (ssize_t)pc.bytes;
+    bool same = rd && cudaMemcpy(got.data(), pc.dst, pc.bytes, cudaMemcpyDeviceToHost) == cudaSuccess && !memcmp(got.data(), want.data(), pc.bytes);
+    if (same && pc.sbytes)
+        same = cudaMemcpy(got.data() + pc.bytes, pc.sdst, pc.sbytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+               (!pc.shost || !memcmp(got.data() + pc.bytes, pc.shost, pc.sbytes));
+    m->cc_n++;
+    if (!same && m->cc_bad++ < 8)
+        fprintf(stderr, "stbl: STBL_CACHE_CHECK: layer %d expert %d piece at %llu (decoded) differs from the checkpoint\n", pc.layer, pc.e,
+                (unsigned long long)pc.off);
+}
+
+// The reader buffers' decode state and the decode threads (uring_loop_ent's first step; n buffers).
+void ent_bufs(stbl_model *m, int n) {
+    EntStore &s = *m->ent;
+    s.buf.reset(new EntBuf[n]);
+    s.nbuf = n;
+    for (int i = 0; i < n; i++) CK(cudaMallocHost(&s.buf[i].dec, ent::kPiece + 16));
+    for (int t = 0; t < s.items; t++) s.th.emplace_back(ents::worker, &s, t < (int)s.cpus.size() ? s.cpus[t] : -1);  // the decode threads
+}
+
+void ent_close(stbl_model *m) {
+    EntStore &s = *m->ent;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.stop = true;
+    }
+    s.cv.notify_all();
+    for (auto &t : s.th) t.join();
+    fprintf(stderr, "stbl: STBL_ENT: %llu pieces decoded (%.2f GB), %llu read as is, %llu not coded pieces; decode threads busy %.2f "
+            "core-seconds\n", (unsigned long long)s.n_dec.load(), s.n_dec.load() * (double)ent::kPiece / 1e9, (unsigned long long)s.n_raw.load(),
+            (unsigned long long)s.n_bad.load(), s.busy_ns.load() / 1e9);
+    for (int i = 0; i < s.nbuf; i++) cudaFreeHost(s.buf[i].dec);
+    delete m->ent;
+    m->ent = nullptr;
+}
+
+// ENT {
+//O // STBL_URING: the reader thread.
+//O void uring_loop(stbl_model *m) {
+// STBL_ENT: the io_uring reader with the decode: uring_loop with the hooks marked ENT (scripts/ent/check_loop_copy.py checks that
+// the rest is uring_loop line for line).
+void uring_loop_ent(stbl_model *m) {
+// ENT }
+    Uring &u = *m->ur;
+    int reading = 0, extra = 0;  // reads in flight; of them, STBL_DIRECT_SLOT reads past a piece's first two
+    const char *dd = getenv("STBL_DS_DEBUG");  // STBL_DS_DEBUG=1: log submissions, completions and stalls
+    const bool dbg = dd && dd[0] && atoi(dd);
+    long dbg_n = 0;
+    auto dbg_t = std::chrono::steady_clock::now();
+    if (u.cpu >= 0) {  // STBL_IO_CPU
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(u.cpu, &cs);
+        pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+    }
+    // ENT {
+    ent_bufs(m, (int)u.b.size());
+    EntStore &es = *m->ent;
+    // ENT }
+    for (;;) {
+        bool copying = false;
+        // ENT {
+        for (int i = 0; i < (int)u.b.size(); i++) {  // decode done: land as uring_loop lands a read piece (below)
+            Uring::Buf &bf = u.b[i];
+            if (bf.state != 5) continue;
+            EntBuf &x = es.buf[i];
+            if (x.left.load(std::memory_order_acquire)) {
+                copying = true;  // polled, not slept on
+                continue;
+            }
+            if (x.bad) {
+                uring_done(m, bf.rq, false);
+                bf.state = 0;
+                continue;
+            }
+            bf.src[0] = x.dec;
+            if (!bf.rq.left && m->pf_defer && !bf.rq.job->urgent.load()) {  // STBL_PF_DEFER: stays staged (decoded)
+                (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
+                bf.rq.counted = false;
+                bf.state = 3;
+                u.staged.push_back(i);
+                m->pf_staged++;
+                continue;
+            }
+            if (land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 || cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+                uring_done(m, bf.rq, false);
+                bf.state = 0;
+                continue;
+            }
+            bf.state = 2;
+            copying = true;
+        }
+        // ENT }
+        for (Uring::Buf &bf : u.b) {
+            if (bf.state != 2) continue;
+            const cudaError_t q = cudaEventQuery(bf.ev);
+            if (q == cudaErrorNotReady) {
+                copying = true;
+                continue;
+            }
+            // ENT {
+            //O if (q == cudaSuccess && !m->cc_fd.empty()) cache_check(m, bf.rq.pc);  // STBL_CACHE_CHECK: the staged piece in its slot
+            if (q == cudaSuccess && !m->cc_fd.empty()) ent_cache_check(m, bf.rq.pc);  // decoded pieces against the checkpoint
+            // ENT }
+            uring_done(m, bf.rq, q == cudaSuccess);
+            bf.state = 0;
+        }
+        if (!u.staged.empty()) {  // STBL_PF_DEFER: drop the abandoned, copy the urgent (or all while the GPU waits)
+            const bool idle = m->gpu_wait.load() && cudaEventQuery(m->idle_ev) == cudaSuccess;
+            int short_ = u.depth;
+            for (const Uring::Buf &bf : u.b) short_ -= bf.state == 0;
+            for (auto it = u.staged.begin(); it != u.staged.end();) {
+                Uring::Buf &bf = u.b[*it];
+                const int st = bf.rq.job->state.load();
+                if (st == 6 || st == 3) {
+                    if (m->pf_abandon) {
+                        std::lock_guard<std::mutex> lk(m->pf_mu);
+                        if (--bf.rq.job->inflight == 0 && st == 6) (bf.rq.job->nur ? m->nur_freed : m->pf_free).push_back(bf.rq.job->slot);
+                    }
+                    trace_ev(m, 'U', bf.rq.pc.layer, bf.rq.pc.e);
+                    m->pf_unused++;
+                    bf.rq = UrReq();
+                    bf.state = 0;
+                    it = u.staged.erase(it);
+                    continue;
+                }
+                const bool urgent = bf.rq.job->urgent.load();
+                if (!urgent && !idle && short_ <= 0) {
+                    ++it;
+                    continue;
+                }
+                if (!urgent && idle) m->pf_idle_copied++;
+                short_--;
+                trace_ev(m, 'C', bf.rq.pc.layer, bf.rq.pc.e);
+                if (land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 || cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+                    uring_done(m, bf.rq, false);
+                    bf.state = 0;
+                } else {
+                    bf.state = 2;
+                    copying = true;
+                }
+                it = u.staged.erase(it);
+            }
+        }
+        unsigned tail = *u.sq_tail, queued = 0, qextra = 0;
+        for (int i = 0; i < (int)u.b.size(); i++) {
+            Uring::Buf &bf = u.b[i];
+            if (bf.state || reading - extra + (int)(queued - qextra) >= 2 * u.depth || !uring_next(m, bf.rq)) continue;
+            const Piece &pc = bf.rq.pc;
+            int nr = 0;
+            auto sub = [&](uint8_t *buf, uint64_t start, uint64_t len, uint64_t need, int bi) {
+                io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
+                memset(e, 0, sizeof *e);
+                e->opcode = u.fixed && bi >= 0 ? IORING_OP_READ_FIXED : IORING_OP_READ;
+                e->fd = pc.fd, e->off = start, e->addr = (uint64_t)buf, e->len = (unsigned)len;
+                e->buf_index = (uint16_t)std::max(bi, 0), e->user_data = (uint64_t)i * 8 + nr;
+                bf.need[nr] = need;
+                u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
+                tail++, queued++, qextra += nr >= 2, nr++;
+            };
+            bf.nf = 0;
+            bf.src[1] = pc.shost;  // resident companion scales: copied, not read
+            for (int r = 0; r < (pc.sbytes && !pc.shost ? 2 : 1); r++) {  // codes, scales
+                // ENT {
+                //O const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.sbytes : pc.bytes;
+                const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.sbytes : ent_read_bytes(m, pc);  // coded bytes
+                // ENT }
+                if (pc.dir) {  // STBL_DIRECT_SLOT: the aligned middle into the slot, the head / tail blocks into the stage
+                    uint8_t *dst = r ? pc.sdst : pc.dst;
+                    const uint64_t A = m->dio_align, end = off + bytes, a0 = (off + A - 1) / A * A, a1 = end / A * A;
+                    auto frag = [&](uint64_t s, uint64_t e2, uint64_t from, uint8_t *to, uint64_t n) {  // blocks [s, e2)
+                        uint8_t *fb = bf.stage + (uint64_t)bf.nf * 2 * A;
+                        bf.fsrc[bf.nf] = fb + (from - s), bf.fdst[bf.nf] = to, bf.flen[bf.nf] = (uint32_t)n, bf.nf++;
+                        sub(fb, s, e2 - s, from + n - s, i);
+                    };
+                    if (a1 <= a0) frag(off / A * A, (end + A - 1) / A * A, off, dst, bytes);
+                    else {
+                        sub(dst + (a0 - off), a0, a1 - a0, a1 - a0, -1);
+                        if (off < a0) frag(a0 - A, a0, off, dst, a0 - off);
+                        if (a1 < end) frag(a1, a1 + A, a1, dst + (a1 - off), end - a1);
+                    }
+                    continue;
+                }
+                const uint64_t start = m->direct ? off & ~(kAlign - 1) : off;
+                uint8_t *buf = pc.nur ? (r ? pc.sdst : pc.dst) - (off - start) : bf.stage + (r ? kScaleAt : 0);  // STBL_NURSERY: in place
+                const uint64_t need = off - start + bytes;
+                bf.src[r] = buf + (off - start);
+                int bi = i;  // STBL_NURSERY: the registered chunk holding buf, or a plain read
+                if (pc.nur) {
+                    bi = -1;
+                    for (int c = 0; u.nur_buf >= 0 && c < (int)m->nur_chunk.size(); c++)
+                        if (buf >= m->nur_chunk[c].first && buf < m->nur_chunk[c].first + m->nur_chunk[c].second) bi = u.nur_buf + c;
+                }
+                sub(buf, start, m->direct ? (need + kAlign - 1) & ~(kAlign - 1) : need, need, bi);
+            }
+            bf.state = 1, bf.reads = nr, bf.bad = false, bf.got = 0;
+            if (dbg && dbg_n++ < 400)
+                fprintf(stderr, "stbl: ds-debug piece buf %d layer %d e %d dir %d reads %d nf %d\n", i, pc.layer, pc.e, (int)pc.dir, nr, bf.nf);
+            trace_ev(m, bf.rq.left ? 'D' : bf.rq.bg ? 'B' : 'Q', pc.layer, pc.e);
+        }
+        __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
+        reading += (int)queued, extra += (int)qextra;
+        if (dbg && queued && (queued > u.sq_n || dbg_n++ < 400))
+            fprintf(stderr, "stbl: ds-debug submit %u (extra %u) reading %d extra %d sq %u%s\n", queued, qextra, reading, extra,
+                    u.sq_n, queued > u.sq_n ? " SQ OVERFLOW" : "");
+        if (dbg && reading && std::chrono::steady_clock::now() - dbg_t > std::chrono::seconds(2)) {
+            dbg_t = std::chrono::steady_clock::now();
+            fprintf(stderr, "stbl: ds-debug stall? reading %d extra %d copying %d staged %zu bufs:", reading, extra, (int)copying,
+                    u.staged.size());
+            for (int i = 0; i < (int)u.b.size(); i++)
+                if (u.b[i].state) fprintf(stderr, " %d:s%d/r%d", i, u.b[i].state, u.b[i].reads);
+            fprintf(stderr, "\n");
+        }
+        if (!reading && !copying && !(m->gpu_wait.load() && !u.staged.empty())) {
+            std::unique_lock<std::mutex> lk(u.mu);
+            if (u.stop) break;
+            if (u.demand.empty()) u.cv.wait_for(lk, std::chrono::milliseconds(1));
+            continue;
+        }
+        bool spin = u.spin == 2 && reading;  // STBL_IO_SPIN: poll the completion queue instead of sleeping in it
+        for (const Uring::Buf &bf : u.b)
+            if (u.spin == 1 && bf.state == 1 && (bf.rq.left || bf.rq.dem)) spin = true;
+        const unsigned wait = reading && !copying && !spin ? 1 : 0;  // pending copies are polled
+        if (syscall(__NR_io_uring_enter, u.fd, queued, wait, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR)
+            throw std::runtime_error("io_uring_enter failed");
+        unsigned head = *u.cq_head, reaped = 0;
+        while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
+            const io_uring_cqe &c = u.cqes[head & *u.cq_mask];
+            Uring::Buf &bf = u.b[c.user_data / 8];
+            head++, reaped++, reading--, extra -= c.user_data % 8 >= 2;
+            if (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 8]) bf.bad = true;
+            if (c.res > 0) bf.got += (uint64_t)c.res;
+            if (dbg && (c.res < 0 || (uint64_t)c.res < bf.need[c.user_data % 8] || dbg_n++ < 400))
+                fprintf(stderr, "stbl: ds-debug cqe buf %llu read %llu res %d need %llu reads left %d reading %d\n",
+                        (unsigned long long)(c.user_data / 8), (unsigned long long)(c.user_data % 8), c.res,
+                        (unsigned long long)bf.need[c.user_data % 8], bf.reads - 1, reading);
+            if (--bf.reads) continue;
+            io_piece(m, bf.rq, bf.got);
+            trace_ev(m, bf.rq.left ? 'Y' : bf.rq.bg ? 'b' : 'Z', bf.rq.pc.layer, bf.rq.pc.e);
+            // ENT {
+            if (!bf.bad && ent_start(m, (int)(c.user_data / 8), bf)) {
+                bf.state = 5;  // decoding (the loop's first step lands it)
+                continue;
+            }
+            // ENT }
+            if (bf.rq.pc.dir && !bf.bad) {  // STBL_DIRECT_SLOT: the head / tail bytes from the stage
+                for (int k = 0; k < bf.nf; k++) memcpy(bf.fdst[k], bf.fsrc[k], bf.flen[k]);
+                if (bf.rq.pc.shost) memcpy(bf.rq.pc.sdst, bf.rq.pc.shost, bf.rq.pc.sbytes);  // resident companion scales
+            }
+            if (bf.rq.pc.dir && !bf.bad && !m->cc_fd.empty()) cache_check(m, bf.rq.pc);
+            if (bf.rq.pc.nur || bf.rq.pc.dir) {  // STBL_NURSERY / STBL_DIRECT_SLOT: read in place, nothing to copy
+                uring_done(m, bf.rq, !bf.bad);
+                bf.state = 0;
+                continue;
+            }
+            if (!bf.bad && !bf.rq.left && m->pf_defer && !bf.rq.job->urgent.load()) {  // STBL_PF_DEFER: stays staged
+                (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
+                bf.rq.counted = false;
+                bf.state = 3;
+                u.staged.push_back((int)(c.user_data / 8));
+                m->pf_staged++;
+                continue;
+            }
+            if (bf.bad || land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 ||
+                cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+                uring_done(m, bf.rq, false);
+                bf.state = 0;
+                continue;
+            }
+            bf.state = 2;
+        }
+        __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
+        if (!reaped && (copying || !u.staged.empty() || spin)) std::this_thread::yield();
+    }
+}

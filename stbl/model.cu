@@ -249,6 +249,7 @@ namespace {
 #include "core/memguard.h"
 #include "core/engine_types.h"
 #include "core/io_uring.h"
+#include "core/ent_decl.h"
 #include "core/row_table.h"
 #include "core/moe_sched.h"
 #include "core/state_list.h"
@@ -316,3 +317,10 @@ extern "C" {
 }  // extern "C"
 
 #include "session.cuh"
+
+// STBL_ENT (default off): the entropy-coded expert store, after everything else so that the code before keeps its place
+#include "core/crc32c.h"
+#include "core/ent_format.h"
+namespace {
+#include "core/ent_store.cu"
+}  // namespace
