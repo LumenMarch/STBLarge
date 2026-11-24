@@ -70,6 +70,18 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "Introduce yourself in one 
 - Two modes with the same output: `--mode turbo` (STBLarge has the whole machine, fastest); `--mode agent` (leaves 15 GiB of memory for other services, the default for `serve`). The expert cache sizes itself from free memory.
 - The first load on a machine measures the SSD's read speed, the read latency and the GPU's read bandwidth once (about 0.8 s) and keeps them in `calib.json` in the state directory (`~/.cache/stblarge`, or `--state-dir`); later loads read the file. The drive speed is measured with 2 MiB O_DIRECT reads at random places in the experts, at the io_uring depth, 5 to 10 passes of 1 GiB; if something else was using the drive meanwhile, or the passes disagree, the value is used for that load only and measured again at the next. Read-ahead depths follow from these numbers and the model's shape (`STBL_CALIB=redo` measures again; `STBL_DISK_GBPS` fixes the drive speed, in GB/s as this self-test measures it: 10.72 on the reference Spark).
 
+### Lossless expert stores (optional)
+
+Two models can read their routed experts from a smaller copy on the drive that decodes back to the official bytes exactly (outputs are token for token the same, with full-vocabulary logits bit for bit equal). Each is made once per checkpoint and then turned on with its switch; without the switch the engine reads the official weights as before, and with it a copy that does not match the checkpoint stops the load with an error.
+
+| Model | Store | Make it | Turn it on | Drive space |
+|---|---|---|---|---|
+| Hy4-flash (BF16 experts) | 12-bit packing, decoded inside the expert kernel; the cache holds the packed form (about 32% more experts) | `make -C stbl f12conv && stblarge f12-convert tencent/Hy4-flash` | `STBL_F12=1` | about 0.76 x the expert bytes (225 GB) |
+| GLM-5.3-Flash (FP8 experts) | entropy coding of the exponents, decoded by CPU threads as a piece lands | `make -C stbl entconv && stblarge ent-convert zai-org/GLM-5.3-Flash` | `STBL_ENT=1` | about 0.83 x the expert bytes (about 259 GB, sparse files) |
+
+- The copy goes beside the checkpoint (`<checkpoint>.f12`, `<checkpoint>.ent`; `--out` and `STBL_F12=<dir>` / `STBL_ENT=<dir>` for another place) and keeps 100 GB free besides (`--min-free-gb`). The converter reads every layer back and compares it with the official bytes before keeping it, can resume after an interruption, and writes its manifest (the checkpoint's identity) last; the load checks the manifest and decodes a few random experts against the official bytes. One store a load.
+- Copy an `.ent` directory with `cp` or `rsync -S` (it is sparse).
+
 ## Server
 
 ```bash
