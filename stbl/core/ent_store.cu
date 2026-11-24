@@ -9,6 +9,9 @@
 //   STBL_ENT=DIR        that directory
 //   STBL_ENT_SAMPLE=N   experts decoded at load and compared with the checkpoint's bytes (default 4; 0: none)
 //   STBL_ENT_THREADS=N  decode threads (default 6)
+//   STBL_ENT_STATS=1    measuring (default off): each coded piece's read-done / decode-start / decode-end / landing times (demand and
+//                       prefetch pieces apart), the decode queue's length, and how often every reader buffer was taken while a
+//                       demand read waited; printed at the close
 //   STBL_ENT_CPUS=a,b,. their CPUs (default: the N fastest by cpu_capacity, the first two of those left out when enough remain;
 //                       none pinned when the kernel does not say)
 // The manifest (ent.manifest) must name this checkpoint (model_type, config.json's CRC32C, every source shard's size and header
@@ -26,6 +29,9 @@ struct EntBuf {  // the decode of one reader buffer's piece
     ent::PieceHdr h{};
     std::atomic<int> left{0};  // work items not done
     bool bad = false;
+    bool demand = false;                         // STBL_ENT_STATS: a demand read's piece
+    int64_t t_read = 0;                          // STBL_ENT_STATS: ns, steady clock: read done (the reader)
+    std::atomic<int64_t> t_start{0}, t_end{0};  // STBL_ENT_STATS: first work item taken, last one done (the decode threads)
 };
 
 struct EntWork {
@@ -54,7 +60,20 @@ struct EntStore {
     std::unique_ptr<EntBuf[]> buf;
     int nbuf = 0;
     std::atomic<uint64_t> n_dec{0}, n_raw{0}, busy_ns{0}, n_bad{0};
+    // STBL_ENT_STATS: log2-microsecond histograms [demand][stage][bucket] (stage 0 read done -> decode start, 1 decode start -> end,
+    // 2 decode end -> landed, 3 read done -> landed), the decode queue's length at each push, reader buffers all taken with a demand waiting
+    bool stats = false;
+    uint64_t hist[2][4][24] = {}, qlen[64] = {}, full_wait = 0, full_polls = 0, full_polls_all = 0;
 };
+
+// STBL_ENT_STATS: a steady-clock time in ns; a log2-microsecond histogram entry
+int64_t ent_now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+void ent_hist(EntStore &s, bool dem, int stage, int64_t ns) {  // the reader thread only
+    int b = 0;
+    for (int64_t us = ns / 1000; us > 0 && b < 23; us >>= 1) b++;
+    s.hist[dem][stage][b]++;
+}
 
 namespace ents {
 
@@ -78,9 +97,14 @@ void worker(EntStore *s, int cpu) {
             s->q.pop_front();
         }
         const auto t0 = std::chrono::steady_clock::now();
+        if (s->stats) {
+            int64_t z = 0;
+            w.b->t_start.compare_exchange_strong(z, ent_now());
+        }
         stbl_ent_decode_subs(w.b->src, &w.b->h, &s->tables[w.b->h.table], w.sb0, w.sb1, w.b->dec, tmp.data());  // stbl/ent_decode.cpp
         s->busy_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
                              std::memory_order_relaxed);
+        if (s->stats && w.b->left.load(std::memory_order_relaxed) == 1) w.b->t_end.store(ent_now(), std::memory_order_relaxed);  // likely the last
         w.b->left.fetch_sub(1, std::memory_order_release);
     }
 }
@@ -309,6 +333,7 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
     if (const char *tv = getenv("STBL_ENT_THREADS"); tv && tv[0]) nt = std::max(1, std::min(atoi(tv), 32));
     s->cpus = pick_cpus(nt);
     s->items = nt;
+    if (const char *sv = getenv("STBL_ENT_STATS"); sv && sv[0] && atoi(sv)) s->stats = true;
     std::string cl;
     for (int c : s->cpus) cl += (cl.empty() ? "" : ",") + std::to_string(c);
     fprintf(stderr, "stbl: STBL_ENT: %s (format %u, converter %s): %d expert groups, an expert %.2f MB on the drive (%.4f of %llu), "
@@ -365,8 +390,10 @@ bool ent_start(stbl_model *m, int i, const Uring::Buf &bf) {
     }
     const int n = std::min<int>(s.items, b.h.nsub);
     b.left.store(n, std::memory_order_relaxed);
+    if (s.stats) b.demand = bf.rq.left || bf.rq.dem, b.t_read = ent_now(), b.t_start.store(0), b.t_end.store(0);
     {
         std::lock_guard<std::mutex> lk(s.mu);
+        if (s.stats) s.qlen[std::min<size_t>(s.q.size() / std::max(n, 1), 63)]++;  // pieces waiting ahead of this one
         for (int k = 0; k < n; k++) s.q.push_back({&b, b.h.nsub * k / n, b.h.nsub * (k + 1) / n});
     }
     s.cv.notify_all();
@@ -415,6 +442,21 @@ void ent_close(stbl_model *m) {
     }
     s.cv.notify_all();
     for (auto &t : s.th) t.join();
+    if (s.stats) {  // STBL_ENT_STATS
+        static const char *const stage[4] = {"read->start", "start->end", "end->landed", "read->landed"};
+        for (int d = 0; d < 2; d++)
+            for (int st = 0; st < 4; st++) {
+                uint64_t n = 0;
+                std::string row;
+                for (int b = 0; b < 24; b++) n += s.hist[d][st][b], row += " " + std::to_string(s.hist[d][st][b]);
+                fprintf(stderr, "stbl: STBL_ENT_STATS %s %s n %llu log2us:%s\n", d ? "demand" : "prefetch", stage[st], (unsigned long long)n, row.c_str());
+            }
+        std::string q;
+        for (int i = 0; i < 64; i++) q += " " + std::to_string(s.qlen[i]);
+        fprintf(stderr, "stbl: STBL_ENT_STATS queue_ahead_pieces:%s\n", q.c_str());
+        fprintf(stderr, "stbl: STBL_ENT_STATS all_buffers_taken %llu of %llu reader polls, with a demand read waiting %llu\n",
+                (unsigned long long)s.full_polls, (unsigned long long)s.full_polls_all, (unsigned long long)s.full_wait);
+    }
     fprintf(stderr, "stbl: STBL_ENT: %llu pieces decoded (%.2f GB), %llu read as is, %llu not coded pieces; decode threads busy %.2f "
             "core-seconds\n", (unsigned long long)s.n_dec.load(), s.n_dec.load() * (double)ent::kPiece / 1e9, (unsigned long long)s.n_raw.load(),
             (unsigned long long)s.n_bad.load(), s.busy_ns.load() / 1e9);
@@ -463,6 +505,11 @@ void uring_loop_ent(stbl_model *m) {
                 continue;
             }
             bf.src[0] = x.dec;
+            if (es.stats) {  // STBL_ENT_STATS
+                const int64_t now = ent_now(), t1 = x.t_start.load(), t2 = x.t_end.load() ? x.t_end.load() : now;
+                ent_hist(es, x.demand, 0, (t1 ? t1 : now) - x.t_read), ent_hist(es, x.demand, 1, t2 - (t1 ? t1 : t2));
+                ent_hist(es, x.demand, 2, now - t2), ent_hist(es, x.demand, 3, now - x.t_read);
+            }
             if (!bf.rq.left && m->pf_defer && !bf.rq.job->urgent.load()) {  // STBL_PF_DEFER: stays staged (decoded)
                 (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
                 bf.rq.counted = false;
@@ -531,6 +578,18 @@ void uring_loop_ent(stbl_model *m) {
                 it = u.staged.erase(it);
             }
         }
+        // ENT {
+        if (es.stats) {  // STBL_ENT_STATS: every reader buffer taken, and a demand read waiting for one
+            es.full_polls_all++;
+            bool full = true;
+            for (const Uring::Buf &b2 : u.b) full &= b2.state != 0;
+            if (full) {
+                es.full_polls++;
+                std::lock_guard<std::mutex> lk(u.mu);
+                es.full_wait += !u.demand.empty();
+            }
+        }
+        // ENT }
         unsigned tail = *u.sq_tail, queued = 0, qextra = 0;
         for (int i = 0; i < (int)u.b.size(); i++) {
             Uring::Buf &bf = u.b[i];
