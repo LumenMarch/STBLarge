@@ -27,6 +27,8 @@
 #include <arm_neon.h>
 #endif
 
+// Every function here is static inline: each compile unit that includes this header (stbl/model.cu, built with __CUDACC__ and
+// so without the NEON path, and stbl/ent_decode.cpp, with it) keeps its own copy, never one shared weak symbol the linker picks.
 namespace ent {
 
 constexpr uint32_t kVersion = 1;
@@ -57,7 +59,7 @@ struct Table {
 
 // Code lengths (1..kMaxLen) for the 16 exponents from their counts; every symbol gets a code (counts + 1), the longest at most
 // kMaxLen (counts halved until it fits).
-inline void build_lengths(const uint64_t *count16, uint8_t *len) {
+static inline void build_lengths(const uint64_t *count16, uint8_t *len) {
     uint64_t f[16];
     for (int s = 0; s < 16; s++) f[s] = count16[s] + 1;
     for (;;) {
@@ -86,7 +88,7 @@ inline void build_lengths(const uint64_t *count16, uint8_t *len) {
 
 // The table from code lengths (canonical codes, the decode tables). False when the lengths are not a code (0 or > kMaxLen, or
 // not a complete prefix code).
-inline bool build_table(const uint8_t *len, Table &t) {
+static inline bool build_table(const uint8_t *len, Table &t) {
     uint64_t kraft = 0;
     for (int s = 0; s < 16; s++) {
         if (!len[s] || len[s] > kMaxLen) return false;
@@ -118,19 +120,19 @@ inline bool build_table(const uint8_t *len, Table &t) {
     return true;
 }
 
-inline void count(const uint8_t *v, uint64_t n, uint64_t *count16) {
+static inline void count(const uint8_t *v, uint64_t n, uint64_t *count16) {
     for (uint64_t i = 0; i < n; i++) count16[(v[i] >> 3) & 15]++;
 }
 
-inline bool piece_codable(uint64_t n) { return n > 0 && n % 64 == 0 && (n + kSubVals - 1) / kSubVals <= (uint64_t)kMaxSubs; }
+static inline bool piece_codable(uint64_t n) { return n > 0 && n % 64 == 0 && (n + kSubVals - 1) / kSubVals <= (uint64_t)kMaxSubs; }
 
 // The largest a coded piece of n values can be (the converter's buffer): header, per sub-block 16 bytes, the streams at
 // kMaxLen bits a value with a byte of rounding each, the raw planes.
-inline uint64_t max_coded(uint64_t n) { return sizeof(PieceHdr) + (n + kSubVals - 1) / kSubVals * (16 + 4) + n * kMaxLen / 8 + n / 2 + kSlack; }
+static inline uint64_t max_coded(uint64_t n) { return sizeof(PieceHdr) + (n + kSubVals - 1) / kSubVals * (16 + 4) + n * kMaxLen / 8 + n / 2 + kSlack; }
 
 // Codes v (n values, piece_codable) with table t (number `id`) into out (max_coded(n) bytes); returns the coded bytes.
 // crc: CRC32C of the n decoded bytes (the caller's; the header carries it).
-inline uint64_t encode(const uint8_t *v, uint64_t n, const Table &t, uint16_t id, uint32_t crc, uint8_t *out) {
+static inline uint64_t encode(const uint8_t *v, uint64_t n, const Table &t, uint16_t id, uint32_t crc, uint8_t *out) {
     PieceHdr h;
     memset(&h, 0, sizeof h);
     h.magic = kMagic, h.table = id, h.n = (uint32_t)n, h.crc = crc, h.nsub = (uint16_t)((n + kSubVals - 1) / kSubVals);
@@ -166,7 +168,7 @@ inline uint64_t encode(const uint8_t *v, uint64_t n, const Table &t, uint16_t id
 
 // The header of a coded piece of `bytes` bytes, checked (magic, counts, offsets inside it, and every sub-block's streams and
 // raw plane inside it with the reader's slack); false when it is not one.
-inline bool header(const uint8_t *p, uint64_t bytes, PieceHdr &h) {
+static inline bool header(const uint8_t *p, uint64_t bytes, PieceHdr &h) {
     if (bytes < sizeof h) return false;
     memcpy(&h, p, sizeof h);
     if (h.magic != kMagic || !piece_codable(h.n) || h.nsub != (h.n + kSubVals - 1) / kSubVals) return false;
@@ -181,7 +183,7 @@ inline bool header(const uint8_t *p, uint64_t bytes, PieceHdr &h) {
     return true;
 }
 
-inline uint64_t rd64(const uint8_t *p) {
+static inline uint64_t rd64(const uint8_t *p) {
     uint64_t x;
     memcpy(&x, p, 8);
     return x;
@@ -189,7 +191,7 @@ inline uint64_t rd64(const uint8_t *p) {
 
 // Sub-block sb of a coded piece (header h, checked) into out + sb * kSubVals; tmp: kSubVals + 16 bytes of scratch. The stream
 // reader may read up to 8 bytes past the piece's last stream: the raw plane follows it.
-inline void decode_sub(const uint8_t *p, const PieceHdr &h, const Table &t, int sb, uint8_t *out, uint8_t *tmp) {
+static inline void decode_sub(const uint8_t *p, const PieceHdr &h, const Table &t, int sb, uint8_t *out, uint8_t *tmp) {
     const uint64_t a = sb * kSubVals, len = h.n - a < kSubVals ? h.n - a : kSubVals;
     const uint8_t *in = p + h.off[sb];
     uint32_t ln[4];
@@ -243,7 +245,7 @@ inline void decode_sub(const uint8_t *p, const PieceHdr &h, const Table &t, int 
 
 // A whole coded piece of `bytes` bytes into out (its n bytes); tables[h.table] must exist. False when it is not a coded piece
 // or names a table outside ntables.
-inline bool decode(const uint8_t *p, uint64_t bytes, const Table *tables, int ntables, uint8_t *out, uint8_t *tmp) {
+static inline bool decode(const uint8_t *p, uint64_t bytes, const Table *tables, int ntables, uint8_t *out, uint8_t *tmp) {
     PieceHdr h;
     if (!header(p, bytes, h) || h.table >= ntables) return false;
     for (int sb = 0; sb < h.nsub; sb++) decode_sub(p, h, tables[h.table], sb, out, tmp);

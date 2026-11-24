@@ -6,3 +6,4 @@ __pycache__/
 /stbl/build/
 /stbl/entconv
 /stbl/f12conv
+/stbl/ent_decode.o

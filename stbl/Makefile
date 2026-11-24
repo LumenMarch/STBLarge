@@ -15,8 +15,16 @@ SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h
 # change, so a model is added by its directory alone
 MODELS_GEN := $(shell sh gen_models.sh && echo build/models.gen.cuh)
 
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.cpp kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
-	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.cpp $(KERNEL_LAST) -o $@ -lcuda -Xlinker --no-undefined
+# a bare `make` builds the engine library, whatever rule comes first
+.DEFAULT_GOAL := libstbl.so
+
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
+	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) -o $@ -lcuda -Xlinker --no-undefined
+
+# STBL_ENT's decode inner loop (the reader's hot path): built by the host compiler at -O3 on its own (through nvcc it would get
+# -O2 and the decode would not inline: 1.13 against 4.02 GB/s a thread, decbench2 11-24); no -march / -mcpu (no difference)
+ent_decode.o: ent_decode.cpp core/ent_format.h
+	$(CXX) -O3 -std=c++17 -fPIC -I. -c ent_decode.cpp -o $@
 
 # the STBL_ENT converter (host only): `stblarge ent-convert` runs it
 entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h core/ent_format.h core/crc32c.h
@@ -27,4 +35,4 @@ f12conv: f12conv.cpp safetensors.cpp safetensors.h convert_common.h core/f12_for
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12conv.cpp safetensors.cpp -o $@
 
 clean:
-	rm -f libstbl.so
+	rm -f libstbl.so ent_decode.o
