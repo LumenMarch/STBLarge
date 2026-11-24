@@ -12,8 +12,10 @@
 //   STBL_ENT_CPUS=a,b,. their CPUs (default: the N fastest by cpu_capacity, the first two of those left out when enough remain;
 //                       none pinned when the kernel does not say)
 // The manifest (ent.manifest) must name this checkpoint (model_type, config.json's CRC32C, every source shard's size and header
-// CRC32C) and give, for every expert of every group read from the drive, the very source offsets of the recipe's segment table.
-// Anything else is an error (no quiet fall back). With STBL_CACHE_CHECK=1 every decoded piece in its slot is compared with the
+// CRC32C) and give, for every expert of every group read from the drive, the very source offsets of the recipe's segment table;
+// each line once (a layer, a src: once each), the segments back to back in whole pieces, index.bin's and tables.bin's CRC32C (both
+// checked whole, every index entry and every table) and a total line that is their sums. Anything else is an error (no quiet fall
+// back). With STBL_CACHE_CHECK=1 every decoded piece in its slot is compared with the
 // checkpoint's bytes. Needs STBL_URING (default), refuses STBL_NURSERY, STBL_DIRECT_SLOT and STBL_PF_PIECE.
 // Not a compile unit: stbl/model.cu includes it at its end, inside an anonymous namespace (core/ent_format.h and
 // core/derived_store.cu before it).
@@ -128,50 +130,108 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
     };
     std::map<int, Lay> lay;
     std::map<std::tuple<int, int, int>, std::pair<std::string, uint64_t>> src;  // (layer, segment, expert) -> shard, offset
-    uint64_t PE = 0;
+    std::map<std::string, int> once;  // the lines a manifest has one of
+    uint64_t PE = 0, raw_total = 0, coded_total = 0, disk_total = 0;
     int ns = 0;
+    std::string idx_crc, tab_crc;
     for (const std::string &line : derived_identity(m, ckpt, dir, "STBL_ENT", "ent.manifest", "stbl-ent", ent::kVersion, &s->tag)) {
         std::istringstream ls(line);
         std::string key;
         ls >> key;
+        bool ok = true;
+        if (key != "seg" && key != "layer" && key != "src" && once[key]++) throw bad(dir, key + " twice: " + line);
         if (key == "experts") {
-            ls >> s->experts;
+            ok = !!(ls >> s->experts);
         } else if (key == "expert_stride") {
-            ls >> s->stride;
+            ok = !!(ls >> s->stride);
         } else if (key == "pieces") {
-            ls >> PE;
+            ok = !!(ls >> PE);
         } else if (key == "segs") {
-            ls >> ns;
+            ok = !!(ls >> ns);
+        } else if (key == "index_crc32c") {
+            ok = !!(ls >> idx_crc);
+        } else if (key == "tables_crc32c") {
+            ok = !!(ls >> tab_crc);
         } else if (key == "seg") {
             int p;
             std::string pat;
             uint64_t b, r, c, at;
-            ls >> p >> pat >> b >> r >> c >> at;
+            ok = !!(ls >> p >> pat >> b >> r >> c >> at);
+            if (ok && p != (int)s->dseg_at.size()) throw bad(dir, "seg lines out of order or twice: " + line);
             s->dseg_at.push_back(at), s->dseg_bytes.push_back(b);
         } else if (key == "layer") {
             int L;
             Lay x;
-            ls >> L >> x.file >> x.ord;
-            lay[L] = x;
+            ok = !!(ls >> L >> x.file >> x.ord);
+            if (ok && (x.file.empty() || x.file.find('/') != std::string::npos)) throw bad(dir, "a layer file outside the directory: " + line);
+            if (ok && !lay.emplace(L, x).second) throw bad(dir, "layer " + std::to_string(L) + " twice: " + line);
         } else if (key == "src") {
             int L, p, e;
             std::string sh;
             uint64_t off;
-            ls >> L >> p >> e >> sh >> off;
-            src[{L, p, e}] = {sh, off};
+            ok = !!(ls >> L >> p >> e >> sh >> off);
+            if (ok && !lay.count(L)) throw bad(dir, "src before its layer: " + line);
+            if (ok && !src.emplace(std::make_tuple(L, p, e), std::make_pair(sh, off)).second) throw bad(dir, "src twice: " + line);
+        } else if (key == "total") {
+            ok = !!(ls >> raw_total >> coded_total >> disk_total);
+        } else {
+            throw bad(dir, "ent.manifest: an unknown line: " + line);
         }
+        if (!ok) throw bad(dir, "ent.manifest: a bad line: " + line);
     }
-    if (!s->experts || !s->stride || !PE || (int)s->dseg_at.size() != ns || s->stride != PE * ent::kPiece)
-        throw bad(dir, "ent.manifest incomplete");
-    // the code tables and the index
+    if (!s->experts || !s->stride || !PE || ns <= 0 || (int)s->dseg_at.size() != ns || s->stride != PE * ent::kPiece || !once.count("total") ||
+        idx_crc.empty() || tab_crc.empty() || lay.empty())
+        throw bad(dir, "ent.manifest incomplete (experts, expert_stride = pieces x 2 MiB, segs and its seg lines, index_crc32c, tables_crc32c, "
+                       "layers, total)");
+    {  // the segments back to back from 0, each whole 2 MiB pieces, filling the stride
+        uint64_t at = 0;
+        for (int p = 0; p < ns; p++) {
+            if (s->dseg_at[p] != at || !s->dseg_bytes[p] || s->dseg_bytes[p] % ent::kPiece)
+                throw bad(dir, "ent.manifest: seg " + std::to_string(p) + " does not follow the previous one in whole 2 MiB pieces");
+            at += s->dseg_bytes[p];
+        }
+        if (at != s->stride) throw bad(dir, "ent.manifest: the segs end at " + std::to_string(at) + ", not at expert_stride " + std::to_string(s->stride));
+    }
+    {  // the layers' places 0..n-1, each once, each its own file; every (layer, seg, expert) one src
+        std::vector<int> seen(lay.size(), 0);
+        std::map<std::string, int> files;
+        for (const auto &kv : lay)
+            if (kv.second.ord < 0 || kv.second.ord >= (int)lay.size() || seen[kv.second.ord]++ || files[kv.second.file]++)
+                throw bad(dir, "ent.manifest: layer " + std::to_string(kv.first) + "'s place or file is another layer's, or out of range");
+        for (const auto &kv : src)
+            if (std::get<1>(kv.first) < 0 || std::get<1>(kv.first) >= ns || std::get<2>(kv.first) < 0 || (uint64_t)std::get<2>(kv.first) >= s->experts)
+                throw bad(dir, "ent.manifest: a src out of range (segment or expert)");
+        if (src.size() != lay.size() * ns * s->experts)
+            throw bad(dir, "ent.manifest: " + std::to_string(src.size()) + " src lines, not one for each of " + std::to_string(lay.size()) +
+                               " layers x " + std::to_string(ns) + " segs x " + std::to_string(s->experts) + " experts");
+    }
+    // the code tables and the index: their CRC32C the manifest's, every table a code, every index entry a piece as is or coded,
+    // and the total line their sums
     std::vector<uint8_t> lens, idx;
     if (!slurp(dir + "/tables.bin", lens) || lens.size() != lay.size() * ns * 16) throw bad(dir, "tables.bin missing or of another size");
+    if (hex8(stblcrc::crc32c(0, lens.data(), lens.size())) != tab_crc) throw bad(dir, "tables.bin is not the one ent.manifest names (CRC32C)");
     s->tables.resize(lens.size() / 16);
     for (size_t i = 0; i < s->tables.size(); i++)
         if (!ent::build_table(lens.data() + 16 * i, s->tables[i])) throw bad(dir, "code table " + std::to_string(i) + " is not a code");
     if (!slurp(dir + "/index.bin", idx) || idx.size() != lay.size() * s->experts * PE * 16) throw bad(dir, "index.bin missing or of another size");
+    if (hex8(stblcrc::crc32c(0, idx.data(), idx.size())) != idx_crc) throw bad(dir, "index.bin is not the one ent.manifest names (CRC32C)");
+    {
+        uint64_t coded = 0, disk = 0;
+        for (uint64_t k = 0; k < idx.size() / 16; k++) {
+            uint32_t ent4[4];
+            memcpy(ent4, idx.data() + k * 16, 16);
+            if (ent4[1] > 1 || (ent4[1] ? ent4[0] != ent::kPiece : ent4[0] < sizeof(ent::PieceHdr) || ent4[0] > ent::kPiece - 4096))
+                throw bad(dir, "index.bin: entry " + std::to_string(k) + " is neither a piece as is (2 MiB) nor a coded piece (below 2 MiB - 4 KiB)");
+            coded += ent4[0], disk += ((uint64_t)ent4[0] + 4095) / 4096 * 4096;
+        }
+        if (raw_total != s->stride * s->experts * lay.size() || coded_total != coded || disk_total != disk)
+            throw bad(dir, "the total line (" + std::to_string(raw_total) + " / " + std::to_string(coded_total) + " / " + std::to_string(disk_total) +
+                               ") is not the layers' " + std::to_string(s->stride * s->experts * lay.size()) + " / " + std::to_string(coded) + " / " +
+                               std::to_string(disk));
+    }
     // every expert group read from the drive: the manifest layer whose sources are its segment table's, then the derived file
     std::map<int, int> used;  // manifest layer -> expert group
+    std::vector<int> ford;    // per derived file: its layer's place in index.bin
     int groups = 0;
     for (size_t gi = 0; gi < m->xg.size(); gi++) {
         const ExpertGroup &xg = m->xg[gi];
@@ -205,11 +265,11 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
         for (uint64_t k = 0; k < ln.size(); k++) {
             uint32_t ent4[4];
             memcpy(ent4, idx.data() + ((uint64_t)ly.ord * s->experts * PE + k) * 16, 16);
-            if (ent4[0] > ent::kPiece || ((ent4[1] & 1) && ent4[0] != ent::kPiece)) throw bad(dir, "index.bin: a bad entry in " + ly.file);
             ln[k] = ent4[0] | (ent4[1] & 1 ? 0x80000000u : 0u);
             sum += ((uint64_t)ent4[0] + 4095) / 4096 * 4096;
         }
         s->len.push_back(std::move(ln));
+        ford.push_back(ly.ord);
         s->paths.push_back(path);
         s->orig.push_back(xs);
         s->disk_bytes += sum;
@@ -231,7 +291,9 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
                 const ExpSrc &os = s->orig[fi].src[p][e];
                 const uint8_t *orig = f.map[os.shard] + os.w + o;
                 const bool rd = fd >= 0 && pread(fd, blob.data(), nb, (off_t)doff) == (ssize_t)nb;
-                bool ok = rd;
+                uint32_t crc_blob;  // the written bytes' CRC32C (index.bin)
+                memcpy(&crc_blob, idx.data() + (((uint64_t)ford[fi] * s->experts + e) * PE + doff % s->stride / ent::kPiece) * 16 + 8, 4);
+                bool ok = rd && stblcrc::crc32c(0, blob.data(), nb) == crc_blob;
                 if (ok && (lv & 0x80000000u)) ok = !memcmp(blob.data(), orig, ent::kPiece);
                 else if (ok) ok = ent::decode(blob.data(), nb, s->tables.data(), (int)s->tables.size(), dec.data(), tmp.data()) &&
                                   !memcmp(dec.data(), orig, ent::kPiece);

@@ -1,7 +1,7 @@
 """A stand-in STBL_ENT directory for a checkpoint whose data are not there (scripts/glm_v1/fake_ckpt.py's: real headers, the data a
 hole): ent.manifest exactly as stbl/entconv.cpp writes it (the checkpoint's identity, every expert's sources), tables.bin, and
 index.bin saying every piece is stored as is; the layer files are holes of the right size. For the engine's load checks without
-the weights (STBL_ENT_SAMPLE=0: there is nothing to decode). Writes almost nothing to the disk.
+the weights (the pieces stored as is, their CRC32C the hole's zeros: the sample check passes). Writes almost nothing to the disk.
   fake_ent.py CKPT OUT [--bad-config]   (--bad-config: a wrong config CRC32C, which the load must refuse)"""
 import json
 import os
@@ -69,7 +69,11 @@ man = ["stbl-ent 1", "tag fake", "model_type glm5_next", f"config_crc32c {crc32c
 for fn in sorted(used):
     tensor(next(k for k, v in wm.items() if v == fn))
     man.append(f"shard {fn} {os.path.getsize(f'{ckpt}/{fn}')} {crc32c(heads[fn][2]):08x}")
-man += [f"experts {E}", f"expert_stride {stride}", f"pieces {PE}", f"segs {len(pats)}"]
+tables = bytes([4] * 16) * (len(layers) * len(pats))  # 16 codes of 4 bits: a complete code
+z = crc32c(bytes(2 << 20))  # a hole's 2 MiB: what a piece "as is" of the stand-in reads, and its checkpoint bytes
+index = struct.pack("<4I", 2 << 20, 1, z, z) * (len(layers) * E * PE)
+man += [f"experts {E}", f"expert_stride {stride}", f"pieces {PE}", f"segs {len(pats)}", f"index_crc32c {crc32c(index):08x}",
+        f"tables_crc32c {crc32c(tables):08x}"]
 man += [f"seg {p} {pat} {s[0]} {s[1]} {s[2]} {s[3]}" for p, (pat, s) in enumerate(zip(pats, segs))]
 for i, L in enumerate(layers):
     man.append(f"layer {L} L{L:03d}.ent {i}")
@@ -77,8 +81,8 @@ for i, L in enumerate(layers):
 raw = stride * E * len(layers)
 man += [f"total {raw} {raw} {raw} 0 1.000000", "end"]
 open(f"{out}/ent.manifest", "w").write("\n".join(man) + "\n")
-open(f"{out}/tables.bin", "wb").write(bytes([4] * 16) * (len(layers) * len(pats)))  # 16 codes of 4 bits: a complete code
-open(f"{out}/index.bin", "wb").write(struct.pack("<4I", 2 << 20, 1, 0, 0) * (len(layers) * E * PE))
+open(f"{out}/tables.bin", "wb").write(tables)
+open(f"{out}/index.bin", "wb").write(index)
 for L in layers:
     with open(f"{out}/L{L:03d}.ent", "wb") as f:
         f.truncate(stride * E)
