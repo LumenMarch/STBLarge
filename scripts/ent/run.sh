@@ -7,12 +7,16 @@
 #   3. the io_uring reader with the decode (uring_loop_ent) is uring_loop line for line outside its ENT hooks.
 # The load checks against a whole stand-in checkpoint: scripts/glm_v1/run.sh, then fake_ent.py on its fake-ckpt and the smoke with
 # STBL_ENT=<that> STBL_ENT_SAMPLE=0 (the load passes ent_open and stops at "needs STBL_URING", the smoke's setting).
-#   run.sh CONFIG_JSON OUT [FILE...]   (OUT is rebuilt: give a fresh directory)
+#   run.sh CONFIG_JSON OUT [FILE...]   (OUT: an empty directory; about 0.7 GB on disk. An OUT that holds a previous run is refused,
+#   never cleared: remove it, or give another. Refuses to start with less than 10 GB free where OUT is, exit 3.)
 set -u
 cfg="$(cd "$(dirname "${1:?CONFIG_JSON}")" && pwd)/$(basename "$1")"; out="${2:?OUT}"; shift 2
 here="$(cd "$(dirname "$0")" && pwd)"; root="$here/../.."
 py="${PYTHON:-python3}"; cxx="${CXX:-$(command -v g++ || command -v clang++)}"
 mkdir -p "$out"; out="$(cd "$out" && pwd)"
+free_gb=$(df -k "$out" | awk 'NR == 2 { printf "%d", $4 / 1048576 }')
+[ "$free_gb" -ge 10 ] || { echo "ent checks: only $free_gb GB free where $out is (needs 10 GB): not run"; exit 3; }
+[ -z "$(ls -A "$out")" ] || { echo "ent checks: $out holds a previous run (about 0.7 GB): remove it, or give another OUT; not run"; exit 2; }
 fail=0
 pats=(model.language_model.layers.{L}.mlp.experts.{E}.gate_proj.weight model.language_model.layers.{L}.mlp.experts.{E}.up_proj.weight
       model.language_model.layers.{L}.mlp.experts.{E}.down_proj.weight)
@@ -50,4 +54,5 @@ PY
 [ $rc != 0 ] && grep -q "DIFFERS: layer 3 expert 2" "$out/a-check2.txt" && echo "2d a changed source byte: caught ($(grep '^checked' "$out/a-check2.txt"))" ||
     { echo "2d changed source byte: NOT CAUGHT"; fail=1; }
 "$py" -B "$here/check_loop_copy.py" "$root" > "$out/loop.txt" && echo "3 $(cat "$out/loop.txt")" || { echo "3 $(cat "$out/loop.txt")"; fail=1; }
+echo "ent checks: $out takes $(du -sk "$out" | awk '{ printf "%.2f GB", $1 / 1048576 }') on disk"
 exit $fail

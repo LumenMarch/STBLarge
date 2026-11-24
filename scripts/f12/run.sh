@@ -12,12 +12,22 @@
 #   5. smoke: scripts/hy4_v1/smoke.cpp with STBL_F12=1 (every host step of forwards, rollbacks, both prefills, drafts; the kernels
 #      stubbed, the f12 kernel as covering its shapes).
 #   run.sh HEADERS_JSON CKPT_FILES [REAL_DIR] [OUT]
-# HEADERS_JSON, CKPT_FILES: as scripts/hy4_v1/run.sh. OUT (else $F12_V1_OUT, else a new temporary directory): builds, the stand-in
-# and its f12 directory, logs; throwaway, keep it out of any repository. PYTHON: an interpreter with numpy. Exit 0 when all pass.
+# HEADERS_JSON, CKPT_FILES: as scripts/hy4_v1/run.sh. OUT (else $F12_V1_OUT, else ${TMPDIR:-/tmp}/stbl-f12-v1, one fixed directory
+# a rerun writes over): builds, the stand-in and its f12 directory, logs; throwaway, keep it out of any repository. Disk: the
+# stand-in is sparse (about 0.9 GB on disk), its f12 directory is not (about 13 GB: every layer's blocks carry row records every
+# few MB, and APFS leaves no hole that small; ext4 would not either without the converter skipping zero pages). So the first run
+# into an OUT writes about 14 GB; a rerun with the same stand-in (F12_V1_FAKE, recorded in fake32.args) keeps the f12 directory
+# (the converter stops at its manifest) and writes only small files over the old ones. An f12 directory of another stand-in in OUT
+# is refused, never removed: remove it, or give another OUT. Refuses to start with less than 10 GB free where OUT is (exit 3);
+# a first run (no f12 directory yet) also needs 20 GB. PYTHON: an interpreter with numpy. Exit 0 when all pass.
 set -u
 hp="$(cd "$(dirname "${1:?HEADERS_JSON}")" && pwd)/$(basename "$1")"; files="$(cd "${2:?CKPT_FILES}" && pwd)"; real="${3:-}"
 here="$(cd "$(dirname "$0")" && pwd)"; root="$here/../.."; hc="$here/../hostcheck"; rec="$here/../generic_v1/inc-rec"
-out="${4:-${F12_V1_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/f12-v1-out.XXXXXX")}}"; mkdir -p "$out"; out="$(cd "$out" && pwd)"
+out="${4:-${F12_V1_OUT:-${TMPDIR:-/tmp}/stbl-f12-v1}}"; mkdir -p "$out"; out="$(cd "$out" && pwd)"
+free_gb=$(df -k "$out" | awk 'NR == 2 { printf "%d", $4 / 1048576 }')
+[ "$free_gb" -ge 10 ] || { echo "f12 v1: only $free_gb GB free where $out is (needs 10 GB to start): not run"; exit 3; }
+[ -f "$out/fake32.f12/f12.manifest" ] || [ "$free_gb" -ge 20 ] ||
+    { echo "f12 v1: no f12 directory in $out yet (a first run writes about 14 GB) and only $free_gb GB free (needs 20 GB): not run"; exit 3; }
 py="${PYTHON:-python3}"
 cxx="${CXX:-$(command -v g++ || command -v clang++)}"
 mac=(); [ "$(uname)" = Darwin ] && mac=(-I"$hc/inc-mac")
@@ -50,7 +60,13 @@ echo "== 1. roundtrip"
 echo "== 2. convert"
 "$cxx" -O2 -std=c++17 -pthread -I"$root/stbl" "$root/stbl/f12conv.cpp" "$root/stbl/safetensors.cpp" -o "$out/f12conv" || exit 2
 ck="$out/fake32"
-"$py" "$here/fake_small.py" "$hp" "$files" "$ck" 32 --fill 7 1,41 || exit 2
+fake_args="${F12_V1_FAKE:-32 --fill 7 1,41}"  # fake_small.py arguments after OUT (--fill-experts N: a smaller stand-in)
+if [ -e "$ck.f12" ] && [ "$(cat "$ck.args" 2>/dev/null)" != "$fake_args" ]; then
+    echo "convert: $ck.f12 is another stand-in's f12 directory (made with: $(cat "$ck.args" 2>/dev/null || echo unknown)); remove it, or give another OUT"
+    exit 2
+fi
+"$py" "$here/fake_small.py" "$hp" "$files" "$ck" $fake_args || exit 2
+echo "$fake_args" > "$ck.args"
 [ -f "$ck.f12/f12.manifest" ] || "$out/f12conv" --threads 2 --min-free-gb 1 --tag v1 --model-type hy_v4_flash "$ck" "$ck.f12" "${pats[@]}" > "$out/convert.log" 2>&1 || {
     echo "convert: FAIL"; tail -5 "$out/convert.log"; exit 1; }
 tail -2 "$out/convert.log"
@@ -109,5 +125,6 @@ STBL_F12=1 "$out/smoke" "$ck" > "$out/smoke-f12.txt" 2> "$out/smoke-f12.err" || 
 cat "$out/smoke-f12.txt"
 expect "smoke: the load took the f12 form" "STBL_F12: $ck.f12" "$out/smoke-f12.err"
 expect "smoke: every step ran" "smoke: every step ran" "$out/smoke-f12.txt"
+echo "f12 v1: $out takes $(du -sk "$out" | awk '{ printf "%.2f GB", $1 / 1048576 }') on disk"
 echo "f12 v1: $([ $fail = 0 ] && echo "all checks passed" || echo FAILED)"
 exit $fail
