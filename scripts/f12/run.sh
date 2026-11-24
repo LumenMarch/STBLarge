@@ -6,7 +6,9 @@
 #   2. convert: a 32-expert stand-in checkpoint (fake_small.py: 2 x topk, the fewest the engine takes; layers 1 and 41 random, the rest zeros) through f12conv: every
 #      layer read back and compared; a rerun stops at the manifest;
 #   3. load: f12load with STBL_F12=1 (the slot and every MoE layer's segment table on the f12 blocks) and without (the checkpoint's);
-#   4. refusals: a manifest of another config.json, a changed escape list (the load's sample check), a directory without manifest;
+#   4. refusals: a manifest of another config.json, a changed escape list (the load's sample check), a directory without manifest,
+#      manifests with a line after end, no shard line, a shard / layer / block twice, no or a wrong total, overlapping blocks,
+#      escapes out of order;
 #   5. smoke: scripts/hy4_v1/smoke.cpp with STBL_F12=1 (every host step of forwards, rollbacks, both prefills, drafts; the kernels
 #      stubbed, the f12 kernel as covering its shapes).
 #   run.sh HEADERS_JSON CKPT_FILES [REAL_DIR] [OUT]
@@ -79,6 +81,27 @@ STBL_F12="$out/bad-esc" STBL_F12_SAMPLE=400 "$out/f12load" "$ck" > "$out/refuse2
 expect "refuse: a changed escape list (sample check)" "decoded, not the checkpoint's bytes" "$out/refuse2.txt"
 STBL_F12="$out/none" "$out/f12load" "$ck" > "$out/refuse3.txt" 2>&1
 expect "refuse: no manifest" "no f12.manifest" "$out/refuse3.txt"
+# manifests edited one way each (the directory's other files linked): every one refused, with its reason
+mf() {  # NAME PYTHON-EXPRESSION over the manifest's lines L (a list), giving the new list
+    mkdir -p "$out/m-$1"
+    for f in "$ck.f12"/L*.f12 "$ck.f12/index.bin" "$ck.f12/exc.bin"; do ln -sf "$f" "$out/m-$1/"; done
+    "$py" -c "import sys; L = open(sys.argv[1]).read().splitlines(); L = $2; open(sys.argv[2], 'w').write(chr(10).join(L) + chr(10))" \
+        "$ck.f12/f12.manifest" "$out/m-$1/f12.manifest"
+    STBL_F12="$out/m-$1" "$out/f12load" "$ck" > "$out/m-$1.txt" 2>&1
+}
+first() { echo "next(i for i, l in enumerate(L) if l.startswith('$1'))"; }
+mf after-end "L + ['experts 512']"; expect "refuse: a line after end" "lines after its end line" "$out/m-after-end.txt"
+mf no-shard "[l for l in L if not l.startswith('shard ')]"; expect "refuse: no shard line" "names no source shard" "$out/m-no-shard.txt"
+mf dup-shard "L[:$(first 'shard ')] + [L[$(first 'shard ')]] + L[$(first 'shard '):]"; expect "refuse: a shard twice" "twice in f12.manifest" "$out/m-dup-shard.txt"
+mf dup-layer "L[:$(first 'layer ')] + [L[$(first 'layer ')]] + L[$(first 'layer '):]"; expect "refuse: a layer twice" "twice:" "$out/m-dup-layer.txt"
+mf dup-src "L[:$(first 'src ')] + [L[$(first 'src ')]] + L[$(first 'src '):]"; expect "refuse: a block twice" "twice:" "$out/m-dup-src.txt"
+mf no-total "[l for l in L if not l.startswith('total ')]"; expect "refuse: no total line" "lacks its total line" "$out/m-no-total.txt"
+mf bad-total "[('total %d %d %s %s' % (int(l.split()[1]), int(l.split()[2]) + 4096, l.split()[3], l.split()[4]) if l.startswith('total ') else l) for l in L]"
+expect "refuse: a total that is not the layers'" "the total line" "$out/m-bad-total.txt"
+mf overlap "[(' '.join(l.split()[:8] + ['0'] + l.split()[9:]) if l.startswith('src ') and l.split()[2] == '1' else l) for l in L]"
+expect "refuse: overlapping blocks" "is not the manifest's" "$out/m-overlap.txt"
+mf esc-order "[(' '.join(l.split()[:3] + [str(int(l.split()[3]) + 1)] + l.split()[4:]) if l.startswith('layer ') and l.split()[1] != '1' and int(l.split()[3]) else l) for l in L]"
+expect "refuse: escapes out of order" "do not follow" "$out/m-esc-order.txt"
 
 echo "== 5. smoke"
 build smoke "$here/../hy4_v1/smoke.cpp" -I"$rec"

@@ -70,6 +70,7 @@ std::vector<std::string> derived_identity(const stbl_model *m, const std::string
         std::string key;
         ls >> key;
         if (key.empty()) continue;
+        if (end) throw bad(sw, dir, std::string(file) + " has lines after its end line: " + line);
         if (!head) {
             int ver = 0;
             if (key != magic || !(ls >> ver) || ver != (int)version)
@@ -92,7 +93,7 @@ std::vector<std::string> derived_identity(const stbl_model *m, const std::string
             std::string name, crc;
             uint64_t size = 0;
             ls >> name >> size >> crc;
-            shards[name] = {size, crc};
+            if (!shards.emplace(name, std::make_pair(size, crc)).second) throw bad(sw, dir, "shard " + name + " twice in " + file);
         } else if (key == "end") {
             end = true;
         } else {
@@ -100,6 +101,7 @@ std::vector<std::string> derived_identity(const stbl_model *m, const std::string
         }
     }
     if (!head || !end) throw bad(sw, dir, std::string(file) + " incomplete");
+    if (shards.empty()) throw bad(sw, dir, std::string(file) + " names no source shard (nothing ties it to this checkpoint)");
     // the shards the experts come from: the same files (name, size, header)
     std::map<std::string, int> sidx;
     for (size_t i = 0; i < f.paths.size(); i++) sidx[base_name(f.paths[i])] = (int)i;

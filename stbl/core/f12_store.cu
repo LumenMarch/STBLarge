@@ -40,8 +40,9 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
     const Cfg &c = m->c;
     std::string tag;
     std::map<int, LayerLine> lay;
-    uint64_t experts = 0, xbytes = 0, esc_total = 0;
+    uint64_t experts = 0, xbytes = 0, esc_total = 0, raw_total = 0, f12_total = 0;
     int nblocks = 0;
+    bool total = false;
     for (const std::string &line : derived_identity(m, ckpt, dir, "STBL_F12", "f12.manifest", "stbl-f12", f12::kVersion, &tag)) {
         std::istringstream ls(line);
         std::string key;
@@ -57,24 +58,35 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
             LayerLine x;
             ls >> L >> x.file >> x.esc_first >> x.esc_n;
             x.ordinal = (int)lay.size();
-            lay[L] = x;
+            if (!lay.emplace(L, x).second) throw bad(dir, "layer " + std::to_string(L) + " twice: " + line);
         } else if (key == "src") {
             int L, p;
             SrcLine s;
             ls >> L >> p >> s.tensor >> s.shard >> s.off >> s.rows >> s.k >> s.at >> s.bytes;
             if (!lay.count(L)) throw bad(dir, "src before its layer: " + line);
-            lay[L].src[p] = s;
+            if (!lay[L].src.emplace(p, s).second) throw bad(dir, "layer " + std::to_string(L) + " block " + std::to_string(p) + " twice: " + line);
         } else if (key == "total") {
-            uint64_t a, b;
-            ls >> a >> b >> esc_total;
+            if (total) throw bad(dir, "total twice: " + line);
+            ls >> raw_total >> f12_total >> esc_total;
+            total = true;
         }
+    }
+    if (!total || !experts || !xbytes || !nblocks || xbytes % 4096)
+        throw bad(dir, "f12.manifest lacks its total line, or experts / expert_bytes / blocks (expert_bytes a multiple of 4 KiB)");
+    {  // each layer's escapes follow the previous layer's; together the escape list
+        uint64_t at = 0;
+        for (const auto &kv : lay) {
+            if (kv.second.esc_first != at) throw bad(dir, "layer " + std::to_string(kv.first) + "'s escapes do not follow the previous layer's");
+            at += kv.second.esc_n;
+        }
+        if (at != esc_total) throw bad(dir, "the layers' escapes (" + std::to_string(at) + ") are not the total's " + std::to_string(esc_total));
     }
     if (experts != (uint64_t)c.experts) throw bad(dir, "made for " + std::to_string(experts) + " experts a layer, the checkpoint has " + std::to_string(c.experts));
     // every MoE layer's segments: the tensors the manifest names, at the recipe's offsets; then the f12 blocks instead
     std::unique_ptr<F12Store> s(new F12Store);
     s->dir = dir, s->shard0 = (int)f.paths.size();
     int moe = 0;
-    uint64_t raw_slot = 0;
+    uint64_t raw_slot = 0, raw_sum = 0;
     for (int il = 0; il < c.layers; il++) {
         if (m->recipe->layer_kind(m, il) != LayerKind::kMoE) continue;
         moe++;
@@ -91,7 +103,7 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
         if (fsz != experts * xbytes) throw bad(dir, at + ly.file + " missing or not " + std::to_string(experts * xbytes) + " bytes");
         ExpertLayout nx;
         nx.nseg = xs.nseg, nx.matrices = xs.matrices, nx.slot = xbytes, nx.piece_read = kPiece;
-        uint64_t seg_at[kExpSegs] = {};
+        uint64_t seg_at[kExpSegs] = {}, blk_end = 0;  // the blocks back to back from 0, 4 KiB aligned, filling expert_bytes
         for (int p = 0; p < xs.nseg; p++) {
             const ExpSeg &g = xs.seg[p];
             auto st = ly.src.find(p);
@@ -100,14 +112,15 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
             const StTensor *t = f.tensor(q.tensor);
             if (g.sdiv || g.cs_bytes) throw bad(dir, at + "segment " + std::to_string(p) + " has scales: not a BF16 matrix");
             if (!t || t->type != DT_BF16 || base_name(f.paths[t->shard]) != q.shard || t->offset != q.off ||
-                g.bytes != (uint64_t)q.rows * q.k * 2 || q.bytes != f12::block_bytes(q.rows, q.k) || q.at + q.bytes > xbytes)
+                g.bytes != (uint64_t)q.rows * q.k * 2 || q.bytes != f12::block_bytes(q.rows, q.k) || q.at != blk_end || q.at % 4096)
                 throw bad(dir, at + "segment " + std::to_string(p) + " is not the manifest's " + q.tensor + " (" + std::to_string(q.rows) + " x " + std::to_string(q.k) + ")");
             for (int e = 0; e < c.experts; e++)
                 if (xs.src[p][e].shard != t->shard || xs.src[p][e].w != q.off + (uint64_t)e * g.bytes)
                     throw bad(dir, at + "the recipe's expert " + std::to_string(e) + " is not at " + q.tensor + "'s slice " + std::to_string(e));
             nx.seg[p].at = q.at, nx.seg[p].bytes = q.bytes, nx.seg[p].mat = g.mat;
-            seg_at[p] = q.at;
+            seg_at[p] = q.at, blk_end = q.at + q.bytes;
         }
+        if (blk_end != xbytes) throw bad(dir, at + "the blocks end at " + std::to_string(blk_end) + ", not at expert_bytes " + std::to_string(xbytes));
         derived_relayout(nx, s->shard0 + (int)s->paths.size(), xbytes, seg_at, c.experts);
         for (int k = 0; k < xs.matrices; k++) {  // a matrix starts where a segment of it starts
             int p = 0;
@@ -116,10 +129,14 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
             nx.mat_at[k] = nx.seg[p].at;
         }
         raw_slot = std::max(raw_slot, xs.slot);
+        raw_sum += xs.slot * experts;
         s->paths.push_back(dir + "/" + ly.file);
         xs = nx;
     }
     if ((size_t)moe != lay.size()) throw bad(dir, "f12.manifest has " + std::to_string(lay.size()) + " layers, the model " + std::to_string(moe) + " MoE layers");
+    if (raw_total != raw_sum || f12_total != xbytes * experts * moe)
+        throw bad(dir, "the total line (" + std::to_string(raw_total) + " / " + std::to_string(f12_total) + ") is not these layers' " +
+                           std::to_string(raw_sum) + " / " + std::to_string(xbytes * experts * moe));
     // the escape list: on the device for the kernels; its host copy for the sample check
     std::vector<uint8_t> esc;
     if (!slurp(dir + "/exc.bin", esc) || esc.size() != esc_total * 2) throw bad(dir, "exc.bin missing or not " + std::to_string(esc_total * 2) + " bytes");
