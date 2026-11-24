@@ -13,8 +13,8 @@ SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h
 # change, so a model is added by its directory alone
 MODELS_GEN := $(shell sh gen_models.sh && echo build/models.gen.cuh)
 
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_HDRS) model.cu safetensors.cpp kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
-	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp -o $@ -lcuda -Xlinker --no-undefined
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.cpp kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
+	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.cpp -o $@ -lcuda -Xlinker --no-undefined
 
 # the STBL_ENT converter (host only): `stblarge ent-convert` runs it
 entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h core/ent_format.h core/crc32c.h

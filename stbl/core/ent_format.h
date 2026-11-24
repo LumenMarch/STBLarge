@@ -1,7 +1,8 @@
 // The entropy-coded form of FP8 e4m3 expert weights (STBL_ENT; design: notes 设计-GLM无损熵编码-2026-11-23.md): lossless, the
 // 4 exponent bits of every value Huffman-coded, its sign and 3 mantissa bits kept as a raw nibble. Decoded, a piece gives back
 // the checkpoint's bytes exactly. Shared by the converter (stbl/entconv.cpp), the engine (core/ent_store.cu: the load check and
-// the decode threads) and the tests (scripts/ent/). Self-contained; included at file scope (stbl/model.cu: at its end).
+// the decode threads, through stbl/ent_decode.cpp) and the tests (scripts/ent/). Self-contained; included at file scope
+// (stbl/model.cu: at its end, where nvcc compiles it without NEON; the hot decode is in the host-compiled stbl/ent_decode.cpp).
 //
 // Units (the same coding as scripts/lossless/lossless.c's hufm, measured 11-23):
 //   piece      kPiece = 2 MiB of decoded bytes (the engine's read piece), decodable alone;
@@ -21,7 +22,8 @@
 #include <string.h>
 
 #include <vector>
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) && !defined(__CUDACC__)  // NEON in host compilers only (the engine decodes in stbl/ent_decode.cpp)
+#define ENT_NEON 1
 #include <arm_neon.h>
 #endif
 
@@ -221,7 +223,7 @@ inline void decode_sub(const uint8_t *p, const PieceHdr &h, const Table &t, int 
         }
 #undef ENT_REFILL
     uint8_t *dst = out + a;
-#if defined(__ARM_NEON)
+#if defined(ENT_NEON)
     const uint8x16_t m15 = vdupq_n_u8(15), m8 = vdupq_n_u8(8), m7 = vdupq_n_u8(7);
     for (uint64_t i = 0; i < len; i += 32) {
         const uint8x16_t rb = vld1q_u8(raw + i / 2), ra = vandq_u8(rb, m15), rc = vshrq_n_u8(rb, 4);

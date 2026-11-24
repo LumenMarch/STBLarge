@@ -321,6 +321,8 @@ extern "C" {
 // STBL_ENT (default off): the entropy-coded expert store, after everything else so that the code before keeps its place
 #include "core/crc32c.h"
 #include "core/ent_format.h"
+extern "C" void stbl_ent_decode_subs(const uint8_t *piece, const void *hdr, const void *table, int sb0, int sb1, uint8_t *out,
+                                     uint8_t *tmp);  // stbl/ent_decode.cpp
 namespace {
 #include "core/ent_store.cu"
 }  // namespace

@@ -96,8 +96,7 @@ void worker(EntStore *s, int cpu) {
             s->q.pop_front();
         }
         const auto t0 = std::chrono::steady_clock::now();
-        const ent::Table &t = s->tables[w.b->h.table];
-        for (int sb = w.sb0; sb < w.sb1; sb++) ent::decode_sub(w.b->src, w.b->h, t, sb, w.b->dec, tmp.data());
+        stbl_ent_decode_subs(w.b->src, &w.b->h, &s->tables[w.b->h.table], w.sb0, w.sb1, w.b->dec, tmp.data());  // stbl/ent_decode.cpp
         s->busy_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
                              std::memory_order_relaxed);
         w.b->left.fetch_sub(1, std::memory_order_release);
