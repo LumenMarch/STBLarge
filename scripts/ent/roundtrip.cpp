@@ -1,10 +1,13 @@
 // core/ent_format.h round trips (STBL_ENT, no GPU): code -> decode gives back every byte, whole pieces and sub-blocks in any
 // order over several threads, on synthetic FP8 data of every kind and on real expert matrices given as files.
 //   build: c++ -O2 -std=c++17 -pthread -I stbl scripts/ent/roundtrip.cpp -o roundtrip
-//   roundtrip [FILE...]   FILE: raw FP8 bytes (e.g. one expert matrix read from a shard); prints a line per case, exit 0 when all
-//                         round trips are identical and the malformed headers are refused.
+//   roundtrip [FILE[@OFFSET:BYTES]...]   FILE: raw FP8 bytes, or BYTES of it at OFFSET (one expert matrix in a shard; the page
+//                         cache it brings in is dropped); prints a line per case, exit 0 when all round trips are identical and
+//                         the malformed headers are refused.
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -128,19 +131,32 @@ int main(int argc, char **argv) {
     cases.push_back({"piece 1.5 MiB", gauss(P * 3 / 4, 30.f)});
     cases.push_back({"not a multiple of 64 (stored as is)", gauss(1000, 30.f)});
     for (int a = 1; a < argc; a++) {
-        FILE *f = fopen(argv[a], "rb");
-        if (!f) {
-            printf("cannot open %s\n", argv[a]);
+        std::string path = argv[a];
+        unsigned long long off = 0, len = ~0ull;
+        const size_t at = path.rfind('@');
+        if (at != std::string::npos && sscanf(path.c_str() + at + 1, "%llu:%llu", &off, &len) == 2) path.resize(at);
+        const int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            printf("cannot open %s\n", path.c_str());
             fails++;
             continue;
         }
         std::vector<uint8_t> all;
         uint8_t buf[1 << 16];
-        for (size_t k; (k = fread(buf, 1, sizeof buf, f)) > 0;) all.insert(all.end(), buf, buf + k);
-        fclose(f);
+        for (ssize_t k; all.size() < len && (k = pread(fd, buf, (size_t)std::min<unsigned long long>(sizeof buf, len - all.size()), (off_t)(off + all.size()))) > 0;)
+            all.insert(all.end(), buf, buf + k);
+#ifdef __linux__
+        posix_fadvise(fd, (off_t)off, (off_t)all.size(), POSIX_FADV_DONTNEED);
+#endif
+        close(fd);
+        if (len != ~0ull && all.size() != len) {
+            printf("short read %s\n", argv[a]);
+            fails++;
+            continue;
+        }
         for (uint64_t o = 0; o < all.size(); o += P) {
             const uint64_t k = std::min<uint64_t>(P, all.size() - o);
-            cases.push_back({std::string(argv[a]).substr(std::string(argv[a]).rfind('/') + 1) + " piece " + std::to_string(o / P),
+            cases.push_back({path.substr(path.rfind('/') + 1).substr(0, 18) + "@" + std::to_string(off) + " p" + std::to_string(o / P),
                              std::vector<uint8_t>(all.begin() + o, all.begin() + o + k)});
         }
     }
