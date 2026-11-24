@@ -5,24 +5,26 @@ NVCC ?= $(if $(shell command -v nvcc),nvcc,$(CUDA_HOME)/bin/nvcc)
 ARCH ?= $(or $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .' | sed -n 's/^\([0-9][0-9]*\)$$/sm_\1/p'),sm_121)
 FLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC -I.
 
-# the kernels: a compile unit per file (S10 of the generic-engine migration), their shared device code in ops/*.cuh
-KERNEL_SRCS = $(wildcard ops/*.cu models/*/kernels_*.cu)
+# the kernels: a compile unit per file (S10 of the generic-engine migration), their shared device code in ops/*.cuh. The derived
+# stores' kernels (KERNEL_LAST) link after everything else, so that the code before keeps its place in the library.
+KERNEL_LAST = ops/expert_f12.cu
+KERNEL_SRCS = $(filter-out $(KERNEL_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
 KERNEL_HDRS = $(wildcard ops/*.cuh)
 SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h models/*/*.cuh)  # scripts/split_engine.py
 # every models/<model_type>/model.cuh into build/models.gen.cuh (core/parts.h): rewritten only when the model directories
 # change, so a model is added by its directory alone
 MODELS_GEN := $(shell sh gen_models.sh && echo build/models.gen.cuh)
 
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.cpp kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
-	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.cpp -o $@ -lcuda -Xlinker --no-undefined
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.cpp kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
+	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.cpp $(KERNEL_LAST) -o $@ -lcuda -Xlinker --no-undefined
 
 # the STBL_ENT converter (host only): `stblarge ent-convert` runs it
 entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h core/ent_format.h core/crc32c.h
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. entconv.cpp safetensors.cpp -o $@
 
 # the f12 converter (STBL_F12; host only): `stblarge f12-convert` runs it
-f12conv: f12conv.cpp safetensors.cpp safetensors.h core/f12_format.h
-	$(CXX) -O2 -std=c++17 -pthread -I. f12conv.cpp safetensors.cpp -o $@
+f12conv: f12conv.cpp safetensors.cpp safetensors.h convert_common.h core/f12_format.h core/crc32c.h
+	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12conv.cpp safetensors.cpp -o $@
 
 clean:
 	rm -f libstbl.so

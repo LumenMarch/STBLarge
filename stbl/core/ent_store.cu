@@ -15,7 +15,8 @@
 // CRC32C) and give, for every expert of every group read from the drive, the very source offsets of the recipe's segment table.
 // Anything else is an error (no quiet fall back). With STBL_CACHE_CHECK=1 every decoded piece in its slot is compared with the
 // checkpoint's bytes. Needs STBL_URING (default), refuses STBL_NURSERY, STBL_DIRECT_SLOT and STBL_PF_PIECE.
-// Not a compile unit: stbl/model.cu includes it at its end, inside an anonymous namespace (core/ent_format.h before it).
+// Not a compile unit: stbl/model.cu includes it at its end, inside an anonymous namespace (core/ent_format.h and
+// core/derived_store.cu before it).
 
 struct EntBuf {  // the decode of one reader buffer's piece
     uint8_t *dec = nullptr;  // pinned, the decoded piece
@@ -55,28 +56,7 @@ struct EntStore {
 
 namespace ents {
 
-std::runtime_error bad(const std::string &dir, const std::string &why) { return std::runtime_error("STBL_ENT: " + dir + ": " + why); }
-
-std::string base_name(const std::string &p) {
-    const size_t s = p.rfind('/');
-    return s == std::string::npos ? p : p.substr(s + 1);
-}
-
-bool slurp(const std::string &path, std::vector<uint8_t> &out) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) return false;
-    out.clear();
-    uint8_t b[1 << 16];
-    for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) out.insert(out.end(), b, b + n);
-    fclose(f);
-    return true;
-}
-
-std::string hex8(uint32_t v) {
-    char s[16];
-    snprintf(s, sizeof s, "%08x", v);
-    return s;
-}
+std::runtime_error bad(const std::string &dir, const std::string &why) { return dvs::bad("STBL_ENT", dir, why); }
 
 void worker(EntStore *s, int cpu) {
     if (cpu >= 0) {
@@ -136,17 +116,12 @@ std::vector<int> pick_cpus(int n) {
 
 EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
     using namespace ents;
-    const char *v = getenv("STBL_ENT");
-    if (!v || !v[0] || !strcmp(v, "0")) return nullptr;
-    const std::string dir = strcmp(v, "1") ? std::string(v) : ckpt + ".ent";
+    using namespace dvs;
+    const std::string dir = derived_dir("STBL_ENT", ".ent", ckpt);
+    if (dir.empty()) return nullptr;
     const StDir &f = m->f;
-    std::vector<uint8_t> raw;
-    if (!slurp(dir + "/ent.manifest", raw))
-        throw bad(dir, "no ent.manifest (the converter writes it last: `stblarge ent-convert` on the checkpoint, or a finished run)");
-    std::istringstream in(std::string(raw.begin(), raw.end()));
     std::unique_ptr<EntStore> s(new EntStore);
     s->dir = dir, s->shard0 = (int)f.paths.size();
-    std::map<std::string, std::pair<uint64_t, std::string>> shards;  // name -> size, header CRC32C
     struct Lay {
         std::string file;
         int ord = 0;
@@ -155,37 +130,11 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
     std::map<std::tuple<int, int, int>, std::pair<std::string, uint64_t>> src;  // (layer, segment, expert) -> shard, offset
     uint64_t PE = 0;
     int ns = 0;
-    bool head = false, end = false;
-    std::string line;
-    while (std::getline(in, line)) {
+    for (const std::string &line : derived_identity(m, ckpt, dir, "STBL_ENT", "ent.manifest", "stbl-ent", ent::kVersion, &s->tag)) {
         std::istringstream ls(line);
         std::string key;
         ls >> key;
-        if (key.empty()) continue;
-        if (!head) {
-            int ver = 0;
-            if (key != "stbl-ent" || !(ls >> ver) || ver != (int)ent::kVersion)
-                throw bad(dir, "ent.manifest is not format " + std::to_string(ent::kVersion) + " (first line: " + line + ")");
-            head = true;
-        } else if (key == "tag") {
-            ls >> s->tag;
-        } else if (key == "model_type") {
-            std::string t;
-            ls >> t;
-            if (t != m->recipe->name()) throw bad(dir, "made for model_type " + t + ", the checkpoint is " + m->recipe->name());
-        } else if (key == "config_crc32c") {
-            std::string want;
-            ls >> want;
-            std::vector<uint8_t> cfg;
-            if (!slurp(ckpt + "/config.json", cfg)) throw bad(dir, "cannot read " + ckpt + "/config.json");
-            const std::string got = hex8(stblcrc::crc32c(0, cfg.data(), cfg.size()));
-            if (want != got) throw bad(dir, "made from another config.json (CRC32C " + want + ", this checkpoint's " + got + ")");
-        } else if (key == "shard") {
-            std::string name, crc;
-            uint64_t size = 0;
-            ls >> name >> size >> crc;
-            shards[name] = {size, crc};
-        } else if (key == "experts") {
+        if (key == "experts") {
             ls >> s->experts;
         } else if (key == "expert_stride") {
             ls >> s->stride;
@@ -210,26 +159,10 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
             uint64_t off;
             ls >> L >> p >> e >> sh >> off;
             src[{L, p, e}] = {sh, off};
-        } else if (key == "end") {
-            end = true;
         }
     }
-    if (!head || !end || !s->experts || !s->stride || !PE || (int)s->dseg_at.size() != ns || s->stride != PE * ent::kPiece)
+    if (!s->experts || !s->stride || !PE || (int)s->dseg_at.size() != ns || s->stride != PE * ent::kPiece)
         throw bad(dir, "ent.manifest incomplete");
-    // the shards the experts come from: the same files (name, size, header)
-    std::map<std::string, int> sidx;
-    for (size_t i = 0; i < f.paths.size(); i++) sidx[base_name(f.paths[i])] = (int)i;
-    for (const auto &kv : shards) {
-        auto it = sidx.find(kv.first);
-        if (it == sidx.end()) throw bad(dir, "the checkpoint has no shard " + kv.first);
-        const int i = it->second;
-        uint64_t hlen;
-        memcpy(&hlen, f.map[i], 8);
-        const std::string crc = hex8(stblcrc::crc32c(0, f.map[i], 8 + hlen));
-        if (f.size[i] != kv.second.first || kv.second.second != crc)
-            throw bad(dir, kv.first + " differs from the shard it was made from (size " + std::to_string(f.size[i]) + " / " +
-                               std::to_string(kv.second.first) + ", header CRC32C " + crc + " / " + kv.second.second + ")");
-    }
     // the code tables and the index
     std::vector<uint8_t> lens, idx;
     if (!slurp(dir + "/tables.bin", lens) || lens.size() != lay.size() * ns * 16) throw bad(dir, "tables.bin missing or of another size");
@@ -280,19 +213,14 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
         s->paths.push_back(path);
         s->orig.push_back(xs);
         s->disk_bytes += sum;
-        for (int p = 0; p < ns; p++)
-            for (uint64_t e = 0; e < s->experts; e++) xs.src[p][e] = {s->shard0 + fi, e * s->stride + s->dseg_at[p], 0};
+        derived_relayout(xs, s->shard0 + fi, s->stride, s->dseg_at.data(), (int)s->experts);
         xs.piece_read = sum / (s->experts * PE);
         groups++;
     }
     if (!groups) throw bad(dir, "no expert group read from the drive");
     // the sample check: experts read from the derived files and decoded, against the checkpoint's bytes
-    int sample = 4;
-    if (const char *sv = getenv("STBL_ENT_SAMPLE"); sv && sv[0]) sample = std::max(0, atoi(sv));
-    std::mt19937_64 rng(std::random_device{}());
-    std::string picks;
     std::vector<uint8_t> blob(ent::kPiece + 4096), dec(ent::kPiece), tmp(ent::kSubVals + 16);
-    for (int i = 0; i < sample; i++) {
+    const auto [sample, picks] = derived_sample("STBL_ENT_SAMPLE", 4, [&](std::mt19937_64 &rng) {
         const int fi = (int)(rng() % s->paths.size());
         const uint64_t e = rng() % s->experts;
         const int fd = ::open(s->paths[fi].c_str(), O_RDONLY);
@@ -312,8 +240,8 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
                                        (rd ? "decoded, not the checkpoint's bytes" : "cannot be read"));
             }
         if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), close(fd);
-        picks += (picks.empty() ? "" : ", ") + base_name(s->paths[fi]) + "/" + std::to_string(e);
-    }
+        return base_name(s->paths[fi]) + "/" + std::to_string(e);
+    });
     // the decode threads
     int nt = 6;
     if (const char *tv = getenv("STBL_ENT_THREADS"); tv && tv[0]) nt = std::max(1, std::min(atoi(tv), 32));
@@ -332,11 +260,9 @@ uint64_t ent_expert_disk_bytes(const stbl_model *m) { return m->ent->disk_bytes 
 
 void ent_fds(stbl_model *m) {
     EntStore &s = *m->ent;
-    if ((int)m->rfd.size() != s.shard0) throw std::runtime_error("STBL_ENT: read descriptors out of order");
+    derived_fds(m, s.shard0, s.paths, "STBL_ENT");
     for (size_t i = 0; i < s.paths.size(); i++) {
-        const int d = ::open(s.paths[i].c_str(), O_RDONLY | (m->direct ? O_DIRECT : 0));
-        if (d < 0) throw std::runtime_error("STBL_ENT: cannot open " + s.paths[i]);
-        m->rfd.push_back(d);
+        const int d = m->rfd[s.shard0 + i];
         if ((size_t)d >= s.fd2file.size()) s.fd2file.resize(d + 1, -1);
         s.fd2file[d] = (int)i;
     }

@@ -1,0 +1,150 @@
+// What the derived expert stores share (STBL_F12: core/f12_store.cu, the experts packed in the slot; STBL_ENT: core/ent_store.cu,
+// the experts decoded as they land). A derived store is a directory its converter wrote beside the checkpoint (`stblarge
+// <x>-convert`); the checkpoint is only read. Its manifest, written last, names the checkpoint (model_type, config.json's
+// CRC32C, each source shard's name, size and header CRC32C: stbl/convert_common.h's conv::identity) and the experts' sources.
+// The load checks all of it and refuses anything else (no quiet fall back to the checkpoint's form); one derived store a load.
+// Not a compile unit: stbl/model.cu includes it at its end inside the anonymous namespace, before the stores.
+
+namespace dvs {
+
+const char *const kSwitches[] = {"STBL_F12", "STBL_ENT"};
+
+std::runtime_error bad(const char *sw, const std::string &dir, const std::string &why) {
+    return std::runtime_error(std::string(sw) + ": " + dir + ": " + why);
+}
+
+std::string base_name(const std::string &p) {
+    const size_t s = p.rfind('/');
+    return s == std::string::npos ? p : p.substr(s + 1);
+}
+
+bool slurp(const std::string &path, std::vector<uint8_t> &out) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    uint8_t buf[1 << 16];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) out.insert(out.end(), buf, buf + n);
+    fclose(f);
+    return true;
+}
+
+std::string hex8(uint32_t v) {
+    char s[16];
+    snprintf(s, sizeof s, "%08x", v);
+    return s;
+}
+
+bool on(const char *sw) {
+    const char *v = getenv(sw);
+    return v && v[0] && strcmp(v, "0");
+}
+
+}  // namespace dvs
+
+// The directory the switch sw names (unset, empty or 0: off, ""; 1: the checkpoint's path + ext; else that directory). Two
+// derived stores' switches set: an error, whichever store asks first.
+std::string derived_dir(const char *sw, const char *ext, const std::string &ckpt) {
+    if (!dvs::on(sw)) return "";
+    for (const char *o : dvs::kSwitches)
+        if (strcmp(o, sw) && dvs::on(o)) throw std::runtime_error(std::string(sw) + " and " + o + " are both set: one derived expert store a load");
+    const char *v = getenv(sw);
+    return strcmp(v, "1") ? std::string(v) : ckpt + ext;
+}
+
+// The manifest dir/file checked against this checkpoint: its first line "<magic> <version>", "tag" (into *tag), "model_type"
+// the recipe's, "config_crc32c" this checkpoint's config.json's, each "shard NAME SIZE HDRCRC" a shard of this checkpoint of that
+// size and header, and "end" last. Returns the other lines in their order (the store's own); anything else throws.
+std::vector<std::string> derived_identity(const stbl_model *m, const std::string &ckpt, const std::string &dir, const char *sw,
+                                          const char *file, const char *magic, unsigned version, std::string *tag) {
+    using namespace dvs;
+    const StDir &f = m->f;
+    std::vector<uint8_t> raw;
+    if (!slurp(dir + "/" + file, raw))
+        throw bad(sw, dir, std::string("no ") + file + " (the converter writes it last: `stblarge <x>-convert` on the checkpoint, or a finished run)");
+    std::istringstream in(std::string(raw.begin(), raw.end()));
+    std::vector<std::string> rest;
+    std::map<std::string, std::pair<uint64_t, std::string>> shards;  // name -> size, header CRC32C
+    bool head = false, end = false;
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream ls(line);
+        std::string key;
+        ls >> key;
+        if (key.empty()) continue;
+        if (!head) {
+            int ver = 0;
+            if (key != magic || !(ls >> ver) || ver != (int)version)
+                throw bad(sw, dir, std::string(file) + " is not format " + std::to_string(version) + " (first line: " + line + ")");
+            head = true;
+        } else if (key == "tag") {
+            ls >> *tag;
+        } else if (key == "model_type") {
+            std::string t;
+            ls >> t;
+            if (t != m->recipe->name()) throw bad(sw, dir, "made for model_type " + t + ", the checkpoint is " + m->recipe->name());
+        } else if (key == "config_crc32c") {
+            std::string want;
+            ls >> want;
+            std::vector<uint8_t> cfg;
+            if (!slurp(ckpt + "/config.json", cfg)) throw bad(sw, dir, "cannot read " + ckpt + "/config.json");
+            const std::string got = hex8(stblcrc::crc32c(0, cfg.data(), cfg.size()));
+            if (want != got) throw bad(sw, dir, "made from another config.json (CRC32C " + want + ", this checkpoint's " + got + ")");
+        } else if (key == "shard") {
+            std::string name, crc;
+            uint64_t size = 0;
+            ls >> name >> size >> crc;
+            shards[name] = {size, crc};
+        } else if (key == "end") {
+            end = true;
+        } else {
+            rest.push_back(line);
+        }
+    }
+    if (!head || !end) throw bad(sw, dir, std::string(file) + " incomplete");
+    // the shards the experts come from: the same files (name, size, header)
+    std::map<std::string, int> sidx;
+    for (size_t i = 0; i < f.paths.size(); i++) sidx[base_name(f.paths[i])] = (int)i;
+    for (const auto &kv : shards) {
+        auto it = sidx.find(kv.first);
+        if (it == sidx.end()) throw bad(sw, dir, "the checkpoint has no shard " + kv.first);
+        const int i = it->second;
+        uint64_t hlen;
+        memcpy(&hlen, f.map[i], 8);
+        const std::string crc = hex8(stblcrc::crc32c(0, f.map[i], 8 + hlen));
+        if (f.size[i] != kv.second.first || kv.second.second != crc)
+            throw bad(sw, dir, kv.first + " differs from the shard it was made from (size " + std::to_string(f.size[i]) + " / " +
+                                   std::to_string(kv.second.first) + ", header CRC32C " + crc + " / " + kv.second.second + ")");
+    }
+    return rest;
+}
+
+// Every expert's segments read from derived file `shard` (an index into stbl_model::rfd): expert e's segment p at
+// e x stride + seg_at[p]. Only the sources change; a store whose slot differs from the checkpoint's sets the rest itself.
+void derived_relayout(ExpertLayout &xs, int shard, uint64_t stride, const uint64_t *seg_at, int experts) {
+    for (int p = 0; p < xs.nseg; p++) {
+        xs.src[p].resize(experts);
+        for (int e = 0; e < experts; e++) xs.src[p][e] = {shard, (uint64_t)e * stride + seg_at[p], 0};
+    }
+}
+
+// The derived files' read descriptors after the checkpoint's in m->rfd (ExpSrc::shard shard0 + i): O_DIRECT when the shards'
+// are, else buffered.
+void derived_fds(stbl_model *m, int shard0, const std::vector<std::string> &paths, const char *sw) {
+    if ((int)m->rfd.size() != shard0) throw std::runtime_error(std::string(sw) + ": read descriptors out of order");
+    for (const std::string &p : paths) {
+        const int d = ::open(p.c_str(), O_RDONLY | (m->direct ? O_DIRECT : 0));
+        if (d < 0) throw std::runtime_error(std::string(sw) + ": cannot open " + p);
+        m->rfd.push_back(d);
+    }
+}
+
+// The load's sample check: env (default dflt) times one(rng), which reads a random part of the derived files, decodes it,
+// compares it with the checkpoint's bytes (throwing when they differ) and names it; returns the names and the count.
+template <class One>
+std::pair<int, std::string> derived_sample(const char *env, int dflt, One &&one) {
+    int n = dflt;
+    if (const char *sv = getenv(env); sv && sv[0]) n = std::max(0, atoi(sv));
+    std::mt19937_64 rng(std::random_device{}());
+    std::string picks;
+    for (int i = 0; i < n; i++) picks += (picks.empty() ? "" : ", ") + one(rng);
+    return {n, picks};
+}

@@ -57,7 +57,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
         check_layout(l.xs, "layer " + std::to_string(il));
         l.xop = &m->recipe->expert_op(il);
-        if (l.xs.enc) {  // STBL_F12: the recipe's arithmetic on f12 blocks
+        if (m->f12) {  // STBL_F12: the recipe's arithmetic on f12 blocks
             if (!l.xop->f12) throw std::runtime_error(std::string("STBL_F12: ") + m->recipe->name() + " has no f12 form of its experts' arithmetic (ExpertOp::f12)");
             l.xop = l.xop->f12;
         }

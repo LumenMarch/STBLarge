@@ -29,7 +29,6 @@ struct stbl_model {
     // else f.fd (buffered)
     std::vector<int> rfd;
     bool direct = false;
-    F12Store *f12 = nullptr;  // STBL_F12 (core/f12_store.cu): the experts' f12 form, when the load took it
     std::vector<uint8_t *> rstage;
     std::vector<cudaStream_t> rstream;
     std::vector<int> last_route;
@@ -337,7 +336,9 @@ struct stbl_model {
     // every other member (DeepSeek's Engram read future waits while the rest is still there)
     std::unique_ptr<RecipeState> rs;
     std::unique_ptr<Recipe> recipe;  // the model's recipe (core/registry.cu), made at the start of load
+    // The derived expert stores (core/derived_decl.h; at most one a load): new members go after these, in the order they are merged
     EntStore *ent = nullptr;  // STBL_ENT (core/ent_store.cu): the experts read entropy-coded and decoded as they land
+    F12Store *f12 = nullptr;  // STBL_F12 (core/f12_store.cu): the experts' f12 form, when the load took it
 };
 
 // The eviction decay clock (see ev_off).

@@ -245,12 +245,12 @@ struct PfAlloc;
 
 namespace {
 #include "core/router.h"
-#include "core/f12_format.h"
 #include "core/expert_store.h"
 #include "core/memguard.h"
 #include "core/engine_types.h"
 #include "core/io_uring.h"
 #include "core/ent_decl.h"
+#include "core/derived_decl.h"
 #include "core/row_table.h"
 #include "core/moe_sched.h"
 #include "core/state_list.h"
@@ -308,7 +308,6 @@ namespace {
 #include "prefill.cuh"
 #include "core/memguard.cu"
 #include "core/bw_probe.cu"
-#include "core/f12_store.cu"
 #include "core/engine_load.cu"
 
 }  // namespace
@@ -320,11 +319,14 @@ extern "C" {
 
 #include "session.cuh"
 
-// STBL_ENT (default off): the entropy-coded expert store, after everything else so that the code before keeps its place
+// The derived expert stores (default off; core/derived_decl.h): after everything else so that the code before keeps its place
 #include "core/crc32c.h"
+#include "core/f12_format.h"
 #include "core/ent_format.h"
 extern "C" void stbl_ent_decode_subs(const uint8_t *piece, const void *hdr, const void *table, int sb0, int sb1, uint8_t *out,
                                      uint8_t *tmp);  // stbl/ent_decode.cpp
 namespace {
+#include "core/derived_store.cu"
+#include "core/f12_store.cu"
 #include "core/ent_store.cu"
 }  // namespace

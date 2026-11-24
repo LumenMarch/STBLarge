@@ -13,127 +13,22 @@
 //   f12conv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] CKPT OUT PATTERN...
 // PATTERN: a 3-D BF16 tensor [experts][rows][k] per MoE layer, {L} for the layer number (model.json's expert_tensors).
 // Exit: 0 done (or already done), 2 usage / input, 3 not enough free space, 4 gate not met, 5 a check failed or a rerun cannot resume.
-#include <errno.h>
-#include <fcntl.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
-
-#include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <functional>
-#include <map>
-#include <string>
-#include <thread>
-#include <vector>
 
+#include "convert_common.h"
 #include "core/f12_format.h"
-#include "safetensors.h"
 
-#ifndef O_DIRECT
-#define O_DIRECT 0  // macOS (tests): buffered
-#endif
-#ifdef __APPLE__
-#define fdatasync fsync
-#endif
+using namespace conv;
 
 namespace {
-
-[[noreturn]] void die(int code, const std::string &why) {
-    fprintf(stderr, "f12conv: %s\n", why.c_str());
-    exit(code);
-}
-
-int g_threads = 8;
-
-// f(i, worker) for i in 0..n-1 over g_threads workers
-void par(size_t n, const std::function<void(size_t, int)> &f) {
-    std::atomic<size_t> next{0};
-    std::vector<std::thread> th;
-    const int w = (int)std::min<size_t>(g_threads, std::max<size_t>(n, 1));
-    for (int t = 0; t < w; t++)
-        th.emplace_back([&, t] {
-            for (size_t i; (i = next++) < n;) f(i, t);
-        });
-    for (auto &x : th) x.join();
-}
-
-struct Buf {  // 4 KiB aligned
-    uint8_t *p = nullptr;
-    size_t n = 0;
-    void get(size_t want) {
-        if (want <= n) return;
-        free(p);
-        if (posix_memalign((void **)&p, f12::kAlign, want)) die(5, "out of memory");
-        n = want;
-    }
-    ~Buf() { free(p); }
-};
-
-constexpr uint64_t kChunk = 8ull << 20;
-
-int open_direct(const std::string &path, int flags, mode_t mode = 0) {
-    int fd = ::open(path.c_str(), flags | O_DIRECT, mode);
-    if (fd < 0 && errno == EINVAL) fd = ::open(path.c_str(), flags, mode);  // a file system without O_DIRECT
-    return fd;
-}
-
-// bytes [off, off + n) of fd into a 4 KiB aligned buffer (read in aligned chunks over the workers): returns where they start
-const uint8_t *read_range(int fd, uint64_t off, uint64_t n, Buf &b) {
-    const uint64_t a0 = off / f12::kAlign * f12::kAlign, a1 = (off + n + f12::kAlign - 1) / f12::kAlign * f12::kAlign;
-    b.get(a1 - a0);
-    std::atomic<bool> bad{false};
-    par((a1 - a0 + kChunk - 1) / kChunk, [&](size_t i, int) {
-        const uint64_t o = a0 + i * kChunk, len = std::min(kChunk, a1 - o), need = std::min(len, off + n - std::min(off + n, o));
-        uint64_t got = 0;
-        while (got < len) {
-            const ssize_t r = pread(fd, b.p + (o - a0) + got, len - got, (off_t)(o + got));
-            if (r <= 0) break;  // the file's end inside the last aligned chunk
-            got += (uint64_t)r;
-        }
-        if (got < need) bad = true;
-    });
-    if (bad) die(5, "a read failed");
-    return b.p + (off - a0);
-}
 
 void write_all(int fd, const uint8_t *p, uint64_t off, uint64_t n) {  // n and off multiples of 4 KiB
     std::atomic<bool> bad{false};
     par((n + kChunk - 1) / kChunk, [&](size_t i, int) {
         const uint64_t o = i * kChunk, len = std::min(kChunk, n - o);
-        uint64_t put = 0;
-        while (put < len) {
-            const ssize_t r = pwrite(fd, p + o + put, len - put, (off_t)(off + o + put));
-            if (r <= 0) {
-                bad = true;
-                return;
-            }
-            put += (uint64_t)r;
-        }
+        if (!write_at(fd, p + o, off + o, len)) bad = true;
     });
     if (bad) die(5, std::string("a write failed: ") + strerror(errno));
-}
-
-uint64_t file_size(const std::string &p) {
-    struct stat st;
-    return stat(p.c_str(), &st) ? ~0ull : (uint64_t)st.st_size;
-}
-bool exists(const std::string &p) { return file_size(p) != ~0ull; }
-
-std::string hex8(uint32_t v) {
-    char s[16];
-    snprintf(s, sizeof s, "%08x", v);
-    return s;
-}
-
-std::string base_name(const std::string &p) {
-    const size_t s = p.rfind('/');
-    return s == std::string::npos ? p : p.substr(s + 1);
 }
 
 struct Src {  // one block of every expert of a layer
@@ -152,14 +47,10 @@ struct IndexEntry {
     uint32_t crc_block, crc_orig, esc, first;
 };
 
-void fsync_path(const std::string &p) {
-    const int fd = ::open(p.c_str(), O_RDONLY);
-    if (fd >= 0) fsync(fd), close(fd);
-}
-
 }  // namespace
 
 int main(int argc, char **argv) {
+    g_prog = "f12conv";
     int group = 32;
     double min_free_gb = 100;
     std::string tag = "unknown", model_type = "unknown";
@@ -395,24 +286,11 @@ int main(int argc, char **argv) {
     }
 
     // the manifest: the checkpoint's identity, the layers' files and blocks
-    std::string man = "stbl-f12 " + std::to_string(f12::kVersion) + "\ntag " + tag + "\nmodel_type " + model_type + "\n";
-    {
-        const int d = ::open((ckpt + "/config.json").c_str(), O_RDONLY);
-        const uint64_t n = file_size(ckpt + "/config.json");
-        if (d < 0 || n == ~0ull) die(2, "config.json");
-        std::vector<uint8_t> c(n);
-        if (pread(d, c.data(), n, 0) != (ssize_t)n) die(2, "config.json");
-        close(d);
-        man += "config_crc32c " + hex8(f12::crc32c(0, c.data(), n)) + "\n";
-    }
+    std::vector<int> shards;
+    for (const auto &kv : sfd) shards.push_back(kv.first);
+    std::string man = "stbl-f12 " + std::to_string(f12::kVersion) + "\ntag " + tag + "\n" + identity(f, ckpt, model_type, shards);
     man += "experts " + std::to_string(E) + "\nexpert_bytes " + std::to_string(stride) + "\nblocks " + std::to_string(nt) + "\n";
     for (int t = 0; t < nt; t++) man += "pattern " + std::to_string(t) + " " + pats[t] + "\n";
-    for (const auto &kv : sfd) {
-        const int sh = kv.first;
-        uint64_t hlen;
-        memcpy(&hlen, f.map[sh], 8);
-        man += "shard " + base_name(f.paths[sh]) + " " + std::to_string(f.size[sh]) + " " + hex8(f12::crc32c(0, f.map[sh], 8 + hlen)) + "\n";
-    }
     for (size_t li = 0; li < layers.size(); li++) {
         const Layer &ly = layers[li];
         char fn[32];
@@ -434,12 +312,7 @@ int main(int argc, char **argv) {
         const std::string from = out + "/" + nm + ".part", to = out + "/" + nm;
         if (exists(to) || rename(from.c_str(), to.c_str())) die(5, std::string("cannot rename ") + nm + ".part");
     }
-    const std::string mp = out + "/f12.manifest.part";
-    FILE *mf = fopen(mp.c_str(), "wx");
-    if (!mf || fwrite(man.data(), 1, man.size(), mf) != man.size() || fflush(mf) || fsync(fileno(mf))) die(5, "cannot write the manifest");
-    fclose(mf);
-    if (rename(mp.c_str(), (out + "/f12.manifest").c_str())) die(5, "cannot rename the manifest");
-    fsync_path(out);
+    write_final(out, "f12.manifest", man);
     printf("f12conv: done in %.0f s: %s/f12.manifest\n", secs(), out.c_str());
     return 0;
 }

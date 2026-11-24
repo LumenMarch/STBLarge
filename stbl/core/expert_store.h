@@ -39,18 +39,6 @@ struct ExpertLayout {
     uint64_t slot = 0;                  // bytes of an expert in the slot
     uint64_t piece_read = 0;            // bytes a full piece reads (codes and scales; STBL_SPEC_WAIT's estimate)
     const uint8_t *cs_host[kExpSegs] = {};  // the segments' resident companion scales (ExpSeg::cs_bytes), [expert][cs_bytes]
-    // The encoding of the slot's matrices: 0 as in the checkpoint; 1 f12 (STBL_F12, core/f12_store.cu: each segment one BF16
-    // matrix's f12 block, core/f12_format.h, read from the f12 directory's files; the experts' arithmetic is ExpertOp::f12)
-    uint8_t enc = 0;
-};
-
-// STBL_F12 (core/f12_store.cu): the f12 form of the routed experts the load took.
-struct F12Store {
-    std::string dir;
-    std::vector<std::string> paths;  // the layers' files, read through stbl_model::rfd[shard0 + i] (ExpSrc::shard)
-    int shard0 = 0;                  // the checkpoint's shards come first
-    uint16_t *esc = nullptr;         // the escape list (u16 BF16 bits, all the matrices'), on the device
-    uint64_t esc_n = 0;
 };
 
 // An expert group (design 3.5): the experts the cache keys under one number (key = group << 32 | expert): the main model's
@@ -128,8 +116,8 @@ struct ExpertOp {
     // kTorchTopk: the accumulators torch's sum(dim=1) keeps on the GPU (Hy4-flash, GLM-5.3-Flash: 4, measured by
     // test_hy4_ops.py / test_glm_ops.py) and stbl_moe_sum_wx's flags (1 BF16 terms, 2 the sum in BF16 before the shared FFN)
     int sum_lanes = 1, sum_flags = 0;
-    // The same arithmetic on f12 blocks (STBL_F12; ExpertLayout::enc 1): the load takes it for such layers; null, the recipe
-    // has none (STBL_F12 refused). gemv's w then points at f12 blocks, the escape list at stbl_model::f12.
+    // The same arithmetic on f12 blocks (STBL_F12, stbl_model::f12 set: every MoE layer's slot holds f12 blocks): the load takes
+    // it; null, the recipe has none (STBL_F12 refused). gemv's w then points at f12 blocks, the escape list at stbl_model::f12.
     const ExpertOp *f12 = nullptr;
 };
 

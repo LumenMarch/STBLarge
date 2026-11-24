@@ -1,8 +1,8 @@
 // The f12 encoding of a BF16 matrix (STBL_F12; design: notes 设计-Hy4核内12位打包-2026-11-23.md): lossless, 12 bits a value in
 // the form the expert kernel (ops/expert_f12.cu) reads, the values that escape it in a separate list. Decoded, a block gives
 // back the matrix's BF16 bits exactly. Shared by the converter (stbl/f12conv.cpp), the engine's load check
-// (core/f12_store.cu) and the tests. Not a compile unit and no includes of its own (the includer has <stdint.h>, <string.h>
-// and <vector>), so that stbl/model.cu can include it inside its anonymous namespace.
+// (core/f12_store.cu) and the tests. Not a compile unit; the includer has <vector> (stbl/model.cu includes it at its end, outside
+// the anonymous namespace, with the other derived-store headers).
 //
 // A block of a rows x k matrix (rows % 4 == 0, k % 512 == 0, k <= 2040):
 //   dense   rows x (k * 3 / 2) bytes. Row r's values in segments of 512, 768 bytes each: 512 raw bytes (sign and the 7
@@ -18,6 +18,9 @@
 //           in column order.
 //   padding to a multiple of 4 KiB (none for Hy4-flash's 3072 x 1536 and 1536 x 1536), zeros.
 // The base of a row is the start of the 15 exponents that cover most of its values (the lowest such start).
+
+#pragma once
+#include "crc32c.h"
 
 namespace f12 {
 
@@ -129,23 +132,7 @@ inline bool decode(const uint8_t *blk, int rows, int k, const uint16_t *esc, uin
     return true;
 }
 
-// CRC32C (Castagnoli), bytewise table: the converter's and the load check's identities, not a hot path. The first call
-// fills the table: make it before starting threads.
-inline uint32_t crc32c(uint32_t crc, const void *p, uint64_t n) {
-    static uint32_t T[256];
-    static bool ready = false;
-    if (!ready) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int b = 0; b < 8; b++) c = c & 1 ? (c >> 1) ^ 0x82F63B78u : c >> 1;
-            T[i] = c;
-        }
-        ready = true;
-    }
-    const uint8_t *s = (const uint8_t *)p;
-    crc = ~crc;
-    for (uint64_t i = 0; i < n; i++) crc = T[(crc ^ s[i]) & 0xff] ^ (crc >> 8);
-    return ~crc;
-}
+// CRC32C (Castagnoli): core/crc32c.h's, shared with the other derived stores (the identities in the manifests, the index).
+inline uint32_t crc32c(uint32_t crc, const void *p, uint64_t n) { return stblcrc::crc32c(crc, p, n); }
 
 }  // namespace f12

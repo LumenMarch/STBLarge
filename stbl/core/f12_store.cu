@@ -8,26 +8,12 @@
 // The manifest (f12.manifest) must name this checkpoint: its model_type, config.json's CRC32C, the size and header CRC32C of
 // every shard the experts come from, and per layer and segment the very tensor offset and shape the recipe's segment table
 // reads; every MoE layer must be in it. Anything else is an error (no quiet fall back to the checkpoint's form).
-// Not a compile unit: stbl/model.cu includes it inside the anonymous namespace, before core/engine_load.cu.
+// Not a compile unit: stbl/model.cu includes it at its end inside the anonymous namespace, after core/derived_store.cu (the
+// declarations are in core/derived_decl.h).
 
 namespace f12s {
 
-std::runtime_error bad(const std::string &dir, const std::string &why) { return std::runtime_error("STBL_F12: " + dir + ": " + why); }
-
-std::string base_name(const std::string &p) {
-    const size_t s = p.rfind('/');
-    return s == std::string::npos ? p : p.substr(s + 1);
-}
-
-bool slurp(const std::string &path, std::vector<uint8_t> &out) {
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) return false;
-    out.clear();
-    uint8_t buf[1 << 16];
-    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) out.insert(out.end(), buf, buf + n);
-    fclose(f);
-    return true;
-}
+std::runtime_error bad(const std::string &dir, const std::string &why) { return dvs::bad("STBL_F12", dir, why); }
 
 struct SrcLine {
     std::string tensor, shard;
@@ -47,56 +33,25 @@ struct LayerLine {
 // tables turned to its blocks; nullptr when STBL_F12 is off. Called after LoadStep::kWeights, before the cache is sized.
 F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
     using namespace f12s;
-    const char *v = getenv("STBL_F12");
-    if (!v || !v[0] || !strcmp(v, "0")) return nullptr;
-    const std::string dir = strcmp(v, "1") ? std::string(v) : ckpt + ".f12";
+    using namespace dvs;
+    const std::string dir = derived_dir("STBL_F12", ".f12", ckpt);
+    if (dir.empty()) return nullptr;
     const StDir &f = m->f;
     const Cfg &c = m->c;
-    std::vector<uint8_t> raw;
-    if (!slurp(dir + "/f12.manifest", raw))
-        throw bad(dir, "no f12.manifest (the converter writes it last: `stblarge f12-convert` on the checkpoint, or a finished run)");
-    std::istringstream in(std::string(raw.begin(), raw.end()));
-    std::string line, tag;
+    std::string tag;
     std::map<int, LayerLine> lay;
-    std::map<std::string, std::pair<uint64_t, std::string>> shards;  // name -> size, header CRC32C
     uint64_t experts = 0, xbytes = 0, esc_total = 0;
     int nblocks = 0;
-    bool head = false, end = false;
-    while (std::getline(in, line)) {
+    for (const std::string &line : derived_identity(m, ckpt, dir, "STBL_F12", "f12.manifest", "stbl-f12", f12::kVersion, &tag)) {
         std::istringstream ls(line);
         std::string key;
         ls >> key;
-        if (key.empty()) continue;
-        if (!head) {
-            int ver = 0;
-            if (key != "stbl-f12" || !(ls >> ver) || ver != (int)f12::kVersion)
-                throw bad(dir, "f12.manifest is not format " + std::to_string(f12::kVersion) + " (first line: " + line + ")");
-            head = true;
-        } else if (key == "tag") {
-            ls >> tag;
-        } else if (key == "model_type") {
-            std::string t;
-            ls >> t;
-            if (t != m->recipe->name()) throw bad(dir, "made for model_type " + t + ", the checkpoint is " + m->recipe->name());
-        } else if (key == "config_crc32c") {
-            std::string want;
-            ls >> want;
-            std::vector<uint8_t> cfg;
-            char got[16];
-            if (!slurp(ckpt + "/config.json", cfg)) throw bad(dir, "cannot read " + ckpt + "/config.json");
-            snprintf(got, sizeof got, "%08x", f12::crc32c(0, cfg.data(), cfg.size()));
-            if (want != got) throw bad(dir, "made from another config.json (CRC32C " + want + ", this checkpoint's " + got + ")");
-        } else if (key == "experts") {
+        if (key == "experts") {
             ls >> experts;
         } else if (key == "expert_bytes") {
             ls >> xbytes;
         } else if (key == "blocks") {
             ls >> nblocks;
-        } else if (key == "shard") {
-            std::string name, crc;
-            uint64_t size = 0;
-            ls >> name >> size >> crc;
-            shards[name] = {size, crc};
         } else if (key == "layer") {
             int L;
             LayerLine x;
@@ -112,27 +67,9 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
         } else if (key == "total") {
             uint64_t a, b;
             ls >> a >> b >> esc_total;
-        } else if (key == "end") {
-            end = true;
         }
     }
-    if (!head || !end) throw bad(dir, "f12.manifest incomplete");
     if (experts != (uint64_t)c.experts) throw bad(dir, "made for " + std::to_string(experts) + " experts a layer, the checkpoint has " + std::to_string(c.experts));
-    // the shards the experts come from: the same files (name, size, header)
-    std::map<std::string, int> sidx;
-    for (size_t i = 0; i < f.paths.size(); i++) sidx[base_name(f.paths[i])] = (int)i;
-    for (const auto &kv : shards) {
-        auto it = sidx.find(kv.first);
-        if (it == sidx.end()) throw bad(dir, "the checkpoint has no shard " + kv.first);
-        const int i = it->second;
-        uint64_t hlen;
-        memcpy(&hlen, f.map[i], 8);
-        char crc[16];
-        snprintf(crc, sizeof crc, "%08x", f12::crc32c(0, f.map[i], 8 + hlen));
-        if (f.size[i] != kv.second.first || kv.second.second != crc)
-            throw bad(dir, kv.first + " differs from the shard it was made from (size " + std::to_string(f.size[i]) + " / " +
-                               std::to_string(kv.second.first) + ", header CRC32C " + crc + " / " + kv.second.second + ")");
-    }
     // every MoE layer's segments: the tensors the manifest names, at the recipe's offsets; then the f12 blocks instead
     std::unique_ptr<F12Store> s(new F12Store);
     s->dir = dir, s->shard0 = (int)f.paths.size();
@@ -153,7 +90,8 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
         }();
         if (fsz != experts * xbytes) throw bad(dir, at + ly.file + " missing or not " + std::to_string(experts * xbytes) + " bytes");
         ExpertLayout nx;
-        nx.nseg = xs.nseg, nx.matrices = xs.matrices, nx.slot = xbytes, nx.piece_read = kPiece, nx.enc = 1;
+        nx.nseg = xs.nseg, nx.matrices = xs.matrices, nx.slot = xbytes, nx.piece_read = kPiece;
+        uint64_t seg_at[kExpSegs] = {};
         for (int p = 0; p < xs.nseg; p++) {
             const ExpSeg &g = xs.seg[p];
             auto st = ly.src.find(p);
@@ -168,9 +106,9 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
                 if (xs.src[p][e].shard != t->shard || xs.src[p][e].w != q.off + (uint64_t)e * g.bytes)
                     throw bad(dir, at + "the recipe's expert " + std::to_string(e) + " is not at " + q.tensor + "'s slice " + std::to_string(e));
             nx.seg[p].at = q.at, nx.seg[p].bytes = q.bytes, nx.seg[p].mat = g.mat;
-            nx.src[p].resize(c.experts);
-            for (int e = 0; e < c.experts; e++) nx.src[p][e] = {s->shard0 + (int)s->paths.size(), (uint64_t)e * xbytes + q.at, 0};
+            seg_at[p] = q.at;
         }
+        derived_relayout(nx, s->shard0 + (int)s->paths.size(), xbytes, seg_at, c.experts);
         for (int k = 0; k < xs.matrices; k++) {  // a matrix starts where a segment of it starts
             int p = 0;
             while (p < xs.nseg && xs.seg[p].at != xs.mat_at[k]) p++;
@@ -189,13 +127,9 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
     CK(cudaMalloc(&s->esc, std::max<size_t>(esc.size(), 16)));
     if (!esc.empty()) CK(cudaMemcpy(s->esc, esc.data(), esc.size(), cudaMemcpyHostToDevice));
     // the sample check: blocks read from the f12 files, decoded, against the checkpoint's bytes
-    int sample = 4;
-    if (const char *sv = getenv("STBL_F12_SAMPLE"); sv && sv[0]) sample = std::max(0, atoi(sv));
     std::vector<int> moes;
     for (const auto &kv : lay) moes.push_back(kv.first);
-    std::mt19937_64 rng(std::random_device{}());
-    std::string picks;
-    for (int i = 0; i < sample; i++) {
+    const auto [sample, picks] = derived_sample("STBL_F12_SAMPLE", 4, [&](std::mt19937_64 &rng) {
         const int L = moes[rng() % moes.size()], e = (int)(rng() % experts), p = (int)(rng() % nblocks);
         const LayerLine &ly = lay[L];
         const SrcLine &q = ly.src.at(p);
@@ -213,11 +147,11 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
         const bool ok = rd && f12::crc32c(0, blk.data(), q.bytes) == ix[0] &&
                         f12::decode(blk.data(), q.rows, q.k, (const uint16_t *)esc.data(), 0, esc_total, dec.data()) &&
                         !memcmp(dec.data(), orig, dec.size() * 2) && f12::crc32c(0, orig, dec.size() * 2) == ix[1];
-        picks += (picks.empty() ? "" : ", ") + std::to_string(L) + "/" + std::to_string(e) + "/" + std::to_string(p);
         if (!ok)
             throw bad(dir, "layer " + std::to_string(L) + " expert " + std::to_string(e) + " block " + std::to_string(p) + ": " +
                                (rd ? "decoded, not the checkpoint's bytes (or not its index entry)" : "cannot be read"));
-    }
+        return std::to_string(L) + "/" + std::to_string(e) + "/" + std::to_string(p);
+    });
     fprintf(stderr, "stbl: STBL_F12: %s (format %u, converter %s): %d layers, an expert %llu bytes in the slot (the checkpoint's %llu), "
             "escape list %.1f MB on the device; sample check %d blocks decoded identical to the checkpoint%s%s%s\n", dir.c_str(), f12::kVersion,
             tag.c_str(), moe, (unsigned long long)xbytes, (unsigned long long)raw_slot, 2e-6 * esc_total, sample, sample ? " (layer/expert/block " : "",
@@ -225,14 +159,5 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
     return s.release();
 }
 
-// The f12 files' read descriptors, after the checkpoint's in m->rfd (ExpSrc::shard s->shard0 + i): O_DIRECT when the shards'
-// are, else buffered.
-void f12_fds(stbl_model *m) {
-    F12Store &s = *m->f12;
-    if ((int)m->rfd.size() != s.shard0) throw std::runtime_error("STBL_F12: read descriptors out of order");
-    for (const std::string &p : s.paths) {
-        const int d = ::open(p.c_str(), O_RDONLY | (m->direct ? O_DIRECT : 0));
-        if (d < 0) throw std::runtime_error("STBL_F12: cannot open " + p);
-        m->rfd.push_back(d);
-    }
-}
+// The f12 files' read descriptors, after the checkpoint's in m->rfd (ExpSrc::shard s->shard0 + i).
+void f12_fds(stbl_model *m) { derived_fds(m, m->f12->shard0, m->f12->paths, "STBL_F12"); }
