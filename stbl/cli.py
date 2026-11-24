@@ -2,6 +2,7 @@
 
   stblarge serve [MODEL] [--host H] [--port P] [--mode agent|turbo] [--ctx N] [other serve.py options]
   stblarge run   [MODEL] [-p PROMPT] [-n N] [--mode turbo|agent] [--ctx N] [--system TEXT] [--think]
+  stblarge ent-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
 
 MODEL is a local checkpoint directory or a Hugging Face repo id (downloaded into the Hugging Face cache on first use, as
 `vllm serve` does); without it, STBL_OFFICIAL or the default model's directory (model_registry.py: ~/models/DeepSeek-V4.1-Flash-1017). `run` without -p is an interactive
@@ -42,6 +43,30 @@ def serve(argv):
     import serve as srv
     sys.argv = ["stblarge serve", "--model", path, *(["--served-model-name", name] if name else []), *rest]
     srv.main()
+
+
+def ent_convert(argv):
+    """The entropy-coded form of a checkpoint's FP8 routed experts (STBL_ENT; stbl/entconv.cpp), in a directory beside it by default."""
+    ap = argparse.ArgumentParser(prog="stblarge ent-convert", description=ent_convert.__doc__)
+    ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
+    ap.add_argument("--out", help="output directory (default: the checkpoint directory + .ent, what STBL_ENT=1 reads)")
+    ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
+    ap.add_argument("--min-free-gb", type=float, default=100, help="free space to keep besides the output (default 100)")
+    a = ap.parse_args(argv)
+    path, _ = resolve(a.model)
+    import model_registry
+    t = model_registry.model_type(path)
+    pats = model_registry.MODELS[t].get("expert_tensors")
+    if not pats:
+        raise SystemExit(f"stblarge ent-convert: {t} declares no expert_tensors in its model.json")
+    exe = os.path.join(HERE, "entconv")
+    if not os.path.isfile(exe):
+        raise SystemExit(f"stblarge ent-convert: {exe} is not built: make -C {HERE} entconv")
+    import subprocess
+    tag = subprocess.run(["git", "-C", HERE, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
+    out = a.out or os.path.abspath(path).rstrip("/") + ".ent"
+    os.execv(exe, [exe, "--threads", str(a.threads), "--min-free-gb", str(a.min_free_gb), "--tag", tag or "unknown", "--model-type", t,
+                   path, out, *pats])
 
 
 def chat(argv):
@@ -109,7 +134,7 @@ def chat(argv):
 
 
 def main():
-    cmds = {"serve": serve, "run": chat}
+    cmds = {"serve": serve, "run": chat, "ent-convert": ent_convert}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
