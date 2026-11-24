@@ -256,8 +256,6 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
     return s.release();
 }
 
-uint64_t ent_expert_disk_bytes(const stbl_model *m) { return m->ent->disk_bytes / (m->ent->paths.size() * m->ent->experts); }
-
 void ent_fds(stbl_model *m) {
     EntStore &s = *m->ent;
     derived_fds(m, s.shard0, s.paths, "STBL_ENT");

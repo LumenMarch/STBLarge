@@ -44,6 +44,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                                      " uploaded bytes: the core reads it as BF16 [vocab][dim] (an F16 head of the same bytes is not told "
                                      "apart by this check); a head of another type needs its own GEMV in the core");
     }
+    uint64_t ckpt_expert_bytes = 0;  // the checkpoint's largest expert: the derived switches' E, whatever store the experts come from
+    for (const Layer &l : m->L) ckpt_expert_bytes = std::max(ckpt_expert_bytes, l.xs.slot);
     m->f12 = f12_open(m, dir);  // STBL_F12: the MoE layers' segments turned to the f12 directory's blocks (core/f12_store.cu)
     uint64_t expert_bytes = 0;  // a cache slot: the largest expert of any layer
     for (const Layer &l : m->L) expert_bytes = std::max(expert_bytes, l.xs.slot);
@@ -211,7 +213,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->disk_bpms = m->calib.disk_bpms();
     int moe_layers = 0;
     for (const Layer &l : m->L) moe_layers += l.kind == LayerKind::kMoE;
-    const Knobs kn = derive_knobs({moe_layers, c.experts, c.topk, (double)(m->ent ? ent_expert_disk_bytes(m) : expert_bytes), m->calib.disk_gbps * 1e9});
+    const Knobs kn = derive_knobs({moe_layers, c.experts, c.topk, (double)ckpt_expert_bytes, m->calib.disk_gbps * 1e9});
     fprintf(stderr, "stbl: switches from the model and D: SPEC_TOPK %d, HEAT_SOFT K %d, PREFETCH_VERIFY %d, PREFETCH %d, SPEC_CAP %d, "
             "EVICT_TAIL %d, EVICT_LONG tail %d (each unless set)\n", kn.spec_topk, kn.heat_soft_k, kn.pf_verify, kn.prefetch, kn.spec_cap,
             kn.evict_tail, kn.evict_long_tail);
