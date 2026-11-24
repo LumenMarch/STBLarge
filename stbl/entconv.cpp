@@ -8,7 +8,8 @@
 //   index.bin    per layer, expert and piece: coded bytes (2 MiB as is), flags (1: as is), CRC32C of the written bytes, CRC32C
 //                of the official bytes (16 bytes; entry = (layer's place x experts + e) x pieces an expert + offset / 2 MiB)
 //   stats.tsv    per matrix: layer, expert, kind, coded bytes, bytes as is, ratio, pieces stored as is
-//   ent.manifest written last: the checkpoint's identity, the layers, every expert's source offsets, totals
+//   ent.manifest written last: the checkpoint's identity, index.bin's and tables.bin's CRC32C, the layers, every expert's source
+//                offsets, totals
 // Each layer: pass 1 counts the exponents of every matrix kind over all experts (the layer's tables), pass 2 codes and writes,
 // 32 experts at a time, then reads them back from the drive (O_DIRECT), decodes and compares with the official bytes; only
 // then is Lnnn.ent.part renamed. A rerun resumes after progress.tsv's last layer; it stops at a layer file or part files past
@@ -344,6 +345,16 @@ int main(int argc, char **argv) {
     std::string man = "stbl-ent " + std::to_string(ent::kVersion) + "\ntag " + tag + "\n" + identity(f, ckpt, model_type, shards);
     man += "experts " + std::to_string(E) + "\nexpert_stride " + std::to_string(stride) + "\npieces " + std::to_string(PE) + "\nsegs " +
            std::to_string(ns) + "\n";
+    // the index and the tables tied to the manifest by their CRC32C (the load checks both whole)
+    for (const auto &[key, path] : {std::make_pair("index_crc32c ", idxp), std::make_pair("tables_crc32c ", tabp)}) {
+        FILE *fc = fopen(path.c_str(), "rb");
+        if (!fc) die(5, "cannot read " + path);
+        std::vector<uint8_t> b(1 << 20);
+        uint32_t c = 0;
+        for (size_t n; (n = fread(b.data(), 1, b.size(), fc)) > 0;) c = stblcrc::crc32c(c, b.data(), n);
+        fclose(fc);
+        man += key + hex8(c) + "\n";
+    }
     for (int p = 0; p < ns; p++)
         man += "seg " + std::to_string(p) + " " + pats[p] + " " + std::to_string(layers[0].seg[p].bytes) + " " + std::to_string(layers[0].seg[p].rows) +
                " " + std::to_string(layers[0].seg[p].k) + " " + std::to_string(layers[0].seg[p].at) + "\n";
