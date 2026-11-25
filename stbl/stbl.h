@@ -11,7 +11,8 @@ typedef struct stbl_model stbl_model;
 // Open the official checkpoint directory (safetensors, config.json; the Engram layout from stbl/meta/, see safetensors.h:
 // no Python needed); ctx is the maximum sequence length, expert_slots the GPU expert cache size
 // (<= 0: as many as fit in MemAvailable less STBL_CACHE_HEADROOM_GIB, default 5, and at most STBL_CACHE_MAX_GIB if set).
-// Returns NULL and fills err on failure.
+// Returns NULL and fills err on failure. Not while another thread reads or changes the environment (getenv / setenv): the load
+// sets defaults in it (CUDA_MODULE_LOADING, CUDA_DEVICE_MAX_CONNECTIONS, and a recipe's own) before it starts any thread.
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen);
 // Run one token at the next position. Writes fp32 logits when logits != NULL; returns the argmax
 // token, or -1 on error (see stbl_error).

@@ -10,6 +10,9 @@ FLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC -I.
 KERNEL_LAST = ops/expert_f12.cu ops/gemv_wv_f12.cu
 KERNEL_SRCS = $(filter-out $(KERNEL_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
 KERNEL_HDRS = $(wildcard ops/*.cuh)
+# a recipe's host-only compile units (models/<model_type>/*.cpp: load-time state a switch keeps out of model.cu), compiled by the
+# same nvcc command and flags as safetensors.cpp and linked last, after the kernels
+RECIPE_HOST = $(wildcard models/*/*.cpp)
 SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h models/*/*.cuh)  # scripts/split_engine.py
 # every models/<model_type>/model.cuh into build/models.gen.cuh (core/parts.h): rewritten only when the model directories
 # change, so a model is added by its directory alone
@@ -18,8 +21,8 @@ MODELS_GEN := $(shell sh gen_models.sh && echo build/models.gen.cuh)
 # a bare `make` builds the engine library, whatever rule comes first
 .DEFAULT_GOAL := libstbl.so
 
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
-	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) -o $@ -lcuda -Xlinker --no-undefined
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
+	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) -o $@ -lcuda -Xlinker --no-undefined
 
 # STBL_ENT's decode inner loop (the reader's hot path): built by the host compiler at -O3 on its own (through nvcc it would get
 # -O2 and the decode would not inline: 1.13 against 4.02 GB/s a thread, decbench2 11-24); no -march / -mcpu (no difference)
