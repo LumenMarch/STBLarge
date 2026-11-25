@@ -6,6 +6,13 @@
 //   threads  ceil(needed decoded GB/s / (a core's GB/s x kUtilTarget)), at most the group's CPUs: needed = the drive's calibrated
 //            speed / the derived files' bytes on the drive per checkpoint byte; a core's GB/s from the load's self-test (the engine's
 //            decode, stbl_ent_decode_subs, on kTestPieces real pieces, every CPU of the group at once).
+// The process's CPUs are sched_getaffinity's (a container, a cgroup or taskset may narrow them): the group is taken among those only.
+// The self-test reads its pieces with the page cache dropped after (POSIX_FADV_DONTNEED), decodes into its own buffers (never a
+// cache slot), and frees them before it returns; it runs after the cache's slots are sized. It sets the thread count only.
+// Where the constants come from: kCapGap, kEngineCpus and kUtilTarget were set on one machine (a DGX Spark, GB10: 10 X925 +
+// 10 A725) from stblarge-glment-thr-1124. Known limit: when the lowest kind is too slow for the drive, the threads are capped at
+// its CPUs; there is no step that adds CPUs of the next kind (on that machine adding big cores made generation slower, T10 against T8;
+// another machine may differ).
 #pragma once
 #include <math.h>
 #include <stdio.h>

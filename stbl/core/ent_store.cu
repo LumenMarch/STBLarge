@@ -381,7 +381,7 @@ void ent_threads(stbl_model *m) {
         t.b.assign(ln[k] + 4096, 0);
         const int fd = ::open(s.paths[fi].c_str(), O_RDONLY);
         const bool rd = fd >= 0 && pread(fd, t.b.data(), ln[k], (off_t)(k * ent::kPiece)) == (ssize_t)ln[k];
-        if (fd >= 0) posix_fadvise(fd, (off_t)(k * ent::kPiece), ln[k], POSIX_FADV_DONTNEED), close(fd);
+        if (fd >= 0) posix_fadvise(fd, (off_t)(k * ent::kPiece), ((off_t)ln[k] + 4095) / 4096 * 4096, POSIX_FADV_DONTNEED), close(fd);
         if (rd && ent::header(t.b.data(), ln[k], t.h) && t.h.table < s.tables.size()) tp.push_back(std::move(t));
     }
     // every CPU of the group decodes them all, one pass to warm, then kTestPasses timed; a core's GB/s = bytes / thread time
