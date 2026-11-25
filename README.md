@@ -82,6 +82,35 @@ Two models can read their routed experts from a smaller copy on the drive that d
 - The copy goes beside the checkpoint (`<checkpoint>.f12`, `<checkpoint>.ent`; `--out` and `STBL_F12=<dir>` / `STBL_ENT=<dir>` for another place) and keeps 100 GB free besides (`--min-free-gb`). The converter reads every layer back and compares it with the official bytes before keeping it, can resume after an interruption, and writes its manifest (the checkpoint's identity) last; the load checks the manifest and decodes a few random experts against the official bytes. One store a load.
 - Copy an `.ent` directory with `cp` or `rsync -S` (it is sparse).
 
+#### Hy4-flash: 12-bit packed experts (`STBL_F12`)
+
+- **Turn it on explicitly:** `STBL_F12=1` (or `STBL_F12=<dir>`). It is never on by default.
+- **What it does:** the BF16 expert weights are stored as 12-bit codes plus an escape list (152.7 MB, kept on the device); the expert kernel decodes them as it reads, and the cache holds the packed form, so about 32% more experts fit. Outputs are token for token the same, full-vocabulary logits bit for bit equal.
+- **Measured (development, two samples, same build, natural length):** en-story x1.42, c-hashtable x1.81 decode tok/s; the cold bytes read per token drop to about 0.48 x.
+- The prefetch depth and `SPEC_CAP` derived at load count the official expert bytes, so the store does not change them (7 / 44 on a DGX Spark, the same as without it).
+- **Limits:** verified on Hy4-flash's BF16 experts only.
+
+#### GLM-5.3-Flash: entropy-coded experts (`STBL_ENT`)
+
+- **Make the copy** (once per checkpoint, CPU only): `make -C stbl entconv && stblarge ent-convert zai-org/GLM-5.3-Flash`.
+  - Writes `<checkpoint>.ent` beside the checkpoint: 257 GB on the drive for 312 GB of expert bytes (0.825; sparse files).
+  - Needs at least 0.86 x the expert bytes plus 100 GB free before it starts (`--min-free-gb`); before every layer it checks again that a whole uncoded layer plus that reserve still fits.
+  - About 4 minutes on a DGX Spark (16 threads; `--threads`, default all CPUs).
+  - Every layer is read back and decoded against the official bytes before it is kept. An interrupted run resumes. The manifest (the checkpoint's identity, and CRC32C of the index and the code tables) is written last.
+- **Turn it on explicitly:** `STBL_ENT=1` (or `STBL_ENT=<dir>`). It is never on by default.
+  - The load checks the manifest against the checkpoint and decodes 4 random experts against the official bytes (`STBL_ENT_SAMPLE`); any mismatch stops the load.
+  - Needs the io_uring reader (the default); refuses `STBL_URING=0`, `STBL_NURSERY`, `STBL_DIRECT_SLOT` and `STBL_PF_DEFER`.
+- **What it does:** the drive reads the coded pieces; CPU threads decode each 2 MiB piece as it lands; the cache and the GPU see the official FP8 bytes. Outputs are token for token the same, full-vocabulary logits bit for bit equal.
+- **Measured (development, two samples, same build, natural length):** en-story x1.084, c-hashtable x1.162 decode tok/s.
+  - The gain is the 0.825 bytes read, less the time a needed piece waits to be decoded (read speed 0.94-0.96 of plain).
+  - Plus more tokens confirmed per forward, because the online verify-length fit sees cheaper positions.
+- **Decode threads are chosen at load.**
+  - CPUs: the lowest kind of core by `cpu_capacity` among the process's CPUs, leaving the faster cores to the engine's own threads (at least 3 CPUs are always left out).
+  - Count: enough for the calibrated drive speed at 70% utilisation, from a self-test of the real decode on those CPUs (8 pieces; 41-51 ms of load time, occasionally about 100 ms; it is part of the load, not of generation).
+  - On a DGX Spark: 9 threads on the A725 cores.
+  - `STBL_ENT_THREADS` / `STBL_ENT_CPUS` override for measurements; `STBL_ENT_STATS=1` prints per-piece timings at the close.
+- **Limits:** verified on GLM-5.3-Flash's FP8 experts only. If the slowest kind of core cannot keep up with the drive, the thread count stops at that kind's CPUs (faster cores are not borrowed).
+
 ## Server
 
 ```bash
