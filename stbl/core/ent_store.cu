@@ -385,6 +385,7 @@ void ent_threads(stbl_model *m) {
         if (rd && ent::header(t.b.data(), ln[k], t.h) && t.h.table < s.tables.size()) tp.push_back(std::move(t));
     }
     // every CPU of the group decodes them all, one pass to warm, then kTestPasses timed; a core's GB/s = bytes / thread time
+    const auto t1 = std::chrono::steady_clock::now();  // the pieces read; the decode threads from here
     const int nc = std::max(1, std::min((int)g.cpus.size(), 32));
     std::vector<uint64_t> bytes(nc, 0), ns(nc, 0);
     if (!tp.empty()) {
@@ -426,14 +427,17 @@ void ent_threads(stbl_model *m) {
     s.cpus = g.cpus;
     s.items = nt;
     s.prio = !(pv && pv[0] && !atoi(pv));
-    s.test_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto t2 = std::chrono::steady_clock::now();
+    s.test_ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
     std::string cl;
     for (int t = 0; t < nt && t < (int)s.cpus.size(); t++) cl += (cl.empty() ? "" : ",") + std::to_string(s.cpus[t]);
     fprintf(stderr, "stbl: STBL_ENT decode: %d threads%s on CPUs %s; group %d CPUs (%s); needed %.2f GB/s decoded (drive %.3f GB/s / "
             "%.4f on the drive), a core %.3f GB/s by the self-test (%d pieces x %d passes on %d CPUs at once), utilisation target %.2f; "
-            "%s; self-test %.1f ms at load\n", nt, tv && tv[0] ? " (STBL_ENT_THREADS)" : "", cl.empty() ? "(not pinned)" : cl.c_str(),
+            "%s; self-test %.1f ms at load (the group and the pieces read %.1f ms, the decode threads %.1f ms)\n", nt,
+            tv && tv[0] ? " (STBL_ENT_THREADS)" : "", cl.empty() ? "(not pinned)" : cl.c_str(),
             (int)g.cpus.size(), g.why.c_str(), s.need_gbps, m->calib.disk_gbps, ratio, s.core_gbps, (int)tp.size(), entrule::kTestPasses,
-            nc, entrule::kUtilTarget, s.prio ? "pieces the engine waits for decoded first" : "one queue (STBL_ENT_PRIO=0)", s.test_ms);
+            nc, entrule::kUtilTarget, s.prio ? "pieces the engine waits for decoded first" : "one queue (STBL_ENT_PRIO=0)", s.test_ms,
+            std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count());
 }
 
 void ent_late(stbl_model *m) {
