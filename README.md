@@ -90,6 +90,13 @@ Two models can read their routed experts from a smaller copy on the drive that d
 - The prefetch depth and `SPEC_CAP` derived at load count the official expert bytes, so the store does not change them (7 / 44 on a DGX Spark, the same as without it).
 - **Limits:** verified on Hy4-flash's BF16 experts only.
 
+#### Hy4-flash: packed resident attention matrices (`STBL_F12_RES`)
+
+- **Make the copy** (once per checkpoint, CPU only, about 3 minutes): `make -C stbl f12resconv`, then `stbl/f12resconv --model-type hy_v4_flash <checkpoint> <checkpoint>.f12res 'model.layers.{L}.self_attn.linear_gate.weight' 'model.layers.{L}.self_attn.q_b_proj.weight' 'model.layers.{L}.self_attn.o_proj.weight'`. Every block is read back and decoded against the official bytes before it is kept; the manifest (the checkpoint's identity, each matrix's place, shape and CRC32C) is written last.
+- **Turn it on explicitly:** `STBL_F12_RES=1` (or `STBL_F12_RES=<dir>`). It is never on by default; it goes with `STBL_F12` or without it, and refuses `STBL_HY_SCOUT_Q4`.
+- **What it does:** every layer's linear_gate, q_b_proj and o_proj stay resident in a 12-bit form laid out for the wide-row GEMV (about 0.75 x their BF16 bytes); the GEMV kernel decodes as it reads, bit for bit what the BF16 matrices give. The load checks every block's CRC32C and row records and decodes a few random matrices against the official bytes (`STBL_F12_RES_SAMPLE`, default 4).
+- **Measured (development, three samples, with `STBL_F12=1`, all 126 matrices packed):** decode tok/s +8.02% (en-story), +8.36% (zh-essay), +5.92% (c-hashtable); resident 14.9 -> 12.9 GB; load 56.7 -> 45.0 s; about 220 more expert cache slots.
+
 #### GLM-5.3-Flash: entropy-coded experts (`STBL_ENT`)
 
 - **Make the copy** (once per checkpoint, CPU only): `make -C stbl entconv && stblarge ent-convert zai-org/GLM-5.3-Flash`.

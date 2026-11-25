@@ -90,6 +90,13 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
 - 载入时派生的预读个数与 `SPEC_CAP` 按官方专家字节算，不随存储变（DGX Spark 上是 7 / 44，与不开时相同）。
 - **局限：** 只在 Hy4-flash 的 BF16 专家上验证过。
 
+#### Hy4-flash：常驻注意力矩阵打包（`STBL_F12_RES`）
+
+- **生成副本**（每个检查点一次，只用 CPU，约 3 分钟）：`make -C stbl f12resconv`，然后 `stbl/f12resconv --model-type hy_v4_flash <检查点> <检查点>.f12res 'model.layers.{L}.self_attn.linear_gate.weight' 'model.layers.{L}.self_attn.q_b_proj.weight' 'model.layers.{L}.self_attn.o_proj.weight'`。每块先从盘回读、解码后与官方字节比对再保留；清单（检查点身份、每个矩阵的位置、形状与 CRC32C）最后写。
+- **显式开启：** `STBL_F12_RES=1`（或 `STBL_F12_RES=<目录>`），默认永远不开；开不开 `STBL_F12` 都可以，拒绝与 `STBL_HY_SCOUT_Q4` 同开。
+- **做了什么：** 每层的 linear_gate、q_b_proj、o_proj 以按宽行 GEMV 读法排布的 12 位形式常驻（约为 BF16 字节的 0.75 倍）；GEMV 核边读边解码，结果与 BF16 矩阵逐位相同。载入时核每块的 CRC32C 与行记录，并随机解码几个矩阵与官方字节比对（`STBL_F12_RES_SAMPLE`，默认 4）。
+- **实测（开发期，三样本，开 `STBL_F12=1`，打包全部 126 个矩阵）：** 解码 tok/s en-story +8.02%、zh-essay +8.36%、c-hashtable +5.92%；常驻 14.9 → 12.9 GB；载入 56.7 → 45.0 s；专家缓存槽多约 220 个。
+
 #### GLM-5.3-Flash：专家熵编码（`STBL_ENT`）
 
 - **生成副本**（每份检查点一次，只用 CPU）：`make -C stbl entconv && stblarge ent-convert zai-org/GLM-5.3-Flash`。
