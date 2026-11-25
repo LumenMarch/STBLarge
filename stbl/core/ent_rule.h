@@ -49,6 +49,13 @@ struct Group {
     std::string why;
 };
 
+// (capacity, cpu), ordered as std::pair<int, int>: a type of its own, as std::vector<std::pair<int, int>>'s growth here would be a
+// second user of that template and stop GCC inlining it into pf_pass in stbl/model.cu (fncmp 11-25)
+struct CapCpu {
+    int first, second;
+    bool operator<(const CapCpu &o) const { return first != o.first ? first < o.first : second < o.second; }
+};
+
 // cpu's capacity under sysfs (/sys/devices/system/cpu), -1 when not given
 static inline int capacity(const std::string &sysfs, int cpu) {
     FILE *f = fopen((sysfs + "/cpu" + std::to_string(cpu) + "/cpu_capacity").c_str(), "r");
@@ -70,7 +77,7 @@ static inline Group pick_group(const std::string &sysfs, std::vector<int> allowe
         g.why = std::to_string(n) + " CPUs, shared with the engine";
         return g;
     }
-    std::vector<std::pair<int, int>> cap;  // (capacity, cpu)
+    std::vector<CapCpu> cap;  // (capacity, cpu)
     bool all = true;
     for (int c : allowed) {
         const int k = capacity(sysfs, c);
@@ -93,8 +100,8 @@ static inline Group pick_group(const std::string &sysfs, std::vector<int> allowe
     else snprintf(b, sizeof b, "cpu_capacity: the lowest of %d kinds (%d..%d)", kinds, cap[0].first, cap[low - 1].first);
     g.why = b;
     // the candidates, the ones to leave out last: lowest capacity first, then the highest-numbered
-    std::vector<std::pair<int, int>> cand(cap.begin(), cap.begin() + low);
-    std::sort(cand.begin(), cand.end(), [](const std::pair<int, int> &x, const std::pair<int, int> &y) {
+    std::vector<CapCpu> cand(cap.begin(), cap.begin() + low);
+    std::sort(cand.begin(), cand.end(), [](const CapCpu &x, const CapCpu &y) {
         return x.first != y.first ? x.first < y.first : x.second > y.second;
     });
     const int drop = std::max(0, kEngineCpus - (n - low));  // > 0: too few CPUs outside the kind

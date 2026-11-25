@@ -502,8 +502,12 @@ void ent_cache_check(stbl_model *m, const Piece &pc) {
     int p = 0;
     while (p + 1 < (int)s.dseg_at.size() && s.dseg_at[p + 1] <= rem) p++;
     const ExpSrc &os = s.orig[fi].src[p][e];
-    auto it = m->cc_fd.find(m->rfd[os.shard]);
-    if (it == m->cc_fd.end()) return;
+    // the buffered descriptor by a scan, not cc_fd.find: a second caller of that template stops GCC inlining it into cache_check,
+    // a protected function (fncmp 11-25); STBL_CACHE_CHECK only, a few dozen descriptors
+    const std::pair<const int, int> *it = nullptr;
+    for (const auto &kv : m->cc_fd)
+        if (kv.first == m->rfd[os.shard]) it = &kv;
+    if (!it) return;
     std::vector<uint8_t> want(pc.bytes), got(pc.bytes + pc.sbytes);
     const bool rd = pread(it->second, want.data(), pc.bytes, (off_t)(os.w + rem - s.dseg_at[p])) == (ssize_t)pc.bytes;
     bool same = rd && cudaMemcpy(got.data(), pc.dst, pc.bytes, cudaMemcpyDeviceToHost) == cudaSuccess && !memcmp(got.data(), want.data(), pc.bytes);
@@ -580,6 +584,9 @@ void uring_loop_ent(stbl_model *m) {
     // ENT {
     ent_bufs(m, (int)u.b.size());
     EntStore &es = *m->ent;
+    // STBL_PF_DEFER's staged reader buffers, as u.staged in uring_loop but of a type of its own: a second user of std::deque<int>'s
+    // push (emplace_back<int>, _M_reallocate_map) stops GCC inlining them into uring_loop, a protected function (fncmp 11-25).
+    std::deque<unsigned> staged;
     // ENT }
     for (;;) {
         bool copying = false;
@@ -607,7 +614,7 @@ void uring_loop_ent(stbl_model *m) {
                 (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
                 bf.rq.counted = false;
                 bf.state = 3;
-                u.staged.push_back(i);
+                staged.push_back((unsigned)i);
                 m->pf_staged++;
                 continue;
             }
@@ -634,11 +641,17 @@ void uring_loop_ent(stbl_model *m) {
             uring_done(m, bf.rq, q == cudaSuccess);
             bf.state = 0;
         }
-        if (!u.staged.empty()) {  // STBL_PF_DEFER: drop the abandoned, copy the urgent (or all while the GPU waits)
+        // ENT {
+        //O if (!u.staged.empty()) {  // STBL_PF_DEFER: drop the abandoned, copy the urgent (or all while the GPU waits)
+        if (!staged.empty()) {  // STBL_PF_DEFER: drop the abandoned, copy the urgent (or all while the GPU waits)
+        // ENT }
             const bool idle = m->gpu_wait.load() && cudaEventQuery(m->idle_ev) == cudaSuccess;
             int short_ = u.depth;
             for (const Uring::Buf &bf : u.b) short_ -= bf.state == 0;
-            for (auto it = u.staged.begin(); it != u.staged.end();) {
+            // ENT {
+            //O for (auto it = u.staged.begin(); it != u.staged.end();) {
+            for (auto it = staged.begin(); it != staged.end();) {
+            // ENT }
                 Uring::Buf &bf = u.b[*it];
                 const int st = bf.rq.job->state.load();
                 if (st == 6 || st == 3) {
@@ -650,7 +663,10 @@ void uring_loop_ent(stbl_model *m) {
                     m->pf_unused++;
                     bf.rq = UrReq();
                     bf.state = 0;
-                    it = u.staged.erase(it);
+                    // ENT {
+                    //O it = u.staged.erase(it);
+                    it = staged.erase(it);
+                    // ENT }
                     continue;
                 }
                 const bool urgent = bf.rq.job->urgent.load();
@@ -668,7 +684,10 @@ void uring_loop_ent(stbl_model *m) {
                     bf.state = 2;
                     copying = true;
                 }
-                it = u.staged.erase(it);
+                // ENT {
+                //O it = u.staged.erase(it);
+                it = staged.erase(it);
+                // ENT }
             }
         }
         // ENT {
@@ -747,12 +766,18 @@ void uring_loop_ent(stbl_model *m) {
         if (dbg && reading && std::chrono::steady_clock::now() - dbg_t > std::chrono::seconds(2)) {
             dbg_t = std::chrono::steady_clock::now();
             fprintf(stderr, "stbl: ds-debug stall? reading %d extra %d copying %d staged %zu bufs:", reading, extra, (int)copying,
-                    u.staged.size());
+                    // ENT {
+                    //O u.staged.size());
+                    staged.size());
+                    // ENT }
             for (int i = 0; i < (int)u.b.size(); i++)
                 if (u.b[i].state) fprintf(stderr, " %d:s%d/r%d", i, u.b[i].state, u.b[i].reads);
             fprintf(stderr, "\n");
         }
-        if (!reading && !copying && !(m->gpu_wait.load() && !u.staged.empty())) {
+        // ENT {
+        //O if (!reading && !copying && !(m->gpu_wait.load() && !u.staged.empty())) {
+        if (!reading && !copying && !(m->gpu_wait.load() && !staged.empty())) {
+        // ENT }
             std::unique_lock<std::mutex> lk(u.mu);
             if (u.stop) break;
             if (u.demand.empty()) u.cv.wait_for(lk, std::chrono::milliseconds(1));
@@ -798,7 +823,10 @@ void uring_loop_ent(stbl_model *m) {
                 (bf.rq.bg ? u.bg_busy : u.pf_busy)--;
                 bf.rq.counted = false;
                 bf.state = 3;
-                u.staged.push_back((int)(c.user_data / 8));
+                // ENT {
+                //O u.staged.push_back((int)(c.user_data / 8));
+                staged.push_back((unsigned)(c.user_data / 8));
+                // ENT }
                 m->pf_staged++;
                 continue;
             }
@@ -811,6 +839,9 @@ void uring_loop_ent(stbl_model *m) {
             bf.state = 2;
         }
         __atomic_store_n(u.cq_head, head, __ATOMIC_RELEASE);
-        if (!reaped && (copying || !u.staged.empty() || spin)) std::this_thread::yield();
+        // ENT {
+        //O if (!reaped && (copying || !u.staged.empty() || spin)) std::this_thread::yield();
+        if (!reaped && (copying || !staged.empty() || spin)) std::this_thread::yield();
+        // ENT }
     }
 }
