@@ -22,7 +22,7 @@
 // each line once (a layer, a src: once each), the segments back to back in whole pieces, index.bin's and tables.bin's CRC32C (both
 // checked whole, every index entry and every table) and a total line that is their sums. Anything else is an error (no quiet fall
 // back). With STBL_CACHE_CHECK=1 every decoded piece in its slot is compared with the
-// checkpoint's bytes. Needs STBL_URING (default), refuses STBL_NURSERY, STBL_DIRECT_SLOT and STBL_PF_PIECE.
+// checkpoint's bytes. Needs STBL_URING (default), refuses STBL_NURSERY, STBL_DIRECT_SLOT, STBL_PF_PIECE and STBL_PF_DEFER.
 // Not a compile unit: stbl/model.cu includes it at its end, inside an anonymous namespace (core/ent_format.h and
 // core/derived_store.cu before it).
 
@@ -446,6 +446,8 @@ void ent_late(stbl_model *m) {
     if (m->nur_n) throw std::runtime_error("STBL_ENT: not with STBL_NURSERY");
     if (m->dslot) throw std::runtime_error("STBL_ENT: not with STBL_DIRECT_SLOT (the decoded pieces land by copy)");
     if (m->pf_piece && m->pf_piece != kPiece) throw std::runtime_error("STBL_ENT: not with STBL_PF_PIECE (the coded pieces are 2 MiB)");
+    const char *pd = getenv("STBL_PF_DEFER");  // (parsed after this, as the reader opens)
+    if (pd && pd[0] && atoi(pd) > 0) throw std::runtime_error("STBL_ENT: not with STBL_PF_DEFER (the decoded pieces' staging is not verified)");
     ent_threads(m);
 }
 
