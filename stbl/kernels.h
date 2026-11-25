@@ -277,6 +277,10 @@ int stbl_gemv_bf16_cols(const void *const *w, const int *nc, const float *const 
 // stbl_gemv_bf16_cols on the decoded matrix. 0 = shape not covered (rows % 4, k % 512, k > 2040, 16-byte alignment).
 int stbl_gemv_f12_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k,
                        const uint16_t *esc, int round_out, cudaStream_t st);
+// STBL_F12_RES: y[n][rows] = W x[n][k] with W in its wv12 form (core/wv12_format.h: dense, then the row records, then the
+// escapes); bit for bit stbl_gemv_bf16_n on the decoded matrix. 0 = not covered (ops/gemv_wv_f12.cu).
+int stbl_gemv_wv_f12(float *y, const void *dense, const void *rec, const uint16_t *esc, const float *x, size_t xs, int rows, int k,
+                     int round_out, int n, cudaStream_t st);
 // cnt pairs of merged gate / up rows gu [cnt][2 inter] -> mid [cnt][inter] = bf16(bf16(silu(gate')) * up'), gate' = min(gate,
 // limit), up' = up clamped to +-limit (limit <= 0: no clamp).
 void stbl_swiglu2_bf16(float *mid, const float *gu, int cnt, int inter, float limit, cudaStream_t st);

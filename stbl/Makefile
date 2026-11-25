@@ -7,7 +7,7 @@ FLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC -I.
 
 # the kernels: a compile unit per file (S10 of the generic-engine migration), their shared device code in ops/*.cuh. The derived
 # stores' kernels (KERNEL_LAST) link after everything else, so that the code before keeps its place in the library.
-KERNEL_LAST = ops/expert_f12.cu
+KERNEL_LAST = ops/expert_f12.cu ops/gemv_wv_f12.cu
 KERNEL_SRCS = $(filter-out $(KERNEL_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
 KERNEL_HDRS = $(wildcard ops/*.cuh)
 SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h models/*/*.cuh)  # scripts/split_engine.py
