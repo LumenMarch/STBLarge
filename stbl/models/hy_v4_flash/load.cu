@@ -55,6 +55,14 @@ void HyRecipe::meta(CkptMeta &g, const std::string &dir) const {
 
 // config.json (CkptMeta, with meta's records): the core's fields of Cfg and HyCfg.
 void hy_config(stbl_model *m, const CkptMeta &g) {
+    // STBL_DIRECT_SLOT: this recipe's default is 1 (the expert cache in host NUMA memory, the reads landing in the slots; =0 turns it
+    // off), set as the environment's default so that an explicit setting stays. In time: hy_config runs at LoadStep::kConfig,
+    // before the only read of the switch (core/engine_load.cu, at the expert cache's allocation) and STBL_ENT's refusal of it
+    // (core/ent_store.cu, ent_late), and before the load starts any thread of the engine (the calibration, the readers, the
+    // prefill, the memory guard), as load()'s own setenv of CUDA_MODULE_LOADING (stbl.h: stbl_open not while another thread uses
+    // the environment).
+    setenv("STBL_DIRECT_SLOT", "1", 0);
+    fprintf(stderr, "stbl: hy_v4_flash: STBL_DIRECT_SLOT %s (the recipe's default 1 unless set)\n", getenv("STBL_DIRECT_SLOT"));
     m->rs = std::make_unique<HyState>();
     if (const char *e = getenv("STBL_HY_GUESS_CHECK"); e && e[0] && atoi(e)) hy_of(m)->guess_check = true;
     if (const char *e = getenv("STBL_HY_SCOUT_Q4"); e && e[0]) hy_of(m)->scout_q4 = atoi(e) & 3;
