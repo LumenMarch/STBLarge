@@ -191,12 +191,72 @@ float *hy_rope_table(const std::vector<float> &inv, int rope, int ctx) {
 }
 
 // The RoPE tables, the embedding, output head and norm, hc_head, the Engram map, then every layer's weights and state.
+// ---------------------------------------------------------------- STBL_F12_RES
+// STBL_F12_RES (default off): every layer's linear_gate, q_b_proj and o_proj resident in their wv12 form (core/wv12_format.h;
+// stbl/f12resconv.cpp wrote res.bin and, last, res.manifest), computed by stbl_gemv_wv_f12 bit for bit as the BF16 matrices
+// (hy_gemv in HyResRecipe's copies of the attention, res_copy.cu). 1: the directory beside the checkpoint (its path + ".f12res"); else that directory. STBL_F12_RES_SAMPLE matrices (default 4) are decoded at load and compared with the checkpoint's bytes. The manifest
+// must name this checkpoint (core/derived_store.cu's derived_identity: model_type, config.json's CRC32C, the source shards'
+// sizes and header CRC32Cs) and each of its matrices be the very tensor, shard, offset and shape the load reads, named once, its
+// block 4 KiB aligned and apart from the others, the total line their count and bytes, and every one of them must be used (a matrix
+// of a shape the converter left BF16, its --skip-shape, is named on a skip line instead and taken BF16, only that one); every
+// block's row records and CRC32C are checked as it is read; anything else stops the load (no quiet fall back to the BF16 matrices). With STBL_HY_SCOUT_Q4 (its
+// MXFP4 copies are made from the BF16 matrices) the load refuses it.
+std::vector<std::string> derived_identity(const stbl_model *m, const std::string &ckpt, const std::string &dir, const char *sw,
+                                          const char *file, const char *magic, unsigned version, std::string *tag);  // core/derived_store.cu
+
+// derived_identity for res_io.cpp (it is inside this compile unit's anonymous namespace): the manifest's own lines, returned
+// straight into res_io.cpp's object.
+std::vector<std::string> hy_res_identity(const stbl_model *m, const std::string &ckpt, const std::string &dir, std::string *tag) {
+    return derived_identity(m, ckpt, dir, "STBL_F12_RES", "res.manifest", "stbl-f12res", wv12::kVersion, tag);
+}
+
+// The STBL_F12_RES directory checked against the checkpoint (its reading and checks in res_io.cpp); nullptr when the switch is off.
+// The switch's code here builds no std::string and calls no std template of its own (its strings are res_io.cpp's; HY_RES_CK for
+// CK), so the rest of model.cu compiles as without it.
+HyResIo *hy_res_open(stbl_model *m) {
+    const char *v = getenv("STBL_F12_RES");
+    if (!v || !v[0] || !strcmp(v, "0")) return nullptr;
+    char err[1024];
+    HyResIo *r = hy_res_io_open(v, &m->f, hy_of(m)->scout_q4, m, hy_res_identity, err, sizeof err);
+    if (!r) throw std::runtime_error(err);
+    return r;
+}
+
+// name's matrix (rows x k): its wv12 form when STBL_F12_RES is on (r), else hy_linear's BF16 one.
+Linear hy_res_linear(HyResIo *r, const StDir &f, const std::string &name, int rows, int k) {
+    if (!r) return hy_linear(f, name, rows, k);
+    char err[1024];
+    HyResMat x;
+    const int got = hy_res_io_find(r, &f, name.c_str(), rows, k, &x, err, sizeof err);
+    if (got < 0) throw std::runtime_error(err);
+    if (!got) return hy_linear(f, name, rows, k);  // left BF16 by the converter's scope (a skip line names this very tensor)
+    const void *blk = hy_res_io_read(r, &x, err, sizeof err);
+    if (!blk) throw std::runtime_error(err);
+    void *d;
+    g_uploaded += x.bytes;
+    HY_RES_CK(cudaMalloc(&d, x.bytes));
+    g_up_list.emplace_back(d, x.bytes);
+    HY_RES_CK(cudaMemcpy(d, blk, x.bytes, cudaMemcpyHostToDevice));
+    Linear l;
+    l.type = kHyWv12, l.w = d, l.s = (uint8_t *)d + wv12::dense_bytes(rows, k), l.rows = rows, l.k = k;
+    return l;
+}
+
+// After the layers: every manifest matrix taken, STBL_F12_RES_SAMPLE of them read again, decoded and compared with the
+// checkpoint's bytes; the log line.
+void hy_res_close(stbl_model *m, HyResIo *r) {
+    if (!r) return;
+    char err[1024];
+    if (!hy_res_io_close(r, &m->f, err, sizeof err)) throw std::runtime_error(err);
+}
+
 void hy_weights(stbl_model *m, const CkptMeta &g) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
     HyState &s = *hy_of(m);
     const HyCfg &h = s.c;
     const int ctx = m->ctx, la = h.kv_rank + h.rope, qk = h.nope + h.rope;
+    const std::unique_ptr<HyResIo, void (*)(HyResIo *)> res(hy_res_open(m), hy_res_io_free);  // STBL_F12_RES (nullptr: off)
     s.rope_swa = hy_rope_table(h.inv_swa, h.rope, ctx);
     s.rope_idx = hy_rope_table(h.inv_idx, h.rope, ctx);
     embed_open(m, need(f, "model.embed_tokens.weight"));
@@ -243,12 +303,12 @@ void hy_weights(stbl_model *m, const CkptMeta &g) {
         const std::string a = b + "self_attn.";
         y.q_a = hy_linear(f, a + "q_a_proj", h.q_rank, c.dim);
         y.q_a_norm = upload_f32(f, a + "q_a_layernorm.weight");
-        y.q_b = hy_linear(f, a + "q_b_proj", y.heads * qk, h.q_rank);
+        y.q_b = hy_res_linear(res.get(), f, a + "q_b_proj", y.heads * qk, h.q_rank);
         y.kv_a = hy_linear(f, a + "kv_a_proj_with_mqa", la, c.dim);
         y.kv_a_norm = upload_f32(f, a + "kv_a_layernorm.weight");
         y.kv_b = hy_linear(f, a + "kv_b_proj", y.heads * (h.nope + h.vdim), h.kv_rank);
-        y.gate = hy_linear(f, a + "linear_gate", y.heads * h.vdim, c.dim);
-        y.o = hy_linear(f, a + "o_proj", c.dim, y.heads * h.vdim);
+        y.gate = hy_res_linear(res.get(), f, a + "linear_gate", y.heads * h.vdim, c.dim);
+        y.o = hy_res_linear(res.get(), f, a + "o_proj", c.dim, y.heads * h.vdim);
         y.proj_norm = upload_f32(f, a + "post_proj_norm.weight");
         y.sinks = upload_f32(f, a + "learnable_sink_param");
         if (y.sparse) {
@@ -319,6 +379,7 @@ void hy_weights(stbl_model *m, const CkptMeta &g) {
             y.kv = (uint16_t *)dalloc((size_t)h.window * la / 2);
         }
     }
+    hy_res_close(m, res.get());
 }
 
 // STBL_HY_SCOUT_Q4: the MXFP4 copies of every MoE layer's attention matrices, shared expert and LatentMoE projections, in one

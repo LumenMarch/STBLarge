@@ -28,10 +28,16 @@ build() {
     "$cxx" -O1 -std=c++17 -w "$@" -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$root/stbl" -c -x c++ "$here/$name.cpp" \
         -o "$out/$name.o" || { echo "$name: build failed"; exit 2; }
     "$cxx" -O1 -std=c++17 -w -I"$root/stbl" -c "$root/stbl/safetensors.cpp" -o "$out/safetensors.o" || exit 2
+    local host=()  # the recipes' host-only compile units (stbl/Makefile's RECIPE_HOST)
+    for u in "$root"/stbl/models/*/*.cpp; do
+        [ -f "$u" ] || continue
+        "$cxx" -O1 -std=c++17 -w -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$root/stbl" -c "$u" -o "$out/host_$(basename "$u" .cpp).o" || exit 2
+        host+=("$out/host_$(basename "$u" .cpp).o")
+    done
     { echo '#include <stdlib.h>'; nm -u "$out/$name.o" | awk '{print $NF}' | sed 's/^_stbl_/stbl_/' | grep '^stbl_' | sort -u |
         sed 's/.*/extern "C" long & () { return 0; }/'; } > "$out/stubs_$name.cpp"
     "$cxx" -c "$out/stubs_$name.cpp" -o "$out/stubs_$name.o" &&
-        "$cxx" "$out/$name.o" "$out/safetensors.o" "$out/stubs_$name.o" -ldl -lpthread -o "$out/$name" || { echo "$name: link failed"; exit 2; }
+        "$cxx" "$out/$name.o" "$out/safetensors.o" ${host[@]+"${host[@]}"} "$out/stubs_$name.o" -ldl -lpthread -o "$out/$name" || { echo "$name: link failed"; exit 2; }
 }
 
 "$py" "$here/check.py" fake "$hp" "$files" "$out/fake-ckpt" || exit 2

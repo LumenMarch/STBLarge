@@ -320,4 +320,9 @@ void HyRecipe::state(stbl_model *m, StateList &s) const {
     s.hist = &hy_of(m)->history;
 }
 
-std::unique_ptr<Recipe> hy_v4_flash_recipe() { return std::make_unique<HyRecipe>(); }
+bool hy_res_on();                         // models/hy_v4_flash/res_copy.cu: STBL_F12_RES is on
+std::unique_ptr<Recipe> hy_res_recipe();  // models/hy_v4_flash/res_copy.cu: HyResRecipe
+std::unique_ptr<Recipe> hy_v4_flash_recipe() {
+    if (hy_res_on()) return hy_res_recipe();
+    return std::make_unique<HyRecipe>();
+}

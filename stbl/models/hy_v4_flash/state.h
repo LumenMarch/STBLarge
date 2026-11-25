@@ -31,6 +31,10 @@ struct HyMx4 {
 // The matrices the scout's 4-bit front half and step read (STBL_HY_SCOUT_Q4).
 enum HyQ4Mat { kQ4Gate, kQ4Qa, kQ4KVa, kQ4Qb, kQ4KVb, kQ4O, kQ4Sh1, kQ4Sh3, kQ4Sh2, kQ4Down, kQ4Up, kQ4Mats };
 
+// Linear::type of a resident matrix in its wv12 form (STBL_F12_RES; models/hy_v4_flash/load.cu): w the dense part, s the row
+// records with the escapes after them. Only hy_gemv (res_copy.cu) reads such a Linear.
+constexpr uint32_t kHyWv12 = 0x31327677;
+
 struct HyLayer {
     bool sparse = false, dense = false;
     int heads = 0;
