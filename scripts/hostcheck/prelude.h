@@ -19,4 +19,7 @@ typedef struct { unsigned long bits[16]; } cpu_set_t;
 #define CPU_ZERO(s) ((void)(s))
 #define CPU_SET(c, s) ((void)(c), (void)(s))
 static inline int pthread_setaffinity_np(pthread_t, size_t, const cpu_set_t *) { return 0; }
+#define CPU_ISSET(c, s) ((void)(c), (void)(s), 0)
+#define CPU_SETSIZE 1024
+static inline int sched_getaffinity(int, size_t, cpu_set_t *) { return -1; }
 #endif

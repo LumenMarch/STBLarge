@@ -10,6 +10,7 @@
 #      setting); manifests with a line after end, a layer / src / single line twice, an unknown line, no or a wrong total, no
 #      index CRC, a changed index.bin / tables.bin, an index entry that is no piece, overlapping or reordered segments, two layers
 #      at one place, a layer file outside the directory, a src missing or before its layer: each refused with its reason.
+#   5. the decode-thread rule (core/ent_rule.h) on stand-in sysfs trees: one kind, two (a DGX Spark's), three, files missing, few CPUs.
 #   [ENT_LOAD=GLM_V1_OUT] run.sh CONFIG_JSON OUT [FILE...]   (OUT: an empty directory; about 0.7 GB on disk. An OUT that holds a
 #   previous run is refused, never cleared: remove it, or give another. Refuses to start with less than 10 GB free where OUT is, exit 3.)
 set -u
@@ -124,5 +125,7 @@ I = bytearray(I0); I[0:8] = struct.pack('<2I', 100, 0); I = bytes(I); L = [('ind
     mf no-src "i = $(at 'src '); L = L[:i] + L[i + 1:]"; expect "refuse: a src missing" "src lines, not one for each" "$out/m-no-src.txt"
     mf src-first "i = $(at 'src '); j = $(at 'layer '); L = L[:j] + [L[i]] + L[j:i] + L[i + 1:]"; expect "refuse: a src before its layer" "src before its layer" "$out/m-src-first.txt"
 fi
+"$cxx" -O2 -std=c++17 -I"$root/stbl" "$here/rule_test.cpp" -o "$out/rule_test" || exit 2
+"$out/rule_test" "$out/sysfs" > "$out/rule.txt" && echo "5 $(tail -1 "$out/rule.txt")" || { echo "5 $(tail -1 "$out/rule.txt")"; fail=1; }
 echo "ent checks: $out takes $(du -sk "$out" | awk '{ printf "%.2f GB", $1 / 1048576 }') on disk"
 exit $fail

@@ -8,12 +8,15 @@
 //   STBL_ENT=1          the directory beside the checkpoint: its path + ".ent"
 //   STBL_ENT=DIR        that directory
 //   STBL_ENT_SAMPLE=N   experts decoded at load and compared with the checkpoint's bytes (default 4; 0: none)
-//   STBL_ENT_THREADS=N  decode threads (default 6)
+//   STBL_ENT_THREADS=N  decode threads (default: the rule, core/ent_rule.h; measuring)
 //   STBL_ENT_STATS=1    measuring (default off): each coded piece's read-done / decode-start / decode-end / landing times (demand and
 //                       prefetch pieces apart), the decode queue's length, and how often every reader buffer was taken while a
 //                       demand read waited; printed at the close
-//   STBL_ENT_CPUS=a,b,. their CPUs (default: the N fastest by cpu_capacity, the first two of those left out when enough remain;
-//                       none pinned when the kernel does not say)
+//   STBL_ENT_CPUS=a,b,. their CPUs (default: the rule's group, core/ent_rule.h; measuring)
+//   STBL_ENT_PRIO=0     one decode queue in arrival order (default: the pieces the engine waits for decoded first; measuring)
+// The decode threads' CPUs and count come from the rule in core/ent_rule.h, at the load (ent_threads): the lowest kind of core by
+// cpu_capacity, and as many as the drive's calibrated speed needs by a self-test of the decode on those CPUs (tens of ms, printed;
+// part of the load, run only with STBL_ENT).
 // The manifest (ent.manifest) must name this checkpoint (model_type, config.json's CRC32C, every source shard's size and header
 // CRC32C) and give, for every expert of every group read from the drive, the very source offsets of the recipe's segment table;
 // each line once (a layer, a src: once each), the segments back to back in whole pieces, index.bin's and tables.bin's CRC32C (both
@@ -32,6 +35,7 @@ struct EntBuf {  // the decode of one reader buffer's piece
     bool demand = false;                         // STBL_ENT_STATS: a demand read's piece
     int64_t t_read = 0;                          // STBL_ENT_STATS: ns, steady clock: read done (the reader)
     std::atomic<int64_t> t_start{0}, t_end{0};  // STBL_ENT_STATS: first work item taken, last one done (the decode threads)
+    const PfJob *job = nullptr;                  // a prefetch piece's job (the decode order: its layer routed it), else none
 };
 
 struct EntWork {
@@ -64,6 +68,12 @@ struct EntStore {
     // 2 decode end -> landed, 3 read done -> landed), the decode queue's length at each push, reader buffers all taken with a demand waiting
     bool stats = false;
     uint64_t hist[2][4][24] = {}, qlen[64] = {}, full_wait = 0, full_polls = 0, full_polls_all = 0;
+    // the decode order (ent_start, the workers): the work items of pieces the engine waits for (a demand read's, a prefetch promoted
+    // to the demand class) in qd, taken before q's; of q's, a prefetch piece whose layer has routed it (its job's fate 1) first
+    std::deque<EntWork> qd;
+    bool prio = true;                  // STBL_ENT_PRIO=0: q alone, in arrival order
+    std::atomic<uint64_t> n_late{0};   // q's work items taken ahead of others because their layer had routed them
+    double need_gbps = 0, core_gbps = 0, test_ms = 0;  // the rule (ent_threads): decoded GB/s needed, a core's by the self-test, its ms
 };
 
 // STBL_ENT_STATS: a steady-clock time in ns; a log2-microsecond histogram entry
@@ -91,10 +101,24 @@ void worker(EntStore *s, int cpu) {
         EntWork w;
         {
             std::unique_lock<std::mutex> lk(s->mu);
-            s->cv.wait(lk, [&] { return s->stop || !s->q.empty(); });
-            if (s->q.empty()) return;  // stop
-            w = s->q.front();
-            s->q.pop_front();
+            s->cv.wait(lk, [&] { return s->stop || !s->q.empty() || !s->qd.empty(); });
+            if (!s->qd.empty()) {  // a piece the engine waits for
+                w = s->qd.front();
+                s->qd.pop_front();
+            } else if (s->q.empty()) {
+                return;  // stop
+            } else {
+                auto it = s->q.begin();
+                if (s->prio)  // a prefetch piece whose layer has routed it: the layer waits for it now
+                    for (auto j = s->q.begin(); j != s->q.end(); ++j)
+                        if (j->b->job && j->b->job->fate.load(std::memory_order_relaxed) == 1) {
+                            if (j != it) s->n_late.fetch_add(1, std::memory_order_relaxed);
+                            it = j;
+                            break;
+                        }
+                w = *it;
+                s->q.erase(it);
+            }
         }
         const auto t0 = std::chrono::steady_clock::now();
         if (s->stats) {
@@ -107,35 +131,6 @@ void worker(EntStore *s, int cpu) {
         if (s->stats && w.b->left.load(std::memory_order_relaxed) == 1) w.b->t_end.store(ent_now(), std::memory_order_relaxed);  // likely the last
         w.b->left.fetch_sub(1, std::memory_order_release);
     }
-}
-
-// The decode CPUs: STBL_ENT_CPUS, else the n fastest by cpu_capacity (the first two left out when 2 + n remain), else none.
-std::vector<int> pick_cpus(int n) {
-    std::vector<int> out;
-    if (const char *v = getenv("STBL_ENT_CPUS"); v && v[0]) {
-        for (const char *q = v; *q;) {
-            out.push_back((int)strtol(q, (char **)&q, 10));
-            while (*q == ',' || *q == ' ') q++;
-        }
-        return out;
-    }
-    std::vector<std::pair<int, int>> cap;  // (-capacity, cpu)
-    for (int c = 0; c < 1024; c++) {
-        FILE *f = fopen(("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpu_capacity").c_str(), "r");
-        if (!f) {
-            if (c > 0 && cap.empty()) break;
-            if (c > 0) break;
-            continue;
-        }
-        int k = 0;
-        if (fscanf(f, "%d", &k) == 1) cap.push_back({-k, c});
-        fclose(f);
-    }
-    if ((int)cap.size() < n) return out;
-    std::sort(cap.begin(), cap.end());
-    const int skip = (int)cap.size() >= n + 2 ? 2 : 0;
-    for (int i = skip; i < skip + n; i++) out.push_back(cap[i].second);
-    return out;
 }
 
 }  // namespace ents
@@ -328,18 +323,11 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
         if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), close(fd);
         return base_name(s->paths[fi]) + "/" + std::to_string(e);
     });
-    // the decode threads
-    int nt = 6;
-    if (const char *tv = getenv("STBL_ENT_THREADS"); tv && tv[0]) nt = std::max(1, std::min(atoi(tv), 32));
-    s->cpus = pick_cpus(nt);
-    s->items = nt;
     if (const char *sv = getenv("STBL_ENT_STATS"); sv && sv[0] && atoi(sv)) s->stats = true;
-    std::string cl;
-    for (int c : s->cpus) cl += (cl.empty() ? "" : ",") + std::to_string(c);
-    fprintf(stderr, "stbl: STBL_ENT: %s (format %u, converter %s): %d expert groups, an expert %.2f MB on the drive (%.4f of %llu), "
-            "%d decode threads on CPUs %s; sample check %d experts decoded identical to the checkpoint%s%s%s\n", dir.c_str(), ent::kVersion,
-            s->tag.c_str(), groups, (double)s->disk_bytes / (groups * s->experts) / 1e6, (double)s->disk_bytes / (groups * s->experts * s->stride),
-            (unsigned long long)s->stride, nt, cl.empty() ? "(not pinned)" : cl.c_str(), sample, sample ? " (" : "", picks.c_str(), sample ? ")" : "");
+    fprintf(stderr, "stbl: STBL_ENT: %s (format %u, converter %s): %d expert groups, an expert %.2f MB on the drive (%.4f of %llu); "
+            "sample check %d experts decoded identical to the checkpoint%s%s%s\n", dir.c_str(), ent::kVersion, s->tag.c_str(), groups,
+            (double)s->disk_bytes / (groups * s->experts) / 1e6, (double)s->disk_bytes / (groups * s->experts * s->stride),
+            (unsigned long long)s->stride, sample, sample ? " (" : "", picks.c_str(), sample ? ")" : "");
     return s.release();
 }
 
@@ -353,12 +341,108 @@ void ent_fds(stbl_model *m) {
     }
 }
 
+// The decode threads' CPUs and count (core/ent_rule.h), at the load after the calibration: the group, a self-test of the engine's
+// decode (stbl_ent_decode_subs) on every CPU of it at once, the count. Only sets the threads up; its time is the load's, printed.
+void ent_threads(stbl_model *m) {
+    EntStore &s = *m->ent;
+    const auto t0 = std::chrono::steady_clock::now();
+    entrule::Group g;
+    const char *cv = getenv("STBL_ENT_CPUS"), *tv = getenv("STBL_ENT_THREADS"), *pv = getenv("STBL_ENT_PRIO");
+    if (cv && cv[0]) {
+        for (const char *q = cv; *q;) {
+            g.cpus.push_back((int)strtol(q, (char **)&q, 10));
+            while (*q == ',' || *q == ' ') q++;
+        }
+        g.why = "STBL_ENT_CPUS";
+    } else {
+        std::vector<int> allowed;
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        if (!sched_getaffinity(0, sizeof cs, &cs))
+            for (int c = 0; c < CPU_SETSIZE; c++)
+                if (CPU_ISSET(c, &cs)) allowed.push_back(c);
+        if (allowed.empty())
+            for (int c = 0; c < (int)std::thread::hardware_concurrency(); c++) allowed.push_back(c);
+        g = entrule::pick_group("/sys/devices/system/cpu", allowed);
+    }
+    // the self-test's pieces: coded pieces spread over the derived files, read once (and dropped from the page cache)
+    struct TestPiece {
+        std::vector<uint8_t> b;
+        ent::PieceHdr h{};
+    };
+    std::vector<TestPiece> tp;
+    for (int i = 0; i < entrule::kTestPieces; i++) {
+        const int fi = (int)((uint64_t)i * s.paths.size() / entrule::kTestPieces);
+        const std::vector<uint32_t> &ln = s.len[fi];
+        uint64_t k = (uint64_t)i * ln.size() / entrule::kTestPieces;
+        while (k < ln.size() && (ln[k] & 0x80000000u || !ln[k])) k++;
+        if (k == ln.size()) continue;
+        TestPiece t;
+        t.b.assign(ln[k] + 4096, 0);
+        const int fd = ::open(s.paths[fi].c_str(), O_RDONLY);
+        const bool rd = fd >= 0 && pread(fd, t.b.data(), ln[k], (off_t)(k * ent::kPiece)) == (ssize_t)ln[k];
+        if (fd >= 0) posix_fadvise(fd, (off_t)(k * ent::kPiece), ln[k], POSIX_FADV_DONTNEED), close(fd);
+        if (rd && ent::header(t.b.data(), ln[k], t.h) && t.h.table < s.tables.size()) tp.push_back(std::move(t));
+    }
+    // every CPU of the group decodes them all, one pass to warm, then kTestPasses timed; a core's GB/s = bytes / thread time
+    const int nc = std::max(1, std::min((int)g.cpus.size(), 32));
+    std::vector<uint64_t> bytes(nc, 0), ns(nc, 0);
+    if (!tp.empty()) {
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> th;
+        for (int t = 0; t < nc; t++)
+            th.emplace_back([&, t] {
+                if (t < (int)g.cpus.size()) {
+                    cpu_set_t cs;
+                    CPU_ZERO(&cs);
+                    CPU_SET(g.cpus[t], &cs);
+                    pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+                }
+                std::vector<uint8_t> out(ent::kPiece + 16), tmp(ent::kSubVals + 16);
+                ready++;
+                while (!go.load()) std::this_thread::yield();
+                std::chrono::steady_clock::time_point a;
+                for (int r = 0; r <= entrule::kTestPasses; r++) {
+                    if (r == 1) a = std::chrono::steady_clock::now();
+                    for (const TestPiece &p : tp) {
+                        stbl_ent_decode_subs(p.b.data(), &p.h, &s.tables[p.h.table], 0, p.h.nsub, out.data(), tmp.data());  // stbl/ent_decode.cpp
+                        if (r) bytes[t] += p.h.n;
+                    }
+                }
+                ns[t] = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - a).count();
+            });
+        while (ready.load() < nc) std::this_thread::yield();
+        go = true;
+        for (auto &x : th) x.join();
+    }
+    uint64_t sb = 0, sn = 0;
+    for (int t = 0; t < nc; t++) sb += bytes[t], sn += ns[t];
+    s.core_gbps = sn ? (double)sb / sn : 0;
+    const double ratio = (double)s.disk_bytes / ((double)s.paths.size() * s.experts * s.stride);  // the derived files' bytes on the drive
+    s.need_gbps = m->calib.disk_gbps / ratio;
+    int nt = entrule::threads(s.need_gbps, s.core_gbps, (int)g.cpus.size());
+    if (tv && tv[0]) nt = std::max(1, std::min(atoi(tv), 32));
+    s.cpus = g.cpus;
+    s.items = nt;
+    s.prio = !(pv && pv[0] && !atoi(pv));
+    s.test_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::string cl;
+    for (int t = 0; t < nt && t < (int)s.cpus.size(); t++) cl += (cl.empty() ? "" : ",") + std::to_string(s.cpus[t]);
+    fprintf(stderr, "stbl: STBL_ENT decode: %d threads%s on CPUs %s; group %d CPUs (%s); needed %.2f GB/s decoded (drive %.3f GB/s / "
+            "%.4f on the drive), a core %.3f GB/s by the self-test (%d pieces x %d passes on %d CPUs at once), utilisation target %.2f; "
+            "%s; self-test %.1f ms at load\n", nt, tv && tv[0] ? " (STBL_ENT_THREADS)" : "", cl.empty() ? "(not pinned)" : cl.c_str(),
+            (int)g.cpus.size(), g.why.c_str(), s.need_gbps, m->calib.disk_gbps, ratio, s.core_gbps, (int)tp.size(), entrule::kTestPasses,
+            nc, entrule::kUtilTarget, s.prio ? "pieces the engine waits for decoded first" : "one queue (STBL_ENT_PRIO=0)", s.test_ms);
+}
+
 void ent_late(stbl_model *m) {
     const char *ur = getenv("STBL_URING");
     if (ur && ur[0] && !atoi(ur)) throw std::runtime_error("STBL_ENT: needs STBL_URING (the io_uring reader decodes the pieces)");
     if (m->nur_n) throw std::runtime_error("STBL_ENT: not with STBL_NURSERY");
     if (m->dslot) throw std::runtime_error("STBL_ENT: not with STBL_DIRECT_SLOT (the decoded pieces land by copy)");
     if (m->pf_piece && m->pf_piece != kPiece) throw std::runtime_error("STBL_ENT: not with STBL_PF_PIECE (the coded pieces are 2 MiB)");
+    ent_threads(m);
 }
 
 // A piece's bytes to read: its coded bytes padded to 4 KiB in a derived file, else its bytes.
@@ -391,10 +475,13 @@ bool ent_start(stbl_model *m, int i, const Uring::Buf &bf) {
     const int n = std::min<int>(s.items, b.h.nsub);
     b.left.store(n, std::memory_order_relaxed);
     if (s.stats) b.demand = bf.rq.left || bf.rq.dem, b.t_read = ent_now(), b.t_start.store(0), b.t_end.store(0);
+    b.job = bf.rq.job.get();
+    const bool dem = s.prio && (bf.rq.left || bf.rq.dem);  // the engine waits for it: a demand read, a promoted prefetch
     {
         std::lock_guard<std::mutex> lk(s.mu);
-        if (s.stats) s.qlen[std::min<size_t>(s.q.size() / std::max(n, 1), 63)]++;  // pieces waiting ahead of this one
-        for (int k = 0; k < n; k++) s.q.push_back({&b, b.h.nsub * k / n, b.h.nsub * (k + 1) / n});
+        if (s.stats) s.qlen[std::min<size_t>((s.qd.size() + (dem ? 0 : s.q.size())) / std::max(n, 1), 63)]++;  // pieces waiting ahead of this one
+        std::deque<EntWork> &q = dem ? s.qd : s.q;
+        for (int k = 0; k < n; k++) q.push_back({&b, b.h.nsub * k / n, b.h.nsub * (k + 1) / n});
     }
     s.cv.notify_all();
     s.n_dec.fetch_add(1, std::memory_order_relaxed);
@@ -460,6 +547,8 @@ void ent_close(stbl_model *m) {
     fprintf(stderr, "stbl: STBL_ENT: %llu pieces decoded (%.2f GB), %llu read as is, %llu not coded pieces; decode threads busy %.2f "
             "core-seconds\n", (unsigned long long)s.n_dec.load(), s.n_dec.load() * (double)ent::kPiece / 1e9, (unsigned long long)s.n_raw.load(),
             (unsigned long long)s.n_bad.load(), s.busy_ns.load() / 1e9);
+    if (s.prio) fprintf(stderr, "stbl: STBL_ENT: %llu work items of prefetch pieces decoded ahead of others (their layer had routed them)\n",
+                        (unsigned long long)s.n_late.load());
     for (int i = 0; i < s.nbuf; i++) cudaFreeHost(s.buf[i].dec);
     delete m->ent;
     m->ent = nullptr;
