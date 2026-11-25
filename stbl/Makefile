@@ -34,5 +34,9 @@ entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h core/ent_for
 f12conv: f12conv.cpp safetensors.cpp safetensors.h convert_common.h core/f12_format.h core/crc32c.h
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12conv.cpp safetensors.cpp -o $@
 
+# the STBL_F12_RES converter (Hy4-flash's resident linear_gate / q_b / o_proj in their wv12 form; host only)
+f12resconv: f12resconv.cpp safetensors.cpp safetensors.h convert_common.h core/wv12_format.h core/crc32c.h
+	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12resconv.cpp safetensors.cpp -o $@
+
 clean:
 	rm -f libstbl.so ent_decode.o
