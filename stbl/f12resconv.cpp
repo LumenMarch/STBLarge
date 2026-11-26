@@ -6,8 +6,10 @@
 // it), decoded and compared byte for byte with the official bytes, and only then renamed. No resume: a run takes about a
 // minute; a res.bin.part left by a run that died stops the next (left for a person to look at).
 //   build: make f12resconv (stbl/Makefile)
-//   f12resconv [--min-free-gb G] [--tag TEXT] [--model-type T] [--skip-shape ROWSxK ...] CKPT OUT PATTERN...
+//   f12resconv [--min-free-gb G] [--tag TEXT] [--model-type T] [--skip-shape ROWSxK ...] [--not-bf16 stop|pass] CKPT OUT PATTERN...
 // PATTERN: a 2-D BF16 tensor name with {L} for the layer number; every L from 0 up whose tensor exists.
+// --not-bf16 (default stop): a matching tensor that is not 2-D BF16 stops the run; pass: it is passed over and counted (GLM-5.3:
+// its MLA layers' FP8 o_proj share the name of the KDA layers' BF16 one), the scope line saying so. The load never sees those.
 // --skip-shape (repeatable): matrices of that shape stay BF16 (a shape on which the wv12 kernel is not faster enough; the
 // measurement decides it, not this program). The manifest names each of them on a skip line (tensor, shard, offset, shape) and
 // the options on its scope line, so the load takes exactly these as BF16 and refuses a matrix that is on neither kind of line.
@@ -53,6 +55,8 @@ int main(int argc, char **argv) {
     double min_free_gb = 100;
     std::string tag = "unknown", model_type = "unknown", scope;
     std::set<std::pair<int, int>> skip_shape;
+    bool pass_other = false;
+    int passed = 0;
     int a = 1;
     for (; a < argc && !strncmp(argv[a], "--", 2); a += 2) {
         if (a + 1 >= argc) die(2, "usage");
@@ -65,9 +69,11 @@ int main(int argc, char **argv) {
             if (sscanf(v.c_str(), "%dx%d", &r, &c) != 2 || r <= 0 || c <= 0) die(2, "--skip-shape takes ROWSxK: " + v);
             skip_shape.insert({r, c}), scope += " skip-shape " + std::to_string(r) + "x" + std::to_string(c);
         }
+        else if (k == "--not-bf16" && (v == "stop" || v == "pass")) pass_other = v == "pass";
         else die(2, "unknown option " + k);
     }
-    if (argc - a < 3) die(2, "usage: f12resconv [--min-free-gb G] [--tag TEXT] [--model-type T] [--skip-shape ROWSxK ...] CKPT OUT PATTERN...");
+    if (pass_other) scope += " not-bf16 pass";
+    if (argc - a < 3) die(2, "usage: f12resconv [--min-free-gb G] [--tag TEXT] [--model-type T] [--skip-shape ROWSxK ...] [--not-bf16 stop|pass] CKPT OUT PATTERN...");
     const std::string ckpt = argv[a], out = argv[a + 1];
     std::vector<std::string> pats(argv + a + 2, argv + argc);
     const auto t_start = std::chrono::steady_clock::now();
@@ -88,7 +94,11 @@ int main(int argc, char **argv) {
             name.replace(name.find("{L}"), 3, std::to_string(L));
             const StTensor *t = f.tensor(name);
             if (!t) continue;
-            if (t->type != DT_BF16 || t->dims.size() != 2) die(2, name + ": not a 2-D BF16 tensor (wv12 encodes BF16 only)");
+            if (t->type != DT_BF16 || t->dims.size() != 2) {
+                if (!pass_other) die(2, name + ": not a 2-D BF16 tensor (wv12 encodes BF16 only)");
+                passed++;
+                continue;
+            }
             Mat m;
             m.tensor = name, m.shard = t->shard, m.off = t->offset, m.rows = (int)t->dims[1], m.k = (int)t->dims[0], m.raw = t->nbytes;
             if (skip_shape.count({m.rows, m.k})) {
@@ -172,8 +182,9 @@ int main(int argc, char **argv) {
              (unsigned long long)esc_total, (double)at / raw_total);
     man += tot;
     write_final(out, "res.manifest", man);
-    printf("f12resconv: %zu matrices (%zu of skipped shapes left BF16), %.2f GB -> %.2f GB (%.4f), %llu escapes; done in %.0f s: %s/res.manifest\n",
-           mats.size(), skips.size(), raw_total / 1e9,
+    const std::string passed_note = pass_other ? ", " + std::to_string(passed) + " not BF16 passed over" : "";  // pass only: else the line as before
+    printf("f12resconv: %zu matrices (%zu of skipped shapes left BF16%s), %.2f GB -> %.2f GB (%.4f), %llu escapes; done in %.0f s: %s/res.manifest\n",
+           mats.size(), skips.size(), passed_note.c_str(), raw_total / 1e9,
            at / 1e9, (double)at / raw_total, (unsigned long long)esc_total, secs(), out.c_str());
     return 0;
 }
