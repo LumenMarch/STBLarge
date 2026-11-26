@@ -157,6 +157,65 @@ void glm_moe_weights(stbl_model *m, Layer &l, GlmLayer &y, const std::string &b)
     glm_expert_srcs(m, l, b + "mlp.experts.", c.experts, c.inter, c.dim);
 }
 
+// ---------------------------------------------------------------- STBL_F12_RES
+// STBL_F12_RES (default off): the KDA layers' q_proj, k_proj, v_proj and o_proj (the matrices the converter's patterns named)
+// resident in their wv12 form (core/wv12_format.h; stbl/f12resconv.cpp wrote res.bin and, last, res.manifest), computed by
+// stbl_gemv_wv_f12 bit for bit as the BF16 matrices (glm_res_gemv in GlmResRecipe's copies, res_copy.cu; the prefill's sub-chunks
+// through stbl_glm_wv12_decode, res_copy_pf.cu). 1: the directory beside the checkpoint (its path + ".f12res"); else that
+// directory. The checks are Hy4-flash's (res_io.cpp): the manifest names this checkpoint (core/derived_store.cu's
+// derived_identity), each matrix the very tensor, shard, offset and shape the load reads, every block's row records and CRC32C as
+// it is read, every manifest matrix used, STBL_F12_RES_SAMPLE matrices (default 4) decoded at load and compared with the
+// checkpoint's bytes; anything else stops the load (no quiet fall back to the BF16 matrices). A packed GLinear: fp8 false, w its
+// dense part, ws its row records (the escapes after them); a BF16 one's ws is null.
+std::vector<std::string> derived_identity(const stbl_model *m, const std::string &ckpt, const std::string &dir, const char *sw,
+                                          const char *file, const char *magic, unsigned version, std::string *tag);  // core/derived_store.cu
+
+// derived_identity for res_io.cpp (it is inside this compile unit's anonymous namespace): the manifest's own lines, returned
+// straight into res_io.cpp's object.
+std::vector<std::string> glm_res_identity(const stbl_model *m, const std::string &ckpt, const std::string &dir, std::string *tag) {
+    return derived_identity(m, ckpt, dir, "STBL_F12_RES", "res.manifest", "stbl-f12res", wv12::kVersion, tag);
+}
+
+// The STBL_F12_RES directory checked against the checkpoint (its reading and checks in res_io.cpp); nullptr when the switch is off.
+// The switch's code here builds no std::string and calls no std template of its own (its strings are res_io.cpp's; GLM_RES_CK
+// for CK), so the rest of model.cu compiles as without it.
+GlmResIo *glm_res_open(stbl_model *m) {
+    const char *v = getenv("STBL_F12_RES");
+    if (!v || !v[0] || !strcmp(v, "0")) return nullptr;
+    char err[1024];
+    GlmResIo *r = glm_res_io_open(v, &m->f, m, glm_res_identity, err, sizeof err);
+    if (!r) glm_res_io_error(err);
+    return r;
+}
+
+// name's BF16 matrix (rows x k): its wv12 form when STBL_F12_RES is on (r), else glm_linear's.
+GLinear glm_res_linear(GlmResIo *r, const StDir &f, const std::string &name, int rows, int k) {
+    if (!r) return glm_linear(f, name, rows, k, false);
+    char err[1024];
+    GlmResMat x;
+    const int got = glm_res_io_find(r, &f, name.c_str(), rows, k, &x, err, sizeof err);
+    if (got < 0) glm_res_io_error(err);
+    if (!got) return glm_linear(f, name, rows, k, false);  // left BF16 by the converter's scope (a skip line names this very tensor)
+    const void *blk = glm_res_io_read(r, &x, err, sizeof err);
+    if (!blk) glm_res_io_error(err);
+    void *d;
+    g_uploaded += x.bytes;
+    GLM_RES_CK(cudaMalloc(&d, x.bytes));
+    g_up_list.emplace_back(d, x.bytes);
+    GLM_RES_CK(cudaMemcpy(d, blk, x.bytes, cudaMemcpyHostToDevice));
+    GLinear l;
+    l.rows = rows, l.k = k, l.w = d, l.ws = (float *)((uint8_t *)d + wv12::dense_bytes(rows, k));
+    return l;
+}
+
+// After the layers: every manifest matrix taken, STBL_F12_RES_SAMPLE of them read again, decoded and compared with the
+// checkpoint's bytes; the log line.
+void glm_res_close(stbl_model *m, GlmResIo *r) {
+    if (!r) return;
+    char err[1024];
+    if (!glm_res_io_close(r, &m->f, err, sizeof err)) glm_res_io_error(err);
+}
+
 // The embedding, output head and norm, then every layer's weights and state.
 void glm_weights(stbl_model *m) {
     const StDir &f = m->f;
@@ -165,6 +224,7 @@ void glm_weights(stbl_model *m) {
     const GlmCfg &h = s.c;
     const std::string P = kGlmPre;
     const int HD = h.kda_heads * h.kda_hd;
+    const std::unique_ptr<GlmResIo, void (*)(GlmResIo *)> res(glm_res_open(m), glm_res_io_free);  // STBL_F12_RES (nullptr: off)
     embed_open(m, need(f, P + "embed_tokens.weight"));
     const StTensor &head = need(f, "lm_head.weight");
     if (head.type != DT_BF16 || head.dims[0] != (uint64_t)c.dim || head.dims[1] != (uint64_t)c.vocab) throw std::runtime_error("unexpected lm_head");
@@ -191,15 +251,15 @@ void glm_weights(stbl_model *m) {
         const std::string a = b + "self_attn.";
         if (y.kda) {
             y.kidx = s.nkda++;
-            y.q = glm_linear(f, a + "q_proj", HD, c.dim, false);
-            y.k = glm_linear(f, a + "k_proj", HD, c.dim, false);
-            y.v = glm_linear(f, a + "v_proj", HD, c.dim, false);
+            y.q = glm_res_linear(res.get(), f, a + "q_proj", HD, c.dim);
+            y.k = glm_res_linear(res.get(), f, a + "k_proj", HD, c.dim);
+            y.v = glm_res_linear(res.get(), f, a + "v_proj", HD, c.dim);
             y.fa = glm_linear(f, a + "f_a_proj", h.kda_hd, c.dim, false);
             y.fb = glm_linear(f, a + "f_b_proj", HD, h.kda_hd, false);
             y.ga = glm_linear(f, a + "g_a_proj", h.kda_hd, c.dim, false);
             y.gb = glm_linear(f, a + "g_b_proj", HD, h.kda_hd, false);
             y.b = glm_linear(f, a + "b_proj", h.kda_heads, c.dim, false);
-            y.o = glm_linear(f, a + "o_proj", c.dim, HD, false);
+            y.o = glm_res_linear(res.get(), f, a + "o_proj", c.dim, HD);
             std::vector<float> cw;  // q, k, v convolutions: the reference's conv1d over cat(q, k, v) channels
             for (const char *x : {"q_conv1d", "k_conv1d", "v_conv1d"}) {
                 const std::vector<float> v = host_f32(f, a + x + ".weight");
@@ -225,6 +285,7 @@ void glm_weights(stbl_model *m) {
             glm_moe_weights(m, l, y, b);
         }
     }
+    glm_res_close(m, res.get());
 }
 
 void GlmRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {

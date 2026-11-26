@@ -258,4 +258,9 @@ void GlmRecipe::state_fold(stbl_model *m) {
                              h.kda_heads, h.kda_hd, m->st);
 }
 
-std::unique_ptr<Recipe> glm5_next_recipe() { return std::make_unique<GlmRecipe>(); }
+bool glm_res_on();                         // models/glm5_next/res_copy.cu: STBL_F12_RES is on
+std::unique_ptr<Recipe> glm_res_recipe();  // models/glm5_next/res_copy.cu: GlmResRecipe
+std::unique_ptr<Recipe> glm5_next_recipe() {
+    if (glm_res_on()) return glm_res_recipe();
+    return std::make_unique<GlmRecipe>();
+}

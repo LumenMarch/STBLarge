@@ -21,9 +21,15 @@ fail=0
 "$cxx" -O1 -std=c++17 -w -I"$rec" -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$root/stbl" -c -x c++ "$here/smoke.cpp" -o "$out/smoke.o" ||
     { echo "smoke: build failed"; exit 2; }
 "$cxx" -O1 -std=c++17 -w -I"$root/stbl" -c "$root/stbl/safetensors.cpp" -o "$out/safetensors.o" || exit 2
+host=()  # the recipes' host-only compile units (stbl/Makefile's RECIPE_HOST)
+for u in "$root"/stbl/models/*/*.cpp; do
+    [ -f "$u" ] || continue
+    "$cxx" -O1 -std=c++17 -w -I"$hc/inc" "${mac[@]}" -include "$hc/prelude.h" -I"$root/stbl" -c "$u" -o "$out/host_$(basename "$u" .cpp).o" || exit 2
+    host+=("$out/host_$(basename "$u" .cpp).o")
+done
 { echo '#include <stdlib.h>'; nm -u "$out/smoke.o" | awk '{print $NF}' | sed 's/^_stbl_/stbl_/' | grep '^stbl_' | sort -u |
     sed 's/.*/extern "C" long & () { return 0; }/'; } > "$out/stubs.cpp"
-"$cxx" -c "$out/stubs.cpp" -o "$out/stubs.o" && "$cxx" "$out/smoke.o" "$out/safetensors.o" "$out/stubs.o" -ldl -lpthread -o "$out/smoke" ||
+"$cxx" -c "$out/stubs.cpp" -o "$out/stubs.o" && "$cxx" "$out/smoke.o" "$out/safetensors.o" ${host[@]+"${host[@]}"} "$out/stubs.o" -ldl -lpthread -o "$out/smoke" ||
     { echo "smoke: link failed"; exit 2; }
 "$out/smoke" "$out/fake-ckpt" > "$out/smoke.txt" 2> "$out/smoke.err" || fail=1
 cat "$out/smoke.txt"

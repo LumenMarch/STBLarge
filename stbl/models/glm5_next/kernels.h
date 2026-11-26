@@ -74,6 +74,11 @@ void stbl_glm_scatter_bf16(uint16_t *eo, const float *src, const int *yi, int q,
 // out = bf16(a + b), n values (the residual adds of the draft head's layer).
 void stbl_glm_add_bf16(float *out, const float *a, const float *b, int n, cudaStream_t st);
 
+// ---- STBL_F12_RES (kernels_res.cu): a rows x k wv12 block (core/wv12_format.h: dense, the row records rec, the escapes esc) back
+// into its BF16 matrix out [rows][k], as wv12::decode_block gives it (the prefill's sub-chunks past kMaxPos positions). 0 = shape
+// not covered (rows % 4, k % 512).
+int stbl_glm_wv12_decode(uint16_t *out, const void *dense, const void *rec, const uint16_t *esc, int rows, int k, cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif
