@@ -118,6 +118,16 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
   - 测量时可用 `STBL_ENT_THREADS` / `STBL_ENT_CPUS` 覆盖；`STBL_ENT_STATS=1` 在结束时打印每片的各段时间。
 - **局限：** 只在 GLM-5.3-Flash 的 FP8 专家上验证过；最低一类核跟不上盘速时，线程数封顶在这一类的核数（不借用更快的核）。
 
+#### GLM-5.3-Flash：常驻注意力矩阵打包（`STBL_F12_RES`）
+
+- **生成副本**（每个检查点一次，只用 CPU，不到 1 分钟）：`make -C stbl f12resconv`，然后 `stbl/f12resconv --model-type glm5_next --not-bf16 pass <检查点> <检查点>.f12res 'model.language_model.layers.{L}.self_attn.q_proj.weight' 'model.language_model.layers.{L}.self_attn.k_proj.weight' 'model.language_model.layers.{L}.self_attn.v_proj.weight' 'model.language_model.layers.{L}.self_attn.o_proj.weight'`。
+  - `--not-bf16 pass`：匹配到但不是 2 维 BF16 的张量跳过并计数——MLA 层与草稿头的 `o_proj` 是 FP8，和 KDA 层 BF16 的同名（跳过 12 个）。不加时遇到第一个就停，同原行为。
+  - 写 136 个矩阵：9.13 GB → 6.89 GB（0.755）。核对与清单同 Hy4-flash。
+- **显式开启：** `STBL_F12_RES=1`（或 `STBL_F12_RES=<目录>`），与 Hy4-flash 同一个开关、同一套目录规则；默认永远不开；开不开 `STBL_ENT` 都可以。
+- **做了什么：** KDA 注意力的 q / k / v / o 投影以 12 位宽行形式常驻，走与 Hy4-flash 相同的 GEMV 核，结果与 BF16 矩阵逐位相同。分层预填每遍把每层的四个矩阵解回 BF16 一次，放在预填期间从专家缓存借的 268 MB 里，再走与官方矩阵相同的预填 GEMM。
+- **实测（开发期，三样本，512 token，对比同样开 `STBL_ENT=1 STBL_EVICT_TAIL=3072 STBL_EVICT_LONG=1024,3072,256` 而不开打包）：** 解码 tok/s en-story +5.26%、zh-essay +5.06%、c-hashtable +4.39%；专家缓存槽多约 100 个（常驻 9.13 → 6.89 GB），打包后的注意力核每 token 读得更少。
+- **GLM-5.3-Flash 推荐配置：** `STBL_ENT=1 STBL_F12_RES=1 STBL_EVICT_TAIL=3072 STBL_EVICT_LONG=1024,3072,256`。两种存储都是显式开关。淘汰尾长 3072 是本机槽数下的实测值（约 0.73 × 槽数；按权重派生的默认是 768）；按槽数比例定尾长的通用写法另行开发。
+
 ## 服务
 
 ```bash

@@ -118,6 +118,16 @@ Two models can read their routed experts from a smaller copy on the drive that d
   - `STBL_ENT_THREADS` / `STBL_ENT_CPUS` override for measurements; `STBL_ENT_STATS=1` prints per-piece timings at the close.
 - **Limits:** verified on GLM-5.3-Flash's FP8 experts only. If the slowest kind of core cannot keep up with the drive, the thread count stops at that kind's CPUs (faster cores are not borrowed).
 
+#### GLM-5.3-Flash: packed resident attention matrices (`STBL_F12_RES`)
+
+- **Make the copy** (once per checkpoint, CPU only, under a minute): `make -C stbl f12resconv`, then `stbl/f12resconv --model-type glm5_next --not-bf16 pass <checkpoint> <checkpoint>.f12res 'model.language_model.layers.{L}.self_attn.q_proj.weight' 'model.language_model.layers.{L}.self_attn.k_proj.weight' 'model.language_model.layers.{L}.self_attn.v_proj.weight' 'model.language_model.layers.{L}.self_attn.o_proj.weight'`.
+  - `--not-bf16 pass` passes over the matching tensors that are not 2-D BF16 and counts them: the MLA layers' and the draft head's `o_proj` are FP8 and share the name of the KDA layers' BF16 one (12 passed over). Without it the converter stops at the first one, as before.
+  - Writes 136 matrices: 9.13 GB -> 6.89 GB (0.755). Same checks and manifest as for Hy4-flash.
+- **Turn it on explicitly:** `STBL_F12_RES=1` (or `STBL_F12_RES=<dir>`), the same switch and directory rule as Hy4-flash. It is never on by default; it goes with `STBL_ENT` or without it.
+- **What it does:** the KDA attention's q / k / v / o projections stay resident in the 12-bit wide-row form and go through the same GEMV kernel as Hy4-flash's, bit for bit what the BF16 matrices give. The layer-wise prefill decodes each layer's four matrices back to BF16 once a pass, into 268 MB borrowed from the expert cache for the prefill, and runs the same prefill GEMM as on the checkpoint's matrices.
+- **Measured (development, three samples, 512 tokens, against the same `STBL_ENT=1 STBL_EVICT_TAIL=3072 STBL_EVICT_LONG=1024,3072,256` without it):** decode tok/s +5.26% (en-story), +5.06% (zh-essay), +4.39% (c-hashtable); about 100 more expert cache slots (resident 9.13 -> 6.89 GB), and the packed attention kernels read less per token.
+- **Recommended GLM-5.3-Flash configuration:** `STBL_ENT=1 STBL_F12_RES=1 STBL_EVICT_TAIL=3072 STBL_EVICT_LONG=1024,3072,256`. The two stores are explicit switches. The eviction tail 3072 is the value measured with this machine's cache slots (about 0.73 x the slots; the default derived from the weights is 768); a general rule that sets the tail as a fraction of the slots is being developed separately.
+
 ## Server
 
 ```bash
