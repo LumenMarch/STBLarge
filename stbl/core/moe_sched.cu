@@ -493,6 +493,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 it = m->pf_jobs.erase(it);
             } else if (m->pf_demote && !jb.nur && jb.layer == il && !routed(jb.e) && (state == 1 || state == 2)) {
                 m->ec.lru.splice(m->ec.lru.end(), m->ec.lru, m->ec.where.find(it->first)->second.second);
+                if (m->evs) evs_back(m, it->first, m->ec.where.find(it->first)->second.first);
                 m->pf_demoted++;
                 ++it;
             } else if (jb.layer < il && jb.state.load() == 2) {
@@ -509,6 +510,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
         auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
         if (it != m->ec.where.end()) {
             m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+            if (m->evs) evs_front(m, it->first, it->second.first);
             m->ds_use[it->second.first] = m->ds_tick;
         } else if (auto nt = m->nur_where.find((uint64_t)il << 32 | (uint32_t)e); nt != m->nur_where.end()) m->nur[nt->second].tick = m->nur_tick;
     }
@@ -763,6 +765,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
                 expert_pieces(m, layer, jb->e, m->ec.mem + (uint64_t)slot * m->ec.slot_bytes, jb->ps, m->pf_piece ? m->pf_piece : kPiece);
                 m->ec.lru.push_front(key);
                 m->ec.where[key] = {slot, m->ec.lru.begin()};
+                if (m->evs) evs_front(m, key, slot);
             }
             m->pa_by = -1;
             m->pf_jobs[key] = jb;
@@ -962,6 +965,7 @@ bool bg_read(stbl_model *m, int g, int e) {
     expert_pieces(m, g, e, m->ec.mem + (uint64_t)jb->slot * m->ec.slot_bytes, jb->ps);
     m->ec.lru.push_front(key);
     m->ec.where[key] = {jb->slot, m->ec.lru.begin()};
+    if (m->evs) evs_front(m, key, jb->slot);
     m->pf_jobs[key] = jb;
     if (m->ur) jb->seq = ++m->ur->qseq;
     for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_bg.emplace_back(jb, pc);

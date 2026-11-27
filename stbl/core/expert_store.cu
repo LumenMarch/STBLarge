@@ -11,37 +11,9 @@ int take_slot(stbl_model *m) {
         return s;
     }
     if (m->next_slot < ec.slots) return m->next_slot++;
-    auto best = ec.lru.end();  // STBL_EVICT_TAIL: the lowest decayed use count of the tail (never used: at once)
-    double best_f = 0;
-    int seen = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-    for (auto it = ec.lru.end(); it != ec.lru.begin();) {
-        --it;
-        if (!m->wave_pin.empty() && std::find(m->wave_pin.begin(), m->wave_pin.end(), *it) != m->wave_pin.end()) continue;
-        if (m->ds_use[ec.where.find(*it)->second.first] == m->ds_tick) {  // read by the current call's kernels
-            m->ds_skip++;
-            continue;
-        }
-        if (m->ev_long_on) {  // STBL_EVICT_LONG: the job lookup only for a slot whose count would win
-            const double f = m->ev_freq[(size_t)(*it >> 32) * m->c.experts + (uint32_t)*it];
-            if (best != ec.lru.end() && f >= best_f) {
-                if (++seen >= m->ev_tail) break;
-                continue;
-            }
-            auto job = m->pf_jobs.find(*it);
-            if (job != m->pf_jobs.end() && job->second->state.load() < 2) continue;
-            best = it, best_f = f;
-            if (++seen >= m->ev_tail || f == 0.0) break;
-            continue;
-        }
-        auto job = m->pf_jobs.find(*it);
-        if (job != m->pf_jobs.end() && job->second->state.load() < 2) continue;
-        const double f = m->ev_tail > 0 ? m->ev_freq[(size_t)(*it >> 32) * m->c.experts + (uint32_t)*it] : 0.0;
-        if (best == ec.lru.end() || f < best_f) best = it, best_f = f;
-        if (++seen >= m->ev_tail || f == 0.0) break;
-    }
-    m->ev_scan_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    m->ev_scans++, m->ev_seen += seen;
+    // STBL_EVICT_TAIL: the lowest decayed use count of the tail (never used: at once), read over a contiguous copy of the list
+    // (core/evict_scan.cu)
+    auto best = evs_scan(m);
     if (best == ec.lru.end())
         throw std::runtime_error("every expert cache slot is being read into: none of the " + std::to_string(ec.slots) + " slots can be "
                                  "evicted (the current call's experts, STBL_WAVE's pinned next-layer experts, prefetches still "
@@ -139,6 +111,7 @@ void job_unmap(stbl_model *m, uint64_t key, const PfJob &jb, bool now) {
     if (now) m->free_slots.push_back(w->second.first);
     m->ec.lru.erase(w->second.second);
     m->ec.where.erase(w);
+    if (m->evs) evs_drop(m, key);
 }
 
 // STBL_PF_ADAPT: a bucket's decayed counts take one more observation (issued, useful pieces, white pieces, white in flight,
@@ -227,6 +200,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
             *ptr = ns->base;
         } else {
             ec.lru.splice(ec.lru.begin(), ec.lru, it->second.second);
+            if (m->evs) evs_front(m, key, it->second.first);
             m->ds_use[it->second.first] = m->ds_tick;  // read by the current call (its callers mark it too)
             *ptr = ec.mem + (uint64_t)it->second.first * ec.slot_bytes;
         }
@@ -303,6 +277,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
     expert_pieces(m, layer, e, dst, ps);
     ec.lru.push_front(key);
     ec.where[key] = {(int)((dst - ec.mem) / ec.slot_bytes), ec.lru.begin()};
+    if (m->evs) evs_front(m, key, (int)((dst - ec.mem) / ec.slot_bytes));
     m->ds_use[(dst - ec.mem) / ec.slot_bytes] = m->ds_tick;
     *ptr = dst;
     return 1;

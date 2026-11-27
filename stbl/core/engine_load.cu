@@ -346,6 +346,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (m->ev_soft > 0) fprintf(stderr, "stbl: heat soft counts %g^(rank - %d) to rank %d\n", m->ev_soft, c.topk, m->ev_soft_k);
     }
     m->ev_freq.assign(m->xg.size() * c.experts, 0.0);  // every expert group's (the draft head's too), c.experts apart
+    evs_open(m);  // the eviction scan's copy of the LRU order (core/evict_scan.cu)
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_COSTLOG");
     // STBL_HEAD_DUMP=<dir>: the draft's FP8 head copy (head8.bin, head8_s.bin) and, per draft round with a rule

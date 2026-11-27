@@ -117,6 +117,7 @@ void pf_borrow(stbl_model *m, PfState &p, int N) {
             trace_ev(m, 'V', (int)(key_of[s] >> 32), (int)(uint32_t)key_of[s]);
             ec.lru.erase(w->second.second);
             ec.where.erase(w);
+            if (m->evs) evs_drop(m, key_of[s]);
         }
     p.slot0 = a, p.nslots = k;
     pf_alloc(m, p, N, ec.mem + (uint64_t)a * ec.slot_bytes);

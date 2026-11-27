@@ -100,6 +100,7 @@ void ds_moe(stbl_model *m, int L, int n, const float *x, float *out) {
         for (int e : us) {  // touched first so that a miss cannot evict one of them; use counts as moe() keeps them
             auto it = m->ec.where.find((uint64_t)il << 32 | (uint32_t)e);
             if (it != m->ec.where.end()) m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+            if (m->evs && it != m->ec.where.end()) evs_front(m, it->first, it->second.first);
             if (it != m->ec.where.end()) m->ds_use[it->second.first] = m->ds_tick;
             if (m->ev_tail > 0) m->ev_freq[(size_t)il * c.experts + e] += exp((ev_clock(m) - m->ev_pos0) / m->ev_half);
         }

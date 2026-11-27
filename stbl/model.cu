@@ -201,6 +201,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -257,6 +258,7 @@ namespace {
 #include "core/calib.h"
 #include "core/drafter.h"
 #include "core/recipe.h"
+#include "core/evict_scan.h"
 #define STBL_MODEL_PART STBL_PART_TYPES
 #include "build/models.gen.cuh"
 
@@ -309,6 +311,7 @@ namespace {
 #include "core/memguard.cu"
 #include "core/bw_probe.cu"
 #include "core/engine_load.cu"
+#include "core/evict_scan.cu"  // the eviction scan's contiguous copy of the LRU order: last in the unit
 
 }  // namespace
 

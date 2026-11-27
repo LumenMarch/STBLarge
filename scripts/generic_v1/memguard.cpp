@@ -289,7 +289,8 @@ static void test_pick() {
 // key 0), the rest free; the guard in mode 1 over it (no sampler thread).
 static stbl_model *make(int slots, int held) {
     stbl_model *m = new stbl_model();
-    m->c.experts = 1 << 20;
+    m->c.experts = 1 << 21;  // every key below is expert (key) of group 0, as the eviction scan's copy indexes them
+    m->xg.resize(1);
     m->ec.slots = slots, m->ec.slot_bytes = 18800640;
     m->ds_use.assign(slots, 0);  // as load sizes it (take_slot reads it on both read paths)
     m->ec.mem = (uint8_t *)(uintptr_t)(1ull << 40);
@@ -299,6 +300,7 @@ static stbl_model *make(int slots, int held) {
         m->ec.where[key] = {s, std::prev(m->ec.lru.end())};
     }
     m->next_slot = held;  // never used: the rest
+    evs_open(m);          // as the load: the eviction scan's copy (built from the list at the first scan)
     m->mg = new MemGuard();
     MemGuard &mg = *m->mg;
     mg.cfg.mode = 1;
@@ -366,7 +368,8 @@ static void test_bookkeeping() {
         const int s = take_slot(m);
         ok &= mg_usable(mg.g, mg.mapped, s);
         m->ec.lru.push_front(next_key);
-        m->ec.where[next_key++] = {s, m->ec.lru.begin()};
+        m->ec.where[next_key] = {s, m->ec.lru.begin()};
+        evs_front(m, next_key++, s);  // as the engine's call sites: every change of the list is followed by its hook
     }
     CHECK(ok && consistent(m, "after takes"), "3000 take_slot calls after the shrinks: only mapped slots");
     // a slot pinned by STBL_WAVE (busy): its band stays
@@ -385,7 +388,8 @@ static void test_bookkeeping() {
         const int s = take_slot(m);
         ok &= mg_usable(mg.g, mg.mapped, s);
         m->ec.lru.push_front(next_key);
-        m->ec.where[next_key++] = {s, m->ec.lru.begin()};
+        m->ec.where[next_key] = {s, m->ec.lru.begin()};
+        evs_front(m, next_key++, s);  // as the engine's call sites: every change of the list is followed by its hook
     }
     CHECK(ok && consistent(m, "after takes 2"), "2000 more take_slot calls: consistent");
     // the eviction's own order with STBL_EVICT_TAIL: decayed use counts decide the warmth, not recency

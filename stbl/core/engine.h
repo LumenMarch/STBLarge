@@ -339,6 +339,28 @@ struct stbl_model {
     // The derived expert stores (core/derived_decl.h; at most one a load): new members go after these, in the order they are merged
     EntStore *ent = nullptr;  // STBL_ENT (core/ent_store.cu): the experts read entropy-coded and decoded as they land
     F12Store *f12 = nullptr;  // STBL_F12 (core/f12_store.cu): the experts' f12 form, when the load took it
+    // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu; take_slot's choices unchanged): made at
+    // the load; every change of ec.lru is followed by evs_front / evs_back / evs_drop
+    struct EvScan *evs = nullptr;
+};
+
+// The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.
+struct EvEnt {
+    uint64_t key;
+    int32_t slot;
+    uint32_t mt;  // == EvScan::tick: in wave_pin or pf_jobs at this scan's start
+};
+
+struct EvScan {
+    EvEnt *ent = nullptr, *tmp = nullptr;
+    int cap = 0, lo = 0, hi = 0, live = 0;
+    int32_t *pos = nullptr;  // [group * experts + e]: its place in ent, -1 none
+    size_t npos = 0;
+    uint64_t E = 0;
+    uint32_t tick = 0;
+    bool built = false, check = false;
+    uint64_t scans = 0, builds = 0, compactions = 0, hooks = 0, tombs = 0;
+    uint64_t chk = 0, chk_bad = 0, chk_rejudge = 0, chk_full = 0;
 };
 
 // The eviction decay clock (see ev_off).

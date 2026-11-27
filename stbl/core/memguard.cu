@@ -204,6 +204,7 @@ void mg_shrink(stbl_model *m, uint64_t bytes, int why) {
                 trace_ev(m, 'R', (int)(key_of[s] >> 32), (int)(uint32_t)key_of[s]);
                 ec.lru.erase(w->second.second);
                 ec.where.erase(w);
+                if (m->evs) evs_drop(m, key_of[s]);
                 ev++;
             }
         }

@@ -155,6 +155,7 @@ int cache_warm(stbl_model *m, const uint64_t *keys, int n) {
     for (auto &[key, s] : got) {
         ec.lru.push_back(key);
         ec.where[key] = {s, std::prev(ec.lru.end())};
+        if (m->evs) evs_back(m, key, s);
     }
     return (int)got.size();
 }

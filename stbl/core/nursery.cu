@@ -94,6 +94,7 @@ void nur_commit(stbl_model *m, int s) {
     NurSlot &x = m->nur[s];
     m->ec.lru.push_front(x.key);
     m->ec.where[x.key] = {x.cslot, m->ec.lru.begin()};
+    if (m->evs) evs_front(m, x.key, x.cslot);
     m->nur_stat[3]++;
     trace_ev(m, 'c', (int)(x.key >> 32), (int)(uint32_t)x.key);
     (x.tick == m->nur_tick ? m->nur_hold : m->nur_free).push_back(s);

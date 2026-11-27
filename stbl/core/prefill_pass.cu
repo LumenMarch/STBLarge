@@ -110,6 +110,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             const int s = w->second.first;
             m->ec.lru.erase(w->second.second);
             m->ec.where.erase(w);
+            if (m->evs) evs_drop(m, key);
             return s;
         }
         return -1;
@@ -123,6 +124,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (s < 0) s = take_slot(m);
         m->ec.lru.push_front(key);
         m->ec.where[key] = {it->second.first, m->ec.lru.begin()};
+        if (m->evs) evs_front(m, key, it->second.first);
         if (m->ev_tail > 0)
             m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] += p.retain ? use : exp((ev_clock(m) + n - m->ev_pos0) / m->ev_half);
         pooled.erase(it);
@@ -294,6 +296,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 for (int x : need)
                     if (auto w = m->ec.where.find((uint64_t)il << 32 | (uint32_t)x); w != m->ec.where.end())
                         m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, w->second.second), m->ds_use[w->second.first] = m->ds_tick;
+                if (m->evs)
+                    for (int x : need)
+                        if (auto w = m->ec.where.find((uint64_t)il << 32 | (uint32_t)x); w != m->ec.where.end()) evs_front(m, w->first, w->second.first);
                 for (uint64_t key : convert) {
                     adopt(key, keep_prev[(uint32_t)key], use_prev[(uint32_t)key]);
                     if (auto it = pooled.find(key); it != pooled.end()) {  // no room in the cache: back to the pool (its kernels ran)
@@ -345,6 +350,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 auto it = m->ec.where.find(key);
                 if (it != m->ec.where.end()) {
                     m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, it->second.second);
+                    if (m->evs) evs_front(m, key, it->second.first);
                     m->ds_use[it->second.first] = m->ds_tick;  // read by this layer's kernels: take_slot skips it (pool, adopt)
                     wslot[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
                     m->ec.hits++;
@@ -467,6 +473,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (kv.second.second->done.load() == 1) {
             m->ec.lru.push_back(kv.first);
             m->ec.where[kv.first] = {kv.second.first, std::prev(m->ec.lru.end())};
+            if (m->evs) evs_back(m, kv.first, kv.second.first);
             if (p.retain && m->ev_tail > 0 && (int)(kv.first >> 32) == c.layers - 1)  // the last layer's: its use counts
                 m->ev_freq[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first] += use_cur[(uint32_t)kv.first];
         } else {
@@ -476,13 +483,16 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     for (auto it = stale.rbegin(); it != stale.rend(); ++it) {  // the pool's leftovers: the oldest at the very end
         m->ec.lru.push_back(it->key);
         m->ec.where[it->key] = {it->slot, std::prev(m->ec.lru.end())};
+        if (m->evs) evs_back(m, it->key, it->slot);
         if (m->ev_tail > 0) m->ev_freq[(size_t)(it->key >> 32) * E + (uint32_t)it->key] += it->use;
     }
     if (p.retain) {  // the pass's cached experts in the LRU order of their last use (the newest at the front), as the decode path
         std::stable_sort(last_use.begin(), last_use.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         for (auto &[pos, key] : last_use)
-            if (auto w = m->ec.where.find(key); w != m->ec.where.end())
+            if (auto w = m->ec.where.find(key); w != m->ec.where.end()) {
                 m->ec.lru.splice(m->ec.lru.begin(), m->ec.lru, w->second.second);
+                if (m->evs) evs_front(m, key, w->second.first);
+            }
     }
     for (int s : pool_free) m->free_slots.push_back(s);
     if (p.timing) {

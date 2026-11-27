@@ -328,6 +328,7 @@ void stbl_close(stbl_model *m) {
         fprintf(stderr, "stbl: evict scans %llu, %.1f ms in all (%.2f us each), %.0f slots looked at each, %llu skipped as read by "
                 "the current call\n", (unsigned long long)m->ev_scans, m->ev_scan_ms, 1e3 * m->ev_scan_ms / m->ev_scans,
                 (double)m->ev_seen / m->ev_scans, (unsigned long long)m->ds_skip);
+    if (m && m->evs) evs_close(m);  // the eviction scan copy's line
     if (m && m->pf_adapt) {
         fprintf(stderr, "stbl: pf value: beta %.4f ms per demand piece, gamma %.4f ms per white piece in flight at routing, bandwidth %.4f ms "
                 "per white piece, over %llu read waits\n", m->pa_beta, m->pa_gamma, m->pa_bw, (unsigned long long)m->pa_waits);
