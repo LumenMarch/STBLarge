@@ -158,11 +158,12 @@ void glm_moe_weights(stbl_model *m, Layer &l, GlmLayer &y, const std::string &b)
 }
 
 // ---------------------------------------------------------------- STBL_F12_RES
-// STBL_F12_RES (default off): the KDA layers' q_proj, k_proj, v_proj and o_proj (the matrices the converter's patterns named)
-// resident in their wv12 form (core/wv12_format.h; stbl/f12resconv.cpp wrote res.bin and, last, res.manifest), computed by
-// stbl_gemv_wv_f12 bit for bit as the BF16 matrices (glm_res_gemv in GlmResRecipe's copies, res_copy.cu; the prefill's sub-chunks
-// through stbl_glm_wv12_decode, res_copy_pf.cu). 1: the directory beside the checkpoint (its path + ".f12res"); else that
-// directory. The checks are Hy4-flash's (res_io.cpp): the manifest names this checkpoint (core/derived_store.cu's
+// STBL_F12_RES (default: on when the directory beside the checkpoint is there; 0: off): the KDA layers' q_proj, k_proj, v_proj
+// and o_proj (the matrices the converter's patterns named) resident in their wv12 form (core/wv12_format.h; stbl/f12resconv.cpp
+// wrote res.bin and, last, res.manifest), computed by stbl_gemv_wv_f12 bit for bit as the BF16 matrices (glm_res_gemv in
+// GlmResRecipe's copies, res_copy.cu; the prefill's sub-chunks through stbl_glm_wv12_decode, res_copy_pf.cu). 1: the directory
+// beside the checkpoint (its path + ".f12res"); else that directory; not set: the one beside the checkpoint if it has
+// res.manifest, else off. The checks are Hy4-flash's (res_io.cpp): the manifest names this checkpoint (core/derived_store.cu's
 // derived_identity), each matrix the very tensor, shard, offset and shape the load reads, every block's row records and CRC32C as
 // it is read, every manifest matrix used, STBL_F12_RES_SAMPLE matrices (default 4) decoded at load and compared with the
 // checkpoint's bytes; anything else stops the load (no quiet fall back to the BF16 matrices). A packed GLinear: fp8 false, w its
@@ -177,11 +178,13 @@ std::vector<std::string> glm_res_identity(const stbl_model *m, const std::string
 }
 
 // The STBL_F12_RES directory checked against the checkpoint (its reading and checks in res_io.cpp); nullptr when the switch is off.
+// Not set: the directory beside the checkpoint when it has its manifest, else off (glm_res_io_auto prints the line).
 // The switch's code here builds no std::string and calls no std template of its own (its strings are res_io.cpp's; GLM_RES_CK
 // for CK), so the rest of model.cu compiles as without it.
 GlmResIo *glm_res_open(stbl_model *m) {
     const char *v = getenv("STBL_F12_RES");
-    if (!v || !v[0] || !strcmp(v, "0")) return nullptr;
+    if (!v || !v[0]) v = glm_res_io_auto(&m->f);
+    if (!v || !strcmp(v, "0")) return nullptr;
     char err[1024];
     GlmResIo *r = glm_res_io_open(v, &m->f, m, glm_res_identity, err, sizeof err);
     if (!r) glm_res_io_error(err);
@@ -288,6 +291,18 @@ void glm_weights(stbl_model *m) {
     glm_res_close(m, res.get());
 }
 
+// The eviction's LRU tail at STBL_GLM_EVICT_FRAC (default 0.72) of the expert cache's slots, rounded, unless STBL_EVICT_TAIL is
+// set: 3072 was measured on about 4300 FP8 slots; with the 7-bit cache's slots (x1.09) the same fraction measured +0.20% over
+// 3072 and a wider tail slower. The long-output tail stays the core's (4 L E / 15; scaled with the slots it measured no better).
+// STBL_GLM_EVICT_FRAC=0: the core's derived tail (L E / 15). Set over core/knobs.cu's at kLate, once the cache's slots are known.
+void glm_evict_switches(stbl_model *m) {
+    const char *f = getenv("STBL_GLM_EVICT_FRAC"), *t = getenv("STBL_EVICT_TAIL");
+    const double frac = f && f[0] ? atof(f) : 0.72;
+    if (!(frac > 0) || (t && t[0])) return;
+    m->ev_tail = m->ev_tail0 = std::max(1, (int)std::lround(frac * m->ec.slots));
+    fprintf(stderr, "stbl: glm5_next: EVICT_TAIL %d (%g x %d slots, unless set)\n", m->ev_tail, frac, m->ec.slots);
+}
+
 extern const ExpertOp kGlmExpertOp;  // experts.cu
 void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
                         int rows, int k);  // experts.cu
@@ -349,9 +364,10 @@ void GlmRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
             s.lens_t0 = dalloc(NP * c.dim), s.lens_xn = dalloc(NP * c.dim);
         }
         break;
-    case LoadStep::kLate:  // the dense FFN's (the shared expert's fit: inter <= dense_inter)
+    case LoadStep::kLate:  // the dense FFN's (the shared expert's fit: inter <= dense_inter); the eviction's tail
         s.dg = dalloc(NP * std::max(h.dense_inter, c.inter)), s.du = dalloc(NP * std::max(h.dense_inter, c.inter));
         s.mid = dalloc(NP * std::max(h.dense_inter, c.inter));
+        glm_evict_switches(m);
         break;
     default:
         break;

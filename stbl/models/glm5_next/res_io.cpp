@@ -128,6 +128,14 @@ GlmResIo *glm_res_io_open(const char *sw, const StDir *f, const stbl_model *m, G
     return r.release();
 }
 
+const char *glm_res_io_auto(const StDir *f) {
+    const std::string &p0 = f->paths.at(0);
+    const std::string dir = p0.substr(0, p0.rfind('/')) + ".f12res";
+    if (access((dir + "/res.manifest").c_str(), F_OK) == 0) return "1";
+    fprintf(stderr, "stbl: STBL_F12_RES: off (no %s/res.manifest; =1 or a directory requires one)\n", dir.c_str());
+    return nullptr;
+}
+
 int glm_res_io_find(GlmResIo *r, const StDir *f, const char *name, int rows, int k, GlmResMat *out, char *err, int n) {
     const std::string tn = std::string(name) + ".weight";
     const StTensor *t = f->tensor(tn);

@@ -1,4 +1,4 @@
-// STBL_F12_RES (default off; models/glm5_next/load.cu): the KDA layers' q_proj, k_proj, v_proj and o_proj resident in their wv12
+// STBL_F12_RES (default on; models/glm5_next/load.cu): the KDA layers' q_proj, k_proj, v_proj and o_proj resident in their wv12
 // form (core/wv12_format.h), computed by stbl_gemv_wv_f12 bit for bit as the BF16 matrices. The recipe's factory
 // (glm5_next_recipe, recipe.cu) makes GlmResRecipe when the switch is on, GlmRecipe when it is off: the forwards reach the copies
 // below through the recipe's own virtual calls, chosen at load, and with the switch off the original functions run, their text
@@ -150,10 +150,11 @@ void GlmResRecipe::guess_front(stbl_model *m, int t, int n) {
     glm_res_hc_in(m, W, 1, s.sp_res, s.sp_pre[1], s.sp_post[1], s.sp_comb[1], W.post_norm, m->sp_xn, n);
 }
 
-// STBL_F12_RES is on (the factory's choice; the load checks the directory).
+// STBL_F12_RES is on (the factory's choice; the load checks the directory): set and not 0, or not set (the default; without the
+// directory beside the checkpoint the copies run on the BF16 matrices, glm_res_gemv / pf_gemv's ws-null path).
 bool glm_res_on() {
     const char *v = getenv("STBL_F12_RES");
-    return v && v[0] && strcmp(v, "0");
+    return !v || !v[0] || strcmp(v, "0");
 }
 
 std::unique_ptr<Recipe> glm_res_recipe() { return std::make_unique<GlmResRecipe>(); }
