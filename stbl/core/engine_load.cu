@@ -36,6 +36,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     CK(cudaStreamCreateWithPriority(&m->st, cudaStreamNonBlocking, prio_hi));
 
     m->L.resize(c.layers);
+    gdec_decide(dir);  // STBL_GDEC_P7 (core/gdec_store.cu): on an x64 directory only; the recipe's weights and draft head follow it
     m->recipe->load(m, g, LoadStep::kWeights);  // the resident weights: upload / upload_f32 count them (stbl_model::resident)
     {  // the output head: the core reads it as BF16 [vocab][dim] (engine_forward, prefill_pass, spec, head, calib); by its bytes
         auto u = std::find_if(g_up_list.rbegin(), g_up_list.rend(), [&](const std::pair<const void *, size_t> &x) { return x.first == m->head; });
@@ -97,7 +98,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
         m->nw_stride = ok ? stride : 0;
     }
-    m->ent = ent_open(m, dir);  // STBL_ENT: the groups' segment tables to the derived files (nullptr: off)
+    if (!gdec_xopen(m, dir)) m->ent = ent_open(m, dir);  // STBL_ENT: the groups' segment tables to the derived files (nullptr: off; an x64 directory: m->gdec)
+    expert_bytes = gdec_p7_open(m, expert_bytes);  // STBL_GDEC_P7: the slots in the 7-bit form (core/gdec_store.cu); else as they were
     const char *hs = getenv("STBL_HEAD_SCREEN");
     m->head_screen = hs && hs[0] ? atoi(hs) : m->dh.head8 || m->dh.head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
@@ -226,6 +228,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 m->dslot ? "direct reads, in the host NUMA slot" : "staged reads, read back from the device slot after their copy");
     }
     if (m->ent) ent_fds(m);  // STBL_ENT: after the shards' descriptors (and STBL_CACHE_CHECK's, which are the shards' only)
+    if (m->gdec) gdec_xfds(m);  // STBL_GDEC: an x64 directory's, likewise
     m->recipe->load(m, g, LoadStep::kRows);
 
     const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.scratch, NP = kMaxPos;
@@ -371,6 +374,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->rwait.assign((size_t)c.layers * 4, 0);
     const char *pt = getenv("STBL_PREFETCH_THREADS");
     if (m->ent) ent_late(m);  // STBL_ENT: refuses the switches it does not run with
+    gdec_open(m);  // STBL_GDEC: an x64 directory's decode threads and the switch (no x64 directory: nothing)
     const char *ur = getenv("STBL_URING"), *ud = getenv("STBL_URING_DEPTH"), *up = getenv("STBL_URING_PF");
     if (!ur || !ur[0] || atoi(ur)) {
         const int depth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
@@ -378,7 +382,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (const char *v = getenv("STBL_PF_DEFER"); v && v[0]) m->pf_defer = std::max(0, std::min(atoi(v), 512));
         if (m->pf_defer) CK(cudaEventCreateWithFlags(&m->idle_ev, cudaEventDisableTiming));
         if (const char *v = getenv("STBL_PF_DEFER_FROM"); v && v[0]) m->pf_defer_from = std::max(0, atoi(v));
-        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8), m->pf_defer);
+        uring_open(m, depth, up && up[0] ? std::max(1, atoi(up)) : std::min(depth, 8), m->pf_defer + (m->gdec ? gdec_extra(m) : 0));
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);

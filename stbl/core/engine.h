@@ -342,6 +342,10 @@ struct stbl_model {
     // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu; take_slot's choices unchanged): made at
     // the load; every change of ec.lru is followed by evs_front / evs_back / evs_drop
     struct EvScan *evs = nullptr;
+    GdecStore *gdec = nullptr;  // STBL_GDEC (core/gdec_store.cu): an x64 directory's store (its demand pieces on the GPU with STBL_GDEC=1)
+    // STBL_GDEC_P7 (core/gdec_store.cu gdec_p7_open): the recipe's experts' arithmetic on 7-bit slots (its load puts it here, on the heap)
+    // and the arithmetic it stands in for
+    const ExpertOp *p7_xop = nullptr, *p7_of = nullptr;
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.

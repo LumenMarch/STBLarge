@@ -232,6 +232,7 @@
 #include <vector>
 
 #include "kernels.h"
+#include "core/p7c_api.h"  // STBL_GDEC_P7: stbl/p7c.cu
 #include "safetensors.h"
 #include "stbl.h"
 #include "core/parts.h"  // the models' parts of this compile unit (build/models.gen.cuh)
@@ -252,6 +253,7 @@ namespace {
 #include "core/io_uring.h"
 #include "core/ent_decl.h"
 #include "core/derived_decl.h"
+#include "core/gdec_decl.h"
 #include "core/row_table.h"
 #include "core/moe_sched.h"
 #include "core/state_list.h"
@@ -329,8 +331,10 @@ extern "C" {
 #include "core/ent_rule.h"
 extern "C" void stbl_ent_decode_subs(const uint8_t *piece, const void *hdr, const void *table, int sb0, int sb1, uint8_t *out,
                                      uint8_t *tmp);  // stbl/ent_decode.cpp
+#include "core/gdec_api.h"  // STBL_GDEC: stbl/gdec.cu
 namespace {
 #include "core/derived_store.cu"
 #include "core/f12_store.cu"
 #include "core/ent_store.cu"
+#include "core/gdec_store.cu"
 }  // namespace

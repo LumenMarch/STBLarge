@@ -382,6 +382,7 @@ void stbl_close(stbl_model *m) {
             m->ur->th.join();
             close(m->ur->fd);
         }
+        if (m->gdec) gdec_close(m);  // STBL_GDEC: an x64 directory's decode threads and counts, after the reader
         if (m->ent) ent_close(m);  // STBL_ENT: its decode threads, after the reader
         if (m->recipe) m->recipe->close(m);
     }
