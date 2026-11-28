@@ -136,6 +136,16 @@ const char *glm_res_io_auto(const StDir *f) {
     return nullptr;
 }
 
+void glm_res_io_ent_auto(const StDir *f) {
+    const char *v = getenv("STBL_ENT");
+    if (v && v[0]) return;
+    const std::string &p0 = f->paths.at(0);
+    const std::string base = p0.substr(0, p0.rfind('/')), x = base + ".entx64", e = base + ".ent";
+    if (access((x + "/entx.manifest").c_str(), F_OK) == 0 && access((x + "/ent.manifest").c_str(), F_OK) != 0) setenv("STBL_ENT", x.c_str(), 1);
+    else if (access((e + "/ent.manifest").c_str(), F_OK) == 0) setenv("STBL_ENT", e.c_str(), 1);
+    else fprintf(stderr, "stbl: STBL_ENT: off (no %s/entx.manifest or %s/ent.manifest; =1 or a directory requires one)\n", x.c_str(), e.c_str());
+}
+
 int glm_res_io_find(GlmResIo *r, const StDir *f, const char *name, int rows, int k, GlmResMat *out, char *err, int n) {
     const std::string tn = std::string(name) + ".weight";
     const StTensor *t = f->tensor(tn);

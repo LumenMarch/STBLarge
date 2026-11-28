@@ -6,6 +6,10 @@ const char *const kGlmPre = "model.language_model.";
 int g_glm_xw = 0;  // the routed experts' input width, for ExpertOp::in_quant (one model per process)
 
 void glm_config(stbl_model *m, const CkptMeta &g) {
+    // STBL_ENT not set: the x64 copy beside the checkpoint (its path + ".entx64", with entx.manifest and no ent.manifest), else the
+    // .ent copy (its path + ".ent", with ent.manifest), set in the environment before gdec_decide and the stores read it (as Hy4-flash's
+    // recipe sets STBL_DIRECT_SLOT); neither: its off line (res_io.cpp, glm_res_io_ent_auto). =0 off; =1 or a directory as before.
+    glm_res_io_ent_auto(&m->f);
     m->rs = std::make_unique<GlmState>();
     m->c.rc = &glm_of(m)->c;
     Cfg &c = m->c;

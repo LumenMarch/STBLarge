@@ -28,6 +28,10 @@ GlmResIo *glm_res_io_open(const char *sw, const StDir *f, const stbl_model *m, G
 // STBL_F12_RES not set (the default): "1" when the directory beside the checkpoint f (its path + ".f12res") has res.manifest, else
 // nullptr, its off line printed.
 const char *glm_res_io_auto(const StDir *f);
+// STBL_ENT not set (the default, at LoadStep::kConfig): set to the directory beside the checkpoint f that has its manifest, the x64
+// copy (its path + ".entx64": entx.manifest and no ent.manifest) before the .ent copy (its path + ".ent": ent.manifest); neither:
+// its off line printed. Set (0, 1 or a directory): nothing.
+void glm_res_io_ent_auto(const StDir *f);
 // The tensor name + ".weight" of f the load takes (rows x k): 1 = in the manifest (x filled), 0 = on a skip line (the load takes it
 // BF16), -1 = neither or not the very tensor (BF16 of that shape, its shard and offset).
 int glm_res_io_find(GlmResIo *r, const StDir *f, const char *name, int rows, int k, GlmResMat *x, char *err, int n);
