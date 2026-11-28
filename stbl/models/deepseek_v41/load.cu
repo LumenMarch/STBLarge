@@ -216,6 +216,23 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
     }
 }
 
+// The eviction's LRU tail at STBL_DS_EVICT_FRAC (default 0.5) of the expert cache's slots, rounded, and the long-output tail the same
+// (the core's switch after 1024 positions then only moves the half-life to 256): evx-ds3 11-28, six samples, +1.00% on average over
+// the core's L E / 15 (tail 1024, long tail 4096), none slower. Each unless STBL_EVICT_TAIL / STBL_EVICT_LONG is set;
+// STBL_DS_EVICT_FRAC=0: the core's derived values. Set over them (core/knobs.cu) at kLate, once the cache's slots are known.
+void ds_evict_switches(stbl_model *m) {
+    const char *f = getenv("STBL_DS_EVICT_FRAC"), *t = getenv("STBL_EVICT_TAIL"), *lg = getenv("STBL_EVICT_LONG");
+    const double frac = f && f[0] ? atof(f) : 0.5;
+    if (!(frac > 0)) return;
+    const int tail = std::max(1, (int)std::lround(frac * m->ec.slots));
+    if (!t || !t[0]) m->ev_tail = m->ev_tail0 = tail;
+    if (m->ev_tail > 0 && (!lg || !lg[0])) m->ev_long_tail = tail;
+    fprintf(stderr, "stbl: deepseek_v41: EVICT_TAIL %d, EVICT_LONG tail %d (%g x %d slots, each unless set)\n", m->ev_tail,
+            m->ev_long_tail, frac, m->ec.slots);
+    if (m->ev_tail > 0 && m->ev_long > 0)
+        fprintf(stderr, "stbl: evict long: after %d positions, tail %d, half-life %g\n", m->ev_long, m->ev_long_tail, m->ev_long_half);
+}
+
 void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     const Cfg &c = m->c;
     const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.scratch, NP = kMaxPos;
@@ -288,8 +305,9 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
             ds_of(m)->lens_t0 = dalloc(NP * c.dim), ds_of(m)->lens_xn = dalloc(NP * c.dim);
         }
         break;
-    case LoadStep::kLate:  // Engram's values and keys
+    case LoadStep::kLate:  // Engram's values and keys; the eviction's tails
         ds_of(m)->eng_vals = dalloc(NP * 64 * 256); ds_of(m)->eng_kv = dalloc(NP * (c.hc + 1) * c.dim);
+        ds_evict_switches(m);
         break;
     case LoadStep::kLate2:  // the attention's picks and the indexer's switches and batch buffers
         CK(cudaMalloc(&ds_of(m)->attn_idx, NP * (ds_of(c)->window + ds_of(c)->index_topk + 8) * sizeof(int)));
