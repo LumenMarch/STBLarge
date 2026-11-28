@@ -1,6 +1,11 @@
 <!-- README.zh-CN.md is this page in 简体中文: change them together. -->
 
-# STBLarge
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <img src="assets/logo.png" alt="STBLarge" width="440">
+  </picture>
+</p>
 
 <p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
 

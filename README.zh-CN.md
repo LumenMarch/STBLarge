@@ -1,6 +1,11 @@
 <!-- README.md is this page in English: change them together. -->
 
-# STBLarge
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <img src="assets/logo.png" alt="STBLarge" width="440">
+  </picture>
+</p>
 
 <p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
 
