@@ -218,7 +218,7 @@ std::unique_ptr<Drafter> GlmRecipe::drafter(stbl_model *m, const CkptMeta &g, ui
     d->head_norm = upload_f32(f, b + "shared_head.norm.weight");
     glm_mla_weights(m, d->at, b + "self_attn.");
     glm_moe_weights(m, d->moe, d->at, b);
-    d->moe.xop = &kGlmExpertOp;
+    d->moe.xop = m->p7_xop ? m->p7_xop : &kGlmExpertOp;  // STBL_GDEC_P7: the slots in the 7-bit form (GlmRecipe::load; the load checks it took)
     d->moe.rl = &d->at;
     if (d->moe.xs.slot > slot) throw std::runtime_error("mtp: experts larger than the cache slot");
     if (const char *e = getenv("STBL_MTP_DRAFTS"); e && e[0]) d->drafts = std::max(1, std::min(kMaxPos - 1, atoi(e)));

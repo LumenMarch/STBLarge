@@ -288,8 +288,18 @@ void glm_weights(stbl_model *m) {
     glm_res_close(m, res.get());
 }
 
+extern const ExpertOp kGlmExpertOp;  // experts.cu
+void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
+                        int rows, int k);  // experts.cu
+void glm_expert_batch_p7(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill.cu
+
 void GlmRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kConfig) return glm_config(m, g);  // makes the GlmState the other steps read
+    if (step == LoadStep::kWeights && stbl_p7c_want() && !m->p7_xop) {  // STBL_GDEC_P7: the experts' arithmetic on 7-bit slots
+        ExpertOp *o = new ExpertOp(kGlmExpertOp);
+        o->gemv = glm_expert_gemv_p7, o->batch = glm_expert_batch_p7;
+        m->p7_xop = o, m->p7_of = &kGlmExpertOp;
+    }
     const Cfg &c = m->c;
     GlmState &s = *glm_of(m);
     const GlmCfg &h = s.c;

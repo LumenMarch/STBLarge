@@ -37,6 +37,16 @@ void glm_expert_mid(float *mid, int count, cudaStream_t st) {}
 // the shared FFN is added. The layer-wise prefill's BF16 outputs the same way.
 void glm_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill.cu
 
+// STBL_GDEC_P7 (on by default with an x64 directory, STBL_GDEC_AUTO; core/p7c_core.h): the same arithmetic on cache slots in the 7-bit form (GlmRecipe::load puts a copy of
+// kGlmExpertOp with these two in stbl_model::p7_xop: on the heap, so that model.cu's data keep their places). stbl/p7c.cu's kernel stages
+// the FP8 bytes k_fp8b_mmad_cols<1> stages (stbl_gemv_fp8b_cols' decode kernel), so every output is glm_expert_gemv's bit for bit.
+void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
+                        int rows, int k) {
+    if (!stbl_gemv_fp8b_cols_p7c(w.data(), nc, x, y, n, rows, k, 1, m->st))
+        throw std::runtime_error(stbl_p7c_str(kP7Gemv));  // (the string from stbl/p7c.cu)
+}
+void glm_expert_batch_p7(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill.cu
+
 const ExpertOp kGlmExpertOp = {3,       WeightAt::kOnOutput, true,          true, glm_expert_in, glm_expert_gemv, glm_expert_act,
                                glm_expert_mid, nullptr, nullptr, glm_expert_batch, nullptr, SumOrder::kTorchTopk, 4, 3};
 
