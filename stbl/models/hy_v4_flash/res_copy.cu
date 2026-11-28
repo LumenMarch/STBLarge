@@ -1,4 +1,4 @@
-// STBL_F12_RES (default off; models/hy_v4_flash/load.cu): every layer's linear_gate, q_b_proj and o_proj resident in their wv12
+// STBL_F12_RES (default on; models/hy_v4_flash/load.cu): every layer's linear_gate, q_b_proj and o_proj resident in their wv12
 // form (core/wv12_format.h), computed by stbl_gemv_wv_f12 bit for bit as the BF16 matrices. The recipe's factory
 // (hy_v4_flash_recipe, recipe.cu) makes HyResRecipe when the switch is on, HyRecipe when it is off: the forwards reach the
 // copies below through the recipe's own virtual calls, chosen at load, and with the switch off the original functions run,
@@ -227,9 +227,10 @@ void hy_res_guess_front(stbl_model *m, int t, int n, bool q4) {
 // Copy of HyRecipe::guess_front (recipe.cu): hy_res_guess_front for hy_guess_front.
 void HyResRecipe::guess_front(stbl_model *m, int t, int n) { hy_res_guess_front(m, t, n, hy_q4_use(m, t)); }
 
-// hy_v4_flash_recipe's choice: HyResRecipe when STBL_F12_RES is on (1 or a directory), else HyRecipe.
+// hy_v4_flash_recipe's choice: HyResRecipe when STBL_F12_RES is on (1 or a directory) or not set (the default; without the
+// directory beside the checkpoint the copies run on the BF16 matrices, hy_gemv's gemv_n path), else HyRecipe.
 bool hy_res_on() {
     const char *v = getenv("STBL_F12_RES");
-    return v && v[0] && strcmp(v, "0");
+    return !v || !v[0] || strcmp(v, "0");
 }
 std::unique_ptr<Recipe> hy_res_recipe() { return std::make_unique<HyResRecipe>(); }

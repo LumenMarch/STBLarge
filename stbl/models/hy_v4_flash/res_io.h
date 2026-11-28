@@ -25,6 +25,12 @@ typedef std::vector<std::string> (*HyResIdentity)(const stbl_model *m, const std
 // the checkpoint f of m: its manifest after the identity, as a whole, and res.bin opened. scout_q4: STBL_HY_SCOUT_Q4 is set (its
 // MXFP4 copies are made from the BF16 matrices: refused). nullptr and err on failure.
 HyResIo *hy_res_io_open(const char *sw, const StDir *f, int scout_q4, const stbl_model *m, HyResIdentity identity, char *err, int n);
+// STBL_F12_RES not set (the default): "1" when the directory beside the checkpoint f (its path + ".f12res") has res.manifest, else
+// nullptr, its off line printed.
+const char *hy_res_io_auto(const StDir *f);
+// STBL_F12 not set (the default, at LoadStep::kConfig): set to the directory beside the checkpoint f (its path + ".f12") when it has
+// f12.manifest, else its off line printed. Set (0, 1 or a directory): nothing.
+void hy_res_io_f12_auto(const StDir *f);
 // The tensor name + ".weight" of f the load takes (rows x k): 1 = in the manifest (x filled), 0 = on a skip line (the load takes it
 // BF16), -1 = neither or not the very tensor (BF16 of that shape, its shard and offset).
 int hy_res_io_find(HyResIo *r, const StDir *f, const char *name, int rows, int k, HyResMat *x, char *err, int n);

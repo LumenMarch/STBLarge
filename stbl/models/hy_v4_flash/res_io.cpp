@@ -129,6 +129,23 @@ HyResIo *hy_res_io_open(const char *sw, const StDir *f, int scout_q4, const stbl
     return r.release();
 }
 
+const char *hy_res_io_auto(const StDir *f) {
+    const std::string &p0 = f->paths.at(0);
+    const std::string dir = p0.substr(0, p0.rfind('/')) + ".f12res";
+    if (access((dir + "/res.manifest").c_str(), F_OK) == 0) return "1";
+    fprintf(stderr, "stbl: STBL_F12_RES: off (no %s/res.manifest; =1 or a directory requires one)\n", dir.c_str());
+    return nullptr;
+}
+
+void hy_res_io_f12_auto(const StDir *f) {
+    const char *v = getenv("STBL_F12");
+    if (v && v[0]) return;
+    const std::string &p0 = f->paths.at(0);
+    const std::string dir = p0.substr(0, p0.rfind('/')) + ".f12";
+    if (access((dir + "/f12.manifest").c_str(), F_OK) == 0) setenv("STBL_F12", dir.c_str(), 1);
+    else fprintf(stderr, "stbl: STBL_F12: off (no %s/f12.manifest; =1 or a directory requires one)\n", dir.c_str());
+}
+
 int hy_res_io_find(HyResIo *r, const StDir *f, const char *name, int rows, int k, HyResMat *out, char *err, int n) {
     const std::string tn = std::string(name) + ".weight";
     const StTensor *t = f->tensor(tn);

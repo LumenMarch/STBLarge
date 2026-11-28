@@ -63,6 +63,9 @@ void hy_config(stbl_model *m, const CkptMeta &g) {
     // the environment).
     setenv("STBL_DIRECT_SLOT", "1", 0);
     fprintf(stderr, "stbl: hy_v4_flash: STBL_DIRECT_SLOT %s (the recipe's default 1 unless set)\n", getenv("STBL_DIRECT_SLOT"));
+    // STBL_F12 not set: the directory beside the checkpoint (its path + ".f12") when it has f12.manifest, set the same way (before
+    // gdec_decide and f12_open read it); else its off line (res_io.cpp, hy_res_io_f12_auto). =0 off; =1 or a directory as before.
+    hy_res_io_f12_auto(&m->f);
     m->rs = std::make_unique<HyState>();
     if (const char *e = getenv("STBL_HY_GUESS_CHECK"); e && e[0] && atoi(e)) hy_of(m)->guess_check = true;
     if (const char *e = getenv("STBL_HY_SCOUT_Q4"); e && e[0]) hy_of(m)->scout_q4 = atoi(e) & 3;
@@ -200,9 +203,9 @@ float *hy_rope_table(const std::vector<float> &inv, int rope, int ctx) {
 
 // The RoPE tables, the embedding, output head and norm, hc_head, the Engram map, then every layer's weights and state.
 // ---------------------------------------------------------------- STBL_F12_RES
-// STBL_F12_RES (default off): every layer's linear_gate, q_b_proj and o_proj resident in their wv12 form (core/wv12_format.h;
+// STBL_F12_RES (default: on when the directory beside the checkpoint is there; 0: off): every layer's linear_gate, q_b_proj and o_proj resident in their wv12 form (core/wv12_format.h;
 // stbl/f12resconv.cpp wrote res.bin and, last, res.manifest), computed by stbl_gemv_wv_f12 bit for bit as the BF16 matrices
-// (hy_gemv in HyResRecipe's copies of the attention, res_copy.cu). 1: the directory beside the checkpoint (its path + ".f12res"); else that directory. STBL_F12_RES_SAMPLE matrices (default 4) are decoded at load and compared with the checkpoint's bytes. The manifest
+// (hy_gemv in HyResRecipe's copies of the attention, res_copy.cu). 1: the directory beside the checkpoint (its path + ".f12res"); else that directory; not set: the one beside the checkpoint if it has res.manifest, else off. STBL_F12_RES_SAMPLE matrices (default 4) are decoded at load and compared with the checkpoint's bytes. The manifest
 // must name this checkpoint (core/derived_store.cu's derived_identity: model_type, config.json's CRC32C, the source shards'
 // sizes and header CRC32Cs) and each of its matrices be the very tensor, shard, offset and shape the load reads, named once, its
 // block 4 KiB aligned and apart from the others, the total line their count and bytes, and every one of them must be used (a matrix
@@ -219,11 +222,13 @@ std::vector<std::string> hy_res_identity(const stbl_model *m, const std::string 
 }
 
 // The STBL_F12_RES directory checked against the checkpoint (its reading and checks in res_io.cpp); nullptr when the switch is off.
+// Not set: the directory beside the checkpoint when it has its manifest, else off (hy_res_io_auto prints the line).
 // The switch's code here builds no std::string and calls no std template of its own (its strings are res_io.cpp's; HY_RES_CK for
 // CK), so the rest of model.cu compiles as without it.
 HyResIo *hy_res_open(stbl_model *m) {
     const char *v = getenv("STBL_F12_RES");
-    if (!v || !v[0] || !strcmp(v, "0")) return nullptr;
+    if (!v || !v[0]) v = hy_res_io_auto(&m->f);
+    if (!v || !strcmp(v, "0")) return nullptr;
     char err[1024];
     HyResIo *r = hy_res_io_open(v, &m->f, hy_of(m)->scout_q4, m, hy_res_identity, err, sizeof err);
     if (!r) throw std::runtime_error(err);
