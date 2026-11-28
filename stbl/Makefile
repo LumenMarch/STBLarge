@@ -30,7 +30,7 @@ ent_decode.o: ent_decode.cpp core/ent_format.h
 	$(CXX) -O3 -std=c++17 -fPIC -I. -c ent_decode.cpp -o $@
 
 # the STBL_ENT converter (host only): `stblarge ent-convert` runs it
-entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h core/ent_format.h core/crc32c.h
+entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h ordered_writer.h core/ent_format.h core/crc32c.h
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. entconv.cpp safetensors.cpp -o $@
 
 # the f12 converter (STBL_F12; host only): `stblarge f12-convert` runs it

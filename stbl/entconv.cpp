@@ -12,11 +12,13 @@
 //                offsets, totals
 // Each layer: pass 1 counts the exponents of every matrix kind over all experts (the layer's tables), pass 2 codes and writes,
 // 32 experts at a time, then reads them back from the drive (O_DIRECT), decodes and compares with the official bytes; only
-// then is Lnnn.ent.part renamed. A rerun resumes after progress.tsv's last layer; it stops at a layer file or part files past
+// then is Lnnn.ent.part renamed. The coding threads only code; one writer thread writes the coded pieces in file order
+// (ordered_writer.h), so a layer file lies on the drive in order (--write par: every coding thread writes its own pieces at once,
+// the old way, kept for comparisons only; the files' bytes are the same either way). A rerun resumes after progress.tsv's last layer; it stops at a layer file or part files past
 // that point (a run that died mid-layer: left for a person to look at).
 // The model-level gate: the bytes on the drive (padded) at most 0.95 of the bytes as is; otherwise no manifest (exit 4).
 //   build: make entconv (stbl/Makefile)
-//   entconv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] CKPT OUT PATTERN...
+//   entconv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] [--write seq|par] CKPT OUT PATTERN...
 // PATTERN: one matrix kind of a MoE layer, in the engine's slot order: {L} the layer; with {E} a 2-D FP8 tensor per expert
 // (GLM-5.3-Flash), without it a 3-D FP8 tensor [experts][rows][k]. Every matrix a multiple of 2 MiB.
 // Exit: 0 done (or already done), 2 usage / input, 3 not enough free space, 4 gate not met, 5 a check failed or a rerun cannot resume,
@@ -25,6 +27,7 @@
 
 #include "convert_common.h"
 #include "core/ent_format.h"
+#include "ordered_writer.h"
 
 using namespace conv;
 
@@ -65,6 +68,7 @@ int main(int argc, char **argv) {
     int group = 32;
     double min_free_gb = 100;
     std::string tag = "unknown", model_type = "unknown";
+    bool seq = true;  // --write seq (default): one writer thread in file order; par: the coding threads write at once
     int a = 1;
     for (; a < argc && !strncmp(argv[a], "--", 2); a += 2) {
         if (a + 1 >= argc) die(2, "usage");
@@ -74,9 +78,10 @@ int main(int argc, char **argv) {
         else if (k == "--min-free-gb") min_free_gb = atof(v.c_str());
         else if (k == "--tag") tag = v;
         else if (k == "--model-type") model_type = v;
+        else if (k == "--write" && (v == "seq" || v == "par")) seq = v == "seq";
         else die(2, "unknown option " + k);
     }
-    if (argc - a < 3) die(2, "usage: entconv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] CKPT OUT PATTERN...");
+    if (argc - a < 3) die(2, "usage: entconv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] [--write seq|par] CKPT OUT PATTERN...");
     const std::string ckpt = argv[a], out = argv[a + 1];
     const std::vector<std::string> pats(argv + a + 2, argv + argc);
     const int ns = (int)pats.size();
@@ -189,6 +194,11 @@ int main(int argc, char **argv) {
     const uint64_t cap = (ent::max_coded(ent::kPiece) + kAlign - 1) / kAlign * kAlign;
     std::vector<Buf> wbuf(g_threads), rbuf(g_threads);
     std::vector<std::vector<uint8_t>> tmp(g_threads, std::vector<uint8_t>(ent::kSubVals + 16)), dec(g_threads, std::vector<uint8_t>(ent::kPiece));
+    // the reorder buffer: 4 pieces a coding thread (a piece as written is at most 2 MiB)
+    owrite::Writer wr(seq ? 4 * (size_t)g_threads : 1, seq ? ent::kPiece : kAlign);
+    if (!wr.ok_alloc()) die(5, "out of memory");
+    printf("entconv: writes: %s\n", seq ? ("one writer thread in file order, " + std::to_string(wr.slots()) + " pieces of 2 MiB buffered").c_str()
+                                          : "every coding thread writes its own pieces (--write par)");
     Buf src;
     // a group's official bytes: expert g's matrix p at src + (g x stride + at)
     auto read_group = [&](const Layer &ly, int e0, int ng) {
@@ -237,10 +247,14 @@ int main(int argc, char **argv) {
         if (wfd < 0) die(5, "cannot create " + fpart);
         std::vector<IndexEntry> lidx((size_t)E * PE);
         uint64_t l_coded = 0, l_disk = 0, l_raw_pieces = 0;
+        const double w0 = wr.t_write, i0 = wr.t_idle, r0 = wr.t_room;
+        double t_pass2 = 0;
         for (int e0 = 0; e0 < E; e0 += group) {
             const int ng = std::min(group, E - e0);
             read_group(ly, e0, ng);
             std::atomic<bool> bad{false};
+            const double tp = secs();
+            if (seq) wr.begin(wfd, (size_t)ng * PE);  // piece i at (e0 + i / PE) x stride + (i % PE) x 2 MiB: number order is file order
             par((size_t)ng * PE, [&](size_t i, int w) {
                 const int g = (int)(i / PE);
                 const uint64_t j = i % PE, o = j * ent::kPiece;
@@ -256,8 +270,11 @@ int main(int argc, char **argv) {
                 const uint64_t pad = (z + kAlign - 1) / kAlign * kAlign;
                 memset(wbuf[w].p + z, 0, pad - z);
                 x.bytes = (uint32_t)z, x.crc_blob = stblcrc::crc32c(0, wbuf[w].p, z);
-                if (!write_at(wfd, wbuf[w].p, (uint64_t)(e0 + g) * stride + o, pad)) bad = true;
+                if (seq) memcpy(wr.room(i), wbuf[w].p, pad), wr.put(i, (uint64_t)(e0 + g) * stride + o, pad);
+                else if (!write_at(wfd, wbuf[w].p, (uint64_t)(e0 + g) * stride + o, pad)) bad = true;
             });
+            if (seq && !wr.end()) bad = true;
+            t_pass2 += secs() - tp;
             if (bad) die(5, std::string("a write failed: ") + strerror(errno));
             if (fdatasync(wfd)) die(5, "fdatasync " + fpart);
             const int rfd = open_direct(fpart, O_RDONLY);
@@ -325,6 +342,11 @@ int main(int argc, char **argv) {
         fflush(fp), fsync(fileno(fp));
         printf("entconv: layer %d: coded %.4f, on the drive %.4f (allocated %.4f), %llu pieces as is, verified, %.0f s\n", ly.L,
                (double)l_coded / (stride * E), (double)l_disk / (stride * E), (double)alloc / (stride * E), (unsigned long long)l_raw_pieces, secs());
+        if (seq)
+            printf("entconv: layer %d writes: code + write %.2f s; the writer in pwrite %.2f s, waiting for the next piece %.2f s; the coders waiting for "
+                   "room %.2f s (summed over threads)\n", ly.L, t_pass2, wr.t_write - w0, wr.t_idle - i0, wr.t_room - r0);
+        else
+            printf("entconv: layer %d writes: code + write %.2f s (--write par)\n", ly.L, t_pass2);
         fflush(stdout);
         if (const char *sa = getenv("ENTCONV_STOP_AFTER"); sa && li + 1 - done >= (size_t)atoi(sa)) {  // tests: a run cut short
             printf("entconv: stopped after %s layers (ENTCONV_STOP_AFTER)\n", sa);
