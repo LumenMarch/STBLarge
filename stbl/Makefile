@@ -40,6 +40,10 @@ gdec_cpu.o: gdec_cpu.cpp core/entx_format.h core/entx_fast.h core/gdec_api.h cor
 entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h ordered_writer.h core/ent_format.h core/crc32c.h
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. entconv.cpp safetensors.cpp -o $@
 
+# the x64 converter (host only): an STBL_ENT directory (entconv's output) into the x64 layout STBL_GDEC / STBL_GDEC_P7 read
+entxconv: entxconv.cpp ordered_writer.h core/entx_format.h core/ent_format.h core/p7_format.h core/crc32c.h
+	$(CXX) -O3 -std=c++17 -pthread -I. -Icore entxconv.cpp -o $@
+
 # the f12 converter (STBL_F12; host only): `stblarge f12-convert` runs it
 f12conv: f12conv.cpp safetensors.cpp safetensors.h convert_common.h core/f12_format.h core/crc32c.h
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12conv.cpp safetensors.cpp -o $@

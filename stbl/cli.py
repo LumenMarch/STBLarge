@@ -4,6 +4,7 @@
   stblarge run   [MODEL] [-p PROMPT] [-n N] [--mode turbo|agent] [--ctx N] [--system TEXT] [--think]
   stblarge ent-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
   stblarge f12-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
+  stblarge entx-convert [MODEL] [--src DIR] [--out DIR] [--threads N] [--min-free-gb G]
 
 MODEL is a local checkpoint directory or a Hugging Face repo id (downloaded into the Hugging Face cache on first use, as
 `vllm serve` does); without it, STBL_OFFICIAL or the default model's directory (model_registry.py: ~/models/DeepSeek-V4.1-Flash-1017). `run` without -p is an interactive
@@ -77,6 +78,24 @@ def convert(kind, argv):
                    path, out, *pats])
 
 
+def entx_convert(argv):
+    ap = argparse.ArgumentParser(prog="stblarge entx-convert", description="The x64 layout of a checkpoint's STBL_ENT directory "
+                                 "(stbl/entxconv.cpp), which STBL_GDEC and STBL_GDEC_P7 read; in a directory beside it by default.")
+    ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
+    ap.add_argument("--src", help="the STBL_ENT directory it converts (default: the checkpoint directory + .ent, ent-convert's)")
+    ap.add_argument("--out", help="output directory (default: the checkpoint directory + .entx64, what STBL_ENT=DIR names)")
+    ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
+    ap.add_argument("--min-free-gb", type=float, default=100, help="free space to keep besides the output (default 100)")
+    a = ap.parse_args(argv)
+    path, _ = resolve(a.model)
+    exe = os.path.join(HERE, "entxconv")
+    if not os.path.isfile(exe):
+        raise SystemExit(f"stblarge entx-convert: {exe} is not built: make -C {HERE} entxconv")
+    base = os.path.abspath(path).rstrip("/")
+    os.execv(exe, [exe, "--layout", "x64", "--threads", str(a.threads), "--min-free-gb", str(a.min_free_gb), a.src or base + ".ent",
+                   a.out or base + ".entx64"])
+
+
 def chat(argv):
     ap = argparse.ArgumentParser(prog="stblarge run")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
@@ -142,7 +161,8 @@ def chat(argv):
 
 
 def main():
-    cmds = {"serve": serve, "run": chat, "f12-convert": lambda a: convert("f12", a), "ent-convert": lambda a: convert("ent", a)}
+    cmds = {"serve": serve, "run": chat, "f12-convert": lambda a: convert("f12", a), "ent-convert": lambda a: convert("ent", a),
+            "entx-convert": entx_convert}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
