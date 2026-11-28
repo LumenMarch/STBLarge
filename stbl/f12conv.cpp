@@ -7,12 +7,16 @@
 // read back from the drive (O_DIRECT where the file system has it), decoded and compared byte for byte with the official
 // bytes, and only then renamed. A rerun resumes after the last layer in progress.tsv; it stops when it finds a layer's
 // .part file or escape / index data past that point (a run that died mid-layer: left for a person to look at).
+// Writes: the threads only encode; each group's bytes are written by one thread in file order (one pwrite over the group), so a
+// layer file lies on the drive in order (--write par: the group cut into 8 MiB chunks written by all threads at once, the old way,
+// kept for comparisons only; the files' bytes are the same either way).
 // The model-level gate: the f12 bytes with the escape list at most 0.90 of the BF16 bytes, the escape list at most 1% of
 // them; otherwise no manifest (exit 4).
 //   build: make f12conv (stbl/Makefile)
-//   f12conv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] CKPT OUT PATTERN...
+//   f12conv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] [--write seq|par] CKPT OUT PATTERN...
 // PATTERN: a 3-D BF16 tensor [experts][rows][k] per MoE layer, {L} for the layer number (model.json's expert_tensors).
-// Exit: 0 done (or already done), 2 usage / input, 3 not enough free space, 4 gate not met, 5 a check failed or a rerun cannot resume.
+// Exit: 0 done (or already done), 2 usage / input, 3 not enough free space, 4 gate not met, 5 a check failed or a rerun cannot resume,
+// 6 stopped after F12CONV_STOP_AFTER=N layers of this run (tests).
 #include <chrono>
 
 #include "convert_common.h"
@@ -22,7 +26,11 @@ using namespace conv;
 
 namespace {
 
-void write_all(int fd, const uint8_t *p, uint64_t off, uint64_t n) {  // n and off multiples of 4 KiB
+void write_all(int fd, const uint8_t *p, uint64_t off, uint64_t n, bool seq) {  // n and off multiples of 4 KiB
+    if (seq) {  // one thread, in file order
+        if (!write_at(fd, p, off, n)) die(5, std::string("a write failed: ") + strerror(errno));
+        return;
+    }
     std::atomic<bool> bad{false};
     par((n + kChunk - 1) / kChunk, [&](size_t i, int) {
         const uint64_t o = i * kChunk, len = std::min(kChunk, n - o);
@@ -54,6 +62,7 @@ int main(int argc, char **argv) {
     int group = 32;
     double min_free_gb = 100;
     std::string tag = "unknown", model_type = "unknown";
+    bool seq = true;  // --write seq (default): one thread writes each group in file order; par: all threads write 8 MiB chunks at once
     int a = 1;
     for (; a < argc && !strncmp(argv[a], "--", 2); a += 2) {
         if (a + 1 >= argc) die(2, "usage");
@@ -63,9 +72,10 @@ int main(int argc, char **argv) {
         else if (k == "--min-free-gb") min_free_gb = atof(v.c_str());
         else if (k == "--tag") tag = v;
         else if (k == "--model-type") model_type = v;
+        else if (k == "--write" && (v == "seq" || v == "par")) seq = v == "seq";
         else die(2, "unknown option " + k);
     }
-    if (argc - a < 3) die(2, "usage: f12conv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] CKPT OUT PATTERN...");
+    if (argc - a < 3) die(2, "usage: f12conv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] [--write seq|par] CKPT OUT PATTERN...");
     const std::string ckpt = argv[a], out = argv[a + 1];
     std::vector<std::string> pats(argv + a + 2, argv + argc);
     f12::crc32c(0, "", 0);  // the table, before any thread
@@ -195,10 +205,13 @@ int main(int argc, char **argv) {
         std::vector<IndexEntry> lidx((size_t)E * nt);
         std::string lstats;
         uint64_t worst = 0;
+        double t_read = 0, t_enc = 0, t_write = 0, t_sync = 0, t_back = 0, tq = secs();
+        auto lap = [&](double &acc) { const double t = secs(); acc += t - tq, tq = t; };
         for (int e0 = 0; e0 < E; e0 += group) {
             const int ng = std::min(group, E - e0);
             std::vector<const uint8_t *> src(nt);
             for (int t = 0; t < nt; t++) src[t] = read_range(sfd[ly.src[t].shard], ly.src[t].off + (uint64_t)e0 * ly.src[t].raw, (uint64_t)ng * ly.src[t].raw, sbuf[t]);
+            lap(t_read);
             obuf.get((size_t)ng * stride);
             std::vector<std::vector<uint16_t>> esc((size_t)ng * nt);
             std::atomic<bool> bad{false};
@@ -222,8 +235,11 @@ int main(int argc, char **argv) {
                 x.crc_block = f12::crc32c(0, b, s.bytes), x.esc = (uint32_t)esc[i].size(), x.first = (uint32_t)first[i];
             });
             if (bad) die(5, "escape list index overflow");
-            write_all(wfd, obuf.p, (uint64_t)e0 * stride, (uint64_t)ng * stride);
+            lap(t_enc);
+            write_all(wfd, obuf.p, (uint64_t)e0 * stride, (uint64_t)ng * stride, seq);
+            lap(t_write);
             if (fdatasync(wfd)) die(5, "fdatasync " + fpart);
+            lap(t_sync);
             // read back from the drive, decode, compare with the official bytes still in memory
             {
                 const int rfd = open_direct(fpart, O_RDONLY);
@@ -245,6 +261,7 @@ int main(int argc, char **argv) {
                 });
                 if (differ) die(5, "layer " + std::to_string(ly.L) + ": " + std::to_string(differ.load()) + " blocks read back differ");
             }
+            lap(t_back);
             for (int g = 0; g < ng; g++)
                 for (int t = 0; t < nt; t++) {
                     const IndexEntry &x = lidx[(size_t)(e0 + g) * nt + t];
@@ -271,10 +288,16 @@ int main(int argc, char **argv) {
         fflush(fp), fsync(fileno(fp));
         printf("f12conv: layer %d: %zu escapes (%.2e of values, most in a block %llu), verified, %.0f s\n", ly.L, lesc.size(),
                lesc.size() / ((double)raw_e / 2 * E), (unsigned long long)worst, secs());
+        printf("f12conv: layer %d: read %.2f s, encode %.2f s, write %.2f s (%s), sync %.2f s, read back + check %.2f s\n", ly.L, t_read, t_enc,
+               t_write, seq ? "one thread in file order" : "--write par", t_sync, t_back);
         fflush(stdout);
         if (2.0 * esc_total > 0.01 * raw_total) {
             printf("f12conv: the escape list passes 1%% of the BF16 bytes: not converted\n");
             return 4;
+        }
+        if (const char *sa = getenv("F12CONV_STOP_AFTER"); sa && li + 1 - done >= (size_t)atoi(sa)) {  // tests: a run cut short
+            printf("f12conv: stopped after %s layers (F12CONV_STOP_AFTER)\n", sa);
+            return 6;
         }
     }
     fclose(fe), fclose(fi), fclose(fs), fclose(fp);
