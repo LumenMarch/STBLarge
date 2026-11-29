@@ -87,7 +87,7 @@ The speed-ups verified on each model are on by default; no environment variable 
 
 - The names the load looks for (with the manifest the converter writes last; a directory without it does not count): `<checkpoint>.f12` (`f12.manifest`), `<checkpoint>.f12res` (`res.manifest`), `<checkpoint>.entx64` (`entx.manifest`, looked for first), `<checkpoint>.ent` (`ent.manifest`). With a Hugging Face repo name as the model, `<checkpoint>` is the snapshot directory in the download cache, and the converters' default output goes beside it.
 - To leave one out: `=0` (`STBL_F12=0`, `STBL_F12_RES=0`, `STBL_ENT=0`). `=1` or `=<dir>` require the copy as before: without it the load stops with an error.
-- The copies turned on this way refuse a few experimental switches (each section's "refuses"): with those set, add the matching `=0`.
+- With a switch set that a copy refuses (each section's "refuses"), the copy is not turned on by default: an off line names that switch. With `=1` / `=<dir>` and such a switch set, the load stops with the error as before.
 
 ### Lossless expert stores (optional)
 
