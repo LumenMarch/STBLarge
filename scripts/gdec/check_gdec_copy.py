@@ -9,6 +9,7 @@ import sys
 root = sys.argv[1] if len(sys.argv) > 1 else "."
 orig_src = open(f"{root}/stbl/core/ent_store.cu").read().split("\n")
 copy_src = open(f"{root}/stbl/core/gdec_store.cu").read().split("\n")
+copy_src += open(f"{root}/stbl/core/gdec_reader.cuh").read().splitlines()
 NAMES = ["ent_hist", "ents::worker", "ent_read_bytes", "ent_start", "ent_cache_check", "ent_bufs", "uring_loop_ent"]
 bad = 0
 for name in NAMES:

@@ -9,3 +9,5 @@ void gdec_open(stbl_model *m);                            // after the reader's 
 int gdec_extra(const stbl_model *m);                      // reader buffers it holds pieces in (STBL_GDEC_HOLD), beside the reader's depth
 void gdec_uring_loop(stbl_model *m);                      // the io_uring reader of an x64 directory (instead of uring_loop_ent)
 void gdec_close(stbl_model *m);                           // after the reader has stopped (in place of ent_close)
+void kc11_uring_loop(stbl_model *m);
+void (*gdec_reader_for(const stbl_model *m))(stbl_model *);

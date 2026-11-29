@@ -456,8 +456,8 @@ def round_kernel(number):
                     lines.append(f"|{cell}|" + "|".join(fmt(v, 3) for v in values) + "|")
     failed = [k for k, v in gl["verify"].items() if not v["ok"]]
     if number == 11:
-        lines += ["", "|矩阵|分片数|转码 kc11 / P7 µs|从 x64 落槽 kc11 / P7 µs|",
-                  "|---|---:|---:|---:|"]
+        lines += ["", "|矩阵|分片数|转码 kc11 / P7 µs|从 x64 落槽 kc11 / P7 µs|同片 kc11 − P7 µs（中位）|",
+                  "|---|---:|---:|---:|---:|"]
         for kind in ("gate","down","edge"):
             matrices = gl["groups"][kind]["kc11"]
             pieces = [p for m in matrices for p in m["pieces"]]
@@ -470,7 +470,8 @@ def round_kernel(number):
                 missing.append(kind+" pieces")
             times = [fmt(statistics.median(p["median_us"][a] for p in pieces)) for a in
                      ("kc11","p7","x64_kc11","x64_p7")]
-            lines.append(f"|{kind}|{len(pieces)}|{times[0]} / {times[1]}|{times[2]} / {times[3]}|")
+            delta = statistics.median(p["x64_delta_us"] for p in pieces)
+            lines.append(f"|{kind}|{len(pieces)}|{times[0]} / {times[1]}|{times[2]} / {times[3]}|{delta:+.1f}|")
         lines += ["", "|H 格|生产入口 µs|生产 / kc10|", "|---|---:|---:|"]
         for cell in cells:
             v = t(cells,cell,"H","kc11")

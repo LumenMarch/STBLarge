@@ -116,8 +116,10 @@ def land(lib, host, kh, put, weights, scales, g, report):
                     end = first+piece == count
                     band = int(offsets[(first+piece)//8192])-int(offsets[first//8192])
                     escapes = int(eoffs[r+nr])-int(eoffs[r])
+                    medians = {a:float(np.median(v)) for a,v in times.items()}
                     pieces.append({"first":first, "x64_bytes":n, "times_us":times,
-                        "median_us":{a:float(np.median(v)) for a,v in times.items()},
+                        "median_us":medians, "x64_delta_us":medians["x64_kc11"]-medians["x64_p7"],
+                        "x64_kc11_scratch_read":piece, "x64_kc11_scratch_written":piece,
                         "logical_read":{"kc11":piece+nr+4*(piece//8192+1),"p7":piece+nr+32*(4+4+2*2)},
                         "logical_written":{"kc11":piece//1024*908+nr+band+8*end,
                                            "p7":piece*7//8+5*nr+escapes+4*end}})
