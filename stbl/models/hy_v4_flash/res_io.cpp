@@ -132,9 +132,17 @@ HyResIo *hy_res_io_open(const char *sw, const StDir *f, int scout_q4, const stbl
 const char *hy_res_io_auto(const StDir *f) {
     const std::string &p0 = f->paths.at(0);
     const std::string dir = p0.substr(0, p0.rfind('/')) + ".f12res";
-    if (access((dir + "/res.manifest").c_str(), F_OK) == 0) return "1";
-    fprintf(stderr, "stbl: STBL_F12_RES: off (no %s/res.manifest; =1 or a directory requires one)\n", dir.c_str());
-    return nullptr;
+    if (access((dir + "/res.manifest").c_str(), F_OK) != 0) {
+        fprintf(stderr, "stbl: STBL_F12_RES: off (no %s/res.manifest; =1 or a directory requires one)\n", dir.c_str());
+        return nullptr;
+    }
+    // STBL_HY_SCOUT_Q4 set (hy_config's parse; hy_res_io_open refuses it): gives way.
+    const char *e = getenv("STBL_HY_SCOUT_Q4");
+    if (e && e[0] && (atoi(e) & 3)) {
+        fprintf(stderr, "stbl: STBL_F12_RES: off (STBL_HY_SCOUT_Q4=%s is set and %s does not run with it; =1 or a directory with it stops with that error)\n", e, dir.c_str());
+        return nullptr;
+    }
+    return "1";
 }
 
 void hy_res_io_f12_auto(const StDir *f) {
@@ -142,8 +150,15 @@ void hy_res_io_f12_auto(const StDir *f) {
     if (v && v[0]) return;
     const std::string &p0 = f->paths.at(0);
     const std::string dir = p0.substr(0, p0.rfind('/')) + ".f12";
-    if (access((dir + "/f12.manifest").c_str(), F_OK) == 0) setenv("STBL_F12", dir.c_str(), 1);
-    else fprintf(stderr, "stbl: STBL_F12: off (no %s/f12.manifest; =1 or a directory requires one)\n", dir.c_str());
+    if (access((dir + "/f12.manifest").c_str(), F_OK) != 0) {
+        fprintf(stderr, "stbl: STBL_F12: off (no %s/f12.manifest; =1 or a directory requires one)\n", dir.c_str());
+        return;
+    }
+    // STBL_ENT set (dvs::on; one derived expert store a load): gives way. STBL_NURSERY is not refused here: it never opens on this
+    // model (nursery_open needs scales read with the codes, sdiv > 0; these experts have none), so m->f12 && m->nur_n never holds.
+    const char *x = getenv("STBL_ENT");
+    if (x && x[0] && strcmp(x, "0")) fprintf(stderr, "stbl: STBL_F12: off (STBL_ENT=%s is set and %s does not run with it; =1 or a directory with it stops with that error)\n", x, dir.c_str());
+    else setenv("STBL_F12", dir.c_str(), 1);
 }
 
 int hy_res_io_find(HyResIo *r, const StDir *f, const char *name, int rows, int k, HyResMat *out, char *err, int n) {
