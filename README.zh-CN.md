@@ -75,23 +75,37 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
 - 两种模式，输出相同：`--mode turbo`（整机只跑 STBLarge，最快）；`--mode agent`（留 15 GiB 内存给其他服务，`serve` 默认）。专家缓存按空闲内存自动定大小。
 - 每台机器第一次载入时实测一次 SSD 读盘速度、读盘起步延迟和 GPU 读带宽（约 0.8 秒），存进状态目录（`~/.cache/stblarge`，或 `--state-dir`）的 `calib.json`，以后载入直接读这个文件。盘速用 2 MiB 的 O_DIRECT 读、在专家里随机取位置、按 io_uring 的深度测，每遍 1 GiB、测 5～10 遍；测量期间盘上有别的读写、或各遍相差太大时，这个值只用于本次载入，下次载入重测。预读深度等开关按这些数和模型的形状推出（`STBL_CALIB=redo` 重测；`STBL_DISK_GBPS` 固定盘速，单位是这个自测法下的 GB/s：参考机 10.72）。
 
+### 第一次用：每个模型要准备什么
+
+各模型验证过的提速默认都开着，不用设环境变量。只有下表的派生副本要先跑一次转换器生成（只用 CPU）：它们放在检查点旁的约定位置，载入时自动找到并使用；没生成的那一项，载入时打一行 `off` 说明、照常读官方权重（输出相同，只是慢）。
+
+| 模型 | 第一次要跑的转换 | 耗时 / 占盘（DGX Spark 实测） | 不做会怎样（开发期实测） |
+|---|---|---|---|
+| DeepSeek-V4.1-Flash-1017 | 不用 | — | — |
+| Hy4-flash | ① `make -C stbl f12conv && stblarge f12-convert tencent/Hy4-flash` → `<检查点>.f12`；② `make -C stbl f12resconv` 后跑下文「常驻注意力矩阵打包」一节的命令 → `<检查点>.f12res` | ① 约 8 分钟 / 225 GB；② 约 3 分钟 / 6.4 GB | 读官方 BF16：没有 ① 解码慢到 1/1.42～1/1.81，没有 ② 再慢约 6%～8% |
+| GLM-5.3-Flash | ① `make -C stbl entconv entxconv && stblarge ent-convert zai-org/GLM-5.3-Flash && stblarge entx-convert zai-org/GLM-5.3-Flash` → `<检查点>.ent`、`<检查点>.entx64`；② `make -C stbl f12resconv` 后跑下文 GLM「常驻注意力矩阵打包」一节的命令 → `<检查点>.f12res` | ① 约 4 + 5 分钟 / 257 + 259 GB（稀疏文件；有 `.entx64` 后载入不再读 `.ent`）；② 不到 1 分钟 / 6.9 GB | 读官方 FP8、GPU 解码与 7 位缓存不开：`.ent` 快 ×1.08～×1.16，x64 副本再快约 2%～6%；没有 ② 再慢约 4%～5% |
+
+- 载入自动找的名字（目录里要有转换器最后写的清单，没有清单的不算）：`<检查点>.f12`（`f12.manifest`）、`<检查点>.f12res`（`res.manifest`）、`<检查点>.entx64`（`entx.manifest`，先找）、`<检查点>.ent`（`ent.manifest`）。模型参数是 Hugging Face 仓库名时，`<检查点>` 是下载缓存里那份快照的目录，转换器的默认输出就在它旁边。
+- 某一项不想用：设 `=0`（`STBL_F12=0`、`STBL_F12_RES=0`、`STBL_ENT=0`）。设 `=1` 或 `=<目录>` 时照旧要求副本必须在，不在就报错停下。
+- 自动开的副本与几个实验开关不兼容（见各节的「拒绝」）：设那些开关时另加对应的 `=0`。
+
 ### 无损专家存储（可选）
 
-两个模型可以从盘上一份更小的副本读路由专家，解码后与官方字节逐位相同（输出逐 token 相同，全词表 logits 逐位相同）。每份检查点转换一次，之后用开关启用；不设开关时照旧读官方权重，设了而副本与检查点对不上时载入报错退出。
+两个模型可以从盘上一份更小的副本读路由专家，解码后与官方字节逐位相同（输出逐 token 相同，全词表 logits 逐位相同）。每份检查点转换一次；副本在检查点旁的约定位置时，不设开关载入就用它，不在时打一行 off、照旧读官方权重；副本与检查点对不上时载入报错退出（不会悄悄退回官方权重）。
 
 | 模型 | 存储 | 生成 | 启用 | 占盘 |
 |---|---|---|---|---|
-| Hy4-flash（BF16 专家） | 12 位打包，专家核内解码；缓存里存打包形式（约多放 32% 的专家） | `make -C stbl f12conv && stblarge f12-convert tencent/Hy4-flash` | `STBL_F12=1` | 约专家字节的 0.76 倍（225 GB） |
-| GLM-5.3-Flash（FP8 专家） | 指数熵编码，片落地时由 CPU 线程解码 | `make -C stbl entconv && stblarge ent-convert zai-org/GLM-5.3-Flash` | `STBL_ENT=1` | 约专家字节的 0.83 倍（约 259 GB，稀疏文件） |
-| GLM-5.3-Flash（上面那份的 x64 副本） | 同样的编码，换成 GPU 能解的布局；缓存按 7 位紧凑格式存（约多放 9% 的专家） | `make -C stbl entxconv && stblarge entx-convert zai-org/GLM-5.3-Flash` | `STBL_ENT=<检查点>.entx64` | 与 .ent 相当 |
+| Hy4-flash（BF16 专家） | 12 位打包，专家核内解码；缓存里存打包形式（约多放 32% 的专家） | `make -C stbl f12conv && stblarge f12-convert tencent/Hy4-flash` | 默认（有 `<检查点>.f12` 时） | 约专家字节的 0.76 倍（225 GB） |
+| GLM-5.3-Flash（FP8 专家） | 指数熵编码，片落地时由 CPU 线程解码 | `make -C stbl entconv && stblarge ent-convert zai-org/GLM-5.3-Flash` | 默认（有 `<检查点>.ent`、没有 `.entx64` 时） | 约专家字节的 0.83 倍（约 259 GB，稀疏文件） |
+| GLM-5.3-Flash（上面那份的 x64 副本） | 同样的编码，换成 GPU 能解的布局；缓存按 7 位紧凑格式存（约多放 9% 的专家） | `make -C stbl entxconv && stblarge entx-convert zai-org/GLM-5.3-Flash` | 默认（有 `<检查点>.entx64` 时） | 与 .ent 相当 |
 
-- 副本放在检查点旁（`<检查点>.f12`、`<检查点>.ent`；别处用 `--out` 与 `STBL_F12=<目录>` / `STBL_ENT=<目录>`），另外保留 100 GB 空闲（`--min-free-gb`）。转换器每层写完都回读、与官方字节逐字节比对后才保留，中断后可续跑，最后才写清单（记着检查点的身份）；载入时核对清单，并随机抽几个专家解码后与官方比对。一次载入只用一种。
+- 副本放在检查点旁（`<检查点>.f12`、`<检查点>.ent`、`<检查点>.entx64`：载入自动找这几个名字；放别处用 `--out`，载入时用 `STBL_F12=<目录>` / `STBL_ENT=<目录>` 指明），另外保留 100 GB 空闲（`--min-free-gb`）。转换器每层写完都回读、与官方字节逐字节比对后才保留，中断后可续跑，最后才写清单（记着检查点的身份）；载入时核对清单，并随机抽几个专家解码后与官方比对。一次载入只用一种。
 - 拷贝 `.ent` 目录请用 `cp` 或 `rsync -S`（它是稀疏文件）。
 
 #### Hy4-flash：专家 12 位打包（`STBL_F12`）
 
 - **写盘：** 转换器的线程只做编码，每组专家由一个线程按文件内顺序写入，文件在盘上就是顺序的（16 线程同时写出来的在引擎里慢 1%～2%）。`--write par` 是旧写法，只为对照。
-- **显式开启：** `STBL_F12=1`（或 `STBL_F12=<目录>`），默认永远不开。
+- **默认开：** 检查点旁有 `<检查点>.f12`（含 `f12.manifest`）时，不设开关载入就用它；没有时打一行 off、读官方 BF16 专家。`STBL_F12=0` 关；`STBL_F12=1` / `=<目录>` 要求目录必须在。
 - **做了什么：** BF16 专家权重存成 12 位码加一份转义表（152.7 MB，放在设备上）；专家核边读边解码，缓存里存打包形式，约多放 32% 的专家。输出逐 token 相同，全词表 logits 逐位相同。
 - **实测（开发期，两样本，同一构建，自然长度）：** en-story ×1.42、c-hashtable ×1.81（解码 tok/s）；每 token 读的冷字节降到约 0.48 倍。
 - 载入时派生的预读个数与 `SPEC_CAP` 按官方专家字节算，不随存储变（DGX Spark 上是 7 / 44，与不开时相同）。
@@ -100,7 +114,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
 #### Hy4-flash：常驻注意力矩阵打包（`STBL_F12_RES`）
 
 - **生成副本**（每个检查点一次，只用 CPU，约 3 分钟）：`make -C stbl f12resconv`，然后 `stbl/f12resconv --model-type hy_v4_flash <检查点> <检查点>.f12res 'model.layers.{L}.self_attn.linear_gate.weight' 'model.layers.{L}.self_attn.q_b_proj.weight' 'model.layers.{L}.self_attn.o_proj.weight'`。每块先从盘回读、解码后与官方字节比对再保留；清单（检查点身份、每个矩阵的位置、形状与 CRC32C）最后写。
-- **显式开启：** `STBL_F12_RES=1`（或 `STBL_F12_RES=<目录>`），默认永远不开；开不开 `STBL_F12` 都可以，拒绝与 `STBL_HY_SCOUT_Q4` 同开。
+- **默认开：** 检查点旁有 `<检查点>.f12res`（含 `res.manifest`）时载入就用它；没有时打一行 off、常驻矩阵照旧是 BF16。`STBL_F12_RES=0` 关；`STBL_F12_RES=1` / `=<目录>` 要求目录必须在。开不开 `STBL_F12` 都可以；拒绝与 `STBL_HY_SCOUT_Q4` 同开。
 - **做了什么：** 每层的 linear_gate、q_b_proj、o_proj 以按宽行 GEMV 读法排布的 12 位形式常驻（约为 BF16 字节的 0.75 倍）；GEMV 核边读边解码，结果与 BF16 矩阵逐位相同。载入时核每块的 CRC32C 与行记录，并随机解码几个矩阵与官方字节比对（`STBL_F12_RES_SAMPLE`，默认 4）。
 - **实测（开发期，三样本，开 `STBL_F12=1`，打包全部 126 个矩阵）：** 解码 tok/s en-story +8.02%、zh-essay +8.36%、c-hashtable +5.92%；常驻 14.9 → 12.9 GB；载入 56.7 → 45.0 s；专家缓存槽多约 220 个。
 
@@ -112,7 +126,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
   - DGX Spark 上约 4 分钟（16 线程；`--threads`，默认用全部 CPU）。
   - 线程只做编码，由一个写线程按文件内顺序写每个层文件，文件在盘上就是顺序的（多线程同时写出来的文件在盘上是乱的，读起来慢约 3%～10%）。`--write par` 是各线程同时写，只为对照。
   - 每层写完都回读、解码后与官方字节逐字节比对才保留；中断后可续跑；最后才写清单（检查点的身份、索引与码表的 CRC32C）。
-- **显式开启：** `STBL_ENT=1`（或 `STBL_ENT=<目录>`），默认永远不开。
+- **默认开：** 不设 `STBL_ENT` 时，检查点旁有 x64 副本 `<检查点>.entx64`（下一节）就用它，否则有 `<检查点>.ent` 就用它；都没有时打一行 off、读官方 FP8 专家。`STBL_ENT=0` 关；`STBL_ENT=1`（`.ent`）/ `=<目录>` 要求目录必须在。
   - 载入时核对清单与检查点，并随机解码 4 个专家与官方比对（`STBL_ENT_SAMPLE`），对不上就报错退出。
   - 需要 io_uring 读盘（默认）；拒绝 `STBL_URING=0`、`STBL_NURSERY`、`STBL_DIRECT_SLOT`、`STBL_PF_DEFER`。
 - **做了什么：** 盘上读编码后的片，CPU 线程在每个 2 MiB 片落地时解码，缓存和 GPU 看到的是官方 FP8 字节；输出逐 token 相同，全词表 logits 逐位相同。
@@ -129,7 +143,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
 #### GLM-5.3-Flash：GPU 解码与 7 位缓存（x64 副本）
 
 - **生成副本**（每份一次，只用 CPU，从 `.ent` 副本转）：`make -C stbl entxconv && stblarge entx-convert zai-org/GLM-5.3-Flash` 写出 `<检查点>.entx64`（约 259 GB，稀疏文件；DGX Spark 上约 5 分钟；每片与官方字节核对后才保留，最后写清单；与 entconv 一样由一个写线程按文件内顺序写）。用 `.entx64` 副本载入时不读 `.ent`。
-- **用这份副本时默认开：** `STBL_ENT=<检查点>.entx64`。x64 副本上 GPU 解码、CPU 解码变体与 7 位缓存一起开（`STBL_GDEC_AUTO`，默认 1）；`STBL_GDEC=0` / `STBL_GDEC_XDEC=0` / `STBL_GDEC_P7=0` 单独关掉一项，`STBL_GDEC_AUTO=0` 三项都关。别的目录什么都不变、不打任何行。7 位缓存不与 `STBL_URING=0`、`STBL_NURSERY`、`STBL_DIRECT_SLOT` 同开。
+- **默认开：** 检查点旁有 `<检查点>.entx64` 时不设 `STBL_ENT` 载入就用它（别处的用 `STBL_ENT=<目录>`）。x64 副本上 GPU 解码、CPU 解码变体与 7 位缓存一起开（`STBL_GDEC_AUTO`，默认 1）；`STBL_GDEC=0` / `STBL_GDEC_XDEC=0` / `STBL_GDEC_P7=0` 单独关掉一项，`STBL_GDEC_AUTO=0` 三项都关。别的目录什么都不变、不打任何行。7 位缓存不与 `STBL_URING=0`、`STBL_NURSERY`、`STBL_DIRECT_SLOT` 同开。
 - **做什么：** 层在等的片在主计算流空闲时由 GPU 解码，其余由 CPU 线程解；缓存里每个专家按 7 位紧凑格式存（专家核暂存时还原 FP8），约 FP8 字节的 0.92 倍，多放约 9% 的专家。输出逐 token 相同，全词表 logits 逐位相同。
 - **实测（开发期，五样本，512～1536 token，对比推荐配置的 `.ent`）：** 解码 tok/s c-hashtable +5.85%、en-story +2.96%、zh-essay +1.98%、lbw-en-98 +5.51%、bfcl-simple_python_0 +5.74%；没有样本变慢。
 
@@ -141,7 +155,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
 - **GLM-5.3-Flash 上默认开：** 检查点旁有 `<检查点>.f12res`（含 `res.manifest`）时载入就用它；没有时打一行 off、照常载入。`STBL_F12_RES=0` 关；`STBL_F12_RES=1` / `=<目录>` 要求目录必须在（同 Hy4-flash）。开不开 `STBL_ENT` 都可以。
 - **做了什么：** KDA 注意力的 q / k / v / o 投影以 12 位宽行形式常驻，走与 Hy4-flash 相同的 GEMV 核，结果与 BF16 矩阵逐位相同。分层预填每遍把每层的四个矩阵解回 BF16 一次，放在预填期间从专家缓存借的 268 MB 里，再走与官方矩阵相同的预填 GEMM。
 - **实测（开发期，三样本，512 token，对比同样开 `STBL_ENT=1 STBL_EVICT_TAIL=3072 STBL_EVICT_LONG=1024,3072,256` 而不开打包）：** 解码 tok/s en-story +5.26%、zh-essay +5.06%、c-hashtable +4.39%；专家缓存槽多约 100 个（常驻 9.13 → 6.89 GB），打包后的注意力核每 token 读得更少。
-- **GLM-5.3-Flash 的默认：** 检查点旁有 `.f12res` 与 `.entx64` 副本时，只要 `STBL_ENT=<检查点>.entx64`：常驻打包、GPU 解码与 7 位缓存都开，淘汰尾长取缓存槽数的 0.72 倍（`STBL_GLM_EVICT_FRAC`，默认 0.72；设 0 回到按权重派生的 768），DGX Spark 上 7 位缓存时约 3400；输出过 1024 个位置后尾 3072、半衰 256（按权重派生的值）。手动设的 `STBL_EVICT_TAIL` / `STBL_EVICT_LONG` 优先。用 `.ent` 副本（`STBL_ENT=1`）时默认相同，走 CPU 解码。
+- **GLM-5.3-Flash 的默认：** 检查点旁有 `.f12res` 与 `.entx64` 副本时什么都不用设：常驻打包、GPU 解码与 7 位缓存都开，淘汰尾长取缓存槽数的 0.72 倍（`STBL_GLM_EVICT_FRAC`，默认 0.72；设 0 回到按权重派生的 768），DGX Spark 上 7 位缓存时约 3400；输出过 1024 个位置后尾 3072、半衰 256（按权重派生的值）。手动设的 `STBL_EVICT_TAIL` / `STBL_EVICT_LONG` 优先。只有 `.ent` 副本（或 `STBL_ENT=1`）时默认相同，走 CPU 解码。
 
 ## 服务
 

@@ -58,7 +58,7 @@ def convert(kind, argv):
     prog = f"stblarge {kind}-convert"
     ap = argparse.ArgumentParser(prog=prog, description=f"{what} ({sw}), in a directory beside it by default.")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
-    ap.add_argument("--out", help=f"output directory (default: the checkpoint directory + {ext}, what {sw}=1 reads)")
+    ap.add_argument("--out", help=f"output directory (default: the checkpoint directory + {ext}, what {sw}=1 reads and a load without {sw} looks for, on the recipes that default to it)")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--min-free-gb", type=float, default=100, help="free space to keep besides the output (default 100)")
     a = ap.parse_args(argv)
@@ -83,7 +83,7 @@ def entx_convert(argv):
                                  "(stbl/entxconv.cpp), which STBL_GDEC and STBL_GDEC_P7 read; in a directory beside it by default.")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
     ap.add_argument("--src", help="the STBL_ENT directory it converts (default: the checkpoint directory + .ent, ent-convert's)")
-    ap.add_argument("--out", help="output directory (default: the checkpoint directory + .entx64, what STBL_ENT=DIR names)")
+    ap.add_argument("--out", help="output directory (default: the checkpoint directory + .entx64, what a GLM-5.3-Flash load without STBL_ENT looks for first)")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--min-free-gb", type=float, default=100, help="free space to keep besides the output (default 100)")
     a = ap.parse_args(argv)

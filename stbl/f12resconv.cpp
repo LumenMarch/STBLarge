@@ -1,6 +1,6 @@
 // f12resconv: the converter of STBL_F12_RES (core/wv12_format.h). Reads a checkpoint's resident BF16 matrices named by the
 // patterns (Hy4-flash: every layer's linear_gate, q_b_proj and o_proj) and writes their wv12 blocks into res.bin of a directory
-// beside the checkpoint (`<checkpoint>.f12res`, what STBL_F12_RES=1 reads; the checkpoint is only read), then res.manifest (written last: the
+// beside the checkpoint (`<checkpoint>.f12res`, what STBL_F12_RES=1 reads and a load without the switch uses; the checkpoint is only read), then res.manifest (written last: the
 // checkpoint's identity as conv::identity writes it, and per matrix its tensor, shard, offset, shape, block offset, block bytes
 // escapes and CRC32C). res.bin is written as res.bin.part (all-zero 4 KiB pages left as holes), every block read back from the drive (O_DIRECT where the file system has
 // it), decoded and compared byte for byte with the official bytes, and only then renamed. No resume: a run takes about a
