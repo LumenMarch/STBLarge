@@ -1,0 +1,283 @@
+{
+ "gate_ok": false,
+ "G1": false,
+ "G2": true,
+ "G3": false,
+ "v0": "V0 DIFFER",
+ "cmp_build_rc": 1,
+ "fn_cmp_rc": 1,
+ "protected": 273,
+ "wrappers": 153,
+ "prot_changed": [
+  "gdec_start",
+  "stbl_gemv_fp8b_cols_p7c"
+ ],
+ "hot": {
+  "gdec_take3": "same",
+  "gdec_take": "same",
+  "gdec_versus_cpu": "same",
+  "gdec_bufs": "same",
+  "gdec_pump": "same",
+  "gdec_done": "same",
+  "gdec_cache_check": "same",
+  "gdec_uring_loop": "same",
+  "gdec_worker": "same",
+  "gdec_cpu_busy": "same",
+  "gdec_land": "same",
+  "gdec_launch": "same",
+  "gdec_start": "differ",
+  "gdec_p7_back": "same",
+  "stbl_gdec_launch7": "same",
+  "stbl_gdec_launch": "same",
+  "glm_expert_batch_p7": "same",
+  "glm_expert_gemv_p7": "same",
+  "stbl_gemv_fp8b_cols_p7c": "differ"
+ },
+ "hot_diff": {
+  "gdec_take3": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_take": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_versus_cpu": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_bufs": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_pump": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_done": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_cache_check": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_uring_loop": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_worker": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_cpu_busy": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_land": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_launch": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "gdec_start": {
+   "a": 1,
+   "b": 1,
+   "code": "differ",
+   "file": "/home/sparky/workspace/stblarge-kc12-s1-1129/s1/fncmp/hot/gdec_start.diff.txt"
+  },
+  "gdec_p7_back": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "stbl_gdec_launch7": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "stbl_gdec_launch": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "glm_expert_batch_p7": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "glm_expert_gemv_p7": {
+   "a": 1,
+   "b": 1,
+   "code": "same"
+  },
+  "stbl_gemv_fp8b_cols_p7c": {
+   "a": 1,
+   "b": 1,
+   "code": "differ",
+   "file": "/home/sparky/workspace/stblarge-kc12-s1-1129/s1/fncmp/hot/stbl_gemv_fp8b_cols_p7c.diff.txt"
+  }
+ },
+ "allow": {
+  "stbl_p7c_decide": "differ",
+  "gdec_xopen": "differ",
+  "gdec_p7_open": "differ",
+  "gdec_open": "differ",
+  "gdec_close": "differ",
+  "load": "differ",
+  "uring_open": "differ",
+  "GlmRecipe::load": "differ"
+ },
+ "kernels": "核（cmp_build）：372 / 380 个，不同 0；只在 B 且在 --new-kernel 名单里的 8 个：通过",
+ "kernels_only_b": [
+  "_ZN<id>11k_kc10_colsILb0ELi0EEEvNS_6P7ColsEii",
+  "_ZN<id>11k_kc10_colsILb0ELi16EEEvNS_6P7ColsEii",
+  "_ZN<id>11k_kc10_colsILb0ELi32EEEvNS_6P7ColsEii",
+  "_ZN<id>11k_kc10_colsILb1ELi0EEEvNS_6P7ColsEii",
+  "_ZN<id>11k_kc10_colsILb1ELi16EEEvNS_6P7ColsEii",
+  "_ZN<id>11k_kc10_colsILb1ELi32EEEvNS_6P7ColsEii",
+  "_ZN<id>11k_kc11_backENS_5P7MatEPhijj",
+  "_ZN<id>11k_kc11_packEPKhPhS1_N4kc106LayoutEiijjj"
+ ],
+ "kernels_only_a": [],
+ "kernels_new_count": {
+  "k_kc10_cols": 6,
+  "k_kc11_pack": 1,
+  "k_kc11_back": 1
+ },
+ "ref_kernels": {
+  "k_fp8b_p7c_colsILi1ELi0E": [
+   true,
+   true
+  ],
+  "k_fp8b_mmad_colsILi1E": [
+   true,
+   true
+  ]
+ },
+ "outside": [
+  "代码变：pdl_on"
+ ],
+ "listed": {
+  "代码变（名单内）": [
+   "DsRecipe::meta",
+   "__sti____cudaRegisterAll",
+   "ds_weights",
+   "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > std::operator+<char, std::char_traits<char>, std::allocator<char> >"
+  ],
+  "只在 B（名单内）": [
+   "GdecWork& std::deque<GdecWork, std::allocator<GdecWork> >::emplace_back<GdecWork>",
+   "__device_stub__ZN<id>11k_kc11_backENS_5P7MatEPhijj",
+   "__device_stub__ZN<id>11k_kc11_packEPKhPhS1_N4kc106LayoutEiijjj",
+   "__gnu_cxx::__enable_if<std::__is_random_access_iter<unsigned long*, std::iterator_traits<unsigned long*>::iterator_category>::__value, std::_Deque_iterator<unsigned long, unsigned long&, unsigned long*> >::__type std::__copy_move_a1<true, unsigned long*, unsigned long>",
+   "__gnu_cxx::__enable_if<std::__is_random_access_iter<unsigned long*, std::iterator_traits<unsigned long*>::iterator_category>::__value, std::_Deque_iterator<unsigned long, unsigned long&, unsigned long*> >::__type std::__copy_move_backward_a1<true, unsigned long*, unsigned long>",
+   "gdec_kc11_open",
+   "gdec_kc11_pack",
+   "gdec_reader_for",
+   "glm_expert_batch_10",
+   "glm_expert_gemv_10",
+   "int kc10_dispatch<false>",
+   "int kc10_dispatch<true>",
+   "k_kc11_back",
+   "k_kc11_pack",
+   "kc11::index_matrix",
+   "kc11_back",
+   "kc11_bufs",
+   "kc11_cache_check",
+   "kc11_cpu_busy",
+   "kc11_done",
+   "kc11_h",
+   "kc11_h3",
+   "kc11_hist",
+   "kc11_idle",
+   "kc11_index_bytes",
+   "kc11_land",
+   "kc11_launch",
+   "kc11_orig",
+   "kc11_p7_place",
+   "kc11_pump",
+   "kc11_read_bytes",
+   "kc11_seg",
+   "kc11_spin",
+   "kc11_start",
+   "kc11_take",
+   "kc11_take3",
+   "kc11_uring_loop",
+   "kc11_versus_cpu",
+   "kc11_wait",
+   "kc11_worker",
+   "stbl_gemv_fp8b_cols_kc10",
+   "stbl_kc10_p7c",
+   "stbl_kc11_back",
+   "stbl_kc11_index",
+   "stbl_kc11_pack",
+   "stbl_kc11_pack_host",
+   "stbl_p7c_layout10",
+   "std::_Deque_base<unsigned long, std::allocator<unsigned long> >::~_Deque_base",
+   "std::deque<unsigned long, std::allocator<unsigned long> >::_M_erase",
+   "std::thread::_State_impl<std::thread::_Invoker<std::tuple<kc11_bufs",
+   "unsigned long& std::deque<unsigned long, std::allocator<unsigned long> >::emplace_back<unsigned long>",
+   "void k_kc10_cols<false, 0>",
+   "void k_kc10_cols<false, 16>",
+   "void k_kc10_cols<false, 32>",
+   "void k_kc10_cols<true, 0>",
+   "void k_kc10_cols<true, 16>",
+   "void k_kc10_cols<true, 32>",
+   "void launch<P7Cols, int, int, P7Cols const&, int&, int&>"
+  ],
+  "只在 A（库模板实例）": [],
+  "布局（只差地址，不计）": [
+   "bw_probe",
+   "dslot_alloc",
+   "fp8b_dec",
+   "libcudart_static_0e26f8b6ad65a6ac108673730de43f628fb25dde",
+   "libcudart_static_10dac524d435aadb0bb1119bd5c2fe1ba79a73e8",
+   "libcudart_static_131de3d22801e6f51aef26f7f5b515a2888ba816",
+   "libcudart_static_5c0fad71aca78682d184d5aa16f443bac9d9cafa",
+   "libcudart_static_84455ef645bd64118bdb5d7187c33a7e3780ec53",
+   "libcudart_static_9068284ac9e284ca7803061182f13214c6829713",
+   "libcudart_static_af8378cefa168ec3238f4713bbf80b38355065cd",
+   "stbl_gdec_awake_role",
+   "stbl_gdec_awake_wait",
+   "stbl_p7c_shape",
+   "std::__future_base::_Async_state_commonV2::_M_complete_async",
+   "std::__future_base::_Async_state_impl<std::thread::_Invoker<std::tuple<row_batch_read",
+   "std::__future_base::_Async_state_impl<std::thread::_Invoker<std::tuple<void",
+   "std::__future_base::_Deferred_state<std::thread::_Invoker<std::tuple<row_batch_read",
+   "std::__future_base::_Deferred_state<std::thread::_Invoker<std::tuple<void",
+   "std::once_flag::_Prepare_execution::_Prepare_execution<std::call_once<void",
+   "void mx_cv<1, 2, true, false>",
+   "void mx_cv<2, 1, true, false>",
+   "void mx_cv<4, 1, true, false>"
+  ]
+ },
+ "h6_same": false,
+ "h6": [
+  "model.cu 的全局变量布局 .tbss（从段锚点起 0 / 1 个符号）：不同；只在 B _ZZN<id>11kc11_launchEP10stbl_modelRNS_9GdecStoreEliE4seen；只在 A ；偏移变了 ",
+  "model.cu 的全局变量布局 .tdata（从段锚点起 0 / 0 个符号）：相同",
+  "model.cu 的全局变量布局 .data（从段锚点起 0 / 0 个符号）：相同",
+  "model.cu 的全局变量布局 .bss（从段锚点起 5 / 6 个符号）：不同；只在 B _ZGVZN<id>19glm_expert_batch_10EP10stbl_modelR7PfStateRKNS_1；只在 A ；偏移变了 ",
+  ".data.rel.ro（只报告）：101 / 103 个符号；只在 B 2 个、只在 A 0 个、位移的 80 个"
+ ],
+ "icf_present": {
+  "kc11_take3": true,
+  "kc11_take": true,
+  "kc11_versus_cpu": true,
+  "kc11_cpu_busy": true,
+  "kc11_worker": true
+ }
+}
