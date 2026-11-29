@@ -1,7 +1,7 @@
 """stblarge: one command for the server and for chatting in the terminal (installed by `pip install -e .`).
 
-  stblarge serve [MODEL] [--host H] [--port P] [--mode agent|turbo] [--ctx N] [other serve.py options]
-  stblarge run   [MODEL] [-p PROMPT] [-n N] [--mode turbo|agent] [--ctx N] [--system TEXT] [--think]
+  stblarge serve [MODEL] [--host H] [--port P] [--reserve GIB] [--ctx N] [other serve.py options]
+  stblarge run   [MODEL] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--think]
   stblarge ent-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
   stblarge f12-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
   stblarge entx-convert [MODEL] [--src DIR] [--out DIR] [--threads N] [--min-free-gb G]
@@ -97,12 +97,16 @@ def entx_convert(argv):
 
 
 def chat(argv):
+    import run
     ap = argparse.ArgumentParser(prog="stblarge run")
     ap.add_argument("model", nargs="?", help="checkpoint directory or Hugging Face repo id")
     ap.add_argument("--revision")
     ap.add_argument("-p", "--prompt", help="one prompt, print the answer and exit (default: interactive chat)")
     ap.add_argument("-n", "--max-tokens", type=int, default=4096, help="tokens per answer at most")
-    ap.add_argument("--mode", choices=["turbo", "agent"], default="turbo")
+    mem = ap.add_mutually_exclusive_group()
+    mem.add_argument("--reserve", type=run.reserve_arg, metavar="GIB",
+                     help="GiB of memory left to other programs beyond the engine's own headroom (default 0: the largest expert cache)")
+    mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--system", default="", help="system prompt")
     ap.add_argument("--think", action="store_true", help="thinking mode (the reasoning is printed too)")
@@ -110,11 +114,10 @@ def chat(argv):
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     a = ap.parse_args(argv)
     path, _ = resolve(a.model, a.revision)
-    import run
     import serve as srv
     srv.CKPT = run.use_model(path)
     srv.MODEL = os.path.basename(srv.CKPT.rstrip("/"))
-    run.apply_mode(a.mode)
+    run.apply_reserve(a.reserve, a.mode, a.ctx)
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2")
     eng = srv.Engine(argparse.Namespace(lib=a.lib, ctx=a.ctx, state_dir=a.state_dir, session_budget_gib=2.0,
                                         max_prefixes=8, prefix_min=64))
