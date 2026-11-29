@@ -21,9 +21,13 @@ void load_wo_a(Layer &l, const StDir &f, const std::string &name) {
                 memcpy(&u, &v, 4);
                 b[(size_t)r * k + c] = (uint16_t)(u >> 16);
             }
+        // load_linear's two uploads are g_up_list's last entries (STBL_BW_PROBE reads every buffer there): the freed scales
+        // leave it, the weight's entry becomes the BF16 copy
+        g_uploaded -= g_up_list.back().second, g_up_list.pop_back();
         CK(cudaFree(ds_of(l)->wo_a.w));
         CK(cudaFree(ds_of(l)->wo_a.s));
         CK(cudaMalloc(&ds_of(l)->wo_a.w, b.size() * 2));
+        g_uploaded += b.size() * 2 - g_up_list.back().second, g_up_list.back() = {ds_of(l)->wo_a.w, b.size() * 2};
         CK(cudaMemcpy(ds_of(l)->wo_a.w, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
         ds_of(l)->wo_a.s = nullptr;
         ds_of(l)->wo_a.type = DT_BF16;
