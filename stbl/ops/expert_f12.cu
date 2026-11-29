@@ -172,16 +172,151 @@ __global__ void __launch_bounds__(128) k_gemv_f12_n(F12Cols b, const uint16_t *_
 
 }  // namespace
 
+// ---- STBL_F12_NCOL=2: gpt-6.2-astra's round-5 kernel (kernreview-1128 answer-astra-5.md, branch kern-astra-1128 81f1958, measured by
+// stblarge-kc5-1128: bit for bit k_gemv_f12_cols at every cell, the "shared" arm), its code as given but for three edits: this
+// header line (the entry that dispatches it), kc5_body without the round-4 "fixed" arm (Mode 2), and the test-only entry
+// stbl_kc5_f12 left out (its dispatch is cand 2 of stbl_gemv_f12_cols_nc). Only kc5_f12<NC, 1> (NC 0..8) is instantiated.
+// Round 5. Layout A, 128 threads, four rows per warp. stbl_gemv_f12_cols_nc's cand 2 below
+// dispatches the Mode 1 specializations. One half-segment holds eight groups of 32.
+namespace {
+struct F12Half { uint4 raw0, raw1, index; };
+
+__device__ __forceinline__ F12Half kc5_half(const uint4 *row, int h, int j) {
+    const uint4 *p = row + (h >> 1) * 48 + j;
+    const int side = h & 1;
+    return {__ldcs(p + side * 16), __ldcs(p + side * 16 + 8), __ldcs(p + 32 + side * 8)};
+}
+
+template<int NC, bool Stage>
+__device__ __forceinline__ void kc5_dot(const F12Cols &b, const uint16_t *esc,
+                                        int rows, int k, int ro, float4 *tile) {
+    const int e = blockIdx.y, j = threadIdx.x & 7;
+    const int rb = (blockIdx.x * 4 + threadIdx.x / 32) * 4;
+    const int r = min(rb, rows - 4) + ((threadIdx.x & 31) >> 3);
+    const int halves = k / 256;
+    const uint4 *w = reinterpret_cast<const uint4 *>(b.w[e]);
+    const int stride = k * 3 / 32;  // uint4s per row
+    const uint4 *row = w + size_t(r) * stride;
+    const uint4 rec = __ldcs(w + size_t(rows) * stride + r);
+    F12Half current = kc5_half(row, 0, j), next = kc5_half(row, 1, j);
+    pdl_wait();
+
+    const uint32_t base_lo = (rec.y & 127u) * 0x01010101u;
+    const uint32_t base_hi = (rec.y & 128u) * 0x01010101u;
+    uint32_t cursor = rec.x;
+    for (int i = 0; i < j; ++i)
+        cursor += (i < 3 ? rec.y >> (8*(i+1)) : rec.z >> (8*(i-3))) & 255u;
+
+    const float4 *x[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) x[c] = reinterpret_cast<const float4 *>(b.x[e][c]);
+    float acc[NC][4] = {};
+#pragma unroll 1
+    for (int h = 0; h < halves; ++h) {
+        F12Half v = current;
+        current = next;
+        if (h + 2 < halves) next = kc5_half(row, h + 2, j);
+        if constexpr (Stage) {
+            if (h) __syncthreads(); // all previous readers finished
+            // Constant column indices keep the pointer array scalarizable.
+#pragma unroll
+            for (int pair = 0; pair < (NC+1)/2; ++pair) {
+                const int t = threadIdx.x;
+                if (t < 64) tile[128*pair + t] = x[2*pair][64*h + t];
+                else if (2*pair+1 < NC)
+                    tile[128*pair + t] = x[2*pair+1][64*h + t-64];
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int bb = 0; bb < 8; ++bb) {
+            const uint32_t raw = u4w(bb < 4 ? v.raw0 : v.raw1, bb & 3);
+            const uint32_t nib = u4w(v.index, bb / 2) >> (16*(bb & 1));
+            const uint32_t ids = __byte_perm(nib, nib >> 4, 0x5140) & 0x0f0f0f0fu;
+            // Low seven base bits plus a nibble cannot carry into the next byte.
+            const uint32_t exp4 = (base_lo + ids) ^ base_hi;
+            const uint32_t lo = (raw & 0x7f7f7f7fu) | ((exp4 << 7) & 0x80808080u);
+            const uint32_t hi = (raw & 0x80808080u) | ((exp4 >> 1) & 0x7f7f7f7fu);
+            const uint32_t ab = __byte_perm(lo, hi, 0x5140), cd = __byte_perm(lo, hi, 0x7362);
+            uint32_t bits[4] = {ab << 16, ab & 0xffff0000u, cd << 16, cd & 0xffff0000u};
+
+            // Set bit 4*m iff this quartet's m-th nibble equals 15.
+            // Rank in the mask gives independent addresses in original escape order.
+            const uint32_t pairs = nib & (nib >> 1);
+            const uint32_t mask = pairs & (pairs >> 2) & 0x1111u;
+            if (mask) {
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t bit = 1u << (4*m);
+                    if (mask & bit)
+                        bits[m] = uint32_t(esc[cursor + __popc(mask & (bit-1))]) << 16;
+                }
+                cursor += __popc(mask);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const int i = 8*bb + j;
+                float4 a;
+                if constexpr (Stage) a = tile[64*c + i];
+                else a = x[c][64*h + i];
+                acc[c][0] = __fmaf_rn(a.x, __uint_as_float(bits[0]), acc[c][0]);
+                acc[c][1] = __fmaf_rn(a.y, __uint_as_float(bits[1]), acc[c][1]);
+                acc[c][2] = __fmaf_rn(a.z, __uint_as_float(bits[2]), acc[c][2]);
+                acc[c][3] = __fmaf_rn(a.w, __uint_as_float(bits[3]), acc[c][3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            float &v = acc[c][m];
+#pragma unroll
+            for (int d = 4; d; d /= 2)
+                v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, d));
+        }
+        const float out = __fadd_rn(__fadd_rn(acc[c][0], acc[c][2]), __fadd_rn(acc[c][1], acc[c][3]));
+        if (!j && rb < rows) b.y[e][c][r] = ro ? bf16r(out) : out;
+    }
+}
+
+template<int NC, int Mode>
+__device__ __forceinline__ void kc5_body(const F12Cols &b, const uint16_t *esc,
+                                         int rows, int k, int ro, float4 *tile) {
+    kc5_dot<NC,Mode == 1>(b,esc,rows,k,ro,tile);
+}
+
+template<int NC, int Mode>
+__global__ __launch_bounds__(128) void kc5_f12(const __grid_constant__ F12Cols b, const uint16_t *esc,
+                                               int rows, int k, int ro) {
+    extern __shared__ float4 tile[];
+    if constexpr (NC > 0) {
+        kc5_body<NC,Mode>(b,esc,rows,k,ro,tile);
+    } else {
+#define KC5_EXPERT(c) case c: kc5_body<c,Mode>(b,esc,rows,k,ro,tile); break;
+        switch (b.n[blockIdx.y]) {
+            KC5_EXPERT(1) KC5_EXPERT(2) KC5_EXPERT(3) KC5_EXPERT(4)
+            KC5_EXPERT(5) KC5_EXPERT(6) KC5_EXPERT(7) KC5_EXPERT(8)
+            default: pdl_wait(); break; // inactive expert
+        }
+#undef KC5_EXPERT
+    }
+}
+} // namespace
+
 extern "C" {
 
 int stbl_f12_ncol(void);  // STBL_F12_NCOL (models/hy_v4_flash/f12_ncol.cpp)
 
 // stbl_gemv_f12_cols with the kernel chosen by cand: 0 k_gemv_f12_cols; 1 k_gemv_f12_n<the largest nc[j]> where every nc[j] >= 1
-// (k_gemv_f12_cols where one is 0); other values: not covered. Returns 0 (nothing queued) for shapes, alignments or a cand it does
-// not cover, 1 when it launched k_gemv_f12_cols, 2 when a per-count kernel (the outputs the same).
+// (k_gemv_f12_cols where one is 0); 2 kc5_f12<NC, 1> as stbl_kc5_f12 mode 1 dispatched it: every nc[j] the same NC -> that
+// instance, else the NC 0 instance (each block takes its matrix's count; 0: no columns), 1 KiB of shared memory a column of the
+// widest matrix (k_gemv_f12_cols where rows < 4 or k < 512, the shapes stbl_kc5_f12 refused); other values: not covered. Returns 0
+// (nothing queued) for shapes, alignments or a cand it does not cover, 1 when it launched k_gemv_f12_cols, 2 when a per-count
+// kernel (the outputs the same).
 int stbl_gemv_f12_cols_nc(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k,
                           const uint16_t *esc, int round_out, cudaStream_t st, int cand) {
-    if (cand < 0 || cand > 1 || n < 1 || n > kMxBatch || rows % 4 || k % 512 || k / 8 > 255) return 0;
+    if (cand < 0 || cand > 2 || n < 1 || n > kMxBatch || rows % 4 || k % 512 || k / 8 > 255) return 0;
     F12Cols b = {};
     for (int j = 0; j < n; j++) {
         if (nc[j] < 0 || nc[j] > kF12Cols || ((uintptr_t)w[j] & 15)) return 0;
@@ -210,13 +345,29 @@ int stbl_gemv_f12_cols_nc(const void *const *w, const int *nc, const float *cons
             return 2;
         }
     }
+    if (cand == 2 && rows >= 4 && k >= 512) {  // stbl_kc5_f12's dispatch (mode 1), the batch checked above as it checked it
+        int fixed = nc[0], widest = 0;
+        for (int e = 0; e < n; ++e) {
+            if (nc[e] != fixed) fixed = 0;
+            if (nc[e] > widest) widest = nc[e];
+        }
+        const dim3 grid(GRID(rows,16),n);
+#define KC5_LAUNCH(c) case c: \
+    launch(kc5_f12<c,1>,grid,128,1024*widest,st,b,esc,rows,k,round_out); break;
+        switch (fixed) {
+            KC5_LAUNCH(0) KC5_LAUNCH(1) KC5_LAUNCH(2) KC5_LAUNCH(3) KC5_LAUNCH(4)
+            KC5_LAUNCH(5) KC5_LAUNCH(6) KC5_LAUNCH(7) KC5_LAUNCH(8)
+        }
+#undef KC5_LAUNCH
+        return 2;
+    }
     launch(k_gemv_f12_cols, dim3(GRID(rows, threads / 8), n), threads, 0, st, b, esc, rows, k, round_out);
     return 1;
 }
 
 // n <= kMxBatch f12 blocks w[j] of rows x k matrices (core/f12_format.h; esc: the escape list), matrix j with nc[j] <= 8
 // columns x[j * 8 + c] -> y[j * 8 + c]; each column bit for bit stbl_gemv_bf16_cols on the decoded matrix. Returns 0 (nothing
-// queued) for shapes or alignments it does not cover. STBL_F12_NCOL=1: k_gemv_f12_n where it applies.
+// queued) for shapes or alignments it does not cover. STBL_F12_NCOL=1 / 2: cand 1 / 2 of stbl_gemv_f12_cols_nc where it applies.
 int stbl_gemv_f12_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k,
                        const uint16_t *esc, int round_out, cudaStream_t st) {
     return stbl_gemv_f12_cols_nc(w, nc, x, y, n, rows, k, esc, round_out, st, stbl_f12_ncol()) ? 1 : 0;
