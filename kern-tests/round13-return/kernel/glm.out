@@ -1,0 +1,32 @@
+['/home/joyzhang14/venvs/stblarge/bin/python', '-B', '/home/sparky/workspace/stblarge-kc13-s1-1129/tree/kern-tests/khot/khot.py', 'glm', '--round11', '--lib', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/stbl/libstbl.so'), '--kh', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/round13-results/20261129-132914/kernel/libkhot.so'), '--p7', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/round13-results/20261129-132914/kernel/libp7host.so'), '--ckpt', PosixPath('/home/joyzhang14/models/GLM-5.3-Flash'), '--out', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/round13-results/20261129-132914/kernel/glm.json')]
+gate 2048x4096：专家 [(44, 249), (19, 98), (36, 24), (11, 162), (44, 68), (36, 101), (28, 65), (44, 70)]；转义率 0.02647～0.02965；ecap 248768；7 位区 ÷ FP8 槽 0.9059；编码 / 解回不符 0
+kc10 2048x4096：8 个矩阵逐字节通过，槽 7575296 B，÷ FP8 0.90283
+kc10_raw 2048x4096：8 个矩阵逐字节通过，槽 8390656 B，÷ FP8 1.00000
+down 4096x2048：专家 [(3, 221), (36, 109), (19, 175), (44, 7), (19, 208), (3, 283), (19, 112), (36, 30)]；转义率 0.02813～0.02958；ecap 248224；7 位区 ÷ FP8 槽 0.9071；编码 / 解回不符 0
+kc10 4096x2048：8 个矩阵逐字节通过，槽 7589632 B，÷ FP8 0.90453
+kc10_raw 4096x2048：8 个矩阵逐字节通过，槽 8390656 B，÷ FP8 1.00000
+edge 128x1152：专家 []；转义率 0.16759～0.16759；ecap 24784；7 位区 ÷ FP8 槽 1.0477；编码 / 解回不符 0
+kc10 128x1152：1 个矩阵逐字节通过，槽 136448 B，÷ FP8 0.92374
+kc10_raw 128x1152：1 个矩阵逐字节通过，槽 147712 B，÷ FP8 1.00000
+核对：288 / 288 项过
+第 1 / 5 遍测完
+第 2 / 5 遍测完
+第 3 / 5 遍测完
+第 4 / 5 遍测完
+第 5 / 5 遍测完
+gate n8 c1：C fp8 285.568 / p7 387.904 / rfp8 281.44 / rp7 259.904；W fp8 338.656 / p7 440.16 / rfp8 321.216 / rp7 297.696；H fp8 283.488 / p7 387.072 / kc9_direct 402.944 / kc9_shared 404.416 / kc10 264.192 / kc10_raw 280.576 / kc11 270.208 / rfp8 282.624 / rp7 259.104 / rkc10 252.928；E fp8 282.464 / p7 385.888 / rfp8 281.6 / rp7 256.992
+gate n8 c2：C fp8 285.536 / p7 389.984；W fp8 339.648 / p7 442.048；H fp8 283.648 / p7 389.12 / kc9_direct 403.264 / kc9_shared 404.48 / kc10 264.064 / kc10_raw 281.12 / kc11 269.568 / rfp8 282.624 / rp7 260.064 / rkc10 253.952；E fp8 281.44 / p7 379.744
+gate n8 c4：C fp8 284.48 / p7 388.896；W fp8 340.704 / p7 446.144；H fp8 283.488 / p7 388.992 / kc9_direct 401.408 / kc9_shared 397.312 / kc10 265.024 / kc10_raw 280.576 / kc11 270.336 / rfp8 280.576 / rp7 259.168 / rkc10 253.952；E fp8 280.544 / p7 381.792
+gate n1 c1：C fp8 40.8 / p7 57.152 / rfp8 37.568 / rp7 34.656；W fp8 72.896 / p7 89.664 / rfp8 63.168 / rp7 59.104；H fp8 39.936 / p7 56.16 / kc9_direct 56.16 / kc9_shared 56.128 / kc10 36.864 / kc10_raw 36.864 / kc11 37.728 / rfp8 36.864 / rp7 34.08 / rkc10 34.816；E fp8 39.936 / p7 56.128 / rfp8 36.768 / rp7 33.92
+gate n1 c2：C fp8 41.632 / p7 57.376；W fp8 73.408 / p7 88.96；H fp8 40.736 / p7 56.192 / kc9_direct 56.16 / kc9_shared 56.128 / kc10 36.864 / kc10_raw 36.864 / kc11 37.728 / rfp8 36.864 / rp7 34.784 / rkc10 34.816；E fp8 40.768 / p7 55.136
+gate n1 c4：C fp8 41.76 / p7 58.176；W fp8 72.384 / p7 89.824；H fp8 40.768 / p7 57.152 / kc9_direct 56.16 / kc9_shared 58.176 / kc10 37.696 / kc10_raw 36.736 / kc11 37.728 / rfp8 36.864 / rp7 34.816 / rkc10 33.952；E fp8 40.704 / p7 55.136
+down n8 c1：C fp8 273.152 / p7 378.688 / rfp8 275.264 / rp7 259.904；W fp8 322.24 / p7 424.64 / rfp8 316.096 / rp7 296.64；H fp8 272.288 / p7 379.904 / kc9_direct 394.112 / kc9_shared 394.24 / kc10 266.112 / kc10_raw 285.536 / kc11 265.024 / rfp8 275.456 / rp7 260.096 / rkc10 261.024；E fp8 271.2 / p7 376.64 / rfp8 274.208 / rp7 257.824
+down n8 c2：C fp8 273.344 / p7 379.744；W fp8 322.24 / p7 425.664；H fp8 271.232 / p7 377.728 / kc9_direct 393.088 / kc9_shared 393.152 / kc10 264.928 / kc10_raw 284.672 / kc11 264.064 / rfp8 275.456 / rp7 259.072 / rkc10 259.296；E fp8 269.12 / p7 364.384
+down n8 c4：C fp8 274.272 / p7 381.76；W fp8 324.384 / p7 426.688；H fp8 271.264 / p7 376.832 / kc9_direct 392.32 / kc9_shared 393.056 / kc10 265.216 / kc10_raw 285.568 / kc11 264.064 / rfp8 274.528 / rp7 260.096 / rkc10 260.064；E fp8 267.104 / p7 365.376
+down n1 c1：C fp8 38.72 / p7 55.104 / rfp8 36.704 / rp7 35.648；W fp8 70.336 / p7 85.536 / rfp8 63.168 / rp7 59.168；H fp8 37.728 / p7 54.144 / kc9_direct 54.144 / kc9_shared 55.2 / kc10 37.024 / kc10_raw 38.784 / kc11 36.736 / rfp8 35.936 / rp7 34.912 / rkc10 35.84；E fp8 37.632 / p7 53.952 / rfp8 36.64 / rp7 34.816
+down n1 c2：C fp8 39.104 / p7 55.104；W fp8 71.36 / p7 85.856；H fp8 37.76 / p7 54.464 / kc9_direct 54.144 / kc9_shared 55.2 / kc10 37.696 / kc10_raw 39.776 / kc11 36.736 / rfp8 36.864 / rp7 35.84 / rkc10 35.84；E fp8 37.76 / p7 53.056
+down n1 c4：C fp8 39.744 / p7 55.104；W fp8 71.36 / p7 85.728；H fp8 37.696 / p7 54.144 / kc9_direct 54.144 / kc9_shared 55.168 / kc10 36.864 / kc10_raw 39.776 / kc11 36.736 / rfp8 36.864 / rp7 35.84 / rkc10 35.84；E fp8 37.696 / p7 51.968
+gate n8 c8：H fp8 283.424 / p7 386.88 / kc9_direct 395.104 / kc9_shared 396.288 / kc10 264.192 / kc10_raw 279.424 / kc11 268.288 / rfp8 281.6 / rp7 259.072 / rkc10 252.928
+gate n1 c8：H fp8 40.8 / p7 57.184 / kc9_direct 55.136 / kc9_shared 57.152 / kc10 38.72 / kc10_raw 37.664 / kc11 38.752 / rfp8 36.864 / rp7 34.816 / rkc10 34.816
+down n8 c8：H fp8 271.232 / p7 376.736 / kc9_direct 392.192 / kc9_shared 391.04 / kc10 265.216 / kc10_raw 286.592 / kc11 264.288 / rfp8 275.456 / rp7 260.096 / rkc10 259.168
+down n1 c8：H fp8 37.888 / p7 55.136 / kc9_direct 54.272 / kc9_shared 56.192 / kc10 36.864 / kc10_raw 39.712 / kc11 36.736 / rfp8 36.864 / rp7 34.816 / rkc10 35.84

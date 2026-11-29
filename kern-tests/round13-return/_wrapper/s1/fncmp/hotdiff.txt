@@ -1,0 +1,27 @@
+gdec_take3	A 1 段	B 1 段	same
+gdec_take	A 1 段	B 1 段	same
+gdec_versus_cpu	A 1 段	B 1 段	same
+gdec_bufs	A 1 段	B 1 段	same
+gdec_pump	A 1 段	B 1 段	same
+gdec_done	A 1 段	B 1 段	same
+gdec_cache_check	A 1 段	B 1 段	same
+gdec_uring_loop	A 1 段	B 1 段	same
+gdec_worker	A 1 段	B 1 段	same
+gdec_cpu_busy	A 1 段	B 1 段	same
+gdec_land	A 1 段	B 1 段	same
+gdec_launch	A 1 段	B 1 段	same
+gdec_start	A 1 段	B 1 段	same
+gdec_p7_back	A 1 段	B 1 段	same
+stbl_gdec_launch7	A 1 段	B 1 段	same
+stbl_gdec_launch	A 1 段	B 1 段	same
+glm_expert_batch_p7	A 1 段	B 1 段	same
+glm_expert_gemv_p7	A 1 段	B 1 段	same
+stbl_gemv_fp8b_cols_p7c	A 1 段	B 1 段	same
+uring_next	A 2 段	B 2 段	same
+uring_done	A 1 段	B 1 段	same
+io_piece	A 1 段	B 1 段	same
+trace_ev	A 1 段	B 1 段	same
+cache_check	A 1 段	B 1 段	same
+{"gdec_take3": {"a": 1, "b": 1, "code": "same"}, "gdec_take": {"a": 1, "b": 1, "code": "same"}, "gdec_versus_cpu": {"a": 1, "b": 1, "code": "same"}, "gdec_bufs": {"a": 1, "b": 1, "code": "same"}, "gdec_pump": {"a": 1, "b": 1, "code": "same"}, "gdec_done": {"a": 1, "b": 1, "code": "same"}, "gdec_cache_check": {"a": 1, "b": 1, "code": "same"}, "gdec_uring_loop": {"a": 1, "b": 1, "code": "same"}, "gdec_worker": {"a": 1, "b": 1, "code": "same"}, "gdec_cpu_busy": {"a": 1, "b": 1, "code": "same"}, "gdec_land": {"a": 1, "b": 1, "code": "same"}, "gdec_launch": {"a": 1, "b": 1, "code": "same"}, "gdec_start": {"a": 1, "b": 1, "code": "same"}, "gdec_p7_back": {"a": 1, "b": 1, "code": "same"}, "stbl_gdec_launch7": {"a": 1, "b": 1, "code": "same"}, "stbl_gdec_launch": {"a": 1, "b": 1, "code": "same"}, "glm_expert_batch_p7": {"a": 1, "b": 1, "code": "same"}, "glm_expert_gemv_p7": {"a": 1, "b": 1, "code": "same"}, "stbl_gemv_fp8b_cols_p7c": {"a": 1, "b": 1, "code": "same"}, "uring_next": {"a": 2, "b": 2, "code": "same"}, "uring_done": {"a": 1, "b": 1, "code": "same"}, "io_piece": {"a": 1, "b": 1, "code": "same"}, "trace_ev": {"a": 1, "b": 1, "code": "same"}, "cache_check": {"a": 1, "b": 1, "code": "same"}}
+
+rc 0
