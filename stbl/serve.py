@@ -1,6 +1,6 @@
 """STBLarge persistent server: the model and its expert cache stay loaded across requests.
 
-usage: serve.py [--mode agent|turbo] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
+usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
                 [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--model DIR]
                 [--host 127.0.0.1] [--served-model-name NAME] [--api-key KEY]
 
@@ -19,9 +19,11 @@ request starts over. Idle sessions are saved to host memory (stbl_state_save) an
 saved state of exactly that prefix (made the first time it is seen, kept across restarts in --state-dir), so only the rest is
 prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output.
 
-Modes (run.py MODES): agent (default) leaves memory for other services; turbo gives the expert cache all it can. --headroom
-and --cache-max-gib override the cache size. On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the
-cached experts, most used first) to --state-dir; on start it reads them back into free cache slots between requests.
+--reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
+(--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
+(--mode turbo). --headroom replaces the engine's own headroom (--reserve adds to it); --cache-max-gib bounds the cache.
+On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the cached experts, most used first) to --state-dir;
+on start it reads them back into free cache slots between requests.
 
 POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each request, stream or not.
 POST /v1/messages (Anthropic Messages API: system, messages with text / tool_use / tool_result blocks, tools, thinking,
@@ -55,7 +57,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import model_registry  # noqa: E402
-from run import CKPT, MODES, Tok, VerifyCost, apply_mode, drafts_to_verify, use_model  # noqa: E402
+from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
 MODEL = os.path.basename(CKPT.rstrip("/"))
@@ -792,11 +794,15 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     global CKPT, MODEL
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=list(MODES), default="agent")
+    mem = ap.add_mutually_exclusive_group()
+    mem.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
+                     "own headroom (default: --mode agent's, 15 GiB free in all)")
+    mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
     ap.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0: all interfaces)")
     ap.add_argument("--port", type=int, default=8008)
     ap.add_argument("--ctx", type=int, default=65536)
-    ap.add_argument("--headroom", type=float, help="GiB of memory left free when sizing the expert cache (overrides the mode)")
+    ap.add_argument("--headroom", type=float,
+                    help="GiB of memory left free when sizing the expert cache, in place of the engine's own headroom (--reserve adds to it)")
     ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")
     ap.add_argument("--session-budget-gib", type=float, default=2.0, help="host memory for saved sessions and prefix snapshots")
     ap.add_argument("--max-prefixes", type=int, default=8)
@@ -814,7 +820,7 @@ def main():
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
-    apply_mode(a.mode)
+    reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key = a.api_key
     httpd = ThreadingHTTPServer((a.host, a.port), Handler)
@@ -838,7 +844,7 @@ def main():
         Handler.eng = eng
         if not a.no_warm:
             threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
-        log(f"listening on {a.host}:{a.port}, mode {a.mode}")
+        log(f"listening on {a.host}:{a.port}, reserve {reserve:.17g} GiB")
     threading.Thread(target=load, daemon=True).start()
     log(f"port {a.host}:{a.port} open, loading the model (503 until it is ready)")
     httpd.serve_forever()
