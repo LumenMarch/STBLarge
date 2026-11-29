@@ -246,7 +246,8 @@ KC11_PRIVATE bool kc11_start(Reader *m, GdecStore &g, int i, const Uring::Buf &b
 }
 
 // Only the x64 reader selected at thread creation for kc10 calls these hooks.
-int gdec_kc11_pack(GdecStore &g, const Piece &pc, const uint8_t *src, int max_blocks, cudaStream_t st, const uint8_t *host = nullptr) {
+int gdec_kc11_pack(GdecStore &g, const Piece &pc, const uint8_t *src, int max_blocks, cudaStream_t st, const uint8_t *host = nullptr,
+                   const uint32_t *entropy_gt = nullptr) {
     uint8_t *mb;
     uint32_t first;
     const int p = kc11_p7_place(g,pc,mb,first);
@@ -255,8 +256,11 @@ int gdec_kc11_pack(GdecStore &g, const Piece &pc, const uint8_t *src, int max_bl
     const int f = pc.fd >= 0 && size_t(pc.fd) < s.fd2file.size() ? s.fd2file[pc.fd] : -1;
     uint64_t e = pc.off/s.stride;
     if (f < 0 || size_t(f) >= s.paths.size() || e >= s.experts) return cudaErrorInvalidValue;
+    const auto *meta = ix.index + f*ix.per_file + ix.at[p] + e*ix.stride[p];
+    if (entropy_gt) return stbl_kc14_fused(src,entropy_gt,mb,meta,g.p7_rows[p],1<<s.seg_lgk[p],
+                                           s.seg_lgk[p],first,pc.bytes,g.p7_ecap[p],max_blocks,st);
     auto pack = src ? stbl_kc11_pack : stbl_kc11_pack_host;
-    return pack(src ? src : host,mb,ix.index+f*ix.per_file+ix.at[p]+e*ix.stride[p],g.p7_rows[p],1<<s.seg_lgk[p],
+    return pack(src ? src : host,mb,meta,g.p7_rows[p],1<<s.seg_lgk[p],
                           first,pc.bytes,g.p7_ecap[p],max_blocks,st);
 }
 
@@ -294,6 +298,7 @@ void kc11_launch(Reader *m, GdecStore &g, int64_t now, int ov) {
         const uint8_t *in[chunk];
         uint8_t *out[chunk], lgk[chunk];
         uint32_t tab[chunk];
+        bool fused = g.fused_count && cap > 0;
         int e = 0;
         for (int k = 0; k < count; ++k) {
             const int i = idx[start+k];
@@ -302,24 +307,34 @@ void kc11_launch(Reader *m, GdecStore &g, int64_t now, int ov) {
             in[k] = x.din ? x.din + (bf.src[0]-bf.stage) : nullptr;
             out[k] = const_cast<uint8_t *>(x.ddec);
             lgk[k] = x.lgk; tab[k] = x.table;
-            if (!in[k] || !out[k]) e = cudaErrorInvalidValue;
+            fused &= (lgk[k] == 11 || lgk[k] == 12) && bf.rq.pc.bytes == ent::kPiece;
+            if (!in[k]) e = cudaErrorInvalidValue;
         }
         if (!m->cc_fd.empty()) {
             static thread_local bool seen[2][chunk+1]{};
             if (!seen[ov][count]) {
                 seen[ov][count] = true;
-                fprintf(stderr,"kc10: reader batch %d ov %d pack_cap %d hold %d\n",count,ov,cap,g.hold);
+                fprintf(stderr,"kc10: reader batch %d ov %d pack_cap %d hold %d land %d\n",count,ov,cap,g.hold,fused ? 1 : 2);
             }
         }
         void *st = nullptr;
-        if (!e && !g.off) e = stbl_gdec_launch(g.dev,count,in,out,tab,lgk,ov,&st);
+        if (!e && !g.off) {
+            if (fused) {
+                st = g.fused_streams[g.fused_next];
+                g.fused_next = (g.fused_next+1) % g.fused_count;
+            } else {
+                for (int k = 0; k < count; ++k) if (!out[k]) e = cudaErrorInvalidValue;
+                if (!e) e = stbl_gdec_launch(g.dev,count,in,out,tab,lgk,ov,&st);
+            }
+        }
         cudaStream_t stream = (cudaStream_t)st;
         int accepted = 0;
         while (!e && !g.off && accepted < count) {
             const int i = idx[start+accepted];
             auto &bf = u.b[i];
             const Piece &pc = bf.rq.pc;
-            e = gdec_kc11_pack(g,pc,out[accepted],cap,stream);
+            const uint32_t *gt = fused ? g.fused_gt+size_t(tab[accepted])*2048 : nullptr;
+            e = gdec_kc11_pack(g,pc,fused ? in[accepted] : out[accepted],cap,stream,nullptr,gt);
             if (!e && pc.sbytes) e = cudaMemcpyAsync(pc.sdst,pc.shost,pc.sbytes,cudaMemcpyHostToDevice,stream);
             if (!e) e = cudaEventRecord(bf.ev,stream);
             if (e) break;
@@ -329,7 +344,7 @@ void kc11_launch(Reader *m, GdecStore &g, int64_t now, int ov) {
         }
         g.n_p7_gpu += accepted;
         g.n_launched += accepted;
-        if (accepted) ++g.n_launches;
+        if (accepted) g.n_launches += fused ? accepted : 1;
         if (accepted == count) continue;
         if (e) fprintf(stderr,"kc10: GPU landing (%s); retry outstanding pieces on CPU\n",cudaGetErrorString((cudaError_t)e));
         g.off = true;

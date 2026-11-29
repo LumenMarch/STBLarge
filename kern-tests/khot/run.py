@@ -396,14 +396,14 @@ def round_kernel(number):
             if m:
                 take = ("k_kc9_p7c" if number == 9 else "k_kc10_cols") in m[1]
                 if number == 11:
-                    take = take or "k_kc11_pack" in m[1] or "k_kc11_back" in m[1]
+                    take = take or "k_kc11_pack" in m[1] or "k_kc11_back" in m[1] or "k_kc14_fused" in m[1]
                 if number == 10 and ("k_fp8b_p7c_colsILi1ELi0E" in m[1] or "k_fp8b_mmad_colsILi1E" in m[1]):
                     refs.add(m[1])
                 if take:
                     names.add(m[1])
             if take and ("ptxas" in line or "bytes" in line):
                 dst.write(line)
-    expected = 6 if number == 10 else 8
+    expected = 6 if number == 10 else 9 if number == 11 else 8
     if len(names) != expected:
         raise RuntimeError(f"ptxas 报告识别到 {len(names)}/{expected} 个实例，请回传 make.log")
     logged(f"{tag}.sass", [CUOBJ, "--dump-sass", "--function", ",".join(sorted(names)), kh if number == 9 else lib])
@@ -420,11 +420,12 @@ def round_kernel(number):
     logged("p7host-build.log", [CXX, "-O2", "-std=c++17", "-shared", "-fPIC", "-I", repo / "stbl",
                                 f"{HERE}/p7host.cpp", "-o", p7])
     if number == 11:
-        with (out / "trap.log").open("w") as f:
-            trap = subprocess.run([sys.executable,"-B",f"{HERE}/kc11_trap.py",lib,kh],cwd=repo,env=ENV,
-                                  stdout=f,stderr=subprocess.STDOUT)
-        if trap.returncode != 73 or "inconsistent prefix trapped on device" not in (out / "trap.log").read_text():
-            raise RuntimeError("设备 trap 反例未按预期返回，见 trap.log")
+        for filename, args, marker in [("trap.log",[lib,kh],"kc10"),("fused-trap.log",[lib,kh,p7],"kc14")]:
+            with (out / filename).open("w") as f:
+                trap = subprocess.run([sys.executable,"-B",f"{HERE}/kc11_trap.py",*args],cwd=repo,env=ENV,
+                                      stdout=f,stderr=subprocess.STDOUT)
+            if trap.returncode != 73 or f"{marker}: inconsistent prefix trapped on device" not in (out / filename).read_text():
+                raise RuntimeError(f"设备 trap 反例未按预期返回，见 {filename}")
     nv = gtel.NvSmi(out / "nvsmi.csv")
     try:
         logged("glm.out", [sys.executable, "-B", f"{HERE}/khot.py", "glm", f"--round{number}", "--lib", lib, "--kh", kh,
@@ -465,22 +466,22 @@ def round_kernel(number):
                     lines.append(f"|{cell}|" + "|".join(fmt(v, 3) for v in values) + "|")
     failed = [k for k, v in gl["verify"].items() if not v["ok"]]
     if number == 11:
-        lines += ["", "|矩阵|分片数|转码 kc11 / P7 µs|从 x64 落槽 kc11 / P7 µs|同片 kc11 − P7 µs（中位）|",
-                  "|---|---:|---:|---:|---:|"]
+        lines += ["", "|矩阵|分片数|转码 kc11 / P7 µs|从 x64 落槽 kc11 / P7 µs|同片 kc11 − P7 µs（中位）|x64 fused kc14 µs|",
+                  "|---|---:|---:|---:|---:|---:|"]
         for kind in ("gate","down","edge"):
             matrices = gl["groups"][kind]["kc11"]
             pieces = [p for m in matrices for p in m["pieces"]]
             if len(matrices) != (1 if kind == "edge" else 8) or not all(
-                    m["shuffled_bytes_ok"] and m["cache_check_ok"] for m in matrices):
+                    m["shuffled_bytes_ok"] and m["cache_check_ok"] and m["fused_bytes_ok"] and m["fused_retry_ok"] for m in matrices):
                 failed.append(kind+" landing")
             if kind == "edge":
                 continue
             if len(pieces) != 32:
                 missing.append(kind+" pieces")
             times = [fmt(statistics.median(p["median_us"][a] for p in pieces)) for a in
-                     ("kc11","p7","x64_kc11","x64_p7")]
+                     ("kc11","p7","x64_kc11","x64_p7","x64_fused")]
             delta = statistics.median(p["x64_delta_us"] for p in pieces)
-            lines.append(f"|{kind}|{len(pieces)}|{times[0]} / {times[1]}|{times[2]} / {times[3]}|{delta:+.1f}|")
+            lines.append(f"|{kind}|{len(pieces)}|{times[0]} / {times[1]}|{times[2]} / {times[3]}|{delta:+.1f}|{times[4]}|")
         lines += ["", "|H 格|生产入口 µs|生产 / kc10|", "|---|---:|---:|"]
         for cell in cells:
             v = t(cells,cell,"H","kc11")

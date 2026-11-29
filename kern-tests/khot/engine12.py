@@ -24,6 +24,7 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--other-model", type=Path, help="non-GLM checkpoint for recipe rejection")
     ap.add_argument("--cache-gib", type=int, default=8)
+    ap.add_argument("--kc10-land", type=int, choices=(1,2), help="layout 10 的 GPU route：1 fused，2 two-stage")
     args = ap.parse_args()
     import numpy as np
     if os.geteuid() == 0:
@@ -39,6 +40,8 @@ def main():
                STBL_P7C_INDEX_DIR=str(index),STBL_CACHE_MAX_GIB=str(args.cache_gib),
                STBL_CACHE_CHECK="1",STBL_PREFILL_LAYERWISE="1",STBL_PF_MIN="64",STBL_PF_SUB="256",
                STBL_PF_TIMING="1",STBL_GRAPH="0",STBL_GDEC_OV="1",LC_ALL="C")
+    if args.kc10_land:
+        env["STBL_KC10_LAND"] = str(args.kc10_land)
     def run(name, cmd, extra=None, expected=None):
         log = out/(name+".log")
         print(name,flush=True)
@@ -134,6 +137,9 @@ def main():
             landing = re.search(r"landed gpu (\d+) transcoded (\d+) failed (\d+) as-is (\d+).*?\(slot (\d+) bytes",log)
             require(landing and int(landing[3])==0,tag+": landing status")
             gpu,cpu,_,raw,slot = map(int,landing.groups())
+            if layout and args.kc10_land and gpu:
+                require(re.search(r"reader batch [^\n]* land "+str(args.kc10_land)+r"\b",log),
+                        tag+": requested landing route was not observed")
             slots = int(re.search(r"expert cache (\d+) slots",log)[1])
             index_bytes = 0
             if layout:

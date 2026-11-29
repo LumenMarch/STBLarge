@@ -270,3 +270,135 @@ extern "C" int stbl_kc11_back(const uint8_t *slot, uint8_t *host, int rows, int 
     }
     return int(e);
 }
+
+// R14: one warp owns a full x64 entropy cursor range (32 KiB). Its 32
+// variable-length steps stay in order. Eight warps cover a 256 KiB stripe.
+#define gd kc14_entropy
+#define gdec_build_gt kc14_build_gt
+#include "core/gdec_gt.h"
+#undef gdec_build_gt
+#undef gd
+
+namespace {
+__global__ void __launch_bounds__(256) k_kc14_fused(const uint8_t *input, const uint32_t *table,
+        uint8_t *slot, const uint8_t *meta, kc10::Layout l, int rows, unsigned k, int lgk,
+        unsigned first_row, unsigned piece_rows, unsigned cap) {
+    __shared__ uint32_t gt[2048], exchange[8][8][32], fixes[256][32];
+    const unsigned tid = threadIdx.x, warp = tid / 32, lane = tid % 32, t = lane % 4;
+    for (unsigned j = tid; j < 2048; j += 256) gt[j] = table[j];
+    __syncthreads();
+    const unsigned physical_k = 1u << lgk, stripe_rows = (256u << 10) >> lgk;
+    const unsigned blocks_per_row = k / 128;
+    const uint32_t *prefix = (const uint32_t *)(meta + rows);
+    for (unsigned stripe = blockIdx.x; stripe * stripe_rows < piece_rows; stripe += gridDim.x) {
+        const unsigned row0 = first_row + stripe * stripe_rows;
+        const unsigned tile0 = row0 / 8 * blocks_per_row;
+        const unsigned valid = min(stripe_rows, piece_rows - stripe * stripe_rows);
+        kc14_entropy::PieceDesc d{};
+        d.in = input; d.lgk = lgk;
+        kc14_entropy::XLane x;
+        kc14_entropy::x_init<64>(x,d,stripe*8+warp,lane);
+        // Preserve the entropy cursor across all 32 steps. At each step four
+        // producer lanes hold the 128 bytes of a row block in linear order.
+        for (unsigned step = 0; step < 32; ++step) {
+            uint32_t raw[4], fw[8], unused = 0;
+            kc14_entropy::x_dec<64,0>(x,d,gt,step,raw,fw,unused);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) exchange[warp][j][lane ^ (j & 3)] = fw[j];
+            __syncwarp();
+            const unsigned r = first_row + (x.pv >> lgk);
+            const unsigned col = x.pv & (physical_k - 1);
+            if (r < row0 + valid && col < k) {
+                const unsigned tile = r/8 * blocks_per_row + col/128, ml = (r%8)*4+t;
+                const unsigned b = meta[r], base = b * 0x01010101u;
+                uint32_t w[8], fix = 0;
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    const unsigned j = 4*(q%2) + t, src = (lane & ~3u) + q/2;
+                    const uint32_t v = exchange[warp][j][src ^ t];
+                    w[q] = (v & 0x80808080u) | (((v | 0x80808080u)-base) & 0x3f3f3f3fu);
+                    fix |= (((v ^ (w[q]+base)) >> 6) & 0x01010101u) << q;
+                }
+#pragma unroll
+                for (int q = 0; q < 7; ++q) w[q] |= ((w[7] >> (q == 6 ? 7 : q)) & 0x01010101u) << 6;
+                uint32_t *p = (uint32_t *)(slot+l.codes) + size_t(tile)*224;
+                ((uint4 *)p)[ml] = make_uint4(w[0],w[1],w[2],w[3]);
+                ((uint2 *)(p+128))[ml] = make_uint2(w[4],w[5]);
+                p[192+ml] = w[6];
+                const unsigned local = tile - tile0;
+                fixes[local][ml ^ ((local & 7)*4)] = fix;
+                if (!col) slot[l.base+r] = b;
+            }
+            __syncwarp();
+            x.pv += 1024;  // x_put<0> normally advances this after writing FP8
+        }
+        __syncthreads();
+        // One warp owns all eight directory entries of a prefix group. All
+        // lanes see the same start/end and validate before any side write.
+        for (unsigned local = 8*warp; local < valid/8*blocks_per_row; local += 64) {
+            const unsigned group = (tile0+local)/8, limit = prefix[group+1];
+            unsigned pos = prefix[group];
+            if (pos > limit || limit > cap) asm volatile("trap;");
+#pragma unroll 1
+            for (unsigned z = 0; z < 8; ++z) {
+                const uint32_t fix = fixes[local+z][lane ^ (z*4)];
+                const int n = __popc(fix);
+                const unsigned a = __ballot_sync(~0u,n == 1 || n >= 3);
+                const unsigned b = __ballot_sync(~0u,n >= 2);
+                const unsigned size = __popc(a)+2*__popc(b)+__popc(a&b);
+                if (size > limit-pos || (z == 7 && size != limit-pos)) asm volatile("trap;");
+                const unsigned tile = tile0+local+z;
+                if (!lane) {
+                    uint32_t *dir = (uint32_t *)(slot+l.directory)+3*tile;
+                    dir[0]=pos; dir[1]=a; dir[2]=b;
+                }
+                const unsigned below = (1u<<lane)-1;
+                uint8_t *out = slot+l.side+pos+__popc(a&below)+2*__popc(b&below)+__popc((a&b)&below);
+                if (n >= 3) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) out[j] = uint8_t(fix >> (8*j));
+                } else if (n) {
+                    out[0] = __ffs(fix)-1;
+                    if (n == 2) out[1] = __ffs(fix & (fix-1))-1;
+                }
+                if (!tile) for (unsigned j = l.base+rows+lane; j < l.codes; j+=32) slot[j]=0;
+                if (tile+1 == l.tiles && lane < 8) slot[l.side+limit+lane]=0;
+                pos += size;
+            }
+        }
+        __syncthreads();  // all fix consumers done before this CTA takes another stripe
+    }
+}
+} // namespace
+
+// Host helper in the same object as its private gdec_core.h instantiation.
+extern "C" __attribute__((visibility("hidden"))) void stbl_kc14_make_tables(const void *tables, int n, uint32_t *out) {
+    for (int i = 0; i < n; ++i) kc14_build_gt(static_cast<const ent::Table *>(tables)[i],out+size_t(i)*2048);
+}
+
+// The encoder uses lgk for the physical x64 row stride. Engine pieces use k ==
+// 1<<lgk. A padded coded fixture can also land the exact logical edge matrix.
+extern "C" int stbl_kc14_fused(const uint8_t *in, const uint32_t *gt, uint8_t *slot, const uint8_t *meta,
+        int rows, int k, int lgk, unsigned first, unsigned bytes, unsigned cap, int max_blocks, cudaStream_t st) {
+    if (!in || !gt || !slot || !meta || rows <= 0 || rows%128 || (lgk != 11 && lgk != 12) ||
+        k <= 0 || k > (1<<lgk) || k%128 || !bytes || first%(8*k) || bytes%(8*k) ||
+        first%8192 || bytes%8192 || uint64_t(first)+bytes > uint64_t(rows)*k ||
+        uint64_t(bytes/k)*(1<<lgk) > (2u<<20) || max_blocks <= 0) return cudaErrorInvalidValue;
+    unsigned stripes = ((uint64_t(bytes/k)<<lgk)+(256u<<10)-1)/(256u<<10);
+    (void)cudaGetLastError();
+    k_kc14_fused<<<(stripes < unsigned(max_blocks) ? stripes : unsigned(max_blocks)),256,0,st>>>(in,gt,slot,meta,kc10::layout(rows,k,false),
+                                                                   rows,k,lgk,first/k,bytes/k,cap);
+    return cudaGetLastError();
+}
+
+// Test-only resource query for this exact binary and the currently selected device.
+extern "C" int stbl_kc14_resources(int *regs, int *smem, int *blocks, int *max_threads) {
+    cudaFuncAttributes attr{};
+    int device = 0;
+    cudaError_t e = cudaGetDevice(&device);
+    if (!e) e = cudaFuncGetAttributes(&attr,(const void *)k_kc14_fused);
+    if (!e) e = cudaDeviceGetAttribute(max_threads,cudaDevAttrMaxThreadsPerMultiProcessor,device);
+    if (!e) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(blocks,k_kc14_fused,256,0);
+    if (!e) { *regs = attr.numRegs; *smem = int(attr.sharedSizeBytes); }
+    return int(e);
+}

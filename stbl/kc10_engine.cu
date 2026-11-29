@@ -19,6 +19,10 @@
 #include <stdexcept>
 #include <sys/stat.h>
 
+extern "C" __attribute__((visibility("hidden"))) void stbl_kc14_make_tables(const void *, int, uint32_t *);
+extern "C" int stbl_kc14_fused(const uint8_t *, const uint32_t *, uint8_t *, const uint8_t *,
+                               int, int, int, unsigned, unsigned, unsigned, int, cudaStream_t);
+
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
 namespace { int requested_layout10; }
 extern "C" void stbl_kc10_decide_layout() {
@@ -65,6 +69,7 @@ struct Landing {
     Landing *next = nullptr;
     uint8_t *index = nullptr;
     uint64_t bytes = 0, per_file = 0, at[6]{}, stride[6]{};
+    bool want_fused = false;
     Reader *reader = nullptr;  // retained until gdec_close joins all decode workers
     ~Landing() { if (index) cudaFree(index); }
 };
@@ -87,10 +92,14 @@ void require_store(bool eligible) {
 }
 
 Landing *open(stbl_model *model, const Load &s, uint64_t *capacities, uint64_t *offsets, uint64_t &slot, uint64_t fp8_slot) {
+    const char *land = getenv("STBL_KC10_LAND");
+    if (land && strcmp(land,"1") && strcmp(land,"2"))
+        kc10_fail("STBL_KC10_LAND must be 1 (fused) or 2 (two-stage)");
     const char *piece = getenv("STBL_PF_PIECE");
     if (piece && *piece && strcmp(piece,"2048")) kc10_fail("kc10 requires STBL_PF_PIECE=2048 (KiB)");
     std::unique_ptr<Landing> pending(new Landing);
     auto &ix = *pending;
+    ix.want_fused = land && !strcmp(land,"1");
     if (s.dseg_at.size() > 6) kc10_fail("kc10: too many segments");
     const char *dir = getenv("STBL_P7C_INDEX_DIR");
     const int ns = int(s.dseg_at.size());
@@ -237,10 +246,22 @@ struct GdecStore : StoreFields {
     Landing *landing;
     std::deque<GdecWork> q, qd;
     GdecBatch bat[64]{};
+    // The baseline entropy context is opaque. Borrow only its public stream count;
+    // the fused path owns its augmented tables and equally low priority streams.
+    uint32_t *fused_gt = nullptr;
+    cudaStream_t fused_streams[32]{};
+    int fused_count = 0, fused_next = 0;
     EntBuf *buf = nullptr;
     GdecBuf *gb = nullptr;
     int nbuf = 0;
+    void release_fused() {
+        for (auto &st : fused_streams) if (st) { cudaStreamDestroy(st); st = nullptr; }
+        if (fused_gt) cudaFree(fused_gt);
+        fused_gt = nullptr;
+        fused_count = 0;
+    }
     ~GdecStore() {
+        release_fused();
         for (int i = 0; i < nbuf; ++i) if (buf[i].dec) cudaFreeHost(buf[i].dec);
         delete[] buf;
         delete[] gb;
@@ -277,6 +298,34 @@ struct Reader : ModelFields {
 #include "core/kc11_reader.cuh"
 } // namespace
 
+// All allocation is before the reader accepts its first piece. A setup error
+// leaves the already-initialized two-stage route available for the whole model.
+static void prepare_fused(GdecStore &g) {
+    if (!g.landing->want_fused || !g.mode || !g.dev || g.ent->S != 64) return;
+    for (auto lgk : g.ent->seg_lgk) if (lgk != 11 && lgk != 12) {
+        fputs("kc10: unsupported x64 segment width; using two-stage landing\n",stderr);
+        return;
+    }
+    int nsm, tpb, sms, ns, lo = 0, hi = 0;
+    stbl_gdec_info(g.dev,&nsm,&tpb,&sms,&ns);
+    if (ns < 1 || ns > 32 || g.ent->ntab <= 0) return;
+    const size_t words = size_t(g.ent->ntab)*2048;
+    std::unique_ptr<uint32_t[]> host(new (std::nothrow) uint32_t[words]);
+    if (!host) { fputs("kc10: fused table allocation failed; using two-stage landing\n",stderr); return; }
+    stbl_kc14_make_tables(g.ent->tables,g.ent->ntab,host.get());
+    cudaError_t e = cudaDeviceGetStreamPriorityRange(&lo,&hi);
+    for (int i = 0; !e && i < ns; ++i) e = cudaStreamCreateWithPriority(&g.fused_streams[i],cudaStreamNonBlocking,lo);
+    if (!e) e = cudaMalloc(&g.fused_gt,words*sizeof(uint32_t));
+    if (!e) e = cudaMemcpy(g.fused_gt,host.get(),words*sizeof(uint32_t),cudaMemcpyHostToDevice);
+    if (e) {
+        fprintf(stderr,"kc10: fused setup failed (%s); using two-stage landing\n",cudaGetErrorString(e));
+        g.release_fused();
+        return;
+    }
+    g.fused_count = ns;
+    fprintf(stderr,"kc10: fused x64 landing ready, %d low-priority streams, %zu table bytes\n",ns,words*sizeof(uint32_t));
+}
+
 void run(stbl_model *m, Landing &landing, EntFields e, StoreFields g, RingFields u, ModelFields p, size_t n) {
     auto *r = new Reader(m,landing,e,g,u,p);
     landing.reader = r;  // gdec_close joins the workers before reclaiming this context
@@ -285,6 +334,7 @@ void run(stbl_model *m, Landing &landing, EntFields e, StoreFields g, RingFields
         auto &b = r->ring.b[i];
         bind_buffer(m,i,b.stage,b.st,b.ev,b.rq.native);
     }
+    prepare_fused(r->store);
     kc11_uring_loop(r);
 }
 void close(const stbl_model *model) {
