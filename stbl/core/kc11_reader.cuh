@@ -25,7 +25,7 @@ KC11_PRIVATE int kc11_seg(const GdecEnt &s, uint64_t off) {
     return p;
 }
 
-KC11_PRIVATE const GdecOrig &kc11_orig(const GdecEnt &s, int fi, int p, uint64_t e) { return s.orig[((size_t)fi * s.dseg_at.size() + p) * s.experts + e]; }
+KC11_PRIVATE GdecOrig kc11_orig(const GdecEnt &s, int fi, int p, uint64_t e) { return original(s.native, ((size_t)fi * s.dseg_at.size() + p) * s.experts + e); }
 
 KC11_PRIVATE int kc11_cpu_busy(const GdecStore &g, const Uring &u) {
     int n = 0;
@@ -33,7 +33,7 @@ KC11_PRIVATE int kc11_cpu_busy(const GdecStore &g, const Uring &u) {
     return n;
 }
 
-KC11_PRIVATE int kc11_idle(const stbl_model *m, const Uring &u) {
+KC11_PRIVATE int kc11_idle(const Reader *m, const Uring &u) {
     bool dem = false;
     for (const Uring::Buf &bf : u.b) dem |= bf.state != 0 && (bf.rq.left || bf.rq.dem);
     if (!dem || __atomic_load_n(&m->capturing, __ATOMIC_ACQUIRE)) return -1;
@@ -143,7 +143,7 @@ KC11_PRIVATE void kc11_worker(GdecStore *g, int cpu) {
                     //G for (auto j = s->q.begin(); j != s->q.end(); ++j)
                     for (auto j = g->q.begin(); j != g->q.end(); ++j)
                     // GDEC }
-                        if (j->b->job && j->b->job->fate.load(std::memory_order_relaxed) == 1) {
+                        if (j->b->job && j->b->job->load(std::memory_order_relaxed) == 1) {
                             if (j != it) s->n_late.fetch_add(1, std::memory_order_relaxed);
                             it = j;
                             break;
@@ -174,7 +174,7 @@ KC11_PRIVATE void kc11_worker(GdecStore *g, int cpu) {
     }
 }
 
-KC11_PRIVATE uint64_t kc11_read_bytes(const stbl_model *m, const Piece &pc) {
+KC11_PRIVATE uint64_t kc11_read_bytes(const Reader *m, const Piece &pc) {
 // GDEC }
     // GDEC {
     //G const EntStore &s = *m->ent;
@@ -185,7 +185,7 @@ KC11_PRIVATE uint64_t kc11_read_bytes(const stbl_model *m, const Piece &pc) {
     return ((uint64_t)v + 4095) / 4096 * 4096;
 }
 
-KC11_PRIVATE bool kc11_start(stbl_model *m, GdecStore &g, int i, const Uring::Buf &bf) {
+KC11_PRIVATE bool kc11_start(Reader *m, GdecStore &g, int i, const Uring::Buf &bf) {
 // GDEC }
     // GDEC {
     //G EntStore &s = *m->ent;
@@ -216,7 +216,7 @@ KC11_PRIVATE bool kc11_start(stbl_model *m, GdecStore &g, int i, const Uring::Bu
     const int n = std::min<int>(s.items, b.h.nsub);
     b.left.store(n, std::memory_order_relaxed);
     if (s.stats) b.demand = bf.rq.left || bf.rq.dem, b.t_read = ent_now(), b.t_start.store(0), b.t_end.store(0);
-    b.job = bf.rq.job.get();
+    b.job = bf.rq.fate;
     const bool dem = s.prio && (bf.rq.left || bf.rq.dem);  // the engine waits for it: a demand read, a promoted prefetch
     {
         // GDEC {
@@ -251,7 +251,7 @@ int gdec_kc11_pack(GdecStore &g, const Piece &pc, const uint8_t *src, int max_bl
     uint32_t first;
     const int p = kc11_p7_place(g,pc,mb,first);
     const auto &s = *g.ent;
-    const auto &ix = *static_cast<const GdecAllocation &>(g).landing;
+    const auto &ix = *g.landing;
     const int f = pc.fd >= 0 && size_t(pc.fd) < s.fd2file.size() ? s.fd2file[pc.fd] : -1;
     uint64_t e = pc.off/s.stride;
     if (f < 0 || size_t(f) >= s.paths.size() || e >= s.experts) return cudaErrorInvalidValue;
@@ -260,7 +260,7 @@ int gdec_kc11_pack(GdecStore &g, const Piece &pc, const uint8_t *src, int max_bl
                           first,pc.bytes,g.p7_ecap[p],max_blocks,st);
 }
 
-int kc11_land(stbl_model *m, const Uring::Buf &bf) {
+int kc11_land(Reader *m, const Uring::Buf &bf) {
     auto &g = *m->gdec;
     const int i = int(&bf-m->ur->b.data());
     const Piece &pc = bf.rq.pc;
@@ -280,7 +280,7 @@ int kc11_land(stbl_model *m, const Uring::Buf &bf) {
     return 0;
 }
 
-void kc11_launch(stbl_model *m, GdecStore &g, int64_t now, int ov) {
+void kc11_launch(Reader *m, GdecStore &g, int64_t now, int ov) {
     Uring &u = *m->ur;
     int idx[64], n = 0;
     for (int i = 0; i < (int)u.b.size() && n < 64; i++)
@@ -341,12 +341,12 @@ void kc11_launch(stbl_model *m, GdecStore &g, int64_t now, int ov) {
             auto &bf = u.b[i];
             g.gb[i].gpu = false; --g.held; ++g.n_fail;
             if (drained && kc11_start(m,g,i,bf)) bf.state = 5;
-            else { uring_done(m,bf.rq,false); bf.state = 0; }
+            else { done(m->native,bf.rq,false); bf.state = 0; }
         }
     }
 }
 
-bool kc11_back(stbl_model *m, const Piece &pc, uint8_t *out) {
+bool kc11_back(Reader *m, const Piece &pc, uint8_t *out) {
     auto &g = *m->gdec;
     uint8_t *mb;
     uint32_t first;
@@ -355,6 +355,6 @@ bool kc11_back(stbl_model *m, const Piece &pc, uint8_t *out) {
 }
 
 
-KC11_PRIVATE bool kc11_cache_check(stbl_model *, const Piece &, const uint8_t *, const EntBuf *);
+KC11_PRIVATE bool kc11_cache_check(Reader *, const Piece &, const uint8_t *, const EntBuf *);
 #include "gdec_reader.cuh"
 #undef KC11_PRIVATE

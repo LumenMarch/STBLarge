@@ -307,9 +307,6 @@ void glm_evict_switches(stbl_model *m) {
     fprintf(stderr, "stbl: glm5_next: EVICT_TAIL %d (%g x %d slots, unless set)\n", m->ev_tail, frac, m->ec.slots);
 }
 
-void glm_expert_gemv_10(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
-                        int rows, int k);
-void glm_expert_batch_10(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);
 extern const ExpertOp kGlmExpertOp;  // experts.cu
 void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
                         int rows, int k);  // experts.cu

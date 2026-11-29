@@ -382,3 +382,6 @@ void ev_long_set(stbl_model *m, bool on) {
     m->ev_half = on ? m->ev_long_half : m->ev_half0;
     m->ev_long_switches += on;
 }
+
+// Private extension entry points used by load, open and close (declarations only).
+#include "kc10_api.h"

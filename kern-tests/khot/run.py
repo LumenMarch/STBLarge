@@ -377,9 +377,11 @@ def round_kernel(number):
             print(cmd, file=f, flush=True)
             subprocess.run(cmd, cwd=repo, env=ENV, stdout=f, stderr=subprocess.STDOUT, check=True)
 
+    if number == 11:
+        logged("source-ownership.log", [sys.executable, "-B", repo / "scripts/gdec/check_gdec_copy.py", repo])
     lib = repo / "stbl/libstbl.so"
-    # Recompile the measured TU even if a .so from an earlier invocation exists.
-    logged("make.log", ["make", "-C", "stbl", "-W", "p7c.cu", "libstbl.so", f"NVCC={NVCC}",
+    # Rebuild the private objects with the same architecture and ptxas flags as the baseline TUs.
+    logged("make.log", ["make", "-C", "stbl", "-W", "p7c.cu", "-W", "kc10_gpu.cu", "-W", "kc10_engine.cu", "libstbl.so", f"NVCC={NVCC}",
                         "FLAGS=-O2 -std=c++17 -arch=sm_121 -Xcompiler -fPIC -I. -Xptxas=-v"])
     kh, p7 = out / "libkhot.so", out / "libp7host.so"
     logged("khot-build.log", [NVCC, "-O2", "-std=c++17", "-arch=sm_121", "-Xcompiler", "-fPIC",

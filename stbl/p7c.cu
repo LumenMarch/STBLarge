@@ -9,7 +9,6 @@
 #include <cuda_runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdexcept>
 
 #include "core/p7c_api.h"
 #include "core/p7c_core.h"
@@ -185,7 +184,6 @@ struct Shape {
 Shape g_shape[8];
 int g_nshape = 0;
 int g_on = 0;    // the loads open on 7-bit slots (stbl_p7c_set_on)
-int g_layout10 = 0;
 int g_ask = 0;   // the load's STBL_GDEC_P7 (stbl_p7c_decide): 0 not asked, 1 STBL_GDEC_P7 set, 2 STBL_GDEC_AUTO
 int g_want = 0;  // the load takes the 7-bit slots (or fails)
 int g_gdec = 0, g_xdec = 0;  // the load's STBL_GDEC and STBL_GDEC_XDEC (stbl_p7c_decide)
@@ -262,10 +260,6 @@ void stbl_p7c_lay(uint64_t rows, uint64_t k, uint64_t ecap, uint64_t cs, uint64_
 // kAutoDefault; 0 off) with an x64 directory: the ones not set are 1 (STBL_GDEC=0 / STBL_GDEC_P7=0 keep theirs off). Not an x64
 // one: STBL_GDEC_P7 not wanted (the old path; a line says off when it is set).
 void stbl_p7c_decide(int x64) {
-    const char *layout = getenv("STBL_P7C_LAYOUT");
-    if (layout && strcmp(layout,"0") && strcmp(layout,"10"))
-        throw std::runtime_error("STBL_P7C_LAYOUT must be unset, 0 or 10");
-    g_layout10 = layout && !strcmp(layout, "10");
     int au = kAutoDefault, gd = 0, xd = 0, p7 = 0;
     env("STBL_GDEC_AUTO", &au);
     const int on = au && x64;
@@ -280,7 +274,6 @@ void stbl_p7c_decide(int x64) {
         fputs(stbl_p7c_str(kP7Nl), stderr);
     }
 }
-int stbl_p7c_layout10() { return g_layout10; }
 int stbl_p7c_ask() { return g_ask; }
 int stbl_p7c_gdec() { return g_gdec; }
 int stbl_p7c_xdec() { return g_xdec; }
@@ -315,240 +308,3 @@ int stbl_gemv_fp8b_cols_p7c(const void *const *w, const int *nc, const float *co
 }
 
 }  // extern "C"
-
-#include "core/kc10_layout.h"
-
-namespace {
-// Seven aligned carrier words reconstruct eight native B registers. fix's four
-// bytes correspond to the four byte lanes, each with one toggle per B register.
-__device__ __forceinline__ uint32_t kc10_fix(const P7Mat &m, size_t tile, unsigned lane) {
-    const uint32_t *h = m.rowoff + tile * 3;
-    const uint32_t start = h[0], a = h[1], b = h[2];
-    const uint32_t bit = 1u << lane, below = bit - 1;
-    const uint32_t pos = start + __popc(a & below) + 2 * __popc(b & below) + __popc((a & b) & below);
-    const uint32_t *p = (const uint32_t *)m.exc + (pos >> 2);
-    const uint32_t record = __funnelshift_r(p[0], p[1], (pos & 3) * 8);
-    const uint32_t single = 1u << (record & 31);
-    const uint32_t pair = single | (1u << ((record >> 8) & 31));
-    return (b & bit) ? ((a & bit) ? record : pair) : ((a & bit) ? single : 0u);
-}
-__device__ __forceinline__ void kc10_words(uint32_t (&w)[8], const P7Mat &m, size_t tile,
-                                            unsigned lane, uint32_t base) {
-    const uint32_t *p = (const uint32_t *)m.codes + tile * 224;
-    const uint4 lo = __ldcs((const uint4 *)p + lane);
-    const uint2 mid = __ldcs((const uint2 *)(p + 128) + lane);
-    const uint32_t hi = __ldcs(p + 192 + lane);
-    const uint32_t fix = kc10_fix(m, tile, lane);
-    const uint32_t packed[7] = {lo.x, lo.y, lo.z, lo.w, mid.x, mid.y, hi};
-    constexpr uint32_t hole = 0x40404040u;
-    uint32_t last = 0;
-#pragma unroll
-    for (int q = 0; q < 7; ++q) {
-        const uint32_t h = packed[q] & hole;
-        last |= q == 6 ? h << 1 : h >> (6 - q);
-        w[q] = ((packed[q] & ~hole) + base) ^ ((fix << (6 - q)) & hole);
-    }
-    w[7] = (last + base) ^ ((fix >> 1) & hole);
-}
-
-template <bool Raw, int Blocks>
-__global__ void __launch_bounds__(256) k_kc10_cols(const __grid_constant__ P7Cols a, int k, int ro) {
-    extern __shared__ float part[];
-    const int expert = blockIdx.y, n0 = blockIdx.x * 8, nblk = Blocks ? Blocks : k / 128;
-    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-    const P7Mat &m = a.m[expert];
-    const size_t first = (size_t)blockIdx.x * nblk;
-    pdl_prefetch(m.codes + (first + (warp < nblk ? warp : 0)) * (Raw ? 1024 : 896));
-    pdl_wait();
-    const int nc = a.nc[expert];
-    if (!nc) return;
-    const uint8_t *x = g < nc ? a.x[expert][g] : nullptr;
-    const uint32_t base = Raw ? 0 : m.base[n0 + g] * 0x01010101u;
-    for (int kb = warp; kb < nblk; kb += 8) {
-        uint32_t w[8];
-        if constexpr (Raw) {
-            const uint4 *p = (const uint4 *)m.codes + (first + kb) * 64 + lane;
-            const uint4 lo = __ldcs(p), hi = __ldcs(p + 32);
-            w[0]=lo.x; w[1]=lo.y; w[2]=lo.z; w[3]=lo.w;
-            w[4]=hi.x; w[5]=hi.y; w[6]=hi.z; w[7]=hi.w;
-        } else kc10_words(w, m, first + kb, lane, base);
-        float d[4] = {};
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const size_t off = size_t(kb)*128 + kk*32 + 4*t;
-            mma_e4m3(d, x ? ld32(x+off) : 0u, 0u, x ? ld32(x+off+16) : 0u, 0u, w[2*kk], w[2*kk+1]);
-        }
-        if (x) {
-            const float as = ((const float *)(x + k))[kb];
-            float *dst = part + (kb * 8 + g) * 8 + 2*t;
-            dst[0] = __fmul_rn(d[0], as);
-            dst[1] = __fmul_rn(d[1], as);
-        }
-    }
-    __syncthreads();
-    const int c = threadIdx.x / 8, r = threadIdx.x % 8;
-    if (c >= nc) return;
-    const float *ws = m.ws + size_t(n0 / 128) * nblk;
-    float acc = 0.f;
-    for (int kb = 0; kb < nblk; ++kb)
-        acc = __fmaf_rn(part[(kb*8+c)*8+r], ws[kb], acc);
-    a.y[expert][c][n0+r] = ro ? bf16r(acc) : acc;
-}
-
-template <bool Raw>
-void kc10_launch(const P7Cols &a, int count, int rows, int k, int ro, cudaStream_t st) {
-    auto fn = k == 4096 ? k_kc10_cols<Raw,32> : k == 2048 ? k_kc10_cols<Raw,16> : k_kc10_cols<Raw,0>;
-    launch(fn, dim3(rows / 8, count), 256, size_t(k / 128)*64*sizeof(float), st, a, k, ro);
-}
-}
-
-template <bool raw>
-static int kc10_dispatch(const void *const *w, const int *nc, const float *const *x, float *const *y,
-                         int n, int rows, int k, int ro, cudaStream_t st) {
-    if (rows <= 0 || k <= 0 || rows % 128 || k % 128) return 0;
-    for (int i = 0; i < n; ++i) if (nc[i] < 0 || nc[i] > 8) return 0;
-    const auto l = kc10::layout(rows, k, raw);
-    for (int first = 0; first < n; first += 16) {
-        P7Cols a{};
-        const int count = n-first < 16 ? n-first : 16;
-        for (int j = 0; j < count; ++j) {
-            const int i = first+j;
-            const auto mb = (const uint8_t *)w[i];
-            a.m[j] = {mb+l.codes, mb+l.base, (const uint32_t *)(mb+l.directory), nullptr, mb+l.side, (const float *)mb};
-            a.nc[j] = nc[i];
-            for (int c = 0; c < nc[i]; ++c) {
-                a.x[j][c] = (const uint8_t *)x[i*8+c]; a.y[j][c] = y[i*8+c];
-            }
-        }
-        kc10_launch<raw>(a, count, rows, k, ro, st);
-    }
-    return 1;
-}
-
-// Round 10 test ABI: 2 = packed slot, 3 = native-order uncompressed control.
-extern "C" int stbl_kc10_p7c(const void *const *w, const int *nc, const float *const *x, float *const *y,
-                             int n, int rows, int k, int ro, cudaStream_t st, int variant) {
-    if (variant == 2) return kc10_dispatch<false>(w,nc,x,y,n,rows,k,ro,st);
-    if (variant == 3) return kc10_dispatch<true>(w,nc,x,y,n,rows,k,ro,st);
-    return 0;
-}
-
-#include "core/kc11_meta.h"
-extern "C" uint64_t stbl_kc11_index(const uint8_t *w, int rows, int k, uint8_t *dst) {
-    if (rows <= 0 || k <= 0 || rows % 128 || k % 128 || uint64_t(rows)*k > UINT32_MAX) return 0;
-    if (dst && w) kc11::index_matrix(w, rows, k, dst);
-    return kc11::record_bytes(rows, k);
-}
-
-extern "C" int stbl_gemv_fp8b_cols_kc10(const void *const *w, const int *nc, const float *const *x, float *const *y,
-                                         int n, int rows, int k, int ro, cudaStream_t st) {
-    return kc10_dispatch<false>(w,nc,x,y,n,rows,k,ro,st);
-}
-
-namespace {
-__device__ __forceinline__ void kc11_group(const uint8_t *src, uint8_t *slot, const uint8_t *meta, kc10::Layout l,
-                                          int rows, int k, unsigned first, unsigned cap, unsigned group, unsigned *sizes) {
-    unsigned warp = threadIdx.x/32, lane = threadIdx.x%32;
-    unsigned tile = 8*group + warp;
-    unsigned r = tile/(k/128)*8 + lane/4, c = tile%(k/128)*128 + 4*(lane%4);
-    const unsigned b = meta[r], base = b*0x01010101u;
-    const uint32_t *v = (const uint32_t *)(src + (uint64_t(r)*k - first) + c);
-    uint32_t w[8], fix = 0;
-#pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        unsigned x = v[4*q];
-        w[q] = (x & 0x80808080u) | (((x | 0x80808080u)-base) & 0x3f3f3f3fu);
-        fix |= (((x ^ (w[q]+base)) >> 6) & 0x01010101u) << q;
-    }
-    unsigned n = __popc(fix);
-    unsigned a = __ballot_sync(~0u, n == 1 || n >= 3), d = __ballot_sync(~0u, n >= 2);
-    if (!lane) sizes[warp] = __popc(a) + 2*__popc(d) + __popc(a&d);
-    __syncthreads();
-    const uint32_t *prefix = (const uint32_t *)(meta+rows);
-    unsigned start = prefix[group];
-    if (start > cap || prefix[group+1] > cap) asm volatile("trap;");
-#pragma unroll
-    for (int i = 0; i < 8; ++i) if (i < warp) start += sizes[i];
-    if (warp == 7 && start + sizes[7] != prefix[group+1]) asm volatile("trap;");
-    __syncthreads();
-    if (!lane) {
-        uint32_t *dir = (uint32_t *)(slot+l.directory)+3*tile;
-        dir[0] = start; dir[1] = a; dir[2] = d;
-    }
-    if (tile%(k/128) == 0 && lane%4 == 0) slot[l.base+r] = b;
-    if (!tile) for (unsigned i = l.base+rows+lane; i < l.codes; i+=32) slot[i] = 0;
-    if (tile+1 == l.tiles && lane < 8) slot[l.side+prefix[group+1]+lane] = 0;
-#pragma unroll
-    for (int q = 0; q < 7; ++q) w[q] |= ((w[7] >> (q == 6 ? 7 : q)) & 0x01010101u) << 6;
-    uint32_t *p = (uint32_t *)(slot+l.codes)+224*tile;
-    ((uint4 *)p)[lane] = make_uint4(w[0],w[1],w[2],w[3]);
-    ((uint2 *)(p+128))[lane] = make_uint2(w[4],w[5]);
-    p[192+lane] = w[6];
-    unsigned below = (1u<<lane)-1;
-    uint8_t *out = slot+l.side+start+__popc(a&below)+2*__popc(d&below)+__popc(a&d&below);
-    if (n >= 3) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) out[j] = uint8_t(fix >> (8*j));
-    } else if (n) {
-        out[0] = __ffs(fix)-1;
-        if (n == 2) out[1] = __ffs(fix & (fix-1))-1;
-    }
-}
-
-__global__ void k_kc11_pack(const uint8_t *src, uint8_t *slot, const uint8_t *meta, kc10::Layout l,
-                            int rows, int k, unsigned first, unsigned bytes, unsigned cap) {
-    __shared__ unsigned sizes[8];
-    for (unsigned g = blockIdx.x; g < bytes/8192; g += gridDim.x)
-        kc11_group(src,slot,meta,l,rows,k,first,cap,first/8192+g,sizes);
-}
-
-__global__ void k_kc11_back(P7Mat m, uint8_t *dst, int k, unsigned first, unsigned bytes) {
-    unsigned local = blockIdx.x*8 + threadIdx.x/32, lane = threadIdx.x%32;
-    if (local >= bytes/1024) return;
-    unsigned tile = first/1024+local, r = tile/(k/128)*8+lane/4, c = tile%(k/128)*128+4*(lane%4);
-    uint32_t w[8];
-    kc10_words(w, m, tile, lane, m.base[r]*0x01010101u);
-    for (int q = 0; q < 8; ++q) *(uint32_t *)(dst + (uint64_t(r)*k-first) + c+16*q) = w[q];
-}
-}
-
-extern "C" int stbl_kc11_pack(const uint8_t *src, uint8_t *slot, const uint8_t *meta, int rows, int k,
-                              unsigned first, unsigned bytes, unsigned cap, int max_blocks, cudaStream_t st) {
-    if (!src || !slot || !meta || rows<=0 || k<=0 || rows%128 || k%128 || !bytes ||
-        first%(8ull*k) || bytes%(8ull*k) || first%8192 || bytes%8192 ||
-        uint64_t(first)+bytes > uint64_t(rows)*k) return cudaErrorInvalidValue;
-    (void)cudaGetLastError();  // the reader may have polled a pending event
-    unsigned blocks = bytes/8192;
-    if (max_blocks > 0 && unsigned(max_blocks) < blocks) blocks = max_blocks;
-    k_kc11_pack<<<blocks,256,0,st>>>(src,slot,meta,kc10::layout(rows,k,false),rows,k,first,bytes,cap);
-    return cudaGetLastError();
-}
-
-// Rare landing fallback: FP8 is readable on the CPU but its stage has no device alias.
-extern "C" int stbl_kc11_pack_host(const uint8_t *host, uint8_t *slot, const uint8_t *meta, int rows, int k,
-                                   unsigned first, unsigned bytes, unsigned cap, int max_blocks, cudaStream_t st) {
-    uint8_t *tmp = nullptr;
-    int e = cudaMalloc(&tmp,bytes);
-    if (e) return e;
-    e = cudaMemcpyAsync(tmp,host,bytes,cudaMemcpyHostToDevice,st);
-    if (!e) e = stbl_kc11_pack(tmp,slot,meta,rows,k,first,bytes,cap,max_blocks,st);
-    const int freed = cudaFree(tmp);  // legacy cudaMalloc allocation, wait before recycling
-    return e ? e : freed;
-}
-
-// Synchronous, used only by STBL_CACHE_CHECK after the landing event.
-extern "C" int stbl_kc11_back(const uint8_t *slot, uint8_t *host, int rows, int k, unsigned first, unsigned bytes) {
-    const auto l = kc10::layout(rows,k,false);
-    P7Mat m{slot+l.codes,slot+l.base,(const uint32_t *)(slot+l.directory),nullptr,slot+l.side,(const float *)slot};
-    uint8_t *tmp = nullptr;
-    // A slot read may fetch the aligned word on the next piece boundary.
-    cudaError_t e = cudaDeviceSynchronize();
-    if (!e) e = cudaMalloc(&tmp, bytes);
-    if (!e) {
-        k_kc11_back<<<(bytes+8191)/8192,256>>>(m,tmp,k,first,bytes);
-        e = cudaGetLastError();
-        if (!e) e = cudaMemcpy(host,tmp,bytes,cudaMemcpyDeviceToHost);
-        cudaFree(tmp);
-    }
-    return int(e);
-}

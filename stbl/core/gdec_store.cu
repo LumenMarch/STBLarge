@@ -49,13 +49,6 @@ struct GdecOrig {  // a segment's codes in the checkpoint (ExpSrc's shard and w;
     uint64_t w;
 };
 
-// Per-store immutable landing index; no per-request or per-slot descriptors.
-struct Kc11Store {
-    uint8_t *index = nullptr;
-    uint64_t per_file = 0, at[kExpSegs] = {}, stride[kExpSegs] = {};
-    ~Kc11Store() { if (index) cudaFree(index); }
-};
-
 struct GdecEnt {  // EntStore's members as is (those the copies use), then the x64 layout's
     std::string dir, tag;
     int shard0 = 0;
@@ -164,21 +157,6 @@ struct GdecStore {
     std::unique_ptr<uint32_t[]> p7_raw_idx, p7_raw_esc0;
     uint64_t n_p7_raw = 0;
 };
-
-// Allocation owner only. Readers on the ordinary path use the original base type.
-struct GdecAllocation final : GdecStore {
-    std::unique_ptr<Kc11Store> landing;
-};
-
-uint64_t kc11_index_bytes(const stbl_model *m) {
-    if (!m->gdec) return 0;
-    const auto &g = *static_cast<const GdecAllocation *>(m->gdec);
-    return g.landing ? g.landing->per_file * g.ent->paths.size() : 0;
-}
-
-void (*gdec_reader_for(const stbl_model *m))(stbl_model *) {
-    return static_cast<const GdecAllocation *>(m->gdec)->landing ? kc11_uring_loop : gdec_uring_loop;
-}
 
 bool gdec_start(stbl_model *m, GdecStore &g, int i, const Uring::Buf &bf);
 void gdec_cache_check(stbl_model *m, const Piece &pc, const uint8_t *coded, const EntBuf *x);
@@ -471,7 +449,7 @@ bool gdec_xopen(stbl_model *m, const std::string &ckpt) {
             "sample check %d experts decoded identical to the checkpoint%s%s%s\n", dc, s->tag.c_str(), groups,
             (double)s->disk_bytes / ((double)groups * s->experts) / 1e6, (double)s->disk_bytes / ((double)groups * s->experts * s->stride),
             (unsigned long long)s->stride, s->sample, s->sample ? " (" : "", s->picks.c_str(), s->sample ? ")" : "");
-    GdecStore *g = new GdecAllocation;
+    GdecStore *g = new GdecStore;
     g->ent = s.release();
     m->gdec = g;
     return true;
@@ -483,102 +461,9 @@ bool gdec_xopen(stbl_model *m, const std::string &ckpt) {
 // most of any matrix as its capacity, rewrites every expert group's segment table (each matrix's region back to back: its codes at
 // seg.at, its companion scales at seg.cs_at; the pieces keep their FP8 offsets within the segment, the landing maps them), sets the
 // layers' arithmetic to the recipe's 7-bit form and returns the slot's bytes (expert_bytes when off).
-uint64_t gdec_kc11_open(stbl_model *m, uint64_t fp8_slot) {
-    auto &g = *m->gdec;
-    auto &s = *g.ent;
-    auto &landing = static_cast<GdecAllocation &>(g).landing;
-    std::unique_ptr<Kc11Store> pending(new Kc11Store);
-    auto &ix = *pending;
-    uint64_t capacities[kExpSegs]{};
-    const char *dir = getenv("STBL_P7C_INDEX_DIR");
-    const int ns = int(s.dseg_at.size());
-    std::vector<uint8_t> manifest;
-    if (!dvs::slurp(s.dir+"/entx.manifest",manifest)) gdec_fail("kc10: cannot read entx.manifest");
-    const unsigned id = stbl_entx_crc32c(manifest.data(),manifest.size());
-    for (int p = 0; p < ns; ++p) {
-        int k = 1 << s.seg_lgk[p], rows = g.p7_rows[p];
-        auto l = kc10::layout(rows,k,false);
-        if (s.dseg_bytes[p] > UINT32_MAX || l.scales_bytes != g.p7_cs[p] || ent::kPiece%(8*k))
-            gdec_fail("kc10: incompatible segment %d",p);
-        ix.at[p] = ix.per_file;
-        ix.stride[p] = rows+4*(l.tiles/8+1);
-        ix.per_file += s.experts*ix.stride[p];
-    }
-    for (size_t f = 0; f < s.paths.size(); ++f) {
-        const std::string name = dvs::base_name(s.paths[f]);
-        const std::string path = (dir && *dir ? std::string(dir)+"/"+name : s.paths[f]) + ".kc10";
-        std::unique_ptr<FILE, decltype(&fclose)> in(fopen(path.c_str(),"rb"), fclose);
-        if (!in) {
-            const int err = errno;
-            if (err != ENOENT) gdec_fail("kc10: open %s: %s",path.c_str(),strerror(err));
-            fprintf(stderr,"kc10: missing %s; falling back to P7 for this model\n",path.c_str());
-            return 0;
-        }
-        struct stat statbuf{};
-        if (fstat(fileno(in.get()),&statbuf)) gdec_fail("kc10: stat %s: %s",path.c_str(),strerror(errno));
-        if (uint64_t(statbuf.st_size) != 20+ix.per_file)
-            gdec_fail("kc10: size %s: got %lld expected %llu",path.c_str(),(long long)statbuf.st_size,(unsigned long long)(20+ix.per_file));
-        std::vector<uint8_t> bytes(20+ix.per_file);
-        if (fread(bytes.data(),1,bytes.size(),in.get()) != bytes.size())
-            gdec_fail("kc10: read %s: %s",path.c_str(),ferror(in.get()) ? strerror(errno) : "unexpected EOF");
-        uint32_t hdr[3];
-        memcpy(hdr,bytes.data()+8,12);
-        const uint8_t *data = bytes.data()+20;
-        if (memcmp(bytes.data(),"KC10IDX1",8) || hdr[0] != id || hdr[1] != stbl_entx_crc32c(name.data(),name.size()) ||
-            hdr[2] != stbl_entx_crc32c(data,ix.per_file)) gdec_fail("kc10: index identity/CRC: %s",name.c_str());
-        for (int p = 0; p < ns; ++p) {
-            int rows = g.p7_rows[p];
-            for (uint64_t e = 0; e < s.experts; ++e) {
-                const uint8_t *rec = data+ix.at[p]+e*ix.stride[p];
-                for (int r = 0; r < rows; ++r)
-                    if (rec[r] > 64 || rec[r]%8) gdec_fail("kc10: %s segment %d expert %llu row %d base %u",name.c_str(),p,(unsigned long long)e,r,rec[r]);
-                uint32_t prev = 0;
-                for (uint64_t off = rows; off < ix.stride[p]; off+=4) {
-                    uint32_t cur;
-                    memcpy(&cur,rec+off,4);
-                    if ((off == unsigned(rows) && cur) || cur < prev || cur-prev > 1024)
-                        gdec_fail("kc10: bad group offset in %s segment %d expert %llu",name.c_str(),p,(unsigned long long)e);
-                    prev = cur;
-                }
-                capacities[p] = std::max<uint64_t>(capacities[p],prev);
-            }
-        }
-        if (!ix.index) CK(cudaMalloc(&ix.index,s.paths.size()*ix.per_file));
-        CK(cudaMemcpy(ix.index+f*ix.per_file,data,ix.per_file,cudaMemcpyHostToDevice));
-    }
-    landing = std::move(pending);
-    std::copy_n(capacities, ns, g.p7_ecap);
-    uint64_t slot = 0;
-    for (const ExpertGroup &xg : m->xg) {
-        if (xg.resident || !xg.xs || !xg.xs->nseg) continue;
-        auto &xs = const_cast<ExpertLayout &>(*xg.xs);
-        uint64_t at = 0;
-        for (int p = 0; p < ns; ++p) {
-            auto &sg = xs.seg[p];
-            auto l = kc10::layout(g.p7_rows[p],1 << s.seg_lgk[p],false);
-            sg.at = sg.cs_at = xs.mat_at[sg.mat] = at;
-            at += (l.side+g.p7_ecap[p]+8+255) & ~uint64_t(255);
-        }
-        xs.slot = (at+4095) & ~uint64_t(4095);
-        slot = std::max(slot,xs.slot);
-    }
-    for (Layer &l : m->L) {
-        if (l.kind == LayerKind::kDense) continue;
-        if (!m->p7_xop || l.xop != m->p7_of) gdec_fail("kc10: missing recipe GEMV");
-        l.xop = m->p7_xop;
-    }
-    g.p7 = true; g.p7_slot = slot; g.p7_fp8_slot = fp8_slot;
-    stbl_p7c_set_on(1);
-    fprintf(stderr,"STBL_P7C_LAYOUT=10 slot %llu FP8 %llu landing index %llu bytes\n",
-            (unsigned long long)slot,(unsigned long long)fp8_slot,(unsigned long long)(ix.per_file*s.paths.size()));
-    for (int p = 0; p < ns; ++p) fprintf(stderr,"kc10 segment %d max side %llu bytes\n",p,(unsigned long long)g.p7_ecap[p]);
-    return slot;
-}
-
 uint64_t gdec_p7_open(stbl_model *m, uint64_t expert_bytes) {
     // (every string of STBL_GDEC_P7 from stbl/p7c.cu: model.cu's constants stay put)
-    if (stbl_p7c_layout10() && (!stbl_p7c_want() || !m->p7_xop))
-        gdec_fail("STBL_P7C_LAYOUT=10 requires a GLM x64 store with STBL_GDEC=1 and P7 enabled");
+    if (stbl_p7c_layout10()) kc13::require_store(stbl_p7c_want() && m->p7_xop);
     if (!stbl_p7c_ask()) return expert_bytes;  // (stbl_p7c_decide: the load read the switches before the recipe's weights)
     const int auto_on = stbl_p7c_ask() == 2;  // STBL_GDEC_AUTO: off (a line) where STBL_GDEC_P7=1 would fail on the recipe
     if (!stbl_p7c_want() || (auto_on && !m->p7_xop)) {
@@ -606,12 +491,8 @@ uint64_t gdec_p7_open(stbl_model *m, uint64_t expert_bytes) {
             x0->mat_at[sg.mat] != sg.at)
             gdec_fail(stbl_p7c_str(kP7Seg), p);
     }
-    if (stbl_p7c_layout10()) {
-        const char *piece = getenv("STBL_PF_PIECE");
-        if (piece && *piece && strcmp(piece,"2048"))
-            gdec_fail("kc10 requires STBL_PF_PIECE=2048 (KiB)");
-        if (uint64_t bytes = gdec_kc11_open(m,expert_bytes)) return bytes;
-    }
+    if (stbl_p7c_layout10())
+        if (uint64_t bytes = kc13_open_store(m, expert_bytes)) return bytes;
     // pieces stored as is (the converter's rule: an X piece above 2 MiB - 4 KiB): no headers, so their escapes before them are found
     // here (the piece before: its last sub-block's count, or, stored as is too, counted from its bytes) and their landing encodes
     // them on the CPU (gdec_land)
@@ -719,7 +600,7 @@ uint64_t gdec_p7_open(stbl_model *m, uint64_t expert_bytes) {
 }
 
 // The load's switches that the recipe's weights follow (before them): STBL_GDEC_P7 on an x64 directory only, STBL_GDEC_AUTO (stbl/p7c.cu).
-void gdec_decide(const std::string &ckpt) { stbl_p7c_decide(!gdec_xdir(ckpt).empty()); }
+void gdec_decide(const std::string &ckpt) { stbl_kc10_decide_layout(); stbl_p7c_decide(!gdec_xdir(ckpt).empty()); }
 
 // The derived files' read descriptors (ent_fds's work), after the shards'.
 void gdec_xfds(stbl_model *m) {
@@ -1938,7 +1819,7 @@ void gdec_open(stbl_model *m) {
         gdec_fail("%s", err);
     }
     stbl_gdec_info(g.dev, &g.nsm, &g.tpb, &g.sms, &g.nstreams);
-    if (g.p7 && !static_cast<GdecAllocation &>(g).landing) {  // STBL_GDEC_P7: its GPU decode's block (stbl_gdec_open chose it from the kernel builds' attributes)
+    if (g.p7 && !kc11_index_bytes(m)) {  // STBL_GDEC_P7: its GPU decode's block (stbl_gdec_open chose it from the kernel builds' attributes)
         int regs = 0;
         const int tpb7 = stbl_gdec_k7(g.dev, &regs);
         fprintf(stderr, stbl_p7c_str(kP7Tpb), tpb7, regs), fputs(stbl_p7c_str(kP7Nl), stderr);
@@ -2103,10 +1984,9 @@ void gdec_close(stbl_model *m) {
     delete[] g.buf;
     delete[] g.gb;
     delete[] g.th;
+    kc13::close(m);
     delete[] s.tables;
     delete g.ent;
-    delete static_cast<GdecAllocation *>(m->gdec);
+    delete m->gdec;
     m->gdec = nullptr;
 }
-
-#include "kc11_reader.cuh"

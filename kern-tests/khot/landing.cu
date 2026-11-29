@@ -10,7 +10,7 @@ extern "C" int stbl_kc11_test_pack7(const uint8_t *header, const uint8_t *fp8, u
     return int(launch7(0,1,a,blocks_for(0,1,sms),st));
 }
 
-#include "core/p7c_api.h"
+#include "core/kc10_api.h"
 // Single-piece GPU-routed comparison. Fix both entropy kernels at 512 threads.
 extern "C" int stbl_kc11_test_x64(const uint8_t *in, const uint32_t *gt, uint8_t *scratch, uint8_t *mb,
                                   const uint8_t *meta, int rows, int lgk, unsigned first, unsigned cap, int kc10) {

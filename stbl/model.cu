@@ -232,7 +232,6 @@
 #include <vector>
 
 #include "kernels.h"
-#include "core/kc10_layout.h"
 #include "core/p7c_api.h"  // STBL_GDEC_P7: stbl/p7c.cu
 #include "safetensors.h"
 #include "stbl.h"
@@ -339,3 +338,108 @@ namespace {
 #include "core/ent_store.cu"
 #include "core/gdec_store.cu"
 }  // namespace
+
+#include "core/kc10_reader_view.h"
+namespace {
+uint64_t kc11_index_bytes(const stbl_model *m) { return kc13::index_bytes(kc13::find(m)); }
+void (*gdec_reader_for(const stbl_model *m))(stbl_model *) {
+    return kc13::find(m) ? kc11_uring_loop : gdec_uring_loop;
+}
+uint64_t kc13_open_store(stbl_model *m, uint64_t fp8_slot) {
+    auto &g = *m->gdec;
+    const auto &s = *g.ent;
+    uint64_t off[kExpSegs]{}, cap[kExpSegs]{}, slot = 0;
+    if (!kc13::open(m,{s.dir,s.paths,s.dseg_at,s.dseg_bytes,s.seg_lgk,s.experts,g.p7_rows,g.p7_cs},cap,off,slot,fp8_slot)) return 0;
+    std::copy_n(cap, s.dseg_at.size(), g.p7_ecap);
+    for (const auto &group : m->xg) {
+        if (group.resident || !group.xs || !group.xs->nseg) continue;
+        auto &xs = const_cast<ExpertLayout &>(*group.xs);
+        for (size_t p = 0; p < s.dseg_at.size(); ++p) {
+            auto &sg = xs.seg[p];
+            sg.at = sg.cs_at = xs.mat_at[sg.mat] = off[p];
+        }
+        xs.slot = slot;
+    }
+    for (auto &l : m->L) {
+        if (l.kind == LayerKind::kDense) continue;
+        kc13::require_store(m->p7_xop && l.xop == m->p7_of);
+        l.xop = m->p7_xop;
+    }
+    g.p7 = true; g.p7_slot = slot; g.p7_fp8_slot = fp8_slot;
+    stbl_p7c_set_on(1);
+    return slot;
+}
+void glm_expert_gemv_10(const stbl_model *m, const std::vector<const void *> &w, const int *nc,
+                        const float *const *x, float *const *y, int n, int rows, int k) {
+    kc13::gemv(w.data(),nc,x,y,n,rows,k,m->st);
+}
+void glm_expert_batch_10(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+    kc13::batch({b.ne,b.q,m->c.dim,m->c.inter,b.slot,b.q0,b.cnt,xs.mat_at,p.xq,p.xi_h,p.yi,
+                 p.g,p.u,p.mid,glm_of(m)->pf.dout,p.eo}, limit,m->st,st,!m->cc_fd.empty());
+}
+} // namespace
+
+namespace kc13 {
+// The native UrReq owns the job. Piece fields are sampled after dequeue and the
+// job's atomic fields are borrowed until native completion or abandonment.
+bool next(stbl_model *m, UrReq &out) {
+    auto &r = *static_cast<::UrReq *>(out.native);
+    if (!uring_next(m,r)) return false;
+    const auto &p = r.pc;
+    out.pc = {p.dst,p.sdst,p.shost,p.fd,p.layer,p.e,p.off,p.bytes,p.soff,p.sbytes,p.nur,p.dir,&r};
+    out.left = r.left; out.dem = r.dem; out.bg = r.bg; out.counted = r.counted;
+    out.fate = r.job ? &r.job->fate : nullptr;
+    out.urgent = r.job ? &r.job->urgent : nullptr;
+    out.job_state = r.job ? &r.job->state : nullptr;
+    return true;
+}
+void done(stbl_model *m, const UrReq &req, bool ok) {
+    auto &r = *static_cast<::UrReq *>(req.native);
+    r.counted = req.counted;
+    uring_done(m,r,ok);
+}
+void drop(stbl_model *m, const UrReq &req, int state) {
+    auto &r = *static_cast<::UrReq *>(req.native);
+    if (m->pf_abandon) {
+        std::lock_guard<std::mutex> lk(m->pf_mu);
+        if (--r.job->inflight == 0 && state == 6) (r.job->nur ? m->nur_freed : m->pf_free).push_back(r.job->slot);
+    }
+    r = ::UrReq();
+}
+void count_io(stbl_model *m, const UrReq &r, uint64_t n) { io_piece(m,*static_cast<::UrReq *>(r.native),n); }
+void trace(stbl_model *m, char ch, int l, int e) { trace_ev(m,ch,l,e); }
+void check_piece(stbl_model *m, const Piece &p) { cache_check(m,static_cast<::UrReq *>(p.request)->pc); }
+bool demand_empty(stbl_model *m) { return m->ur->demand.empty(); }
+GdecOrig original(stbl_model *m, size_t i) {
+    const auto &o = m->gdec->ent->orig[i];
+    return {o.shard,o.w};
+}
+void bind_buffer(stbl_model *m, size_t i, uint8_t *&stage, cudaStream_t &st, cudaEvent_t &ev, void *&rq) {
+    auto &b = m->ur->b[i];
+    stage = b.stage; st = b.st; ev = b.ev; rq = &b.rq;
+}
+} // namespace kc13
+namespace {
+void kc11_uring_loop(stbl_model *m) {
+    auto &g = *m->gdec;
+    auto &s = *g.ent;
+    auto &u = *m->ur;
+    kc13::run(m,*kc13::find(m),
+        {s.paths, s.fd2file, s.cpus, s.len, s.dseg_at, s.seg_nr, s.seg_lgk, s.stride, s.experts, s.stats,
+         s.prio, s.items, s.ntab, s.S, s.tables, s.n_raw, s.n_bad, s.n_dec, s.n_late, s.busy_ns,
+         s.hist, s.qlen, s.full_polls, s.full_polls_all, s.full_wait},
+        {g.dev, g.sms, g.hold, g.mode, g.aw_max, g.bias, g.tc, g.tg1, g.tgp, g.v4, g.aw_on, g.aw_auto, g.pf,
+         g.p7, g.spin_ns, g.off, g.stop, g.rt, g.r4, g.aw, g.ov, g.busy, g.th, g.mu, g.cv, g.nq,
+         g.n_spin_sleep, g.n_spin_hit, g.held, g.held_max, g.cpu_busy, g.nth, g.n_p7_fail,
+         g.n_p7_raw, g.n_p7_pack, g.n_p7_gpu, g.n_launched, g.n_launches, g.n_fail, g.n_late,
+         g.n_want, g.sum_want, g.n_bat_untracked, g.pf_need0, g.pf_unneeded, g.n_dem_gpu,
+         g.n_dem_cpu, g.n_pf_cpu, g.n_pf_gpu, g.n_bat, g.bat_gpu, g.bat_all, g.cc_n, g.rej, g.hist,
+         g.h3, g.n_route, g.pf_late, g.pf_early, g.t_busy, g.t_want, g.t_ov, g.ov_unknown,
+         g.ov_idle, g.ov_busy, g.ov_pen_ms, g.ov_kernel_ms, g.p7_rows, g.p7_ecap},
+        {u.fd, u.depth, u.cpu, u.spin, u.nur_buf, u.fixed, u.stop, u.sq_n, u.sq_tail, u.sq_mask, u.sq_arr,
+         u.cq_head, u.cq_tail, u.cq_mask, u.sqes, u.cqes, u.mu, u.cv, u.pf_busy, u.bg_busy},
+        {m->direct, m->capturing, m->pf_defer, m->dio_align, m->st, m->idle_ev, m->gpu_wait, m->pf_staged,
+         m->pf_unused, m->pf_idle_copied, m->nur_chunk, m->cc_fd, m->rfd, m->cc_n, m->cc_bad},
+        u.b.size());
+}
+} // namespace

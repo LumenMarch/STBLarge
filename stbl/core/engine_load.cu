@@ -175,21 +175,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
         fprintf(stderr, "stbl: expert cache %d slots (%.1f GiB)\n", slots, slots * (double)expert_bytes / (1 << 30));
     }
-    if (stbl_p7c_layout10()) {
-        const uint64_t index = kc11_index_bytes(m);
-        if (index) {
-            // MemAvailable already sees the allocation. Only explicit budgets need subtraction.
-            const char *mx = getenv("STBL_CACHE_MAX_GIB");
-            if (fixed_slots) slots -= int((index + expert_bytes - 1) / expert_bytes);
-            else if (mx && atof(mx) > 0) {
-                const int64_t net = int64_t(atof(mx)*(1LL<<30)) - int64_t(index);
-                slots = std::min(slots,int(std::max<int64_t>(0,net)/expert_bytes));
-            }
-            if (slots < c.topk) throw std::runtime_error("kc10: index and top-k slots exceed cache budget");
-            fprintf(stderr,"kc10 budget: slots %d slot %llu index %llu total %llu bytes\n",slots,
-                    (unsigned long long)expert_bytes,(unsigned long long)index,(unsigned long long)(slots*expert_bytes+index));
-        }
-    }
+    if (stbl_p7c_layout10())
+        slots = kc13::budget(slots, fixed_slots, c.topk, expert_bytes, kc11_index_bytes(m));
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;
     // The load read the resident weights through the shards' mappings (about 10 GiB of mapped page cache, which reclaim can only
