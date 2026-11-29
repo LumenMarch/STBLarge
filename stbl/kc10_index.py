@@ -4,7 +4,7 @@ import ctypes as C
 import os
 from pathlib import Path
 import struct
-import tempfile
+import uuid
 
 
 def main():
@@ -12,7 +12,11 @@ def main():
     ap.add_argument("--x64", type=Path, required=True)
     ap.add_argument("--ckpt", type=Path, required=True)
     ap.add_argument("--lib", type=Path, default=Path(__file__).with_name("libstbl.so"))
+    ap.add_argument("--index-dir", type=Path, help="index output directory (default: x64 directory)")
+    ap.add_argument("--layer", type=int, help="convert just this manifest layer")
     a = ap.parse_args()
+    out = a.index_dir or a.x64
+    out.mkdir(parents=True, exist_ok=True)
     lib = C.CDLL(str(a.lib.resolve()))
     crc = lib.stbl_entx_crc32c
     crc.argtypes, crc.restype = [C.c_void_p, C.c_uint64], C.c_uint32
@@ -32,7 +36,10 @@ def main():
     pe = int(entries("pieces")[0][0])
     piece = 2 << 20
     src = {(int(l),int(p),int(e)): (sh,int(off)) for l,p,e,sh,off in entries("src")}
-    for layer,name,order in entries("layer"):
+    layers = [entry for entry in entries("layer") if a.layer is None or int(entry[0]) == a.layer]
+    if not layers:
+        raise ValueError(f"no matching manifest layer: {a.layer}")
+    for layer,name,order in layers:
         if Path(name).name != name:
             raise ValueError(name)
         result = bytearray()
@@ -61,15 +68,21 @@ def main():
         payload = bytes(result)
         namebytes = name.encode()
         header = struct.pack("<8sIII",b"KC10IDX1",mid,crc(namebytes,len(namebytes)),crc(payload,len(payload)))
-        target = a.x64/(name+".kc10")
-        with tempfile.NamedTemporaryFile(dir=a.x64,prefix=target.name+".",delete=False) as f:
-            tmp = Path(f.name)
+        target = out/(name+".kc10")
+        tmp = out/(target.name+"."+uuid.uuid4().hex)
+        # Exclusive creation with mode 0666 inherits the directory group, ACL and umask.
+        with tmp.open("xb") as f:
             try:
                 f.write(header)
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
                 os.replace(tmp,target)
+                fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             finally:
                 tmp.unlink(missing_ok=True)
         print(f"{target} {len(payload)+20} B",flush=True)

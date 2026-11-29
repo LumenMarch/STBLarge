@@ -144,3 +144,9 @@ extern "C" int kh11_sms() {
     int device, sms;
     return cudaGetDevice(&device) || cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,device) ? 0 : sms;
 }
+
+extern "C" int kh11_sync_error() {
+    const cudaError_t e = cudaDeviceSynchronize();
+    fprintf(stderr,"kc10 test synchronization: %s (%d)\n",cudaGetErrorString(e),int(e));
+    return e == cudaErrorIllegalInstruction || e == cudaErrorLaunchFailure;
+}

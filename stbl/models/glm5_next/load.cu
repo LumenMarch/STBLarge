@@ -320,8 +320,12 @@ void GlmRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kWeights && stbl_p7c_want() && !m->p7_xop) {  // STBL_GDEC_P7: the experts' arithmetic on 7-bit slots
         ExpertOp *o = new ExpertOp(kGlmExpertOp);
         o->gemv = glm_expert_gemv_p7, o->batch = glm_expert_batch_p7;
-        if (stbl_p7c_layout10()) o->gemv = glm_expert_gemv_10, o->batch = glm_expert_batch_10;
         m->p7_xop = o, m->p7_of = &kGlmExpertOp;
+    }
+    if (step == LoadStep::kFiles && stbl_p7c_layout10() && kc11_index_bytes(m)) {
+        // Main layers and MTP already reference the same heap-allocated ExpertOp.
+        ExpertOp *o = const_cast<ExpertOp *>(m->p7_xop);
+        o->gemv = glm_expert_gemv_10, o->batch = glm_expert_batch_10;
     }
     const Cfg &c = m->c;
     GlmState &s = *glm_of(m);

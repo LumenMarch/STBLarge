@@ -13,13 +13,14 @@ def land(lib, host, kh, put, weights, scales, g, report):
     ptr, i, u = C.c_void_p, C.c_int, C.c_uint32
     lib.stbl_gemv_fp8b_cols_kc10.argtypes = lib.stbl_gemv_fp8b_cols_p7c.argtypes
     lib.stbl_kc11_pack.argtypes = [ptr,ptr,ptr,i,i,u,u,u,i,ptr]
+    lib.stbl_kc11_pack_host.argtypes = lib.stbl_kc11_pack.argtypes
     sms = kh.kh11_sms()
     require(sms > 0,"SM count")
-    lib.stbl_kc11_test_pack7.argtypes = [ptr,ptr,ptr,i,i,u,i,ptr]
+    kh.stbl_kc11_test_pack7.argtypes = [ptr,ptr,ptr,i,i,u,i,ptr]
     lib.stbl_kc11_back.argtypes = [ptr,ptr,i,i,u,u]
     lib.stbl_kc11_index.argtypes = [ptr,i,i,ptr]
     lib.stbl_kc11_index.restype = C.c_uint64
-    lib.stbl_kc11_test_x64.argtypes = [ptr,ptr,ptr,ptr,ptr,i,i,u,u,i]
+    kh.stbl_kc11_test_x64.argtypes = [ptr,ptr,ptr,ptr,ptr,i,i,u,u,i]
     host.kh_x64_piece.argtypes = [ptr,i,u,ptr,ptr]
     host.kh_x64_piece.restype = C.c_uint64
     kh.kh11_map.argtypes = [C.c_size_t,C.POINTER(ptr),C.POINTER(ptr)]
@@ -48,6 +49,7 @@ def land(lib, host, kh, put, weights, scales, g, report):
     gt = np.empty(2048,np.uint32)
     gd = put(gt)
     fused_old = put(np.zeros(oldslot,np.uint8))
+    timed_dst = put(np.zeros(slot,np.uint8))
     coded_dst = put(np.full(slot,0xa5,np.uint8))
     streams = [ptr(),ptr()]
     for st in streams:
@@ -75,6 +77,10 @@ def land(lib, host, kh, put, weights, scales, g, report):
                 if first == 0:
                     require(kh.kh_h2d(dst,scale.ctypes.data,cs),"companion scales")
             require(kh.kh_sync(),kh.kh_err())
+            # Retry a completed piece on the other stream. Never race two writes to one byte.
+            retry = order[0]
+            require(lib.stbl_kc11_pack(wd+retry,dst,md,rows,k,retry,min(piece,count-retry),cap,8,streams[1])==0 and kh.kh_sync(),
+                    "retry completed piece")
             buf = np.empty(slot+256,np.uint8)
             require(kh.kh_d2h(buf.ctypes.data,dst,buf.nbytes),"read slot and guard")
             require(np.array_equal(buf[:used],ref[:used]) and np.all(buf[used:]==0xa5),
@@ -100,10 +106,10 @@ def land(lib, host, kh, put, weights, scales, g, report):
                     require(0 < n <= 2*piece,"x64 encoding")
                     require(kh.kh_h2d(gd,gt.ctypes.data,gt.nbytes),"decode table")
                     arm = {
-                        "x64_kc11": lambda: lib.stbl_kc11_test_x64(hd,gd,scratch,coded_dst,md,rows,lgk,first,cap,1),
-                        "x64_p7": lambda: lib.stbl_kc11_test_x64(hd,gd,scratch,fused_old,md,rows,lgk,first,cap,0),
-                        "kc11": lambda: lib.stbl_kc11_pack(wd+first,dst,md,rows,k,first,piece,cap,sms,None),
-                        "p7": lambda: lib.stbl_kc11_test_pack7(hd,wd+first,baseline,rows,lgk,first,8,None),
+                        "x64_kc11": lambda: kh.stbl_kc11_test_x64(hd,gd,scratch,coded_dst,md,rows,lgk,first,cap,1),
+                        "x64_p7": lambda: kh.stbl_kc11_test_x64(hd,gd,scratch,fused_old,md,rows,lgk,first,cap,0),
+                        "kc11": lambda: lib.stbl_kc11_pack(wd+first,timed_dst,md,rows,k,first,piece,cap,sms,None),
+                        "p7": lambda: kh.stbl_kc11_test_pack7(hd,wd+first,baseline,rows,lgk,first,8,None),
                     }
                     times = {a:[] for a in arm}
                     for trial in range(6):
@@ -123,6 +129,20 @@ def land(lib, host, kh, put, weights, scales, g, report):
                         "logical_read":{"kc11":piece+nr+4*(piece//8192+1),"p7":piece+nr+32*(4+4+2*2)},
                         "logical_written":{"kc11":piece//1024*908+nr+band+8*end,
                                            "p7":piece*7//8+5*nr+escapes+4*end}})
+                    # Reuse a previously populated slot, alternating a CPU/raw FP8 source
+                    # and a GPU entropy-decoded source within this same matrix.
+                    if first == order[0]:
+                        require(kh.kh_h2d(dst,poison.ctypes.data,slot),"evicted slot poison")
+                        require(kh.kh_h2d(dst,scale.ctypes.data,cs),"mixed companion scales")
+                    if (first//piece)%2:
+                        rc = kh.stbl_kc11_test_x64(hd,gd,scratch,dst,md,rows,lgk,first,cap,1)
+                    elif first == 0:
+                        rc = lib.stbl_kc11_pack_host(w.ctypes.data,dst,md,rows,k,first,piece,cap,8,streams[0])
+                    else:
+                        rc = lib.stbl_kc11_pack(wd+first,dst,md,rows,k,first,piece,cap,8,streams[0])
+                    require(rc==0 and kh.kh_sync(),"mixed routes")
+                require(kh.kh_d2h(buf.ctypes.data,dst,slot),"read reused mixed slot")
+                require(np.array_equal(buf[:used],ref[:used]) and np.all(buf[used:slot]==0xa5),"mixed slot vs encoder")
                 # p7::encode_rows may speculatively write after the live escapes.
                 live = lay[2]+int(eoffs[-1])
                 for old in (baseline,fused_old):

@@ -170,8 +170,10 @@ void glm_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const E
 void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
                         int rows, int k);  // experts.cu
 #include "batch_p7.cuh"
+#define STBL_KC11_BATCH
 #define glm_expert_batch_p7 glm_expert_batch_10
 #define glm_expert_gemv_p7 glm_expert_gemv_10
 #include "batch_p7.cuh"
 #undef glm_expert_gemv_p7
 #undef glm_expert_batch_p7
+#undef STBL_KC11_BATCH

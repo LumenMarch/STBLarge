@@ -31,5 +31,7 @@ int stbl_gemv_fp8b_cols_kc10(const void *const *w, const int *nc, const float *c
 // Offsets and lengths are in original FP8 bytes. meta is a device conversion record.
 int stbl_kc11_pack(const uint8_t *src, uint8_t *slot, const uint8_t *meta, int rows, int k,
                    uint32_t first, uint32_t bytes, uint32_t cap, int max_blocks, cudaStream_t st);
+int stbl_kc11_pack_host(const uint8_t *host, uint8_t *slot, const uint8_t *meta, int rows, int k,
+                        uint32_t first, uint32_t bytes, uint32_t cap, int max_blocks, cudaStream_t st);
 int stbl_kc11_back(const uint8_t *slot, uint8_t *host, int rows, int k, uint32_t first, uint32_t bytes);
 }

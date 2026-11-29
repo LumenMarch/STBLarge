@@ -11,3 +11,4 @@ void gdec_uring_loop(stbl_model *m);                      // the io_uring reader
 void gdec_close(stbl_model *m);                           // after the reader has stopped (in place of ent_close)
 void kc11_uring_loop(stbl_model *m);
 void (*gdec_reader_for(const stbl_model *m))(stbl_model *);
+uint64_t kc11_index_bytes(const stbl_model *m);

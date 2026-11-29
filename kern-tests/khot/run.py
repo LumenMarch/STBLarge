@@ -381,10 +381,14 @@ def round_kernel(number):
     # Recompile the measured TU even if a .so from an earlier invocation exists.
     logged("make.log", ["make", "-C", "stbl", "-W", "p7c.cu", "libstbl.so", f"NVCC={NVCC}",
                         "FLAGS=-O2 -std=c++17 -arch=sm_121 -Xcompiler -fPIC -I. -Xptxas=-v"])
+    kh, p7 = out / "libkhot.so", out / "libp7host.so"
+    logged("khot-build.log", [NVCC, "-O2", "-std=c++17", "-arch=sm_121", "-Xcompiler", "-fPIC",
+                              "-shared", "-Xptxas=-v", f"{HERE}/khot.cu", f"{HERE}/kc9.cu", "-I", repo / "stbl",
+                              *([f"{HERE}/landing.cu", lib] if number == 11 else []), "-o", kh])
     tag = f"kc{number}"
     names, refs = set(), set()
     take = False
-    with (out / "make.log").open() as src, (out / f"{tag}-ptxas.txt").open("w") as dst:
+    with (out / ("khot-build.log" if number == 9 else "make.log")).open() as src, (out / f"{tag}-ptxas.txt").open("w") as dst:
         for line in src:
             m = re.search(r"Compiling entry function '([^']+)'", line)
             if m:
@@ -400,7 +404,7 @@ def round_kernel(number):
     expected = 6 if number == 10 else 8
     if len(names) != expected:
         raise RuntimeError(f"ptxas 报告识别到 {len(names)}/{expected} 个实例，请回传 make.log")
-    logged(f"{tag}.sass", [CUOBJ, "--dump-sass", "--function", ",".join(sorted(names)), lib])
+    logged(f"{tag}.sass", [CUOBJ, "--dump-sass", "--function", ",".join(sorted(names)), kh if number == 9 else lib])
     seen = set(re.findall(r"(?:Function\s*:\s*|\.text\.)([\w.$]+)", (out / f"{tag}.sass").read_text()))
     if not names <= seen:
         raise RuntimeError(f"SASS 缺少 {names - seen}，请回传 {tag}.sass 与 make.log")
@@ -411,11 +415,14 @@ def round_kernel(number):
         headers = set(re.findall(r"Function\s*:\s*(\S+)", (out / "reference.sass").read_text()))
         if not refs <= headers:
             raise RuntimeError(f"基准 SASS 缺少 {refs - headers}")
-    kh, p7 = out / "libkhot.so", out / "libp7host.so"
-    logged("khot-build.log", [NVCC, "-O2", "-std=c++17", "-arch=sm_121", "-Xcompiler", "-fPIC",
-                              "-shared", "-Xptxas=-v", f"{HERE}/khot.cu", "-o", kh])
     logged("p7host-build.log", [CXX, "-O2", "-std=c++17", "-shared", "-fPIC", "-I", repo / "stbl",
                                 f"{HERE}/p7host.cpp", "-o", p7])
+    if number == 11:
+        with (out / "trap.log").open("w") as f:
+            trap = subprocess.run([sys.executable,"-B",f"{HERE}/kc11_trap.py",lib,kh],cwd=repo,env=ENV,
+                                  stdout=f,stderr=subprocess.STDOUT)
+        if trap.returncode != 73 or "inconsistent prefix trapped on device" not in (out / "trap.log").read_text():
+            raise RuntimeError("设备 trap 反例未按预期返回，见 trap.log")
     nv = gtel.NvSmi(out / "nvsmi.csv")
     try:
         logged("glm.out", [sys.executable, "-B", f"{HERE}/khot.py", "glm", f"--round{number}", "--lib", lib, "--kh", kh,

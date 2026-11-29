@@ -150,6 +150,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
     if (m->f12 && m->nur_n) throw std::runtime_error("STBL_F12 with STBL_NURSERY is not supported");
     double head_gib = -1;  // the headroom the cache was sized with (STBL_MEMGUARD's growth keeps it)
+    const bool fixed_slots = slots > 0;
     if (slots <= 0) {
         // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
         // give back
@@ -173,6 +174,21 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             slots = (int)std::min<int64_t>(slots, (int64_t)(atof(mx) * (1LL << 30)) / (int64_t)expert_bytes);
         if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
         fprintf(stderr, "stbl: expert cache %d slots (%.1f GiB)\n", slots, slots * (double)expert_bytes / (1 << 30));
+    }
+    if (stbl_p7c_layout10()) {
+        const uint64_t index = kc11_index_bytes(m);
+        if (index) {
+            // MemAvailable already sees the allocation. Only explicit budgets need subtraction.
+            const char *mx = getenv("STBL_CACHE_MAX_GIB");
+            if (fixed_slots) slots -= int((index + expert_bytes - 1) / expert_bytes);
+            else if (mx && atof(mx) > 0) {
+                const int64_t net = int64_t(atof(mx)*(1LL<<30)) - int64_t(index);
+                slots = std::min(slots,int(std::max<int64_t>(0,net)/expert_bytes));
+            }
+            if (slots < c.topk) throw std::runtime_error("kc10: index and top-k slots exceed cache budget");
+            fprintf(stderr,"kc10 budget: slots %d slot %llu index %llu total %llu bytes\n",slots,
+                    (unsigned long long)expert_bytes,(unsigned long long)index,(unsigned long long)(slots*expert_bytes+index));
+        }
     }
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;

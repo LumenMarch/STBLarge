@@ -1,8 +1,5 @@
-// Included twice: original reader and kc10 reader. No runtime layout dispatch here.
-// The third version's split of a coded piece read in buffer i (gdec_take's part for STBL_GDEC=1): the GPU may take it when it is
-// held below the cap, its scales resident or none and its header a 2 MiB x64 piece; stbl_gdec_route picks the side from what the
-// reader sees (the class, the main stream if it may be asked, the CPU's work items ahead, the GPU's pieces held).
-bool gdec_take3(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, uint32_t v) {
+// Private reader for layout 10. The original definitions remain in gdec_store.cu.
+KC11_PRIVATE bool kc11_take3(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, uint32_t v) {
     const GdecEnt &s = *g.ent;
     const Piece &pc = bf.rq.pc;
     const Uring &u = *m->ur;
@@ -14,12 +11,12 @@ bool gdec_take3(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, uint32_t v) 
     else if (pc.sbytes && !pc.shost) why = 4;
     else if (g.held >= g.hold) why = 3;
     else {
-        const int p = gdec_seg(s, pc.off);
+        const int p = kc11_seg(s, pc.off);
         x.nr = s.seg_nr[p], x.lgk = s.seg_lgk[p];
         if (!stbl_entx_header(bf.src[0], v, s.S, x.nr, &g.buf[i].h) || g.buf[i].h.n != ent::kPiece || g.buf[i].h.n != pc.bytes || g.buf[i].h.table >= (uint32_t)s.ntab)
             why = 5;
     }
-    a.gpu_ok = why < 0, a.idle = gdec_idle(m, u), a.held = g.held;
+    a.gpu_ok = why < 0, a.idle = kc11_idle(m, u), a.held = g.held;
     for (int j = 0; j < (int)u.b.size(); j++)  // the CPU's work items ahead: as the decode threads take them (demand, routed, the rest)
         if (u.b[j].state == 5 && !g.buf[j].bad && (a.cls == 2 || g.gb[j].dem || (a.cls == 1 && g.gb[j].t_need)))
             a.ahead += g.buf[j].left.load(std::memory_order_relaxed);
@@ -42,7 +39,7 @@ bool gdec_take3(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, uint32_t v) 
     return true;
 }
 
-bool gdec_take(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf) {
+KC11_PRIVATE bool kc11_take(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf) {
     const GdecEnt &s = *g.ent;
     const Piece &pc = bf.rq.pc;
     const int64_t now = ent_now();
@@ -63,8 +60,8 @@ bool gdec_take(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf) {
     }
     if (pc.fd < 0 || (size_t)pc.fd >= s.fd2file.size() || s.fd2file[pc.fd] < 0) return false;
     const uint32_t v = s.len[s.fd2file[pc.fd]][pc.off / ent::kPiece];
-    if (v & 0x80000000u) return false;  // as is (gdec_start counts it)
-    if (g.pf) return gdec_take3(m, g, i, bf, v);
+    if (v & 0x80000000u) return false;  // as is (kc11_start counts it)
+    if (g.pf) return kc11_take3(m, g, i, bf, v);
     if (!x.dem) {
         g.n_pf_cpu++;
         return false;
@@ -74,13 +71,13 @@ bool gdec_take(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf) {
     else if (pc.sbytes && !pc.shost) why = 4;
     else if (g.held >= g.hold) why = 3;
     else {
-        const int p = gdec_seg(s, pc.off);
+        const int p = kc11_seg(s, pc.off);
         x.nr = s.seg_nr[p], x.lgk = s.seg_lgk[p];
         if (!stbl_entx_header(bf.src[0], v, s.S, x.nr, &g.buf[i].h) || g.buf[i].h.n != ent::kPiece || g.buf[i].h.n != pc.bytes || g.buf[i].h.table >= (uint32_t)s.ntab)
             why = 5;
     }
     if (why < 0) {
-        const int idle = gdec_idle(m, *m->ur);
+        const int idle = kc11_idle(m, *m->ur);
         if (idle < 0) why = 1;
         else if (!idle) why = 0;
     }
@@ -103,7 +100,7 @@ bool gdec_take(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf) {
 }
 
 // STBL_CACHE_CHECK: a GPU-decoded piece's slot bytes (got; nullptr: not read back) against the CPU decoder on the same coded bytes.
-void gdec_versus_cpu(stbl_model *m, const Piece &pc, const uint8_t *coded, const EntBuf &x, const GdecBuf &y, const uint8_t *got) {
+KC11_PRIVATE bool kc11_versus_cpu(stbl_model *m, const Piece &pc, const uint8_t *coded, const EntBuf &x, const GdecBuf &y, const uint8_t *got) {
     const GdecEnt &s = *m->gdec->ent;
     uint8_t *cpu = new uint8_t[ent::kPiece + 16], *tmp = new uint8_t[entx_kSub + 16];
     stbl_entx_decode_units(coded, &x.h, &s.tables[x.h.table], s.S, y.nr, 0, 32, cpu, tmp);  // stbl/gdec_cpu.cpp
@@ -114,14 +111,14 @@ void gdec_versus_cpu(stbl_model *m, const Piece &pc, const uint8_t *coded, const
     if (!same) {
         fprintf(stderr, "stbl: STBL_GDEC cache check: layer %d expert %d piece at %llu: the GPU decode differs from the CPU decode\n", pc.layer,
                 pc.e, (unsigned long long)pc.off);
-        throw std::runtime_error("STBL_GDEC: the GPU decode differs from the CPU decode");
     }
+    return same;
 }
 
 // GDEC copy of ent_bufs
 // GDEC {
 //G void ent_bufs(stbl_model *m, int n) {
-void gdec_bufs(stbl_model *m, int n) {
+KC11_PRIVATE void kc11_bufs(stbl_model *m, int n) {
     GdecStore &g = *m->gdec;
 // GDEC }
     // GDEC {
@@ -146,13 +143,13 @@ void gdec_bufs(stbl_model *m, int n) {
     // GDEC {
     //G for (int t = 0; t < s.items; t++) s.th.emplace_back(ents::worker, &s, t < (int)s.cpus.size() ? s.cpus[t] : -1);  // the decode threads
     g.th = new std::thread[s.items], g.nth = s.items;
-    for (int t = 0; t < s.items; t++) g.th[t] = std::thread(gdec_worker, &g, t < (int)s.cpus.size() ? s.cpus[t] : -1);  // the decode threads
+    for (int t = 0; t < s.items; t++) g.th[t] = std::thread([](GdecStore *g, int cpu) { kc11_worker(g, cpu); }, &g, t < (int)s.cpus.size() ? s.cpus[t] : -1);  // the decode threads
     // GDEC }
 }
 
 // The reader loop's first step: the waiting pieces launched; the prefetch pieces whose layer has routed them noted (slack); the
 // main stream sampled while the GPU's pieces are in flight. True while pieces wait (the loop polls).
-bool gdec_pump(stbl_model *m, GdecStore &g) {
+KC11_PRIVATE bool kc11_pump(stbl_model *m, GdecStore &g) {
     Uring &u = *m->ur;
     const int64_t now = ent_now();
     int wait = 0, fly = 0;
@@ -162,7 +159,7 @@ bool gdec_pump(stbl_model *m, GdecStore &g) {
         if (!bf.state) continue;
         if (x.gpu) (bf.state == 6 ? wait : fly)++;
         if (x.t_read && !x.dem && x.job && !x.t_need && x.job->fate.load(std::memory_order_relaxed) == 1) {
-            x.t_need = now, gdec_h(g, 6, now - x.t_read);
+            x.t_need = now, kc11_h(g, 6, now - x.t_read);
             if (x.cls == 2) {  // (third version) a prefetch piece's slack
                 if (g.v4) stbl_gdec_q(&g.r4.slack, (now - x.t_read) / 1e6);
                 else stbl_gdec_est(&g.rt.slack, (now - x.t_read) / 1e6);
@@ -179,7 +176,7 @@ bool gdec_pump(stbl_model *m, GdecStore &g) {
         }
     }
     if (fly && g.t_ov && now - g.t_ov >= 100000) {  // a sample every 100 us at most
-        const int idle = gdec_idle(m, u);
+        const int idle = kc11_idle(m, u);
         (idle < 0 ? g.ov_unknown : idle ? g.ov_idle : g.ov_busy) += now - g.t_ov;
         g.t_ov = now;
     } else if (fly && !g.t_ov) {
@@ -187,19 +184,19 @@ bool gdec_pump(stbl_model *m, GdecStore &g) {
     } else if (!fly) {
         g.t_ov = 0;
     }
-    if (wait) gdec_launch(m, g, now, 0), gdec_launch(m, g, now, 1);
+    if (wait) kc11_launch(m, g, now, 0), kc11_launch(m, g, now, 1);
     return false;
 }
 
 // A landed piece (state 2 done; ok: its event passed), before uring_done: the cache check, the counts, its batch (the last piece
 // of a batch when its UrWait still waits for one: uring_done is what lets the host go on).
-void gdec_done(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, bool ok) {
+KC11_PRIVATE bool kc11_done(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, bool ok) {
     GdecBuf &x = g.gb[i];
-    if (ok && !m->cc_fd.empty()) gdec_cache_check(m, bf.rq.pc, x.gpu ? bf.src[0] : nullptr, &g.buf[i]);
+    if (ok && !m->cc_fd.empty()) ok = kc11_cache_check(m, bf.rq.pc, x.gpu ? bf.src[0] : nullptr, &g.buf[i]);
     const int64_t now = ent_now();
     if (x.gpu) {
         g.held--;
-        gdec_h(g, 1, now - x.t_launch);
+        kc11_h(g, 1, now - x.t_launch);
         if (x.t_need) g.n_late++;
     }
     if (x.cls >= 0 && x.t_read) {  // (third version) the estimators, the landings by side and class
@@ -208,11 +205,11 @@ void gdec_done(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, bool ok) {
         if (ok && g.v4) stbl_gdec_q(side == 2 ? &g.r4.ro : side ? &g.r4.ri : &g.r4.wc, side ? got / std::max(x.base, 1e-3) : got - x.qms);
         else if (ok && side) stbl_gdec_est(side == 2 ? &g.rt.ro : &g.rt.ri, got / std::max(x.base, 1e-3));
         else if (ok) stbl_gdec_est(&g.rt.wc, got - x.qms);
-        gdec_h3(g, (x.cls ? 3 : 0) + side, now - x.t_read);
-        if (side == 2) g.ov_kernel_ms += (now - x.t_launch) / 1e6, gdec_h3(g, 6, now - x.t_launch);
+        kc11_h3(g, (x.cls ? 3 : 0) + side, now - x.t_read);
+        if (side == 2) g.ov_kernel_ms += (now - x.t_launch) / 1e6, kc11_h3(g, 6, now - x.t_launch);
         if (x.cls) (x.t_need ? g.pf_late : g.pf_early)[side]++;
     }
-    if (x.t_read && x.dem) gdec_h(g, x.gpu ? 2 : 3, now - x.t_read);
+    if (x.t_read && x.dem) kc11_h(g, x.gpu ? 2 : 3, now - x.t_read);
     if (x.t_read && !x.dem && x.job && !x.t_need) g.pf_unneeded++;
     if (ok && bf.rq.left && x.left == bf.rq.left) {
         for (int j = 0; j < 64; j++) {
@@ -220,7 +217,7 @@ void gdec_done(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, bool ok) {
             if (b.left != bf.rq.left) continue;
             (x.gpu ? b.ngpu : b.ncpu)++;
             if (bf.rq.left->load() == 1) {  // the batch's last piece
-                gdec_h(g, 4, now - b.t_last), gdec_h(g, 5, now - b.t_first);
+                kc11_h(g, 4, now - b.t_last), kc11_h(g, 5, now - b.t_first);
                 g.n_bat++, g.bat_gpu += b.ngpu, g.bat_all += b.ngpu + b.ncpu;
                 b = GdecBatch{};
             }
@@ -228,40 +225,41 @@ void gdec_done(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, bool ok) {
         }
     }
     x.gpu = x.dem = false, x.t_read = x.t_launch = x.t_need = 0, x.left = nullptr, x.job = nullptr;
+    return ok;
 }
 
 // GDEC copy of ent_cache_check
 // GDEC {
 //G void ent_cache_check(stbl_model *m, const Piece &pc) {
-void gdec_cache_check(stbl_model *m, const Piece &pc, const uint8_t *coded, const EntBuf *x) {  // coded: a GPU decode's piece
+KC11_PRIVATE bool kc11_cache_check(stbl_model *m, const Piece &pc, const uint8_t *coded, const EntBuf *x) {  // coded: a GPU decode's piece
 // GDEC }
-    if (m->cc_fd.empty()) return;
+    if (m->cc_fd.empty()) return true;
     // GDEC {
     //G const EntStore &s = *m->ent;
     const GdecEnt &s = *m->gdec->ent;
     // GDEC }
-    if (pc.fd < 0 || (size_t)pc.fd >= s.fd2file.size() || s.fd2file[pc.fd] < 0) return cache_check(m, pc);
+    if (pc.fd < 0 || (size_t)pc.fd >= s.fd2file.size() || s.fd2file[pc.fd] < 0) { cache_check(m,pc); return true; }
     const int fi = s.fd2file[pc.fd];
     const uint64_t e = pc.off / s.stride, rem = pc.off % s.stride;
     int p = 0;
     while (p + 1 < (int)s.dseg_at.size() && s.dseg_at[p + 1] <= rem) p++;
     // GDEC {
     //G const ExpSrc &os = s.orig[fi].src[p][e];
-    const GdecOrig &os = gdec_orig(s, fi, p, e);
+    const GdecOrig &os = kc11_orig(s, fi, p, e);
     // GDEC }
     // the buffered descriptor by a scan, not cc_fd.find: a second caller of that template stops GCC inlining it into cache_check,
     // a protected function (fncmp 11-25); STBL_CACHE_CHECK only, a few dozen descriptors
     const std::pair<const int, int> *it = nullptr;
     for (const auto &kv : m->cc_fd)
         if (kv.first == m->rfd[os.shard]) it = &kv;
-    if (!it) return;
+    if (!it) return false;
     std::vector<uint8_t> want(pc.bytes), got(pc.bytes + pc.sbytes);
     const bool rd = pread(it->second, want.data(), pc.bytes, (off_t)(os.w + rem - s.dseg_at[p])) == (ssize_t)pc.bytes;
     // GDEC {
     //G bool same = rd && cudaMemcpy(got.data(), pc.dst, pc.bytes, cudaMemcpyDeviceToHost) == cudaSuccess && !memcmp(got.data(), want.data(), pc.bytes);
-    const bool back = m->gdec->p7 ? gdec_p7_back(m, pc, got.data()) : cudaMemcpy(got.data(), pc.dst, pc.bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    const bool back = m->gdec->p7 ? kc11_back(m, pc, got.data()) : cudaMemcpy(got.data(), pc.dst, pc.bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
     bool same = rd && back && !memcmp(got.data(), want.data(), pc.bytes);
-    if (coded) gdec_versus_cpu(m, pc, coded, *x, m->gdec->gb[x - m->gdec->buf], back ? got.data() : nullptr);  // the GPU's bytes against the CPU decoder's
+    if (coded) same = kc11_versus_cpu(m, pc, coded, *x, m->gdec->gb[x - m->gdec->buf], back ? got.data() : nullptr) && same;  // the GPU's bytes against the CPU decoder's
     // GDEC }
     if (same && pc.sbytes)
         same = cudaMemcpy(got.data() + pc.bytes, pc.sdst, pc.sbytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -270,12 +268,13 @@ void gdec_cache_check(stbl_model *m, const Piece &pc, const uint8_t *coded, cons
     if (!same && m->cc_bad++ < 8)
         fprintf(stderr, "stbl: STBL_CACHE_CHECK: layer %d expert %d piece at %llu (decoded) differs from the checkpoint\n", pc.layer, pc.e,
                 (unsigned long long)pc.off);
+    return same;
 }
 
 // GDEC copy of uring_loop_ent
 // GDEC {
 //G void uring_loop_ent(stbl_model *m) {
-void gdec_uring_loop(stbl_model *m) {
+KC11_PRIVATE void kc11_uring_loop(stbl_model *m) {
 // GDEC }
 // ENT }
     Uring &u = *m->ur;
@@ -293,7 +292,7 @@ void gdec_uring_loop(stbl_model *m) {
     // ENT {
     // GDEC {
     //G ent_bufs(m, (int)u.b.size());
-    gdec_bufs(m, (int)u.b.size());
+    kc11_bufs(m, (int)u.b.size());
     // GDEC }
     // GDEC {
     //G EntStore &es = *m->ent;
@@ -306,17 +305,13 @@ void gdec_uring_loop(stbl_model *m) {
     // push (emplace_back<int>, _M_reallocate_map) stops GCC inlining them into uring_loop, a protected function (fncmp 11-25).
     // GDEC {
     //G std::deque<unsigned> staged;
-#ifdef STBL_KC11_READER
     std::deque<unsigned long> staged;  // separate libstdc++ instantiation for the kc10 reader
-#else
-    std::deque<uint16_t> staged;  // (a type of its own: uring_loop_ent's std::deque<unsigned> keeps its one user)
-#endif
     // GDEC }
     // ENT }
     for (;;) {
         bool copying = false;
         // GDEC {
-        copying |= gdec_pump(m, gs);  // the GPU's pieces: launched
+        copying |= kc11_pump(m, gs);  // the GPU's pieces: launched
         // GDEC }
         // ENT {
         for (int i = 0; i < (int)u.b.size(); i++) {  // decode done: land as uring_loop lands a read piece (below)
@@ -340,11 +335,11 @@ void gdec_uring_loop(stbl_model *m) {
                 const int64_t now = ent_now(), t1 = x.t_start.load(), t2 = x.t_end.load() ? x.t_end.load() : now;
                 // GDEC {
                 //G ent_hist(es, x.demand, 0, (t1 ? t1 : now) - x.t_read), ent_hist(es, x.demand, 1, t2 - (t1 ? t1 : t2));
-                gdec_hist(es, x.demand, 0, (t1 ? t1 : now) - x.t_read), gdec_hist(es, x.demand, 1, t2 - (t1 ? t1 : t2));
+                kc11_hist(es, x.demand, 0, (t1 ? t1 : now) - x.t_read), kc11_hist(es, x.demand, 1, t2 - (t1 ? t1 : t2));
                 // GDEC }
                 // GDEC {
                 //G ent_hist(es, x.demand, 2, now - t2), ent_hist(es, x.demand, 3, now - x.t_read);
-                gdec_hist(es, x.demand, 2, now - t2), gdec_hist(es, x.demand, 3, now - x.t_read);
+                kc11_hist(es, x.demand, 2, now - t2), kc11_hist(es, x.demand, 3, now - x.t_read);
                 // GDEC }
             }
             if (!bf.rq.left && m->pf_defer && !bf.rq.job->urgent.load()) {  // STBL_PF_DEFER: stays staged (decoded)
@@ -360,7 +355,7 @@ void gdec_uring_loop(stbl_model *m) {
             }
             // GDEC {
             //G if (land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 || cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
-            if (gdec_land(m, bf) != 0 || cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+            if (kc11_land(m, bf) != 0) {
             // GDEC }
                 uring_done(m, bf.rq, false);
                 bf.state = 0;
@@ -381,10 +376,11 @@ void gdec_uring_loop(stbl_model *m) {
             //O if (q == cudaSuccess && !m->cc_fd.empty()) cache_check(m, bf.rq.pc);  // STBL_CACHE_CHECK: the staged piece in its slot
             // GDEC {
             //G if (q == cudaSuccess && !m->cc_fd.empty()) ent_cache_check(m, bf.rq.pc);  // decoded pieces against the checkpoint
-            gdec_done(m, gs, (int)(&bf - u.b.data()), bf, q == cudaSuccess);  // the cache check (a GPU piece also against the CPU decode), counts
+            if (q != cudaSuccess) fprintf(stderr,"kc10: landing event failed (%s); verify index and CUDA context\n",cudaGetErrorString(q));
+            const bool ok = kc11_done(m, gs, (int)(&bf - u.b.data()), bf, q == cudaSuccess);  // the cache check (a GPU piece also against the CPU decode), counts
             // GDEC }
             // ENT }
-            uring_done(m, bf.rq, q == cudaSuccess);
+            uring_done(m, bf.rq, ok);
             bf.state = 0;
         }
         // ENT {
@@ -425,7 +421,7 @@ void gdec_uring_loop(stbl_model *m) {
                 trace_ev(m, 'C', bf.rq.pc.layer, bf.rq.pc.e);
                 // GDEC {
                 //G if (land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 || cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
-                if (gdec_land(m, bf) != 0 || cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+                if (kc11_land(m, bf) != 0) {
                 // GDEC }
                     uring_done(m, bf.rq, false);
                     bf.state = 0;
@@ -452,7 +448,7 @@ void gdec_uring_loop(stbl_model *m) {
         }
         // ENT }
         // GDEC {
-        gs.cpu_busy = gdec_cpu_busy(gs, u);  // reads start while the buffers not the GPU's are below the depth, as without it
+        gs.cpu_busy = kc11_cpu_busy(gs, u);  // reads start while the buffers not the GPU's are below the depth, as without it
         // GDEC }
         unsigned tail = *u.sq_tail, queued = 0, qextra = 0;
         for (int i = 0; i < (int)u.b.size(); i++) {
@@ -480,7 +476,7 @@ void gdec_uring_loop(stbl_model *m) {
                 //O const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.sbytes : pc.bytes;
                 // GDEC {
                 //G const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.sbytes : ent_read_bytes(m, pc);  // coded bytes
-                const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.sbytes : gdec_read_bytes(m, pc);  // coded bytes
+                const uint64_t off = r ? pc.soff : pc.off, bytes = r ? pc.sbytes : kc11_read_bytes(m, pc);  // coded bytes
                 // GDEC }
                 // ENT }
                 if (pc.dir) {  // STBL_DIRECT_SLOT: the aligned middle into the slot, the head / tail blocks into the stage
@@ -567,11 +563,11 @@ void gdec_uring_loop(stbl_model *m) {
             // ENT {
             // GDEC {
             //G if (!bf.bad && ent_start(m, (int)(c.user_data / 8), bf)) {
-            if (!bf.bad && gdec_take(m, gs, (int)(c.user_data / 8), bf)) {
-                bf.state = 6;  // to the GPU: gdec_pump launches it
+            if (!bf.bad && kc11_take(m, gs, (int)(c.user_data / 8), bf)) {
+                bf.state = 6;  // to the GPU: kc11_pump launches it
                 continue;
             }
-            if (!bf.bad && gdec_start(m, gs, (int)(c.user_data / 8), bf)) {
+            if (!bf.bad && kc11_start(m, gs, (int)(c.user_data / 8), bf)) {
             // GDEC }
                 bf.state = 5;  // decoding (the loop's first step lands it)
                 continue;
@@ -603,9 +599,7 @@ void gdec_uring_loop(stbl_model *m) {
             }
             // GDEC {
             //G if (bf.bad || land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st) != 0 ||
-            if (bf.bad || gdec_land(m, bf) != 0 ||
-            // GDEC }
-                cudaEventRecord(bf.ev, bf.st) != cudaSuccess) {
+            if (bf.bad || kc11_land(m, bf) != 0) {
                 uring_done(m, bf.rq, false);
                 bf.state = 0;
                 continue;

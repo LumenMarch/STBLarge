@@ -319,8 +319,9 @@ def cmd_glm(a):
         H.p10_encode.argtypes, H.p10_encode.restype = [P, P, I, I, I, P, U64], U64
         H.p10_decode.argtypes, H.p10_decode.restype = [P, U64, I, I, I, P, P], I
     if variants:
-        L.stbl_kc9_p7c.argtypes = L.stbl_gemv_fp8b_cols_p7c.argtypes + [I]
-        L.stbl_kc9_p7c.restype = I
+        KH.stbl_kc9_p7c.argtypes = L.stbl_gemv_fp8b_cols_p7c.argtypes + [I]
+        KH.stbl_kc9_p7c.restype = I
+        KH.kh9_shape.argtypes = [I,I,U64,U64]
         L.stbl_fp8b_set_dec.argtypes = [I]
         L.stbl_fp8b_set_dec.restype = None
         L.stbl_fp8b_set_dec(2)
@@ -363,6 +364,8 @@ def cmd_glm(a):
         lay = list(lay)  # base, rowoff, exc, cs, end
         if not L.stbl_p7c_shape(rows, k, ecap, cs):
             raise SystemExit(f"stbl_p7c_shape({rows}, {k}, {ecap}, {cs}) 被拒")
+        if variants and not KH.kh9_shape(rows,k,ecap,cs):
+            raise RuntimeError("kc9 test shape registry")
         fp8_slot, p7_slot = up(rows * k + cs), up(lay[4])
         fp8_host, p7_host = np.zeros(len(ws) * fp8_slot, np.uint8), np.zeros(len(ws) * p7_slot, np.uint8)
         dec_bad = 0
@@ -437,7 +440,7 @@ def cmd_glm(a):
                     ref[:, cols:] = 0xdeadbeef
                     launchers = {"fp8": partial(f8, ro, 1, None)}
                     for v, name in enumerate(variants):
-                        launchers[name] = partial(L.stbl_kc9_p7c, W7, NC, X, Y[name], n, rows, k, ro, None, v)
+                        launchers[name] = partial(KH.stbl_kc9_p7c, W7, NC, X, Y[name], n, rows, k, ro, None, v)
                         if ro == 1:
                             arms[name] = launchers[name]
                     for v, name in enumerate(new, 2):

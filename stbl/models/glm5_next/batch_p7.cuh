@@ -1,5 +1,11 @@
 // Same batch traversal for both slot formats; the includer binds the GEMV statically.
 void glm_expert_batch_p7(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+#ifdef STBL_KC11_BATCH
+    if (!m->cc_fd.empty() && b.ne > 0) {
+        static const bool traced = [] { fputs("kc10: layer-wise prefill entered glm_expert_batch_10\n",stderr); return true; }();
+        (void)traced;
+    }
+#endif
     const Cfg &c = m->c;
     GlmPf &f = glm_of(m)->pf;
     const int D = c.dim, I = c.inter;
