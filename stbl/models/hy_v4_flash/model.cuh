@@ -16,9 +16,11 @@
 #include "load.cu"
 #include "dfly.cu"
 #include "res_copy.cu"  // STBL_F12_RES: HyResRecipe
+#include "res2_copy.cu"  // STBL_F12_RES, the first batch of the rest: HyRes2Recipe
 #elif STBL_MODEL_PART == STBL_PART_REGISTRY
 {"hy_v4_flash", "HYV4FlashForConditionalGeneration", hy_v4_flash_recipe},
 #elif STBL_MODEL_PART == STBL_PART_PREFILL
 #include "prefill.cu"
 #include "res_copy_pf.cu"  // STBL_F12_RES: HyResRecipe::pf_front
+#include "res2_copy_pf.cu"  // STBL_F12_RES, the first batch of the rest: HyRes2Recipe's layer-wise prefill
 #endif

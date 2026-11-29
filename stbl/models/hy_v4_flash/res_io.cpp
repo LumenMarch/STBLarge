@@ -267,3 +267,73 @@ void hy_res_io_free(HyResIo *r) {
     }
     delete r;
 }
+
+// ---------------------------------------------------------------- the first batch of the rest (res2_copy.cu)
+// Appended after everything above and calling none of its static functions, so that their code stays as it was.
+
+int hy_res_io_has(const HyResIo *r, const char *name) {
+    const std::string tn = std::string(name) + ".weight";
+    return r && (r->mats.count(tn) || r->skips.count(tn));
+}
+
+int hy_res_io_part_n(const HyResIo *r, const char *prefix) {
+    const size_t pn = strlen(prefix);
+    int n = 0;
+    for (const auto *m : {&r->mats, &r->skips})
+        for (const auto &kv : *m) n += !kv.first.compare(0, pn, prefix);
+    return n;
+}
+
+int hy_res_io_close_part(HyResIo *r, const StDir *f, const char *prefix, int in, char *err, int n) {
+    const size_t pn = strlen(prefix);
+    auto mine = [&](const std::string &t) { return !t.compare(0, pn, prefix) == (in != 0); };
+    auto fail = [&](const std::string &why) {
+        snprintf(err, n, "STBL_F12_RES: %s: %s", r->dir.c_str(), why.c_str());
+        return 0;
+    };
+    std::vector<std::string> names;
+    size_t left = 0, skipped = 0;
+    for (const auto &kv : r->mats) {
+        if (!mine(kv.first)) {
+            left++;
+            continue;
+        }
+        if (!kv.second.used) return fail(kv.first + ": in res.manifest but not a matrix the load takes in this form");
+        names.push_back(kv.first);
+    }
+    for (const auto &kv : r->skips) {
+        if (!mine(kv.first)) continue;
+        if (!kv.second.used) return fail(kv.first + ": skipped in res.manifest but not a matrix the load takes");
+        skipped++;
+    }
+    std::vector<uint8_t>().swap(r->blk);
+    int picks = 4;
+    if (const char *sv = getenv("STBL_F12_RES_SAMPLE"); sv && sv[0]) picks = std::max(0, atoi(sv));
+    std::string got;
+    for (int i = 0; i < picks && !names.empty(); i++) {  // a random matrix decoded and compared with the checkpoint's bytes
+        const std::string &tn = names[r->rng() % names.size()];
+        const HyResIo::Mat &x = r->mats.at(tn);
+        const StTensor &t = *f->tensor(tn);
+        const void *official = f->data(t);
+        std::vector<uint8_t> blk(x.bytes);
+        std::vector<uint16_t> dec((size_t)x.rows * x.k);
+        const bool ok = pread(r->fd, blk.data(), x.bytes, (off_t)x.at) == (ssize_t)x.bytes &&
+                        wv12::decode_block(blk.data(), x.rows, x.k, x.esc, dec.data()) && !memcmp(dec.data(), official, dec.size() * 2);
+        const uintptr_t a0 = (uintptr_t)official & ~(uintptr_t)4095;
+        madvise((void *)a0, (uintptr_t)official + t.nbytes - a0, MADV_DONTNEED);
+        posix_fadvise(f->fd[t.shard], (off_t)t.offset, (off_t)t.nbytes, POSIX_FADV_DONTNEED);
+        if (!ok) return fail(tn + ": decoded, not the checkpoint's bytes (or cannot be read)");
+        got += (got.empty() ? "" : ", ") + tn;
+    }
+    if (in)
+        fprintf(stderr, "stbl: STBL_F12_RES: %s: draft head: %zu matrices resident in their wv12 form, %.2f GB for %.2f GB of BF16 (%.4f), %zu left BF16; "
+                "sample check %d matrices decoded identical to the checkpoint%s%s%s\n", r->dir.c_str(), names.size(), 1e-9 * r->packed, 1e-9 * r->raw,
+                r->raw ? (double)r->packed / r->raw : 0.0, skipped, names.empty() ? 0 : picks, got.empty() ? "" : " (", got.c_str(), got.empty() ? "" : ")");
+    else
+        fprintf(stderr, "stbl: STBL_F12_RES: %s (format %u, converter %s): %zu matrices resident in their wv12 form, %.2f GB for %.2f GB of BF16 (%.4f), "
+                "%zu left BF16 (scope%s); sample check %d matrices decoded identical to the checkpoint%s%s%s; %zu of the draft head's for it\n",
+                r->dir.c_str(), wv12::kVersion, r->tag.c_str(), names.size(), 1e-9 * r->packed, 1e-9 * r->raw, r->raw ? (double)r->packed / r->raw : 0.0,
+                skipped, r->scope.empty() ? " all" : r->scope.c_str(), names.empty() ? 0 : picks, got.empty() ? "" : " (", got.c_str(),
+                got.empty() ? "" : ")", left);
+    return 1;
+}

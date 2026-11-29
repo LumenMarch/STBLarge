@@ -263,6 +263,12 @@ void hy_res_close(stbl_model *m, HyResIo *r) {
     if (!hy_res_io_close(r, &m->f, err, sizeof err)) throw std::runtime_error(err);
 }
 
+// The first batch of the rest (models/hy_v4_flash/res2_copy.cu): the matrix in its wv12 form when the manifest names it, else
+// BF16; after the layers the manifest checked (the draft head's left to its load) and, with any of the batch packed, the recipe
+// that reads them. A manifest without them: hy_linear and hy_res_close, as before.
+Linear hy_res2_linear(HyResIo *r, const StDir &f, const std::string &name, int rows, int k);
+void hy_res2_close(stbl_model *m, HyResIo *r);
+
 void hy_weights(stbl_model *m, const CkptMeta &g) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
@@ -337,8 +343,8 @@ void hy_weights(stbl_model *m, const CkptMeta &g) {
             CK(cudaMalloc(&y.picks, (size_t)kMaxPos * (h.group_topk - 1) * sizeof(int)));
         }
         if (y.dense) {
-            y.d_gate = hy_linear(f, b + "mlp.gate_proj", h.dense_inter, c.dim);
-            y.d_up = hy_linear(f, b + "mlp.up_proj", h.dense_inter, c.dim);
+            y.d_gate = hy_res2_linear(res.get(), f, b + "mlp.gate_proj", h.dense_inter, c.dim);
+            y.d_up = hy_res2_linear(res.get(), f, b + "mlp.up_proj", h.dense_inter, c.dim);
             y.d_down = hy_linear(f, b + "mlp.down_proj", c.dim, h.dense_inter);
             y.fc2_norm = upload_f32(f, b + "mlp.post_fc2_norm.weight");
         } else {
@@ -346,11 +352,11 @@ void hy_weights(stbl_model *m, const CkptMeta &g) {
             gate_bf16(l, f, b + "mlp.gate.weight", c.experts, c.dim);  // used in fp32 (the reference's fp32 router)
             l.gate_b = upload_f32(f, b + "mlp.gate.e_score_correction_bias");
             l.bias_h = host_f32(f, b + "mlp.gate.e_score_correction_bias");
-            l.sh_w1 = hy_linear(f, b + "mlp.shared_experts.gate_proj", c.inter, c.dim);
-            l.sh_w3 = hy_linear(f, b + "mlp.shared_experts.up_proj", c.inter, c.dim);
-            l.sh_w2 = hy_linear(f, b + "mlp.shared_experts.down_proj", c.dim, c.inter);
-            y.lat_down = hy_linear(f, b + "mlp.routed_expert_down_proj", xw, c.dim);
-            y.lat_up = hy_linear(f, b + "mlp.routed_expert_up_proj", c.dim, xw);
+            l.sh_w1 = hy_res2_linear(res.get(), f, b + "mlp.shared_experts.gate_proj", c.inter, c.dim);
+            l.sh_w3 = hy_res2_linear(res.get(), f, b + "mlp.shared_experts.up_proj", c.inter, c.dim);
+            l.sh_w2 = hy_res2_linear(res.get(), f, b + "mlp.shared_experts.down_proj", c.dim, c.inter);
+            y.lat_down = hy_res2_linear(res.get(), f, b + "mlp.routed_expert_down_proj", xw, c.dim);
+            y.lat_up = hy_res2_linear(res.get(), f, b + "mlp.routed_expert_up_proj", c.dim, xw);
             y.combine_norm = upload_f32(f, b + "mlp.combine_output_norm.weight");
             hy_expert_srcs(f, l, b + "mlp.experts.", c.experts, c.inter, xw);
         }
@@ -361,14 +367,14 @@ void hy_weights(stbl_model *m, const CkptMeta &g) {
             const int width = (h.eng_ngram - 1) * h.eng_heads * h.eng_hd;
             std::vector<std::string> hn, nk, nq, sc;
             for (int q = 0; q < c.hc; q++) {
-                y.eng_key[q] = hy_linear(f, e + "key_projs." + std::to_string(q), c.dim, width);
+                y.eng_key[q] = hy_res2_linear(res.get(), f, e + "key_projs." + std::to_string(q), c.dim, width);
                 y.eng_key_b[q] = upload_f32(f, e + "key_projs." + std::to_string(q) + ".bias");
                 nk.push_back(e + "norm_key." + std::to_string(q) + ".weight");
                 nq.push_back(e + "norm_query." + std::to_string(q) + ".weight");
                 sc.push_back(e + "unified_per_hc_scales." + std::to_string(q));
             }
             for (int q = 0; q < (h.eng_ngram - 1) * h.eng_heads; q++) hn.push_back(e + "lookup_per_head_norms." + std::to_string(q) + ".weight");
-            y.eng_value = hy_linear(f, e + "value_proj", c.dim, width);
+            y.eng_value = hy_res2_linear(res.get(), f, e + "value_proj", c.dim, width);
             y.eng_value_b = upload_f32(f, e + "value_proj.bias");
             y.eng_hnorm = hy_concat_f32(f, hn);
             y.eng_nkey = hy_concat_f32(f, nk);
@@ -392,7 +398,7 @@ void hy_weights(stbl_model *m, const CkptMeta &g) {
             y.kv = (uint16_t *)dalloc((size_t)h.window * la / 2);
         }
     }
-    hy_res_close(m, res.get());
+    hy_res2_close(m, res.get());
 }
 
 // STBL_HY_SCOUT_Q4: the MXFP4 copies of every MoE layer's attention matrices, shared expert and LatentMoE projections, in one

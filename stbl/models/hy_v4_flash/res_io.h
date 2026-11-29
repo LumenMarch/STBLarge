@@ -51,3 +51,15 @@ void hy_res_io_free(HyResIo *r);
         cudaError_t e_ = (x);                                                \
         if (e_ != cudaSuccess) hy_res_io_cuda_error(#x, cudaGetErrorString(e_)); \
     } while (0)
+
+// The first batch of the rest (models/hy_v4_flash/res2_copy.cu: the shared expert, the latent projections, q_a / kv_a, Engram, layer 0's
+// gate / up and the draft head's GEMV matrices), appended after the functions above:
+// 1 = the manifest names the tensor name + ".weight" (a mat or a skip line; hy_res_io_find takes it), else 0 (the load takes it BF16).
+int hy_res_io_has(const HyResIo *r, const char *name);
+// The manifest's matrices (mat and skip lines) whose tensor name starts with prefix.
+int hy_res_io_part_n(const HyResIo *r, const char *prefix);
+// hy_res_io_close for a part of the manifest: in = 1 the matrices whose name starts with prefix (the draft head's, after its load),
+// in = 0 the others (after the layers; the draft head's are left to its load, which does not run without STBL_DSPARK). Every one
+// of the part taken; STBL_F12_RES_SAMPLE picks among the part's, decoded and compared with f's bytes; its log line (in = 0 the
+// same line as hy_res_io_close's, ending with the count of the draft head's). 1 = ok.
+int hy_res_io_close_part(HyResIo *r, const StDir *f, const char *prefix, int in, char *err, int n);
