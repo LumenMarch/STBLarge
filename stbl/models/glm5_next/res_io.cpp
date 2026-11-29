@@ -141,9 +141,33 @@ void glm_res_io_ent_auto(const StDir *f) {
     if (v && v[0]) return;
     const std::string &p0 = f->paths.at(0);
     const std::string base = p0.substr(0, p0.rfind('/')), x = base + ".entx64", e = base + ".ent";
-    if (access((x + "/entx.manifest").c_str(), F_OK) == 0 && access((x + "/ent.manifest").c_str(), F_OK) != 0) setenv("STBL_ENT", x.c_str(), 1);
-    else if (access((e + "/ent.manifest").c_str(), F_OK) == 0) setenv("STBL_ENT", e.c_str(), 1);
-    else fprintf(stderr, "stbl: STBL_ENT: off (no %s/entx.manifest or %s/ent.manifest; =1 or a directory requires one)\n", x.c_str(), e.c_str());
+    const char *dir = nullptr;
+    if (access((x + "/entx.manifest").c_str(), F_OK) == 0 && access((x + "/ent.manifest").c_str(), F_OK) != 0) dir = x.c_str();
+    else if (access((e + "/ent.manifest").c_str(), F_OK) == 0) dir = e.c_str();
+    else {
+        fprintf(stderr, "stbl: STBL_ENT: off (no %s/entx.manifest or %s/ent.manifest; =1 or a directory requires one)\n", x.c_str(), e.c_str());
+        return;
+    }
+    // A switch set that the copy refuses gives way (each test as where it is refused: STBL_F12 dvs::on, one derived expert store a
+    // load; then ent_late / gdec_xlate's order, STBL_PF_PIECE as core/engine_load.cu parses it into m->pf_piece, not kPiece = 2 MiB).
+    // STBL_NURSERY: refused only by the 7-bit cache (gdec_p7_open, on the switch's value), which an x64 copy turns on as
+    // stbl_p7c_decide parses STBL_GDEC_AUTO (default 1), STBL_GDEC and STBL_GDEC_P7; the nursery itself never opens on this model
+    // (nursery_open needs scales read with the codes, sdiv > 0; these experts have none), so with the .ent copy it is not refused.
+    const char *f12 = getenv("STBL_F12"), *ur = getenv("STBL_URING"), *ds = getenv("STBL_DIRECT_SLOT"), *pp = getenv("STBL_PF_PIECE"),
+               *pd = getenv("STBL_PF_DEFER"), *nu = getenv("STBL_NURSERY"), *au = getenv("STBL_GDEC_AUTO"), *gd = getenv("STBL_GDEC"),
+               *p7 = getenv("STBL_GDEC_P7");
+    const int on = au && au[0] ? atoi(au) != 0 : 1, g = gd && gd[0] ? atoi(gd) : on;
+    const bool p7_on = dir == x.c_str() && (p7 && p7[0] ? atoi(p7) == 1 && g == 1 : on && g == 1);
+    const char *by = f12 && f12[0] && strcmp(f12, "0") ? "STBL_F12"
+                     : ur && ur[0] && !atoi(ur)       ? "STBL_URING"
+                     : ds && ds[0] && atoi(ds)        ? "STBL_DIRECT_SLOT"
+                     : p7_on && nu && nu[0] && atoi(nu) ? "STBL_NURSERY"
+                     : pp && pp[0] && (std::max<uint64_t>(64, std::min<uint64_t>((2ull << 20) >> 10, (uint64_t)atoi(pp))) << 10) != (2ull << 20)
+                         ? "STBL_PF_PIECE"
+                     : pd && pd[0] && atoi(pd) > 0 ? "STBL_PF_DEFER"
+                                                   : nullptr;
+    if (!by) setenv("STBL_ENT", dir, 1);
+    else fprintf(stderr, "stbl: STBL_ENT: off (%s=%s is set and %s does not run with it; =1 or a directory with it stops with that error)\n", by, getenv(by), dir);
 }
 
 int glm_res_io_find(GlmResIo *r, const StDir *f, const char *name, int rows, int k, GlmResMat *out, char *err, int n) {
