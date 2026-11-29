@@ -307,6 +307,9 @@ void glm_evict_switches(stbl_model *m) {
     fprintf(stderr, "stbl: glm5_next: EVICT_TAIL %d (%g x %d slots, unless set)\n", m->ev_tail, frac, m->ec.slots);
 }
 
+void glm_expert_gemv_10(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
+                        int rows, int k);
+void glm_expert_batch_10(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);
 extern const ExpertOp kGlmExpertOp;  // experts.cu
 void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
                         int rows, int k);  // experts.cu
@@ -317,6 +320,7 @@ void GlmRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kWeights && stbl_p7c_want() && !m->p7_xop) {  // STBL_GDEC_P7: the experts' arithmetic on 7-bit slots
         ExpertOp *o = new ExpertOp(kGlmExpertOp);
         o->gemv = glm_expert_gemv_p7, o->batch = glm_expert_batch_p7;
+        if (stbl_p7c_layout10()) o->gemv = glm_expert_gemv_10, o->batch = glm_expert_batch_10;
         m->p7_xop = o, m->p7_of = &kGlmExpertOp;
     }
     const Cfg &c = m->c;

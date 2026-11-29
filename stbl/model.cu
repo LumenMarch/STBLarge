@@ -232,6 +232,7 @@
 #include <vector>
 
 #include "kernels.h"
+#include "core/kc10_layout.h"
 #include "core/p7c_api.h"  // STBL_GDEC_P7: stbl/p7c.cu
 #include "safetensors.h"
 #include "stbl.h"

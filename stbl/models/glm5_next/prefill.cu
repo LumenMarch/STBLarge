@@ -169,7 +169,10 @@ void glm_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const E
 // STBL_GDEC_P7: glm_expert_batch on 7-bit slots (the borrowed slots' experts land in that form too), line for line but its GEMV
 void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
                         int rows, int k);  // experts.cu
-void glm_expert_batch_p7(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+void glm_expert_gemv_10(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
+                        int rows, int k);
+template <auto Gemv>
+static void glm_expert_batch_packed(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
     const Cfg &c = m->c;
     GlmPf &f = glm_of(m)->pf;
     const int D = c.dim, I = c.inter;
@@ -179,7 +182,7 @@ void glm_expert_batch_p7(stbl_model *m, PfState &p, const ExpertLayout &xs, cons
         std::vector<const float *> x;
         std::vector<float *> y;
         auto flush = [&] {
-            if (!w.empty()) glm_expert_gemv_p7(m, w, nc.data(), x.data(), y.data(), (int)w.size(), rows, k);
+            if (!w.empty()) Gemv(m, w, nc.data(), x.data(), y.data(), (int)w.size(), rows, k);
             w.clear(), nc.clear(), x.clear(), y.clear();
         };
         for (int g = 0; g < b.ne; g++)
@@ -200,4 +203,11 @@ void glm_expert_batch_p7(stbl_model *m, PfState &p, const ExpertLayout &xs, cons
     stbl_glm_swiglu_q(p.mid, p.g, p.u, I, b.q, I, limit, st);
     cols(xs.mat_at[2], D, I, [&](int q) { return (const float *)p.mid + (size_t)q * I; }, [&](int q) { return f.dout + (size_t)q * D; });
     stbl_glm_scatter_bf16(p.eo, f.dout, p.yi, b.q, D, st);
+}
+
+void glm_expert_batch_p7(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+    glm_expert_batch_packed<glm_expert_gemv_p7>(m,p,xs,b,limit,st);
+}
+void glm_expert_batch_10(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+    glm_expert_batch_packed<glm_expert_gemv_10>(m,p,xs,b,limit,st);
 }

@@ -128,3 +128,19 @@ uint32_t kh_read_sum() {
 }
 
 }  // extern "C"
+
+extern "C" int kh11_map(size_t n, void **host, void **device) {
+    cudaError_t e = cudaHostAlloc(host,n,cudaHostAllocMapped);
+    if (!e) e = cudaHostGetDevicePointer(device,*host,0);
+    return e == cudaSuccess ? 1 : fail("mapped buffer",e);
+}
+extern "C" void kh11_unmap(void *host) { cudaFreeHost(host); }
+extern "C" int kh11_stream(cudaStream_t *out) {
+    return cudaStreamCreateWithFlags(out,cudaStreamNonBlocking) == cudaSuccess;
+}
+extern "C" void kh11_close_stream(cudaStream_t st) { cudaStreamDestroy(st); }
+
+extern "C" int kh11_sms() {
+    int device, sms;
+    return cudaGetDevice(&device) || cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,device) ? 0 : sms;
+}

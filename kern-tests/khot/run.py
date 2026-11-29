@@ -42,6 +42,7 @@
 执行记录（只追加）：
 """
 import hashlib
+import statistics
 import argparse
 import json
 import os
@@ -388,13 +389,15 @@ def round_kernel(number):
             m = re.search(r"Compiling entry function '([^']+)'", line)
             if m:
                 take = ("k_kc9_p7c" if number == 9 else "k_kc10_cols") in m[1]
+                if number == 11:
+                    take = take or "k_kc11_pack" in m[1] or "k_kc11_back" in m[1]
                 if number == 10 and ("k_fp8b_p7c_colsILi1ELi0E" in m[1] or "k_fp8b_mmad_colsILi1E" in m[1]):
                     refs.add(m[1])
                 if take:
                     names.add(m[1])
             if take and ("ptxas" in line or "bytes" in line):
                 dst.write(line)
-    expected = 8 if number == 9 else 6
+    expected = 6 if number == 10 else 8
     if len(names) != expected:
         raise RuntimeError(f"ptxas 报告识别到 {len(names)}/{expected} 个实例，请回传 make.log")
     logged(f"{tag}.sass", [CUOBJ, "--dump-sass", "--function", ",".join(sorted(names)), lib])
@@ -437,7 +440,7 @@ def round_kernel(number):
                     missing.append(cell)
                 values += [ratio(v, values[3]) for v in values[-2:]]
                 lines.append(f"|{cell}|" + "|".join(fmt(v, 3) for v in values) + "|")
-    if number == 10:
+    if number >= 10:
         lines += ["", "|H 格|新格式 µs|新格式纯读 µs|同布局 FP8 µs|新格式 / 纯读|新格式 / 原 P7C|",
                   "|---|---:|---:|---:|---:|---:|"]
         for kind in ("gate", "down"):
@@ -452,6 +455,27 @@ def round_kernel(number):
                     values = [packed, read, raw, ratio(packed, read), ratio(packed, old_p7)]
                     lines.append(f"|{cell}|" + "|".join(fmt(v, 3) for v in values) + "|")
     failed = [k for k, v in gl["verify"].items() if not v["ok"]]
+    if number == 11:
+        lines += ["", "|矩阵|分片数|转码 kc11 / P7 µs|从 x64 落槽 kc11 / P7 µs|",
+                  "|---|---:|---:|---:|"]
+        for kind in ("gate","down","edge"):
+            matrices = gl["groups"][kind]["kc11"]
+            pieces = [p for m in matrices for p in m["pieces"]]
+            if len(matrices) != (1 if kind == "edge" else 8) or not all(
+                    m["shuffled_bytes_ok"] and m["cache_check_ok"] for m in matrices):
+                failed.append(kind+" landing")
+            if kind == "edge":
+                continue
+            if len(pieces) != 32:
+                missing.append(kind+" pieces")
+            times = [fmt(statistics.median(p["median_us"][a] for p in pieces)) for a in
+                     ("kc11","p7","x64_kc11","x64_p7")]
+            lines.append(f"|{kind}|{len(pieces)}|{times[0]} / {times[1]}|{times[2]} / {times[3]}|")
+        lines += ["", "|H 格|生产入口 µs|生产 / kc10|", "|---|---:|---:|"]
+        for cell in cells:
+            v = t(cells,cell,"H","kc11")
+            if not v: missing.append(cell+" kc11")
+            lines.append(f"|{cell}|{fmt(v)}|{fmt(ratio(v,t(cells,cell,'H','kc10')),3)}|")
     lines += ["", f"核对失败 {failed}，H 缺数 {missing}。"]
     (out / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
@@ -459,7 +483,7 @@ def round_kernel(number):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["round9"], ["round10"]):
-        sys.exit(round_kernel(10 if sys.argv[1] == "round10" else 9))
+    if sys.argv[1:2] in (["round9"], ["round10"], ["round11"]):
+        sys.exit(round_kernel(int(sys.argv[1][5:])))
     say(f"===== {TITLE} 开始（{time.strftime('%F %T')}）")
     {1: step1, 2: lambda: gpu_step("hy4"), 3: lambda: gpu_step("glm"), 4: step4}.get(STEP, lambda: finish(False))()

@@ -310,8 +310,8 @@ def cmd_glm(a):
     L.stbl_gemv_fp8b_cols.restype = I
     L.stbl_gemv_fp8b_cols_p7c.argtypes = [P, P, P, P, I, I, I, I, P]
     L.stbl_gemv_fp8b_cols_p7c.restype = I
-    variants = ("kc9_direct", "kc9_shared") if (a.round9 or a.round10) else ()
-    new = ("kc10", "kc10_raw") if a.round10 else ()
+    variants = ("kc9_direct", "kc9_shared") if (a.round9 or a.round10 or a.round11) else ()
+    new = ("kc10", "kc10_raw", "kc11") if a.round11 else ("kc10", "kc10_raw") if a.round10 else ()
     if new:
         L.stbl_kc10_p7c.argtypes = L.stbl_gemv_fp8b_cols_p7c.argtypes + [I]
         L.stbl_kc10_p7c.restype = I
@@ -387,6 +387,9 @@ def cmd_glm(a):
         if new:
             res["groups"][kind]["kc9_direct_nc1_modeled_slots_per_warp_slab"] = old_slots
             kc10_regions(H, ws, ss, fp8_slot, groups[kind], res["groups"][kind])
+            if a.round11:
+                from round11 import land
+                land(L, H, KH, dev_put, ws, ss, groups[kind], res["groups"][kind])
         if dec_bad:
             raise SystemExit("7 位编码解不回原码")
         if variants and not esc[0]:
@@ -438,7 +441,9 @@ def cmd_glm(a):
                         if ro == 1:
                             arms[name] = launchers[name]
                     for v, name in enumerate(new, 2):
-                        launchers[name] = partial(L.stbl_kc10_p7c, W10[name], NC, X, Y[name], n, rows, k, ro, None, v)
+                        args = (W10[name], NC, X, Y[name], n, rows, k, ro, None)
+                        launchers[name] = (partial(L.stbl_gemv_fp8b_cols_kc10, *args) if name == "kc11"
+                                           else partial(L.stbl_kc10_p7c, *args, v))
                         if ro == 1:
                             arms[name] = launchers[name]
                     for name, launch_one in launchers.items():
@@ -494,6 +499,7 @@ def cmd_glm(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["hy4", "glm"])
+    ap.add_argument("--round11", action="store_true", help="乱序 GPU 落槽、生产入口与分片转码计时")
     ap.add_argument("--round10", action="store_true", help="追加新缓存格式、同布局 FP8 和新格式纯读臂")
     ap.add_argument("--round9", action="store_true", help="GLM 步骤追加 kc9 逐位核对与 H 计时臂")
     for nm in ("lib", "rd", "kh", "res", "p7", "ckpt", "out"):

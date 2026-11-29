@@ -155,3 +155,23 @@ extern "C" int p10_decode(const uint8_t *src, uint64_t size, int rows, int k, in
     }
     return size == pos + (raw ? 0 : 8);
 }
+
+#include "core/entx_format.h"
+#include "core/gdec_gt.h"
+#include "core/crc32c.h"
+// Build a real dense x64 piece from the official bytes. PACK reads its row
+// bases and sub-block escape prefixes; the first escape is matrix-relative.
+extern "C" uint64_t kh_x64_piece(const uint8_t *w, int lgk, uint32_t esc0, uint8_t *dst, uint32_t *gt) {
+    uint64_t hist[16]{};
+    for (uint32_t i=0; i<entx::kVals; ++i) ++hist[(w[i]>>3)&15];
+    uint8_t len[16];
+    ent::Table tab;
+    ent::build_lengths(hist,len);
+    if (!ent::build_table(len,tab)) return 0;
+    std::vector<uint8_t> base;
+    std::vector<uint32_t> cum;
+    gdec_build_gt(tab,gt);
+    entx::side(w,entx::kVals>>lgk,1u<<lgk,base,cum);
+    for (auto &v : cum) v += esc0;
+    return entx::encode(w,tab,0,stblcrc::crc32c(0,w,entx::kVals),64,dst,0,lgk,base.data(),cum.data());
+}

@@ -45,6 +45,11 @@ void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w,
     if (!stbl_gemv_fp8b_cols_p7c(w.data(), nc, x, y, n, rows, k, 1, m->st))
         throw std::runtime_error(stbl_p7c_str(kP7Gemv));  // (the string from stbl/p7c.cu)
 }
+void glm_expert_gemv_10(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
+                        int rows, int k) {
+    if (!stbl_gemv_fp8b_cols_kc10(w.data(), nc, x, y, n, rows, k, 1, m->st))
+        throw std::runtime_error("kc10: GEMV shape or column count");
+}
 void glm_expert_batch_p7(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill.cu
 
 const ExpertOp kGlmExpertOp = {3,       WeightAt::kOnOutput, true,          true, glm_expert_in, glm_expert_gemv, glm_expert_act,

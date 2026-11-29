@@ -49,6 +49,13 @@ struct GdecOrig {  // a segment's codes in the checkpoint (ExpSrc's shard and w;
     uint64_t w;
 };
 
+// Per-store immutable landing index; no per-request or per-slot descriptors.
+struct Kc11Store {
+    uint8_t *index = nullptr;
+    uint64_t per_file = 0, at[kExpSegs] = {}, stride[kExpSegs] = {};
+    ~Kc11Store() { if (index) cudaFree(index); }
+};
+
 struct GdecEnt {  // EntStore's members as is (those the copies use), then the x64 layout's
     std::string dir, tag;
     int shard0 = 0;
@@ -72,6 +79,7 @@ struct GdecEnt {  // EntStore's members as is (those the copies use), then the x
     uint32_t S = 64;
     std::vector<uint32_t> seg_nr, seg_lgk;  // per segment: rows a sub-block (the decoder's nr), log2 of the row length
     std::string picks;
+    std::unique_ptr<Kc11Store> kc11;
 };
 
 struct GdecWork {  // a work item of the copied decode threads (EntWork's twin, a type of its own)
@@ -461,8 +469,85 @@ bool gdec_xopen(stbl_model *m, const std::string &ckpt) {
 // most of any matrix as its capacity, rewrites every expert group's segment table (each matrix's region back to back: its codes at
 // seg.at, its companion scales at seg.cs_at; the pieces keep their FP8 offsets within the segment, the landing maps them), sets the
 // layers' arithmetic to the recipe's 7-bit form and returns the slot's bytes (expert_bytes when off).
+uint64_t gdec_kc11_open(stbl_model *m, uint64_t fp8_slot) {
+    auto &g = *m->gdec;
+    auto &s = *g.ent;
+    s.kc11.reset(new Kc11Store);
+    auto &ix = *s.kc11;
+    const int ns = int(s.dseg_at.size());
+    std::vector<uint8_t> manifest;
+    if (!dvs::slurp(s.dir+"/entx.manifest",manifest)) gdec_fail("kc10: cannot read entx.manifest");
+    const unsigned id = stbl_entx_crc32c(manifest.data(),manifest.size());
+    for (int p = 0; p < ns; ++p) {
+        int k = 1 << s.seg_lgk[p], rows = g.p7_rows[p];
+        auto l = kc10::layout(rows,k,false);
+        if (s.dseg_bytes[p] > UINT32_MAX || l.scales_bytes != g.p7_cs[p] || ent::kPiece%(8*k))
+            gdec_fail("kc10: incompatible segment %d",p);
+        ix.at[p] = ix.per_file;
+        ix.stride[p] = rows+4*(l.tiles/8+1);
+        ix.per_file += s.experts*ix.stride[p];
+    }
+    CK(cudaMalloc(&ix.index,s.paths.size()*ix.per_file));
+    for (size_t f = 0; f < s.paths.size(); ++f) {
+        std::vector<uint8_t> bytes;
+        const std::string name = dvs::base_name(s.paths[f]);
+        if (!dvs::slurp(s.paths[f]+".kc10",bytes) || bytes.size() != 20+ix.per_file)
+            gdec_fail("kc10: missing or wrong size: %s.kc10 (run kc10_index.py)",s.paths[f].c_str());
+        uint32_t hdr[3];
+        memcpy(hdr,bytes.data()+8,12);
+        const uint8_t *data = bytes.data()+20;
+        if (memcmp(bytes.data(),"KC10IDX1",8) || hdr[0] != id || hdr[1] != stbl_entx_crc32c(name.data(),name.size()) ||
+            hdr[2] != stbl_entx_crc32c(data,ix.per_file)) gdec_fail("kc10: index identity/CRC: %s",name.c_str());
+        for (int p = 0; p < ns; ++p) {
+            int rows = g.p7_rows[p];
+            for (uint64_t e = 0; e < s.experts; ++e) {
+                const uint8_t *rec = data+ix.at[p]+e*ix.stride[p];
+                for (int r = 0; r < rows; ++r)
+                    if (rec[r] > 64 || rec[r]%8) gdec_fail("kc10: %s segment %d expert %llu row %d base %u",name.c_str(),p,(unsigned long long)e,r,rec[r]);
+                uint32_t prev = 0;
+                for (uint64_t off = rows; off < ix.stride[p]; off+=4) {
+                    uint32_t cur;
+                    memcpy(&cur,rec+off,4);
+                    if ((off == unsigned(rows) && cur) || cur < prev || cur-prev > 1024)
+                        gdec_fail("kc10: bad group offset in %s segment %d expert %llu",name.c_str(),p,(unsigned long long)e);
+                    prev = cur;
+                }
+                g.p7_ecap[p] = std::max<uint64_t>(g.p7_ecap[p],prev);
+            }
+        }
+        CK(cudaMemcpy(ix.index+f*ix.per_file,data,ix.per_file,cudaMemcpyHostToDevice));
+    }
+    uint64_t slot = 0;
+    for (const ExpertGroup &xg : m->xg) {
+        if (xg.resident || !xg.xs || !xg.xs->nseg) continue;
+        auto &xs = const_cast<ExpertLayout &>(*xg.xs);
+        uint64_t at = 0;
+        for (int p = 0; p < ns; ++p) {
+            auto &sg = xs.seg[p];
+            auto l = kc10::layout(g.p7_rows[p],1 << s.seg_lgk[p],false);
+            sg.at = sg.cs_at = xs.mat_at[sg.mat] = at;
+            at += (l.side+g.p7_ecap[p]+8+255) & ~uint64_t(255);
+        }
+        xs.slot = (at+4095) & ~uint64_t(4095);
+        slot = std::max(slot,xs.slot);
+    }
+    for (Layer &l : m->L) {
+        if (l.kind == LayerKind::kDense) continue;
+        if (!m->p7_xop || l.xop != m->p7_of) gdec_fail("kc10: missing recipe GEMV");
+        l.xop = m->p7_xop;
+    }
+    g.p7 = true; g.p7_slot = slot; g.p7_fp8_slot = fp8_slot;
+    stbl_p7c_set_on(1);
+    fprintf(stderr,"STBL_P7C_LAYOUT=10 slot %llu FP8 %llu landing index %llu bytes\n",
+            (unsigned long long)slot,(unsigned long long)fp8_slot,(unsigned long long)(ix.per_file*s.paths.size()));
+    for (int p = 0; p < ns; ++p) fprintf(stderr,"kc10 segment %d max side %llu bytes\n",p,(unsigned long long)g.p7_ecap[p]);
+    return slot;
+}
+
 uint64_t gdec_p7_open(stbl_model *m, uint64_t expert_bytes) {
     // (every string of STBL_GDEC_P7 from stbl/p7c.cu: model.cu's constants stay put)
+    if (stbl_p7c_layout10() && (!stbl_p7c_want() || !m->p7_xop))
+        gdec_fail("STBL_P7C_LAYOUT=10 requires a GLM x64 store with STBL_GDEC=1 and P7 enabled");
     if (!stbl_p7c_ask()) return expert_bytes;  // (stbl_p7c_decide: the load read the switches before the recipe's weights)
     const int auto_on = stbl_p7c_ask() == 2;  // STBL_GDEC_AUTO: off (a line) where STBL_GDEC_P7=1 would fail on the recipe
     if (!stbl_p7c_want() || (auto_on && !m->p7_xop)) {
@@ -490,6 +575,7 @@ uint64_t gdec_p7_open(stbl_model *m, uint64_t expert_bytes) {
             x0->mat_at[sg.mat] != sg.at)
             gdec_fail(stbl_p7c_str(kP7Seg), p);
     }
+    if (stbl_p7c_layout10()) return gdec_kc11_open(m,expert_bytes);
     // pieces stored as is (the converter's rule: an X piece above 2 MiB - 4 KiB): no headers, so their escapes before them are found
     // here (the piece before: its last sub-block's count, or, stored as is too, counted from its bytes) and their landing encodes
     // them on the CPU (gdec_land)
@@ -911,6 +997,19 @@ int gdec_p7_place(const GdecStore &g, const Piece &pc, uint8_t *&mb, uint32_t &v
     return p;
 }
 
+int gdec_kc11_pack(GdecStore &g, const Piece &pc, const uint8_t *src, int max_blocks, cudaStream_t st) {
+    uint8_t *mb;
+    uint32_t first;
+    const int p = gdec_p7_place(g,pc,mb,first);
+    const auto &s = *g.ent;
+    const auto &ix = *s.kc11;
+    const int f = pc.fd >= 0 && size_t(pc.fd) < s.fd2file.size() ? s.fd2file[pc.fd] : -1;
+    uint64_t e = pc.off/s.stride;
+    if (f < 0 || size_t(f) >= s.paths.size() || e >= s.experts) gdec_fail("kc10: piece outside index");
+    return stbl_kc11_pack(src,mb,ix.index+f*ix.per_file+ix.at[p]+e*ix.stride[p],g.p7_rows[p],1<<s.seg_lgk[p],
+                          first,pc.bytes,g.p7_ecap[p],max_blocks,st);
+}
+
 // The reader's landing of a CPU-decoded piece (the copies' land_copy call sites): land_copy, or with STBL_GDEC_P7 its transcode
 // into the 7-bit region (stbl_gdec_launch7 from the decode buffer and the coded stage's headers) and its companion scales, on bf.st.
 int gdec_land(stbl_model *m, const Uring::Buf &bf) {
@@ -918,6 +1017,16 @@ int gdec_land(stbl_model *m, const Uring::Buf &bf) {
     if (!g.p7) return land_copy(bf.rq.pc, bf.src[0], bf.src[1], bf.st);
     const int i = (int)(&bf - m->ur->b.data());
     const Piece &pc = bf.rq.pc;
+    if (g.ent->kc11) {
+        bool raw = bf.src[0] != g.buf[i].dec;
+        const uint8_t *src = raw ? stbl_gdec_devptr(bf.stage) : g.gb[i].ddec;
+        if (raw && src) src += bf.src[0]-bf.stage;
+        int e = gdec_kc11_pack(g,pc,src,g.sms,bf.st);
+        if (!e && pc.sbytes) e = cudaMemcpyAsync(pc.sdst,bf.src[1],pc.sbytes,cudaMemcpyHostToDevice,bf.st);
+        if (e) gdec_fail("kc10: CPU landing: %s",cudaGetErrorString((cudaError_t)e));
+        if (raw) ++g.n_p7_raw; else ++g.n_p7_pack;
+        return 0;
+    }
     uint8_t *mb = nullptr;
     uint32_t v0 = 0, tab = 0;
     const int p = gdec_p7_place(g, pc, mb, v0);
@@ -967,6 +1076,7 @@ bool gdec_p7_back(stbl_model *m, const Piece &pc, uint8_t *out) {
     uint32_t v0 = 0;
     const int p = gdec_p7_place(g, pc, mb, v0);
     const uint64_t k = 1ull << g.ent->seg_lgk[p], rows = g.p7_rows[p], r0 = v0 / k, nr = pc.bytes / k, rowb = k / 128 * 112, cap = g.p7_ecap[p];
+    if (g.ent->kc11) return !stbl_kc11_back(mb,out,rows,k,v0,pc.bytes);
     uint64_t L[5];
     stbl_p7c_lay(rows, k, cap, g.p7_cs[p], L);
     uint8_t *codes = new uint8_t[nr * rowb], *base = new uint8_t[nr], *exc = new uint8_t[cap + 64];
@@ -997,7 +1107,14 @@ void gdec_launch(stbl_model *m, GdecStore &g, int64_t now, int ov) {
     }
     void *st = nullptr;
     int e;
-    if (g.p7) {  // STBL_GDEC_P7: straight into the 7-bit regions
+    if (g.ent->kc11) {
+        // Each reader buffer owns its mapped decode scratch until its landing event.
+        for (int j = 0; j < n; ++j) out[j] = const_cast<uint8_t *>(g.gb[idx[j]].ddec);
+        e = stbl_gdec_launch(g.dev,n,in,out,tab,lgk,ov,&st);
+        const int cap = ov && g.ov.sms[g.ov.pick] > 0 ? g.ov.sms[g.ov.pick] : g.sms;
+        for (int j = 0; !e && j < n; ++j) e = gdec_kc11_pack(g,u.b[idx[j]].rq.pc,out[j],cap,(cudaStream_t)st);
+        if (!e) g.n_p7_gpu += n;
+    } else if (g.p7) {  // STBL_GDEC_P7: straight into the 7-bit regions
         uint8_t *mb[64];
         uint32_t v0[64], rows[64];
         for (int k = 0; k < n; k++) rows[k] = g.p7_rows[gdec_p7_place(g, u.b[idx[k]].rq.pc, mb[k], v0[k])];
@@ -1011,6 +1128,7 @@ void gdec_launch(stbl_model *m, GdecStore &g, int64_t now, int ov) {
         if (!e) e = cudaEventRecord(u.b[idx[k]].ev, (cudaStream_t)st);
     }
     if (e) {
+        if (g.ent->kc11) gdec_fail("kc10: GPU landing: %s",cudaGetErrorString((cudaError_t)e));
         fprintf(stderr, "stbl: STBL_GDEC: a launch failed (%s): the GPU path off, its pieces to the CPU\n", cudaGetErrorString((cudaError_t)e));
         g.off = true;
         for (int k = 0; k < n; k++) {
@@ -1090,6 +1208,9 @@ void gdec_versus_cpu(stbl_model *m, const Piece &pc, const uint8_t *coded, const
 // of a batch when its UrWait still waits for one: uring_done is what lets the host go on).
 void gdec_done(stbl_model *m, GdecStore &g, int i, Uring::Buf &bf, bool ok) {
     GdecBuf &x = g.gb[i];
+    if (!ok && g.ent->kc11)
+        gdec_fail("kc10: failed landing event, layer %d expert %d offset %llu (check index and CUDA errors)",
+                  bf.rq.pc.layer,bf.rq.pc.e,(unsigned long long)bf.rq.pc.off);
     if (ok && !m->cc_fd.empty()) gdec_cache_check(m, bf.rq.pc, x.gpu ? bf.src[0] : nullptr, &g.buf[i]);
     const int64_t now = ent_now();
     if (x.gpu) {
@@ -1404,6 +1525,8 @@ void gdec_bufs(stbl_model *m, int n) {
     for (int i = 0; i < n && g.mode; i++)  // the stages as the GPU reads them; none: every piece to the CPU
         if (!(g.gb[i].din = stbl_gdec_devptr(m->ur->b[i].stage))) g.off = true;
     for (int i = 0; i < n && g.p7; i++) g.gb[i].ddec = stbl_gdec_devptr(g.buf[i].dec);  // STBL_GDEC_P7: the transcode reads them
+    if (s.kc11) for (int i = 0; i < n; ++i)
+        if (!g.gb[i].ddec) gdec_fail("kc10: unmapped reader decode buffer %d",i);
     // GDEC }
     // GDEC {
     //G for (int t = 0; t < s.items; t++) s.th.emplace_back(ents::worker, &s, t < (int)s.cpus.size() ? s.cpus[t] : -1);  // the decode threads
@@ -1816,7 +1939,7 @@ void gdec_open(stbl_model *m) {
         gdec_fail("%s", err);
     }
     stbl_gdec_info(g.dev, &g.nsm, &g.tpb, &g.sms, &g.nstreams);
-    if (g.p7) {  // STBL_GDEC_P7: its GPU decode's block (stbl_gdec_open chose it from the kernel builds' attributes)
+    if (g.p7 && !s.kc11) {  // STBL_GDEC_P7: its GPU decode's block (stbl_gdec_open chose it from the kernel builds' attributes)
         int regs = 0;
         const int tpb7 = stbl_gdec_k7(g.dev, &regs);
         fprintf(stderr, stbl_p7c_str(kP7Tpb), tpb7, regs), fputs(stbl_p7c_str(kP7Nl), stderr);
