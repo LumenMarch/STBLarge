@@ -360,16 +360,16 @@ def step4():
     finish(bool(res["hy4"]))
 
 
-def round9():
+def round_kernel(number):
     """Build this worktree and run the augmented GLM step independently of the archived jobs."""
     repo = Path(HERE).parents[1]
-    ap = argparse.ArgumentParser(prog="run.py round9")
+    ap = argparse.ArgumentParser(prog=f"run.py round{number}")
     ap.add_argument("--ckpt", required=True, type=Path, help="原 khot 使用的 GLM checkpoint 目录")
-    ap.add_argument("--out", type=Path, default=repo / "round9-results" / time.strftime("%Y%m%d-%H%M%S"))
+    ap.add_argument("--out", type=Path, default=repo / f"round{number}-results" / time.strftime("%Y%m%d-%H%M%S"))
     args = ap.parse_args(sys.argv[2:])
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    print(f"Round 9 结果目录 {out}", flush=True)
+    print(f"Round {number} 结果目录 {out}", flush=True)
 
     def logged(name, cmd):
         with (out / name).open("w") as f:
@@ -380,23 +380,34 @@ def round9():
     # Recompile the measured TU even if a .so from an earlier invocation exists.
     logged("make.log", ["make", "-C", "stbl", "-W", "p7c.cu", "libstbl.so", f"NVCC={NVCC}",
                         "FLAGS=-O2 -std=c++17 -arch=sm_121 -Xcompiler -fPIC -I. -Xptxas=-v"])
-    names = set()
+    tag = f"kc{number}"
+    names, refs = set(), set()
     take = False
-    with (out / "make.log").open() as src, (out / "kc9-ptxas.txt").open("w") as dst:
+    with (out / "make.log").open() as src, (out / f"{tag}-ptxas.txt").open("w") as dst:
         for line in src:
             m = re.search(r"Compiling entry function '([^']+)'", line)
             if m:
-                take = "k_kc9_p7c" in m[1]
+                take = ("k_kc9_p7c" if number == 9 else "k_kc10_cols") in m[1]
+                if number == 10 and ("k_fp8b_p7c_colsILi1ELi0E" in m[1] or "k_fp8b_mmad_colsILi1E" in m[1]):
+                    refs.add(m[1])
                 if take:
                     names.add(m[1])
             if take and ("ptxas" in line or "bytes" in line):
                 dst.write(line)
-    if len(names) != 8:
-        raise RuntimeError(f"ptxas 报告识别到 {len(names)}/8 个实例，请回传 make.log")
-    logged("kc9.sass", [CUOBJ, "--dump-sass", "--function", ",".join(sorted(names)), lib])
-    seen = set(re.findall(r"(?:Function\s*:\s*|\.text\.)([\w.$]+)", (out / "kc9.sass").read_text()))
+    expected = 8 if number == 9 else 6
+    if len(names) != expected:
+        raise RuntimeError(f"ptxas 报告识别到 {len(names)}/{expected} 个实例，请回传 make.log")
+    logged(f"{tag}.sass", [CUOBJ, "--dump-sass", "--function", ",".join(sorted(names)), lib])
+    seen = set(re.findall(r"(?:Function\s*:\s*|\.text\.)([\w.$]+)", (out / f"{tag}.sass").read_text()))
     if not names <= seen:
-        raise RuntimeError(f"SASS 缺少 {names - seen}，请回传 kc9.sass 与 make.log")
+        raise RuntimeError(f"SASS 缺少 {names - seen}，请回传 {tag}.sass 与 make.log")
+    if number == 10:
+        if len(refs) != 2:
+            raise RuntimeError(f"基准符号数异常 {refs}")
+        logged("reference.sass", [CUOBJ, "--dump-sass", "--function", ",".join(sorted(refs)), lib])
+        headers = set(re.findall(r"Function\s*:\s*(\S+)", (out / "reference.sass").read_text()))
+        if not refs <= headers:
+            raise RuntimeError(f"基准 SASS 缺少 {refs - headers}")
     kh, p7 = out / "libkhot.so", out / "libp7host.so"
     logged("khot-build.log", [NVCC, "-O2", "-std=c++17", "-arch=sm_121", "-Xcompiler", "-fPIC",
                               "-shared", "-Xptxas=-v", f"{HERE}/khot.cu", "-o", kh])
@@ -404,14 +415,14 @@ def round9():
                                 f"{HERE}/p7host.cpp", "-o", p7])
     nv = gtel.NvSmi(out / "nvsmi.csv")
     try:
-        logged("glm.out", [sys.executable, "-B", f"{HERE}/khot.py", "glm", "--round9", "--lib", lib, "--kh", kh,
+        logged("glm.out", [sys.executable, "-B", f"{HERE}/khot.py", "glm", f"--round{number}", "--lib", lib, "--kh", kh,
                            "--p7", p7, "--ckpt", args.ckpt.resolve(), "--out", out / "glm.json"])
     finally:
         nv.stop()
     gl = jload(out / "glm.json")
     cells = gl["cells"]
     old = judge_glm(cells)
-    lines = ["# Round 9 · GLM", "", f"libstbl.so SHA256（库指纹） `{digest(lib)}`", "",
+    lines = [f"# Round {number} · GLM", "", f"libstbl.so SHA256（库指纹） `{digest(lib)}`", "",
              f"原主比 H {old['R']['H']}（{WORDS_GLM[old['verdict']]}），C/W/E {old['R']['C']} / {old['R']['W']} / {old['R']['E']}。",
              "", "H（每次发射 µs，五遍中位的中位）", "",
              "|格|plain FP8|P7C|纯读 FP8|纯读 P7C|direct|shared|direct / 纯读 P7C|shared / 纯读 P7C|",
@@ -426,6 +437,20 @@ def round9():
                     missing.append(cell)
                 values += [ratio(v, values[3]) for v in values[-2:]]
                 lines.append(f"|{cell}|" + "|".join(fmt(v, 3) for v in values) + "|")
+    if number == 10:
+        lines += ["", "|H 格|新格式 µs|新格式纯读 µs|同布局 FP8 µs|新格式 / 纯读|新格式 / 原 P7C|",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for kind in ("gate", "down"):
+            group = gl["groups"][kind]["kc10"]
+            lines.append(f"|{kind} 槽 / FP8 = {group['slot_over_fp8']:.5f}||||||")
+            for n in (8, 1):
+                for c in (1, 2, 4, 8):
+                    cell = f"{kind} n{n} c{c}"
+                    packed, read, raw, old_p7 = [t(cells, cell, "H", arm) for arm in ("kc10", "rkc10", "kc10_raw", "p7")]
+                    if not all((packed, read, raw)):
+                        missing.append(f"{cell} kc10")
+                    values = [packed, read, raw, ratio(packed, read), ratio(packed, old_p7)]
+                    lines.append(f"|{cell}|" + "|".join(fmt(v, 3) for v in values) + "|")
     failed = [k for k, v in gl["verify"].items() if not v["ok"]]
     lines += ["", f"核对失败 {failed}，H 缺数 {missing}。"]
     (out / "summary.md").write_text("\n".join(lines) + "\n")
@@ -434,7 +459,7 @@ def round9():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["round9"]:
-        sys.exit(round9())
+    if sys.argv[1:2] in (["round9"], ["round10"]):
+        sys.exit(round_kernel(10 if sys.argv[1] == "round10" else 9))
     say(f"===== {TITLE} 开始（{time.strftime('%F %T')}）")
     {1: step1, 2: lambda: gpu_step("hy4"), 3: lambda: gpu_step("glm"), 4: step4}.get(STEP, lambda: finish(False))()

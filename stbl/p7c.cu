@@ -485,3 +485,114 @@ extern "C" int stbl_kc9_p7c(const void *const *w, const int *nc, const float *co
     }
     return 1;
 }
+
+#include "core/kc10_layout.h"
+
+namespace {
+// Seven aligned carrier words reconstruct eight native B registers. fix's four
+// bytes correspond to the four byte lanes, each with one toggle per B register.
+__device__ __forceinline__ uint32_t kc10_fix(const P7Mat &m, size_t tile, unsigned lane) {
+    const uint32_t *h = m.rowoff + tile * 3;
+    const uint32_t start = h[0], a = h[1], b = h[2];
+    const uint32_t bit = 1u << lane, below = bit - 1;
+    const uint32_t pos = start + __popc(a & below) + 2 * __popc(b & below) + __popc((a & b) & below);
+    const uint32_t *p = (const uint32_t *)m.exc + (pos >> 2);
+    const uint32_t record = __funnelshift_r(p[0], p[1], (pos & 3) * 8);
+    const uint32_t single = 1u << (record & 31);
+    const uint32_t pair = single | (1u << ((record >> 8) & 31));
+    return (b & bit) ? ((a & bit) ? record : pair) : ((a & bit) ? single : 0u);
+}
+__device__ __forceinline__ void kc10_words(uint32_t (&w)[8], const P7Mat &m, size_t tile,
+                                            unsigned lane, uint32_t base) {
+    const uint32_t *p = (const uint32_t *)m.codes + tile * 224;
+    const uint4 lo = __ldcs((const uint4 *)p + lane);
+    const uint2 mid = __ldcs((const uint2 *)(p + 128) + lane);
+    const uint32_t hi = __ldcs(p + 192 + lane);
+    const uint32_t fix = kc10_fix(m, tile, lane);
+    const uint32_t packed[7] = {lo.x, lo.y, lo.z, lo.w, mid.x, mid.y, hi};
+    constexpr uint32_t hole = 0x40404040u;
+    uint32_t last = 0;
+#pragma unroll
+    for (int q = 0; q < 7; ++q) {
+        const uint32_t h = packed[q] & hole;
+        last |= q == 6 ? h << 1 : h >> (6 - q);
+        w[q] = ((packed[q] & ~hole) + base) ^ ((fix << (6 - q)) & hole);
+    }
+    w[7] = (last + base) ^ ((fix >> 1) & hole);
+}
+
+template <bool Raw, int Blocks>
+__global__ void __launch_bounds__(256) k_kc10_cols(const __grid_constant__ P7Cols a, int k, int ro) {
+    extern __shared__ float part[];
+    const int expert = blockIdx.y, n0 = blockIdx.x * 8, nblk = Blocks ? Blocks : k / 128;
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    const P7Mat &m = a.m[expert];
+    const size_t first = (size_t)blockIdx.x * nblk;
+    pdl_prefetch(m.codes + (first + (warp < nblk ? warp : 0)) * (Raw ? 1024 : 896));
+    pdl_wait();
+    const int nc = a.nc[expert];
+    if (!nc) return;
+    const uint8_t *x = g < nc ? a.x[expert][g] : nullptr;
+    const uint32_t base = Raw ? 0 : m.base[n0 + g] * 0x01010101u;
+    for (int kb = warp; kb < nblk; kb += 8) {
+        uint32_t w[8];
+        if constexpr (Raw) {
+            const uint4 *p = (const uint4 *)m.codes + (first + kb) * 64 + lane;
+            const uint4 lo = __ldcs(p), hi = __ldcs(p + 32);
+            w[0]=lo.x; w[1]=lo.y; w[2]=lo.z; w[3]=lo.w;
+            w[4]=hi.x; w[5]=hi.y; w[6]=hi.z; w[7]=hi.w;
+        } else kc10_words(w, m, first + kb, lane, base);
+        float d[4] = {};
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const size_t off = size_t(kb)*128 + kk*32 + 4*t;
+            mma_e4m3(d, x ? ld32(x+off) : 0u, 0u, x ? ld32(x+off+16) : 0u, 0u, w[2*kk], w[2*kk+1]);
+        }
+        if (x) {
+            const float as = ((const float *)(x + k))[kb];
+            float *dst = part + (kb * 8 + g) * 8 + 2*t;
+            dst[0] = __fmul_rn(d[0], as);
+            dst[1] = __fmul_rn(d[1], as);
+        }
+    }
+    __syncthreads();
+    const int c = threadIdx.x / 8, r = threadIdx.x % 8;
+    if (c >= nc) return;
+    const float *ws = m.ws + size_t(n0 / 128) * nblk;
+    float acc = 0.f;
+    for (int kb = 0; kb < nblk; ++kb)
+        acc = __fmaf_rn(part[(kb*8+c)*8+r], ws[kb], acc);
+    a.y[expert][c][n0+r] = ro ? bf16r(acc) : acc;
+}
+
+template <bool Raw>
+void kc10_launch(const P7Cols &a, int count, int rows, int k, int ro, cudaStream_t st) {
+    auto fn = k == 4096 ? k_kc10_cols<Raw,32> : k == 2048 ? k_kc10_cols<Raw,16> : k_kc10_cols<Raw,0>;
+    launch(fn, dim3(rows / 8, count), 256, size_t(k / 128)*64*sizeof(float), st, a, k, ro);
+}
+}
+
+// 2 = lossless packed slot, 3 = native-order uncompressed FP8 control.
+extern "C" int stbl_kc10_p7c(const void *const *w, const int *nc, const float *const *x, float *const *y,
+                             int n, int rows, int k, int ro, cudaStream_t st, int variant) {
+    if (rows <= 0 || k <= 0 || rows % 128 || k % 128 || (variant != 2 && variant != 3)) return 0;
+    for (int i = 0; i < n; ++i) if (nc[i] < 0 || nc[i] > 8) return 0;
+    const bool raw = variant == 3;
+    const auto l = kc10::layout(rows, k, raw);
+    for (int first = 0; first < n; first += 16) {
+        P7Cols a{};
+        const int count = n-first < 16 ? n-first : 16;
+        for (int j = 0; j < count; ++j) {
+            const int i = first+j;
+            const auto mb = (const uint8_t *)w[i];
+            a.m[j] = {mb+l.codes, mb+l.base, (const uint32_t *)(mb+l.directory), nullptr, mb+l.side, (const float *)mb};
+            a.nc[j] = nc[i];
+            for (int c = 0; c < nc[i]; ++c) {
+                a.x[j][c] = (const uint8_t *)x[i*8+c]; a.y[j][c] = y[i*8+c];
+            }
+        }
+        if (raw) kc10_launch<true>(a, count, rows, k, ro, st);
+        else kc10_launch<false>(a, count, rows, k, ro, st);
+    }
+    return 1;
+}

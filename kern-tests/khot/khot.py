@@ -244,6 +244,62 @@ def kc9_edge_weights():
     return w
 
 
+def kc9_sass_slots(w, base):
+    """Round-9 NC1 direct, converged 32-lane slabs. Source PCs in ROUND10.md."""
+    e = (w >> 3) & 15
+    chunks = ((e < base[:, None]) | (e > base[:, None] + 6)).reshape(-1, 32, 32)
+    slots = np.full(len(chunks), 226, np.int32)
+    for start in (0, 11):
+        n = chunks[:, :, start:start+11].sum(axis=2, dtype=np.int32)
+        maximum = n.max(axis=1)
+        tail = (n % 4).max(axis=1)
+        slots += 10*(maximum > 0) + 15*(tail > 0) + 16*(tail > 1) + 14*(tail > 2)
+        slots += 52*(maximum // 4)
+        if start == 0:
+            slots += maximum >= 4
+    slots += 13*chunks[:, :, 22:].sum(axis=2, dtype=np.int32).max(axis=1)
+    return float(slots.mean())
+
+
+def kc10_regions(H, weights, scales, fp8_slot, g, report):
+    rows, k = g["rows"], g["k"]
+    for raw, name in enumerate(("kc10", "kc10_raw")):
+        bound = H.p10_bound(rows, k, raw)
+        if not bound:
+            raise ValueError("kc10 shape")
+        regions, info = [], []
+        for w, scale in zip(weights, scales):
+            temp = np.empty(bound, np.uint8)
+            size = H.p10_encode(w.ctypes.data, scale.ctypes.data, rows, k, raw, temp.ctypes.data, bound)
+            if not 0 < size <= bound:
+                raise RuntimeError(f"{name} encode failed")
+            back, back_scale = np.empty_like(w), np.empty_like(scale)
+            ok = H.p10_decode(temp.ctypes.data, size, rows, k, raw, back.ctypes.data, back_scale.ctypes.data)
+            record = {"bytes": size, "weights_bad": int(np.count_nonzero(w != back)),
+                      "scales_bad": int(np.count_nonzero(scale.view(np.uint32) != back_scale.view(np.uint32)))}
+            if not ok or record["weights_bad"] or record["scales_bad"]:
+                raise ValueError(f"{name} matrix {len(info)} round-trip: {record}, rc={ok}")
+            if not raw:
+                tiles = rows * k // 1024
+                codes = up(scale.nbytes + rows, 128)
+                h = np.frombuffer(temp, np.uint32, 3 * tiles, codes + 896 * tiles).reshape(-1, 3)
+                a, b = h[:, 1], h[:, 2]
+                record["lane_modes"] = [int(np.unpackbits(bits.view(np.uint8)).sum()) for bits in
+                                        (~(a | b), a & ~b, b & ~a, a & b)]
+                base = temp[scale.nbytes:scale.nbytes+rows, None]
+                pred = ((w & 128) | ((w-base) & 63)) + base
+                record["flip_rate"] = int(np.count_nonzero((pred ^ w) & 64)) / w.size
+            info.append(record)
+            regions.append(temp[:size].copy())
+        slot = up(max(len(z) for z in regions))
+        slots = np.zeros((len(regions), slot), np.uint8)
+        for j, region in enumerate(regions):
+            slots[j, :len(region)] = region
+        report[name] = {"matrices": info, "slot": slot, "slot_over_fp8": slot / fp8_slot}
+        g[name], g[name+"_slot"], g[name+"_host"] = dev_put(slots), slot, slots.ravel()
+        say(f"{name} {rows}x{k}：{len(info)} 个矩阵逐字节通过，槽 {slot} B，÷ FP8 {slot / fp8_slot:.5f}")
+
+
 def cmd_glm(a):
     t0 = time.time()
     L, H = ctypes.CDLL(a.lib), ctypes.CDLL(a.p7)
@@ -254,7 +310,14 @@ def cmd_glm(a):
     L.stbl_gemv_fp8b_cols.restype = I
     L.stbl_gemv_fp8b_cols_p7c.argtypes = [P, P, P, P, I, I, I, I, P]
     L.stbl_gemv_fp8b_cols_p7c.restype = I
-    variants = ("kc9_direct", "kc9_shared") if a.round9 else ()
+    variants = ("kc9_direct", "kc9_shared") if (a.round9 or a.round10) else ()
+    new = ("kc10", "kc10_raw") if a.round10 else ()
+    if new:
+        L.stbl_kc10_p7c.argtypes = L.stbl_gemv_fp8b_cols_p7c.argtypes + [I]
+        L.stbl_kc10_p7c.restype = I
+        H.p10_bound.argtypes, H.p10_bound.restype = [I, I, I], U64
+        H.p10_encode.argtypes, H.p10_encode.restype = [P, P, I, I, I, P, U64], U64
+        H.p10_decode.argtypes, H.p10_decode.restype = [P, U64, I, I, I, P, P], I
     if variants:
         L.stbl_kc9_p7c.argtypes = L.stbl_gemv_fp8b_cols_p7c.argtypes + [I]
         L.stbl_kc9_p7c.restype = I
@@ -303,11 +366,14 @@ def cmd_glm(a):
         fp8_slot, p7_slot = up(rows * k + cs), up(lay[4])
         fp8_host, p7_host = np.zeros(len(ws) * fp8_slot, np.uint8), np.zeros(len(ws) * p7_slot, np.uint8)
         dec_bad = 0
+        old_slots = []
         for j, (w, s) in enumerate(zip(ws, ss)):
             fp8_host[j * fp8_slot:j * fp8_slot + rows * k] = w.ravel()
             fp8_host[j * fp8_slot + rows * k:j * fp8_slot + rows * k + cs] = s.view(np.uint8).ravel()
             reg = p7_host[j * p7_slot:(j + 1) * p7_slot]
             got = H.p7h_encode(w.ctypes.data, rows, k, reg.ctypes.data, lay[0], lay[1], lay[2])
+            if new and k % 1024 == 0:
+                old_slots.append(kc9_sass_slots(w, reg[lay[0]:lay[0]+rows]))
             reg[lay[3]:lay[3] + cs] = s.view(np.uint8).ravel()
             back = np.zeros((rows, k), np.uint8)
             H.p7h_decode(reg.ctypes.data, rows, k, lay[0], lay[1], lay[2], back.ctypes.data)
@@ -318,6 +384,9 @@ def cmd_glm(a):
                                "lay": lay, "fp8_slot": fp8_slot, "p7_slot": p7_slot, "p7_over_fp8_bytes": round(lay[4] / (rows * k + cs), 4), "decode_bad": dec_bad}
         say(f"{kind} {rows}x{k}：专家 {picks}；转义率 {min(res['groups'][kind]['esc_rate'])}～{max(res['groups'][kind]['esc_rate'])}；ecap {ecap}；"
             f"7 位区 ÷ FP8 槽 {res['groups'][kind]['p7_over_fp8_bytes']}；编码 / 解回不符 {dec_bad}")
+        if new:
+            res["groups"][kind]["kc9_direct_nc1_modeled_slots_per_warp_slab"] = old_slots
+            kc10_regions(H, ws, ss, fp8_slot, groups[kind], res["groups"][kind])
         if dec_bad:
             raise SystemExit("7 位编码解不回原码")
         if variants and not esc[0]:
@@ -343,13 +412,14 @@ def cmd_glm(a):
         rows, k = g["rows"], g["k"]
         q_src, q_live, nf = qa[k]
         for n in ((1,) if kind == "edge" else (8, 1)):
-            ycap = {impl: KH.kh_dev(n * 8 * rows * 4) for impl in ("fp8", "p7", *variants)}
+            ycap = {impl: KH.kh_dev(n * 8 * rows * 4) for impl in ("fp8", "p7", *variants, *new)}
             for cols in ((1, 2, 4, 8) if variants else (1, 2, 4)):
                 NC = (I * n)(*([cols] * n))
                 X = (P * (8 * n))(*([q_live + c * nf * 4 for c in range(8)] * n))
                 Y = {impl: (P * (8 * n))(*[ycap[impl] + (j * 8 + c) * rows * 4 for j in range(n) for c in range(8)]) for impl in ycap}
                 W8 = (P * n)(*[g["fp8"] + j * g["fp8_slot"] for j in range(n)])
                 W7 = (P * n)(*[g["p7"] + j * g["p7_slot"] for j in range(n)])
+                W10 = {name: (P * n)(*[g[name] + j * g[name+"_slot"] for j in range(n)]) for name in new}
                 cn = f"{kind} n{n} c{cols}"
                 f8 = partial(L.stbl_gemv_fp8b_cols, W8, NC, X, Y["fp8"], n, rows, k)
                 f7 = partial(L.stbl_gemv_fp8b_cols_p7c, W7, NC, X, Y["p7"], n, rows, k)
@@ -365,6 +435,10 @@ def cmd_glm(a):
                     launchers = {"fp8": partial(f8, ro, 1, None)}
                     for v, name in enumerate(variants):
                         launchers[name] = partial(L.stbl_kc9_p7c, W7, NC, X, Y[name], n, rows, k, ro, None, v)
+                        if ro == 1:
+                            arms[name] = launchers[name]
+                    for v, name in enumerate(new, 2):
+                        launchers[name] = partial(L.stbl_kc10_p7c, W10[name], NC, X, Y[name], n, rows, k, ro, None, v)
                         if ro == 1:
                             arms[name] = launchers[name]
                     for name, launch_one in launchers.items():
@@ -387,7 +461,11 @@ def cmd_glm(a):
                 arms = {name: fn for name, fn in arms.items() if valid[name]}
                 pre = {}
                 if cols == 1 or variants:  # 同一段连续的槽，校验后才能进计时
-                    for impl, base, slot, host in (("rfp8", g["fp8"], g["fp8_slot"], g["fp8_host"]), ("rp7", g["p7"], g["p7_slot"], g["p7_host"])):
+                    sources = [("rfp8", "fp8"), ("rp7", "p7")]
+                    if new:
+                        sources.append(("rkc10", "kc10"))
+                    for impl, key in sources:
+                        base, slot, host = g[key], g[key+"_slot"], g[key+"_host"]
                         nbytes = n * slot // 16 * 16
                         KH.kh_read_reset()
                         read_ok = KH.kh_read(base, nbytes) and KH.kh_sync()
@@ -397,7 +475,7 @@ def cmd_glm(a):
                         if read_ok:
                             arms[impl] = lambda base=base, nbytes=nbytes: KH.kh_read(base, nbytes) == 1
                             pre[impl] = KH.kh_read_reset
-                h_only = set(variants)
+                h_only = set((*variants, *new, "rkc10"))
                 if cols != 1:
                     h_only.update(("rfp8", "rp7"))
                 if cols == 8:
@@ -416,6 +494,7 @@ def cmd_glm(a):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["hy4", "glm"])
+    ap.add_argument("--round10", action="store_true", help="追加新缓存格式、同布局 FP8 和新格式纯读臂")
     ap.add_argument("--round9", action="store_true", help="GLM 步骤追加 kc9 逐位核对与 H 计时臂")
     for nm in ("lib", "rd", "kh", "res", "p7", "ckpt", "out"):
         ap.add_argument("--" + nm)
