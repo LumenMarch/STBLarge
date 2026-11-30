@@ -47,6 +47,20 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     uint64_t ckpt_expert_bytes = 0;  // the checkpoint's largest expert: the derived switches' E, whatever store the experts come from
     for (const Layer &l : m->L) ckpt_expert_bytes = std::max(ckpt_expert_bytes, l.xs.slot);
+    // the checkpoint's expert segments, before a derived store (STBL_F12 below, STBL_ENT / an x64 directory further down) points
+    // the tables at its files: the calibration (core/calib.cu) reads these, the checkpoint's shards, whatever store the experts
+    // come from. ckpt_seg: per layer its segments' count, then kExpSegs code bytes; ckpt_src: per layer, segment and expert,
+    // shard << 48 | the codes' offset
+    std::vector<uint64_t> ckpt_seg((size_t)c.layers * (kExpSegs + 1), 0), ckpt_src((size_t)c.layers * kExpSegs * c.experts, 0);
+    for (int il = 0; il < c.layers; il++) {
+        const ExpertLayout &xs = m->L[il].xs;
+        ckpt_seg[(size_t)il * (kExpSegs + 1)] = (uint64_t)xs.nseg;
+        for (int p = 0; p < xs.nseg; p++) {
+            ckpt_seg[(size_t)il * (kExpSegs + 1) + 1 + p] = xs.seg[p].bytes;
+            for (int e = 0; e < c.experts && e < (int)xs.src[p].size(); e++)
+                ckpt_src[((size_t)il * kExpSegs + p) * c.experts + e] = (uint64_t)xs.src[p][e].shard << 48 | xs.src[p][e].w;
+        }
+    }
     m->f12 = f12_open(m, dir);  // STBL_F12: the MoE layers' segments turned to the f12 directory's blocks (core/f12_store.cu)
     uint64_t expert_bytes = 0;  // a cache slot: the largest expert of any layer
     for (const Layer &l : m->L) expert_bytes = std::max(expert_bytes, l.xs.slot);
@@ -211,7 +225,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     m->recipe->load(m, g, LoadStep::kFiles);
     // the machine's numbers (core/calib.cu: calib.json, or measured once) and the switches derived from them and the model
     // (core/knobs.cu; set in the environment, a switch keeps its value)
-    calibrate(m);
+    calibrate(m, ckpt_seg, ckpt_src);
     m->disk_bpms = m->calib.disk_bpms();
     int moe_layers = 0;
     for (const Layer &l : m->L) moe_layers += l.kind == LayerKind::kMoE;
