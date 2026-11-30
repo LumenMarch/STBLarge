@@ -129,13 +129,14 @@ bool disk_sectors(dev_t dev, uint64_t &rd, uint64_t &wr) {
     return false;
 }
 
-// D and t0 (core/calib.h) from random reads of the main layers' expert segments through the O_DIRECT descriptors, the way the
-// engine reads experts (2 MiB pieces, io_uring depth STBL_URING_DEPTH, default 16, O_DIRECT). D is a capability: anything
+// D and t0 (core/calib.h) from random reads of the main layers' expert segments in the checkpoint's shards (ckpt_seg, ckpt_src:
+// load()'s copy of the tables before a derived store rewrites them) through the O_DIRECT descriptors, the way the engine reads
+// experts (2 MiB pieces, io_uring depth STBL_URING_DEPTH, default 16, O_DIRECT). D is a capability: anything
 // else on the drive only lowers it, so D is the mean of the two best of 5 passes of 1 GiB each after one pass not counted,
 // with up to 5 more passes while the passes differ by more than 10%. The drive's own counters (/proc/diskstats) tell
 // whether something else read or wrote it meanwhile: then, or when the passes stay unsteady, the value is provisional
 // (cal.provisional: used for this load, measured again at the next).
-void calib_disk(stbl_model *m, Calib &cal) {
+void calib_disk(stbl_model *m, Calib &cal, const std::vector<uint64_t> &ckpt_seg, const std::vector<uint64_t> &ckpt_src) {
     const char *ud = getenv("STBL_URING_DEPTH");
     const int kDepth = std::max(1, std::min(ud && ud[0] ? atoi(ud) : 16, 64));
     constexpr int kReads = 512;  // 1 GiB a pass, about 0.1 s
@@ -144,13 +145,15 @@ void calib_disk(stbl_model *m, Calib &cal) {
     std::vector<std::pair<int, uint64_t>> where;  // (shard, aligned offset) of random pieces
     auto pick = [&](uint64_t len) {
         for (;;) {
-            const ExpertGroup &g = m->xg[rng() % m->c.layers];
-            if (!g.xs || !g.xs->nseg || g.resident) continue;
-            const int p = (int)(rng() % g.xs->nseg), e = (int)(rng() % g.experts);
-            const ExpSeg &sg = g.xs->seg[p];
-            const ExpSrc &x = g.xs->src[p][e];
-            const uint64_t off = (x.w + (sg.bytes > len ? rng() % (sg.bytes - len) : 0)) / 4096 * 4096;
-            if (off + len <= m->f.size[x.shard]) return std::make_pair(x.shard, off);
+            const int il = (int)(rng() % m->c.layers);
+            const ExpertGroup &g = m->xg[il];
+            const uint64_t *sl = &ckpt_seg[(size_t)il * (kExpSegs + 1)];  // the segments' count, then their code bytes
+            if (!g.xs || !sl[0] || g.resident) continue;
+            const int p = (int)(rng() % sl[0]), e = (int)(rng() % g.experts);
+            const uint64_t x = ckpt_src[((size_t)il * kExpSegs + p) * m->c.experts + e], bytes = sl[1 + p];
+            const int shard = (int)(x >> 48);
+            const uint64_t off = ((x & ((1ull << 48) - 1)) + (bytes > len ? rng() % (bytes - len) : 0)) / 4096 * 4096;
+            if (off + len <= m->f.size[shard]) return std::make_pair(shard, off);
         }
     };
     uint8_t *buf = (uint8_t *)aligned_alloc(4096, kDepth * kPieceBytes);
@@ -278,8 +281,9 @@ double calib_wake() {
 }
 
 // m->calib (core/calib.h): from calib.json, measured (and written there), or the reference; then STBL_DISK_GBPS. Needs the
-// expert groups, the O_DIRECT descriptors, the expert cache and the output head.
-void calibrate(stbl_model *m) {
+// expert groups, the checkpoint's segment tables (ckpt_seg, ckpt_src: calib_disk), the shards' O_DIRECT descriptors, the expert
+// cache and the output head.
+void calibrate(stbl_model *m, const std::vector<uint64_t> &ckpt_seg, const std::vector<uint64_t> &ckpt_src) {
     Calib &cal = m->calib;
     const char *mode = getenv("STBL_CALIB");
     const bool off = mode && !strcmp(mode, "0"), redo = mode && !strcmp(mode, "redo");
@@ -290,7 +294,7 @@ void calibrate(stbl_model *m) {
         cal = old, cal.from = "calib.json";
     } else if (!off) {
         const auto t0 = std::chrono::steady_clock::now();
-        if (m->direct) calib_disk(m, cal);  // (without O_DIRECT descriptors the page cache would be measured: the reference)
+        if (m->direct) calib_disk(m, cal, ckpt_seg, ckpt_src);  // (without O_DIRECT descriptors the page cache would be measured: the reference)
         cal.b_dev_gbps = calib_gemv(m, m->head);
         const uint64_t hb = (uint64_t)m->c.vocab * m->c.dim * 2;
         cal.b_host_gbps = m->dslot && (uint64_t)m->ec.slots * m->ec.slot_bytes >= hb ? calib_gemv(m, m->ec.mem) : 0.0;
