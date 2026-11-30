@@ -24,12 +24,12 @@ extern "C" int stbl_kc14_fused(const uint8_t *, const uint32_t *, uint8_t *, con
                                int, int, int, unsigned, unsigned, unsigned, int, cudaStream_t);
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(e_)); } while (0)
-namespace { int requested_layout10; }
+namespace { int requested_layout10; }  // 1: STBL_P7C_LAYOUT=10; 2: unset, layout 10 where the store takes it (require_store), else as before
 extern "C" void stbl_kc10_decide_layout() {
     const char *layout = getenv("STBL_P7C_LAYOUT");
     if (layout && strcmp(layout,"0") && strcmp(layout,"10"))
         throw std::runtime_error("STBL_P7C_LAYOUT must be unset, 0 or 10");
-    requested_layout10 = layout && !strcmp(layout, "10");
+    requested_layout10 = !layout ? 2 : !strcmp(layout, "10");
 }
 
 extern "C" int stbl_p7c_layout10() { return requested_layout10; }
@@ -88,6 +88,11 @@ Landing *find(const stbl_model *model) {
 uint64_t index_bytes(const Landing *s) { return s ? s->bytes : 0; }
 
 void require_store(bool eligible) {
+    if (requested_layout10 == 2) {  // unset: a store layout 10 cannot take, or STBL_PF_PIECE other than 2048, keeps what it had (no line);
+        const char *piece = getenv("STBL_PF_PIECE");  // a missing index falls back to P7 in open, as with =10
+        if (!eligible || (piece && *piece && strcmp(piece,"2048"))) requested_layout10 = 0;
+        return;
+    }
     if (!eligible) kc10_fail("STBL_P7C_LAYOUT=10 requires a GLM x64 store with STBL_GDEC=1 and P7 enabled");
 }
 

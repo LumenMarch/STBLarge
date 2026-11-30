@@ -74,6 +74,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
 - `pip install -e .` 只装运行需要的包（tokenizers、numpy、huggingface_hub，不装 PyTorch）。引擎自己读 `config.json`，Engram 哈希布局从 `stbl/meta/` 读，由官方分词器预先算好（换别的检查点：`python stbl/ckpt_meta.py DIR --write`）。测试、测速和官方参考实现要装开发依赖：`pip install -e ".[dev]"`（含 PyTorch 等）。
 - 给其他程序留内存，输出相同：`--reserve GIB` 在引擎自己的留白（4 GiB 加上下文每个位置 4 KiB）之外再空出这么多 GiB。默认 0，整机只跑 STBLarge，最快；`serve` 默认一共空出 15 GiB（它默认的上下文 65536 下即 `--reserve 10.75`）。旧写法 `--mode turbo`（= `--reserve 0`）与 `--mode agent`（= 11 GiB 减去上下文每个位置 4 KiB）照样能用。专家缓存按空闲内存自动定大小。
 - 每台机器第一次载入时实测一次 SSD 读盘速度、读盘起步延迟和 GPU 读带宽（约 0.8 秒），存进状态目录（`~/.cache/stblarge`，或 `--state-dir`）的 `calib.json`，以后载入直接读这个文件。盘速用 2 MiB 的 O_DIRECT 读、在专家里随机取位置、按 io_uring 的深度测，每遍 1 GiB、测 5～10 遍；测量期间盘上有别的读写、或各遍相差太大时，这个值只用于本次载入，下次载入重测。预读深度等开关按这些数和模型的形状推出（`STBL_CALIB=redo` 重测；`STBL_DISK_GBPS` 固定盘速，单位是这个自测法下的 GB/s：参考机 10.72）。
+- GLM-5.3-Flash 用 x64 专家副本（`stblarge entx-convert` 生成的 `<检查点>.entx64`）时，第一次用前建一次 kc10 落槽索引：`python -B stbl/kc10_index.py --ckpt <检查点> --x64 <检查点>.entx64`（要先 `make -C stbl`；DGX Spark 上约 22 分钟，在 x64 目录里写 43 个 `.kc10` 文件，共约 254 MB；`--index-dir` 写到别处，载入时用 `STBL_P7C_INDEX_DIR` 指过去）。之后载入自动用 kc10 缓存布局；索引不在时自动用原来的 7 位布局（日志一行 `kc10: missing …; falling back to P7 for this model`）；索引在但与副本对不上时报错退出（重建索引，或设 `STBL_P7C_LAYOUT=0` 用原布局）。
 
 ### 无损专家存储（可选）
 
