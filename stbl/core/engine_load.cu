@@ -1,6 +1,8 @@
 // split_engine.py: stbl/model.cu lines 4593-5191, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
+void head_rows_open(stbl_model *m);  // STBL_HEAD_ROWS: at the end of model.cu
+
 void load(stbl_model *m, const char *path, int ctx, int slots) {
     // eager module loading: no kernel's first launch waits for the device under lazy loading
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
@@ -117,6 +119,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *hs = getenv("STBL_HEAD_SCREEN");
     m->head_screen = hs && hs[0] ? atoi(hs) : m->dh.head8 || m->dh.head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
+    head_rows_open(m);  // STBL_HEAD_ROWS: the last use of the head's device copy is behind, the cache not yet sized
     if (!m->recipe->pf_layerwise())
         fprintf(stderr, "stbl: %s has no layer-wise prefill: prompts run as forwards of %d positions\n", m->recipe->name(), kMaxPos);
     else if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)

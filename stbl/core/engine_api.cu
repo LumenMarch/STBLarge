@@ -263,6 +263,7 @@ void stbl_close(stbl_model *m) {
                 "full-head forwards %llu; mismatches %llu\n", m->head6 ? " (mx6)" : "", v.size(), q(0.5), q(0.9), q(0.99), v.back(), h.c_str(), kScreenCap,
                 over, (unsigned long long)m->hs_fallback, (unsigned long long)m->hs_bad);
     }
+    stbl_hr_close();  // STBL_HEAD_ROWS (core/head_rows.cpp): its summary
     if (m && !m->dh.counts.empty()) {  // STBL_DS_SCREEN
         std::vector<int> v = m->dh.counts;
         std::sort(v.begin(), v.end());

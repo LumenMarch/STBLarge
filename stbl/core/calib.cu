@@ -295,8 +295,10 @@ void calibrate(stbl_model *m, const std::vector<uint64_t> &ckpt_seg, const std::
     } else if (!off) {
         const auto t0 = std::chrono::steady_clock::now();
         if (m->direct) calib_disk(m, cal, ckpt_seg, ckpt_src);  // (without O_DIRECT descriptors the page cache would be measured: the reference)
-        cal.b_dev_gbps = calib_gemv(m, m->head);
         const uint64_t hb = (uint64_t)m->c.vocab * m->c.dim * 2;
+        // STBL_HEAD_ROWS: the head's GEMV goes to the drive (=1: no device copy); as many bytes of the expert cache stand in for it
+        cal.b_dev_gbps = !stbl_hr_owns(m->head) ? calib_gemv(m, m->head)
+                         : (uint64_t)m->ec.slots * m->ec.slot_bytes >= hb ? calib_gemv(m, m->ec.mem) : 0.0;
         cal.b_host_gbps = m->dslot && (uint64_t)m->ec.slots * m->ec.slot_bytes >= hb ? calib_gemv(m, m->ec.mem) : 0.0;
         cal.wake_us = calib_wake();
         cal.from = "measured";

@@ -3,6 +3,7 @@
 #include "ops/common.cuh"
 #include "ops/argmax.cuh"
 #include "ops/head_screen.cuh"
+#include "core/head_rows.h"
 
 // ---- certified output-head screening (model.cu, STBL_HEAD_SCREEN) -----------------------------------------------------
 // Row r's computed value y_r (k_gemv_bf16's fp32 arithmetic on the BF16 row w) and its FP8 copy's computed score z_r
@@ -133,6 +134,7 @@ size_t stbl_head_screen_scratch(int n, int cap) {
 }
 void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n,
                       int cap, void *scratch, cudaStream_t st) {
+    if (stbl_hr_screen(out, z, cb, w, x, rows, k, n, cap, scratch, st)) return;  // STBL_HEAD_ROWS: the rows from the drive (core/head_rows.cpp)
     float *part = (float *)scratch;
     float *xn = (float *)(part + (size_t)n * kScreenParts), *val = xn + n;
     int *count = (int *)(val + (size_t)n * cap), *cand = count + n;
@@ -144,5 +146,23 @@ void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, 
     launch(k_screen_reduce, n, 256, 0, st, out, val, cand, count, cap);
 }
 void stbl_norm_ru(float *out, const float *x, int n, int k, cudaStream_t st) { launch(k_norm_ru, n, 256, 0, st, out, x, k); }
+// STBL_HEAD_ROWS (core/head_rows.cpp): stbl_head_screen's launches in two parts, the candidates (with where the scratch keeps
+// count, cand and val) and the candidates' values and the argmax, those on rows w[cand_w[j][i]] (cand for the row numbers).
+void stbl_head_screen_sel(const float *z, const float *cb, const float *x, int rows, int k, int n, int cap, void *scratch,
+                          cudaStream_t st, int **count_out, int **cand_out, float **val_out) {
+    float *part = (float *)scratch;
+    float *xn = (float *)(part + (size_t)n * kScreenParts), *val = xn + n;
+    int *count = (int *)(val + (size_t)n * cap), *cand = count + n;
+    cudaMemsetAsync(count, 0, n * sizeof(int), st);
+    launch(k_norm_ru, n, 256, 0, st, xn, x, k);
+    launch(k_screen_lo, dim3(kScreenParts, n), 256, 0, st, part, z, cb, xn, rows);
+    launch(k_screen_select, dim3(kScreenParts, n), 256, 0, st, cand, count, part, kScreenParts, z, cb, xn, rows, cap);
+    *count_out = count, *cand_out = cand, *val_out = val;
+}
+void stbl_head_screen_fin(int *out, float *val, const void *w, const float *x, int k, const int *cand_w, const int *cand,
+                          const int *count, int n, int cap, cudaStream_t st) {
+    launch(k_screen_rows, dim3(32, n), 256, 0, st, val, (const __nv_bfloat16 *)w, x, k, cand_w, count, cap);
+    launch(k_screen_reduce, n, 256, 0, st, out, val, cand, count, cap);
+}
 
 }  // extern "C"

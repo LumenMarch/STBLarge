@@ -232,6 +232,7 @@
 #include <vector>
 
 #include "kernels.h"
+#include "core/head_rows.h"  // STBL_HEAD_ROWS: core/head_rows.cpp
 #include "core/p7c_api.h"  // STBL_GDEC_P7: stbl/p7c.cu
 #include "safetensors.h"
 #include "stbl.h"
@@ -443,3 +444,54 @@ void kc11_uring_loop(stbl_model *m) {
         u.b.size());
 }
 } // namespace
+
+// STBL_HEAD_ROWS (core/head_rows.h; set and not 0): the load's last use of the output head's device copy is behind (the
+// screen's and the draft head's copies, the screen's bounds). The checkpoint tensor holding its bytes (BF16 [vocab][dim], found
+// by its shape and compared in full with the device copy) is where a forward's rows come from: =1 frees the device copy before
+// the expert cache is sized from free memory; =2 keeps it and compares every result from the drive with the one from it.
+namespace {
+__attribute__((noinline)) void head_rows_open(stbl_model *m) {
+    const char *e = getenv("STBL_HEAD_ROWS");
+    const int mode = e && e[0] ? atoi(e) : 0;
+    if (!mode) return;
+    const Cfg &c = m->c;
+    if (mode != 1 && mode != 2) throw std::runtime_error("STBL_HEAD_ROWS is 1 (on) or 2 (on, every result checked against the device copy)");
+    if (!m->head_screen) throw std::runtime_error("STBL_HEAD_ROWS needs the screened output head (STBL_HEAD_SCREEN 1 or 2)");
+    if (m->drafter && !m->dh.head8 && !m->dh.head6)
+        throw std::runtime_error("STBL_HEAD_ROWS: the draft head reads the BF16 output head (STBL_DS_HEAD8=0)");
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t row = (size_t)c.dim * 2, all = (size_t)c.vocab * row, chunk = (size_t)kScreenCap * row;
+    std::vector<uint8_t> first(row), h(std::min(chunk, all));
+    CK(cudaMemcpy(first.data(), m->head, row, cudaMemcpyDeviceToHost));
+    const StTensor *t = nullptr;
+    std::string name;
+    for (const auto &[nm, x] : m->f.tensors) {
+        if (x.type != DT_BF16 || x.dims.size() != 2 || x.dims[0] != (uint64_t)c.dim || x.dims[1] != (uint64_t)c.vocab || x.nbytes != all ||
+            memcmp(m->f.data(x), first.data(), row))
+            continue;
+        bool same = true;
+        for (size_t o = 0; same && o < all; o += chunk) {
+            const size_t len = std::min(chunk, all - o);
+            CK(cudaMemcpy(h.data(), (const uint8_t *)m->head + o, len, cudaMemcpyDeviceToHost));
+            same = !memcmp(h.data(), m->f.data(x) + o, len);
+        }
+        if (same) {
+            t = &x, name = nm;
+            break;
+        }
+    }
+    if (!t) throw std::runtime_error("STBL_HEAD_ROWS: no BF16 [vocab][dim] tensor of the checkpoint holds the output head's bytes");
+    const double cmp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    size_t buf = 0;
+    void *vh = stbl_hr_open(mode, m->head, m->f.paths[t->shard].c_str(), t->offset, c.vocab, c.dim, kScreenCap, kMaxPos, m->st, &buf);
+    if (mode == 1) {
+        g_up_list.erase(std::remove_if(g_up_list.begin(), g_up_list.end(), [&](const std::pair<const void *, size_t> &u) { return u.first == m->head; }),
+                        g_up_list.end());
+        CK(cudaFree(m->head));
+        m->head = vh;
+    }
+    fprintf(stderr, "stbl: STBL_HEAD_ROWS=%d: the output head's rows from %s (%s, offset %llu, %d rows of %zu bytes; the device copy "
+            "compared with it in full: same, %.0f ms); device copy %s %zu bytes; buffers %zu bytes\n", mode, name.c_str(),
+            m->f.paths[t->shard].c_str(), (unsigned long long)t->offset, c.vocab, row, cmp_ms, mode == 1 ? "freed" : "kept", all, buf);
+}
+}  // namespace
