@@ -365,6 +365,12 @@ struct EvScan {
     bool built = false, check = false;
     uint64_t scans = 0, builds = 0, compactions = 0, hooks = 0, tombs = 0;
     uint64_t chk = 0, chk_bad = 0, chk_rejudge = 0, chk_full = 0;
+    // STBL_EVICT_PHASE (core/evict_scan.cu, after evs_close; default off): set at the load, read by evs_scan's first test
+    int phase = 0, ng = 0;     // on; the expert groups read through the cache
+    int32_t *ord = nullptr;    // [group]: its place in a forward's order of those groups, -1 none
+    int64_t ph_clk = -1;       // the eviction clock at the last scan, and its steps (one forward's positions each)
+    uint64_t ph_fw = 0, ph_scans = 0, ph_known = 0;
+    double ph_adv = 0;
 };
 
 // The eviction decay clock (see ev_off).
