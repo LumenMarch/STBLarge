@@ -104,7 +104,7 @@ Landing *open(stbl_model *model, const Load &s, uint64_t *capacities, uint64_t *
     if (piece && *piece && strcmp(piece,"2048")) kc10_fail("kc10 requires STBL_PF_PIECE=2048 (KiB)");
     std::unique_ptr<Landing> pending(new Landing);
     auto &ix = *pending;
-    ix.want_fused = land && !strcmp(land,"1");
+    ix.want_fused = !land || !strcmp(land,"1");  // unset: fused
     if (s.dseg_at.size() > 6) kc10_fail("kc10: too many segments");
     const char *dir = getenv("STBL_P7C_INDEX_DIR");
     const int ns = int(s.dseg_at.size());
