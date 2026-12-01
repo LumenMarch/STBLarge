@@ -8,7 +8,11 @@
 void hy_res2_pf(stbl_model *m, const Linear &l, float *y, const float *x, int ldx, int ldy, int sn) {
     if (l.type != kHyWv12) return stbl_pf_strided(y, l.w, 1, nullptr, x, ldx, ldy, l.rows, l.k, sn, 1, 0, m->st);
     if (ldx != l.k || ldy != l.rows) throw std::runtime_error("STBL_F12_RES: a prefill product the wv12 kernel does not cover");
+    const uint16_t *esc = (const uint16_t *)((const uint8_t *)l.s + (size_t)l.rows * wv12::kRec);  // STBL_PF_XBATCH (stbl/hy4_xbatch.cu)
+    const int xr = stbl_pf_xbatch_wv12(y, l.w, l.s, esc, x, ldx, ldy, l.rows, l.k, sn, 1, m->st);
+    if (xr == 1) return;
     for (int g = 0; g < sn; g += kMaxPos) hy_gemv(m, l, y + (size_t)g * ldy, x + (size_t)g * ldx, std::min(kMaxPos, sn - g));
+    if (xr == 2) stbl_pf_xbatch_wv12_check(y, l.w, l.s, esc, x, ldx, ldy, l.rows, l.k, sn, 1, m->st);
 }
 
 // Copy of HyRecipe::pf_input (prefill.cu): hy_res2_engram_on for hy_engram_on.
