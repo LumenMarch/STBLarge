@@ -33,6 +33,11 @@ const char *glm_res_io_auto(const StDir *f);
 // its off line printed. A switch set that the copy refuses (STBL_F12, STBL_URING=0, STBL_DIRECT_SLOT, STBL_PF_PIECE not 2 MiB,
 // STBL_PF_DEFER > 0; STBL_NURSERY with the x64 copy's 7-bit cache on): not set either, its off line naming the switch. Set (0, 1 or a directory): nothing.
 void glm_res_io_ent_auto(const StDir *f);
+// At LoadStep::kConfig, after glm_res_io_ent_auto: the core's STBL_EVICT_PHASE (core/evict_scan.cu) and STBL_HEAD_ROWS (model.cu
+// head_rows_open) not set: set to 1 (on) before the load reads them. STBL_HEAD_ROWS stays off where the output head is not screened
+// (no draft head and STBL_HEAD_SCREEN not set), and with its off line where a switch set refuses it (STBL_HEAD_SCREEN=0,
+// STBL_DS_HEAD8=0 with the draft head). Set (0 included): nothing.
+void glm_res_io_switch_auto();
 // The tensor name + ".weight" of f the load takes (rows x k): 1 = in the manifest (x filled), 0 = on a skip line (the load takes it
 // BF16), -1 = neither or not the very tensor (BF16 of that shape, its shard and offset).
 int glm_res_io_find(GlmResIo *r, const StDir *f, const char *name, int rows, int k, GlmResMat *x, char *err, int n);

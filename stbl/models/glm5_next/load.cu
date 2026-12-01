@@ -10,6 +10,7 @@ void glm_config(stbl_model *m, const CkptMeta &g) {
     // .ent copy (its path + ".ent", with ent.manifest), set in the environment before gdec_decide and the stores read it (as Hy4-flash's
     // recipe sets STBL_DIRECT_SLOT); neither: its off line (res_io.cpp, glm_res_io_ent_auto). =0 off; =1 or a directory as before.
     glm_res_io_ent_auto(&m->f);
+    glm_res_io_switch_auto();  // STBL_EVICT_PHASE, STBL_HEAD_ROWS not set: on (res_io.cpp)
     m->rs = std::make_unique<GlmState>();
     m->c.rc = &glm_of(m)->c;
     Cfg &c = m->c;

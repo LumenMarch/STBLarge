@@ -170,6 +170,21 @@ void glm_res_io_ent_auto(const StDir *f) {
     else fprintf(stderr, "stbl: STBL_ENT: off (%s=%s is set and %s does not run with it; =1 or a directory with it stops with that error)\n", by, getenv(by), dir);
 }
 
+void glm_res_io_switch_auto() {
+    const char *ph = getenv("STBL_EVICT_PHASE");
+    if (!ph || !ph[0]) setenv("STBL_EVICT_PHASE", "1", 1);
+    const char *hr = getenv("STBL_HEAD_ROWS");
+    if (hr && hr[0]) return;
+    // A switch set that head_rows_open refuses gives way (each test as where it is refused): no screened output head (m->head_screen:
+    // STBL_HEAD_SCREEN, else a draft head, STBL_DSPARK set and not 0, with its FP8 / MXFP6 copy, STBL_DS_HEAD8 not 0), or a draft head
+    // that reads the BF16 head (STBL_DS_HEAD8=0).
+    const char *hs = getenv("STBL_HEAD_SCREEN"), *dsp = getenv("STBL_DSPARK"), *h8 = getenv("STBL_DS_HEAD8");
+    const bool draft = dsp && dsp[0] && strcmp(dsp, "0"), head8 = !h8 || !h8[0] || atoi(h8);
+    const char *by = hs && hs[0] && !atoi(hs) ? "STBL_HEAD_SCREEN" : draft && !head8 ? "STBL_DS_HEAD8" : nullptr;
+    if (by) fprintf(stderr, "stbl: STBL_HEAD_ROWS: off (%s=%s is set and the head's rows from the drive do not run with it; =1 with it stops with that error)\n", by, getenv(by));
+    else if (hs && hs[0] ? atoi(hs) != 0 : draft && head8) setenv("STBL_HEAD_ROWS", "1", 1);
+}
+
 int glm_res_io_find(GlmResIo *r, const StDir *f, const char *name, int rows, int k, GlmResMat *out, char *err, int n) {
     const std::string tn = std::string(name) + ".weight";
     const StTensor *t = f->tensor(tn);
