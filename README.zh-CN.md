@@ -58,6 +58,7 @@
 - **输出头先筛后算**：低精度副本（MXFP6，载入时由官方 BF16 头生成，主头与草稿头共用）粗算打分，用误差界证明候选范围，只对候选行精确计算（`STBL_HEAD_MX6=0` 改回 FP8 副本）。
 - **GPU 核**：小核融合、分段 CUDA Graph、程序化依赖启动，专家核与 GEMV 贴近内存带宽；mHC 下一子层系数（点积 + Sinkhorn）搭车进后面大 GEMV 的网格，移出关键路径（`STBL_HC_RIDE=0` 关；开 `STBL_KOLD`（旧版核）时自动关）。
 - **长输入与长上下文**：逐层预填充（长输入快 5～6 倍），预填和解码读 Engram 表都走 O_DIRECT、不占页缓存，引擎自身的页不会被挤进 swap（`STBL_ENG_DIRECT=0` 关，`=1` 只预填）；索引器批量打分、只给候选块打分。
+  - Hy4-flash 的配方默认让逐层预填里的矩阵乘走批量核（`STBL_PF_XBATCH`）：路由专家（F12）、打包的常驻矩阵（共享专家、routed_expert_down / up_proj、第 0 层稠密的 gate / up）与注意力的 linear_gate、q_a_proj、kv_a_proj_with_mqa、q_b_proj、o_proj，每个矩阵的权重读一遍算最多 64 个位置（原来每 8 个位置读一遍）；每个输出与解码核逐位相同（全词表 logits 也逐位相同）。开关：`STBL_PF_XBATCH` 1 = 批量核（配方默认），0 = 解码核每 8 个位置一发，2 = 核对（用解码核的输出，再拿批量核的输出逐位比）；`STBL_PF_XBATCH_MASK` 选范围，第 1 位专家、第 2 位打包的常驻矩阵、第 4 位注意力（配方默认 7）。显式设的值照用；配方设了默认值时载入打一行。少于 16 个位置的专家项、不超过 8 个位置的常驻与注意力乘留在解码核（这时解码核也只读一遍权重）。实测（开发期，`lbv2-66f39aa7`，17,411 个位置，预填秒数，各两遍）：专家 + 常驻矩阵 230.3 / 231.9 → 164.8 / 167.5 s，再加注意力 164.6 / 166.0 → 116.5 / 116.7 s，合起来约 231 → 117 s；`tau-airline-113`（前 3 轮）63.6 → 58.3 → 46.4 s、`bfcl-multiple_0` 18.3 → 17.8 → 16.2 s（各一遍）；解码 tok/s 不变。DeepSeek 与 GLM 各走自己的路径。跨步预填新核 `STBL_PF_STRIDED` 在构建里、Hy4-flash 上默认关（这里它只接路由器与第 0 层的 down_proj，约占 231 s 里的 1.4 s）。
 - **常驻服务**：会话状态在显存与主机内存间换入换出，续写与不切换逐位相同。
 
 ## 用法
@@ -107,7 +108,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自�
 - **打包哪些：** 上面的模式除每层的 linear_gate / q_b_proj / o_proj 外，还打包共享专家的 gate / up / down、routed_expert_down_proj / up_proj、Engram 的 key_projs 与 value_proj、第 0 层稠密的 gate_proj / up_proj，以及 DFly 草稿头的 q_b_proj / linear_gate / o_proj、MLP、mtp_fusion.eh_proj 与 hidden_correction（共 387 个）。不带 `{L}` 的模式就是那一个张量。
   - 清单写明哪些矩阵打包了：载入把这些按 wv12 形式读进来，其余照旧 BF16，所以少给一个模式，那一类就留 BF16。只用注意力三个模式做出的目录（126 个矩阵）载入与运行和以前完全一样。
   - 草稿头的矩阵由它自己的载入（`STBL_DSPARK`）取走并在那里核对；不开草稿头就不载。q_a_proj / kv_a_proj_with_mqa（主模型与草稿头）、kv_b_proj、路由、输出头与第 0 层的 down_proj 仍是 BF16。
-  - 乘积与 BF16 逐位相同（同一个 wv12 核）。两个 BF16 矩阵合并一发（STBL_GEMV_MERGE）的，打包后每个矩阵各一发；逐层预填里打包矩阵的乘积每 8 列一段算。
+  - 乘积与 BF16 逐位相同（同一个 wv12 核）。两个 BF16 矩阵合并一发（STBL_GEMV_MERGE）的，打包后每个矩阵各一发；逐层预填里打包矩阵的乘积每 8 列一段算，开批量核（`STBL_PF_XBATCH`，见上）时最多 64 列一发。
 
 #### GLM-5.3-Flash：专家熵编码（`STBL_ENT`）
 

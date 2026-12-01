@@ -1,4 +1,4 @@
-// STBL_PF_XBATCH (default off) for Hy4-flash's layer-wise prefill: the routed experts' F12 products (models/hy_v4_flash/prefill.cu
+// STBL_PF_XBATCH (off unless set; Hy4-flash's recipe sets 1) for Hy4-flash's layer-wise prefill: the routed experts' F12 products (models/hy_v4_flash/prefill.cu
 // hy_expert_batch) and the wv12 resident matrices' products of hy_res2_pf (models/hy_v4_flash/res2_copy_pf.cu: the shared expert,
 // routed_expert_down / up_proj, layer 0's dense gate / up), and the attention's resident products of HyResRecipe::pf_front
 // (models/hy_v4_flash/res_copy_pf.cu: linear_gate, q_b_proj, o_proj in their wv12 form, q_a_proj and kv_a_proj BF16) by one
@@ -22,8 +22,14 @@
 // STBL_PF_XBATCH: 0 / unset / any other value: the current path; 1: the batched kernel; 2: check (the current path computes and
 // its outputs are used; then the batched kernel computes the same products into a scratch buffer, compared bit for bit, the
 // first differences said on stderr). STBL_PF_XBATCH_MASK (default 3): bit 1 the experts, bit 2 hy_res2_pf's wv12 matrices, bit 4
-// the attention's resident products (HyResRecipe::pf_front; off unless the mask has it). Read once a process; on, one line on
-// stderr; at exit one line of counts (with bit 4 a second line of the attention's).
+// the attention's resident products (HyResRecipe::pf_front; off unless the mask has it). Read once a process, at the first call
+// (in the layer-wise prefill); on, one line on stderr; at exit one line of counts, the expert items' histogram, the products left
+// to the decode kernels by the shape bound, and with bit 4 a line of the attention's.
+// Hy4-flash's recipe default (stbl_pf_hy4_defaults, from hy_config at LoadStep::kConfig, before any prefill): STBL_PF_XBATCH 1 and
+// STBL_PF_XBATCH_MASK 7, each only when not set (or empty), with one line on stderr each; a value set is used as is.
+// Shape bound: a resident or attention product of at most kXbGroup (8) columns goes to the decode kernels (=1 and =2 alike: =2
+// compares what =1 gives the batched kernel). The decode path reads the weights once for those columns too, so the batched
+// kernel saves no read and only adds its full column tile's work (an expert item below kXbMin pairs stays there the same way).
 #include "ops/common.cuh"
 #include "models/hy_v4_flash/kernels.h"
 
@@ -251,6 +257,7 @@ __global__ void k_xb_cmp(const float *a, const float *b, size_t n, unsigned long
 struct XbStat {
     long long eb = 0, items = 0, items_b = 0, pairs = 0, rcalls = 0, rcalls_b = 0, declined = 0, outs = 0, differ = 0, unchecked = 0;
     long long af = 0, af_dec = 0, ap = 0, ap_b = 0;  // bit 4: attention fronts (sub-chunks of a layer), declined, products, by the batched kernel
+    long long r_nar = 0, a_nar = 0;  // resident / attention products of at most kXbGroup columns, left to the decode kernels (the shape bound)
 };
 XbStat g_xb;
 long long g_xb_hist[129];  // expert items by pairs: bin (cnt - 1) / 16 for cnt 1..2048, bin 128 above (the real distribution for the kernel-level step)
@@ -265,6 +272,8 @@ void xb_exit() {
     fprintf(stderr, "stbl: STBL_PF_XBATCH: expert items by pairs (bins of 16 from 1, the last above 2048):");
     for (int i = 0; i < 129; i++) fprintf(stderr, " %lld", g_xb_hist[i]);
     fprintf(stderr, "\n");
+    fprintf(stderr, "stbl: STBL_PF_XBATCH: products of at most %d columns left to the decode kernels: resident %lld, attention %lld\n", kXbGroup,
+            s.r_nar, s.a_nar);
     if (g_xb_mask & 4)
         fprintf(stderr, "stbl: STBL_PF_XBATCH: attention fronts %lld (declined %lld), products %lld (batched kernel %lld)\n", s.af, s.af_dec, s.ap, s.ap_b);
 }
@@ -512,6 +521,10 @@ int stbl_pf_xbatch_wv12(float *y, const void *dense, const void *rec, const uint
         g_xb.declined++;
         return 0;
     }
+    if (n <= kXbGroup) {  // the shape bound (file head): the decode path's one launch
+        g_xb.r_nar++;
+        return 0;
+    }
     g_xb.rcalls_b++;
     if (mode == 2) return 2;
     const uint8_t *w = (const uint8_t *)dense;
@@ -558,7 +571,9 @@ int stbl_pf_xbatch_dense(int dec, float *y, const void *w, const void *rec, cons
     {
         std::lock_guard<std::mutex> lk(g_xb_mu);
         g_xb.ap++;
+        g_xb.a_nar += n <= kXbGroup;
     }
+    if (n <= kXbGroup) return xb_dense_cur(dec, y, w, rec, esc, x, ldx, ldy, rows, k, n, round_out, st) ? 1 : 0;  // the shape bound (file head)
     if (mode == 1) {
         if (xb_gemm(dec, 0, 1, &wb, &q0, &n, (const uint8_t *)rec, esc, x, nullptr, ldx, y, ldy, rows, k, round_out, st)) {
             std::lock_guard<std::mutex> lk(g_xb_mu);
@@ -600,6 +615,19 @@ int stbl_hy4xb_cur(int dec, int nm, const void *const *w, const int *q0, const i
     StblXbHy4 a = {};
     a.ne = nm, a.slot = (const uint8_t *const *)w, a.q0 = q0, a.cnt = cnt, a.xi_h = xi_h, a.esc = esc, a.gst = st;
     return xb_cur(&a, 0, rows, k, x, ldx, xi_h != nullptr, y, ldy, round_out, [](int) { return true; }) ? 1 : 0;
+}
+
+// Hy4-flash's recipe default (hy_config, models/hy_v4_flash/load.cu, LoadStep::kConfig): STBL_PF_XBATCH "1" and STBL_PF_XBATCH_MASK
+// "7", each only when not set or empty, as the environment's value, with one line each; a value set is used as is (no line).
+// Setting the environment is enough: xb_mode reads it at its first call, in the layer-wise prefill, after the load.
+void stbl_pf_hy4_defaults(void) {
+    static const char *const kv[2][2] = {{"STBL_PF_XBATCH", "1"}, {"STBL_PF_XBATCH_MASK", "7"}};
+    for (const auto &p : kv) {
+        const char *e = getenv(p[0]);
+        if (e && e[0]) continue;
+        setenv(p[0], p[1], 1);
+        fprintf(stderr, "stbl: %s: %s (Hy4-flash's recipe default, not set; a value set is used as is)\n", p[0], p[1]);
+    }
 }
 
 }  // extern "C"

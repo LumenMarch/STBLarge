@@ -97,7 +97,7 @@ int stbl_hy_vup_gate_q4(float *out, const float *olat, const void *codes, const 
                         int vdim, int rank, cudaStream_t st);
 
 
-// STBL_PF_XBATCH (stbl/hy4_xbatch.cu, a compile unit of its own; default off): the layer-wise prefill's expert products and the
+// STBL_PF_XBATCH (stbl/hy4_xbatch.cu, a compile unit of its own; off unless set, Hy4-flash's recipe sets 1): the layer-wise prefill's expert products and the
 // wv12 resident products of hy_res2_pf by a batched kernel, each output bit for bit the decode kernels'. An expert batch as
 // hy_expert_batch (models/hy_v4_flash/prefill.cu) holds it: host arrays slot / q0 / cnt / xi_h, matrices at slot + at0 / at1,
 // the products on gst, SwiGLU and the scatter on st.
@@ -132,7 +132,7 @@ int stbl_hy4xb_gemm(int dec, int tile, int nm, const void *const *w, const int *
                     const float *x, const int *xi, int ldx, float *y, int ldy, int rows, int k, int round_out, cudaStream_t st);
 int stbl_hy4xb_cur(int dec, int nm, const void *const *w, const int *q0, const int *cnt, const int *xi_h, const void *rec, const uint16_t *esc,
                    const float *x, int ldx, float *y, int ldy, int rows, int k, int round_out, cudaStream_t st);
-// STBL_PF_XBATCH_MASK bit 4 (default off): the attention's resident products of HyResRecipe::pf_front (models/hy_v4_flash/
+// STBL_PF_XBATCH_MASK bit 4 (default mask 3; Hy4-flash's recipe sets 7): the attention's resident products of HyResRecipe::pf_front (models/hy_v4_flash/
 // res_copy_pf.cu) for a run of groups at once. stbl_pf_xbatch_attn: the mode (0: not batched), a front counted;
 // stbl_pf_xbatch_attn_declined: a front the recipe did not take. stbl_pf_xbatch_dense: y[c] = W x[c] (c < n; x + c * ldx,
 // y + c * ldy), dec 1 wv12 (w the dense part, rec, esc), 2 BF16 rows; each output the decode path's product of its group of 8
@@ -141,6 +141,9 @@ int stbl_pf_xbatch_attn(void);
 void stbl_pf_xbatch_attn_declined(void);
 int stbl_pf_xbatch_dense(int dec, float *y, const void *w, const void *rec, const uint16_t *esc, const float *x, int ldx, int ldy, int rows, int k,
                          int n, int round_out, cudaStream_t st);
+// Hy4-flash's recipe default (hy_config, LoadStep::kConfig): STBL_PF_XBATCH=1 and STBL_PF_XBATCH_MASK=7, each when not set or empty
+// (one line on stderr each); a value set is used as is.
+void stbl_pf_hy4_defaults(void);
 
 #ifdef __cplusplus
 }

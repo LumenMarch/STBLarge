@@ -63,6 +63,7 @@ void hy_config(stbl_model *m, const CkptMeta &g) {
     // the environment).
     setenv("STBL_DIRECT_SLOT", "1", 0);
     fprintf(stderr, "stbl: hy_v4_flash: STBL_DIRECT_SLOT %s (the recipe's default 1 unless set)\n", getenv("STBL_DIRECT_SLOT"));
+    stbl_pf_hy4_defaults();  // STBL_PF_XBATCH=1, STBL_PF_XBATCH_MASK=7 unless set (stbl/hy4_xbatch.cu); read in the layer-wise prefill
     // STBL_F12 not set: the directory beside the checkpoint (its path + ".f12") when it has f12.manifest, set the same way (before
     // gdec_decide and f12_open read it); else its off line (res_io.cpp, hy_res_io_f12_auto). =0 off; =1 or a directory as before.
     hy_res_io_f12_auto(&m->f);
