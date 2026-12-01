@@ -449,6 +449,9 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
 int stbl_pf_mat_bytes(void) { return (int)sizeof(PfMat); }
 void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,
                      int n, int round_out, int group_rows, cudaStream_t st) {
+    // STBL_PF_STRIDED (prefill_strided.cu): =2 its k_pf_strided_cp instead, the same outputs, for the shapes it takes; =3 both, compared
+    const int sx = stbl_pf_strided_x(y, w, wtype, scale, x, ldx, ldy, rows, k, n, round_out, group_rows, st);
+    if (sx == 2) return;
     static const int snc = [] {  // STBL_PF_SNC: columns per warp of the lane-strided GEMM (8 or 16; default 8 for FP8, 16 else)
         const char *e = getenv("STBL_PF_SNC");
         return e && e[0] ? atoi(e) : 0;
@@ -472,6 +475,7 @@ void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, cons
         else PFS(uint8_t, 16);
     }
 #undef PFS
+    if (sx == 3) stbl_pf_strided_x_check(y, w, wtype, scale, x, ldx, ldy, rows, k, n, round_out, group_rows, st);
 }
 
 }  // extern "C"

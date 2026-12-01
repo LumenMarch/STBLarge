@@ -22,6 +22,8 @@ SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h
 # every models/<model_type>/model.cuh into build/models.gen.cuh (core/parts.h): rewritten only when the model directories
 # change, so a model is added by its directory alone
 MODELS_GEN := $(shell sh gen_models.sh && echo build/models.gen.cuh)
+# STBL_PF_STRIDED's kernels and state (prefill_strided.cu): a compile unit of its own, linked after everything else
+GDEC_LAST += prefill_strided.cu
 
 # a bare `make` builds the engine library, whatever rule comes first
 .DEFAULT_GOAL := libstbl.so

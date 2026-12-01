@@ -180,6 +180,15 @@ int stbl_pf_mat_bytes(void);
 // stbl_gemv_f32 / stbl_gemv_bf16 / stbl_gemv_fp8w_n compute it; column c reads x + c * ldx, writes y + c * ldy.
 void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,
                      int n, int round_out, int group_rows, cudaStream_t st);
+// STBL_PF_STRIDED (prefill_strided.cu; default 0, 1: off): =2 stbl_pf_strided runs k_pf_strided_cp (shared-memory stages, the
+// same outputs) for the shapes it takes: stbl_pf_strided_x launches it and returns 2 (0: the existing kernel runs). =3 (check):
+// it returns 3, the existing kernel runs, then stbl_pf_strided_x_check runs the new one into scratch and compares every
+// output (the counts in a line on stderr at exit). stbl_pf_strided_mode sets the mode (benchmarks).
+int stbl_pf_strided_x(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k, int n,
+                      int round_out, int group_rows, cudaStream_t st);
+void stbl_pf_strided_x_check(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,
+                             int n, int round_out, int group_rows, cudaStream_t st);
+void stbl_pf_strided_mode(int mode);
 // stbl_hc_mixes_n for any n_pos (part: n_pos * 65 floats of scratch).
 void stbl_pf_hc_mixes(float *pre, float *post, float *comb, const float *x, const float *fn, const float *scale,
                       const float *base, int hc, int dim, int iters, float norm_eps, float hc_eps, int n_pos, float *part,
