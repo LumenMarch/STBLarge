@@ -96,6 +96,43 @@ int stbl_hy_q_absorb_q4(float *qa, const float *q, const void *codes, const void
 int stbl_hy_vup_gate_q4(float *out, const float *olat, const void *codes, const void *s4, const float *gate, int n, int heads, int nope,
                         int vdim, int rank, cudaStream_t st);
 
+
+// STBL_PF_XBATCH (stbl/hy4_xbatch.cu, a compile unit of its own; default off): the layer-wise prefill's expert products and the
+// wv12 resident products of hy_res2_pf by a batched kernel, each output bit for bit the decode kernels'. An expert batch as
+// hy_expert_batch (models/hy_v4_flash/prefill.cu) holds it: host arrays slot / q0 / cnt / xi_h, matrices at slot + at0 / at1,
+// the products on gst, SwiGLU and the scatter on st.
+typedef struct StblXbHy4 {
+    int ne, q;
+    const uint8_t *const *slot;
+    const int *q0, *cnt, *xi_h;
+    uint64_t at0, at1;
+    const uint16_t *esc;
+    const float *xq;
+    const int *xi;
+    float *gu, *mid, *dout;
+    uint16_t *eo;
+    const int *yi;
+    int xw, inter;
+    float limit;
+    cudaStream_t gst, st;
+} StblXbHy4;
+// 0: not taken (the current path computes); 1: computed (gate_up, SwiGLU, down, the scatter); 2: check mode (the current path
+// computes, then stbl_pf_xbatch_hy4x_check).
+int stbl_pf_xbatch_hy4x(const StblXbHy4 *a);
+void stbl_pf_xbatch_hy4x_check(const StblXbHy4 *a);
+// y[c][rows] = W x[c] (c < n; column c reads x + c * ldx, writes y + c * ldy) for a wv12 matrix: 0 not taken, 1 computed, 2 check
+// mode (the current path computes, then stbl_pf_xbatch_wv12_check with the same arguments).
+int stbl_pf_xbatch_wv12(float *y, const void *dense, const void *rec, const uint16_t *esc, const float *x, int ldx, int ldy, int rows, int k,
+                        int n, int round_out, cudaStream_t st);
+void stbl_pf_xbatch_wv12_check(float *y, const void *dense, const void *rec, const uint16_t *esc, const float *x, int ldx, int ldy, int rows,
+                               int k, int n, int round_out, cudaStream_t st);
+// Measurements (not called by the engine): the batched kernel with tile 0 auto / 1 32 x 32 / 2 16 x 64, and the decode path's
+// products of the same columns (dec 0 F12 expert blocks, 8 columns a matrix entry; dec 1 wv12, 8 columns a launch).
+int stbl_hy4xb_gemm(int dec, int tile, int nm, const void *const *w, const int *q0, const int *cnt, const void *rec, const uint16_t *esc,
+                    const float *x, const int *xi, int ldx, float *y, int ldy, int rows, int k, int round_out, cudaStream_t st);
+int stbl_hy4xb_cur(int dec, int nm, const void *const *w, const int *q0, const int *cnt, const int *xi_h, const void *rec, const uint16_t *esc,
+                   const float *x, int ldx, float *y, int ldy, int rows, int k, int round_out, cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif

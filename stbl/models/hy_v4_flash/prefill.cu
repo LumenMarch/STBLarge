@@ -181,6 +181,10 @@ void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
     const Cfg &c = m->c;
     HyPf &f = hy_of(m)->pf;
     const int XW = c.xw, I = c.inter, GI = 2 * I;
+    const StblXbHy4 xa = {b.ne, b.q, b.slot, b.q0, b.cnt, p.xi_h, xs.mat_at[0], xs.mat_at[1], m->f12 ? m->f12->esc : nullptr, p.xq, p.xi, f.gu,
+                          p.mid, f.dout, p.eo, p.yi, XW, I, limit, m->st, st};
+    const int xr = stbl_pf_xbatch_hy4x(&xa);  // STBL_PF_XBATCH (stbl/hy4_xbatch.cu): 0 the current path, 1 done, 2 check
+    if (xr == 1) return;
     const auto gemv = m->f12 ? hy_expert_gemv_f12 : hy_expert_gemv;
     auto cols = [&](uint64_t at, int rows, int k, auto xof, auto yof) {  // per expert its pairs, 8 columns a matrix entry
         std::vector<const void *> w;
@@ -207,6 +211,7 @@ void hy_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
     stbl_swiglu2_bf16(p.mid, f.gu, b.q, I, limit, st);
     cols(xs.mat_at[1], XW, I, [&](int q) { return (const float *)p.mid + (size_t)q * I; }, [&](int q) { return f.dout + (size_t)q * XW; });
     stbl_hy_scatter_bf16(p.eo, f.dout, p.yi, b.q, XW, st);
+    if (xr == 2) stbl_pf_xbatch_hy4x_check(&xa);
 }
 
 // DFly after a layer-wise prefill: the pass's last position's final hidden state (its stream is still in HyPf::S) and the row of
