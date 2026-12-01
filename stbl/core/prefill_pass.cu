@@ -1,6 +1,32 @@
 // split_engine.py: stbl/prefill.cuh lines 453-1157, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/prefill.cuh (included by stbl/model.cu) includes it in the original order, inside the anonymous namespace.
 
+// STBL_HEAD_SCREEN=1 and no logits asked for: the pass's last position through forward's screened head (the screen's copy,
+// stbl_head_screen, the candidates' exact values; a count outside 1 .. the cap: the full head), its counts and top1 as forward's.
+// x: the head's input [dim]. Returns the greedy token.
+__attribute__((noinline)) int pf_screened(stbl_model *m, const float *x) {
+    const Cfg &c = m->c;
+    if (m->head6) stbl_gemv_mx6_n(m->logits, m->head6, x, (size_t)c.dim, c.vocab, c.dim, 1, m->st);
+    else stbl_gemv_fp8w_n(m->logits, m->head8, m->head8_s, x, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
+    stbl_head_screen(m->hs_dev, m->logits, m->hs_c, m->head, x, c.vocab, c.dim, 1, kScreenCap, m->hs_scr, m->st);
+    int hs[4];
+    CK(cudaMemcpyAsync(hs, m->hs_dev, sizeof hs, cudaMemcpyDeviceToHost, m->st));
+    CK(cudaStreamSynchronize(m->st));
+    m->hs_counts.push_back(hs[1]);
+    m->hs_fwd++;
+    m->top1_n = 1;
+    if (hs[1] >= 1 && hs[1] <= kScreenCap) {
+        memcpy(&m->top1[0], &hs[2], 4);
+        return hs[0];
+    }
+    m->hs_fallback++;
+    stbl_gemv_bf16_n(m->logits, m->head, x, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
+    const std::vector<float> lg = to_host(m, m->logits, c.vocab);
+    const int t = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+    m->top1[0] = lg[t];
+    return t;
+}
+
 // One pass: positions m->pos .. m->pos + n - 1. Returns the greedy token after the last; logits (if given) its logits.
 int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_out) {
     const Cfg &c = m->c;
@@ -505,16 +531,20 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());
     // the logits of the last position
     m->recipe->pf_final(m, p, n - 1);  // the output head's input into p.xn
-    stbl_gemv_bf16_n(m->logits, m->head, p.xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
-    std::vector<float> lg = to_host(m, m->logits, c.vocab);
-    if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
+    const int scr = m->head_screen == 1 && !logits_out ? pf_screened(m, p.xn) : -1;  // STBL_HEAD_SCREEN, no logits asked for
+    std::vector<float> lg;
+    if (scr < 0) {
+        stbl_gemv_bf16_n(m->logits, m->head, p.xn, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
+        lg = to_host(m, m->logits, c.vocab);
+        if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
+    }
     // positions done; the drafter's state of them (DSpark: the draft windows of the last positions)
     m->undo.clear(), m->undo_used = 0, m->batch_n = 0;
     m->rec_pend = 0;  // kRecurrent: the pass folded the last forward's positions and committed its own
     if (m->drafter) m->drafter->pf_end(m, p, n);
     m->pos = P0 + n;
     m->batch_pos0 = m->pos;
-    return (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+    return scr >= 0 ? scr : (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
 }
 
 int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
