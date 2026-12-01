@@ -173,6 +173,11 @@ void glm_res_io_ent_auto(const StDir *f) {
 void glm_res_io_switch_auto() {
     const char *ph = getenv("STBL_EVICT_PHASE");
     if (!ph || !ph[0]) setenv("STBL_EVICT_PHASE", "1", 1);
+    const char *gb = getenv("STBL_GDEC_BIAS");  // core/gdec_store.cu gdec_open: <= 0, a demand piece goes to the GPU whenever it can take it
+    if (!gb || !gb[0]) {
+        setenv("STBL_GDEC_BIAS", "0", 1);
+        fprintf(stderr, "stbl: STBL_GDEC_BIAS: 0 (GLM-5.3-Flash's recipe default, not set; a value set is used as is)\n");
+    }
     const char *hr = getenv("STBL_HEAD_ROWS");
     if (hr && hr[0]) return;
     // A switch set that head_rows_open refuses gives way (each test as where it is refused): no screened output head (m->head_screen:

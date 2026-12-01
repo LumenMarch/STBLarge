@@ -36,7 +36,8 @@ void glm_res_io_ent_auto(const StDir *f);
 // At LoadStep::kConfig, after glm_res_io_ent_auto: the core's STBL_EVICT_PHASE (core/evict_scan.cu) and STBL_HEAD_ROWS (model.cu
 // head_rows_open) not set: set to 1 (on) before the load reads them. STBL_HEAD_ROWS stays off where the output head is not screened
 // (no draft head and STBL_HEAD_SCREEN not set), and with its off line where a switch set refuses it (STBL_HEAD_SCREEN=0,
-// STBL_DS_HEAD8=0 with the draft head). Set (0 included): nothing.
+// STBL_DS_HEAD8=0 with the draft head). Set (0 included): nothing. STBL_GDEC_BIAS (core/gdec_store.cu) not set: set to 0 with
+// its line (the recipe's default); set: nothing.
 void glm_res_io_switch_auto();
 // The tensor name + ".weight" of f the load takes (rows x k): 1 = in the manifest (x filled), 0 = on a skip line (the load takes it
 // BF16), -1 = neither or not the very tensor (BF16 of that shape, its shard and offset).
