@@ -1,25 +1,29 @@
 // STBL_PF_XBATCH (default off) for Hy4-flash's layer-wise prefill: the routed experts' F12 products (models/hy_v4_flash/prefill.cu
 // hy_expert_batch) and the wv12 resident matrices' products of hy_res2_pf (models/hy_v4_flash/res2_copy_pf.cu: the shared expert,
-// routed_expert_down / up_proj, layer 0's dense gate / up) by one batched kernel, k_hy4_xb, that reads a matrix's weights once for
-// up to 32 or 64 columns (positions) where the decode kernels read them once for 8. A compile unit of its own, linked last.
+// routed_expert_down / up_proj, layer 0's dense gate / up), and the attention's resident products of HyResRecipe::pf_front
+// (models/hy_v4_flash/res_copy_pf.cu: linear_gate, q_b_proj, o_proj in their wv12 form, q_a_proj and kv_a_proj BF16) by one
+// batched kernel, k_hy4_xb, that reads a matrix's weights once for up to 32 or 64 columns (positions) where the decode kernels
+// read them once for 8. A compile unit of its own, linked last.
 //
 // Every output is bit for bit the decode kernels' (kc5_f12 / k_gemv_f12_cols for the experts, k_gemv_wv_f12 = gemv_wv =
-// stbl_gemv_bf16_n for the resident matrices; the same arithmetic, ops/expert_f12.cu and ops/gemv_n.cu say so): output (row r,
+// stbl_gemv_bf16_n = k_gemv_wv_m (STBL_GEMV_MERGE's q_a + kv_a) for the resident matrices; the same arithmetic, ops/expert_f12.cu and ops/gemv_n.cu say so): output (row r,
 // column c) of a k-long dot product is
 //   1. 32 chains: chain L (0..31) starts at +0 and takes fmaf(x[32b + L], w[r][32b + L], acc) for b = 0, 1, .., k / 32 - 1 in order;
 //   2. the warp's xor butterfly over the chains (16, 8, 4, then 2, 1), lane 0's value: here as there the 8 threads of a group hold
 //      chains 4j .. 4j + 3, add v + shfl_xor(v, 4 / 2 / 1) and then (v0 + v2) + (v1 + v3);
 //   3. bf16r when round_out.
 // k_hy4_xb computes exactly this: the same decoded BF16 weight (the same bit operations and the same escape cursor order as the
-// decode kernel: F12 (segment, block, value), wv12 (stage, half, value) per lane of the row), the same x value, fmaf in block
+// decode kernel: F12 (segment, block, value), wv12 (stage, half, value) per lane of the row; BF16 the value as it is, widened by
+// the same shift as gemv_wv), the same x value, fmaf in block
 // order from +0, the same shuffles and additions, the same rounding. Nothing depends on the launch: no per-launch scale, maximum
 // or norm; the tile table and the column counts only say which thread computes which output. Shapes it does not take (k % 512,
 // rows % the tile's rows, ldx % 4, 16-byte alignment) are left to the current path (the entry points return 0, nothing queued).
 //
 // STBL_PF_XBATCH: 0 / unset / any other value: the current path; 1: the batched kernel; 2: check (the current path computes and
 // its outputs are used; then the batched kernel computes the same products into a scratch buffer, compared bit for bit, the
-// first differences said on stderr). STBL_PF_XBATCH_MASK (default 3): bit 1 the experts, bit 2 hy_res2_pf's wv12 matrices.
-// Read once a process; on, one line on stderr; at exit one line of counts.
+// first differences said on stderr). STBL_PF_XBATCH_MASK (default 3): bit 1 the experts, bit 2 hy_res2_pf's wv12 matrices, bit 4
+// the attention's resident products (HyResRecipe::pf_front; off unless the mask has it). Read once a process; on, one line on
+// stderr; at exit one line of counts (with bit 4 a second line of the attention's).
 #include "ops/common.cuh"
 #include "models/hy_v4_flash/kernels.h"
 
@@ -29,6 +33,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace {
@@ -36,6 +41,7 @@ namespace {
 constexpr int kXbK = 128;                     // values of k per stage (4 blocks of 32)
 constexpr int kXbMats = 64, kXbTiles = 480;   // a launch's matrices and column tiles (the table: 3,392 bytes of parameters)
 constexpr int kXbMin = 16;                    // an expert item of fewer pairs stays with the decode kernel (8 columns a launch)
+constexpr int kXbGroup = 8;                   // kMaxPos (core/engine_types.h): the decode path's columns a product
 
 struct XbTab {
     const uint8_t *w[kXbMats];
@@ -56,12 +62,13 @@ __device__ __forceinline__ void xb_cp_wait() { asm volatile("cp.async.wait_group
 // stage of 128 values the rows' weights decoded into shared memory as BF16 ([row][block][32]) and the columns' inputs copied as
 // they are ([column][128]), two buffers: the next stage's global reads go out before this stage's products.
 // DEC 0: F12 blocks (core/f12_format.h; tab.w[] each block, its row records after the rows; esc the escape list);
-// DEC 1: wv12 (core/wv12_format.h; tab.w[0] the dense part, wrec the records, esc the matrix's escapes).
+// DEC 1: wv12 (core/wv12_format.h; tab.w[0] the dense part, wrec the records, esc the matrix's escapes);
+// DEC 2: BF16 rows (tab.w[0] [rows][k]; copied into shared memory as they are, with the inputs).
 template <int DEC, int TR, int TC>
 __global__ void __launch_bounds__(256, 1) k_hy4_xb(const __grid_constant__ XbTab tab, const uint8_t *wrec, const uint16_t *esc,
                                                    const float *x, const int *xi, int ldx, float *y, int ldy, int rows, int k, int ro) {
     constexpr int RB = 8 * TR, CB = 4 * TC, NX = CB / 8, WSB = RB * kXbK * 2, XSB = CB * kXbK * 4;
-    constexpr int NOWN = DEC == 0 ? RB * 8 : RB * 16, RPT = DEC == 0 ? 1 : (RB + 15) / 16;  // decode owners, rows a thread
+    constexpr int NOWN = DEC == 0 ? RB * 8 : DEC == 1 ? RB * 16 : 0, RPT = DEC == 0 ? 1 : (RB + 15) / 16;  // decode owners, rows a thread
     extern __shared__ __align__(16) uint8_t xb_sm[];
     const int tid = threadIdx.x, j = tid & 7, gi = tid >> 3, rg = gi >> 2, cg = gi & 3;
     const int tile = blockIdx.y, r0 = blockIdx.x * RB;
@@ -159,6 +166,13 @@ __global__ void __launch_bounds__(256, 1) k_hy4_xb(const __grid_constant__ XbTab
         }
     };
     auto stage_x = [&](int st, uint8_t *xsm) {
+        if constexpr (DEC == 2) {  // BF16: the stage's RB rows x 128 values (256 bytes a row) into the buffer's weight part
+#pragma unroll
+            for (int i = 0; i < (RB * 16 + 255) / 256; i++) {
+                const int u = tid + 256 * i;
+                if (u < RB * 16) xb_cp16(xsm - WSB + (size_t)(u / 16) * kXbK * 2 + (u % 16) * 16, W + ((size_t)(r0 + u / 16) * k + (size_t)st * kXbK) * 2 + (u % 16) * 16);
+            }
+        }
 #pragma unroll
         for (int i = 0; i < NX; i++)
             if (xs[i]) xb_cp16(xsm + (size_t)(tid + 256 * i) * 16, xs[i] + (size_t)st * kXbK);
@@ -236,6 +250,7 @@ __global__ void k_xb_cmp(const float *a, const float *b, size_t n, unsigned long
 // ---- host side ---------------------------------------------------------------------------------------------------------------
 struct XbStat {
     long long eb = 0, items = 0, items_b = 0, pairs = 0, rcalls = 0, rcalls_b = 0, declined = 0, outs = 0, differ = 0, unchecked = 0;
+    long long af = 0, af_dec = 0, ap = 0, ap_b = 0;  // bit 4: attention fronts (sub-chunks of a layer), declined, products, by the batched kernel
 };
 XbStat g_xb;
 long long g_xb_hist[129];  // expert items by pairs: bin (cnt - 1) / 16 for cnt 1..2048, bin 128 above (the real distribution for the kernel-level step)
@@ -250,6 +265,8 @@ void xb_exit() {
     fprintf(stderr, "stbl: STBL_PF_XBATCH: expert items by pairs (bins of 16 from 1, the last above 2048):");
     for (int i = 0; i < 129; i++) fprintf(stderr, " %lld", g_xb_hist[i]);
     fprintf(stderr, "\n");
+    if (g_xb_mask & 4)
+        fprintf(stderr, "stbl: STBL_PF_XBATCH: attention fronts %lld (declined %lld), products %lld (batched kernel %lld)\n", s.af, s.af_dec, s.ap, s.ap_b);
 }
 
 int xb_mode() {
@@ -257,9 +274,10 @@ int xb_mode() {
         const char *e = getenv("STBL_PF_XBATCH"), *k = getenv("STBL_PF_XBATCH_MASK");
         const int c = e && e[0] ? atoi(e) : 0;
         if (c != 1 && c != 2) return 0;
-        g_xb_mode = c, g_xb_mask = k && k[0] ? atoi(k) & 3 : 3;
-        fprintf(stderr, "stbl: STBL_PF_XBATCH: on, %d (%s; mask %d: %s%s)\n", c, c == 1 ? "the batched kernel" : "check against the current path",
-                g_xb_mask, g_xb_mask & 1 ? "experts " : "", g_xb_mask & 2 ? "resident wv12" : "");
+        g_xb_mode = c, g_xb_mask = k && k[0] ? atoi(k) & 7 : 3;
+        std::string parts = std::string(g_xb_mask & 1 ? " experts" : "") + (g_xb_mask & 2 ? " resident wv12" : "") + (g_xb_mask & 4 ? " attention" : "");
+        fprintf(stderr, "stbl: STBL_PF_XBATCH: on, %d (%s; mask %d:%s)\n", c, c == 1 ? "the batched kernel" : "check against the current path", g_xb_mask,
+                parts.c_str());
         atexit(xb_exit);
         return c;
     }();
@@ -274,23 +292,25 @@ bool xb_wide() {  // the 16 x 64 tile: its 72 KiB of shared memory within the de
         int dev = 0, optin = 0;
         g_xb_wide = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
                     optin >= xb_smem<0, 2, 16>() && cudaFuncSetAttribute(k_hy4_xb<0, 2, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, xb_smem<0, 2, 16>()) == cudaSuccess &&
-                    cudaFuncSetAttribute(k_hy4_xb<1, 2, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, xb_smem<1, 2, 16>()) == cudaSuccess;
+                    cudaFuncSetAttribute(k_hy4_xb<1, 2, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, xb_smem<1, 2, 16>()) == cudaSuccess &&
+                    cudaFuncSetAttribute(k_hy4_xb<2, 2, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, xb_smem<2, 2, 16>()) == cudaSuccess;
         cudaGetLastError();
     }
     return g_xb_wide > 0;
 }
 
 // The batched products of nm matrices (w[e], columns q0[e] .. q0[e] + cnt[e] - 1; column q reads x + (xi ? xi[q] : q) * ldx, writes
-// y + q * ldy): tile 1 = 32 x 32, 2 = 16 x 64, 0 = 16 x 64 when the device takes it, else 32 x 32. Checks everything before the
-// first launch: 0 (nothing queued) for what it does not take.
+// y + q * ldy; dec 0 F12 expert blocks, 1 wv12 (one matrix), 2 BF16 rows (one matrix)): tile 1 = 32 x 32, 2 = 16 x 64, 0 = 16 x 64
+// when the device takes it, else 32 x 32. Checks everything before the first launch: 0 (nothing queued) for what it does not take.
 int xb_gemm(int dec, int tile, int nm, const uint8_t *const *w, const int *q0, const int *cnt, const uint8_t *wrec, const uint16_t *esc,
             const float *x, const int *xi, int ldx, float *y, int ldy, int rows, int k, int ro, cudaStream_t st) {
     if (tile == 0) tile = xb_wide() ? 2 : 1;
     if (tile == 2 && !xb_wide()) return 0;
     const int RB = tile == 1 ? 32 : 16, CB = tile == 1 ? 32 : 64;
-    if (tile < 1 || tile > 2 || nm < 1 || nm > kXbMats || rows < RB || rows % RB || k < 512 || k % 512 || ldx % 4 || ((uintptr_t)x & 15) || !esc)
+    if (tile < 1 || tile > 2 || nm < 1 || nm > kXbMats || rows < RB || rows % RB || k < 512 || k % 512 || ldx % 4 || ((uintptr_t)x & 15) ||
+        dec < 0 || dec > 2 || (dec != 2 && !esc))
         return 0;
-    if (dec == 1 && (nm != 1 || !wrec)) return 0;
+    if ((dec == 1 && (nm != 1 || !wrec)) || (dec == 2 && nm != 1)) return 0;
     for (int e = 0; e < nm; e++)
         if (!w[e] || ((uintptr_t)w[e] & 15) || cnt[e] < 0) return 0;
     XbTab t;
@@ -304,9 +324,12 @@ int xb_gemm(int dec, int tile, int nm, const uint8_t *const *w, const int *q0, c
         if (dec == 0) {
             if (tile == 1) XBL(0, 4, 8);
             else XBL(0, 2, 16);
-        } else {
+        } else if (dec == 1) {
             if (tile == 1) XBL(1, 4, 8);
             else XBL(1, 2, 16);
+        } else {
+            if (tile == 1) XBL(2, 4, 8);
+            else XBL(2, 2, 16);
         }
 #undef XBL
         nt = 0;
@@ -409,6 +432,22 @@ float *xb_scratch(size_t n) {  // check mode's scratch buffer (its own allocatio
     return g_xb_tmp;
 }
 
+// The decode path's products of n columns, kXbGroup a launch: dec 1 hy_gemv's stbl_gemv_wv_f12, dec 2 gemv_n's stbl_gemv_bf16_n (their
+// outputs' row stride is rows: false for another ldy).
+bool xb_dense_cur(int dec, float *y, const void *w, const void *rec, const uint16_t *esc, const float *x, int ldx, int ldy, int rows, int k, int n,
+                  int round_out, cudaStream_t st) {
+    if (ldy != rows) return false;
+    for (int g = 0; g < n; g += kXbGroup) {
+        const int cn = std::min(kXbGroup, n - g);
+        if (dec == 1) {
+            if (!stbl_gemv_wv_f12(y + (size_t)g * ldy, w, rec, esc, x + (size_t)g * ldx, (size_t)ldx, rows, k, round_out, cn, st)) return false;
+        } else {
+            stbl_gemv_bf16_n(y + (size_t)g * ldy, w, x + (size_t)g * ldx, (size_t)ldx, rows, k, round_out, 0, cn, st);
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -493,22 +532,69 @@ void stbl_pf_xbatch_wv12_check(float *y, const void *dense, const void *rec, con
     xb_compare("resident", t, y, (size_t)n * ldy, ldy, st);
 }
 
+// Bit 4: the mode when HyResRecipe::pf_front batches the attention's resident products (0: it does not), counted a front.
+int stbl_pf_xbatch_attn(void) {
+    const int mode = xb_mode();
+    if (!mode || !(g_xb_mask & 4)) return 0;
+    std::lock_guard<std::mutex> lk(g_xb_mu);
+    g_xb.af++;
+    return mode;
+}
+void stbl_pf_xbatch_attn_declined(void) {
+    std::lock_guard<std::mutex> lk(g_xb_mu);
+    g_xb.af_dec++;
+}
+
+// Bit 4: y[c] = W x[c] (c < n; column c reads x + c * ldx, writes y + c * ldy) for one of the attention's resident matrices, dec 1
+// wv12 (w the dense part, rec, esc) or 2 BF16 rows (w): =1 the batched kernel (a shape it does not take: the decode path's
+// products), =2 the decode path's products, then the batched kernel into a scratch buffer, compared. 1 done; 0 the decode path's
+// product refused the shape (the caller throws, as hy_gemv does).
+int stbl_pf_xbatch_dense(int dec, float *y, const void *w, const void *rec, const uint16_t *esc, const float *x, int ldx, int ldy, int rows, int k,
+                         int n, int round_out, cudaStream_t st) {
+    const int mode = xb_mode();
+    const uint8_t *wb = (const uint8_t *)w;
+    const int q0 = 0;
+    if (ldy != rows) return 0;  // the engine's products: y [n][rows]
+    {
+        std::lock_guard<std::mutex> lk(g_xb_mu);
+        g_xb.ap++;
+    }
+    if (mode == 1) {
+        if (xb_gemm(dec, 0, 1, &wb, &q0, &n, (const uint8_t *)rec, esc, x, nullptr, ldx, y, ldy, rows, k, round_out, st)) {
+            std::lock_guard<std::mutex> lk(g_xb_mu);
+            g_xb.ap_b++;
+            return 1;
+        }
+        return xb_dense_cur(dec, y, w, rec, esc, x, ldx, ldy, rows, k, n, round_out, st) ? 1 : 0;
+    }
+    if (!xb_dense_cur(dec, y, w, rec, esc, x, ldx, ldy, rows, k, n, round_out, st)) return 0;
+    float *t = xb_scratch((size_t)n * ldy);
+    if (!t || !xb_gemm(dec, 0, 1, &wb, &q0, &n, (const uint8_t *)rec, esc, x, nullptr, ldx, t, ldy, rows, k, round_out, st)) {
+        std::lock_guard<std::mutex> lk(g_xb_mu);
+        g_xb.unchecked += (long long)n * rows;
+        return 1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_xb_mu);
+        g_xb.ap_b++;
+    }
+    xb_compare(dec == 1 ? "attention wv12" : "attention bf16", t, y, (size_t)n * ldy, ldy, st);
+    return 1;
+}
+
 // Measurement entries (the kernel-level step; not called by the engine): the batched kernel with a chosen tile (0 auto, 1 32 x 32,
 // 2 16 x 64) on nm matrices, and the decode path's products of the same columns (F12: stbl_gemv_f12_cols 8 columns a matrix entry
-// as hy_expert_batch; wv12: stbl_gemv_wv_f12 8 columns a launch as hy_res2_pf). Return 0 when not covered.
+// as hy_expert_batch; wv12: stbl_gemv_wv_f12 8 columns a launch as hy_res2_pf / hy_gemv; BF16: stbl_gemv_bf16_n 8 columns a launch
+// as gemv_n). Return 0 when not covered.
 int stbl_hy4xb_gemm(int dec, int tile, int nm, const void *const *w, const int *q0, const int *cnt, const void *rec, const uint16_t *esc,
                     const float *x, const int *xi, int ldx, float *y, int ldy, int rows, int k, int round_out, cudaStream_t st) {
     return xb_gemm(dec, tile, nm, (const uint8_t *const *)w, q0, cnt, (const uint8_t *)rec, esc, x, xi, ldx, y, ldy, rows, k, round_out, st);
 }
 int stbl_hy4xb_cur(int dec, int nm, const void *const *w, const int *q0, const int *cnt, const int *xi_h, const void *rec, const uint16_t *esc,
                    const float *x, int ldx, float *y, int ldy, int rows, int k, int round_out, cudaStream_t st) {
-    if (dec == 1) {
+    if (dec == 1 || dec == 2) {
         for (int e = 0; e < nm; e++)
-            for (int g = 0; g < cnt[e]; g += 8) {
-                const int q = q0[e] + g;
-                if (!stbl_gemv_wv_f12(y + (size_t)q * ldy, w[e], rec, esc, x + (size_t)q * ldx, (size_t)ldx, rows, k, round_out, std::min(8, cnt[e] - g), st))
-                    return 0;
-            }
+            if (!xb_dense_cur(dec, y + (size_t)q0[e] * ldy, w[e], rec, esc, x + (size_t)q0[e] * ldx, ldx, ldy, rows, k, cnt[e], round_out, st)) return 0;
         return 1;
     }
     StblXbHy4 a = {};

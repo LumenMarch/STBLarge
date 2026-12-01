@@ -2,7 +2,9 @@
 with the switch on) must be their originals line for line but for two kinds of change: the names of the copied functions
 (NAMES), and the products with linear_gate, q_b_proj and o_proj, gemv_n(m, W.<gate|q_b|o>, y, x, n, true), made by
 hy_gemv(m, W.<...>, y, x, n) (GEMV; it takes the wv12 form); besides, CK is HY_RES_CK in the copies (CK: the same check and
-exception, its std::string built in res_io.cpp, out of model.cu). With the switch off the originals run, their text untouched.
+exception, its std::string built in res_io.cpp, out of model.cu), and HyResRecipe::pf_front's first line is HOOK (STBL_PF_XBATCH_MASK
+bit 4, stbl/hy4_xbatch.cu: with it off the line returns nothing and the copy runs as it is). With the switch off the originals run,
+their text untouched.
 Prints the first difference and exits 1; exits 0 when every copy is in step.
   check_res_copy.py [REPO]"""
 import re
@@ -13,6 +15,7 @@ D = "stbl/models/hy_v4_flash"
 NAMES = [("hy_attn_pre", "hy_res_attn_pre"), ("hy_attn_post", "hy_res_attn_post"), ("hy_attention_at", "hy_res_attention_at"),
          ("hy_guess_check", "hy_res_guess_check"), ("hy_guess_front", "hy_res_guess_front"), ("HyRecipe::", "HyResRecipe::")]
 GEMV = re.compile(r"\bgemv_n\(m, (W\.(?:gate|q_b|o)), ([^()]*), true\)")
+HOOK = "    if (stbl_pf_xbatch_attn() && hy_res_pf_front_xb(m, p, il, j0, sn)) return;  // STBL_PF_XBATCH_MASK bit 4 (stbl/hy4_xbatch.cu)"
 CK = re.compile(r"\bCK\(")  # CK -> HY_RES_CK (models/hy_v4_flash/res_io.h: the same check and exception, its string built in res_io.cpp)
 # (original file, its first line, copy file, the copy's first line, the GEMV changes in it)
 PAIRS = [("attn_mla.cu", "void hy_attn_pre(", "res_copy.cu", "void hy_res_attn_pre(", 3),
@@ -53,6 +56,11 @@ bad = 0
 for of, oh, cf, ch, ng in PAIRS:
     want, n = expected(body(of, oh))
     got = body(cf, ch)
+    if ch == "void HyResRecipe::pf_front(":
+        if got[1:2] != [HOOK]:
+            print(f"{ch}: its first line is not the STBL_PF_XBATCH hook")
+            bad = 1
+        got = got[:1] + got[2:]
     if n != ng:
         print(f"{oh}: {n} products with linear_gate / q_b_proj / o_proj (want {ng})")
         bad = 1

@@ -132,6 +132,15 @@ int stbl_hy4xb_gemm(int dec, int tile, int nm, const void *const *w, const int *
                     const float *x, const int *xi, int ldx, float *y, int ldy, int rows, int k, int round_out, cudaStream_t st);
 int stbl_hy4xb_cur(int dec, int nm, const void *const *w, const int *q0, const int *cnt, const int *xi_h, const void *rec, const uint16_t *esc,
                    const float *x, int ldx, float *y, int ldy, int rows, int k, int round_out, cudaStream_t st);
+// STBL_PF_XBATCH_MASK bit 4 (default off): the attention's resident products of HyResRecipe::pf_front (models/hy_v4_flash/
+// res_copy_pf.cu) for a run of groups at once. stbl_pf_xbatch_attn: the mode (0: not batched), a front counted;
+// stbl_pf_xbatch_attn_declined: a front the recipe did not take. stbl_pf_xbatch_dense: y[c] = W x[c] (c < n; x + c * ldx,
+// y + c * ldy), dec 1 wv12 (w the dense part, rec, esc), 2 BF16 rows; each output the decode path's product of its group of 8
+// (=2: those products, then the batched kernel compared); 1 done, 0 the decode path's product refused the shape.
+int stbl_pf_xbatch_attn(void);
+void stbl_pf_xbatch_attn_declined(void);
+int stbl_pf_xbatch_dense(int dec, float *y, const void *w, const void *rec, const uint16_t *esc, const float *x, int ldx, int ldy, int rows, int k,
+                         int n, int round_out, cudaStream_t st);
 
 #ifdef __cplusplus
 }
