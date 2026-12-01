@@ -168,11 +168,13 @@ void rows_fin(int *out, float *val, const float *x, const int *count, const int 
 
 // Bytes [at, at + need) of the head's file into buf: the 4 KiB-aligned span around them (so O_DIRECT can read it) in kReadParts
 // concurrent reads; returns where they start in buf. Without O_DIRECT, or when it fails, the same span through the buffered
-// descriptor (and its pages leave the page cache again).
+// descriptor (and its pages leave the page cache again). An odd `at` (the tensor at an odd offset in its file): the buffered
+// descriptor from `at` itself, so the BF16 values start at buf (2-byte aligned) for the kernels.
 size_t read_span(uint64_t at, size_t need) {
-    const uint64_t a0 = at / kAlign * kAlign, len = (at - a0 + need + kAlign - 1) / kAlign * kAlign, part = (len / kReadParts + kAlign - 1) / kAlign * kAlign;
+    const uint64_t al = at % 2 ? 1 : kAlign;
+    const uint64_t a0 = at / al * al, len = (at - a0 + need + al - 1) / al * al, part = (len / kReadParts + al - 1) / al * al;
     for (int pass = 0; pass < 2; pass++) {
-        const int fd = g.dfd >= 0 ? g.dfd : g.fd;
+        const int fd = g.dfd >= 0 && al == kAlign ? g.dfd : g.fd;
         std::vector<size_t> got(kReadParts, 0);
         std::vector<std::thread> th;
         for (int i = 0; i < kReadParts; i++)
@@ -193,16 +195,21 @@ size_t read_span(uint64_t at, size_t need) {
 #endif
             return (size_t)(at - a0);
         }
-        if (g.dfd < 0) break;
+        if (fd == g.fd) break;
         close(g.dfd), g.dfd = -1;  // O_DIRECT refused: buffered from here on
         fprintf(stderr, "stbl: STBL_HEAD_ROWS: an O_DIRECT read of the head came back short: full heads through the page cache\n");
     }
     throw std::runtime_error("STBL_HEAD_ROWS: a head chunk read failed");
 }
 
+// Whether a chunk's rows starting d bytes into buf are not all 16-byte aligned (the tensor's offset in its file, or the row
+// bytes): stbl_gemv_bf16_n's kernels for 2+ positions read 16 bytes at a time; the lane-strided kernel reads one value at a time.
+bool chunk_unaligned(size_t d) { return (((uintptr_t)g.buf_dev + d) | g.rb) & 15; }
+
 // y [n][rows] = the head times x [n][k] (stride xs), as stbl_gemv_bf16_n computes it: chunks of cap rows (the last one ends at
 // the last row, so it may repeat rows of the one before) from the drive through buf (read_span: O_DIRECT, concurrent parts), each
-// through stbl_gemv_bf16_n into tmp and copied to its place.
+// through stbl_gemv_bf16_n into tmp and copied to its place. 2+ positions on rows not 16-byte aligned: stbl_pf_strided (each
+// column as stbl_gemv_bf16 computes it, the same products and additions as stbl_gemv_bf16_n's), reading the same bytes once.
 void stream_full(float *y, const float *x, size_t xs, int round_out, int n, cudaStream_t st, FullHead &f) {
     const int C = std::min(g.cap, g.rows);
     HK(cudaStreamSynchronize(st));  // buf is free
@@ -210,7 +217,8 @@ void stream_full(float *y, const float *x, size_t xs, int round_out, int n, cuda
         const int a = std::min(r0, g.rows - C);
         const size_t d = read_span(g.off + (uint64_t)a * g.rb, (size_t)C * g.rb);
         f.bytes += (double)C * g.rb;
-        stbl_gemv_bf16_n(g.tmp, (const uint8_t *)g.buf_dev + d, x, xs, C, g.k, round_out, 0, n, st);
+        if (n > 1 && chunk_unaligned(d)) stbl_pf_strided(g.tmp, (const uint8_t *)g.buf_dev + d, 1, nullptr, x, (int)xs, C, C, g.k, n, round_out, 0, st);
+        else stbl_gemv_bf16_n(g.tmp, (const uint8_t *)g.buf_dev + d, x, xs, C, g.k, round_out, 0, n, st);
         HK(cudaMemcpy2DAsync(y + a, (size_t)g.rows * sizeof(float), g.tmp, (size_t)C * sizeof(float), (size_t)C * sizeof(float), n,
                              cudaMemcpyDeviceToDevice, st));
         HK(cudaStreamSynchronize(st));  // before buf is read into again
@@ -415,6 +423,31 @@ void *stbl_hr_open(int mode, const void *head, const char *path, uint64_t offset
     g.cw_dev = (const int *)p;
     HK(cudaMalloc(&g.tmp, (size_t)npos * cap * sizeof(float)));
     *buf_bytes = bufb + (size_t)npos * (1 + cap) * sizeof(int) + 2 * (size_t)npos * cap * sizeof(int);
+    {  // where the full heads' chunks land in buf (read_span) and which kernel takes 2+ positions on them (stream_full)
+        std::vector<size_t> ds;
+        const int C = std::min(cap, rows);
+        for (int r0 = 0;;) {
+            const int a = std::min(r0, rows - C);
+            const uint64_t at = offset + (uint64_t)a * g.rb, al = at % 2 ? 1 : kAlign;
+            ds.push_back((size_t)(at - at / al * al));
+            if (a + C >= rows) break;
+            r0 = a + C;
+        }
+        std::sort(ds.begin(), ds.end());
+        ds.erase(std::unique(ds.begin(), ds.end()), ds.end());
+        std::string so, sm;
+        bool un = false;
+        for (size_t d : ds) {
+            so += (so.empty() ? "" : " ") + std::to_string(d);
+            sm += (sm.empty() ? "" : " ") + std::to_string(((uintptr_t)g.buf_dev + d) % 16);
+            un |= chunk_unaligned(d);
+        }
+        fprintf(stderr, "stbl: STBL_HEAD_ROWS alignment: file offset %llu (mod 16 = %llu, mod 4096 = %llu), %zu bytes a row; full-head "
+                "chunks read %s; their rows at buffer offsets {%s}, address mod 16 {%s}; 2+ positions through %s\n",
+                (unsigned long long)offset, (unsigned long long)(offset % 16), (unsigned long long)(offset % kAlign), g.rb,
+                offset % 2 ? "buffered from the row itself (odd offset)" : g.dfd >= 0 ? "O_DIRECT from the 4 KiB boundary below" : "buffered from the 4 KiB boundary below",
+                so.c_str(), sm.c_str(), un ? "stbl_pf_strided (2-byte loads)" : "stbl_gemv_bf16_n (16-byte loads)");
+    }
     g.mode = mode;
     if (mode == 1) {
         g.vr_bytes = (size_t)rows * g.rb;
