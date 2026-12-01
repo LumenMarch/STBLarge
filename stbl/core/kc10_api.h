@@ -15,6 +15,32 @@ int stbl_kc11_pack_host(const uint8_t *host, uint8_t *slot, const uint8_t *meta,
 int stbl_kc11_back(const uint8_t *slot, uint8_t *host, int rows, int k, uint32_t first, uint32_t bytes);
 }
 
+// STBL_PF_XBATCH (kc10_xbatch.cu, default 0): the layer-wise prefill's experts on kc10 slots as one batched kernel per matrix,
+// every output bit for bit stbl_gemv_fp8b_cols_kc10's. glm_expert_batch_10 hands it a batch: stbl_pf_xbatch_glm returns 1 when
+// it computed the batch (=1), 2 when the existing path is to run and stbl_pf_xbatch_glm_check to compare after it (=2), 0
+// otherwise (off, or a shape it does not take). stbl_kc10_xbatch: ne matrices w[j] (kc10 slots, rows x k), matrix j's pairs
+// q0[j] .. q0[j] + cnt[j] - 1, pair q's QA128 input row x + (xi ? xi[q] : q) * ldx, its output y + q * ldy; returns 0 for a shape
+// it does not take (rows % 64, k % 128). stbl_pf_xbatch_mode sets the mode (benchmarks).
+struct StblXbGlm {
+    int ne, q, dim, inter;
+    const uint8_t *const *slot;
+    const int *q0, *cnt;
+    const uint64_t *mat_at;
+    const float *xq;
+    const int *xi, *yi;
+    float *g, *u, *mid, *dout;
+    uint16_t *eo;
+    float limit;
+    int trace;
+};
+extern "C" {
+int stbl_pf_xbatch_glm(const StblXbGlm *b, cudaStream_t main, cudaStream_t st);
+void stbl_pf_xbatch_glm_check(const StblXbGlm *b, cudaStream_t st);
+int stbl_kc10_xbatch(const void *const *w, const int *q0, const int *cnt, int ne, const float *x, const int *xi, int ldx, float *y, int ldy,
+                     int rows, int k, int ro, cudaStream_t st);
+void stbl_pf_xbatch_mode(int mode);
+}
+
 struct stbl_model;
 extern "C" void stbl_kc10_decide_layout();
 #pragma GCC visibility push(hidden)

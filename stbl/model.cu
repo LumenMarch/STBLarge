@@ -375,8 +375,13 @@ void glm_expert_gemv_10(const stbl_model *m, const std::vector<const void *> &w,
     kc13::gemv(w.data(),nc,x,y,n,rows,k,m->st);
 }
 void glm_expert_batch_10(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
+    const StblXbGlm xb{b.ne, b.q, m->c.dim, m->c.inter, b.slot, b.q0, b.cnt, xs.mat_at, p.xq, p.xi, p.yi, p.g, p.u, p.mid, glm_of(m)->pf.dout, p.eo,
+                       limit, !m->cc_fd.empty()};
+    const int xbm = stbl_pf_xbatch_glm(&xb, m->st, st);  // STBL_PF_XBATCH (kc10_xbatch.cu): 1 computed it; 2 compare after the existing path
+    if (xbm == 1) return;
     kc13::batch({b.ne,b.q,m->c.dim,m->c.inter,b.slot,b.q0,b.cnt,xs.mat_at,p.xq,p.xi_h,p.yi,
                  p.g,p.u,p.mid,glm_of(m)->pf.dout,p.eo}, limit,m->st,st,!m->cc_fd.empty());
+    if (xbm == 2) stbl_pf_xbatch_glm_check(&xb, st);
 }
 } // namespace
 
