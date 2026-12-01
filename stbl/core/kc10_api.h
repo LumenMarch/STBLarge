@@ -15,12 +15,12 @@ int stbl_kc11_pack_host(const uint8_t *host, uint8_t *slot, const uint8_t *meta,
 int stbl_kc11_back(const uint8_t *slot, uint8_t *host, int rows, int k, uint32_t first, uint32_t bytes);
 }
 
-// STBL_PF_XBATCH (kc10_xbatch.cu, default 0): the layer-wise prefill's experts on kc10 slots as one batched kernel per matrix,
+// STBL_PF_XBATCH (kc10_xbatch.cu, 0; GLM's recipe: 1): the layer-wise prefill's experts on kc10 slots as one batched kernel per matrix,
 // every output bit for bit stbl_gemv_fp8b_cols_kc10's. glm_expert_batch_10 hands it a batch: stbl_pf_xbatch_glm returns 1 when
 // it computed the batch (=1), 2 when the existing path is to run and stbl_pf_xbatch_glm_check to compare after it (=2), 0
-// otherwise (off, or a shape it does not take). stbl_kc10_xbatch: ne matrices w[j] (kc10 slots, rows x k), matrix j's pairs
+// otherwise (off, a shape it does not take, no item over 8 pairs). stbl_kc10_xbatch: ne matrices w[j] (kc10 slots, rows x k), matrix j's pairs
 // q0[j] .. q0[j] + cnt[j] - 1, pair q's QA128 input row x + (xi ? xi[q] : q) * ldx, its output y + q * ldy; returns 0 for a shape
-// it does not take (rows % 64, k % 128). stbl_pf_xbatch_mode sets the mode (benchmarks).
+// it does not take (rows % 64, k % 128). stbl_pf_xbatch_mode sets the mode (benchmarks; GLM's recipe default, res_io.cpp).
 struct StblXbGlm {
     int ne, q, dim, inter;
     const uint8_t *const *slot;

@@ -27,6 +27,8 @@
 #include "models/glm5_next/res_io.h"
 #include "safetensors.h"
 
+extern "C" void stbl_pf_xbatch_mode(int mode);  // kc10_xbatch.cu (core/kc10_api.h)
+
 struct GlmResIo {
     struct Mat {
         std::string shard;
@@ -177,6 +179,12 @@ void glm_res_io_switch_auto() {
     if (!gb || !gb[0]) {
         setenv("STBL_GDEC_BIAS", "0", 1);
         fprintf(stderr, "stbl: STBL_GDEC_BIAS: 0 (GLM-5.3-Flash's recipe default, not set; a value set is used as is)\n");
+    }
+    const char *xb = getenv("STBL_PF_XBATCH");  // kc10_xbatch.cu read it when the library loaded: told as well
+    if (!xb || !xb[0]) {
+        setenv("STBL_PF_XBATCH", "1", 1);
+        stbl_pf_xbatch_mode(1);
+        fprintf(stderr, "stbl: STBL_PF_XBATCH: 1 (GLM-5.3-Flash's recipe default, not set; a value set is used as is)\n");
     }
     const char *hr = getenv("STBL_HEAD_ROWS");
     if (hr && hr[0]) return;

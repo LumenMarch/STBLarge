@@ -1,4 +1,5 @@
-// STBL_PF_XBATCH (default 0: off): GLM-5.3-Flash's layer-wise prefill experts on the kc10 slots (glm_expert_batch_10) as one
+// STBL_PF_XBATCH (0: off; GLM-5.3-Flash's recipe sets 1 when it is not set, models/glm5_next/res_io.cpp): GLM-5.3-Flash's
+// layer-wise prefill experts on the kc10 slots (glm_expert_batch_10) as one
 // batched kernel per matrix: an expert's weights are read and rebuilt once for up to kXbP of its (position, rank) pairs, where
 // the existing path (kc13::batch -> stbl_gemv_fp8b_cols_kc10 -> k_kc10_cols) reads and rebuilds them once per 8 pairs. Every
 // output bit for bit k_kc10_cols's. A compile unit of its own, linked last (Makefile): its kernel, the switch and its counts,
@@ -21,10 +22,12 @@
 // per weight block, the accumulation order is kb's, round_out is the same flag.
 //
 // STBL_PF_XBATCH=1: on (shapes it does not take -- rows % 64 or k % 128 not 0, input rows not 16-byte aligned -- go to the
-// existing path). =2 (check): the existing path gives the outputs, then each matrix is computed again by k_kc10_xb into
-// scratch (128 MiB at most, cudaMalloc once, kept to the end of the process) from the same inputs and compared bit for bit
-// with it (the counts in a line on stderr at exit). No workspace beyond the existing pair buffers: =1 borrows nothing more
-// from the cache.
+// existing path, and so does a batch whose every item has at most kXbMin = 8 pairs: the existing path's chunk is 8 columns, so
+// it too reads and rebuilds each matrix once there, and the batched kernel would only change the launch's shape; a batch goes
+// one way or the other as a whole, each output bit for bit the same either way). =2 (check): the existing path gives the
+// outputs, then each matrix is computed again by k_kc10_xb into scratch (128 MiB at most, cudaMalloc once, kept to the end of
+// the process) from the same inputs and compared bit for bit with it (the counts in a line on stderr at exit). No workspace
+// beyond the existing pair buffers: =1 borrows nothing more from the cache.
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,6 +52,7 @@ constexpr int kXbP = 128;       // pairs a CTA computes (a multiple of 8)
 constexpr int kXbItems = 64;    // matrices a launch reads
 constexpr int kXbChunks = 160;  // CTA rows (chunks of at most kXbP pairs) a launch computes
 constexpr int kXbRow = 144;     // shared-memory bytes per staged pair (128 + 16: lanes of a row group hit distinct banks)
+constexpr int kXbMin = 8;       // the existing path's chunk (batch_p7.cuh, k_kc10_cols: 8 columns): batches no wider go there
 
 // kc10_gpu.cu's mma_e4m3, P7Mat, kc10_fix and kc10_words, verbatim.
 __device__ __forceinline__ void mma_e4m3(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -193,7 +197,7 @@ void go(const XbArgs &a, int chunks, int rows, int k, const float *x, int ldx, c
 
 // The switch's state (this compile unit only).
 struct XbState {
-    long long batches = 0, items = 0, pairs = 0, used = 0, existing = 0, check_calls = 0, unchecked = 0;
+    long long batches = 0, items = 0, pairs = 0, used = 0, existing = 0, narrow = 0, check_calls = 0, unchecked = 0;
     unsigned long long outputs = 0, differ = 0;
     std::vector<int> per_item;
     float *scratch = nullptr;
@@ -215,12 +219,12 @@ void exit_line() {
     const size_t n = v.size();
     const int p50 = n ? v[(n - 1) / 2] : 0, p90 = n ? v[std::min(n - 1, n * 9 / 10)] : 0, mx = n ? v.back() : 0;
     if (g_xb.mode == 2)
-        fprintf(stderr, "stbl: STBL_PF_XBATCH=2: batches %lld, items %lld, pairs %lld, batched kernel %lld, existing path %lld; pairs per item p50 %d, p90 %d, "
-                "max %d; check: outputs %llu, differ %llu, unchecked %lld\n", g_xb.batches, g_xb.items, g_xb.pairs, g_xb.used, g_xb.existing, p50, p90, mx,
-                g_xb.outputs, g_xb.differ, g_xb.unchecked);
+        fprintf(stderr, "stbl: STBL_PF_XBATCH=2: batches %lld, items %lld, pairs %lld, batched kernel %lld, existing path %lld (%lld at most %d pairs an item); "
+                "pairs per item p50 %d, p90 %d, max %d; check: outputs %llu, differ %llu, unchecked %lld\n", g_xb.batches, g_xb.items, g_xb.pairs, g_xb.used,
+                g_xb.existing, g_xb.narrow, kXbMin, p50, p90, mx, g_xb.outputs, g_xb.differ, g_xb.unchecked);
     else
-        fprintf(stderr, "stbl: STBL_PF_XBATCH=1: batches %lld, items %lld, pairs %lld, batched kernel %lld, existing path %lld; pairs per item p50 %d, p90 %d, "
-                "max %d\n", g_xb.batches, g_xb.items, g_xb.pairs, g_xb.used, g_xb.existing, p50, p90, mx);
+        fprintf(stderr, "stbl: STBL_PF_XBATCH=1: batches %lld, items %lld, pairs %lld, batched kernel %lld, existing path %lld (%lld at most %d pairs an item); "
+                "pairs per item p50 %d, p90 %d, max %d\n", g_xb.batches, g_xb.items, g_xb.pairs, g_xb.used, g_xb.existing, g_xb.narrow, kXbMin, p50, p90, mx);
 }
 
 bool takes(int rows, int k) { return rows > 0 && k > 0 && rows % 64 == 0 && k % 128 == 0; }
@@ -276,6 +280,12 @@ int stbl_pf_xbatch_glm(const StblXbGlm *b, cudaStream_t main, cudaStream_t st) {
     for (int j = 0; j < b->ne; ++j) g_xb.per_item.push_back(b->cnt[j]);
     if (!takes(b->inter, b->dim) || !takes(b->dim, b->inter) || !rows16(b->xq, b->dim) || !rows16(b->mid, b->inter)) {
         g_xb.existing++;
+        return 0;
+    }
+    int widest = 0;
+    for (int j = 0; j < b->ne; ++j) widest = std::max(widest, b->cnt[j]);
+    if (widest <= kXbMin) {  // every item in one chunk of the existing path
+        g_xb.existing++, g_xb.narrow++;
         return 0;
     }
     if (mode == 2) return 2;
