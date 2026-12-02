@@ -1,2 +1,0 @@
-source: directory /home/sparky/workspace/stblarge-kc12-s1-1129/tree (9d0adb2 9d0adb202fce5d9dfc802b730668666ce95bff0e)
-make rc 0, 114 s

@@ -7,3 +7,13 @@ __pycache__/
 /stbl/entconv
 /stbl/f12conv
 /stbl/ent_decode.o
+
+# development tools kept on the devtools branch, not published with main
+/sim/
+/kern-tests/
+/scripts/*
+!/scripts/bench_suite.py
+!/scripts/compare.py
+!/scripts/cmp_build.sh
+!/scripts/prompts_train.json
+!/scripts/f12/

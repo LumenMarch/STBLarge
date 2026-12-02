@@ -1,1 +1,0 @@
-['/usr/bin/c++', '-O2', '-std=c++17', '-shared', '-fPIC', '-I', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/stbl'), '/home/sparky/workspace/stblarge-kc13-s1-1129/tree/kern-tests/khot/p7host.cpp', '-o', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/round13-results/20261129-132914/kernel/libp7host.so')]
