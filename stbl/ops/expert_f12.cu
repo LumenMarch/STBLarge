@@ -90,8 +90,8 @@ __global__ void __launch_bounds__(128) k_gemv_f12_cols(F12Cols b, const uint16_t
 }
 
 // STBL_F12_NCOL=1: k_gemv_f12_cols with the column count a template constant NC (1 to 8), NC x 4 accumulators in place of its
-// 8 x 4. Written as f12_one (scripts/generic/kernreview-1128/answer-astra-2.md, kernel 3: one column, measured bit for bit
-// k_gemv_f12_cols and faster, kerncand-1128), NC columns where it has one; the rest is k_gemv_f12_cols's: the row record, then
+// 8 x 4. Written as f12_one (an outside kernel review's third kernel, 11-28: one column, measured bit for bit
+// k_gemv_f12_cols and faster, 11-28), NC columns where it has one; the rest is k_gemv_f12_cols's: the row record, then
 // segment 0 before pdl_wait(), one segment ahead, the same decode, the escapes taken in segment -> bb -> m order from the same
 // cursor, each column's four FMA chains in block order, the same shuffles and last additions, the same stores, so each column
 // bit for bit k_gemv_f12_cols's. NC is the launch's largest count: a matrix with fewer columns leaves the others out (the count
@@ -172,8 +172,8 @@ __global__ void __launch_bounds__(128) k_gemv_f12_n(F12Cols b, const uint16_t *_
 
 }  // namespace
 
-// ---- STBL_F12_NCOL=2: gpt-6.2-astra's round-5 kernel (kernreview-1128 answer-astra-5.md, branch kern-astra-1128 81f1958, measured by
-// stblarge-kc5-1128: bit for bit k_gemv_f12_cols at every cell, the "shared" arm), its code as given but for three edits: this
+// ---- STBL_F12_NCOL=2: gpt-6.2-astra's round-5 kernel (the same outside review, 11-28, measured by
+// a kernel benchmark: bit for bit k_gemv_f12_cols at every cell, the "shared" arm), its code as given but for three edits: this
 // header line (the entry that dispatches it), kc5_body without the round-4 "fixed" arm (Mode 2), and the test-only entry
 // stbl_kc5_f12 left out (its dispatch is cand 2 of stbl_gemv_f12_cols_nc). Only kc5_f12<NC, 1> (NC 0..8) is instantiated.
 // Round 5. Layout A, 128 threads, four rows per warp. stbl_gemv_f12_cols_nc's cand 2 below

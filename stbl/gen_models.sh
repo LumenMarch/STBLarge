@@ -1,7 +1,7 @@
 #!/bin/sh
 # Writes build/models.gen.cuh (core/parts.h): an #include of every models/<model_type>/model.cuh, the directories sorted by
 # name in the C locale, then #undef STBL_MODEL_PART. The file is rewritten only when its text changes (make rebuilds on its
-# time stamp). Run by the Makefile and by the host-only checks (scripts/hostcheck, scripts/generic_v1).
+# time stamp). Run by the Makefile and by the host-only checks (syntax-only builds without CUDA).
 export LC_ALL=C
 cd "$(dirname "$0")" || exit 1
 text=$(

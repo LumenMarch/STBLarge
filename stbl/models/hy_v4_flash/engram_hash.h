@@ -1,4 +1,4 @@
-// Hy4-flash's Engram rows of a position (header only, plain C++: the recipe and scripts/hy4_v1/engram_rows.cpp include it).
+// Hy4-flash's Engram rows of a position (header only, plain C++: the recipe and a host-only check include it).
 // HYV4FlashEngramLayer.hash_ngrams (Transformers PR #50903 c2ec850 modeling_hy_v4_flash.py) on the n-gram tokens
 // HYV4FlashTextModel.build_ngram_tokens gives (the token, then the ones before it, the pad id where the sequence has none):
 //   compressed = lookup_table[token] (tokens past the table: lookup_table[pad_id]);
@@ -43,7 +43,7 @@ struct HyEngramHash {
 // SeedSequence (numpy/random/bit_generator.pyx: hashmix / mix over a pool of 4 words, generate_state(4, uint64)), PCG64
 // (numpy/random/src/pcg64: pcg64_set_seed, the 128-bit LCG with the XSL-RR output), and the bounded draw of
 // random_bounded_uint64_fill (Lemire's method, bounded_lemire_uint64). HYV4FlashEngramLayer.draw_hash_multipliers draws the
-// Engram multipliers this way; scripts/hy4_v1 checks it against NumPy.
+// Engram multipliers this way; a host-only check compares it with NumPy.
 inline std::vector<int64_t> hy_numpy_integers(uint32_t seed, int64_t high, int n) {
     typedef unsigned __int128 u128;
     const uint32_t INIT_A = 0x43b0d7e5u, MULT_A = 0x931e8875u, INIT_B = 0x8b51f9ddu, MULT_B = 0x58f38dedu;

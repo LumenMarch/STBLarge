@@ -32,7 +32,7 @@
 //   STBL_GDEC_XDEC=1      the decode threads use core/entx_fast.h's variant x64 decoder (the same bytes; default the original)
 // The x64 directory's store is GdecEnt, EntStore's members as is (and its own after them): m->ent stays nullptr, so ent_open,
 // ent_fds, ent_late, ent_close and what they use get no new caller (a new caller can change how they are inlined, so their machine code). The reader (gdec_uring_loop) and
-// its helpers are copies of uring_loop_ent's (scripts/gdec/check_gdec_copy.py checks them line for line outside the hooks
+// its helpers are copies of uring_loop_ent's (a line-by-line check compares them outside the hooks
 // marked GDEC; "//G " lines are the original lines a hook replaces), chosen by uring_open when m->gdec is set. ent's inline
 // functions (headers, decode, tables, CRC32C) are reached through stbl/gdec_cpu.cpp's C functions.
 // When the GPU may be asked whether the main stream is idle: only while a demand piece is in the reader (the host waits for it

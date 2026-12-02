@@ -50,7 +50,7 @@ struct ExpertGroup {
     int experts = 0;
     bool resident = false;
 };
-#define STBL_EXPERT_GROUPS 1  // (scripts/generic_v1 tells the trees apart by it)
+#define STBL_EXPERT_GROUPS 1  // (host-only checks tell the trees apart by it)
 
 // A group of the layer-wise prefill's routed experts (ExpertOp::batch; core/prefill_pass.cu): expert g, in slot[g], has the
 // pairs q0[g] .. q0[g] + cnt[g] - 1 of the pair arrays the core filled on the device (PfState xi / yi / wts: each pair's row of

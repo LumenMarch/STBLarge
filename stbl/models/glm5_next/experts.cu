@@ -2,7 +2,7 @@
 // holds each matrix's scales right after its codes: models/glm5_next/load.cu glm_expert_srcs), W8A8 with per-128 dynamic
 // activation quantization, the clamped SwiGLU in BF16, the routing weights on the outputs, summed by expert id. Reference:
 // Transformers @ 671aa77 integrations/finegrained_fp8.py fp8_grouped_mm_experts_forward (from_pretrained's default experts
-// implementation, glm-ref progress 2-1; the eager FP8Experts.forward gives the same values in the same order): every linear's
+// implementation, checked against it; the eager FP8Experts.forward gives the same values in the same order): every linear's
 // output BF16, _apply_gate (gate clamped above at swiglu_limit, up both ways, silu(gate) * up in BF16), proj_out *
 // routing_weights.to(bf16) in BF16, `weighted_out.view(T, k, H).sum(dim=1)` (fp32 sums, one rounding) in the order topk(sorted
 // False) hands the experts over, taken to be by expert id (as for Hy4-flash; the eager loop's index_add_ by expert is that

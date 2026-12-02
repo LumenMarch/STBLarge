@@ -567,7 +567,7 @@ void ent_close(stbl_model *m) {
 // ENT {
 //O // STBL_URING: the reader thread.
 //O void uring_loop(stbl_model *m) {
-// STBL_ENT: the io_uring reader with the decode: uring_loop with the hooks marked ENT (scripts/ent/check_loop_copy.py checks that
+// STBL_ENT: the io_uring reader with the decode: uring_loop with the hooks marked ENT (a line-by-line check confirms that
 // the rest is uring_loop line for line).
 void uring_loop_ent(stbl_model *m) {
 // ENT }

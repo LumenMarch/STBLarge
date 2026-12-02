@@ -1,5 +1,5 @@
 // STBL_ENT's decode-thread rule (core/ent_store.cu, ent_threads at the load): which CPUs the decode threads take and how many.
-// Host code without CUDA, included at file scope by stbl/model.cu and by the unit test scripts/ent/rule_test.cpp (a stand-in
+// Host code without CUDA, included at file scope by stbl/model.cu and by a host-only unit test (a stand-in
 // sysfs). Every function is static inline (one copy per compile unit, as core/ent_format.h).
 //   CPUs     the lowest kind of core by cpu_capacity, the higher kinds left to the engine's own threads; at least kEngineCpus of the
 //            process's CPUs are always left out (with no cpu_capacity, or one kind: the lowest-numbered kEngineCpus).

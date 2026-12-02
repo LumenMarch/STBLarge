@@ -1,6 +1,6 @@
 """GLM-5.3-Flash's operators on the GPU (ops/gemv_fp8_b128.cu, models/glm5_next/kernels_*.cu), no model loaded:
-- bitwise, counted: FP8 128-block activation quantization against the pure-torch W8A8 semantics (ref/glm_fp8.py on branch
-  glm-ref: a_s = max|a| / 448, codes e4m3(a / a_s)); the multi-column GEMV and the experts' multi-column kernel against
+- bitwise, counted: FP8 128-block activation quantization against the pure-torch W8A8 semantics (the reference implementation's
+  W8A8: a_s = max|a| / 448, codes e4m3(a / a_s)); the multi-column GEMV and the experts' multi-column kernel against
   one-column calls; the KDA recurrence of n positions in one launch against n one-position launches (outputs and state), the
   deferred commit (a verify forward leaves the committed state untouched; folding the kept prefix gives the state of
   committing those positions one by one), the convolution of n positions against n one-position calls; the routed sum by
@@ -46,7 +46,7 @@ def bf(x):
 
 
 # ---- 1. activation quantization (QA128) against the torch semantics
-def act_quant_ref(x):  # glm_fp8.act_quant
+def act_quant_ref(x):  # the reference's act_quant
     m, k = x.shape
     xb = x.float().view(m, k // 128, 128)
     s = xb.abs().amax(-1) / 448.0
@@ -83,13 +83,13 @@ def fp8_weight(rows, k):
     return codes, s.contiguous()
 
 
-def ref_linear(x, codes, s):  # glm_fp8.block_matmul, fp32
+def ref_linear(x, codes, s):  # the reference's block_matmul, fp32
     rq, rs = act_quant_ref(x)
     n, k = x.shape
     rows = codes.shape[0]
     wv = codes.float().view(rows, k // 128, 128)
     acc = torch.zeros(n, rows, device=dev, dtype=torch.float64)
-    for kb in range(k // 128):  # fma(dot * a_s, w_s, acc) as glm_fp8.py (FMA True) emulates it
+    for kb in range(k // 128):  # fma(dot * a_s, w_s, acc) as the reference (FMA True) emulates it
         t = (rq.float().view(n, k // 128, 128)[:, kb] @ wv[:, kb].t()) * rs[:, kb, None]
         acc = (t.double() * s.repeat_interleave(128, 0)[:rows, kb][None].double() + acc).float().double()
     return bf(acc.float())

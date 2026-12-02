@@ -1,4 +1,4 @@
-// The learned next-layer predictor (STBL_PREDICTOR, STBL_PF_THRESH; files from sim/pred_train.py / sim/pred_cold.py
+// The learned next-layer predictor (STBL_PREDICTOR, STBL_PF_THRESH; files from an offline training script
 // --save): default off, kept apart from the core's MoE scheduling until it is decided whether it stays (its loader:
 // core/moe_predictor.cu). Not a compile unit: stbl/model.cu includes it inside the anonymous namespace, before
 // core/moe_sched.cu.

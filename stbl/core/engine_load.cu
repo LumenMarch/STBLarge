@@ -373,7 +373,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *cl = getenv("STBL_COSTLOG"); cl && cl[0] && !(m->costlog = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_COSTLOG");
     // STBL_HEAD_DUMP=<dir>: the draft's FP8 head copy (head8.bin, head8_s.bin) and, per draft round with a rule
-    // (draft.bin) and per screened forward (main.bin), the output head's inputs, for sim/head_screen4.py
+    // (draft.bin) and per screened forward (main.bin), the output head's inputs, for offline analysis
     if (const char *hd = getenv("STBL_HEAD_DUMP"); hd && hd[0] && m->dh.head8) {
         const std::string d = hd;
         auto put = [&](const char *name, const void *p, size_t bytes) {

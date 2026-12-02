@@ -9,14 +9,14 @@
 // STBL_DUMP_ROUTES=FILE appends the routed expert ids (int32, top-k order) of every layer.
 // STBL_DUMP_MOE=FILE appends, for every MoE layer of every forward: int32 layer, positions n, first
 // position; int32 routed ids [n][top-k]; the router inputs [n][dim] as bf16 (round to nearest even).
-// STBL_SPEC_LOG=FILE (sim/spec_eval.py): while a layer waits for its missing experts, runs the next layer's front half
+// STBL_SPEC_LOG=FILE (for offline analysis): while a layer waits for its missing experts, runs the next layer's front half
 // (Engram, hc, attention, hc, ffn norm, router) on the stream the layer gives without them (attention, shared expert
 // and the cached experts' outputs), on scratch buffers, its cache writes undone; appends per forward and target
 // layer: int32 layer, n, first position, the layer before's missing experts, 0, mode; float32 the cached share of
 // that layer's routing weights, the relative error of its approximate sum; int32 routed ids [n][top-k]; uint8 per
 // expert whether it was uncached at guess time; float32 stale-router and these scores + bias [n][experts] each.
 // STBL_SPEC_CHECK=1 runs it on the exact stream after the sum instead and counts layers whose scores equal the router's.
-// STBL_GUESS_LOG=FILE (sim/ssd_sched.py): int32 layers, experts, top-k, then float32 every layer's bias [layers][experts];
+// STBL_GUESS_LOG=FILE (for offline analysis): int32 layers, experts, top-k, then float32 every layer's bias [layers][experts];
 // then per forward and layer il at its routing: int32 il, n, first position, routed ids [n][top-k]; uint8 per expert
 // whether it is uncached in layer il + 1 and in il + 2 (before this layer's prefetches); float32 the stale-router scores
 // of il + 1 and of il + 2 on this layer's FFN input [n][experts] each (zeros past the last layer).
@@ -57,12 +57,12 @@
 // STBL_PREFETCH_VERIFY=C caps the guesses read per layer in a several-position forward (default 12, 0: all of
 // them, interleaved by rank). STBL_PF_DEMOTE=1 (default; 0: off) moves a layer's unrouted prefetches that landed or are
 // landing to the eviction end of the LRU once the layer has routed.
-// STBL_PREDICTOR=FILE[,FILE] (sim/pred_train.py --save): learned guesses for the layer `ahead` (1 or 2) after
+// STBL_PREDICTOR=FILE[,FILE] (an offline training script's output): learned guesses for the layer `ahead` (1 or 2) after
 // this one, alpha * (stale-router score + bias) + U V x/rms(x), replace the stale-router ranking of that
 // prefetch (ahead 2 needs STBL_PREFETCH2). Both prefetches order the positions' guesses by rank.
 // STBL_PF_THRESH=T (with a predictor): those prefetches read instead every expert whose probability of
-// being routed by some position reaches T (sim/miss_eval.py), most likely first, without the caps; the
-// probabilities are taken over the target layer's uncached experts only (sim/pred_cold.py models).
+// being routed by some position reaches T (chosen offline), most likely first, without the caps; the
+// probabilities are taken over the target layer's uncached experts only (the models trained so).
 // Read timing (STBL_URING): STBL_PF_EARLY=1 (default; 0: off) queues a layer's demand reads, then issues the next layer's
 // prefetches, then waits (instead of issuing them once the reads are in); STBL_PF_WITH_DEMAND=K (default 8; 0: none) lets K
 // prefetch pieces be in flight while demand pieces are; background pieces (STBL_DS_NOWAIT) start only when no demand or
@@ -122,7 +122,7 @@
 // recent stbl_draft_auto rounds, each ending at stbl_rollback) times the expected seconds, in place of the least
 // seconds per token. STBL_CONF_MARGIN=1 (default; 0: off): a draft's acceptance also from its margin (top 1 - top 2 of logits + markov
 // bias, the argmax kernel's runner-up), so its markov step comes before its choice; the output head is read for the
-// first draft unless even a margin of kMgGate would not verify it (sim/conf_price_eval.py). STBL_DRAFT_VOCAB=V (with the FP8
+// first draft unless even a margin of kMgGate would not verify it (an offline replay). STBL_DRAFT_VOCAB=V (with the FP8
 // draft head; default 0: all rows): that rule scores its drafts over the first V vocabulary rows only (BPE ids, roughly
 // by merge order), reading V / vocab of the output head.
 // STBL_DS_SCREEN=1 (with the FP8 draft head and that rule; default 1: on, =0 off): the rule's output head reads an MXFP4 copy of
@@ -160,7 +160,7 @@
 // queued (expert = microseconds the host took to queue it), G its prefetches issued (expert 1 before X, 0 after);
 // draft head: d start, h blocks and output head done (logits on the host), e drafts done. With STBL_URING, per
 // expert piece (layer, expert): D / Q / B a demand / prefetch / background piece's reads submitted, Y / Z / b its
-// codes and scales read (sim/ssd_idle.py). V an expert evicted from the cache, K a partly read prefetch abandoned
+// codes and scales read (offline analysis). V an expert evicted from the cache, K a partly read prefetch abandoned
 // (STBL_PF_ABANDON), O a missing expert's kernels queued before the layer's reads are all in (STBL_EXPERT_EARLY).
 // The draft head's routed experts share the expert cache (keys: layer c.layers + block), read when a draft routes them
 // and not cached; STBL_DRAFT_RESIDENT=1 keeps all 3 x 128 of them resident instead (7.2 GB less for the cache).

@@ -154,7 +154,7 @@ struct stbl_model {
     uint64_t pf_abandoned = 0;
     int pf_dem = 1;                  // STBL_PF_PROMOTE
     int pf_keep = 0, pf_notake = 0;  // STBL_PF_KEEPQ, STBL_PF_NOTAKE (the paper's ablation; default off)
-    // generic: experimental (STBL_PF_DEFER, default off; sim/land_cost.py fits its traces' C events): pf_defer through pf_idle_copied
+    // generic: experimental (STBL_PF_DEFER, default off; an offline fit of its traces' C events): pf_defer through pf_idle_copied
     int pf_defer = 0;                // STBL_PF_DEFER
     int pf_defer_from = 0;           // STBL_PF_DEFER_FROM
     std::atomic<int> gpu_wait{0};    // STBL_PF_DEFER: the host waits for reads; the GPU is idle once idle_ev has passed

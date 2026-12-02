@@ -11,7 +11,7 @@
 // |L_r - A_r| (Cauchy-Schwarz on |q8 - q4| plus the fp32 roundings), but that bound takes in most rows, so the window is
 // c cb[r] |xq| (c < 1, not a proof): the rows whose A + B + c cb |xq| reaches the second-largest A + B - c cb |xq| are the
 // candidates, computed exactly as the full head. The drafts only steer the verification; STBL_DS_SCREEN=2 counts the
-// drafts where the full head disagrees (sim/head_screen4.py --window: c = 0.05 already kept every top two).
+// drafts where the full head disagrees (an offline replay: c = 0.05 already kept every top two).
 
 // The FP8 copy (q, its 32 x 32 tile scales) as MXFP4 in the checkpoint layout: codes [rows][k / 2] (byte i of a block:
 // value 2i in the low nibble, 2i + 1 in the high one), E8M0 scales [rows][k / 32]. One warp per 32-value block.

@@ -1,7 +1,7 @@
 """The engine's FP8 128-block W8A8 GEMV (ops/gemv_fp8_b128.cu, dot 1: the chain of four m16n8k32 e4m3 MMAs) against the
 official kernel itself: kernels-community/finegrained-fp8 v4 @ 3c8fcc8 matmul_2d (w8a8_block_dynamic_fp8_matmul_kernel, what
-Transformers @ 671aa77 runs for GLM-5.3-Flash's FP8 linears), from its pinned source (imported as glm-ref's
-check_fp8_kernel.py does: matmul.py / utils.py as a package, no network), on the GPU. Needs triton (glm-ref's venv).
+Transformers @ 671aa77 runs for GLM-5.3-Flash's FP8 linears), from its pinned source (imported as the reference's
+check_fp8_kernel.py does: matmul.py / utils.py as a package, no network), on the GPU. Needs triton (the reference's venv).
 Counted, bit for bit: the activation codes and scales against the kernel's own inline quantization; the fp32 accumulators
 (output dtype float32) and the BF16 outputs, 5 layer shapes x M = 1, 8, 64 x 3 dynamic ranges. Reported: the fp32 adder tree
 (dot 0) against the kernel; the bandwidth of both at M = 1 / 8 and the prefill's throughput at M = 64 / 256.

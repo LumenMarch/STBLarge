@@ -2,7 +2,7 @@
 // scores (on the GPU: route_scores in core/moe_sched.cu), which experts a position takes (the host's top k of score + bias,
 // ties to the lower index: top_k) and the routed experts' weights (route_weight). The recipe declares it at load
 // (Recipe::router); the expert and position counts stay in Cfg. Not a compile unit: stbl/model.cu includes it inside the
-// anonymous namespace before core/engine_types.h, and scripts/generic_v1/route_weights.cpp includes it on its own (so it
+// anonymous namespace before core/engine_types.h, and a host-only check includes it on its own (so it
 // includes nothing and calls no kernel).
 
 enum class ScoreFn : uint8_t {
@@ -67,7 +67,7 @@ inline float route_sum(const RouterSpec &r, const float *sc, const int *order, i
 
 // One routed expert's weight from its score s and `sum`, the scores of its position's routed experts (route_sum).
 // The engine's expression as it stands (moe, wave_launch, the layer-wise prefill, the DSpark draft): not to be rearranged
-// (s * (scale / sum) rounds differently). V1 compares it bit for bit with the old forms (scripts/generic_v1/route_weights.cpp).
+// (s * (scale / sum) rounds differently). V1 compares it bit for bit with the old forms (a host-only check).
 inline float route_weight(const RouterSpec &r, float s, float sum) {
     float w = s;
     w /= sum + 1e-20f;

@@ -28,7 +28,7 @@ struct KnobIn {
 };
 
 // The derived defaults (design 4.2); DeepSeek-V4.1-Flash at the reference D gives the values the engine had (6, 12, 12, 5,
-// 32, 1024, 4096; scripts/generic_v1/knobs.cpp checks).
+// 32, 1024, 4096; a host-only unit test checks).
 struct Knobs {
     int spec_topk = 0;        // STBL_SPEC_TOPK = topk
     int heat_soft_k = 0;      // STBL_HEAT_SOFT's K = 2 topk

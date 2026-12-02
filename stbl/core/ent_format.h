@@ -1,7 +1,7 @@
 // The entropy-coded form of FP8 e4m3 expert weights (STBL_ENT; designed for GLM-5.3-Flash's FP8 experts): lossless, the
 // 4 exponent bits of every value Huffman-coded, its sign and 3 mantissa bits kept as a raw nibble. Decoded, a piece gives back
 // the checkpoint's bytes exactly. Shared by the converter (stbl/entconv.cpp), the engine (core/ent_store.cu: the load check and
-// the decode threads, through stbl/ent_decode.cpp) and the tests (scripts/ent/). Self-contained; included at file scope
+// the decode threads, through stbl/ent_decode.cpp) and the unit tests. Self-contained; included at file scope
 // (stbl/model.cu: at its end, where nvcc compiles it without NEON; the hot decode is in the host-compiled stbl/ent_decode.cpp).
 //
 // Units (the same coding an offline Huffman prototype measured first, 11-23):

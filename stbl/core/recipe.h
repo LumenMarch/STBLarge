@@ -22,7 +22,7 @@
 // steps, the resident bytes' account, the expert cache sized from what is left, the calibration and the derived switches, its
 // own buffers); Recipe::load does the model's at each step. A recipe may allocate everything at kWeights; DeepSeek's buffers
 // are spread over the steps so that each keeps its place in the allocation order of the load before the recipes (the same
-// addresses, so the same CUDA Graph captures, and the same memory account; scripts/generic_v1/load_order.cpp).
+// addresses, so the same CUDA Graph captures, and the same memory account; a host-only check compares them).
 enum class LoadStep : uint8_t {
     kConfig,     // config.json into m->c: the core's fields (vocab .. swiglu_limit, scratch) and the recipe's own; no CUDA yet
     kWeights,    // m->ctx, the compute stream and m->L (c.layers entries) exist: the resident weights (upload / upload_f32 count

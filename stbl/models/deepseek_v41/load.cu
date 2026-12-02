@@ -1,6 +1,6 @@
 // DeepSeek-V4.1's part of the load (core/recipe.h LoadStep; core/engine_load.cu calls DsRecipe::load at each step). Its
 // buffers are spread over the steps so that each keeps its place in the allocation order of the load before the recipe
-// split (scripts/generic_v1/load_order.cpp compares the order and the sizes). Not a compile unit: stbl/model.cu includes
+// split (a host-only check compares the order and the sizes). Not a compile unit: stbl/model.cu includes
 // it inside the anonymous namespace, after models/deepseek_v41/recipe.cu.
 
 bool ds_is_prime(uint64_t x) {

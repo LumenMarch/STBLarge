@@ -1,5 +1,5 @@
 // The f12 encoding without a GPU (stbl/core/f12_format.h): every matrix encoded, decoded and compared with its BF16 bits,
-// and the block's layout compared with the layout the GPU kernel was checked on (scripts/lossless/gpu_f12.cu's pack_f12,
+// and the block's layout compared with the layout the GPU kernel was checked on (the GPU prototype's pack_f12,
 // copied below: its dense bytes, its per-row bases, and each (row, thread) escape list against the row records' cursors).
 // Synthetic matrices (escape-heavy rows, a thread whose every value escapes, zeros, subnormals, Inf, NaN, windows at both
 // ends) and, given as arguments, files of raw BF16 matrices (3072 x 1536 or 1536 x 1536 by size).
@@ -12,7 +12,7 @@
 
 #include "core/f12_format.h"
 
-// gpu_f12.cu's pack_f12 (the host part, unchanged but for the types)
+// the GPU prototype's pack_f12 (the host part, unchanged but for the types)
 static size_t pack_f12(const std::vector<uint16_t> &w, int R, int K, std::vector<uint8_t> &pk, std::vector<uint8_t> &base,
                        std::vector<uint32_t> &rp, std::vector<uint32_t> &ex, std::vector<uint32_t> &lp, std::vector<uint16_t> &lv) {
     auto ex8 = [](uint16_t v) { return (v >> 7) & 0xff; };

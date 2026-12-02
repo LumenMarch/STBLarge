@@ -534,7 +534,7 @@ void stbl_gdec_est(GdecEst *e, double x) {
 
 // The fourth version's online quantiles, on log(x) (landings and ratios are positive and heavy-tailed: a step in the log domain is
 // relative, so the tail does not set the bulk's step): lq_tau += h (tau - [x < q_tau]) with h = the log spread s (mean |log x - lq50|,
-// gain 1/16) / 64; x below 1e-3 counts as 1e-3. The first sample taken as is. scripts/gdec/gdec_route4_test.cpp checks it on
+// gain 1/16) / 64; x below 1e-3 counts as 1e-3. The first sample taken as is. A host-only unit test checks it on
 // heavy-tailed samples. O(1), no history; the fields hold exp(lq) (q10 / q50 / q90) and s.
 void stbl_gdec_q(GdecQ *q, double x) {
     const double lx = log(x > 1e-3 ? x : 1e-3);

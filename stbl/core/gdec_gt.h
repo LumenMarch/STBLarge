@@ -1,4 +1,4 @@
-// STBL_GDEC: the GPU decode table of an ent code table (stbl/gdec.cu builds them at the load; scripts/gdec/gdec_emu.cpp checks the
+// STBL_GDEC: the GPU decode table of an ent code table (stbl/gdec.cu builds them at the load; a host-only emulator checks the
 // decode with them on the host): the microbenchmark's gdh::build_gt (its host helpers, as is: a
 // further symbol joins a lookup while its code fits the 11 bits, ent::build_table's tm rule), in the lean kernel's form (gd::gt_aug).
 // Self-contained beside core/ent_format.h and core/gdec_core.h; host only.

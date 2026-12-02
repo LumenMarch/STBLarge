@@ -7,7 +7,7 @@
 // other processes being swapped is not a reason); 2: also when other processes are being swapped while MemFree is low (agent
 // mode: give memory back to the other services).
 //
-// This header is the guard's policy, free of CUDA and of the engine (scripts/generic_v1/memguard.cpp tests it): the /proc
+// This header is the guard's policy, free of CUDA and of the engine (a host-only unit test covers it): the /proc
 // parsers, the judgement over a window of samples, and which bands to unmap or map again. core/memguard.cu is the engine's
 // side (the banded allocation, the sampler thread, the actions at a safe point). Not a compile unit: stbl/model.cu includes
 // it inside the anonymous namespace, so it includes nothing itself: it needs <stdint.h>, <stdio.h>, <stdlib.h>, <string.h>,

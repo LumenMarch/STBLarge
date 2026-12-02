@@ -231,7 +231,7 @@ std::unique_ptr<Drafter> GlmRecipe::drafter(stbl_model *m, const CkptMeta &g, ui
     d->row_d = (uint16_t *)dalloc(D / 2);
     CK(cudaMallocHost(&d->row_h, D * 2));
     d->cal.ext = d->block();  // no longer block (STBL_DRAFT_EXT)
-    // The acceptance curve (cal3, scripts/glm/cal3-2026-11-22.md in the notes): P(draft k right | the drafts before it right)
+    // The acceptance curve (fitted 2026-11-22): P(draft k right | the drafts before it right)
     // = sigmoid(-0.8109 + 0.5744 margin), margin = the main output head's top 1 - top 2 on the draft; the MTP head has no
     // confidence output (confidence() is 0). Fitted on 91 prompts of scripts/prompts_train.json outside the speed suite
     // (13,377 drafts, every round verifying all 3); mg_gate, screen_c and the price priors stay DSpark's.

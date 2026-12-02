@@ -224,7 +224,7 @@ std::unique_ptr<Drafter> HyRecipe::drafter(stbl_model *m, const CkptMeta &g, uin
     d->cal.ext = d->block();  // no longer block than the one it was trained on (STBL_DRAFT_EXT)
     // conf auto's acceptance curve P = sigmoid(a + b x margin) (DFly has no confidence output), fitted on prompts kept apart
     // from every evaluation sample: scripts/prompts_train.json less 5 on the same topics as the 13 speed samples or the
-    // ablation's held-out ones, 91 prompts x 192 tokens, every draft verified (stblarge-hy4-cal3, 11-22: 14911 drafts, log loss
+    // ablation's held-out ones, 91 prompts x 192 tokens, every draft verified (fitted 11-22: 14911 drafts, log loss
     // 0.4637; the withdrawn cal2 curve -1.3518 / 0.5692, fitted on 10 of the speed samples, 0.4659; DSpark's 0.4742)
     d->cal.mg_w[0] = 0.0, d->cal.mg_w[1] = -1.1732, d->cal.mg_w[2] = 0.5639;
     return d;

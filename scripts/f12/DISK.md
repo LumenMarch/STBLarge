@@ -10,8 +10,8 @@
 - `scripts/ent/run.sh` writes about 0.7 GB into an empty OUT and refuses an OUT that holds a previous run.
 - Both scripts refuse to start with less than 10 GB free where OUT is; `run.sh` also needs 20 GB for a first run. Each prints how
   much its OUT takes at the end.
-- For scripts of this kind (other lines' copies, such as a resident-weights check built on `run.sh`):
+- For scripts of this kind (for example a resident-weights check built on `run.sh`):
   - Use one fixed output directory that a rerun writes over. Never make a new `try` / timestamped directory per run.
   - Check `df` before writing anything over 200 MB.
   - Make stand-ins sparse (truncate, then write only the filled parts). Copy large files with `cp -c` (APFS clone) or symlink them.
-  - Never remove a previous run's output yourself: report it and let the person decide.
+  - Do not delete a previous run's output automatically: fix the output directory and check the free space before writing.

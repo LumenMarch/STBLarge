@@ -30,7 +30,7 @@ void stbl_glm_hc_mean(float *out, const float *S, int hc, int dim, int n, cudaSt
 // ---- KDA (kernels_kda.cu): Glm5NextTextLinearAttention, recurrent path (recurrent_kimi_delta_attention) for every position
 // The causal short convolution with SiLU on n positions pos0 ..: x [3][n][ch / 3] (the q, k, v projections, BF16 values; channel
 // c of position j is x[c / (ch / 3)][j][c % (ch / 3)]), w [ch][kw]
-// (the checkpoint's BF16 values: under the FP8 quantizer conv1d stays BF16, ref/glm-ref progress 2-3); ring [R][ch]: the
+// (the checkpoint's BF16 values: under the FP8 quantizer conv1d stays BF16, as the reference runs it); ring [R][ch]: the
 // convolution inputs of position p in row p % R (zeros before position 0; the history is read before any row is written).
 // out[j][c] = bf16(silu(bf16(sum over t of w[c][t] * in(pos0 + j - (kw - 1) + t)))) (the BF16 conv's fp32 sums, BF16 output,
 // silu in BF16); write: the positions' inputs go into the ring (the last R of them).

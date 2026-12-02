@@ -94,7 +94,7 @@ inline uint32_t encode_rows(const uint8_t *w, int k, int r0, int r1, uint8_t *co
 }
 
 #if defined(__ARM_NEON)
-// encode_rows with NEON, the same bytes out (scripts/p7/p7cpu checks it against encode_rows). base_in: the rows' bases already
+// encode_rows with NEON, the same bytes out (a host-only test checks it against encode_rows). base_in: the rows' bases already
 // chosen (scheme 2's converter can store them beside the coded experts), or null: chosen here (pick_base).
 inline uint32_t encode_rows_neon(const uint8_t *w, int k, int r0, int r1, uint8_t *codes, uint8_t *base, uint32_t *rowoff, uint16_t *cur,
                                  uint8_t *exc, uint32_t exc_at, const uint8_t *base_in = nullptr) {
@@ -177,7 +177,7 @@ inline uint32_t idx_at(const uint8_t *blk, int j) {  // value j (0..127) of a bl
     return v & 7;
 }
 
-// The plain row-order decode (the reference; the kernel's order is simulated in scripts/p7/test_p7.py).
+// The plain row-order decode (the reference; the kernel's order is simulated in a host-only test).
 inline void decode_rows(const uint8_t *codes, const uint8_t *base, const uint32_t *rowoff, const uint8_t *exc, int k, int r0, int r1,
                         uint8_t *w) {
     const int nblk = k / kB;

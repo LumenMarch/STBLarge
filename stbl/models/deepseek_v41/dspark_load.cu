@@ -2,7 +2,7 @@
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
 // The DSpark draft head's shape from config.json's dspark_* keys (DeepSeek-V4.1-Flash: a block of 5, noise token 128799,
-// target layers 37 / 38 / 39, 128 experts, top 3, 3 blocks, markov rank 256; scripts/generic_v1/draft_cfg.cpp checks them).
+// target layers 37 / 38 / 39, 128 experts, top 3, 3 blocks, markov rank 256; a host-only check confirms them).
 DsDraftCfg ds_draft_cfg(const CkptMeta &g) {
     DsDraftCfg d;
     d.block = (int)g.u32("dspark_block_size");

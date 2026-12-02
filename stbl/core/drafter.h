@@ -21,7 +21,7 @@ struct DraftRule {
 // verifying all its drafts (fitted offline on runs recorded 2026-11-22): mg_w on 13,984
 // drafts of the 5-position block (log loss 0.3984; leave-one-kind-out 0.3988), ext_bias on 1,157 sixth and seventh drafts
 // of the 7-position block (95% interval -0.40 .. -0.10). acc_a / acc_b: fitted on 96 prompts of 21 kinds (2026-11-06); mg_gate:
-// sim/conf_price_eval.py.
+// an offline replay of the drafts' prices.
 struct DraftCalib {
     // P(draft right | the drafts before it right) = sigmoid(acc_a conf + acc_b); with STBL_CONF_MARGIN
     // sigmoid(mg_w[0] conf + mg_w[1] + mg_w[2] margin), margin = top 1 - top 2 of logits + bias. mg_gate: the margin the
