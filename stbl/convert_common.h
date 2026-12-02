@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -160,12 +161,27 @@ inline std::string identity(const StDir &f, const std::string &ckpt, const std::
     return s;
 }
 
-// Writes text to dir/name through name.part (fsync, rename, fsync of the directory): the last step of a converter.
+// An exclusive lock on dir (flock on a descriptor of it, held until the process ends): two runs into one directory would write
+// over each other's part files, so the second stops (exit 8). Nothing is created for it.
+inline void lock_dir(const std::string &dir) {
+    const int fd = ::open(dir.c_str(), O_RDONLY);
+    if (fd < 0) die(2, "cannot open " + dir);
+    if (flock(fd, LOCK_EX | LOCK_NB)) die(8, "another run is converting into " + dir + " (it holds the directory's lock): not run");
+}
+
+// Writes text to dir/name through name.part (fsync, rename, fsync of the directory): the last step of a converter. A name.part
+// already there (dir/name is not: every converter returns before this when it is) is a run cut short in this step: written over.
+// CONV_STOP_FINAL (tests) stops after name.part is written, before the rename (exit 7).
 inline void write_final(const std::string &dir, const std::string &name, const std::string &text) {
     const std::string mp = dir + "/" + name + ".part";
-    FILE *mf = fopen(mp.c_str(), "wx");
+    FILE *mf = fopen(mp.c_str(), "w");
     if (!mf || fwrite(text.data(), 1, text.size(), mf) != text.size() || fflush(mf) || fsync(fileno(mf))) die(5, "cannot write " + mp);
     fclose(mf);
+    if (getenv("CONV_STOP_FINAL")) {
+        printf("%s: stopped before renaming %s (CONV_STOP_FINAL)\n", g_prog, mp.c_str());
+        fflush(stdout);
+        _exit(7);
+    }
     if (rename(mp.c_str(), (dir + "/" + name).c_str())) die(5, "cannot rename " + mp);
     fsync_path(dir);
 }

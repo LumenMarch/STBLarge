@@ -18,11 +18,13 @@
 //   build: g++ -O3 -std=c++17 -pthread -I<src> entxconv.cpp -o entxconv
 //   entxconv [--threads N] [--layout x4|x64] [--layers L,L...] [--experts N] [--group N] [--min-free-gb G] [--write seq|par] SRC OUT
 // Exit: 0 done (or already done); 2 usage / input; 3 not enough free space; 5 a check failed or a rerun cannot resume;
-// 6 stopped by ENTXCONV_STOP_AFTER=N layers (tests); 7 stopped mid-layer by ENTXCONV_STOP_MID=1 (tests).
+// 6 stopped by ENTXCONV_STOP_AFTER=N layers (tests); 7 stopped mid-layer by ENTXCONV_STOP_MID=1 (tests); 8 another run is converting
+// into OUT.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -236,6 +238,12 @@ int main(int argc, char **argv) {
 
     // resume
     if (mkdir(out.c_str(), 0775) && errno != EEXIST) die(2, "cannot make " + out);
+    {  // an exclusive lock on OUT (flock, held until the process ends): two runs into one directory would cut back and append to
+       // each other's part files, so the second stops (exit 8)
+        const int lk = open(out.c_str(), O_RDONLY);
+        if (lk < 0) die(2, "cannot open " + out);
+        if (flock(lk, LOCK_EX | LOCK_NB)) die(8, "another run is converting into " + out + " (it holds the directory's lock): not run");
+    }
     const std::string prog = out + "/progress.tsv", idxp = out + "/index.bin.part", stp = out + "/stats.tsv.part";
     size_t done = 0;
     uint64_t idx_bytes = 0, st_bytes = 0, coded_total = 0, disk_total = 0, alloc_total = 0, asis_total = 0, src_total = 0, src_disk_total = 0;

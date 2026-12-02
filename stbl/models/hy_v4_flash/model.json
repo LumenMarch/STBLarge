@@ -3,5 +3,24 @@
   "dir": "~/models/Hy4-flash",
   "repo": "tencent/Hy4-flash",
   "download": "about 441 GB",
-  "expert_tensors": ["model.layers.{L}.mlp.experts.gate_up_proj", "model.layers.{L}.mlp.experts.down_proj"]
+  "expert_tensors": ["model.layers.{L}.mlp.experts.gate_up_proj", "model.layers.{L}.mlp.experts.down_proj"],
+  "convert": [
+    {"name": "f12", "copy": ".f12", "done": "f12.manifest", "format": "stbl-f12 1", "switch": "STBL_F12", "make": ["f12conv"], "gb": 224.6, "need_gb": 324.5,
+     "run": ["{python}", "{stbl}/cli.py", "f12-convert", "{ckpt}"]},
+    {"name": "f12res", "copy": ".f12res", "done": "res.manifest", "format": "stbl-f12res 2", "switch": "STBL_F12_RES", "make": ["f12resconv"], "gb": 9.4, "need_gb": 110,
+     "run": ["{stbl}/f12resconv", "--model-type", "hy_v4_flash", "{ckpt}", "{ckpt}.f12res",
+             "model.layers.{L}.self_attn.linear_gate.weight", "model.layers.{L}.self_attn.q_b_proj.weight",
+             "model.layers.{L}.self_attn.o_proj.weight", "model.layers.{L}.mlp.shared_experts.gate_proj.weight",
+             "model.layers.{L}.mlp.shared_experts.up_proj.weight", "model.layers.{L}.mlp.shared_experts.down_proj.weight",
+             "model.layers.{L}.mlp.routed_expert_down_proj.weight", "model.layers.{L}.mlp.routed_expert_up_proj.weight",
+             "model.layers.{L}.mlp.gate_proj.weight", "model.layers.{L}.mlp.up_proj.weight",
+             "model.layers.{L}.engram_layer.key_projs.0.weight", "model.layers.{L}.engram_layer.key_projs.1.weight",
+             "model.layers.{L}.engram_layer.key_projs.2.weight", "model.layers.{L}.engram_layer.key_projs.3.weight",
+             "model.layers.{L}.engram_layer.value_proj.weight", "model.dfly_layers.{L}.self_attn.q_b_proj.weight",
+             "model.dfly_layers.{L}.self_attn.linear_gate.weight", "model.dfly_layers.{L}.self_attn.o_proj.weight",
+             "model.dfly_layers.{L}.mlp.gate_proj.weight", "model.dfly_layers.{L}.mlp.up_proj.weight",
+             "model.dfly_layers.{L}.mlp.down_proj.weight", "model.dfly_layers.mtp_fusion.eh_proj.weight",
+             "model.dfly_layers.hidden_correction.gate_proj.weight", "model.dfly_layers.hidden_correction.up_proj.weight",
+             "model.dfly_layers.hidden_correction.down_proj.weight"]}
+  ]
 }

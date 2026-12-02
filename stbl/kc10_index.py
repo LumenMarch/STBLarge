@@ -7,6 +7,33 @@ import struct
 import uuid
 
 
+def valid(crc, target, mid, name):
+    """The index file matches: its magic, the x64 manifest's CRC32C, the layer file name's and the payload's (what the engine
+    checks when it loads it). Nothing here tells which version of the index computation made it: a change to that computation
+    must change the magic (KC10IDX1), or --check / --keep-valid take the old indexes as current."""
+    try:
+        data = target.read_bytes()
+    except OSError:  # missing, unreadable, or not a file
+        return False
+    namebytes = name.encode()
+    return (len(data) >= 20 and data[:8] == b"KC10IDX1" and
+            struct.unpack_from("<III", data, 8) == (mid, crc(namebytes, len(namebytes)), crc(data[20:], len(data) - 20)))
+
+
+def check(a, out):
+    """0 when every layer of the x64 manifest has a matching index, else 1 (the missing ones printed)."""
+    lib = C.CDLL(str(a.lib.resolve()))
+    crc = lib.stbl_entx_crc32c
+    crc.argtypes, crc.restype = [C.c_void_p, C.c_uint64], C.c_uint32
+    man = (a.x64/"entx.manifest").read_bytes()
+    mid = crc(man, len(man))
+    names = [line.split()[2] for line in man.decode().splitlines() if line.split()[:1] == ["layer"]]
+    bad = [n for n in names if not valid(crc, out/(n+".kc10"), mid, n)]
+    for n in bad:
+        print(f"kc10_index: {out/(n+'.kc10')} missing or not of this x64 store", flush=True)
+    return 1 if bad or not names else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--x64", type=Path, required=True)
@@ -14,8 +41,16 @@ def main():
     ap.add_argument("--lib", type=Path, default=Path(__file__).with_name("libstbl.so"))
     ap.add_argument("--index-dir", type=Path, help="index output directory (default: x64 directory)")
     ap.add_argument("--layer", type=int, help="convert just this manifest layer")
+    ap.add_argument("--check", action="store_true", help="write nothing: exit 0 when every layer's index matches this x64 store "
+                    "(the header the engine checks: identity and CRC32C), 1 otherwise")
+    ap.add_argument("--keep-valid", action="store_true", help="leave each layer whose index already matches this x64 store as it is")
     a = ap.parse_args()
     out = a.index_dir or a.x64
+    if a.check:
+        try:
+            raise SystemExit(check(a, out))
+        except (OSError, ValueError, IndexError) as e:
+            raise SystemExit(f"kc10_index: {e}")
     out.mkdir(parents=True, exist_ok=True)
     lib = C.CDLL(str(a.lib.resolve()))
     crc = lib.stbl_entx_crc32c
@@ -42,6 +77,9 @@ def main():
     for layer,name,order in layers:
         if Path(name).name != name:
             raise ValueError(name)
+        if a.keep_valid and valid(crc, out/(name+".kc10"), mid, name):
+            print(f"{out/(name+'.kc10')} kept", flush=True)
+            continue
         result = bytearray()
         for p,_,nb,rows,k,start in entries("seg"):
             p,nb,rows,k,start = map(int,(p,nb,rows,k,start))

@@ -14,15 +14,23 @@
 // 32 experts at a time, then reads them back from the drive (O_DIRECT), decodes and compares with the official bytes; only
 // then is Lnnn.ent.part renamed. The coding threads only code; one writer thread writes the coded pieces in file order
 // (ordered_writer.h), so a layer file lies on the drive in order (--write par: every coding thread writes its own pieces at once,
-// the old way, kept for comparisons only; the files' bytes are the same either way). A rerun resumes after progress.tsv's last layer; it stops at a layer file or part files past
-// that point (a run that died mid-layer: left for a person to look at).
+// the old way, kept for comparisons only; the files' bytes are the same either way). A rerun resumes after progress.tsv's last layer
+// (its complete lines are the record of the layers done; their files and the part files up to the recorded ends are never written
+// again). What a run of this converter cut short leaves past that record is redone over: the first layer not in progress.tsv (its
+// Lnnn.ent.part, or its Lnnn.ent when the run stopped between the rename and the progress line; the file is made anew, holes and
+// all), the index / tables / stats part files' bytes past the recorded ends (cut back), a last progress line without its newline
+// (cut off), and, once every layer is recorded, the final names the part files already had or a manifest's .part. Anything else
+// stops the rerun (a file of a later layer, a part file shorter than recorded, part files without progress.tsv). The bytes are
+// those of one run that never stopped.
 // The model-level gate: the bytes on the drive (padded) at most 0.95 of the bytes as is; otherwise no manifest (exit 4).
 //   build: make entconv (stbl/Makefile)
 //   entconv [--threads N] [--group N] [--min-free-gb G] [--tag TEXT] [--model-type T] [--write seq|par] CKPT OUT PATTERN...
 // PATTERN: one matrix kind of a MoE layer, in the engine's slot order: {L} the layer; with {E} a 2-D FP8 tensor per expert
 // (GLM-5.3-Flash), without it a 3-D FP8 tensor [experts][rows][k]. Every matrix a multiple of 2 MiB.
 // Exit: 0 done (or already done), 2 usage / input, 3 not enough free space, 4 gate not met, 5 a check failed or a rerun cannot resume,
-// 6 stopped after ENTCONV_STOP_AFTER=N layers of this run (tests).
+// 6 stopped after ENTCONV_STOP_AFTER=N layers of this run (tests), 7 stopped in this run's first layer by ENTCONV_STOP_MID=S (tests:
+// S 1 after its first group is written, 2 after the part files took its data, 3 after its rename; 4 between the final renames),
+// 8 another run is converting into OUT.
 #include <chrono>
 
 #include "convert_common.h"
@@ -148,14 +156,18 @@ int main(int argc, char **argv) {
            E, ns, (unsigned long long)stride, (unsigned long long)PE, raw_total / 1e9);
     if (layers.size() * ns > 65535) die(2, "too many code tables");
 
-    // resume: progress.tsv's layers, the part files at their recorded sizes
+    // resume: progress.tsv's complete lines are the layers done; the part files at their recorded ends (what is past them, cut back)
     if (mkdir(out.c_str(), 0775) && errno != EEXIST) die(2, "cannot make " + out);
+    lock_dir(out);
     const std::string prog = out + "/progress.tsv", idxp = out + "/index.bin.part", tabp = out + "/tables.bin.part", stp = out + "/stats.tsv.part";
     size_t done = 0;
-    uint64_t stats_bytes = 0, coded_total = 0, disk_total = 0, alloc_total = 0;
+    uint64_t stats_bytes = 0, coded_total = 0, disk_total = 0, alloc_total = 0, prog_bytes = 0;
     if (FILE *pf = fopen(prog.c_str(), "r")) {
         char line[512];
         while (fgets(line, sizeof line, pf)) {
+            const size_t n = strlen(line);
+            if (!n || line[n - 1] != '\n') break;  // a line cut short: not a record
+            prog_bytes += n;
             int L;
             unsigned long long cb, db, ab, sb;
             if (sscanf(line, "layer %d %*s %llu %llu %llu %llu", &L, &cb, &db, &ab, &sb) != 5) continue;
@@ -166,13 +178,29 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < done; i++)
         if (file_size(out + "/" + layer_file(layers[i].L)) != stride * E) die(5, layer_file(layers[i].L) + ": missing or of another size");
-    if (done) {
-        if (file_size(idxp) != done * (uint64_t)E * PE * sizeof(IndexEntry) || file_size(tabp) != done * (uint64_t)ns * 16 || file_size(stp) != stats_bytes)
-            die(5, "the index / tables / stats part files do not end where progress.tsv says: a run stopped mid-layer; look before rerunning");
-        printf("entconv: resuming after layer %d (%zu of %zu done)\n", layers[done - 1].L, done, layers.size());
-    } else if (exists(idxp) || exists(tabp) || exists(stp)) {
-        die(5, "part files without progress.tsv: look before rerunning");
+    if (!exists(prog) && (exists(idxp) || exists(tabp) || exists(stp))) die(5, "part files without progress.tsv: look before rerunning");
+    if (exists(prog) && file_size(prog) > prog_bytes) {
+        if (truncate(prog.c_str(), (off_t)prog_bytes)) die(5, "cannot cut back " + prog);
+        printf("entconv: progress.tsv: a last line cut short, cut off\n");
     }
+    for (size_t i = done + 1; i < layers.size(); i++) {  // only the first layer not recorded can be a cut-short run's
+        const std::string fn = layer_file(layers[i].L);
+        if (exists(out + "/" + fn) || exists(out + "/" + fn + ".part")) die(5, fn + "(.part) of a later layer than a rerun redoes: look before rerunning");
+    }
+    {  // the part files: at least what progress.tsv records (past that: the unrecorded layer's, cut back); once every layer is
+       // recorded, a final name in place of a part file of the recorded size is the cut-short run's rename
+        const uint64_t want[3] = {done * (uint64_t)E * PE * sizeof(IndexEntry), done * (uint64_t)ns * 16, stats_bytes};
+        const char *nm[3] = {"index.bin", "tables.bin", "stats.tsv"};
+        for (int i = 0; i < 3; i++) {
+            const std::string part = out + "/" + nm[i] + ".part", fin = out + "/" + nm[i];
+            if (!exists(part) && done == layers.size() && file_size(fin) == want[i]) continue;
+            if (exists(fin)) die(5, fin + " exists before every layer is recorded: look before rerunning");
+            const uint64_t have = exists(part) ? file_size(part) : 0;
+            if (have < want[i]) die(5, part + " is shorter than progress.tsv records: look before rerunning");
+            if (have > want[i] && truncate(part.c_str(), (off_t)want[i])) die(5, "cannot cut back " + part);
+        }
+    }
+    if (done) printf("entconv: resuming after layer %d (%zu of %zu done)\n", layers[done - 1].L, done, layers.size());
     {
         const double fb = free_bytes(out), need = 0.86 * stride * E * (layers.size() - done) + min_free_gb * 1e9;
         printf("entconv: free %.1f GB, need about %.1f GB (%.0f GB kept free)\n", fb / 1e9, need / 1e9, min_free_gb);
@@ -189,8 +217,13 @@ int main(int argc, char **argv) {
                     if (d < 0) die(2, "cannot open " + f.paths[sh]);
                     sfd[sh] = d;
                 }
-    FILE *fi = fopen(idxp.c_str(), "ab"), *ft = fopen(tabp.c_str(), "ab"), *fs = fopen(stp.c_str(), "ab"), *fp = fopen(prog.c_str(), "a");
-    if (!fi || !ft || !fs || !fp) die(5, "cannot open the part files in " + out);
+    FILE *fi = nullptr, *ft = nullptr, *fs = nullptr, *fp = nullptr;
+    if (done < layers.size()) {
+        fi = fopen(idxp.c_str(), "ab"), ft = fopen(tabp.c_str(), "ab"), fs = fopen(stp.c_str(), "ab"), fp = fopen(prog.c_str(), "a");
+        if (!fi || !ft || !fs || !fp) die(5, "cannot open the part files in " + out);
+    }
+    const char *stop_mid = getenv("ENTCONV_STOP_MID");  // tests
+    const int stop_at = stop_mid ? atoi(stop_mid) : 0;
     const uint64_t cap = (ent::max_coded(ent::kPiece) + kAlign - 1) / kAlign * kAlign;
     std::vector<Buf> wbuf(g_threads), rbuf(g_threads);
     std::vector<std::vector<uint8_t>> tmp(g_threads, std::vector<uint8_t>(ent::kSubVals + 16)), dec(g_threads, std::vector<uint8_t>(ent::kPiece));
@@ -214,7 +247,10 @@ int main(int argc, char **argv) {
     for (size_t li = done; li < layers.size(); li++) {
         const Layer &ly = layers[li];
         const std::string fn = layer_file(ly.L), fin = out + "/" + fn, fpart = fin + ".part";
-        if (exists(fpart) || exists(fin)) die(5, fn + "(.part) exists past progress.tsv: a run stopped mid-layer; look before rerunning");
+        if (exists(fpart) || exists(fin)) {
+            if (li != done) die(5, fn + "(.part) exists past progress.tsv: look before rerunning");
+            printf("entconv: layer %d: %s from a run cut short (not in progress.tsv): made again over it\n", ly.L, (exists(fpart) ? fn + ".part" : fn).c_str());
+        }
         if (free_bytes(out) < (double)stride * E + min_free_gb * 1e9) {
             printf("entconv: free space below a layer as is + %.0f GB before layer %d\n", min_free_gb, ly.L);
             return 3;
@@ -243,7 +279,7 @@ int main(int argc, char **argv) {
         }
         const uint16_t tid0 = (uint16_t)(li * ns);
         // pass 2: code, write, read back, compare
-        const int wfd = open_direct(fpart, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        const int wfd = open_direct(fpart, O_WRONLY | O_CREAT | O_TRUNC, 0664);
         if (wfd < 0) die(5, "cannot create " + fpart);
         std::vector<IndexEntry> lidx((size_t)E * PE);
         uint64_t l_coded = 0, l_disk = 0, l_raw_pieces = 0;
@@ -309,6 +345,10 @@ int main(int argc, char **argv) {
             });
             close(rfd);
             if (differ) die(5, "layer " + std::to_string(ly.L) + ": " + std::to_string(differ.load()) + " pieces read back differ");
+            if (stop_at == 1 && li == done) {
+                printf("entconv: stopped in layer %d after its first group (ENTCONV_STOP_MID)\n", ly.L);
+                return 7;
+            }
         }
         if (ftruncate(wfd, (off_t)(stride * E)) || fdatasync(wfd)) die(5, "cannot set the size of " + fpart);
         close(wfd);
@@ -334,8 +374,16 @@ int main(int argc, char **argv) {
             fwrite(lstats.data(), 1, lstats.size(), fs) != lstats.size() || fflush(fi) || fflush(ft) || fflush(fs) || fsync(fileno(fi)) ||
             fsync(fileno(ft)) || fsync(fileno(fs)))
             die(5, "cannot write the part files");
+        if (stop_at == 2 && li == done) {
+            printf("entconv: stopped in layer %d before its rename (ENTCONV_STOP_MID)\n", ly.L);
+            return 7;
+        }
         if (rename(fpart.c_str(), fin.c_str())) die(5, "cannot rename " + fpart);
         fsync_path(out);
+        if (stop_at == 3 && li == done) {
+            printf("entconv: stopped in layer %d before its progress line (ENTCONV_STOP_MID)\n", ly.L);
+            return 7;
+        }
         coded_total += l_coded, disk_total += l_disk, alloc_total += alloc, stats_bytes += lstats.size();
         fprintf(fp, "layer %d %s %llu %llu %llu %llu\n", ly.L, fn.c_str(), (unsigned long long)l_coded, (unsigned long long)l_disk,
                 (unsigned long long)alloc, (unsigned long long)stats_bytes);
@@ -353,7 +401,8 @@ int main(int argc, char **argv) {
             return 6;
         }
     }
-    fclose(fi), fclose(ft), fclose(fs), fclose(fp);
+    for (FILE *x : {fi, ft, fs, fp})
+        if (x) fclose(x);
     const double ratio = (double)disk_total / raw_total;
     printf("entconv: %.1f GB as is -> %.1f GB coded, %.1f GB on the drive (%.4f), %.1f GB allocated\n", raw_total / 1e9, coded_total / 1e9,
            disk_total / 1e9, ratio, alloc_total / 1e9);
@@ -368,7 +417,8 @@ int main(int argc, char **argv) {
     man += "experts " + std::to_string(E) + "\nexpert_stride " + std::to_string(stride) + "\npieces " + std::to_string(PE) + "\nsegs " +
            std::to_string(ns) + "\n";
     // the index and the tables tied to the manifest by their CRC32C (the load checks both whole)
-    for (const auto &[key, path] : {std::make_pair("index_crc32c ", idxp), std::make_pair("tables_crc32c ", tabp)}) {
+    for (const auto &[key, part] : {std::make_pair("index_crc32c ", idxp), std::make_pair("tables_crc32c ", tabp)}) {
+        const std::string path = exists(part) ? part : part.substr(0, part.size() - 5);  // renamed by a run cut short at the renames below
         FILE *fc = fopen(path.c_str(), "rb");
         if (!fc) die(5, "cannot read " + path);
         std::vector<uint8_t> b(1 << 20);
@@ -394,7 +444,12 @@ int main(int argc, char **argv) {
     man += tot;
     for (const char *nm : {"index.bin", "tables.bin", "stats.tsv"}) {
         const std::string from = out + "/" + nm + ".part", to = out + "/" + nm;
+        if (!exists(from) && exists(to)) continue;  // renamed by a run cut short here (its size checked above)
         if (exists(to) || rename(from.c_str(), to.c_str())) die(5, std::string("cannot rename ") + nm + ".part");
+        if (stop_at == 4) {
+            printf("entconv: stopped after renaming %s.part (ENTCONV_STOP_MID)\n", nm);
+            return 7;
+        }
     }
     write_final(out, "ent.manifest", man);
     printf("entconv: done in %.0f s: %s/ent.manifest\n", secs(), out.c_str());

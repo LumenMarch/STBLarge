@@ -5,5 +5,18 @@
   "download": "about 306 GiB",
   "expert_tensors": ["model.language_model.layers.{L}.mlp.experts.{E}.gate_proj.weight",
                      "model.language_model.layers.{L}.mlp.experts.{E}.up_proj.weight",
-                     "model.language_model.layers.{L}.mlp.experts.{E}.down_proj.weight"]
+                     "model.language_model.layers.{L}.mlp.experts.{E}.down_proj.weight"],
+  "convert": [
+    {"name": "ent", "copy": ".ent", "done": "ent.manifest", "format": "stbl-ent 1", "until": "entx64", "make": ["entconv"], "gb": 257.2, "need_gb": 368.1,
+     "run": ["{python}", "{stbl}/cli.py", "ent-convert", "{ckpt}"]},
+    {"name": "entx64", "copy": ".entx64", "done": "entx.manifest", "format": "stbl-entx 1", "switch": "STBL_ENT", "make": ["entxconv"], "gb": 258.6, "need_gb": 368.1,
+     "run": ["{python}", "{stbl}/cli.py", "entx-convert", "{ckpt}"]},
+    {"name": "kc10", "copy": ".entx64", "switch": ["STBL_P7C_INDEX_DIR", "STBL_ENT"], "make": ["libstbl.so"], "gb": 0.3, "need_gb": 0.3,
+     "check": ["{python}", "-B", "{stbl}/kc10_index.py", "--ckpt", "{ckpt}", "--x64", "{ckpt}.entx64", "--check"],
+     "run": ["{python}", "-B", "{stbl}/kc10_index.py", "--ckpt", "{ckpt}", "--x64", "{ckpt}.entx64", "--keep-valid"]},
+    {"name": "f12res", "copy": ".f12res", "done": "res.manifest", "format": "stbl-f12res 2", "switch": "STBL_F12_RES", "make": ["f12resconv"], "gb": 6.9, "need_gb": 107.4,
+     "run": ["{stbl}/f12resconv", "--model-type", "glm5_next", "--not-bf16", "pass", "{ckpt}", "{ckpt}.f12res",
+             "model.language_model.layers.{L}.self_attn.q_proj.weight", "model.language_model.layers.{L}.self_attn.k_proj.weight",
+             "model.language_model.layers.{L}.self_attn.v_proj.weight", "model.language_model.layers.{L}.self_attn.o_proj.weight"]}
+  ]
 }

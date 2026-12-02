@@ -3,8 +3,10 @@
 // beside the checkpoint (`<checkpoint>.f12res`, what STBL_F12_RES=1 reads and a load without the switch uses; the checkpoint is only read), then res.manifest (written last: the
 // checkpoint's identity as conv::identity writes it, and per matrix its tensor, shard, offset, shape, block offset, block bytes
 // escapes and CRC32C). res.bin is written as res.bin.part (all-zero 4 KiB pages left as holes), every block read back from the drive (O_DIRECT where the file system has
-// it), decoded and compared byte for byte with the official bytes, and only then renamed. No resume: a run takes about a
-// minute; a res.bin.part left by a run that died stops the next (left for a person to look at).
+// it), decoded and compared byte for byte with the official bytes, and only then renamed. res.manifest is the only record of a
+// finished run: without it, a res.bin.part or res.bin in OUT is what a run of this converter cut short left, and the rerun makes
+// res.bin anew over it (the part file truncated first, so no page of the old one stays where the new one leaves a hole; the
+// rename replaces a res.bin). The bytes are those of one run that never stopped.
 //   build: make f12resconv (stbl/Makefile)
 //   f12resconv [--min-free-gb G] [--tag TEXT] [--model-type T] [--skip-shape ROWSxK ...] [--not-bf16 stop|pass] CKPT OUT PATTERN...
 // PATTERN: a 2-D BF16 tensor name with {L} for the layer number; every L from 0 up whose tensor exists. A PATTERN without {L} is
@@ -14,7 +16,8 @@
 // --skip-shape (repeatable): matrices of that shape stay BF16 (a shape on which the wv12 kernel is not faster enough; the
 // measurement decides it, not this program). The manifest names each of them on a skip line (tensor, shard, offset, shape) and
 // the options on its scope line, so the load takes exactly these as BF16 and refuses a matrix that is on neither kind of line.
-// Exit: 0 done (or already done), 2 usage / input, 3 not enough free space, 5 a check failed or a run left a part file.
+// Exit: 0 done (or already done), 2 usage / input, 3 not enough free space, 5 a check failed, 7 stopped by F12RESCONV_STOP_MID=S
+// (tests: S 1 after the first matrix is written, 2 after the rename), 8 another run is converting into OUT.
 #include <chrono>
 #include <set>
 
@@ -115,8 +118,12 @@ int main(int argc, char **argv) {
     uint64_t raw_total = 0;
     for (const Mat &m : mats) raw_total += m.raw;
     if (mkdir(out.c_str(), 0775) && errno != EEXIST) die(2, "cannot make " + out);
+    lock_dir(out);
     const std::string fin = out + "/res.bin", fpart = fin + ".part";
-    if (exists(fpart) || exists(fin)) die(5, "res.bin(.part) exists without res.manifest: a run stopped midway; look before rerunning");
+    if (exists(fpart) || exists(fin))
+        printf("f12resconv: %s without res.manifest: left by a run cut short; made again over it\n", exists(fpart) ? "res.bin.part" : "res.bin");
+    const char *stop_mid = getenv("F12RESCONV_STOP_MID");  // tests
+    const int stop_at = stop_mid ? atoi(stop_mid) : 0;
     {
         struct statvfs sv;
         if (statvfs(out.c_str(), &sv)) die(2, "statvfs " + out);
@@ -132,7 +139,7 @@ int main(int argc, char **argv) {
             if (d < 0) die(2, "cannot open " + f.paths[m.shard]);
             sfd[m.shard] = d;
         }
-    const int wfd = open_direct(fpart, O_WRONLY | O_CREAT | O_EXCL, 0664);
+    const int wfd = open_direct(fpart, O_WRONLY | O_CREAT | O_TRUNC, 0664);
     if (wfd < 0) die(5, "cannot create " + fpart);
     Buf sbuf, bbuf, rbuf;
     uint64_t at = 0, esc_total = 0;
@@ -162,10 +169,18 @@ int main(int argc, char **argv) {
         printf("f12resconv: %s %d x %d: %llu escapes (%.2e), %.4f of BF16, verified, %.0f s\n", m.tensor.c_str(), m.rows, m.k,
                (unsigned long long)m.esc, m.esc / ((double)m.rows * m.k), (double)m.bytes / m.raw, secs());
         fflush(stdout);
+        if (stop_at == 1) {
+            printf("f12resconv: stopped after the first matrix (F12RESCONV_STOP_MID)\n");
+            return 7;
+        }
     }
     close(wfd);
     if (rename(fpart.c_str(), fin.c_str())) die(5, "cannot rename " + fpart);
     fsync_path(out);
+    if (stop_at == 2) {
+        printf("f12resconv: stopped after the rename (F12RESCONV_STOP_MID)\n");
+        return 7;
+    }
     std::vector<int> shards;
     for (const auto &kv : sfd) shards.push_back(kv.first);
     for (const Mat &m : skips)
