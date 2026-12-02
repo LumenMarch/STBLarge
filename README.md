@@ -40,53 +40,15 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 
 ### The three models
 
-A model is named by its Hugging Face repo or by a local directory. Hy4-flash and GLM-5.3-Flash need copies that are made once: download the model into a directory of your own, `CKPT` below, written without a `/` at the end.
+A model is named by its Hugging Face repo or by a local directory.
 
-**DeepSeek-V4.1-Flash-1017** (branch `main`; 510 GB download, nothing to prepare)
+**DeepSeek-V4.1-Flash-1017** (510 GB download, nothing to prepare)
 
 ```bash
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 ```
 
-**Hy4-flash** (branch `hy4-final-1123`; 441 GB download, then about 13 minutes and 234 GB for the copies)
-
-```bash
-git checkout hy4-final-1123 && make -C stbl && make -C stbl f12conv f12resconv
-CKPT=~/models/Hy4-flash
-hf download tencent/Hy4-flash --local-dir "$CKPT"
-stblarge f12-convert "$CKPT"
-stbl/f12resconv --model-type hy_v4_flash "$CKPT" "$CKPT.f12res" \
-  'model.layers.{L}.self_attn.linear_gate.weight' 'model.layers.{L}.self_attn.q_b_proj.weight' \
-  'model.layers.{L}.self_attn.o_proj.weight' 'model.layers.{L}.mlp.shared_experts.gate_proj.weight' \
-  'model.layers.{L}.mlp.shared_experts.up_proj.weight' 'model.layers.{L}.mlp.shared_experts.down_proj.weight' \
-  'model.layers.{L}.mlp.routed_expert_down_proj.weight' 'model.layers.{L}.mlp.routed_expert_up_proj.weight' \
-  'model.layers.{L}.mlp.gate_proj.weight' 'model.layers.{L}.mlp.up_proj.weight' \
-  'model.layers.{L}.engram_layer.key_projs.0.weight' 'model.layers.{L}.engram_layer.key_projs.1.weight' \
-  'model.layers.{L}.engram_layer.key_projs.2.weight' 'model.layers.{L}.engram_layer.key_projs.3.weight' \
-  'model.layers.{L}.engram_layer.value_proj.weight' 'model.dfly_layers.{L}.self_attn.q_b_proj.weight' \
-  'model.dfly_layers.{L}.self_attn.linear_gate.weight' 'model.dfly_layers.{L}.self_attn.o_proj.weight' \
-  'model.dfly_layers.{L}.mlp.gate_proj.weight' 'model.dfly_layers.{L}.mlp.up_proj.weight' \
-  'model.dfly_layers.{L}.mlp.down_proj.weight' 'model.dfly_layers.mtp_fusion.eh_proj.weight' \
-  'model.dfly_layers.hidden_correction.gate_proj.weight' 'model.dfly_layers.hidden_correction.up_proj.weight' \
-  'model.dfly_layers.hidden_correction.down_proj.weight'
-stblarge run "$CKPT"
-```
-
-**GLM-5.3-Flash** (branch `glm-final-1123`; 328 GB download, then about 32 minutes and 266 GB for the copies)
-
-```bash
-git checkout glm-final-1123 && make -C stbl && make -C stbl entconv entxconv f12resconv
-CKPT=~/models/GLM-5.3-Flash
-hf download zai-org/GLM-5.3-Flash --local-dir "$CKPT"
-stblarge ent-convert "$CKPT" && stblarge entx-convert "$CKPT"
-python -B stbl/kc10_index.py --ckpt "$CKPT" --x64 "$CKPT.entx64"
-stbl/f12resconv --model-type glm5_next --not-bf16 pass "$CKPT" "$CKPT.f12res" \
-  'model.language_model.layers.{L}.self_attn.q_proj.weight' 'model.language_model.layers.{L}.self_attn.k_proj.weight' \
-  'model.language_model.layers.{L}.self_attn.v_proj.weight' 'model.language_model.layers.{L}.self_attn.o_proj.weight'
-stblarge run "$CKPT"
-```
-
-The conversion needs about 370 GB of free space. `$CKPT.ent` (257 GB) can be deleted afterwards. If the load log shows a copy as `off`, its path did not match. The engine still runs from the original weights, but more slowly.
+**Hy4-flash** and **GLM-5.3-Flash** run on the same engine. Their code is being merged into `main`, and their commands will be listed here when it lands.
 
 ### `stblarge run`
 

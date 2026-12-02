@@ -40,53 +40,15 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 
 ### 三个模型
 
-模型用 Hugging Face 仓库名或本地目录来指定。Hy4-flash 和 GLM-5.3-Flash 需要先做几份副本，只做一次：把模型下载到你自己的目录，即下面的 `CKPT`，末尾不要带 `/`。
+模型用 Hugging Face 仓库名或本地目录来指定。
 
-**DeepSeek-V4.1-Flash-1017** (分支 `main`；下载 510 GB，不需要准备)
+**DeepSeek-V4.1-Flash-1017** (下载 510 GB，不需要准备)
 
 ```bash
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 ```
 
-**Hy4-flash** (分支 `hy4-final-1123`；下载 441 GB，做副本约 13 分钟、234 GB)
-
-```bash
-git checkout hy4-final-1123 && make -C stbl && make -C stbl f12conv f12resconv
-CKPT=~/models/Hy4-flash
-hf download tencent/Hy4-flash --local-dir "$CKPT"
-stblarge f12-convert "$CKPT"
-stbl/f12resconv --model-type hy_v4_flash "$CKPT" "$CKPT.f12res" \
-  'model.layers.{L}.self_attn.linear_gate.weight' 'model.layers.{L}.self_attn.q_b_proj.weight' \
-  'model.layers.{L}.self_attn.o_proj.weight' 'model.layers.{L}.mlp.shared_experts.gate_proj.weight' \
-  'model.layers.{L}.mlp.shared_experts.up_proj.weight' 'model.layers.{L}.mlp.shared_experts.down_proj.weight' \
-  'model.layers.{L}.mlp.routed_expert_down_proj.weight' 'model.layers.{L}.mlp.routed_expert_up_proj.weight' \
-  'model.layers.{L}.mlp.gate_proj.weight' 'model.layers.{L}.mlp.up_proj.weight' \
-  'model.layers.{L}.engram_layer.key_projs.0.weight' 'model.layers.{L}.engram_layer.key_projs.1.weight' \
-  'model.layers.{L}.engram_layer.key_projs.2.weight' 'model.layers.{L}.engram_layer.key_projs.3.weight' \
-  'model.layers.{L}.engram_layer.value_proj.weight' 'model.dfly_layers.{L}.self_attn.q_b_proj.weight' \
-  'model.dfly_layers.{L}.self_attn.linear_gate.weight' 'model.dfly_layers.{L}.self_attn.o_proj.weight' \
-  'model.dfly_layers.{L}.mlp.gate_proj.weight' 'model.dfly_layers.{L}.mlp.up_proj.weight' \
-  'model.dfly_layers.{L}.mlp.down_proj.weight' 'model.dfly_layers.mtp_fusion.eh_proj.weight' \
-  'model.dfly_layers.hidden_correction.gate_proj.weight' 'model.dfly_layers.hidden_correction.up_proj.weight' \
-  'model.dfly_layers.hidden_correction.down_proj.weight'
-stblarge run "$CKPT"
-```
-
-**GLM-5.3-Flash** (分支 `glm-final-1123`；下载 328 GB，做副本约 32 分钟、266 GB)
-
-```bash
-git checkout glm-final-1123 && make -C stbl && make -C stbl entconv entxconv f12resconv
-CKPT=~/models/GLM-5.3-Flash
-hf download zai-org/GLM-5.3-Flash --local-dir "$CKPT"
-stblarge ent-convert "$CKPT" && stblarge entx-convert "$CKPT"
-python -B stbl/kc10_index.py --ckpt "$CKPT" --x64 "$CKPT.entx64"
-stbl/f12resconv --model-type glm5_next --not-bf16 pass "$CKPT" "$CKPT.f12res" \
-  'model.language_model.layers.{L}.self_attn.q_proj.weight' 'model.language_model.layers.{L}.self_attn.k_proj.weight' \
-  'model.language_model.layers.{L}.self_attn.v_proj.weight' 'model.language_model.layers.{L}.self_attn.o_proj.weight'
-stblarge run "$CKPT"
-```
-
-转换时盘上要有约 370 GB 空闲。做完后 `$CKPT.ent`（257 GB）可以删掉。载入日志里某份副本显示 `off`，说明路径没对上。引擎仍能跑，读的是原始权重，会慢一些。
+**Hy4-flash** 和 **GLM-5.3-Flash** 用的是同一个引擎。它们的代码正在合入 `main`，合入后这里会列出它们的命令。
 
 ### `stblarge run`
 
