@@ -7,7 +7,8 @@
 // minute; a res.bin.part left by a run that died stops the next (left for a person to look at).
 //   build: make f12resconv (stbl/Makefile)
 //   f12resconv [--min-free-gb G] [--tag TEXT] [--model-type T] [--skip-shape ROWSxK ...] [--not-bf16 stop|pass] CKPT OUT PATTERN...
-// PATTERN: a 2-D BF16 tensor name with {L} for the layer number; every L from 0 up whose tensor exists.
+// PATTERN: a 2-D BF16 tensor name with {L} for the layer number; every L from 0 up whose tensor exists. A PATTERN without {L} is
+// that one tensor (Hy4-flash's draft head: model.dfly_layers.mtp_fusion.eh_proj.weight, its hidden_correction's three).
 // --not-bf16 (default stop): a matching tensor that is not 2-D BF16 stops the run; pass: it is passed over and counted (GLM-5.3:
 // its MLA layers' FP8 o_proj share the name of the KDA layers' BF16 one), the scope line saying so. The load never sees those.
 // --skip-shape (repeatable): matrices of that shape stay BF16 (a shape on which the wv12 kernel is not faster enough; the
@@ -88,10 +89,11 @@ int main(int argc, char **argv) {
     if (!f.open(ckpt, err)) die(2, err);
     std::vector<Mat> mats, skips;
     for (const std::string &p : pats) {
-        if (p.find("{L}") == std::string::npos) die(2, "pattern without {L}: " + p);
-        for (int L = 0; L < 4096; L++) {
+        const bool one = p.find("{L}") == std::string::npos;  // no {L}: that one tensor, which must exist
+        if (one && !f.tensor(p)) die(2, "no tensor " + p);
+        for (int L = 0; L < (one ? 1 : 4096); L++) {
             std::string name = p;
-            name.replace(name.find("{L}"), 3, std::to_string(L));
+            if (!one) name.replace(name.find("{L}"), 3, std::to_string(L));
             const StTensor *t = f.tensor(name);
             if (!t) continue;
             if (t->type != DT_BF16 || t->dims.size() != 2) {
