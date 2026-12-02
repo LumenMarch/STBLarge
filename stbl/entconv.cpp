@@ -1,4 +1,4 @@
-// entconv: the STBL_ENT converter (core/ent_format.h; design: notes 设计-GLM无损熵编码-2026-11-23.md). Reads a checkpoint's
+// entconv: the STBL_ENT converter (core/ent_format.h, whose header gives the design). Reads a checkpoint's
 // routed-expert FP8 matrices and writes their entropy-coded form into a directory of its own (the checkpoint is only read):
 //   Lnnn.ent     per MoE layer nnn: expert e at e x stride (stride = an expert's bytes as is), its matrices in the order of the
 //                PATTERNs at their offsets as is, and each 2 MiB piece of a matrix at its own offset as is: the coded piece

@@ -43,7 +43,7 @@
 // counts how many of its top M would have covered the next layer's expert misses (stbl_lookahead).
 // STBL_LENS (default 1; 0: this layer's FFN input): the stale-router guess scores the next layer's router on a lens instead of
 // this layer's FFN input: the stream after this layer's attention, read through the next layer's attention-side mHC coefficients recomputed on
-// it (the next layer's FFN reads its stream with those) and the next layer's FFN norm (sim/interp_lens.py V4). Its work
+// it (the next layer's FFN reads its stream with those) and the next layer's FFN norm (the fourth lens variant of an offline study). Its work
 // (lens, router, scores into the pinned lens_h by layer parity) is queued after route_ev, behind its own route2_ev, and the
 // host makes that guess once it needs it (when this layer's demand reads are submitted), so the layer's own routing is not
 // held up.
@@ -133,7 +133,7 @@
 // STBL_DRAFT_EXT=1 (default; 0: off; with STBL_DRAFT_LAZY): after a round whose 5 or more drafts were all kept (stbl_rollback), stbl_draft_auto
 // drafts from a 7-position block (6 noise tokens; the head was trained on 5) and may give up to 7 drafts (ids / conf need
 // room for 7); on code, drafts 6 and 7 are right 0.82 and 0.76 of the time given those before
-// (~/research/stblarge/d7a-2026-11-10). Other rounds keep the 5-position block, whose first drafts do better on prose.
+// (measured 2026-11-10). Other rounds keep the 5-position block, whose first drafts do better on prose.
 // STBL_DS_NOWAIT=mask (default 7: every block; 0: off; bit b: draft block b + 1; STBL_URING, experts in the cache): in a 5-position draft, a draft
 // expert of a masked block that was not in the expert cache when the draft began is left out (its products count as zero, the
 // routing weights unchanged) and read in the background class (pf_bg) instead of waited for; whether an expert counts is

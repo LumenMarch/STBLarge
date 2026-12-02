@@ -3,7 +3,7 @@
 // unit of its own, linked after every other one but stbl/gdec_cpu.cpp (stbl/Makefile), so that the code before keeps its place;
 // the engine reaches it through the C functions stbl_gdec_* below.
 // A warp decodes 32 streams of a sub-block (32 groups of 32 values each, a step's 32 lanes reading 512 consecutive raw-plane bytes
-// and writing 1 KiB): the microbenchmark's x_warp<64, FP8> (notes scripts/lossless/gdec-1127/src/gdbench.cu, its configurations
+// and writing 1 KiB): the microbenchmark's x_warp<64, FP8> (its configurations
 // "S64-xq" / "S64-xt"; the work of core/gdec_core.h's x_init / x_dec / x_put as is, md5 46f97156), checked byte for byte against
 // the CPU decode there. A piece is 64 warp tasks; a block of TPB threads takes TPB / 32 of them a round (a "block task", all of one
 // piece, its code table copied into shared memory first), the launch's block tasks strided over min(block tasks, SMs) blocks.
@@ -39,7 +39,7 @@ struct GdecArgs {
     int n;
 };
 
-// gdbench.cu's x_warp<S, 0> (FP8), as is.
+// The microbenchmark's x_warp<S, 0> (FP8), as is.
 template <int S>
 __device__ __forceinline__ void x_warp_fp8(const gd::PieceDesc &d, const uint32_t *gt, uint32_t part, uint32_t lane) {
     constexpr uint32_t G = gd::kSub / S / 32;
@@ -69,7 +69,7 @@ __global__ void __launch_bounds__(TPB, 1) gdec_kx(const GdecArgs a) {
 }
 
 // STBL_GDEC_P7 (on by default with an x64 directory, STBL_GDEC_AUTO; core/p7c_core.h): the 7-bit cache slots. gdec_k7<TPB, 0> decodes x64 pieces straight into their
-// matrices' 7-bit arrays (the microbenchmark's "S64-xt-p7": gdbench.cu x_warp<64, 1>, core/gdec_core.h x_dec / x_put<1> with the
+// matrices' 7-bit arrays (the microbenchmark's "S64-xt-p7": its x_warp<64, 1>, core/gdec_core.h x_dec / x_put<1> with the
 // warp's escape prefix by shuffles); gdec_k7<TPB, 1> ("pack") writes the same arrays from pieces the CPU decoded (fp8: their FP8
 // bytes in the pinned decode buffer; in: the coded piece, for its sub-block headers), with core/p7c_core.h t_init / t_group in
 // place of the stream decode, so both write the same bytes. A piece's arrays: its matrix's region at mb (p7c::lay), rows v0 / k ..
@@ -500,7 +500,7 @@ int stbl_gdec_selftest(void *ctx, int n, const char *const *paths, const uint64_
 }
 
 // The third version's split of a piece read (core/gdec_store.cu asks for every coded piece): when it lands on each side, when it is
-// needed, and the side with the least lateness plus cost (notes scripts/glm/gdec-1127/计划-第三版-2026-11-27.md §2).
+// needed, and the side with the least lateness plus cost.
 //   need: 0 for a demand piece and a prefetch piece its layer had routed; for another prefetch piece the online slack (read ->
 //         routed) less its deviation; while the slack has fewer than 8 samples, the CPU's landing (it goes to the CPU)
 //   CPU:  ahead x t_item / threads + W_c (+ its deviation)
@@ -552,7 +552,7 @@ void stbl_gdec_q(GdecQ *q, double x) {
     q->q10 = exp(l10), q->q50 = exp(l50), q->q90 = exp(l90);
 }
 
-// The fourth version's split (notes scripts/glm/gdec-1127/计划-第四版-2026-11-27.md §1): landings by quantiles, not mean + deviation.
+// The fourth version's split: landings by quantiles, not mean + deviation.
 //   CPU:  ahead x t_item / threads + W_c's p50 / p90
 //   GPU:  while the main stream is idle (asked, 1): (t_g1 + held x t_gp) x R_i's p50 / p90; else, only with STBL_GDEC_OV=1,
 //         (t_o1 + held x t_op) x R_o's p50 / p90 plus the cost t_op x R_o's p50 x d; without it the CPU

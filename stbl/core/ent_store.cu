@@ -1,5 +1,5 @@
-// STBL_ENT: the routed experts read in their entropy-coded form and decoded by CPU threads as they land (core/ent_format.h; design:
-// notes 设计-GLM无损熵编码-2026-11-23.md). A directory written by the converter (stbl/entconv.cpp, `stblarge ent-convert`) holds, per
+// STBL_ENT: the routed experts read in their entropy-coded form and decoded by CPU threads as they land (core/ent_format.h, whose header gives the
+// design). A directory written by the converter (stbl/entconv.cpp, `stblarge ent-convert`) holds, per
 // expert group, a file with every expert at its offset as is and every 2 MiB piece at its own offset as is, coded (the rest of
 // the 2 MiB a hole). The load points the expert groups' segment tables at those files: the pieces, the cache slots and the
 // expert kernels are as without it. The io_uring reader (uring_loop_ent, a copy of uring_loop with the hooks marked ENT) reads

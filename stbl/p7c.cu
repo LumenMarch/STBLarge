@@ -1,9 +1,9 @@
-// stbl/p7c.cu: STBL_GDEC_P7's expert kernel (on by default with an x64 directory, STBL_GDEC_AUTO; notes scripts/glm/gdec-1127/设计-7位缓存-修订-2026-11-28.md): the decode
+// stbl/p7c.cu: STBL_GDEC_P7's expert kernel (on by default with an x64 directory, STBL_GDEC_AUTO): the decode
 // expert GEMV on cache slots in the 7-bit form (core/p7c_core.h's matrix regions, core/p7_format.h format 1), and the state the
-// load sets (the escape capacity of each matrix shape: where a region's companion scales lie). The kernel is glm-p7-kb 7741b97's
-// k_fp8b_p7_cols<1, 0> (stbl/ops/gemv_fp8_b128_p7.cu; notes scripts/glm/p7/glm-p7-kb-*.patch) as is but its name: the staging step
+// load sets (the escape capacity of each matrix shape: where a region's companion scales lie). The kernel is the 7-bit kernel benchmark's
+// k_fp8b_p7_cols<1, 0> (its ops/gemv_fp8_b128_p7.cu) as is but its name: the staging step
 // rebuilds the FP8 bytes k_fp8b_mmad_cols<1> (stbl/ops/gemv_fp8_b128.cu) stages, from the nibbles, the indices, the row's base and
-// the escapes; everything after it is that kernel's, so the outputs are its bit for bit (p7-kbench: 9344 comparisons, 0 differ).
+// the escapes; everything after it is that kernel's, so the outputs are its bit for bit (that benchmark: 9344 comparisons, 0 differ).
 // A compile unit of its own, linked last (stbl/Makefile GDEC_LAST); the engine reaches it through the C functions below.
 
 #include <cuda_runtime.h>

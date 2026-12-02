@@ -1,7 +1,7 @@
 // STBL_GDEC, second version: STBL_ENT's x64 layout (an interleaved dense-cursor form, core/entx_format.h: 64 code streams a
 // sub-block, 2048 a piece) read from a directory of its own, decoded by the CPU decode threads, and with STBL_GDEC=1 the demand
-// pieces that arrive while the main stream is idle decoded on the GPU (stbl/gdec.cu) straight into their cache slots (design:
-// notes scripts/glm/gdec-1127/计划-第二版-2026-11-27.md). Default off: a directory with ent.manifest (the drive's format as
+// pieces that arrive while the main stream is idle decoded on the GPU (stbl/gdec.cu) straight into their cache slots (the
+// second version of the GPU-decode work). Default off: a directory with ent.manifest (the drive's format as
 // written by stbl/entconv.cpp) loads through ent_open as before and none of this runs; STBL_GDEC=1 on it prints that it needs an
 // x64 directory and stays off.
 //   STBL_ENT=DIR          DIR holds entx.manifest (first line "stbl-entx 1", "layout x64"; stblarge's entxconv writes it) and no
@@ -14,14 +14,14 @@
 //   STBL_GDEC_BIAS=F      a demand piece goes to the GPU when its estimated landing there <= F x the CPU's (default 1; <= 0: always
 //                         while the main stream is idle). The estimates come from the load's self-tests (the GPU's launch of 1 and
 //                         of kL pieces, the CPU decode of a piece on the decode CPUs), not from constants of a machine.
-// Third version (STBL_GDEC=1; notes scripts/glm/gdec-1127/计划-第三版-2026-11-27.md): prefetch pieces too, every coded piece read to the
+// Third version (STBL_GDEC=1): prefetch pieces too, every coded piece read to the
 // CPU, to the GPU while the main stream is idle or to the GPU beside the compute by stbl_gdec_route (stbl/gdec.cu): the least lateness
 // (its landing against when it is needed) plus the overlap's cost to the compute, from the self-tests and online estimates.
 //   STBL_GDEC_PF=0        the second version's split instead (demand pieces only, its estimate, no spin)
 //   STBL_GDEC_OV_SMS=N    SMs a launch beside the compute (default: the load's overlap self-test among SMs / 8, / 4, / 2)
 //   STBL_GDEC_SPIN_US=N   a decode thread spins this long for work before it sleeps (default: 4 x the load's wake-up median, at
 //                         most 500; 0: never)
-// Fourth version (STBL_GDEC=1; notes scripts/glm/gdec-1127/计划-第四版-2026-11-27.md): stbl_gdec_route4's split by online quantiles,
+// Fourth version (STBL_GDEC=1): stbl_gdec_route4's split by online quantiles,
 // pieces read while the main stream is busy to the CPU, some decode threads waiting awake.
 //   STBL_GDEC_SPLIT=3     the third version's split, estimates and spin instead (the GPU beside the compute as it chose)
 //   STBL_GDEC_AWAKE=N     N decode threads wait awake (ldaxr + wfe on the queue count, stbl/gdec_cpu.cpp); 0: none; default: the
@@ -31,7 +31,7 @@
 //   STBL_GDEC_CPU_MIN=F   the CPU takes the piece while its sliding share of the pieces the GPU could take is below F (default 0)
 //   STBL_GDEC_XDEC=1      the decode threads use core/entx_fast.h's variant x64 decoder (the same bytes; default the original)
 // The x64 directory's store is GdecEnt, EntStore's members as is (and its own after them): m->ent stays nullptr, so ent_open,
-// ent_fds, ent_late, ent_close and what they use get no new caller (notes 机理与数据 第七节). The reader (gdec_uring_loop) and
+// ent_fds, ent_late, ent_close and what they use get no new caller (a new caller can change how they are inlined, so their machine code). The reader (gdec_uring_loop) and
 // its helpers are copies of uring_loop_ent's (scripts/gdec/check_gdec_copy.py checks them line for line outside the hooks
 // marked GDEC; "//G " lines are the original lines a hook replaces), chosen by uring_open when m->gdec is set. ent's inline
 // functions (headers, decode, tables, CRC32C) are reached through stbl/gdec_cpu.cpp's C functions.
@@ -45,7 +45,7 @@
 constexpr uint32_t entx_kSub = 1u << 16;  // entx::kSub (core/entx_format.h): values a decode unit (an x64 sub-block)
 
 struct GdecOrig {  // a segment's codes in the checkpoint (ExpSrc's shard and w; a type of its own: ExpertLayout's copy assignment
-    int shard;      // keeps f12_open its one caller, notes 结果-第二版 §2)
+    int shard;      // keeps f12_open its one caller, so its machine code)
     uint64_t w;
 };
 
@@ -455,7 +455,7 @@ bool gdec_xopen(stbl_model *m, const std::string &ckpt) {
     return true;
 }
 
-// STBL_GDEC_P7 (on by default with an x64 directory, STBL_GDEC_AUTO; notes 设计-7位缓存-修订-2026-11-28.md): the cache slots in the 7-bit form (core/p7c_core.h), after
+// STBL_GDEC_P7 (on by default with an x64 directory, STBL_GDEC_AUTO): the cache slots in the 7-bit form (core/p7c_core.h), after
 // gdec_xopen. STBL_GDEC_P7=1 with STBL_GDEC=1 on an x64 directory (stbl_p7c_want: the draft head chose its arithmetic by it) takes
 // them or fails; with another STBL_GDEC, or a directory that is not an x64 one, a line says off and the slots stay as they were. Scans every matrix's last piece for its escapes (stbl_p7c_scan), gives each segment shape the
 // most of any matrix as its capacity, rewrites every expert group's segment table (each matrix's region back to back: its codes at

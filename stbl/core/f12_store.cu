@@ -1,4 +1,4 @@
-// STBL_F12: the routed experts in their f12 form (core/f12_format.h; design: notes 设计-Hy4核内12位打包-2026-11-23.md). A
+// STBL_F12: the routed experts in their f12 form (core/f12_format.h, whose header gives the design). A
 // directory written by the converter (stbl/f12conv.cpp, `stblarge f12-convert`) holds, per MoE layer, every expert's matrices as
 // f12 blocks back to back, and the escape list; the load (core/engine_load.cu) then reads the experts from there into slots of
 // that size and the recipe's ExpertOp::f12 computes on them. Default off: STBL_F12 unset or 0 leaves the load as it was.

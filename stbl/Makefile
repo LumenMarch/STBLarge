@@ -35,7 +35,7 @@ libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_H
 	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) -o $@ -lcuda -Xlinker --no-undefined
 
 # STBL_ENT's decode inner loop (the reader's hot path): built by the host compiler at -O3 on its own (through nvcc it would get
-# -O2 and the decode would not inline: 1.13 against 4.02 GB/s a thread, decbench2 11-24); no -march / -mcpu (no difference)
+# -O2 and the decode would not inline: 1.13 against 4.02 GB/s a thread, a decode benchmark, 11-24); no -march / -mcpu (no difference)
 ent_decode.o: ent_decode.cpp core/ent_format.h
 	$(CXX) -O3 -std=c++17 -fPIC -I. -c ent_decode.cpp -o $@
 

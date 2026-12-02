@@ -10,7 +10,7 @@
 // The self-test reads its pieces with the page cache dropped after (POSIX_FADV_DONTNEED), decodes into its own buffers (never a
 // cache slot), and frees them before it returns; it runs after the cache's slots are sized. It sets the thread count only.
 // Where the constants come from: kCapGap, kEngineCpus and kUtilTarget were set on one machine (a DGX Spark, GB10: 10 X925 +
-// 10 A725) from stblarge-glment-thr-1124. Known limit: when the lowest kind is too slow for the drive, the threads are capped at
+// 10 A725) from a thread-count sweep there (11-24). Known limit: when the lowest kind is too slow for the drive, the threads are capped at
 // its CPUs; there is no step that adds CPUs of the next kind (on that machine adding big cores made generation slower, T10 against T8;
 // another machine may differ).
 #pragma once
@@ -30,13 +30,13 @@ constexpr double kCapGap = 1.15;
 
 // CPUs always left out of the decode group. How they are counted: the engine's threads busy during generation are its main thread
 // (launches the kernels, waits on the GPU) and the io_uring reader (polls the completions, lands the pieces), neither pinned: 2;
-// plus 1 for the rest (the CUDA driver's threads, the memory guard, the system). Why it matters (stblarge-glment-thr-1124): decode
+// plus 1 for the rest (the CUDA driver's threads, the memory guard, the system). Why it matters (the same sweep): decode
 // threads on the big cores those threads used slowed the reader's landing poll from 1-2 us to 16-128 us and generation 10-15%.
 constexpr int kEngineCpus = 3;
 
 // The decode pool's utilisation target. A queueing margin, not a property of the model or the format: pieces come in bursts (a
 // layer's experts at once), and a pool 80-88% busy still kept a demand piece 0.13-0.5 ms behind others (82-85% busy: 0.5-2 ms),
-// 1-8 times a piece's own decode (stblarge-glment-thr-1124, STBL_ENT_STATS). The self-test runs alone, so the pool's real
+// 1-8 times a piece's own decode (the same sweep, STBL_ENT_STATS). The self-test runs alone, so the pool's real
 // utilisation at this target is a little higher (in the engine a core decoded about 7% less than alone, same run).
 constexpr double kUtilTarget = 0.7;
 

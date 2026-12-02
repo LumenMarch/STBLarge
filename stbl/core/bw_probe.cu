@@ -6,7 +6,7 @@
 //   =2 the machine's state in one line (scripts/bench_suite.py sets it, and puts it in each sample's results through
 //      stbl_bw_state): /proc/buddyinfo's free memory by block size, the resident tensors (>= 1 MiB) and 8 random cache slots,
 //      each read twice and the second read timed (a buffer's first GPU read since allocation is slower; about 0.6 s).
-// The GPU reads faster from memory carved out of large free physical blocks (research/stblarge/bwfrag-2026-11-19: 8% on the
+// The GPU reads faster from memory carved out of large free physical blocks (measured on a DGX Spark, 2026-11-19: 8% on the
 // resident tensors after a reboot). Not a compile unit: stbl/model.cu includes it inside the anonymous namespace.
 
 // /proc/buddyinfo's Normal zones (4 KiB pages: order 12 = 16 MiB, 13 = 32 MiB): GiB free in blocks below 16 MiB, of 16 MiB,

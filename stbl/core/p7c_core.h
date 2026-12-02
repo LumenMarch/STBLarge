@@ -1,9 +1,9 @@
-// core/p7c_core.h: STBL_GDEC_P7's 7-bit cache slots (on by default with an x64 directory, STBL_GDEC_AUTO; notes scripts/glm/gdec-1127/设计-7位缓存-修订-2026-11-28.md), the part
+// core/p7c_core.h: STBL_GDEC_P7's 7-bit cache slots (on by default with an x64 directory, STBL_GDEC_AUTO), the part
 // the host and the GPU share: where a matrix's arrays lie in its slot region, and the transcode of a CPU-decoded x64 piece (its FP8
 // bytes in the pinned decode buffer, its sub-block headers in the read stage) into those arrays. The transcode keeps the x64 decode's
 // work split (core/gdec_core.h x_init: warp task `part`, lane, step g, the group of 32 values at x.pv) and stores each group with the
 // same x_put<1> the GPU decode's 7-bit variant uses, so the two landings write the same bytes (escapes at the matrix's running count:
-// the sub-block header's esc0 + epre). The form is core/p7_format.h's format 1 (glm-p7-kb 7741b97).
+// the sub-block header's esc0 + epre). The form is core/p7_format.h's format 1 (the form the 7-bit kernel benchmark measured).
 // A matrix rows x k (k, rows multiples of 128) in its region, 16-aligned arrays back to back:
 //   codes [rows][k / 128][112] | base [rows] | rowoff [rows + 1] u32 | exc [ecap] (+16 bytes of slack) | the companion scales.
 // Header-only, every function GD_HD (host: static inline).

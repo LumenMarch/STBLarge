@@ -1,10 +1,10 @@
-// The entropy-coded form of FP8 e4m3 expert weights (STBL_ENT; design: notes 设计-GLM无损熵编码-2026-11-23.md): lossless, the
+// The entropy-coded form of FP8 e4m3 expert weights (STBL_ENT; designed for GLM-5.3-Flash's FP8 experts): lossless, the
 // 4 exponent bits of every value Huffman-coded, its sign and 3 mantissa bits kept as a raw nibble. Decoded, a piece gives back
 // the checkpoint's bytes exactly. Shared by the converter (stbl/entconv.cpp), the engine (core/ent_store.cu: the load check and
 // the decode threads, through stbl/ent_decode.cpp) and the tests (scripts/ent/). Self-contained; included at file scope
 // (stbl/model.cu: at its end, where nvcc compiles it without NEON; the hot decode is in the host-compiled stbl/ent_decode.cpp).
 //
-// Units (the same coding as scripts/lossless/lossless.c's hufm, measured 11-23):
+// Units (the same coding an offline Huffman prototype measured first, 11-23):
 //   piece      kPiece = 2 MiB of decoded bytes (the engine's read piece), decodable alone;
 //   sub-block  kSubVals = 64 Ki values of a piece, decodable alone (several threads share a piece by sub-blocks); a piece has
 //              ceil(n / kSubVals) of them, at most kMaxSubs.

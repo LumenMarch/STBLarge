@@ -1,5 +1,5 @@
-// entx_fast.h: variants of entx_format.h's dense X (x64) CPU decoder, byte for byte the same output (notes
-// scripts/glm/gdec-1127/计划-第四版-2026-11-27.md §2). entx_format.h stays as is (md5 8e183ce0); this header only adds.
+// entx_fast.h: variants of entx_format.h's dense X (x64) CPU decoder, byte for byte the same output (the
+// GPU-decode work's fourth version). entx_format.h stays as is (md5 8e183ce0); this header only adds.
 //   tail (t): ent's 4-way loop leaves a stream once one of the four has < 16 values left; x64 streams hold 1024 values (ent's 16 Ki),
 //             so the single-symbol tail is 16x the share. Here the tail keeps the multi-symbol table while >= 4 values are left
 //             (a lookup writes 4 bytes and moves <= 3: never past the stream's end), then single symbols for the last <= 3.

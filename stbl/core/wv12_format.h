@@ -1,5 +1,5 @@
 // The wv12 encoding of a resident BF16 matrix (STBL_F12_RES, Hy4-flash's linear_gate / q_b / o_proj; the measurement that chose it:
-// notes hy4-work/gpu2/方案-f12kbench-2026-11-24.md): lossless, 12 bits a value laid out for the wide-row GEMV's loads, read by
+// a kernel benchmark of 12-bit layouts, 11-24): lossless, 12 bits a value laid out for the wide-row GEMV's loads, read by
 // ops/gemv_wv_f12.cu (k_gemv_wv_f12, bit for bit stbl_gemv_bf16_n on the decoded matrix). Shared by the converter
 // (stbl/f12resconv.cpp), the Hy4 recipe's load (models/hy_v4_flash/res_io.cpp) and the tests. Not a compile unit and no includes of
 // its own (the includer has <stdint.h>, <string.h> and <vector>).

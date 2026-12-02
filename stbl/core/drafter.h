@@ -18,9 +18,9 @@ struct DraftRule {
 // A drafter's calibration (design 4.2): data fitted per draft head by a calibration script, not code. The defaults are
 // DeepSeek-V4.1's DSpark. mg_w and ext_bias: logistic fits (mean log loss) on 91 prompts of scripts/prompts_train.json, the
 // five that share a topic with the speed suite or the held-out ablation prompts left out, 192 tokens each, every round
-// verifying all its drafts (notes scripts/generic/dscal3/, data ~/research/stblarge/dscal3-2026-11-22): mg_w on 13,984
+// verifying all its drafts (fitted offline on runs recorded 2026-11-22): mg_w on 13,984
 // drafts of the 5-position block (log loss 0.3984; leave-one-kind-out 0.3988), ext_bias on 1,157 sixth and seventh drafts
-// of the 7-position block (95% interval -0.40 .. -0.10). acc_a / acc_b: ~/research/stblarge/calib-2026-11-06; mg_gate:
+// of the 7-position block (95% interval -0.40 .. -0.10). acc_a / acc_b: fitted on 96 prompts of 21 kinds (2026-11-06); mg_gate:
 // sim/conf_price_eval.py.
 struct DraftCalib {
     // P(draft right | the drafts before it right) = sigmoid(acc_a conf + acc_b); with STBL_CONF_MARGIN

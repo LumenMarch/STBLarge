@@ -1,4 +1,4 @@
-// The f12 encoding of a BF16 matrix (STBL_F12; design: notes 设计-Hy4核内12位打包-2026-11-23.md): lossless, 12 bits a value in
+// The f12 encoding of a BF16 matrix (STBL_F12; designed for Hy4-flash's BF16 experts, unpacked in the kernel): lossless, 12 bits a value in
 // the form the expert kernel (ops/expert_f12.cu) reads, the values that escape it in a separate list. Decoded, a block gives
 // back the matrix's BF16 bits exactly. Shared by the converter (stbl/f12conv.cpp), the engine's load check
 // (core/f12_store.cu) and the tests. Not a compile unit; the includer has <vector> (stbl/model.cu includes it at its end, outside
@@ -9,7 +9,7 @@
 //           mantissa bits of a value) then 256 bytes of 4-bit indexes; value c of the segment is the c'th of block
 //           t = c / 32, thread j = (c % 32) / 4, m = c % 4, its raw byte at ((t / 4) * 8 + j) * 16 + (t % 4) * 4 + m and its
 //           index at 512 + ((t / 8) * 8 + j) * 16 + qn / 2, nibble qn & 1, qn = (t % 8) * 4 + m: thread j of a row's 8 reads
-//           4 + 2 coalesced 16-byte words per segment (scripts/lossless/gpu_f12.cu's pack_f12, checked bit for bit there).
+//           4 + 2 coalesced 16-byte words per segment (the GPU prototype's pack_f12, checked bit for bit against it).
 //           A value's exponent byte is the row's base + its index; index 15 is an escape: the value is the next entry of
 //           the escape list of its (row, thread j), in column order.
 //   records rows x 16 bytes after the dense part (RowRec): the row's first escape's index in the escape list (all the

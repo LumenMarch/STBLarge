@@ -1,7 +1,7 @@
 // The derived-store converters' ordered writes (stbl/entconv.cpp; the x64 converter entxconv.cpp carries the same file). The coding
 // threads hand each coded piece to a bounded reorder buffer by its number; one writer thread writes them out in number order, which
 // is file-offset order, so a layer file goes onto the drive in order (16 threads writing at once left it scattered: neighbouring
-// pieces physically adjacent 0.80-0.88 against 0.98-1.00 written in order, and read 3%-10% slower; notes 机理与数据 §3).
+// pieces physically adjacent 0.80-0.88 against 0.98-1.00 written in order, and read 3%-10% slower; measured on one DGX Spark's SSD).
 // Pieces are numbered 0..n-1 in a batch; a coder asks for piece k's buffer with room(k) (it waits while k is `slots` or more
 // ahead of the writer), puts the bytes there and calls put(k, offset, length); a length of 0 writes nothing (a piece given up).
 // Every number of a batch must be put once, or end() waits forever. Host only, header only.

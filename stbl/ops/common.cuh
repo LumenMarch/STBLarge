@@ -105,7 +105,7 @@ static void launch(void (*k)(E...), dim3 grid, dim3 block, size_t smem, cudaStre
 }
 
 // The FP8 128-block activation quantization's divisions as the official Triton kernel (kernels-community/finegrained-fp8 v4,
-// fp8_act_quant_inline) compiles them: div.full.f32 (the approximate division; measured by glm-ref's stblarge-glm-fp8chk-1119:
+// fp8_act_quant_inline) compiles them: div.full.f32 (the approximate division; checked against the official kernel's outputs, 11-19:
 // the scales equal max|a| * fp32(1/448) at 9,344 of 9,344). STBL_FP8_ACT_DIV=1 (for comparison only): IEEE divisions.
 static int fp8_act_div() {
     static const int v = [] {

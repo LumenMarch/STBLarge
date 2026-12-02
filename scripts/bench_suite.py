@@ -180,7 +180,7 @@ def build(bench):
 
 def machine_state():
     """开机时长与开机以来本机跑过的测速进程数（每次 run 往 /dev/shm 里按 boot_id 命名的文件追加一行，重启即清零；
-    只数 bench_suite，不数 serve / run.py / 单测）。GPU 读带宽分档随开机以来的引擎启动次数变（bwfrag-2026-11-19），
+    只数 bench_suite，不数 serve / run.py / 单测）。GPU 读带宽分档随开机以来的引擎启动次数变（2026-11-19 在一台 DGX Spark 上测得），
     所以每个样本的结果都带上它。"""
     up = float(open("/proc/uptime").read().split()[0])
     try:

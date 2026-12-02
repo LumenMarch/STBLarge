@@ -16,7 +16,7 @@
 
 struct MemGuard;  // core/memguard.cu (stbl_model::mg)
 
-// The thresholds (design: ~/research/stblarge/memguard-2026-11-19/design.md; the numbers there are measured runs).
+// The thresholds (defaults set from measured runs on a DGX Spark, 2026-11-19).
 struct MgCfg {
     int mode = 0;                        // STBL_MEMGUARD: 0 off, 1 the engine's own lack, 2 also the other processes'
     double win_s = 2.0;                  // the rates are over the samples of the last win_s seconds since the last action

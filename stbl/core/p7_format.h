@@ -1,5 +1,5 @@
 // core/p7_format.h: a fixed-width 7-bit form of an FP8 e4m3 matrix with 128 x 128 block scales (GLM-5.3-Flash's experts), for
-// measuring (stblarge-glm-p7-kbench): the expert kernel would read it from the cache and rebuild the exact FP8 bytes as it stages
+// measuring (a kernel benchmark on GLM-5.3-Flash's experts): the expert kernel would read it from the cache and rebuild the exact FP8 bytes as it stages
 // them in shared memory (ops/gemv_fp8_b128_p7.cu). Lossless: decode(encode(w)) == w byte for byte, every byte value included.
 //
 // A value v (e4m3: sign 1, exponent 4, mantissa 3) is a 4-bit nibble (sign << 3 | mantissa) and a 3-bit index: exponent - base

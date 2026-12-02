@@ -2,15 +2,15 @@
 // checkpoint, quantization_config weight_block_size [128, 128], activation_scheme dynamic). A compile unit (S10).
 //
 // Reference arithmetic: Transformers @ 671aa77 integrations/finegrained_fp8.py fp8_linear with the kernels-community
-// finegrained-fp8 dynamic block path, as its pure-torch form (ref/glm_fp8.py on branch glm-ref) states it:
+// finegrained-fp8 dynamic block path, as a pure-torch restatement of it gives it:
 //   - per row and per 128-wide K block: a_s = max|a| * fp32(1 / 448) (torch's tensor / scalar multiplies by the scalar's fp32
 //     reciprocal; STBL_FP8_ACT_DIV=1: max|a| / 448, ops/common.cuh), codes = e4m3(clamp(a / max(a_s, 1e-12), +-448)) (a true division)
 //     (round to nearest even);
 //   - acc = 0; for every K block kb in order: acc = fma(dot(codes_kb, w_kb) * a_s[kb], w_s[row / 128][kb], acc) (fp32; the hub
-//     Triton kernel's `acc += tl.dot(a, b) * a_s * b_s` under its default fp fusion: one FMA, as ref/glm_fp8.py FMA = True);
+//     Triton kernel's `acc += tl.dot(a, b) * a_s * b_s` under its default fp fusion: one FMA, as that restatement with FMA = True);
 //   - the output rounded to BF16.
 // The dot of one 128 block, two implementations (the `dot` argument of the entry points):
-//   dot 1 (MMA, GLM-5.3-Flash's): as the official Triton kernel computes it (its PTX, glm-ref stblarge-glm-fp8chk-1119): four
+//   dot 1 (MMA, GLM-5.3-Flash's): as the official Triton kernel computes it (its PTX, checked 11-19): four
 //     chained mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 over the block's k32 slices in order, the accumulator from 0,
 //     A the activations (m16: tokens), B the weights (n8: output rows); the tensor cores' own fixed-point accumulation, which no
 //     fp32 adder order reproduces. Then t = d * a_s (mul.rn) and acc = fma(t, w_s, acc) in block order.

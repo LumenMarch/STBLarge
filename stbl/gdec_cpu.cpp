@@ -1,5 +1,5 @@
-// STBL_GDEC: the x64 layout on the CPU (core/entx_format.h, with STBL_GDEC_XDEC=1 core/entx_fast.h's variant; the GPU decode line's encoder / decoder as is: notes
-// scripts/lossless/gdec-1127/src/entx_format.h, md5 8e183ce0) and ent's helpers the x64 store needs, compiled by the host
+// STBL_GDEC: the x64 layout on the CPU (core/entx_format.h, with STBL_GDEC_XDEC=1 core/entx_fast.h's variant; the GPU-decode microbenchmark's encoder / decoder as is,
+// md5 8e183ce0) and ent's helpers the x64 store needs, compiled by the host
 // compiler at -O3 as stbl/ent_decode.cpp (the NEON join), linked last; core/gdec_store.cu reaches them through these C
 // functions, so that ent's inline functions keep their callers in stbl/model.cu.
 #include <fcntl.h>
@@ -22,7 +22,7 @@
 
 namespace {
 
-// The median by an insertion sort (no std::sort: its instances share their names with stbl/model.cu's, notes 结果-第三版 §2).
+// The median by an insertion sort (no std::sort: its instances share their names with stbl/model.cu's, so linking both could swap model.cu's copies).
 double gdec_median(std::vector<double> &d) {
     if (d.empty()) return 0;
     for (size_t i = 1; i < d.size(); i++)

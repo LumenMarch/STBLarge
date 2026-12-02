@@ -22,7 +22,7 @@ __device__ __forceinline__ uint32_t u4w(const uint4 &v, int i) { return i == 0 ?
 // segment of 512 values a thread's 4 + 2 coalesced 16-byte words (raw bytes, then indexes), one segment ahead, the BF16 bits
 // put together in registers; an index of 15 takes the next value of the thread's escapes in the escape list esc (its first
 // from the row record: start + the counts of threads 0 .. j - 1). Checked against stbl_gemv_bf16_cols by stbl/test_f12.py
-// (scripts/lossless/gpu_f12.cu measured the same kernel). Needs rows % 4 == 0, k % 512 == 0.
+// (the GPU prototype measured the same kernel). Needs rows % 4 == 0, k % 512 == 0.
 __global__ void __launch_bounds__(128) k_gemv_f12_cols(F12Cols b, const uint16_t *__restrict__ esc, int rows, int k, int round_out) {
     const int e = blockIdx.y, ncol = b.n[e];
     const int lane = threadIdx.x & 31, g = lane / 8, j = lane & 7;
