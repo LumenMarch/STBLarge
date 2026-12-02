@@ -1,0 +1,115 @@
+['/usr/local/cuda/bin/nvcc', '-O2', '-std=c++17', '-arch=sm_121', '-Xcompiler', '-fPIC', '-shared', '-Xptxas=-v', '/home/sparky/workspace/stblarge-kc13-s1-1129/tree/kern-tests/khot/khot.cu', '/home/sparky/workspace/stblarge-kc13-s1-1129/tree/kern-tests/khot/kc9.cu', '-I', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/stbl'), '/home/sparky/workspace/stblarge-kc13-s1-1129/tree/kern-tests/khot/landing.cu', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/stbl/libstbl.so'), '-o', PosixPath('/home/sparky/workspace/stblarge-kc13-s1-1129/tree/round13-results/20261129-132914/kernel/libkhot.so')]
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err9kh_read_kEPK5uint4mPj' for 'sm_121'
+ptxas info    : Function properties for _ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err9kh_read_kEPK5uint4mPj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 15 registers, used 0 barriers
+ptxas info    : Compile time = 1.701 ms
+ptxas info    : Compiling entry function '_ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err7kh_copyEP5uint4PKS0_m' for 'sm_121'
+ptxas info    : Function properties for _ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err7kh_copyEP5uint4PKS0_m
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers
+ptxas info    : Compile time = 0.873 ms
+ptxas info    : Compiling entry function '_ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err11kh_flush_csEPK6float4mPf' for 'sm_121'
+ptxas info    : Function properties for _ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err11kh_flush_csEPK6float4mPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers
+ptxas info    : Compile time = 0.901 ms
+ptxas info    : Compiling entry function '_ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err14kh_flush_writeEP6float4m' for 'sm_121'
+ptxas info    : Function properties for _ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err14kh_flush_writeEP6float4m
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers
+ptxas info    : Compile time = 0.783 ms
+ptxas info    : Compiling entry function '_ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err14kh_flush_plainEPK6float4mPf' for 'sm_121'
+ptxas info    : Function properties for _ZN37_GLOBAL__N__d8c319f3_7_khot_cu_kh_err14kh_flush_plainEPK6float4mPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers
+ptxas info    : Compile time = 0.832 ms
+/home/sparky/workspace/stblarge-kc13-s1-1129/tree/kern-tests/khot/kc9.cu(11): warning #177-D: variable "<unnamed>::kDecWarps" was declared but never referenced
+  constexpr int kB = 128, kBlk = 112, kNib = 64, kDecWarps = 8;
+                                                 ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi8ELb0ELi1EEEvNS_6P7ColsEii' for 'sm_121'
+ptxas info    : Function properties for _ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi8ELb0ELi1EEEvNS_6P7ColsEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 11392 bytes smem
+ptxas info    : Compile time = 17.919 ms
+ptxas info    : Compiling entry function '_ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi8ELb1ELi1EEEvNS_6P7ColsEii' for 'sm_121'
+ptxas info    : Function properties for _ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi8ELb1ELi1EEEvNS_6P7ColsEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 50 registers, used 1 barriers, 19840 bytes smem
+ptxas info    : Compile time = 16.543 ms
+ptxas info    : Compiling entry function '_ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi4ELb0ELi1EEEvNS_6P7ColsEii' for 'sm_121'
+ptxas info    : Function properties for _ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi4ELb0ELi1EEEvNS_6P7ColsEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 11392 bytes smem
+ptxas info    : Compile time = 17.227 ms
+ptxas info    : Compiling entry function '_ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi4ELb1ELi2EEEvNS_6P7ColsEii' for 'sm_121'
+ptxas info    : Function properties for _ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi4ELb1ELi2EEEvNS_6P7ColsEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 27008 bytes smem
+ptxas info    : Compile time = 17.468 ms
+ptxas info    : Compiling entry function '_ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi2ELb0ELi1EEEvNS_6P7ColsEii' for 'sm_121'
+ptxas info    : Function properties for _ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi2ELb0ELi1EEEvNS_6P7ColsEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 11392 bytes smem
+ptxas info    : Compile time = 17.106 ms
+ptxas info    : Compiling entry function '_ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi2ELb1ELi2EEEvNS_6P7ColsEii' for 'sm_121'
+ptxas info    : Function properties for _ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi2ELb1ELi2EEEvNS_6P7ColsEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 24896 bytes smem
+ptxas info    : Compile time = 17.446 ms
+ptxas info    : Compiling entry function '_ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi1ELb0ELi1EEEvNS_6P7ColsEii' for 'sm_121'
+ptxas info    : Function properties for _ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi1ELb0ELi1EEEvNS_6P7ColsEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 11392 bytes smem
+ptxas info    : Compile time = 16.082 ms
+ptxas info    : Compiling entry function '_ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi1ELb1ELi2EEEvNS_6P7ColsEii' for 'sm_121'
+ptxas info    : Function properties for _ZN38_GLOBAL__N__88c617eb_6_kc9_cu_e000e2bf9k_kc9_p7cILi1ELb1ELi2EEEvNS_6P7ColsEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 1 barriers, 23840 bytes smem
+ptxas info    : Compile time = 17.245 ms
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_kxILi1024EEEvNS_8GdecArgsE' for 'sm_121'
+ptxas info    : Function properties for _ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_kxILi1024EEEvNS_8GdecArgsE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 59 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 11.538 ms
+ptxas info    : Compiling entry function '_ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_kxILi512EEEvNS_8GdecArgsE' for 'sm_121'
+ptxas info    : Function properties for _ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_kxILi512EEEvNS_8GdecArgsE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 69 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 8.477 ms
+ptxas info    : Compiling entry function '_ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_kxILi256EEEvNS_8GdecArgsE' for 'sm_121'
+ptxas info    : Function properties for _ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_kxILi256EEEvNS_8GdecArgsE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 71 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 8.406 ms
+ptxas info    : Compiling entry function '_ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e01176610gdec_probeEPK5uint4mPj' for 'sm_121'
+ptxas info    : Function properties for _ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e01176610gdec_probeEPK5uint4mPj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, used 0 barriers
+ptxas info    : Compile time = 6.520 ms
+ptxas info    : Compiling entry function '_ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_k7ILi1024ELi0EEEvNS_9GdecArgs7E' for 'sm_121'
+ptxas info    : Function properties for _ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_k7ILi1024ELi0EEEvNS_9GdecArgs7E
+    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 16 bytes cumulative stack size, 8192 bytes smem
+ptxas info    : Compile time = 18.358 ms
+ptxas info    : Compiling entry function '_ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_k7ILi512ELi0EEEvNS_9GdecArgs7E' for 'sm_121'
+ptxas info    : Function properties for _ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_k7ILi512ELi0EEEvNS_9GdecArgs7E
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 112 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 17.141 ms
+ptxas info    : Compiling entry function '_ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_k7ILi256ELi0EEEvNS_9GdecArgs7E' for 'sm_121'
+ptxas info    : Function properties for _ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_k7ILi256ELi0EEEvNS_9GdecArgs7E
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 114 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 17.445 ms
+ptxas info    : Compiling entry function '_ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_k7ILi256ELi1EEEvNS_9GdecArgs7E' for 'sm_121'
+ptxas info    : Function properties for _ZN43_GLOBAL__N__7814a86f_10_landing_cu_4e0117667gdec_k7ILi256ELi1EEEvNS_9GdecArgs7E
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 77 registers, used 0 barriers
+ptxas info    : Compile time = 9.957 ms

@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 typedef int cudaError_t;
-enum { cudaSuccess = 0, cudaErrorNotReady = 600 };
+enum { cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorNotReady = 600 };
 typedef struct CUstream_st *cudaStream_t;
 typedef struct CUevent_st *cudaEvent_t;
 typedef struct CUgraph_st *cudaGraph_t;

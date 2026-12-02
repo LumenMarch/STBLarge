@@ -463,6 +463,7 @@ bool gdec_xopen(stbl_model *m, const std::string &ckpt) {
 // layers' arithmetic to the recipe's 7-bit form and returns the slot's bytes (expert_bytes when off).
 uint64_t gdec_p7_open(stbl_model *m, uint64_t expert_bytes) {
     // (every string of STBL_GDEC_P7 from stbl/p7c.cu: model.cu's constants stay put)
+    if (stbl_p7c_layout10()) kc13::require_store(stbl_p7c_want() && m->p7_xop);
     if (!stbl_p7c_ask()) return expert_bytes;  // (stbl_p7c_decide: the load read the switches before the recipe's weights)
     const int auto_on = stbl_p7c_ask() == 2;  // STBL_GDEC_AUTO: off (a line) where STBL_GDEC_P7=1 would fail on the recipe
     if (!stbl_p7c_want() || (auto_on && !m->p7_xop)) {
@@ -490,6 +491,8 @@ uint64_t gdec_p7_open(stbl_model *m, uint64_t expert_bytes) {
             x0->mat_at[sg.mat] != sg.at)
             gdec_fail(stbl_p7c_str(kP7Seg), p);
     }
+    if (stbl_p7c_layout10())
+        if (uint64_t bytes = kc13_open_store(m, expert_bytes)) return bytes;
     // pieces stored as is (the converter's rule: an X piece above 2 MiB - 4 KiB): no headers, so their escapes before them are found
     // here (the piece before: its last sub-block's count, or, stored as is too, counted from its bytes) and their landing encodes
     // them on the CPU (gdec_land)
@@ -597,7 +600,7 @@ uint64_t gdec_p7_open(stbl_model *m, uint64_t expert_bytes) {
 }
 
 // The load's switches that the recipe's weights follow (before them): STBL_GDEC_P7 on an x64 directory only, STBL_GDEC_AUTO (stbl/p7c.cu).
-void gdec_decide(const std::string &ckpt) { stbl_p7c_decide(!gdec_xdir(ckpt).empty()); }
+void gdec_decide(const std::string &ckpt) { stbl_kc10_decide_layout(); stbl_p7c_decide(!gdec_xdir(ckpt).empty()); }
 
 // The derived files' read descriptors (ent_fds's work), after the shards'.
 void gdec_xfds(stbl_model *m) {
@@ -1816,7 +1819,7 @@ void gdec_open(stbl_model *m) {
         gdec_fail("%s", err);
     }
     stbl_gdec_info(g.dev, &g.nsm, &g.tpb, &g.sms, &g.nstreams);
-    if (g.p7) {  // STBL_GDEC_P7: its GPU decode's block (stbl_gdec_open chose it from the kernel builds' attributes)
+    if (g.p7 && !kc11_index_bytes(m)) {  // STBL_GDEC_P7: its GPU decode's block (stbl_gdec_open chose it from the kernel builds' attributes)
         int regs = 0;
         const int tpb7 = stbl_gdec_k7(g.dev, &regs);
         fprintf(stderr, stbl_p7c_str(kP7Tpb), tpb7, regs), fputs(stbl_p7c_str(kP7Nl), stderr);
@@ -1981,6 +1984,7 @@ void gdec_close(stbl_model *m) {
     delete[] g.buf;
     delete[] g.gb;
     delete[] g.th;
+    kc13::close(m);
     delete[] s.tables;
     delete g.ent;
     delete m->gdec;

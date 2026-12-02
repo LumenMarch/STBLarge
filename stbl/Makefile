@@ -15,7 +15,7 @@ KERNEL_HDRS = $(wildcard ops/*.cuh)
 RECIPE_HOST = $(wildcard models/*/*.cpp)
 # STBL_GDEC's GPU side and its x64 layout on the CPU (on by default with an x64 directory, STBL_GDEC_AUTO; core/gdec_store.cu is its engine side): compile units of their own,
 # after everything else
-GDEC_LAST = gdec.cu gdec_cpu.o p7c.cu
+GDEC_LAST = gdec.cu gdec_cpu.o p7c.cu kc10_gpu.o kc10_engine.o
 # STBL_PF_XBATCH (Hy4-flash's layer-wise prefill by a batched kernel; default off): a compile unit of its own, linked last
 HY4XB_LAST = hy4_xbatch.cu
 SPLIT_SRCS = $(wildcard core/*.cu core/*.h core/*.cuh models/*/*.cu models/*/*.h models/*/*.cuh)  # scripts/split_engine.py
@@ -28,8 +28,11 @@ GDEC_LAST += prefill_strided.cu
 # a bare `make` builds the engine library, whatever rule comes first
 .DEFAULT_GOAL := libstbl.so
 
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(HY4XB_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN)
-	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(HY4XB_LAST) -o $@ -lcuda -Xlinker --no-undefined
+# STBL_HEAD_ROWS's state (core/head_rows.cpp, host only, compiled as safetensors.cpp is): linked last
+# STBL_PF_XBATCH's kernel and state (kc10_xbatch.cu): a compile unit of its own, linked after everything else
+XBATCH_LAST = kc10_xbatch.cu
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST)
+	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) -o $@ -lcuda -Xlinker --no-undefined
 
 # STBL_ENT's decode inner loop (the reader's hot path): built by the host compiler at -O3 on its own (through nvcc it would get
 # -O2 and the decode would not inline: 1.13 against 4.02 GB/s a thread, decbench2 11-24); no -march / -mcpu (no difference)
@@ -57,4 +60,11 @@ f12resconv: f12resconv.cpp safetensors.cpp safetensors.h convert_common.h core/w
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12resconv.cpp safetensors.cpp -o $@
 
 clean:
-	rm -f libstbl.so ent_decode.o
+	rm -f libstbl.so ent_decode.o kc10_gpu.o kc10_engine.o
+
+# Keep kc10 launch stubs and their guards out of the baseline device objects.
+kc10_gpu.o: kc10_gpu.cu core/kc10_layout.h core/kc11_meta.h core/kc10_api.h kernels.h ops/common.cuh
+	$(NVCC) $(FLAGS) -c $< -o $@
+
+kc10_engine.o: kc10_engine.cu core/kc10_engine.h core/kc10_reader_view.h core/kc11_reader.cuh core/gdec_reader.cuh core/gdec_api.h core/kc10_layout.h core/kc10_api.h core/ent_format.h kernels.h models/glm5_next/kernels.h models/glm5_next/batch_p7.cuh
+	$(NVCC) $(FLAGS) -c $< -o $@

@@ -92,8 +92,16 @@ def entx_convert(argv):
     if not os.path.isfile(exe):
         raise SystemExit(f"stblarge entx-convert: {exe} is not built: make -C {HERE} entxconv")
     base = os.path.abspath(path).rstrip("/")
-    os.execv(exe, [exe, "--layout", "x64", "--threads", str(a.threads), "--min-free-gb", str(a.min_free_gb), a.src or base + ".ent",
-                   a.out or base + ".entx64"])
+    dest = a.out or base + ".entx64"
+    cmd = [exe, "--layout", "x64", "--threads", str(a.threads), "--min-free-gb", str(a.min_free_gb), a.src or base + ".ent", dest]
+    if os.environ.get("STBL_P7C_LAYOUT") == "10":
+        import subprocess
+        subprocess.run(cmd, check=True)
+        index = [sys.executable, "-B", os.path.join(HERE,"kc10_index.py"), "--ckpt", base, "--x64", dest]
+        if os.environ.get("STBL_P7C_INDEX_DIR"):
+            index += ["--index-dir",os.environ["STBL_P7C_INDEX_DIR"]]
+        os.execv(sys.executable,index)
+    os.execv(exe,cmd)
 
 
 def chat(argv):

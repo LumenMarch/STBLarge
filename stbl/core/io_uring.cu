@@ -620,7 +620,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     }
     if (!u->fixed) u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), nb) == 0;
     m->ur = std::move(u);
-    m->ur->th = std::thread(m->gdec ? gdec_uring_loop : m->ent ? uring_loop_ent : uring_loop, m);  // STBL_ENT: the reader with the decode (an x64 directory's: STBL_GDEC)
+    m->ur->th = std::thread(m->gdec ? gdec_reader_for(m) : m->ent ? uring_loop_ent : uring_loop, m);  // STBL_ENT: the reader with the decode (an x64 directory's: STBL_GDEC)
 }
 
 // A background prefetch's queued pieces move to the prefetch queue, at its front when its layer is waiting for it (pf_mu

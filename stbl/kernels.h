@@ -244,6 +244,13 @@ void stbl_head_bound(float *cb, const void *w, const void *q, const void *scale,
 void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n,
                       int cap, void *scratch, cudaStream_t st);
 size_t stbl_head_screen_scratch(int n, int cap);
+// STBL_HEAD_ROWS (core/head_rows.cpp): stbl_head_screen in two parts. _sel: its candidates into the scratch (where count [n],
+// cand [n][cap] and val [n][cap] are); _fin: their values from rows w[cand_w[j][i]] and out as stbl_head_screen's (row numbers
+// from cand), the same kernels and launches.
+void stbl_head_screen_sel(const float *z, const float *cb, const float *x, int rows, int k, int n, int cap, void *scratch,
+                          cudaStream_t st, int **count, int **cand, float **val);
+void stbl_head_screen_fin(int *out, float *val, const void *w, const float *x, int k, const int *cand_w, const int *cand,
+                          const int *count, int n, int cap, cudaStream_t st);
 // STBL_HEAD_MX6: an MXFP6 (E2M3, E8M0 scale per 32 values) copy of BF16 rows w (rows x k, k % 32 == 0) in
 // stbl_mx6_bytes(rows, k) bytes (layout at k_quant_mx6); cb[r] bounds |y_r - z_r| / |x| for y_r stbl_gemv_bf16's value
 // of row r and z_r stbl_gemv_mx6_n's (as stbl_head_bound for the FP8 copy, so stbl_head_screen takes z and cb as they are).

@@ -402,12 +402,17 @@ def run(out_path, name, bench, lib_path, tokens=0):
         c0 = counters()
         t0 = time.time()
         if layerwise:
-            buf = np.empty((1, vocab), np.float32)
-            nx = [check(lib.stbl_prefill(m, (ctypes.c_int * len(feed))(*feed), len(feed), ctypes.c_void_p(buf.ctypes.data)))]
+            buf = np.empty((8, 1) if screen else (1, vocab), np.float32)  # 筛选时预填不要整份 logits（第一名从 stbl_top1 取）
+            nx = [check(lib.stbl_prefill(m, (ctypes.c_int * len(feed))(*feed), len(feed), None if screen else ctypes.c_void_p(buf.ctypes.data)))]
         else:
             for p in range(0, len(feed), 8):
                 buf, nx = step_n(feed[p:p + 8])
         pre_s = time.time() - t0
+        if layerwise and screen:  # 最后一个位置的第一名在第 k 个（分层预填 k = 1；短提示走前向时是最后一块的位置数）
+            k = lib.stbl_top1(m, ctypes.c_void_p(buf.ctypes.data))
+            if k < 1:
+                sys.exit("stbl: no top logits after a screened prefill")
+            buf = buf[:k]
         fed.append(feed)
         out, tops = [nx[-1]], [top(buf[-1])]
         c1, h1 = counters(), hstats(0)

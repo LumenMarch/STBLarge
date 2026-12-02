@@ -140,7 +140,7 @@ class Engine:
 
     def prefill(self, ids):
         arr = (ctypes.c_int * len(ids))(*ids)
-        return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data))
+        return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), None if self.screen else self.logits.ctypes.data))
 
     def step_n(self, toks):
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()

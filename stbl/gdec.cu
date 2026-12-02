@@ -175,6 +175,7 @@ int blocks_for(int k, int n, int sms) {
     return tasks < sms ? tasks : sms;
 }
 
+#ifndef STBL_KHOT_LANDING
 // A launch of a.n pieces (shape k, sms) checked against the CPU decode of each: 0 same, -1 differs (*which: the piece), else a
 // cudaError_t.
 int check_shape(GdecDev &g, GdecArgs &a, int m, const uint32_t *len, const uint32_t *knr, int k, int sms, uint8_t *out, uint8_t *want,
@@ -633,3 +634,6 @@ void stbl_gdec_close(void *ctx) {
 }
 
 }  // extern "C"
+#else
+}  // namespace
+#endif

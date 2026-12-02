@@ -1,6 +1,8 @@
 // split_engine.py: stbl/model.cu lines 4593-5191, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
+void head_rows_open(stbl_model *m);  // STBL_HEAD_ROWS: at the end of model.cu
+
 void load(stbl_model *m, const char *path, int ctx, int slots) {
     // eager module loading: no kernel's first launch waits for the device under lazy loading
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
@@ -117,6 +119,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     const char *hs = getenv("STBL_HEAD_SCREEN");
     m->head_screen = hs && hs[0] ? atoi(hs) : m->dh.head8 || m->dh.head6 ? 1 : 0;
     if (m->head_screen) head_screen_init(m);  // so is its FP8 copy when the draft has none
+    head_rows_open(m);  // STBL_HEAD_ROWS: the last use of the head's device copy is behind, the cache not yet sized
     if (!m->recipe->pf_layerwise())
         fprintf(stderr, "stbl: %s has no layer-wise prefill: prompts run as forwards of %d positions\n", m->recipe->name(), kMaxPos);
     else if (const char *pl = getenv("STBL_PREFILL_LAYERWISE"); !pl || !pl[0] || atoi(pl)) {  // buffers: borrowed slots (prefill.cuh)
@@ -150,6 +153,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
     if (m->f12 && m->nur_n) throw std::runtime_error("STBL_F12 with STBL_NURSERY is not supported");
     double head_gib = -1;  // the headroom the cache was sized with (STBL_MEMGUARD's growth keeps it)
+    const bool fixed_slots = slots > 0;
     if (slots <= 0) {
         // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
         // give back
@@ -174,6 +178,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
         fprintf(stderr, "stbl: expert cache %d slots (%.1f GiB)\n", slots, slots * (double)expert_bytes / (1 << 30));
     }
+    if (stbl_p7c_layout10())
+        slots = kc13::budget(slots, fixed_slots, c.topk, expert_bytes, kc11_index_bytes(m));
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;
     // The load read the resident weights through the shards' mappings (about 10 GiB of mapped page cache, which reclaim can only
