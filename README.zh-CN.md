@@ -20,8 +20,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.png">
-    <img src=".github/assets/speed.png" alt="三个模型在一台 DGX Spark 上每个样本的速度与平均" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.zh-CN.png">
+    <img src=".github/assets/speed.zh-CN.png" alt="三个模型在一台 DGX Spark 上每个样本的速度与平均" width="880">
   </picture>
 </p>
 
