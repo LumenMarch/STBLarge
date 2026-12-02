@@ -77,3 +77,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 - `--max-prefixes N`, `--prefix-min N`: how many system-prompt prefixes are kept (default 8), and the shortest one worth keeping in tokens (default 64).
 - `--no-warm`: do not reload the expert cache of the last run at start.
 - `--revision REV`, `--state-dir DIR`: as above.
+
+## Other machines
+
+The engine currently supports a single NVIDIA DGX Spark. The author is glad to work with people who have other machines to bring this method to them. Contact: joyzhang144@gmail.com

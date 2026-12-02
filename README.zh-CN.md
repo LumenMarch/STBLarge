@@ -77,3 +77,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 - `--max-prefixes N`, `--prefix-min N`: 保留多少个系统提示词前缀（默认 8），以及值得保留的最短长度，单位 token（默认 64）。
 - `--no-warm`: 启动时不读回上次运行的专家缓存。
 - `--revision REV`、`--state-dir DIR`: 同上。
+
+## 其他机器
+
+引擎目前只支持单台 NVIDIA DGX Spark。作者很乐意和有其他机器的人合作，把这套方法用到别的机器上，有意者请联系 joyzhang144@gmail.com。
