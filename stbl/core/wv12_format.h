@@ -14,7 +14,7 @@
 //   escapes the matrix's escaping BF16 values, row by row; in a row lane by lane; a lane's in stage order, then t.
 //   padding to a multiple of 4 KiB, zeros.
 // The base of a row is the lowest start of the 15 exponents that cover most of its values.
-
+#pragma once
 namespace wv12 {
 
 constexpr uint32_t kVersion = 2;  // res.manifest's format (2: each mat line ends with its block's CRC32C); the block's is unchanged
