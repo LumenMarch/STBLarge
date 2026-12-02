@@ -1,4 +1,5 @@
-<!-- README.md is this page in English: change them together. -->
+<!-- README.md 是这一页的英文版: change them together.
+     ARXIV_ID below is filled in (twice) when arXiv has announced the report. -->
 
 <p align="center">
   <picture>
@@ -7,162 +8,110 @@
   </picture>
 </p>
 
+<p align="center"><b>压缩模型，也压缩了它的质量。</b></p>
+
+<p align="center">STBLarge 致力于把机器硬件性能通过各种工程手段和创新拉满，<br>与此同时不伤害输出质量。</p>
+
+<p align="center">
+  <a href="https://arxiv.org/abs/ARXIV_ID"><img src="https://img.shields.io/badge/arXiv-2612.XXXXX-b31b1b.svg" alt="arXiv"></a>
+</p>
+
 <p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
 
-单台 DGX Spark（GB10，121 GiB 统一内存，一块 NVMe）原精度运行 DeepSeek-V4.1-Flash-1017：路由专家放 SSD 串流，输出（贪心解码）与官方实现的差别在官方代码自身换求和顺序的范围内（见[正确性](#正确性)）。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.png">
+    <img src=".github/assets/speed.png" alt="三个模型在一台 DGX Spark 上每个样本的速度与平均" width="880">
+  </picture>
+</p>
 
-引擎由一份所有模型共用的核心加上每个模型各自的配方（`stbl/models/<model_type>/`）组成。DeepSeek-V4.1-Flash-1017 的配方在 main 上；Hy4-flash 与 GLM-5.3-Flash 的配方在各自的分支上。
-
-## 实测速度
-
-提交 678a1b9，默认的内存用法（不设 `--reserve`：专家缓存用尽能用的内存），每个样本冷启动跑到自然长度，**每一遍都与引擎锚点逐 token 相同**。生成速度取默认配置三遍里的最高值，不含预填充。表中三遍测于 c0a2531；678a1b9 上的三遍跑完后替换此表。678a1b9 相对 c0a2531 加了：驱逐时跳过仍在用的缓存槽；小缓存下逐层预填的专家池不够时先腾槽再分批算，不再报错；预读处置计数；载入与启动检查（核启动失败、缓存槽不够一次前向、输出头不是 BF16 时明确报错）；与其他模型配方共用的核心；草稿头的接受曲线与长块偏移改用速度样本以外的提示重新拟合。默认配置下跳过、小缓存路径与各项检查都不触发，输出逐 token 不变；4 个样本各两遍，新拟合值与前一版的差别在 0.2% 以内，平均 +0.01%。
-
-| 类别 | 样本 | 输入 token | 生成 token | 每次前向出 token | 生成 tok/s |
-| --- | --- | --- | --- | --- | --- |
-| 代码 | `c-hashtable` | 37 | 910 | 6.3 | 30.0 |
-| 代码 | `py-lru` | 31 | 1024 | 4.6 | 25.4 |
-| 工具调用（BFCL v4） | `bfcl-simple_python_0` | 365 | 82 | 5.8 | 22.6 |
-| 工具调用（BFCL v4） | `bfcl-parallel_0` | 357 | 114 | 5.7 | 21.9 |
-| 多轮智能体（τ-bench） | `tau-airline-113` | 5267 | 3549 | 3.4 | 20.9 |
-| 工具调用（BFCL v4） | `bfcl-multiple_0` | 685 | 95 | 5.2 | 20.7 |
-| 长输入（LongBench v2） | `lbv2-66fcf2f2` | 22435 | 512 | 2.8 | 19.9 |
-| 聊天 | `chat` | 28 | 736 | 2.1 | 19.8 |
-| 长输入（LongBench v2） | `lbv2-66f39aa7` | 15834 | 512 | 2.5 | 18.5 |
-| 长输出（LongBench-Write） | `lbw-en-98` | 15 | 4594 | 1.9 | 17.9 |
-| 长输出（LongBench-Write） | `lbw-zh-95` | 40 | 3272 | 1.6 | 17.6 |
-| 散文 | `zh-essay` | 24 | 632 | 1.7 | 17.4 |
-| 散文 | `en-story` | 29 | 1024 | 1.6 | 17.1 |
-| **13 样本平均** |  |  |  |  | **20.76** |
-
-- 三遍各自的 13 样本平均是 20.728 / 20.690 / 20.720（平均 20.71），都测于开机一天以上的稳定平台期。
-- 「每次前向出 token」是每次前向平均产出的 token 数：草稿头一次猜几个 token、主模型一次前向验证，猜中几个就出几个。代码、工具调用这类格式固定的输出猜得准，每次出 5～6 个，所以最快（`c-hashtable` 30.0 tok/s）；散文用词自由，每次只出约 1.6 个，最慢。
-- 波动：同一配置重复跑，各遍之间单个样本一般相差 1～2%，长输入样本约 ±2.5%；只有几十个 token 的短样本，草稿多接受或少接受一个 token 就差一轮，可差到约 8%。
-- 长时间开机：机器连续开很多天后，同一份代码可能慢约 5%（开机 12 天时见过，重启后恢复）。速度只在相近时间的两次运行之间比较；数字偏低时先重启再测。长上下文和设了 `--reserve`（专家缓存更小）本来就更慢，不属于这种情况。
-- 预填充：2 万 token 左右约 196 tok/s（`lbv2-66fcf2f2` 2.2 万 token 用 114 s）。
-- 100 万 token 上下文：预填充平均约 110 tok/s，共约 2.5 小时（提交 d746fda）；越往后越慢（前 51 万 token 约 141 tok/s，最后 23 万约 81 tok/s），因为稀疏注意力的索引器（挑出要看哪些历史块的打分器）每个位置都要扫一遍已有上下文。填满后生成最高 14.6 tok/s（提交 52089ff）。
-
-## 正确性
-
-- 13 个测速样本与引擎锚点（引擎记下的参照输出）逐 token 相同（贪心解码，全长）。
-- 引擎是对着官方模型的纯 PyTorch 参考实现（`ref/`）逐层对拍的。参考实现与官方实现（官方 `model.py` 加官方 TileLang 核）之间的差别，和官方代码只换求和顺序时的差别同一量级。`en-story` 教师强制 128 个位置：锚点 token 的 logit 差中位 0.52（只换求和顺序：0.57），最高分 token 不同的位置 12 / 128（只换求和顺序：13 / 128）。两套核的算术相同，求和顺序带来的微小差别经 FP8 激活量化和路由翻转逐层放大。
-
-## 优化点
-
-所有优化都不改变输出（逐位或逐 token 相同）。多数可用 `STBL_*` 环境变量单独关闭。
-
-- **SSD 串流 + 专家缓存**：io_uring 读专家 11～12 GB/s，专家按官方布局原样落进缓存槽；按衰减用量淘汰，长输出时切换淘汰策略。DeepSeek-V4.1-Flash 的淘汰尾长默认取缓存槽数的一半（`STBL_DS_EVICT_FRAC`，默认 0.5；设 0 回到按权重派生的尾长，长输出 1024 / 4096）。GLM-5.3-Flash 上默认取槽数的 0.72 倍（`STBL_GLM_EVICT_FRAC`）。可选（`STBL_DIRECT_SLOT=1`，默认关）：缓存槽放在主机 NUMA 内存，io_uring 用 O_DIRECT 把专家直接读进槽，省掉一次落地拷贝；默认关是因为每次读都要现钉目标内存的页，这部分内核开销随载入时这段内存的映射方式变化，实测解码比读进已注册的中转区更慢、也更不稳定。不用 io_uring 时（`STBL_URING=0`），由一组读盘线程用普通 O_DIRECT 读同样的片。
-- **预测与调度**：下一层路由器提前猜要用的专家并预读，猜错立刻停读；需求读优先，预读按需让路。
-- **把等待用起来**：等读盘时先算下一层路由、先算已在缓存的专家；缺失专家的 gate / up 一落地就开算。
-- **动态 MTP（草稿头）**：官方 DSpark 草稿头一次猜多个 token，按置信度和在线测得的代价决定验几个；没把握的草稿不算。草稿要用的专家不在缓存时不等读盘，本次按零算、后台补读（`STBL_DS_NOWAIT=0` 关）。
-- **输出头先筛后算**：低精度副本（MXFP6，载入时由官方 BF16 头生成，主头与草稿头共用）粗算打分，用误差界证明候选范围，只对候选行精确计算（`STBL_HEAD_MX6=0` 改回 FP8 副本）。
-- **GPU 核**：小核融合、分段 CUDA Graph、程序化依赖启动，专家核与 GEMV 贴近内存带宽；mHC 下一子层系数（点积 + Sinkhorn）搭车进后面大 GEMV 的网格，移出关键路径（`STBL_HC_RIDE=0` 关；开 `STBL_KOLD`（旧版核）时自动关）。
-- **长输入与长上下文**：逐层预填充（长输入快 5～6 倍），预填和解码读 Engram 表都走 O_DIRECT、不占页缓存，引擎自身的页不会被挤进 swap（`STBL_ENG_DIRECT=0` 关，`=1` 只预填）；索引器批量打分、只给候选块打分。
-- **常驻服务**：会话状态在显存与主机内存间换入换出，续写与不切换逐位相同。
+<p align="center"><sub>在一台 NVIDIA DGX Spark 上，运行比机器内存大好几倍的模型。</sub></p>
 
 ## 用法
 
-需要 DGX Spark（CUDA 13，`sm_121`）、Python 3.12、约 520 GB NVMe 空间放官方权重（475 GiB，510 GB）。
+需要一台 NVIDIA DGX Spark（CUDA 13）和 Python 3.12 或更高版本。
+
+解码是贪心的。引擎每一步都取概率最高的 token，所以 `temperature` 等采样参数不能调。
 
 ```bash
 git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
-python3 -m venv .venv && . .venv/bin/activate && pip install -e .   # 安装 stblarge 命令
-make -C stbl                                                        # 编译引擎 stbl/libstbl.so
-stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017 -p "用一句话介绍你自己。"
+python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stbl
 ```
 
-- 模型参数可以是 Hugging Face 仓库名（第一次用时自动下载）或本地目录；直接读官方 safetensors，不转换格式。
-- `pip install -e .` 只装运行需要的包（tokenizers、numpy、huggingface_hub，不装 PyTorch）。引擎自己读 `config.json`，Engram 哈希布局从 `stbl/meta/` 读，由官方分词器预先算好（换别的检查点：`python stbl/ckpt_meta.py DIR --write`）。测试、测速和官方参考实现要装开发依赖：`pip install -e ".[dev]"`（含 PyTorch 等）。
-- 给其他程序留内存，输出相同：`--reserve GIB` 在引擎自己的留白（4 GiB 加上下文每个位置 4 KiB）之外再空出这么多 GiB。默认 0，整机只跑 STBLarge，最快；`serve` 默认一共空出 15 GiB（它默认的上下文 65536 下即 `--reserve 10.75`）。旧写法 `--mode turbo`（= `--reserve 0`）与 `--mode agent`（= 11 GiB 减去上下文每个位置 4 KiB）照样能用。专家缓存按空闲内存自动定大小。
-- 每台机器第一次载入时实测一次 SSD 读盘速度、读盘起步延迟和 GPU 读带宽（约 0.8 秒），存进状态目录（`~/.cache/stblarge`，或 `--state-dir`）的 `calib.json`，以后载入直接读这个文件。盘速用 2 MiB 的 O_DIRECT 读、在专家里随机取位置、按 io_uring 的深度测，每遍 1 GiB、测 5～10 遍；测量期间盘上有别的读写、或各遍相差太大时，这个值只用于本次载入，下次载入重测。预读深度等开关按这些数和模型的形状推出（`STBL_CALIB=redo` 重测；`STBL_DISK_GBPS` 固定盘速，单位是这个自测法下的 GB/s：参考机 10.72）。
+### 三个模型
 
-### 第一次用：每个模型要准备什么
+模型用 Hugging Face 仓库名或本地目录来指定。Hy4-flash 和 GLM-5.3-Flash 需要先做几份副本，只做一次：把模型下载到你自己的目录，即下面的 `CKPT`，末尾不要带 `/`。
 
-各模型验证过的提速默认都开着，不用设环境变量。只有下表的派生副本要先跑一次转换器生成（只用 CPU）：它们放在检查点旁的约定位置，载入时自动找到并使用；没生成的那一项，载入时打一行 `off` 说明、照常读官方权重（输出相同，只是慢）。
-
-| 模型 | 第一次要跑的转换 | 耗时 / 占盘（DGX Spark 实测） | 不做会怎样（开发期实测） |
-|---|---|---|---|
-| DeepSeek-V4.1-Flash-1017 | 不用 | — | — |
-| Hy4-flash | ① `make -C stbl f12conv && stblarge f12-convert tencent/Hy4-flash` → `<检查点>.f12`；② `make -C stbl f12resconv` 后跑下文「常驻注意力矩阵打包」一节的命令 → `<检查点>.f12res` | ① 约 8 分钟 / 225 GB；② 约 3 分钟 / 6.4 GB | 读官方 BF16：没有 ① 解码慢到 1/1.42～1/1.81，没有 ② 再慢约 6%～8% |
-| GLM-5.3-Flash | ① `make -C stbl entconv entxconv && stblarge ent-convert zai-org/GLM-5.3-Flash && stblarge entx-convert zai-org/GLM-5.3-Flash` → `<检查点>.ent`、`<检查点>.entx64`；② `make -C stbl f12resconv` 后跑下文 GLM「常驻注意力矩阵打包」一节的命令 → `<检查点>.f12res` | ① 约 4 + 5 分钟 / 257 + 259 GB（稀疏文件；有 `.entx64` 后载入不再读 `.ent`）；② 不到 1 分钟 / 6.9 GB | 读官方 FP8、GPU 解码与 7 位缓存不开：`.ent` 快 ×1.08～×1.16，x64 副本再快约 2%～6%；没有 ② 再慢约 4%～5% |
-
-- 载入自动找的名字（目录里要有转换器最后写的清单，没有清单的不算）：`<检查点>.f12`（`f12.manifest`）、`<检查点>.f12res`（`res.manifest`）、`<检查点>.entx64`（`entx.manifest`，先找）、`<检查点>.ent`（`ent.manifest`）。模型参数是 Hugging Face 仓库名时，`<检查点>` 是下载缓存里那份快照的目录，转换器的默认输出就在它旁边。
-- 某一项不想用：设 `=0`（`STBL_F12=0`、`STBL_F12_RES=0`、`STBL_ENT=0`）。设 `=1` 或 `=<目录>` 时照旧要求副本必须在，不在就报错停下。
-- 设了副本不配合的开关（见各节的「拒绝」）时，不设开关的那一项自动不开，打一行 off 写明是哪个开关；设了 `=1` / `=<目录>` 又设这些开关的，照旧报错停下。
-
-### 无损专家存储（可选）
-
-两个模型可以从盘上一份更小的副本读路由专家，解码后与官方字节逐位相同（输出逐 token 相同，全词表 logits 逐位相同）。每份检查点转换一次；副本在检查点旁的约定位置时，不设开关载入就用它，不在时打一行 off、照旧读官方权重；副本与检查点对不上时载入报错退出（不会悄悄退回官方权重）。
-
-| 模型 | 存储 | 生成 | 启用 | 占盘 |
-|---|---|---|---|---|
-| Hy4-flash（BF16 专家） | 12 位打包，专家核内解码；缓存里存打包形式（约多放 32% 的专家） | `make -C stbl f12conv && stblarge f12-convert tencent/Hy4-flash` | 默认（有 `<检查点>.f12` 时） | 约专家字节的 0.76 倍（225 GB） |
-| GLM-5.3-Flash（FP8 专家） | 指数熵编码，片落地时由 CPU 线程解码 | `make -C stbl entconv && stblarge ent-convert zai-org/GLM-5.3-Flash` | 默认（有 `<检查点>.ent`、没有 `.entx64` 时） | 约专家字节的 0.83 倍（约 259 GB，稀疏文件） |
-| GLM-5.3-Flash（上面那份的 x64 副本） | 同样的编码，换成 GPU 能解的布局；缓存按 7 位紧凑格式存（约多放 9% 的专家） | `make -C stbl entxconv && stblarge entx-convert zai-org/GLM-5.3-Flash` | 默认（有 `<检查点>.entx64` 时） | 与 .ent 相当 |
-
-- 副本放在检查点旁（`<检查点>.f12`、`<检查点>.ent`、`<检查点>.entx64`：载入自动找这几个名字；放别处用 `--out`，载入时用 `STBL_F12=<目录>` / `STBL_ENT=<目录>` 指明），另外保留 100 GB 空闲（`--min-free-gb`）。转换器每层写完都回读、与官方字节逐字节比对后才保留，中断后可续跑，最后才写清单（记着检查点的身份）；载入时核对清单，并随机抽几个专家解码后与官方比对。一次载入只用一种。
-- 拷贝 `.ent` 目录请用 `cp` 或 `rsync -S`（它是稀疏文件）。
-
-#### Hy4-flash：专家 12 位打包（`STBL_F12`）
-
-- **写盘：** 转换器的线程只做编码，每组专家由一个线程按文件内顺序写入，文件在盘上就是顺序的（16 线程同时写出来的在引擎里慢 1%～2%）。`--write par` 是旧写法，只为对照。
-- **默认开：** 检查点旁有 `<检查点>.f12`（含 `f12.manifest`）时，不设开关载入就用它；没有时打一行 off、读官方 BF16 专家。`STBL_F12=0` 关；`STBL_F12=1` / `=<目录>` 要求目录必须在。
-- **做了什么：** BF16 专家权重存成 12 位码加一份转义表（152.7 MB，放在设备上）；专家核边读边解码，缓存里存打包形式，约多放 32% 的专家。输出逐 token 相同，全词表 logits 逐位相同。
-- **实测（开发期，两样本，同一构建，自然长度）：** en-story ×1.42、c-hashtable ×1.81（解码 tok/s）；每 token 读的冷字节降到约 0.48 倍。
-- 载入时派生的预读个数与 `SPEC_CAP` 按官方专家字节算，不随存储变（DGX Spark 上是 7 / 44，与不开时相同）。
-- **局限：** 只在 Hy4-flash 的 BF16 专家上验证过。
-
-#### Hy4-flash：常驻注意力矩阵打包（`STBL_F12_RES`）
-
-- **生成副本**（每个检查点一次，只用 CPU，约 3 分钟）：`make -C stbl f12resconv`，然后 `stbl/f12resconv --model-type hy_v4_flash <检查点> <检查点>.f12res 'model.layers.{L}.self_attn.linear_gate.weight' 'model.layers.{L}.self_attn.q_b_proj.weight' 'model.layers.{L}.self_attn.o_proj.weight'`。每块先从盘回读、解码后与官方字节比对再保留；清单（检查点身份、每个矩阵的位置、形状与 CRC32C）最后写。
-- **默认开：** 检查点旁有 `<检查点>.f12res`（含 `res.manifest`）时载入就用它；没有时打一行 off、常驻矩阵照旧是 BF16。`STBL_F12_RES=0` 关；`STBL_F12_RES=1` / `=<目录>` 要求目录必须在。开不开 `STBL_F12` 都可以；拒绝与 `STBL_HY_SCOUT_Q4` 同开。
-- **做了什么：** 每层的 linear_gate、q_b_proj、o_proj 以按宽行 GEMV 读法排布的 12 位形式常驻（约为 BF16 字节的 0.75 倍）；GEMV 核边读边解码，结果与 BF16 矩阵逐位相同。载入时核每块的 CRC32C 与行记录，并随机解码几个矩阵与官方字节比对（`STBL_F12_RES_SAMPLE`，默认 4）。
-- **实测（开发期，三样本，开 `STBL_F12=1`，打包全部 126 个矩阵）：** 解码 tok/s en-story +8.02%、zh-essay +8.36%、c-hashtable +5.92%；常驻 14.9 → 12.9 GB；载入 56.7 → 45.0 s；专家缓存槽多约 220 个。
-
-#### GLM-5.3-Flash：专家熵编码（`STBL_ENT`）
-
-- **生成副本**（每份检查点一次，只用 CPU）：`make -C stbl entconv && stblarge ent-convert zai-org/GLM-5.3-Flash`。
-  - 在检查点旁写 `<检查点>.ent`：312 GB 的专家字节在盘上占 257 GB（0.825，稀疏文件）。
-  - 开始前要有至少 0.86 × 专家字节 + 100 GB 空闲（`--min-free-gb`）；每层写之前再查一次：至少还放得下一层原样大小 + 这份余量。
-  - DGX Spark 上约 4 分钟（16 线程；`--threads`，默认用全部 CPU）。
-  - 线程只做编码，由一个写线程按文件内顺序写每个层文件，文件在盘上就是顺序的（多线程同时写出来的文件在盘上是乱的，读起来慢约 3%～10%）。`--write par` 是各线程同时写，只为对照。
-  - 每层写完都回读、解码后与官方字节逐字节比对才保留；中断后可续跑；最后才写清单（检查点的身份、索引与码表的 CRC32C）。
-- **默认开：** 不设 `STBL_ENT` 时，检查点旁有 x64 副本 `<检查点>.entx64`（下一节）就用它，否则有 `<检查点>.ent` 就用它；都没有时打一行 off、读官方 FP8 专家。`STBL_ENT=0` 关；`STBL_ENT=1`（`.ent`）/ `=<目录>` 要求目录必须在。
-  - 载入时核对清单与检查点，并随机解码 4 个专家与官方比对（`STBL_ENT_SAMPLE`），对不上就报错退出。
-  - 需要 io_uring 读盘（默认）；拒绝 `STBL_URING=0`、`STBL_NURSERY`、`STBL_DIRECT_SLOT`、`STBL_PF_DEFER`。
-- **做了什么：** 盘上读编码后的片，CPU 线程在每个 2 MiB 片落地时解码，缓存和 GPU 看到的是官方 FP8 字节；输出逐 token 相同，全词表 logits 逐位相同。
-- **实测（开发期，两样本，同一构建，自然长度）：** en-story ×1.084、c-hashtable ×1.162（解码 tok/s）。
-  - 收益来自只读 0.825 倍字节，扣掉需要的片等解码的时间（实读是不开时的 0.94～0.96）。
-  - 另有每个前向确认的 token 变多：验证长度的在线拟合看到每个位置更便宜了。
-- **解码线程在载入时定。**
-  - 核：进程允许的核里 `cpu_capacity` 最低的一类，快核留给引擎自己的线程（至少留 3 个核）。
-  - 个数：按标定盘速、利用率 70% 算够用的数，每核吞吐由载入时在这些核上用真实解码函数解 8 片实测（载入时间 41～51 ms，偶发约 100 ms；属于载入，不在生成计时内）。
-  - DGX Spark 上是 A725 小核上的 9 个线程。
-  - 测量时可用 `STBL_ENT_THREADS` / `STBL_ENT_CPUS` 覆盖；`STBL_ENT_STATS=1` 在结束时打印每片的各段时间。
-- **局限：** 只在 GLM-5.3-Flash 的 FP8 专家上验证过；最低一类核跟不上盘速时，线程数封顶在这一类的核数（不借用更快的核）。
-
-#### GLM-5.3-Flash：GPU 解码与 7 位缓存（x64 副本）
-
-- **生成副本**（每份一次，只用 CPU，从 `.ent` 副本转）：`make -C stbl entxconv && stblarge entx-convert zai-org/GLM-5.3-Flash` 写出 `<检查点>.entx64`（约 259 GB，稀疏文件；DGX Spark 上约 5 分钟；每片与官方字节核对后才保留，最后写清单；与 entconv 一样由一个写线程按文件内顺序写）。用 `.entx64` 副本载入时不读 `.ent`。
-- **默认开：** 检查点旁有 `<检查点>.entx64` 时不设 `STBL_ENT` 载入就用它（别处的用 `STBL_ENT=<目录>`）。x64 副本上 GPU 解码、CPU 解码变体与 7 位缓存一起开（`STBL_GDEC_AUTO`，默认 1）；`STBL_GDEC=0` / `STBL_GDEC_XDEC=0` / `STBL_GDEC_P7=0` 单独关掉一项，`STBL_GDEC_AUTO=0` 三项都关。别的目录什么都不变、不打任何行。7 位缓存不与 `STBL_URING=0`、`STBL_NURSERY`、`STBL_DIRECT_SLOT` 同开。
-- **做什么：** 层在等的片在主计算流空闲时由 GPU 解码，其余由 CPU 线程解；缓存里每个专家按 7 位紧凑格式存（专家核暂存时还原 FP8），约 FP8 字节的 0.92 倍，多放约 9% 的专家。输出逐 token 相同，全词表 logits 逐位相同。
-- **实测（开发期，五样本，512～1536 token，对比推荐配置的 `.ent`）：** 解码 tok/s c-hashtable +5.85%、en-story +2.96%、zh-essay +1.98%、lbw-en-98 +5.51%、bfcl-simple_python_0 +5.74%；没有样本变慢。
-
-#### GLM-5.3-Flash：常驻注意力矩阵打包（`STBL_F12_RES`）
-
-- **生成副本**（每个检查点一次，只用 CPU，不到 1 分钟）：`make -C stbl f12resconv`，然后 `stbl/f12resconv --model-type glm5_next --not-bf16 pass <检查点> <检查点>.f12res 'model.language_model.layers.{L}.self_attn.q_proj.weight' 'model.language_model.layers.{L}.self_attn.k_proj.weight' 'model.language_model.layers.{L}.self_attn.v_proj.weight' 'model.language_model.layers.{L}.self_attn.o_proj.weight'`。
-  - `--not-bf16 pass`：匹配到但不是 2 维 BF16 的张量跳过并计数——MLA 层与草稿头的 `o_proj` 是 FP8，和 KDA 层 BF16 的同名（跳过 12 个）。不加时遇到第一个就停，同原行为。
-  - 写 136 个矩阵：9.13 GB → 6.89 GB（0.755）。核对与清单同 Hy4-flash。
-- **GLM-5.3-Flash 上默认开：** 检查点旁有 `<检查点>.f12res`（含 `res.manifest`）时载入就用它；没有时打一行 off、照常载入。`STBL_F12_RES=0` 关；`STBL_F12_RES=1` / `=<目录>` 要求目录必须在（同 Hy4-flash）。开不开 `STBL_ENT` 都可以。
-- **做了什么：** KDA 注意力的 q / k / v / o 投影以 12 位宽行形式常驻，走与 Hy4-flash 相同的 GEMV 核，结果与 BF16 矩阵逐位相同。分层预填每遍把每层的四个矩阵解回 BF16 一次，放在预填期间从专家缓存借的 268 MB 里，再走与官方矩阵相同的预填 GEMM。
-- **实测（开发期，三样本，512 token，对比同样开 `STBL_ENT=1 STBL_EVICT_TAIL=3072 STBL_EVICT_LONG=1024,3072,256` 而不开打包）：** 解码 tok/s en-story +5.26%、zh-essay +5.06%、c-hashtable +4.39%；专家缓存槽多约 100 个（常驻 9.13 → 6.89 GB），打包后的注意力核每 token 读得更少。
-- **GLM-5.3-Flash 的默认：** 检查点旁有 `.f12res` 与 `.entx64` 副本时什么都不用设：常驻打包、GPU 解码与 7 位缓存都开，淘汰尾长取缓存槽数的 0.72 倍（`STBL_GLM_EVICT_FRAC`，默认 0.72；设 0 回到按权重派生的 768），DGX Spark 上 7 位缓存时约 3400；输出过 1024 个位置后尾 3072、半衰 256（按权重派生的值）。手动设的 `STBL_EVICT_TAIL` / `STBL_EVICT_LONG` 优先。只有 `.ent` 副本（或 `STBL_ENT=1`）时默认相同，走 CPU 解码。
-
-## 服务
+**DeepSeek-V4.1-Flash-1017** (分支 `main`；下载 510 GB，不需要准备)
 
 ```bash
-stblarge serve deepseek-ai/DeepSeek-V4.1-Flash-1017   # 默认 127.0.0.1:8008，ctx 65536
+stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 ```
 
-- OpenAI 兼容：`/v1/chat/completions`（`stream`、`tools`）、`/v1/completions`；Anthropic 兼容：`/v1/messages`（`stream`、`tools`、`thinking`）。另有 `/health`、`/v1/models`、`/metrics`、`/tokenize`、`/detokenize`。
-- 多轮会话（`conversation_id`）只预填新增部分；系统提示 + 工具表的前缀只算一次；重启后读回专家缓存清单。
-- `--host`、`--port`、`--ctx`、`--api-key` 用法同 vLLM / llama-server。只做贪心解码（`temperature`、`top_p` 收下但不起作用），一次处理一个请求。
+**Hy4-flash** (分支 `hy4-final-1123`；下载 441 GB，做副本约 13 分钟、234 GB)
+
+```bash
+git checkout hy4-final-1123 && make -C stbl && make -C stbl f12conv f12resconv
+CKPT=~/models/Hy4-flash
+hf download tencent/Hy4-flash --local-dir "$CKPT"
+stblarge f12-convert "$CKPT"
+stbl/f12resconv --model-type hy_v4_flash "$CKPT" "$CKPT.f12res" \
+  'model.layers.{L}.self_attn.linear_gate.weight' 'model.layers.{L}.self_attn.q_b_proj.weight' \
+  'model.layers.{L}.self_attn.o_proj.weight' 'model.layers.{L}.mlp.shared_experts.gate_proj.weight' \
+  'model.layers.{L}.mlp.shared_experts.up_proj.weight' 'model.layers.{L}.mlp.shared_experts.down_proj.weight' \
+  'model.layers.{L}.mlp.routed_expert_down_proj.weight' 'model.layers.{L}.mlp.routed_expert_up_proj.weight' \
+  'model.layers.{L}.mlp.gate_proj.weight' 'model.layers.{L}.mlp.up_proj.weight' \
+  'model.layers.{L}.engram_layer.key_projs.0.weight' 'model.layers.{L}.engram_layer.key_projs.1.weight' \
+  'model.layers.{L}.engram_layer.key_projs.2.weight' 'model.layers.{L}.engram_layer.key_projs.3.weight' \
+  'model.layers.{L}.engram_layer.value_proj.weight' 'model.dfly_layers.{L}.self_attn.q_b_proj.weight' \
+  'model.dfly_layers.{L}.self_attn.linear_gate.weight' 'model.dfly_layers.{L}.self_attn.o_proj.weight' \
+  'model.dfly_layers.{L}.mlp.gate_proj.weight' 'model.dfly_layers.{L}.mlp.up_proj.weight' \
+  'model.dfly_layers.{L}.mlp.down_proj.weight' 'model.dfly_layers.mtp_fusion.eh_proj.weight' \
+  'model.dfly_layers.hidden_correction.gate_proj.weight' 'model.dfly_layers.hidden_correction.up_proj.weight' \
+  'model.dfly_layers.hidden_correction.down_proj.weight'
+stblarge run "$CKPT"
+```
+
+**GLM-5.3-Flash** (分支 `glm-final-1123`；下载 328 GB，做副本约 32 分钟、266 GB)
+
+```bash
+git checkout glm-final-1123 && make -C stbl && make -C stbl entconv entxconv f12resconv
+CKPT=~/models/GLM-5.3-Flash
+hf download zai-org/GLM-5.3-Flash --local-dir "$CKPT"
+stblarge ent-convert "$CKPT" && stblarge entx-convert "$CKPT"
+python -B stbl/kc10_index.py --ckpt "$CKPT" --x64 "$CKPT.entx64"
+stbl/f12resconv --model-type glm5_next --not-bf16 pass "$CKPT" "$CKPT.f12res" \
+  'model.language_model.layers.{L}.self_attn.q_proj.weight' 'model.language_model.layers.{L}.self_attn.k_proj.weight' \
+  'model.language_model.layers.{L}.self_attn.v_proj.weight' 'model.language_model.layers.{L}.self_attn.o_proj.weight'
+stblarge run "$CKPT"
+```
+
+转换时盘上要有约 370 GB 空闲。做完后 `$CKPT.ent`（257 GB）可以删掉。载入日志里某份副本显示 `off`，说明路径没对上。引擎仍能跑，读的是原始权重，会慢一些。
+
+### `stblarge run`
+
+- `-p, --prompt TEXT`: 只问这一句，打印回答后退出。不写就进入对话。
+- `-n, --max-tokens N`: 每次回答最多生成多少 token（默认 4096）。
+- `--system TEXT`: 系统提示词。
+- `--think`: 思考模式，推理过程也会打印。
+- `--ctx N`: 上下文长度，单位 token（默认 32768）。
+- `--reserve GIB`: 给别的程序留多少内存（默认 0，最快）。回答不变。
+- `--revision REV`: Hugging Face 仓库的版本。
+- `--state-dir DIR`: 引擎存放本机测量结果的目录（默认 `~/.cache/stblarge`）。
+
+### `stblarge serve`
+
+`stblarge serve 模型` 支持 OpenAI 接口（`/v1/chat/completions`、`/v1/completions`）和 Anthropic 接口（`/v1/messages`），支持流式输出和工具调用。另有 `/v1/models`、`/health`、`/metrics`。一次处理一个请求。解码是贪心的，请求里的 `temperature` 和 `top_p` 会被接受，但不起作用。模型载入完成前返回 503。
+
+- `--host ADDR`: 监听地址（默认 127.0.0.1；0.0.0.0 表示所有网卡）。
+- `--port N`: 端口（默认 8008）。
+- `--api-key KEY`: 除 `/health` 外的接口都要带这个密钥。
+- `--ctx N`: 上下文长度，单位 token（默认 65536）。
+- `--reserve GIB`: 给别的程序留多少内存（服务默认一共留出 15 GiB）。
+- `--headroom GIB`: 定专家缓存大小时留出的空闲内存，替代引擎自己的留白（`--reserve` 在它之上再加）。
+- `--served-model-name NAME`: `/v1/models` 和响应里显示的模型名。
+- `--cache-max-gib GIB`: 专家缓存的上限。
+- `--session-budget-gib GIB`: 保存会话用的内存（默认 2）。
+- `--max-prefixes N`, `--prefix-min N`: 保留多少个系统提示词前缀（默认 8），以及值得保留的最短长度，单位 token（默认 64）。
+- `--no-warm`: 启动时不读回上次运行的专家缓存。
+- `--revision REV`、`--state-dir DIR`: 同上。
