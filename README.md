@@ -40,15 +40,33 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 
 ### The three models
 
-A model is named by its Hugging Face repo or by a local directory.
+A model is named by its Hugging Face repo or by a local directory. Hy4-flash and GLM-5.3-Flash need copies that `stblarge convert` makes once (it downloads the model first if needed); `stblarge run` then uses them. DeepSeek-V4.1-Flash-1017 needs no copies.
 
-**DeepSeek-V4.1-Flash-1017** (510 GB download, nothing to prepare)
+**DeepSeek-V4.1-Flash-1017** (510 GB download)
 
 ```bash
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 ```
 
-**Hy4-flash** and **GLM-5.3-Flash** run on the same engine. Their code is being merged into `main`, and their commands will be listed here when it lands.
+**Hy4-flash** (441 GB download)
+
+```bash
+stblarge convert tencent/Hy4-flash
+stblarge run tencent/Hy4-flash
+```
+
+The copies take about 13 minutes and 234 GB; the conversion needs about 340 GB of free space.
+
+**GLM-5.3-Flash** (328 GB download)
+
+```bash
+stblarge convert zai-org/GLM-5.3-Flash
+stblarge run zai-org/GLM-5.3-Flash
+```
+
+The copies take about 32 minutes and 266 GB. The conversion needs about 630 GB of free space: 257 GB of that is an intermediate copy that can be deleted afterwards, and `stblarge convert` prints its path when it finishes.
+
+`stblarge convert` can be run again: copies already made are skipped, and a conversion that was stopped goes on from where it stopped. If a copy is missing, `stblarge run` and `stblarge serve` say which one and the command that makes it; the model still runs, more slowly.
 
 ### `stblarge run`
 

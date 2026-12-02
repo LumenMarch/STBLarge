@@ -40,15 +40,33 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 
 ### 三个模型
 
-模型用 Hugging Face 仓库名或本地目录来指定。
+模型用 Hugging Face 仓库名或本地目录来指定。Hy4-flash 和 GLM-5.3-Flash 要先用 `stblarge convert` 做一次副本（模型还没下载时它会先下载），之后用 `stblarge run`。DeepSeek-V4.1-Flash-1017 不需要做副本。
 
-**DeepSeek-V4.1-Flash-1017** (下载 510 GB，不需要准备)
+**DeepSeek-V4.1-Flash-1017**（下载 510 GB）
 
 ```bash
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 ```
 
-**Hy4-flash** 和 **GLM-5.3-Flash** 用的是同一个引擎。它们的代码正在合入 `main`，合入后这里会列出它们的命令。
+**Hy4-flash**（下载 441 GB）
+
+```bash
+stblarge convert tencent/Hy4-flash
+stblarge run tencent/Hy4-flash
+```
+
+做副本约 13 分钟，占 234 GB；转换时盘上要有约 340 GB 空闲。
+
+**GLM-5.3-Flash**（下载 328 GB）
+
+```bash
+stblarge convert zai-org/GLM-5.3-Flash
+stblarge run zai-org/GLM-5.3-Flash
+```
+
+做副本约 32 分钟，做完占 266 GB；转换时盘上要有约 630 GB 空闲，其中 257 GB 是中间副本，做完可以删掉，`stblarge convert` 结束时会列出它的路径。
+
+`stblarge convert` 可以重复运行：已经做好的副本会跳过，中途停下后再跑会接着做。`stblarge run` 和 `stblarge serve` 启动时如果缺副本，会提示缺哪一份、该运行哪条命令；不做副本也能运行，只是更慢。
 
 ### `stblarge run`
 
