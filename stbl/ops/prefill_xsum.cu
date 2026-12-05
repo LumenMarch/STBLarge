@@ -69,6 +69,8 @@ struct XsState {
     int order = 0;  // the GEMM's grid: 0 row tiles fastest, 1 column tiles fastest (STBL_PF_XSUM_ORDER; stbl_pf_xsum_order)
     long long launches[2] = {}, narrow[2] = {};  // gate / up, down: GEMM launches of the pass, those given to the tree GEMM by kNarrow
     int ovf = 1;  // STBL_PF_XSUM_OVF: the quantization flags B U >= 2^128 too (k_xs_quant_ov); last, so that the fields above keep their offsets
+    int fp8 = 0;                     // STBL_PF_XSUM_FP8: the quantization and the GEMM by ops/prefill_x8.cuh (one FP8 MMA per block)
+    long long fp8_launches[2] = {};  // gate / up, down: GEMM launches of the pass on the FP8 GEMM
 } g_xs;
 
 __device__ __forceinline__ bool finite32(float x) { return (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u; }
@@ -513,7 +515,11 @@ __global__ void k_xs_cmp(const void *a, const void *b, const int *bi, long rows,
     if (d) atomicAdd(cnt, d);
 }
 
+#include "ops/prefill_x8.cuh"  // STBL_PF_XSUM_FP8's kernels (its head)
+
+// STBL_PF_XSUM_FP8: the codes into L (one byte per value, [rows][k]: the first third of the limbs' buffer) and s into th.
 void quant(float *dst, const float *src, size_t n, int k, int8_t *L, float *th, unsigned long long *flagged, cudaStream_t st) {
+    if (g_xs.fp8) return x8_quant(dst, src, n, k, (uint8_t *)L, th, flagged, st);
     const int nb = (int)(n / 32);
     if (g_xs.ovf) launch(k_xs_quant_ov, GRID(nb, 8), 256, 0, st, dst, src, nb, k, L, th, flagged);
     else launch(k_xs_quant, GRID(nb, 8), 256, 0, st, dst, src, nb, k, L, th, flagged);
@@ -540,9 +546,15 @@ bool smem_ok() {
     }
     return ok;
 }
-bool gemm_ok(int rows, int k) { return rows % kBM == 0 && k % (32 * kKB) == 0 && (size_t)stbl_pf_mat_bytes() == sizeof(PfMat) && smem_ok(); }
+bool gemm_ok(int rows, int k) {
+    return rows % kBM == 0 && k % (32 * kKB) == 0 && (size_t)stbl_pf_mat_bytes() == sizeof(PfMat) && (g_xs.fp8 ? x8_smem_ok() : smem_ok());
+}
 void gemm(const void *mats, int nmats, int max_cols, int rows, int k, int ldx, int ldy, int obf, const float *xbase, const int8_t *L, const float *th,
           const XsOut &out, cudaStream_t st) {
+    if (g_xs.fp8) {  // STBL_PF_XSUM_FP8
+        g_xs.fp8_launches[obf]++;
+        return x8_gemm(mats, nmats, max_cols, rows, k, ldx, ldy, obf, xbase, (const uint8_t *)L, th, out, st);
+    }
     const int ord = g_xs.order;
     const dim3 grid = ord ? dim3(GRID(max_cols, kBN), rows / kBM, nmats) : dim3(rows / kBM, GRID(max_cols, kBN), nmats);
     const XsArgs a = {(const PfMat *)mats, rows, k, ldx, ldy, ord, xbase, th, L, g_xs.cnt + 8, out};
@@ -568,6 +580,11 @@ int stbl_pf_xsum_mode(void) {
         const char *f = getenv("STBL_PF_XSUM_OVF");
         g_xs.ovf = f && f[0] ? atoi(f) != 0 : 1;
         if (f && f[0]) fprintf(stderr, "stbl: STBL_PF_XSUM_OVF=%d (set): the quantization %s blocks whose tree could overflow\n", g_xs.ovf, g_xs.ovf ? "flags" : "does not flag");
+        const char *f8 = getenv("STBL_PF_XSUM_FP8");  // ops/prefill_x8.cuh
+        g_xs.fp8 = f8 && atoi(f8) == 1 ? 1 : 0;
+        if (g_xs.fp8)
+            fprintf(stderr, "stbl: STBL_PF_XSUM_FP8=1: STBL_PF_XSUM's GEMMs take one FP8 MMA per block of 32 (the same flags and fallback, the same "
+                            "outputs)\n");
     }
     return g_xs.mode;
 }
@@ -613,7 +630,7 @@ void stbl_pf_xsum_bufs(void *base, int N, int S, int pairs, int dim, int inter, 
 void stbl_pf_xsum_in(float *xq, const float *xn, int j0, int sn, int dim, cudaStream_t st) {
     XsState &x = g_xs;
     const size_t n = (size_t)sn * dim;
-    quant(x.mode == 2 ? x.xq_s : xq, xn, n, dim, x.in_l + (size_t)j0 * 3 * dim, x.in_t + (size_t)j0 * (dim / 32), x.cnt + 0, st);
+    quant(x.mode == 2 ? x.xq_s : xq, xn, n, dim, x.in_l + (size_t)j0 * (x.fp8 ? 1 : 3) * dim, x.in_t + (size_t)j0 * (dim / 32), x.cnt + 0, st);
     x.in_blocks += (long long)(n / 32);
     if (x.mode == 2) cmp(x.xq_s, xq, nullptr, sn, dim, 4, x.cnt + 2, st);
 }
@@ -709,9 +726,13 @@ void stbl_pf_xsum_report(cudaStream_t st) {
             "down %llu stages computed %llu blocks up front, %llu tiles redone in the loop (order %d)\n", x.passes, c[8], c[9], c[10], c[11], c[12], c[13], x.order);
     fprintf(stderr, "stbl: xsum narrow launches: pass %lld: gate/up %lld of %lld, down %lld of %lld to the tree GEMM (widest item at most %d positions)\n",
             x.passes, x.narrow[0], x.launches[0], x.narrow[1], x.launches[1], kNarrow);
+    if (x.fp8)
+        fprintf(stderr, "stbl: xsum fp8: pass %lld: gate/up %lld of %lld, down %lld of %lld launches on the FP8 GEMM\n", x.passes, x.fp8_launches[0],
+                x.launches[0], x.fp8_launches[1], x.launches[1]);
     x.in_blocks = x.mid_blocks = x.items = x.npairs = 0;
     for (auto &h : x.hist) h = 0;
     x.launches[0] = x.launches[1] = x.narrow[0] = x.narrow[1] = 0;
+    x.fp8_launches[0] = x.fp8_launches[1] = 0;
 }
 
 // DeepSeek-V4.1-Flash's recipe defaults (DsRecipe::load at kConfig): STBL_PF_XSUM not set (or empty) -> 1, STBL_PF_STRIDED not set
