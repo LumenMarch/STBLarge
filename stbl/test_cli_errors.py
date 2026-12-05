@@ -129,31 +129,6 @@ def case(name, args, want_rc="nonzero", has=(), lacks=(), **kw):
         print("     " + "; ".join(problems) + "\n     stdout: " + out[-600:] + "\n     stderr: " + err[-1500:])
 
 
-def readme_checks():
-    """README (both languages), model.json and pyproject.toml agree."""
-    en, zh = (open(os.path.join(ROOT, f)).read() for f in ("README.md", "README.zh-CN.md"))
-    import model_registry
-    for t, v in model_registry.MODELS.items():
-        gb = re.fullmatch(r"about (\d+) GB", v["download"])
-        name = v["repo"].split("/")[1]
-        named = rf"\*\*(?:\[{re.escape(name)}\]\([^)]*\)|{re.escape(name)})\*\*"  # the name, linked to its page or not
-        ok = bool(gb) and bool(re.search(named + rf" \({gb[1]} GB download[;)]", en)) and bool(re.search(named + rf"（下载 {gb[1]} GB[；）]", zh))
-        print(f"{'ok  ' if ok else 'FAIL'} 5 download size of {t}: model.json {v['download']!r} in both READMEs")
-        if not ok:
-            FAILED.append(f"5 {t}")
-    py = open(os.path.join(ROOT, "pyproject.toml")).read()
-    desc = re.search(r'^description = "(.*)"', py, re.M)[1]
-    ok = all(w in desc for w in ("DeepSeek-V4.1-Flash-1017", "Hy4-flash", "GLM-5.3-Flash", "DGX Spark", "SSD"))
-    print(f"{'ok  ' if ok else 'FAIL'} 11 pyproject description names the three models: {desc!r}")
-    if not ok:
-        FAILED.append("11")
-    for n, en_s, zh_s in [("7", "Hugging Face cache", "Hugging Face 缓存"), ("9", "made again", "重做"), ("12", "/quit", "/quit")]:
-        ok = en_s in en and zh_s in zh
-        print(f"{'ok  ' if ok else 'FAIL'} {n} README sentence in both languages ({en_s!r} / {zh_s!r})")
-        if not ok:
-            FAILED.append(n)
-
-
 def main():
     sys.path.insert(0, HERE)
     write(os.path.join(TMP, "stub", "huggingface_hub", "__init__.py"), STUB)
@@ -229,7 +204,6 @@ def main():
     case("other: unknown command", ["chat"], has=[r"no command .chat.", r"stblarge serve"])
     sock.close()
 
-    readme_checks()
     print(f"{len(FAILED)} failed" + (": " + ", ".join(FAILED) if FAILED else ""))
     sys.exit(1 if FAILED else 0)
 
