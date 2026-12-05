@@ -176,6 +176,8 @@ void stbl_attn_idx(int *aidx, int nwin, const int *picks, int npick, cudaStream_
 void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
                   int round_out, int out_bf16, cudaStream_t st);
 int stbl_pf_mat_bytes(void);
+// STBL_PF_TREE_DEC (ops/prefill_tree.cu): 0 off; 1 / 2 the MXFP4 prefill tree's first level as k_gemv_mxfp4_cv<F = true / false>.
+int stbl_pf_tree_dec(void);
 // Lane-strided GEMM (wtype 0 F32, 1 BF16, 2 FP8 with 32 x 32 scales as stbl_gemv_fp8w_n): each column as
 // stbl_gemv_f32 / stbl_gemv_bf16 / stbl_gemv_fp8w_n compute it; column c reads x + c * ldx, writes y + c * ldy.
 void stbl_pf_strided(float *y, const void *w, int wtype, const void *scale, const float *x, int ldx, int ldy, int rows, int k,

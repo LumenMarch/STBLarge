@@ -32,6 +32,8 @@
 // overflow where S t / 2 does not (x_0 = x_16 = 2^127, x_1 = x_17 = -2^127, f = 1: the tree's +inf and -inf give NaN, S = 0 gives
 // +0). On, the quantization runs k_xs_quant_ov, k_xs_quant with the flag for B U >= 2^128 too (the tree computes those blocks);
 // =0 runs k_xs_quant as before. Blocks with max |x| < 2^120 are flagged as before either way.
+// STBL_PF_TREE_DEC (prefill_tree.cu; default 1): the flagged blocks' tree takes the first level of the decode kernel (tree_block_d in
+// k_xs_gemm_d), as the tree GEMM does (k_pf_tree2d); the unflagged blocks' products are exact (B U < 2^128), where the first levels agree.
 #include "ops/common.cuh"
 
 #include <stdio.h>
@@ -235,6 +237,33 @@ __device__ __noinline__ float tree_block(const uint8_t *codes, const float *x, f
         for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
     return __fmul_rn(p[0], sc);
 }
+// tree_block with the first level of k_gemv_mxfp4_cv<F> (STBL_PF_TREE_DEC, prefill_tree.cu): L1 1 F, 2 not F (the products rounded apart).
+template <int L1>
+__device__ __noinline__ float tree_block_d(const uint8_t *codes, const float *x, float sc, const float *tab) {
+    float wf[32], p[32];
+#pragma unroll
+    for (int q = 0; q < 16; q++) {
+        const uint32_t b = codes[q];
+        wf[2 * q] = tab[b & 15], wf[2 * q + 1] = tab[b >> 4];
+    }
+    if constexpr (L1 == 1) {
+#pragma unroll
+        for (int i = 0; i < 16; i++) p[i] = __fmaf_rn(x[i + 16], wf[i + 16], __fmul_rn(x[i], wf[i]));
+    } else {
+#pragma unroll
+        for (int i = 0; i < 32; i++) p[i] = __fmul_rn(x[i], wf[i]);
+    }
+#pragma unroll
+    for (int o = L1 == 1 ? 8 : 16; o > 0; o >>= 1)
+#pragma unroll
+        for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
+    return __fmul_rn(p[0], sc);
+}
+template <int L1>
+__device__ __forceinline__ float tree_block_l(const uint8_t *codes, const float *x, float sc, const float *tab) {
+    if constexpr (L1 == 0) return tree_block(codes, x, sc, tab);
+    else return tree_block_d<L1>(codes, x, sc, tab);
+}
 
 // Where a GEMM writes (=2 sends the new path's outputs to scratch): 0 M.y; 1 M.y moved from [b0, b0 + span) to a0 (or b1 to
 // a1), the same rows; 2 row r of a2 (r: the column's input row; yi not used).
@@ -274,7 +303,8 @@ struct XsArgs {
 //   that. A stage with more than kFix: returns false (nothing written; the caller redoes the tile with INL = true).
 // INL = true (the first version's path): a flagged block, or a scale that is not finite, computes tree_block in the loop (inputs from
 //   global memory).
-template <bool OBF, bool INL>
+// L1: the flagged blocks' tree (0 tree_block; 1 / 2 tree_block_d, STBL_PF_TREE_DEC).
+template <bool OBF, bool INL, int L1 = 0>
 __device__ __forceinline__ bool xs_tile(const XsArgs &a, int rt, int ct, int z) {
     extern __shared__ __align__(16) uint8_t sm[];
     const PfMat &M = a.mats[z];
@@ -359,7 +389,7 @@ __device__ __forceinline__ bool xs_tile(const XsArgs &a, int rt, int ct, int z) 
             if (nf) {  // the slots' tree values for the tile's rows (k_pf_tree2's arithmetic; codes, inputs and table from shared memory)
                 for (int i = threadIdx.x; i < nf * kBM; i += 256) {
                     const int j = i / kBM, rl = i % kBM, kbl = base[kOffK + j];
-                    fx[i] = tree_block(base + rl * kWP + kbl * 16, (const float *)(base + kOffX + j * 128), e8m0(base[kOffS + rl * 4 + kbl]), fp4);
+                    fx[i] = tree_block_l<L1>(base + rl * kWP + kbl * 16, (const float *)(base + kOffX + j * 128), e8m0(base[kOffS + rl * 4 + kbl]), fp4);
                 }
                 if (threadIdx.x == 0) atomicAdd(a.st + (OBF ? 3 : 0), 1ull), atomicAdd(a.st + (OBF ? 4 : 1), (unsigned long long)nf);
                 __syncthreads();
@@ -403,7 +433,7 @@ __device__ __forceinline__ bool xs_tile(const XsArgs &a, int rt, int ct, int z) 
                         if constexpr (INL) {
                             if (tv < 0.f || !finite32(sc)) {  // the tree's arithmetic in the loop (the first version's path)
                                 const int col = c0 + cl;
-                                f = col < M.n ? tree_block(base + rl * kWP + kbl * 16, M.x + in_row(col) * a.ldx + (size_t)(kb0 + kbl) * 32, sc, kFp4) : 0.f;
+                                f = col < M.n ? tree_block_l<L1>(base + rl * kWP + kbl * 16, M.x + in_row(col) * a.ldx + (size_t)(kb0 + kbl) * 32, sc, kFp4) : 0.f;
                             } else {
                                 const int S = c[0][i] + c[1][i] * 256 + c[2][i] * 65536;
                                 f = __fmul_rn(__fmul_rn(__int2float_rn(S), tv), sc);
@@ -458,6 +488,18 @@ __global__ void __launch_bounds__(256, 1) k_xs_gemm(XsArgs a) {
     if (ct * kBN >= a.mats[z].n) return;
     if (!xs_tile<OBF, false>(a, rt, ct, z)) xs_tile_tree<OBF>(a, rt, ct, z);
 }
+// k_xs_gemm with the flagged blocks' tree as decode's (STBL_PF_TREE_DEC = L1).
+template <bool OBF, int L1>
+__device__ __noinline__ void xs_tile_tree_d(XsArgs a, int rt, int ct, int z) {
+    xs_tile<OBF, true, L1>(a, rt, ct, z);
+}
+template <bool OBF, int L1>
+__global__ void __launch_bounds__(256, 1) k_xs_gemm_d(XsArgs a) {
+    pdl_wait();
+    const int rt = a.order ? blockIdx.y : blockIdx.x, ct = a.order ? blockIdx.x : blockIdx.y, z = blockIdx.z;
+    if (ct * kBN >= a.mats[z].n) return;
+    if (!xs_tile<OBF, false, L1>(a, rt, ct, z)) xs_tile_tree_d<OBF, L1>(a, rt, ct, z);
+}
 
 // =2: values of a (rows of cols, contiguous) that differ bit for bit from b's (row bi ? bi[r] : r), counted.
 __global__ void k_xs_cmp(const void *a, const void *b, const int *bi, long rows, int cols, int esz, unsigned long long *cnt) {
@@ -486,6 +528,11 @@ bool smem_ok() {
     if (ok < 0) {
         ok = cudaFuncSetAttribute(k_xs_gemm<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
              cudaFuncSetAttribute(k_xs_gemm<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess;
+        if (ok && stbl_pf_tree_dec())  // STBL_PF_TREE_DEC: k_xs_gemm_d
+            ok = cudaFuncSetAttribute(k_xs_gemm_d<false, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+                 cudaFuncSetAttribute(k_xs_gemm_d<true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+                 cudaFuncSetAttribute(k_xs_gemm_d<false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess &&
+                 cudaFuncSetAttribute(k_xs_gemm_d<true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) == cudaSuccess;
         if (!ok) {
             cudaGetLastError();
             fprintf(stderr, "stbl: xsum: the tensor-core GEMM's %d bytes of shared memory were not granted; the tree GEMM runs\n", kSmem);
@@ -499,7 +546,10 @@ void gemm(const void *mats, int nmats, int max_cols, int rows, int k, int ldx, i
     const int ord = g_xs.order;
     const dim3 grid = ord ? dim3(GRID(max_cols, kBN), rows / kBM, nmats) : dim3(rows / kBM, GRID(max_cols, kBN), nmats);
     const XsArgs a = {(const PfMat *)mats, rows, k, ldx, ldy, ord, xbase, th, L, g_xs.cnt + 8, out};
-    if (obf) launch(k_xs_gemm<true>, grid, 256, kSmem, st, a);
+    const int dec = stbl_pf_tree_dec();  // STBL_PF_TREE_DEC: the flagged blocks' tree as decode's
+    if (dec == 1) obf ? launch(k_xs_gemm_d<true, 1>, grid, 256, kSmem, st, a) : launch(k_xs_gemm_d<false, 1>, grid, 256, kSmem, st, a);
+    else if (dec == 2) obf ? launch(k_xs_gemm_d<true, 2>, grid, 256, kSmem, st, a) : launch(k_xs_gemm_d<false, 2>, grid, 256, kSmem, st, a);
+    else if (obf) launch(k_xs_gemm<true>, grid, 256, kSmem, st, a);
     else launch(k_xs_gemm<false>, grid, 256, kSmem, st, a);
 }
 size_t up256(size_t b) { return (b + 255) & ~(size_t)255; }

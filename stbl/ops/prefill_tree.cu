@@ -2,6 +2,8 @@
 // A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
 #include "ops/common.cuh"
 
+#include <stdio.h>
+
 namespace {
 
 // ---- layer-wise prefill: many positions per launch, each output bit for bit the decode kernels' ----------------------
@@ -348,6 +350,162 @@ __global__ void __launch_bounds__(256, 1) k_pf_tree2(const PfMat *mats, int rows
     }
 }
 
+// STBL_PF_TREE_DEC (default 1; 0: off): k_pf_tree2 for FMT 2 with the first tree level of the decode kernel the outputs must equal
+// (stbl_gemv_mxfp4_cols_split -> k_gemv_mxfp4_cv<F = STBL_MX_FMA>): L1 1 (STBL_MX_FMA not 0) fma(x[i + 16], w[i + 16], x[i] w[i]), 2
+// (STBL_MX_FMA=0) the 32 products rounded apart, then the tree from h = 16. On inputs whose products are exact the three first
+// levels give the same bits; they differ only where a product overflows (|x w| >= 2^128: x[0] = 2^126, w[0] = 4, x[16] = -2^127,
+// w[16] = 1 gives 2^127 in k_pf_tree2, +inf in decode). A copy of k_pf_tree2 (FMT 2) apart from that line, so that k_pf_tree2 stays as is.
+// On, every FMT 2 call runs it (STBL_PF_TREE2 / STBL_PF_OCC / STBL_PF_KU pick among the other kernels with it off); FMT 0 and 1 as before.
+template <int TR, int L1, int FMT = 2, int NS = 2>
+__global__ void __launch_bounds__(256, 1) k_pf_tree2d(const PfMat *mats, int rows, int k, int ldx, int ldy, int round_out,
+                                                     int out_bf16) {
+    constexpr int KB = 4, XP = KB * 32 + 4, RT = 64 * TR, WB = FMT == 0 ? 128 : 64, WP = WB + 16, CH = WB / 16;
+    extern __shared__ __align__(16) uint8_t pf_sm[];
+    float(*xs)[XP] = (float(*)[XP])pf_sm;
+    uint8_t *ws = pf_sm + kPfBC * XP * 4;   // [NS][RT][WP]
+    uint32_t *ss = (uint32_t *)(ws + NS * RT * WP);  // FMT 2: [NS][RT], the 4 blocks' scales of each row
+    __shared__ float fp4[16];
+    if (threadIdx.x < 16) fp4[threadIdx.x] = kFp4[threadIdx.x];
+    const PfMat &M = mats[blockIdx.z];
+    const int c0 = blockIdx.x * kPfBC;
+    if (c0 >= M.n) return;
+    const int nc = min(kPfBC, M.n - c0);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, wr = warp & 1, wc = warp >> 1;
+    const int row0 = blockIdx.y * RT, rb = row0 + (wr * 32 + lane) * TR;  // the thread's first row
+    const int nblk = k / 32;
+    const bool live = rb < rows;
+    const int rr = min(rb, rows - TR);
+    const int ncw = nc - wc * 16;  // this warp's columns (16 at most; <= 0: none)
+    float acc[TR][16];
+#pragma unroll
+    for (int r = 0; r < TR; r++)
+#pragma unroll
+        for (int c = 0; c < 16; c++) acc[r][c] = 0.f;
+    float4 xn[8];
+    auto xload = [&](int kb0) {
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            const int i = threadIdx.x + 256 * u, c = i / 32, q = i % 32;
+            if (c < nc) {
+                const int cg = c0 + c;
+                xn[u] = *(const float4 *)(M.x + (size_t)(M.xi ? M.xi[cg] : cg) * ldx + (size_t)kb0 * 32 + q * 4);
+            } else {
+                xn[u] = make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+        }
+    };
+    auto wload = [&](int kb0, int b) {
+#pragma unroll
+        for (int i = threadIdx.x; i < RT * CH; i += 256) {
+            const int s = i / CH, q = i % CH, g = min(row0 + (s % 64) * TR + s / 64, rows - 1);
+            const uint8_t *src = FMT == 0 ? M.w + (size_t)g * k + (size_t)kb0 * 32 + q * 16 : M.w + ((size_t)g * nblk + kb0) * 16 + q * 16;
+            pf_cp16(ws + ((size_t)b * RT + s) * WP + q * 16, src);
+        }
+        if constexpr (FMT == 2) {
+            for (int s = threadIdx.x; s < RT; s += 256) {
+                const int g = min(row0 + (s % 64) * TR + s / 64, rows - 1);
+                pf_cp4(ss + b * RT + s, M.s + (size_t)g * nblk + kb0);
+            }
+        }
+        pf_commit();
+    };
+    xload(0);
+#pragma unroll
+    for (int st = 0; st < NS - 1; st++) {
+        if (st * KB < nblk) wload(st * KB, st);
+        else pf_commit();
+    }
+    for (int kb0 = 0, b = 0; kb0 < nblk; kb0 += KB, b = b + 1 == NS ? 0 : b + 1) {
+        __syncthreads();  // the previous stage's xs and buffer (b + NS - 1) % NS are read
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            const int i = threadIdx.x + 256 * u;
+            *(float4 *)&xs[i / 32][(i % 32) * 4] = xn[u];
+        }
+        const int nx = kb0 + (NS - 1) * KB;  // the stage read now
+        if (nx < nblk) wload(nx, b == 0 ? NS - 1 : b - 1);
+        else pf_commit();
+        if (kb0 + KB < nblk) xload(kb0 + KB);
+        pf_wait<NS - 1>();
+        __syncthreads();
+        if (ncw <= 0) continue;
+#pragma unroll
+        for (int kbl = 0; kbl < KB; kbl++) {
+            const int kb = kb0 + kbl;
+            float wf[TR][32], sc[TR];
+#pragma unroll
+            for (int r = 0; r < TR; r++) {
+                const int s = r * 64 + wr * 32 + lane;
+                const uint8_t *src = ws + ((size_t)b * RT + s) * WP + kbl * (WB / KB);
+                if constexpr (FMT == 0) {
+                    const uint4 w0 = *(const uint4 *)src, w1 = *(const uint4 *)(src + 16);
+                    const uint32_t wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+                    for (int q = 0; q < 8; q++) {
+                        const float2 lo = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(wv[q] & 0xffffu), __NV_E4M3)));
+                        const float2 hi = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(wv[q] >> 16), __NV_E4M3)));
+                        wf[r][q * 4] = lo.x, wf[r][q * 4 + 1] = lo.y, wf[r][q * 4 + 2] = hi.x, wf[r][q * 4 + 3] = hi.y;
+                    }
+                    sc[r] = e8m0(M.s[(size_t)((rr + r) / 32) * nblk + kb]);
+                } else {
+                    const uint4 v = *(const uint4 *)src;
+                    const uint32_t mv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int q = 0; q < 16; q++) {
+                        const uint32_t bt = (mv[q >> 2] >> ((q & 3) * 8)) & 0xffu;
+                        wf[r][2 * q] = fp4[bt & 15], wf[r][2 * q + 1] = fp4[bt >> 4];
+                    }
+                    sc[r] = e8m0((uint8_t)(ss[b * RT + s] >> (kbl * 8)));
+                }
+            }
+#pragma unroll
+            for (int c4 = 0; c4 < 16; c4 += 4) {
+                if (c4 >= ncw) break;
+#pragma unroll
+                for (int cc = c4; cc < c4 + 4; cc++) {
+                    const int c = wc * 16 + cc;
+                    float xv[32];
+#pragma unroll
+                    for (int q = 0; q < 8; q++) {
+                        const float4 v = *(const float4 *)&xs[c][kbl * 32 + q * 4];
+                        xv[q * 4] = v.x, xv[q * 4 + 1] = v.y, xv[q * 4 + 2] = v.z, xv[q * 4 + 3] = v.w;
+                    }
+#pragma unroll
+                    for (int r = 0; r < TR; r++) {
+                        float p[32];
+                        if constexpr (L1 == 1) {
+#pragma unroll
+                            for (int i = 0; i < 16; i++) p[i] = __fmaf_rn(xv[i + 16], wf[r][i + 16], __fmul_rn(xv[i], wf[r][i]));
+                        } else {
+#pragma unroll
+                            for (int i = 0; i < 32; i++) p[i] = __fmul_rn(xv[i], wf[r][i]);
+                        }
+#pragma unroll
+                        for (int o = L1 == 1 ? 8 : 16; o > 0; o >>= 1)
+#pragma unroll
+                            for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
+                        acc[r][cc] = __fadd_rn(acc[r][cc], __fmul_rn(p[0], sc[r]));
+                    }
+                }
+            }
+        }
+    }
+    if (!live) return;
+#pragma unroll
+    for (int cc = 0; cc < 16; cc++) {
+        const int c = wc * 16 + cc;
+        if (c >= nc) continue;
+        const int cg = c0 + c;
+        const size_t at = (size_t)(M.yi ? M.yi[cg] : cg) * ldy;
+#pragma unroll
+        for (int r = 0; r < TR; r++) {
+            const float v = round_out ? bf16r(acc[r][cc]) : acc[r][cc];
+            if (out_bf16) ((__nv_bfloat16 *)M.y)[at + rb + r] = __float2bfloat16_rn(v);
+            else ((float *)M.y)[at + rb + r] = v;
+        }
+    }
+}
+
 // Lane-strided GEMM, the arithmetic of k_gemv_bf16 / k_gemv_f32 / k_gemv_wide_n / k_gemv_fp8w_n / k_hc_dot per column:
 // lane l's FMA chain over the values l, l + 32, ... in order, then the warp's xor-butterfly. A warp computes 8 rows x 8
 // columns, its lanes the 32 chains of each; the block's 8 warps take 8 row groups of the same 8 columns. Weights: W =
@@ -404,6 +562,16 @@ static int g_pf_tree2 = [] {
     return e && e[0] ? atoi(e) : 1;
 }();
 void stbl_pf_tree_mode(int tree2) { g_pf_tree2 = tree2; }
+// STBL_PF_TREE_DEC (k_pf_tree2d): 0 off; else the first level of k_gemv_mxfp4_cv<F>: 1 F (STBL_MX_FMA unset or not 0), 2 not F
+static int g_pf_dec = [] {
+    const char *e = getenv("STBL_PF_TREE_DEC"), *f = getenv("STBL_MX_FMA");  // STBL_MX_FMA as mx_fma() in expert_cols.cu reads it
+    const int v = e && e[0] && atoi(e) == 0 ? 0 : !(f && f[0]) || atoi(f) != 0 ? 1 : 2;
+    if (e && e[0])
+        fprintf(stderr, "stbl: STBL_PF_TREE_DEC=%s (set): the MXFP4 prefill tree's first level %s\n", e,
+                v == 0 ? "as before (fma of x[i] w[i])" : v == 1 ? "as decode's (fma of x[i + 16] w[i + 16])" : "as decode's (products rounded apart)");
+    return v;
+}();
+int stbl_pf_tree_dec(void) { return g_pf_dec; }
 
 void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, int rows, int k, int ldx, int ldy,
                   int round_out, int out_bf16, cudaStream_t st) {
@@ -417,6 +585,20 @@ void stbl_pf_tree(const void *mats, int nmats, int max_cols, int fmt, int tr, in
         return e && e[0] ? atoi(e) : 1;
     }();
     const dim3 g(GRID(max_cols, kPfBC), GRID(rows, 64 * tr), nmats);
+    if (fmt == 2 && g_pf_dec) {  // STBL_PF_TREE_DEC: the decode kernel's first level (k_pf_tree2d)
+        static bool attr_d = false;
+        if (!attr_d) {
+#define PFA(T, L) cudaFuncSetAttribute(k_pf_tree2d<T, L>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf_tree2_smem(2, T))
+            PFA(1, 1), PFA(2, 1), PFA(1, 2), PFA(2, 2);
+#undef PFA
+            attr_d = true;
+        }
+#define PFD(T, L) k_pf_tree2d<T, L><<<g, 256, pf_tree2_smem(2, T), st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
+        if (g_pf_dec == 1) tr == 1 ? PFD(1, 1) : PFD(2, 1);
+        else tr == 1 ? PFD(1, 2) : PFD(2, 2);
+#undef PFD
+        return;
+    }
 #define PFT(F, T, U) k_pf_tree<F, T, U><<<g, 256, 0, st>>>(m, rows, k, ldx, ldy, round_out, out_bf16)
     if (g_pf_tree2 && fmt != 1 && occ != 2 && ku) {  // STBL_PF_TREE2: weights staged through shared memory
         static bool attr = false;
