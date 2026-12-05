@@ -736,10 +736,17 @@ void stbl_pf_xsum_report(cudaStream_t st) {
     x.fp8_launches[0] = x.fp8_launches[1] = 0;
 }
 
-// DeepSeek-V4.1-Flash's recipe defaults (DsRecipe::load at kConfig): STBL_PF_XSUM not set (or empty) -> 1, STBL_PF_STRIDED not set
-// (or empty) -> 2, each written into the environment and into its switch (prefill_strided.cu read its variable when the library
-// was loaded), with a line on stderr; a value set is used as is, with no line.
+// DeepSeek-V4.1-Flash's recipe defaults (DsRecipe::load at kConfig): STBL_PF_XSUM_FP8 not set (or empty) -> 1, STBL_PF_XSUM not set
+// (or empty) -> 1, STBL_PF_STRIDED not set (or empty) -> 2, each written into the environment and into its switch (prefill_strided.cu
+// read its variable when the library was loaded), with a line on stderr; a value set is used as is, with no line.
 void stbl_pf_ds_defaults(void) {
+    const char *f8 = getenv("STBL_PF_XSUM_FP8");
+    if (!f8 || !f8[0]) {
+        setenv("STBL_PF_XSUM_FP8", "1", 1);
+        stbl_pf_xsum_mode();  // the switches, read once
+        g_xs.fp8 = 1;
+        fprintf(stderr, "stbl: STBL_PF_XSUM_FP8: 1 (DeepSeek-V4.1-Flash's recipe default, not set; a value set is used as is)\n");
+    }
     const char *e = getenv("STBL_PF_XSUM");
     if (!e || !e[0]) {
         setenv("STBL_PF_XSUM", "1", 1);

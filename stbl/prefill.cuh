@@ -39,8 +39,8 @@
 // tree's arithmetic; a group whose widest item has at most 16 positions, all of it); the limbs take about 16 KB per position and 7 KB
 // per pair row more of the borrowed memory. =2: both run, compared; lines per pass give the counts (and the items' sizes).
 // STBL_PF_XSUM_ORDER=1: the GEMM's grid with column tiles fastest (default 0: row tiles fastest). STBL_PF_STRIDED: kernels.h.
-// STBL_PF_XSUM_FP8=1 (default 0: off): STBL_PF_XSUM's GEMMs with one FP8 MMA per block of 32 in place of three s8 MMAs, the same
-// flags, fallback and outputs (ops/prefill_x8.cuh).
+// STBL_PF_XSUM_FP8=1 (DeepSeek-V4.1-Flash's recipe default; 0: off): STBL_PF_XSUM's GEMMs with one FP8 MMA per block of 32 in
+// place of three s8 MMAs, the same flags, fallback and outputs (ops/prefill_x8.cuh).
 // STBL_PF_DUMP=FILE appends the residual stream (hc x dim fp32) of every position after every layer, layer by layer.
 // Included by model.cu inside its anonymous namespace (after forward()), which this file closes for PfState and reopens.
 

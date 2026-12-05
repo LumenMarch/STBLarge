@@ -1,8 +1,9 @@
-// STBL_PF_XSUM_FP8 (default 0: off; 1: on, with STBL_PF_XSUM 1 or 2): STBL_PF_XSUM's routed-expert GEMMs with one FP8 tensor-core
-// MMA per block of 32 (mma.sync.m16n8k32.f32.e4m3.e4m3, the accumulator from 0) in place of the three s8 MMAs of the limbs. Included
-// by ops/prefill_xsum.cu inside its anonymous namespace (after the GEMM's tile, before quant()): it uses that file's PfMat, XsArgs,
-// XsOut, g_xs, prmt, cp16, cp4, cp_commit, cp_wait, tree_block_l, finite32, kBM / kBN / kKB / kWP / kFix / kOffS and common.cuh's
-// pow2_ceil, bf16r, e4m3_round, e8m0, warp_max, kFp4.
+// STBL_PF_XSUM_FP8 (1: on, with STBL_PF_XSUM 1 or 2; 0: off; DeepSeek-V4.1-Flash's recipe sets 1 when not set, stbl_pf_ds_defaults):
+// STBL_PF_XSUM's routed-expert GEMMs with one FP8 tensor-core MMA per block of 32 (mma.sync.m16n8k32.f32.e4m3.e4m3, the
+// accumulator from 0) in place of the three s8 MMAs of the limbs. Included by ops/prefill_xsum.cu inside its anonymous namespace
+// (after the GEMM's tile, before quant()): it uses that file's PfMat, XsArgs, XsOut, g_xs, prmt, cp16, cp4, cp_commit, cp_wait,
+// tree_block_l, finite32, kBM / kBN / kKB / kWP / kFix / kOffS and common.cuh's pow2_ceil, bf16r, e4m3_round, e8m0, warp_max,
+// kFp4.
 //
 // It differs from STBL_PF_XSUM's kernels (k_xs_quant, k_xs_gemm) in three places only; the rest is theirs line for line (the flags,
 // the fallback, the grid, the two stages in flight, the output):
