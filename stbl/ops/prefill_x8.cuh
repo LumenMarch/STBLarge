@@ -1,14 +1,15 @@
 // STBL_PF_XSUM_FP8 (default 0: off; 1: on, with STBL_PF_XSUM 1 or 2): STBL_PF_XSUM's routed-expert GEMMs with one FP8 tensor-core
 // MMA per block of 32 (mma.sync.m16n8k32.f32.e4m3.e4m3, the accumulator from 0) in place of the three s8 MMAs of the limbs. Included
 // by ops/prefill_xsum.cu inside its anonymous namespace (after the GEMM's tile, before quant()): it uses that file's PfMat, XsArgs,
-// XsOut, g_xs, prmt, cp16, cp4, cp_commit, cp_wait, tree_block, finite32, kBM / kBN / kKB / kWP / kFix / kOffS and common.cuh's
+// XsOut, g_xs, prmt, cp16, cp4, cp_commit, cp_wait, tree_block_l, finite32, kBM / kBN / kKB / kWP / kFix / kOffS and common.cuh's
 // pow2_ceil, bf16r, e4m3_round, e8m0, warp_max, kFp4.
 //
 // It differs from STBL_PF_XSUM's kernels (k_xs_quant, k_xs_gemm) in three places only; the rest is theirs line for line (the flags,
 // the fallback, the grid, the two stages in flight, the output):
-//   1. The quantization k_x8_quant: q, and the flag (B > 2^24, a value not finite, a block it cannot write as integers), by the
-//      same code as k_xs_quant; it writes each value's E4M3 code c = e4m3(clamp(v / s)) (q = c s, the same expression as k_xs_quant's
-//      q), one byte, in place of the three limbs, and s per block in place of t / 2 (-1: flagged).
+//   1. The quantization k_x8_quant: q, and the flag (B > 2^24, a value not finite, a block it cannot write as integers; with
+//      STBL_PF_XSUM_OVF also B U >= 2^128), by the same code as k_xs_quant / k_xs_quant_ov; it writes each value's E4M3 code
+//      c = e4m3(clamp(v / s)) (q = c s, the same expression as k_xs_quant's q), one byte, in place of the three limbs, and s per block
+//      in place of t / 2 (-1: flagged).
 //   2. The GEMM's weight fragments: an E2M1 code into the E4M3 byte of the same value (dec4e; E4M3 holds all 16 E2M1 values);
 //      the inputs' fragments: one byte per value (not three limbs).
 //   3. Per block one FP8 MMA gives D, and the block's value is fmul(fmul(D, s), the weight block's scale).
@@ -19,7 +20,8 @@
 // leaves the order, the rounding and subnormal inputs unspecified. It was measured on this machine's GPU (sm_121): every one of the
 // 254 x 16 single products, every pair of products, blocks at the bound 2^24 and real expert weights times real activations,
 // about 33.5 million outputs in the bound, all exact. Flagged blocks take the fallback of STBL_PF_XSUM, unchanged (the stage's tree
-// values up front; more than kFix in a stage: the tile again on the first version's path).
+// values up front; more than kFix in a stage: the tile again on the first version's path), with its tree (tree_block_l<L1>: the first
+// level of STBL_PF_TREE_DEC as k_xs_gemm_d).
 // The codes take the limbs' buffers (one byte per value of their three) and s the t / 2 buffers (ops/prefill_xsum.cu, quant / gemm).
 // The GEMM is the variant for two CTAs an SM (48,768 bytes of shared memory, __launch_bounds__(256, 2)).
 
@@ -77,6 +79,8 @@ __device__ __forceinline__ void mma_e4(float (&d)[4], const uint32_t (&a)[4], co
 }
 
 // ---------------------------------------------------------------- the quantization: k_xs_quant line for line to the flag, then the codes and s
+// OV (STBL_PF_XSUM_OVF): the flag of k_xs_quant_ov (B U >= 2^128 too); else k_xs_quant's.
+template <bool OV>
 __global__ void k_x8_quant(float *dst, const float *src, int nblocks, int k, uint8_t *L, float *th, unsigned long long *flagged) {
     pdl_wait();
     const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -106,7 +110,7 @@ __global__ void k_x8_quant(float *dst, const float *src, int nblocks, int k, uin
         sum += __shfl_xor_sync(0xffffffffu, sum, o);
     }
     const bool all_ok = __all_sync(0xffffffffu, ok);
-    const bool flag = !all_ok || 12LL * sum > (1LL << (24 + tz));
+    const bool flag = !all_ok || 12LL * sum > (1LL << (24 + tz)) || (OV && eb > 246 && 12LL * sum >= (1LL << (273 - eb)));
     (void)t;
     const int nb = k / 32, row = b / nb, kb = b % nb;
     L[(size_t)row * k + (size_t)kb * 32 + lane] = flag ? (uint8_t)0 : code;
@@ -123,7 +127,7 @@ constexpr int kOffL8 = kOffS + kBM * 4, kOffT8 = kOffL8 + kBN * kLP8, kOffX8 = k
 constexpr int kOffF8 = 2 * kStage8, kOffP8 = kOffF8 + kFix * kBM * 4, kSmem8 = kOffP8 + 64;
 static_assert(kOffL8 % 16 == 0 && kOffX8 % 16 == 0 && kStage8 % 16 == 0 && kOffF8 % 16 == 0, "x8: 16-byte alignment of the staged arrays");
 
-template <bool OBF, bool INL>
+template <bool OBF, bool INL, int L1 = 0>
 __device__ __forceinline__ bool x8_tile(const XsArgs &a, int rt, int ct, int z) {
     extern __shared__ __align__(16) uint8_t sm[];
     const PfMat &M = a.mats[z];
@@ -208,7 +212,7 @@ __device__ __forceinline__ bool x8_tile(const XsArgs &a, int rt, int ct, int z) 
             if (nf) {
                 for (int i = threadIdx.x; i < nf * kBM; i += 256) {
                     const int j = i / kBM, rl = i % kBM, kbl = base[kOffK8 + j];
-                    fx[i] = tree_block(base + rl * kWP + kbl * 16, (const float *)(base + kOffX8 + j * 128), e8m0(base[kOffS + rl * 4 + kbl]), fp4);
+                    fx[i] = tree_block_l<L1>(base + rl * kWP + kbl * 16, (const float *)(base + kOffX8 + j * 128), e8m0(base[kOffS + rl * 4 + kbl]), fp4);
                 }
                 if (threadIdx.x == 0) atomicAdd(a.st + (OBF ? 3 : 0), 1ull), atomicAdd(a.st + (OBF ? 4 : 1), (unsigned long long)nf);
                 __syncthreads();
@@ -249,7 +253,7 @@ __device__ __forceinline__ bool x8_tile(const XsArgs &a, int rt, int ct, int z) 
                         if constexpr (INL) {
                             if (sv < 0.f || !finite32(sc)) {
                                 const int col = c0 + cl;
-                                f = col < M.n ? tree_block(base + rl * kWP + kbl * 16, M.x + in_row(col) * a.ldx + (size_t)(kb0 + kbl) * 32, sc, kFp4) : 0.f;
+                                f = col < M.n ? tree_block_l<L1>(base + rl * kWP + kbl * 16, M.x + in_row(col) * a.ldx + (size_t)(kb0 + kbl) * 32, sc, kFp4) : 0.f;
                             } else {
                                 f = __fmul_rn(__fmul_rn(d[i], sv), sc);
                             }
@@ -289,30 +293,34 @@ __device__ __forceinline__ bool x8_tile(const XsArgs &a, int rt, int ct, int z) 
             }
     return true;
 }
-template <bool OBF>
+template <bool OBF, int L1>
 __device__ __noinline__ void x8_tile_tree(XsArgs a, int rt, int ct, int z) {
-    x8_tile<OBF, true>(a, rt, ct, z);
+    x8_tile<OBF, true, L1>(a, rt, ct, z);
 }
 // MB: the CTAs an SM its registers are bounded for (1: as k_xs_gemm; 2: with 48,768 bytes of shared memory two CTAs fit; the engine
-// launches 2)
-template <bool OBF, int MB>
+// launches 2). L1: the flagged blocks' tree (0 tree_block; 1 / 2 tree_block_d, STBL_PF_TREE_DEC).
+template <bool OBF, int MB, int L1 = 0>
 __global__ void __launch_bounds__(256, MB) k_x8_gemm(XsArgs a) {
     pdl_wait();
     const int rt = a.order ? blockIdx.y : blockIdx.x, ct = a.order ? blockIdx.x : blockIdx.y, z = blockIdx.z;
     if (ct * kBN >= a.mats[z].n) return;
-    if (!x8_tile<OBF, false>(a, rt, ct, z)) x8_tile_tree<OBF>(a, rt, ct, z);
+    if (!x8_tile<OBF, false, L1>(a, rt, ct, z)) x8_tile_tree<OBF, L1>(a, rt, ct, z);
 }
 
 void x8_quant(float *dst, const float *src, size_t n, int k, uint8_t *L, float *th, unsigned long long *flagged, cudaStream_t st) {
     const int nb = (int)(n / 32);
-    launch(k_x8_quant, GRID(nb, 8), 256, 0, st, dst, src, nb, k, L, th, flagged);
+    if (g_xs.ovf) launch(k_x8_quant<true>, GRID(nb, 8), 256, 0, st, dst, src, nb, k, L, th, flagged);
+    else launch(k_x8_quant<false>, GRID(nb, 8), 256, 0, st, dst, src, nb, k, L, th, flagged);
 }
-// The GEMM's shared memory (kSmem8), granted once; not granted: the tree GEMM runs (as smem_ok), with a line.
+// The GEMM's shared memory (kSmem8), granted once (the instances of STBL_PF_TREE_DEC's L1); not granted: the tree GEMM runs (as smem_ok),
+// with a line.
 bool x8_smem_ok() {
     static int ok = -1;
     if (ok < 0) {
-        ok = cudaFuncSetAttribute(k_x8_gemm<false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem8) == cudaSuccess &&
-             cudaFuncSetAttribute(k_x8_gemm<true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem8) == cudaSuccess;
+        const int l1 = stbl_pf_tree_dec();
+#define X8A(OBF, L) (cudaFuncSetAttribute(k_x8_gemm<OBF, 2, L>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem8) == cudaSuccess)
+        ok = l1 == 1 ? X8A(false, 1) && X8A(true, 1) : l1 == 2 ? X8A(false, 2) && X8A(true, 2) : X8A(false, 0) && X8A(true, 0);
+#undef X8A
         if (!ok) {
             cudaGetLastError();
             fprintf(stderr, "stbl: xsum fp8: the FP8 GEMM's %d bytes of shared memory were not granted; the tree GEMM runs\n", kSmem8);
@@ -327,6 +335,9 @@ void x8_gemm(const void *mats, int nmats, int max_cols, int rows, int k, int ldx
     const int order = g_xs.order;
     const dim3 grid = order ? dim3(GRID(max_cols, kBN), rows / kBM, nmats) : dim3(rows / kBM, GRID(max_cols, kBN), nmats);
     const XsArgs a = {(const PfMat *)mats, rows, k, ldx, ldy, order, xbase, th, (const int8_t *)L, g_xs.cnt + 8, out};
-    if (obf) launch(k_x8_gemm<true, 2>, grid, 256, kSmem8, st, a);
+    const int l1 = stbl_pf_tree_dec();  // STBL_PF_TREE_DEC: the flagged blocks' tree as decode's
+    if (l1 == 1) obf ? launch(k_x8_gemm<true, 2, 1>, grid, 256, kSmem8, st, a) : launch(k_x8_gemm<false, 2, 1>, grid, 256, kSmem8, st, a);
+    else if (l1 == 2) obf ? launch(k_x8_gemm<true, 2, 2>, grid, 256, kSmem8, st, a) : launch(k_x8_gemm<false, 2, 2>, grid, 256, kSmem8, st, a);
+    else if (obf) launch(k_x8_gemm<true, 2>, grid, 256, kSmem8, st, a);
     else launch(k_x8_gemm<false, 2>, grid, 256, kSmem8, st, a);
 }

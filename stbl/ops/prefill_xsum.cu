@@ -33,7 +33,8 @@
 // +0). On, the quantization runs k_xs_quant_ov, k_xs_quant with the flag for B U >= 2^128 too (the tree computes those blocks);
 // =0 runs k_xs_quant as before. Blocks with max |x| < 2^120 are flagged as before either way.
 // STBL_PF_TREE_DEC (prefill_tree.cu; default 1): the flagged blocks' tree takes the first level of the decode kernel (tree_block_d in
-// k_xs_gemm_d), as the tree GEMM does (k_pf_tree2d); the unflagged blocks' products are exact (B U < 2^128), where the first levels agree.
+// k_xs_gemm_d; with STBL_PF_XSUM_FP8 in k_x8_gemm), as the tree GEMM does (k_pf_tree2d); the unflagged blocks' products are exact
+// (B U < 2^128), where the first levels agree.
 #include "ops/common.cuh"
 
 #include <stdio.h>
