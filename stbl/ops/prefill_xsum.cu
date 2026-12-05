@@ -27,6 +27,11 @@
 // whole, =1 and =2 alike (=2 then compares only the launches =1 gives the new path): there both GEMMs read each weight tile
 // once, and the tile's other columns would be copies of the last one. Either way a launch takes one of the two paths, whose
 // outputs are the same bit for bit. DeepSeek-V4.1-Flash's recipe sets STBL_PF_XSUM=1 when it is not set (stbl_pf_ds_defaults).
+// STBL_PF_XSUM_OVF (default 1; 0: off): the argument above also needs every node below binary32's overflow: n U < 2^128. Every
+// node is at most B U = 12 sum |X_i| t / 2 = 6 sum |x_i|; B U >= 2^128 needs max |x| >= 2^120 (eb >= 247), and there a node can
+// overflow where S t / 2 does not (x_0 = x_16 = 2^127, x_1 = x_17 = -2^127, f = 1: the tree's +inf and -inf give NaN, S = 0 gives
+// +0). On, the quantization runs k_xs_quant_ov, k_xs_quant with the flag for B U >= 2^128 too (the tree computes those blocks);
+// =0 runs k_xs_quant as before. Blocks with max |x| < 2^120 are flagged as before either way.
 #include "ops/common.cuh"
 
 #include <stdio.h>
@@ -61,6 +66,7 @@ struct XsState {
     bool warned = false;
     int order = 0;  // the GEMM's grid: 0 row tiles fastest, 1 column tiles fastest (STBL_PF_XSUM_ORDER; stbl_pf_xsum_order)
     long long launches[2] = {}, narrow[2] = {};  // gate / up, down: GEMM launches of the pass, those given to the tree GEMM by kNarrow
+    int ovf = 1;  // STBL_PF_XSUM_OVF: the quantization flags B U >= 2^128 too (k_xs_quant_ov); last, so that the fields above keep their offsets
 } g_xs;
 
 __device__ __forceinline__ bool finite32(float x) { return (__float_as_uint(x) & 0x7f800000u) != 0x7f800000u; }
@@ -97,6 +103,48 @@ __global__ void k_xs_quant(float *dst, const float *src, int nblocks, int k, int
     }
     const bool all_ok = __all_sync(0xffffffffu, ok);
     const bool flag = !all_ok || 12LL * sum > (1LL << (24 + tz));
+    if (flag) X = 0;
+    const int l0 = (int)(int8_t)(uint8_t)(X & 0xff), r1 = (X - l0) / 256, l1 = (int)(int8_t)(uint8_t)(r1 & 0xff), l2 = (r1 - l1) / 256;
+    const int nb = k / 32, row = b / nb, kb = b % nb;
+    int8_t *Lr = L + (size_t)row * 3 * k + (size_t)kb * 32 + lane;
+    Lr[0] = (int8_t)l0, Lr[k] = (int8_t)l1, Lr[2 * k] = (int8_t)l2;
+    if (lane == 0) {
+        th[(size_t)row * nb + kb] = flag ? -1.f : t;
+        if (flag) atomicAdd(flagged, 1ull);
+    }
+}
+
+// k_xs_quant, and a block with B U >= 2^128 (B U = 12 sum t / 2 = 12 sum 2^(eb - 145); below eb 247 it is below 2^128) flagged too
+// (STBL_PF_XSUM_OVF, file head).
+__global__ void k_xs_quant_ov(float *dst, const float *src, int nblocks, int k, int8_t *L, float *th, unsigned long long *flagged) {
+    pdl_wait();
+    const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (b >= nblocks) return;
+    const float v = src[(size_t)b * 32 + lane];
+    const float amax = fmaxf(warp_max(fabsf(v)), 1e-4f);
+    const float s = pow2_ceil(amax * (1.0f / 448.0f));
+    const float q = bf16r(e4m3_round(fminf(fmaxf(v / s, -448.f), 448.f)) * s);
+    dst[(size_t)b * 32 + lane] = q;
+    const float m = warp_max(fabsf(q));
+    const int eb = (int)((__float_as_uint(m) >> 23) & 0xffu);
+    bool ok = finite32(q) && finite32(m);
+    int X = 0;
+    float t = 0.f;
+    if (ok && m != 0.f) {
+        ok = eb >= 19;
+        const float u = __fmul_rn(q, __uint_as_float((uint32_t)max(271 - eb, 1) << 23));  // q 2^(144 - eb): exact
+        X = __float2int_rn(u);
+        ok = ok && __int2float_rn(X) == u && X < 262144 && X > -262144;
+        t = __uint_as_float((uint32_t)max(eb - 18, 1) << 23);  // 2^(eb - 145) = t / 2
+    }
+    if (!ok) X = 0;
+    int tz = X ? __ffs(X) - 1 : 32, sum = X < 0 ? -X : X;
+    for (int o = 16; o > 0; o >>= 1) {
+        tz = min(tz, __shfl_xor_sync(0xffffffffu, tz, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const bool all_ok = __all_sync(0xffffffffu, ok);
+    const bool flag = !all_ok || 12LL * sum > (1LL << (24 + tz)) || (eb > 246 && 12LL * sum >= (1LL << (273 - eb)));
     if (flag) X = 0;
     const int l0 = (int)(int8_t)(uint8_t)(X & 0xff), r1 = (X - l0) / 256, l1 = (int)(int8_t)(uint8_t)(r1 & 0xff), l2 = (r1 - l1) / 256;
     const int nb = k / 32, row = b / nb, kb = b % nb;
@@ -425,7 +473,8 @@ __global__ void k_xs_cmp(const void *a, const void *b, const int *bi, long rows,
 
 void quant(float *dst, const float *src, size_t n, int k, int8_t *L, float *th, unsigned long long *flagged, cudaStream_t st) {
     const int nb = (int)(n / 32);
-    launch(k_xs_quant, GRID(nb, 8), 256, 0, st, dst, src, nb, k, L, th, flagged);
+    if (g_xs.ovf) launch(k_xs_quant_ov, GRID(nb, 8), 256, 0, st, dst, src, nb, k, L, th, flagged);
+    else launch(k_xs_quant, GRID(nb, 8), 256, 0, st, dst, src, nb, k, L, th, flagged);
 }
 void cmp(const void *a, const void *b, const int *bi, long rows, int cols, int esz, unsigned long long *cnt, cudaStream_t st) {
     const long n = rows * cols;
@@ -466,6 +515,9 @@ int stbl_pf_xsum_mode(void) {
         g_xs.mode = v == 1 || v == 2 ? v : 0;
         const char *o = getenv("STBL_PF_XSUM_ORDER");
         g_xs.order = o && atoi(o) == 1 ? 1 : 0;
+        const char *f = getenv("STBL_PF_XSUM_OVF");
+        g_xs.ovf = f && f[0] ? atoi(f) != 0 : 1;
+        if (f && f[0]) fprintf(stderr, "stbl: STBL_PF_XSUM_OVF=%d (set): the quantization %s blocks whose tree could overflow\n", g_xs.ovf, g_xs.ovf ? "flags" : "does not flag");
     }
     return g_xs.mode;
 }
