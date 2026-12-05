@@ -332,13 +332,14 @@ void DsDrafter::probe(stbl_model *m, int n) {
     std::fill(m->cost_act, m->cost_act + kMaxPos, 0);
 }
 
-// STBL_DS_MK_CACHE=1 (default 0: off): the markov bias vectors of the last context tokens they were computed for stay on the
-// device, as many as fit in the markov head's own bytes (rank / 2 vectors of the vocabulary's length; load_dspark), so a draft
-// whose context token has one reads none of the head. The bias depends on that token alone (ctx_token and ctx_draft both put
-// its embedding row's BF16 values in ds_emb) and a missing vector is computed by bias()'s own call into its slot, so a kept
-// vector is bit for bit the one bias() would compute: the drafts, their margins and confidences are unchanged. A drafted id
-// reaches the host through a pinned word queued after its embedding; bias() reads it after syncing the stream (with the conf
-// auto rule the stream is idle there: the previous draft's pick synced it). The least recently used vector makes room.
+// STBL_DS_MK_CACHE=1 (DeepSeek-V4.1-Flash's recipe default when not set, load_dspark; 0: off): the markov bias vectors of the
+// last context tokens they were computed for stay on the device, as many as fit in the markov head's own bytes (rank / 2 vectors
+// of the vocabulary's length; load_dspark), so a draft whose context token has one reads none of the head. The bias depends on
+// that token alone (ctx_token and ctx_draft both put its embedding row's BF16 values in ds_emb) and a missing vector is computed
+// by bias()'s own call into its slot, so a kept vector is bit for bit the one bias() would compute: the drafts, their margins and
+// confidences are unchanged. A drafted id reaches the host through a pinned word queued after its embedding; bias() reads it
+// after syncing the stream (with the conf auto rule the stream is idle there: the previous draft's pick synced it). The least
+// recently used vector makes room.
 // =2 (measuring): each hit is also computed afresh and compared with the kept vector. Counts at close.
 class DsDrafterMk final : public DsDrafter {
    public:

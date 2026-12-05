@@ -86,6 +86,10 @@ std::unique_ptr<Drafter> load_dspark(stbl_model *m, const CkptMeta &g, uint64_t 
     ds_of(m)->ds_emb = dalloc(dc.rank);
     ds_of(m)->ds_bias = dalloc(c.vocab);
     ds_of(m)->dspark = true;
+    if (const char *mc = getenv("STBL_DS_MK_CACHE"); !mc || !mc[0]) {  // DeepSeek-V4.1-Flash's recipe default
+        setenv("STBL_DS_MK_CACHE", "1", 1);
+        fprintf(stderr, "stbl: STBL_DS_MK_CACHE: 1 (DeepSeek-V4.1-Flash's recipe default, not set; a value set is used as is)\n");
+    }
     if (const char *mc = getenv("STBL_DS_MK_CACHE"); mc && mc[0] && atoi(mc)) {  // the bias vectors of recent context tokens kept
         const int cap = (int)std::max<size_t>(1, (size_t)c.vocab * dc.rank * 2 / ((size_t)c.vocab * 4));  // the markov head's bytes
         fprintf(stderr, "stbl: STBL_DS_MK_CACHE=%d: the markov bias of the last %d draft-context tokens kept on the device (%.1f MiB), "
