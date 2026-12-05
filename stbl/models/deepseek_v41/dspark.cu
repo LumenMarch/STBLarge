@@ -190,7 +190,7 @@ void ds_block(stbl_model *m, int L, int i, int n, int r0) {
 }
 
 // The DSpark draft head as the core's drafter (core/drafter.h); its weights and state are in DsState (made by load_dspark).
-class DsDrafter final : public Drafter {
+class DsDrafter : public Drafter {
    public:
     explicit DsDrafter(DsState *ds) : ds_(ds) {}
     const char *name() const override { return "dspark"; }
@@ -299,7 +299,7 @@ class DsDrafter final : public Drafter {
         *hits = ds_->ds_hits, *misses = ds_->ds_misses;
     }
 
-   private:
+   protected:
     DsState *ds_;
 };
 
@@ -331,3 +331,75 @@ void DsDrafter::probe(stbl_model *m, int n) {
     m->cost_ready = m->costlog != nullptr;
     std::fill(m->cost_act, m->cost_act + kMaxPos, 0);
 }
+
+// STBL_DS_MK_CACHE=1 (default 0: off): the markov bias vectors of the last context tokens they were computed for stay on the
+// device, as many as fit in the markov head's own bytes (rank / 2 vectors of the vocabulary's length; load_dspark), so a draft
+// whose context token has one reads none of the head. The bias depends on that token alone (ctx_token and ctx_draft both put
+// its embedding row's BF16 values in ds_emb) and a missing vector is computed by bias()'s own call into its slot, so a kept
+// vector is bit for bit the one bias() would compute: the drafts, their margins and confidences are unchanged. A drafted id
+// reaches the host through a pinned word queued after its embedding; bias() reads it after syncing the stream (with the conf
+// auto rule the stream is idle there: the previous draft's pick synced it). The least recently used vector makes room.
+// =2 (measuring): each hit is also computed afresh and compared with the kept vector. Counts at close.
+class DsDrafterMk final : public DsDrafter {
+   public:
+    DsDrafterMk(DsState *ds, int cap, int vocab, bool check)
+        : DsDrafter(ds), cap_(cap), vocab_(vocab), check_(check), slot_(vocab, -1), tok_of_(cap, -1), used_(cap, 0) {
+        vec_ = dalloc((size_t)cap * vocab);
+        CK(cudaMallocHost(&pin_, sizeof(int)));
+        *pin_ = -1;
+    }
+    void ctx_token(stbl_model *m, int token) override {
+        DsDrafter::ctx_token(m, token);
+        tok_ = token;
+    }
+    void ctx_draft(stbl_model *m, const int *dev_id) override {
+        DsDrafter::ctx_draft(m, dev_id);
+        CK(cudaMemcpyAsync(pin_, dev_id, sizeof(int), cudaMemcpyDeviceToHost, m->st));
+        tok_ = -1;  // in pin_ once the stream gets there
+    }
+    const float *bias(stbl_model *m) override {
+        int t = tok_;
+        if (t < 0) {
+            CK(cudaStreamSynchronize(m->st));
+            t = *pin_;
+        }
+        lookups_++;
+        if (t < 0 || t >= vocab_) return uncached_++, DsDrafter::bias(m);
+        int s = slot_[t];
+        if (s >= 0) {
+            hits_++;
+            used_[s] = ++clock_;
+            float *y = vec_ + (size_t)s * vocab_;
+            if (check_) {  // =2: the vector bias() computes now, against the kept one
+                const std::vector<float> a = to_host(m, DsDrafter::bias(m), vocab_), b = to_host(m, y, vocab_);
+                checked_++, differ_ += memcmp(a.data(), b.data(), (size_t)vocab_ * 4) != 0;
+            }
+            return y;
+        }
+        s = (int)(std::min_element(used_.begin(), used_.end()) - used_.begin());  // a free slot (0) or the least recently used
+        if (tok_of_[s] >= 0) slot_[tok_of_[s]] = -1;
+        tok_of_[s] = t, slot_[t] = s, used_[s] = ++clock_;
+        misses_++;
+        float *y = vec_ + (size_t)s * vocab_;
+        stbl_gemv_bf16(y, ds_->ds_mk_head, ds_->ds_emb, m->c.vocab, ds_->dc.rank, 0, 0, m->st);
+        return y;
+    }
+    void close(stbl_model *m) override {
+        DsDrafter::close(m);
+        fprintf(stderr, "stbl: STBL_DS_MK_CACHE: %llu bias lookups, %llu hits, %llu computed into the cache, %llu uncached; %d vectors "
+                "(%.1f MiB)", (unsigned long long)lookups_, (unsigned long long)hits_, (unsigned long long)misses_,
+                (unsigned long long)uncached_, cap_, (double)cap_ * vocab_ * 4 / (1 << 20));
+        if (check_) fprintf(stderr, "; checked %llu hits, %llu differ", (unsigned long long)checked_, (unsigned long long)differ_);
+        fprintf(stderr, "\n");
+    }
+
+   private:
+    const int cap_, vocab_;
+    const bool check_;
+    float *vec_ = nullptr;  // [cap][vocab]
+    int *pin_ = nullptr;    // pinned: the last drafted id
+    int tok_ = -1;          // the context token, or -1: in pin_
+    std::vector<int> slot_, tok_of_;  // per token its slot (-1: none); per slot its token
+    std::vector<uint64_t> used_;      // per slot the clock of its last use (0: free)
+    uint64_t clock_ = 0, lookups_ = 0, hits_ = 0, misses_ = 0, uncached_ = 0, checked_ = 0, differ_ = 0;
+};
