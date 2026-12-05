@@ -57,7 +57,7 @@ stblarge run zai-org/GLM-5.3-Flash
 - `-p, --prompt TEXT`: one prompt; the answer is printed and the command exits. Without it you get a chat (`/quit` or Ctrl+D ends it).
 - `-n, --max-tokens N`: tokens per answer at most (default 4096).
 - `--system TEXT`: system prompt.
-- `--think`: thinking mode; the reasoning is printed too.
+- `--thinking`: thinking mode; the reasoning is printed too.
 - `--ctx N`: context length in tokens (default 32768).
 - `--reserve GIB`: memory left to other programs (default 0, the fastest). The answers stay the same.
 - `--revision REV`: revision of the Hugging Face repo.

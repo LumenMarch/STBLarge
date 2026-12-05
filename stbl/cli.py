@@ -1,7 +1,7 @@
 """stblarge: one command for the server and for chatting in the terminal (installed by `pip install -e .`).
 
   stblarge serve [MODEL] [--host H] [--port P] [--reserve GIB] [--ctx N] [other serve.py options]
-  stblarge run   [MODEL] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--think]
+  stblarge run   [MODEL] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--thinking]
   stblarge convert [MODEL] [--revision REV]
   stblarge ent-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
   stblarge f12-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
@@ -160,7 +160,8 @@ def chat(argv):
     mem.add_argument("--mode", choices=["turbo", "agent"], help="older form of --reserve: turbo = 0, agent = 11 less 4 KiB per position of ctx")
     ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--system", default="", help="system prompt")
-    ap.add_argument("--think", action="store_true", help="thinking mode (the reasoning is printed too)")
+    ap.add_argument("--thinking", action="store_true", help="thinking mode (the reasoning is printed too)")
+    ap.add_argument("--think", dest="thinking", action="store_true", help=argparse.SUPPRESS)  # the earlier name
     ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     a = ap.parse_args(argv)
@@ -174,7 +175,7 @@ def chat(argv):
         os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2")
     eng = srv.Engine(argparse.Namespace(lib=a.lib, ctx=a.ctx, state_dir=a.state_dir, session_budget_gib=2.0,
                                         max_prefixes=8, prefix_min=64))
-    think = "thinking" if a.think else "chat"
+    think = "thinking" if a.thinking else "chat"
     msgs = [{"role": "system", "content": a.system}] if a.system else []
 
     def answer(text):

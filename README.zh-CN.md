@@ -57,7 +57,7 @@ stblarge run zai-org/GLM-5.3-Flash
 - `-p, --prompt TEXT`: 只问这一句，打印回答后退出。不写就进入对话（`/quit` 或 Ctrl+D 结束）。
 - `-n, --max-tokens N`: 每次回答最多生成多少 token（默认 4096）。
 - `--system TEXT`: 系统提示词。
-- `--think`: 思考模式，推理过程也会打印。
+- `--thinking`: 思考模式，推理过程也会打印。
 - `--ctx N`: 上下文长度，单位 token（默认 32768）。
 - `--reserve GIB`: 给别的程序留多少内存（默认 0，最快）。回答不变。
 - `--revision REV`: Hugging Face 仓库的版本。
