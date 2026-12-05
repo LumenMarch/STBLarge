@@ -1,5 +1,4 @@
-<!-- README.md 是这一页的英文版: change them together.
-     ARXIV_ID below is filled in (twice) when arXiv has announced the report. -->
+<!-- README.md 是这一页的英文版: change them together. -->
 
 <p align="center">
   <picture>
@@ -8,13 +7,7 @@
   </picture>
 </p>
 
-<p align="center"><b>压缩模型，也压缩了它的质量。</b></p>
-
-<p align="center">STBLarge 致力于把机器硬件性能通过各种工程手段和创新拉满，<br>与此同时不伤害输出质量。</p>
-
-<p align="center">
-  <a href="https://arxiv.org/abs/ARXIV_ID"><img src="https://img.shields.io/badge/arXiv-2612.XXXXX-b31b1b.svg" alt="arXiv"></a>
-</p>
+<p align="center"><b>SSD 串流推理引擎，消除等盘时间，把机器性能拉到极限。</b></p>
 
 <p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
 
@@ -25,34 +18,43 @@
   </picture>
 </p>
 
-<p align="center"><sub>在一台 NVIDIA DGX Spark 上，运行比机器内存大好几倍的模型。</sub></p>
-
 ## 用法
 
 需要一台 NVIDIA DGX Spark（CUDA 13）和 Python 3.12 或更高版本。
-
-解码是贪心的。引擎每一步都取概率最高的 token，所以 `temperature` 等采样参数不能调。
 
 ```bash
 git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
 python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stbl
 ```
 
-### 三个模型
-
-模型用 Hugging Face 仓库名或本地目录来指定。
-
-**DeepSeek-V4.1-Flash-1017** (下载 510 GB，不需要准备)
+**[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**（下载 510 GB）
 
 ```bash
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 ```
 
-**Hy4-flash** 和 **GLM-5.3-Flash** 用的是同一个引擎。它们的代码正在合入 `main`，合入后这里会列出它们的命令。
+**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)**（下载 441 GB；转换只做一次，约 4 分钟，盘上要有约 335 GB 空闲）
+
+```bash
+stblarge convert tencent/Hy4-flash
+stblarge run tencent/Hy4-flash
+```
+
+**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)**（下载 328 GB；转换只做一次，约 32 分钟，盘上要有约 625 GB 空闲；其中 257 GB 是中间副本，做完可以删掉）
+
+```bash
+stblarge convert zai-org/GLM-5.3-Flash
+stblarge run zai-org/GLM-5.3-Flash
+```
+
+`stblarge convert` 结束时会列出这份副本的路径，中途停下后可以接着做。
+
+<details>
+<summary>全部参数与服务</summary>
 
 ### `stblarge run`
 
-- `-p, --prompt TEXT`: 只问这一句，打印回答后退出。不写就进入对话。
+- `-p, --prompt TEXT`: 只问这一句，打印回答后退出。不写就进入对话（`/quit` 或 Ctrl+D 结束）。
 - `-n, --max-tokens N`: 每次回答最多生成多少 token（默认 4096）。
 - `--system TEXT`: 系统提示词。
 - `--think`: 思考模式，推理过程也会打印。
@@ -63,7 +65,7 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 
 ### `stblarge serve`
 
-`stblarge serve 模型` 支持 OpenAI 接口（`/v1/chat/completions`、`/v1/completions`）和 Anthropic 接口（`/v1/messages`），支持流式输出和工具调用。另有 `/v1/models`、`/health`、`/metrics`。一次处理一个请求。解码是贪心的，请求里的 `temperature` 和 `top_p` 会被接受，但不起作用。模型载入完成前返回 503。
+`stblarge serve 模型` 提供 HTTP 接口（`/v1/chat/completions`、`/v1/completions`、`/v1/messages`），支持流式输出和工具调用。另有 `/v1/models`、`/health`、`/metrics`。一次处理一个请求。解码是贪心的，请求里的 `temperature` 和 `top_p` 会被接受，但不起作用。模型载入完成前返回 503。
 
 - `--host ADDR`: 监听地址（默认 127.0.0.1；0.0.0.0 表示所有网卡）。
 - `--port N`: 端口（默认 8008）。
@@ -78,6 +80,27 @@ stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 - `--no-warm`: 启动时不读回上次运行的专家缓存。
 - `--revision REV`、`--state-dir DIR`: 同上。
 
-## 其他机器
+</details>
 
-引擎目前只支持单台 NVIDIA DGX Spark。作者很乐意和有其他机器的人合作，把这套方法用到别的机器上，有意者请联系 joyzhang144@gmail.com。
+## 为什么要转换？
+
+权重只是重新打包，没有量化。转换后的文件解码出来与官方权重逐位相同。文件更小，所以从 SSD 读得更少，内存里能放更多专家。输出与用原始文件时相同。
+
+## 限制
+
+- 只支持贪心解码，`temperature` 等采样参数不起作用。
+- 一次只服务一个请求，多个请求不合批、不并发。
+- 只支持上面三个模型，在一台 DGX Spark 上。
+
+## 单台 DGX Spark 之外
+
+由于经费有限，引擎目前只在一台 NVIDIA DGX Spark 上开发和测试过。我很乐意和有其他机器的人合作，把这套方法用到别的机器上。
+
+## 许可证
+
+STBLarge 以 [GNU Affero 通用公共许可证第 3 版](LICENSE)（AGPL-3.0）发布。欢迎商业合作。
+
+## 联系
+
+邮箱：joyzhang144@gmail.com<br>
+Discord：`joyzhang14`
