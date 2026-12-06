@@ -106,9 +106,9 @@ class GlmResRecipe final : public Recipe {
     bool guesses() const override { return r.guesses(); }
     void guess_back(stbl_model *m, int il, const float *sum, int n) override { r.guess_back(m, il, sum, n); }
     void pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) override { r.pf_begin(m, p, tokens, n); }
-    void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) override { r.pf_shared(m, p, il, j0, sn); }
+    void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) override;  // models/glm5_next/res_copy_pf.cu
     bool pf_dense_layers() const override { return r.pf_dense_layers(); }
-    void pf_dense(stbl_model *m, PfState &p, int il, int j0, int sn) override { r.pf_dense(m, p, il, j0, sn); }
+    void pf_dense(stbl_model *m, PfState &p, int il, int j0, int sn) override;  // models/glm5_next/res_copy_pf.cu
     void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override { r.pf_back(m, p, il, j0, sn); }
     void pf_final(stbl_model *m, PfState &p, int j) override { r.pf_final(m, p, j); }
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override { return r.drafter(m, g, slot); }

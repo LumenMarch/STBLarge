@@ -438,6 +438,16 @@ int stbl_pf_xsum_order(int set);
 // DeepSeek-V4.1-Flash's recipe defaults (ops/prefill_xsum.cu; DsRecipe::load at kConfig): STBL_PF_XSUM_FP8=1, STBL_PF_XSUM=1 and
 // STBL_PF_STRIDED=2 when not set (into the environment and the switches, a line each); a value set is used as is.
 void stbl_pf_ds_defaults(void);
+// STBL_PF_FP8GEMM (pf_fp8gemm.cu; default off): the layer-wise prefill's FP8 128-block linear layers (dot 1) on a tiled tensor-core
+// GEMM. The mode (read once; 0 off, 1 on, 2 check against the current kernel); y + c * ys = W x QA128 column xq + c * xs (floats), n
+// columns, each output bit for bit stbl_gemv_fp8b_n's (dot 1): 1 when this call's outputs are in y, 0 when the caller is to run
+// stbl_gemv_fp8b_n (off, or a shape left to it); measuring: tile v (0 .. 3) on its own (0: does not take the shape) and its shape.
+int stbl_pf_fp8gemm_mode(void);
+int stbl_pf_fp8gemm(float *y, size_t ys, const void *w, const float *ws, const float *xq, size_t xs, int rows, int k, int round_out, int n,
+                    cudaStream_t st);
+int stbl_pf_fp8gemm_tile(int v, float *y, size_t ys, const void *w, const float *ws, const float *xq, size_t xs, int rows, int k, int round_out,
+                         int n, cudaStream_t st);
+int stbl_pf_fp8gemm_tile_shape(int v, int *cols, int *rows);
 
 #ifdef __cplusplus
 }
