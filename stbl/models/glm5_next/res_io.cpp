@@ -193,6 +193,11 @@ void glm_res_io_switch_auto() {
         stbl_pf_strided_mode(2);
         fprintf(stderr, "stbl: STBL_PF_STRIDED: 2 (GLM-5.3-Flash's recipe default, not set; a value set is used as is)\n");
     }
+    const char *f8 = getenv("STBL_PF_FP8GEMM");  // pf_fp8gemm.cu reads it at its first call, in the prefill
+    if (!f8 || !f8[0]) {
+        setenv("STBL_PF_FP8GEMM", "1", 1);
+        fprintf(stderr, "stbl: STBL_PF_FP8GEMM: 1 (GLM-5.3-Flash's recipe default, not set; a value set is used as is)\n");
+    }
     const char *hr = getenv("STBL_HEAD_ROWS");
     if (hr && hr[0]) return;
     // A switch set that head_rows_open refuses gives way (each test as where it is refused): no screened output head (m->head_screen:

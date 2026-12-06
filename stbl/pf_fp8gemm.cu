@@ -1,4 +1,4 @@
-// STBL_PF_FP8GEMM (off unless set): the layer-wise prefill's FP8 linear layers with 128 x 128 block scales (ops/gemv_fp8_b128.cu,
+// STBL_PF_FP8GEMM (off unless set; GLM-5.3-Flash's recipe sets 1): the layer-wise prefill's FP8 linear layers with 128 x 128 block scales (ops/gemv_fp8_b128.cu,
 // `dot` 1: GLM-5.3-Flash's) for many token columns at once on a tiled tensor-core GEMM. A compile unit of its own, linked last;
 // GLM-5.3-Flash's prefill calls it (models/glm5_next/res_copy_pf.cu).
 //
