@@ -11,6 +11,8 @@
 
 <p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
 
+<p align="center"><a href="docs/STBLarge-technical-report.pdf">技术报告</a></p>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.zh-CN.png">
