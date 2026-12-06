@@ -28,6 +28,7 @@
 #include "safetensors.h"
 
 extern "C" void stbl_pf_xbatch_mode(int mode);  // kc10_xbatch.cu (core/kc10_api.h)
+extern "C" void stbl_pf_strided_mode(int mode);  // prefill_strided.cu (kernels.h)
 
 struct GlmResIo {
     struct Mat {
@@ -185,6 +186,12 @@ void glm_res_io_switch_auto() {
         setenv("STBL_PF_XBATCH", "1", 1);
         stbl_pf_xbatch_mode(1);
         fprintf(stderr, "stbl: STBL_PF_XBATCH: 1 (GLM-5.3-Flash's recipe default, not set; a value set is used as is)\n");
+    }
+    const char *sx = getenv("STBL_PF_STRIDED");  // prefill_strided.cu read it when the library loaded: told as well
+    if (!sx || !sx[0]) {
+        setenv("STBL_PF_STRIDED", "2", 1);
+        stbl_pf_strided_mode(2);
+        fprintf(stderr, "stbl: STBL_PF_STRIDED: 2 (GLM-5.3-Flash's recipe default, not set; a value set is used as is)\n");
     }
     const char *hr = getenv("STBL_HEAD_ROWS");
     if (hr && hr[0]) return;

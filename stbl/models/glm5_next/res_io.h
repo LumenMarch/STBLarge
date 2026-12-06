@@ -37,7 +37,7 @@ void glm_res_io_ent_auto(const StDir *f);
 // head_rows_open) not set: set to 1 (on) before the load reads them. STBL_HEAD_ROWS stays off where the output head is not screened
 // (no draft head and STBL_HEAD_SCREEN not set), and with its off line where a switch set refuses it (STBL_HEAD_SCREEN=0,
 // STBL_DS_HEAD8=0 with the draft head). Set (0 included): nothing. STBL_GDEC_BIAS (core/gdec_store.cu) not set: set to 0 with
-// its line (the recipe's default); set: nothing. STBL_PF_XBATCH (kc10_xbatch.cu) not set: 1 with its line; set: nothing.
+// its line (the recipe's default); set: nothing. STBL_PF_XBATCH (kc10_xbatch.cu) not set: 1 with its line; set: nothing. STBL_PF_STRIDED (prefill_strided.cu): 2, the same way.
 void glm_res_io_switch_auto();
 // The tensor name + ".weight" of f the load takes (rows x k): 1 = in the manifest (x filled), 0 = on a skip line (the load takes it
 // BF16), -1 = neither or not the very tensor (BF16 of that shape, its shard and offset).
