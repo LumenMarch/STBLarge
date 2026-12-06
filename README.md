@@ -9,9 +9,9 @@
 
 <p align="center"><b>SSD-streaming inference engine that eliminates waiting on the disk and pushes the machine to its limit.</b></p>
 
-<p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
-
 <p align="center"><a href="docs/STBLarge-technical-report.pdf">Technical report</a></p>
+
+<p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
 
 <p align="center">
   <picture>

@@ -9,9 +9,9 @@
 
 <p align="center"><b>SSD 串流推理引擎，消除等盘时间，把机器性能拉到极限。</b></p>
 
-<p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
-
 <p align="center"><a href="docs/STBLarge-technical-report.pdf">技术报告</a></p>
+
+<p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
 
 <p align="center">
   <picture>
