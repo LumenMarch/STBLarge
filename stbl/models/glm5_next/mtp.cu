@@ -234,7 +234,7 @@ std::unique_ptr<Drafter> GlmRecipe::drafter(stbl_model *m, const CkptMeta &g, ui
     // The acceptance curve (fitted 2026-11-22): P(draft k right | the drafts before it right)
     // = sigmoid(-0.8109 + 0.5744 margin), margin = the main output head's top 1 - top 2 on the draft; the MTP head has no
     // confidence output (confidence() is 0). Fitted on 91 prompts of scripts/prompts_train.json outside the speed suite
-    // (13,377 drafts, every round verifying all 3); mg_gate, screen_c and the price priors stay DSpark's.
+    // (13,377 drafts, every round verifying all 3); mg_gate, screen_c and dynamic verification's cost priors stay DSpark's.
     d->cal.mg_w[0] = 0.0, d->cal.mg_w[1] = -0.8109, d->cal.mg_w[2] = 0.5744;
     return d;
 }

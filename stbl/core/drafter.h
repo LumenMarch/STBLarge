@@ -2,9 +2,9 @@
 // verifies. The recipe makes it at load (Recipe::drafter; DeepSeek-V4.1: DSpark, models/deepseek_v41/dspark.cu). The core
 // runs a draft round (core/spec.cu draft): the drafter's blocks leave each draft position's output-head input; the core's
 // draft output head (DraftHead: FP8 / MXFP6 copies of the output head, STBL_DS_SCREEN's MXFP4 screen) scores it, the
-// drafter's bias (DSpark: its markov head) is added and the argmax picks; with run.py's --conf auto rule (STBL_DRAFT_LAZY)
+// drafter's bias (DSpark: its markov head) is added and the argmax picks; with run.py's --conf auto rule (dynamic verification; STBL_DRAFT_LAZY)
 // the core decides draft by draft how many are worth verifying, from the drafter's confidence and its calibration
-// (DraftCalib), pricing the round (STBL_CONF_PRICE). STBL_DRAFT_EXT's long block and STBL_DS_NOWAIT's snapshot of the
+// (DraftCalib) and the round's cost (STBL_CONF_DYN_VER). STBL_DRAFT_EXT's long block and STBL_DS_NOWAIT's snapshot of the
 // drafter's cached experts are the core's too.
 // A drafter that writes the main model's state (Hy4-flash's DFly writes the main KV) logs what it overwrites with
 // state_undo, as a multi-position forward does, so that stbl_rollback undoes it.
@@ -21,11 +21,11 @@ struct DraftRule {
 // verifying all its drafts (fitted offline on runs recorded 2026-11-22): mg_w on 13,984
 // drafts of the 5-position block (log loss 0.3984; leave-one-kind-out 0.3988), ext_bias on 1,157 sixth and seventh drafts
 // of the 7-position block (95% interval -0.40 .. -0.10). acc_a / acc_b: fitted on 96 prompts of 21 kinds (2026-11-06); mg_gate:
-// an offline replay of the drafts' prices.
+// an offline replay of dynamic verification's draft costs.
 struct DraftCalib {
     // P(draft right | the drafts before it right) = sigmoid(acc_a conf + acc_b); with STBL_CONF_MARGIN
     // sigmoid(mg_w[0] conf + mg_w[1] + mg_w[2] margin), margin = top 1 - top 2 of logits + bias. mg_gate: the margin the
-    // first draft is priced at before the output head is read (even then not worth it: no head at all).
+    // first draft is scored at by dynamic verification before the output head is read (even then not worth it: no head at all).
     double acc_a = 1.15, acc_b = -0.1;
     double mg_w[3] = {0.6607, -0.8429, 0.4208};
     double mg_gate = 4.0;
@@ -35,8 +35,8 @@ struct DraftCalib {
     double ext_bias = -0.25;
     // STBL_DS_SCREEN_C's default: the screen computes exactly the rows within this many times their error bound of the top two
     float screen_c = 0.1f;
-    // STBL_CONF_PRICE's priors (seconds; moving averages from there): the blocks, the first draft's step (output head + bias),
-    // a later step; STBL_CONF_PRICE=2's rate prior (tokens / seconds over the recent rounds)
+    // STBL_CONF_DYN_VER's priors (seconds; moving averages from there): the blocks, the first draft's step (output head + bias),
+    // a later step; STBL_CONF_DYN_VER=2's rate prior (tokens / seconds over the recent rounds)
     double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004;
     double rt_tok = 3.2, rt_sec = 0.22;
 };

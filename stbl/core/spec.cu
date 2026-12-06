@@ -88,9 +88,9 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         const bool mg = m->conf_margin;
         const double H = std::max(m->dc_hm - m->dc_m, 0.0), rate = m->rt_tok / m->rt_sec;
         auto score = [&](int nv, double tokens) {  // the rule minimises this over the draft count nv
-            const double draft = m->conf_price ? m->dc_b + (nv ? H + nv * m->dc_m : 0.0) : rule->draft_s;
+            const double draft = m->conf_dyn_ver ? m->dc_b + (nv ? H + nv * m->dc_m : 0.0) : rule->draft_s;
             const double sec = draft + rule->a + rule->s * (nv + 1);
-            return m->conf_price == 2 ? rate * sec - tokens : sec / tokens;
+            return m->conf_dyn_ver == 2 ? rate * sec - tokens : sec / tokens;
         };
         const DraftCalib &cl = dr->cal;
         auto p_right = [&](int k, float cf, double margin) {  // drafts past the block (STBL_DRAFT_EXT) with ext_bias

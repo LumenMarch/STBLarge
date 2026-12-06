@@ -8,10 +8,10 @@ checkpoint directory (--model, else STBL_OFFICIAL, else the default model's, ~/m
 prompt is fed layer by layer (stbl_prefill; from 64 tokens, STBL_PF_MIN) or, with STBL_PREFILL_LAYERWISE=0, 8 positions per forward. --spec decodes with the DSpark draft head (the checkpoint's
 mtp.* layers, STBL_DSPARK=1): each pass verifies the token and its 5 drafts in one
 forward and keeps the agreeing prefix; the greedy output is the same as without it. --conf T verifies drafts
-while their confidence logit is >= T; --conf auto picks each pass's draft count that minimises the expected
+while their confidence logit is >= T; --conf auto (dynamic verification) picks each pass's draft count that minimises the expected
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
 measured 2026-11-06, the same across kinds), and the verify time is fitted per run as
-a + s * positions (exponentially forgotten, with a fixed prior), so its expert reads are priced in. The engine applies that
+a + s * positions (exponentially forgotten, with a fixed prior), so its expert reads are counted in. The engine applies that
 rule draft by draft (stbl_draft_auto; STBL_DRAFT_LAZY=0: here, after a full draft) and skips the drafts it will not verify.
 """
 

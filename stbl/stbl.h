@@ -63,10 +63,10 @@ int stbl_cache_free_slots(const stbl_model *m);
 int stbl_draft(stbl_model *m, int token, int *ids, float *conf);
 // STBL_DRAFT_LAZY (default 1; 0 off) at open and no draft measurement on: 1, and stbl_draft_auto is the way to draft.
 int stbl_draft_lazy(const stbl_model *m);
-// stbl_draft with run.py's --conf auto rule decided inside (verify seconds ~ a + s * positions, draft_s seconds per draft):
+// stbl_draft with run.py's --conf auto rule (dynamic verification) decided inside (verify seconds ~ a + s * positions, draft_s seconds per draft):
 // computes the drafts up to the last one worth verifying (none: no output head) and returns their count (0 .. the block);
-// ids / conf past them are -1 / NaN (conf is set up to the draft that decided). STBL_CONF_PRICE / STBL_CONF_MARGIN (model.cu) change
-// the rule; with STBL_CONF_PRICE the engine prices the draft itself and draft_s is unused.
+// ids / conf past them are -1 / NaN (conf is set up to the draft that decided). STBL_CONF_DYN_VER / STBL_CONF_MARGIN (model.cu) change
+// the rule; with STBL_CONF_DYN_VER the engine measures the draft's cost itself and draft_s is unused.
 // STBL_DRAFT_EXT=1 (model.cu): up to the drafter's long block (DSpark: 7), so ids / conf need room for 8.
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
 // STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's block positions (as many as stbl_draft returned).

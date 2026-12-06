@@ -113,10 +113,10 @@
 // the same certificate (stbl_head_bound_mx6), and the draft's head reads that copy too in place of an FP8 one (its MXFP4
 // screen copy quantized from it, window rows and the full head in stbl_gemv_mx6_n's arithmetic on the FP8-quantized
 // input), so no FP8 copy is made (STBL_DRAFT_VOCAB unused). =1: the screen only; the draft keeps its FP8 copy.
-// STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule into the draft: after the blocks, draft k's confidence
+// STBL_DRAFT_LAZY=1 (default; 0: off): stbl_draft_auto takes run.py's --conf auto rule (dynamic verification) into the draft: after the blocks, draft k's confidence
 // decides whether verifying it lowers the expected time per token, and only then are the output head (with the first) and
 // draft k's markov step computed (stbl_draft_lazy tells the caller; off with STBL_DRAFT_ALT / _TOPK, STBL_DSGUESS, STBL_COSTLOG).
-// STBL_CONF_PRICE (that rule's draft cost; 0: the caller's draft_s for every count): 1 (default): per count from the engine's own
+// STBL_CONF_DYN_VER (that rule's draft cost; 0: the caller's draft_s for every count): 1 (default): per count from the engine's own
 // fits, the blocks (spent before the choice) plus, from one draft on, the output head and a markov step per draft; 2: the
 // same costs, and the rule picks the count with the most expected tokens less the run's rate (tokens per second over the
 // recent stbl_draft_auto rounds, each ending at stbl_rollback) times the expected seconds, in place of the least

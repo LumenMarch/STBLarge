@@ -454,7 +454,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *dx = getenv("STBL_DRAFT_EXT_LOG"); dx && dx[0] && !(m->draft_ext_log = fopen(dx, "wb")))
         throw std::runtime_error("cannot open STBL_DRAFT_EXT_LOG");
     if (m->draft_alt || m->draft_topk || m->draft_ext_log || m->dsguess > 0 || m->costlog) m->draft_lazy = false;  // they read every draft
-    if (const char *cp = getenv("STBL_CONF_PRICE"); cp && cp[0]) m->conf_price = atoi(cp);
+    const char *cp = getenv("STBL_CONF_DYN_VER");
+    if (!cp || !cp[0]) cp = getenv("STBL_CONF_PRICE");  // the older name, still accepted when STBL_CONF_DYN_VER is not set
+    if (cp && cp[0]) m->conf_dyn_ver = atoi(cp);
     if (const char *cl = getenv("STBL_CONF_LOG"); cl && cl[0] && !(m->conf_log = fopen(cl, "w")))
         throw std::runtime_error("cannot open STBL_CONF_LOG");
     if (const char *cf = getenv("STBL_CONF_FORCE"); cf && cf[0])

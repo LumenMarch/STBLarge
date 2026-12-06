@@ -249,9 +249,9 @@ struct stbl_model {
     bool nw_on = false;
     std::vector<char> nw_have;
     bool draft_alt = false, draft_lazy = false;  // STBL_DRAFT_LAZY
-    // STBL_CONF_PRICE / STBL_CONF_MARGIN: seconds of the draft's blocks, of the first draft's step (output head + markov)
+    // STBL_CONF_DYN_VER / STBL_CONF_MARGIN: seconds of the draft's blocks, of the first draft's step (output head + markov)
     // and of a later markov step (moving averages), the rounds' tokens and seconds (decaying sums) and the open round's start
-    int conf_price = 1, draft_vocab = 0;  // and STBL_DRAFT_VOCAB
+    int conf_dyn_ver = 1, draft_vocab = 0;  // and STBL_DRAFT_VOCAB
     bool conf_margin = true;
     double dc_b = 0.0065, dc_hm = 0.0035, dc_m = 0.0004, rt_tok = 3.2, rt_sec = 0.22, fit_a = 0, fit_s = 0;  // + the caller's last fit
     uint64_t conf_rounds = 0;
