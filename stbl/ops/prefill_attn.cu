@@ -207,6 +207,20 @@ __global__ void k_pf_embed(float *h, const __nv_bfloat16 *table, const int *toke
     for (int j = 0; j < hc; j++) h[((size_t)blockIdx.y * hc + j) * dim + i] = v;
 }
 
+// k_pf_attn_out's dynamic shared memory: an instance is granted what a launch asks for once it asks for more than it was granted
+// (cudaFuncSetAttribute, checked). The device grants up to its per-block opt-in limit less the kernel's static shared memory;
+// beyond that the launch would fail and leave the output as it was, so it is an error.
+template <class K>
+void pf_attn_grant(K k, size_t smem, size_t &granted) {
+    if (smem <= granted) return;
+    if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) != cudaSuccess) {
+        cudaGetLastError();
+        throw std::runtime_error("sparse attention prefill: " + std::to_string(smem) +
+                                 " bytes of dynamic shared memory a block were not granted (more rows a query than the device holds)");
+    }
+    granted = smem;
+}
+
 }  // namespace
 
 extern "C" {
@@ -236,23 +250,17 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
         k_attn_scores<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
             rows, q + z0 * qd, qd, d, scale);
     const size_t smem = (size_t)n_idx_max * (hb * 4 * 2 + 8 + 4);
-    static bool attr = false;
-    if (!attr) {
-        cudaFuncSetAttribute(k_pf_attn_out<AttnPf, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
-        cudaFuncSetAttribute(k_pf_attn_out<AttnPf, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
-        attr = true;
-    }
+    static size_t granted[3] = {};  // k_pf_attn_out<AttnPf, 8, 2>, <AttnPf, 16>, <AttnPf, 8>
     if (g_pf_scores2 >= 2 && hb == 8 && d % (2 * kAttnDims) == 0) {  // STBL_PF_SCORES2=2: the output 2 dims per thread too
-        static bool attr2 = false;
-        if (!attr2) {
-            cudaFuncSetAttribute(k_pf_attn_out<AttnPf, 8, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
-            attr2 = true;
-        }
+        pf_attn_grant(k_pf_attn_out<AttnPf, 8, 2>, smem, granted[0]);
         k_pf_attn_out<AttnPf, 8, 2><<<dim3(heads / 8, d / (2 * kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
-    } else if (hb == 16)
+    } else if (hb == 16) {
+        pf_attn_grant(k_pf_attn_out<AttnPf, 16>, smem, granted[1]);
         k_pf_attn_out<AttnPf, 16><<<dim3(heads / 16, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
-    else
+    } else {
+        pf_attn_grant(k_pf_attn_out<AttnPf, 8>, smem, granted[2]);
         k_pf_attn_out<AttnPf, 8><<<dim3(heads / 8, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
+    }
 }
 size_t stbl_pf_attn_scores_per_query(void) { return kAttnMax; }
 void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,
