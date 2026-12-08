@@ -1683,6 +1683,7 @@ def ref_proc(z, out, prompt, q):
 
 
 def check_procs(ckpt):
+    import gen_opts
     import serve
     m = [{"role": "user", "content": "processors"}]
     cases = {"logit_bias": {"logit_bias": {str(BASE + ord("Q")): 6}}, "min_tokens": {"min_tokens": 25},
@@ -1719,6 +1720,38 @@ def check_procs(ckpt):
     neutral = chat(e, {"messages": m, "max_tokens": 40, "repetition_penalty": 1.0, "frequency_penalty": 0, "presence_penalty": 0,
                        "min_tokens": 0, "logit_bias": {}, "bad_words": []})
     say("procs.neutral_is_plain", neutral[0] == plain and e.last_choice is None and e.fake.full == 0, "neutral values: no Choice, no full logits")
+
+    # a repeated text whose next token leads the runner-up by `margin`: presence 1.5 turns it (greedy) only when the margin is below 1.5;
+    # frequency 1.0 when the count of it so far passes the margin (a margin of about 15 turns at the 16th repeat)
+    class Margin(Model):
+        def __init__(self, margin):
+            super().__init__()
+            self.margin = margin
+
+        def logits(self, ctx):
+            z = super().logits(ctx)
+            i = len(ctx) - self.base
+            if self.script is not None and 0 <= i < len(self.script):
+                t = self.script[i]
+                z[t] = -30.0
+                z[t] = z.max() + self.margin
+            return z
+
+    def margin_run(margin, q, n=60):
+        e = make_engine(ckpt, model=Margin(margin))
+        e.fake.leaf_every = 2
+        script(e, "banana " * 12)
+        return chat(e, {"messages": m, "max_tokens": n, **q})[0]
+    res = {mg: (margin_run(mg, {}), margin_run(mg, {"presence_penalty": 1.5}), margin_run(mg, {"frequency_penalty": 1.0})) for mg in (1.0, 3.0, 40.0)}
+    say("procs.penalty_turns_by_margin", res[1.0][1] != res[1.0][0] and res[3.0][1] == res[3.0][0] and res[3.0][2] != res[3.0][0]
+        and res[40.0][1] == res[40.0][0] == res[40.0][2],
+        "presence 1.5: turns at margin 1, not at 3 or 40; frequency 1.0: turns at margin 3 once a token is out more than 3 times, not at 40 in 60 tokens")
+    keep_apply = gen_opts.LogitProc.apply
+    gen_opts.LogitProc.apply = lambda self, logits, out: logits.astype(np.float32, copy=True)  # a processor that does nothing
+    try:
+        caught("procs.penalty_not_applied", margin_run(1.0, {"presence_penalty": 1.5}) == res[1.0][0], "presence at margin 1 leaves the output as without")
+    finally:
+        gen_opts.LogitProc.apply = keep_apply
     codes = []
     h = Http(e)
     try:
