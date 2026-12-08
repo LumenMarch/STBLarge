@@ -9,8 +9,11 @@ the engine at its next verify forward (the answer so far stays in the conversati
 prompt; at the prompt Ctrl+C drops what was typed, and a Ctrl+C right after a Ctrl+C ends the chat, as Ctrl+D and /bye do. /? lists the
 commands: /set (sampling, thinking, system prompt, draft_accept_ratio, verbose, format json), /show, /clear, /save and /load
 (the conversation and its engine state on disk, under the state directory's chats/, resumed with only the new turn prefilled).
+On a terminal what the engine writes to stderr (the library's own lines, serve's log) goes to run.log beside the history file, not
+between the words of an answer (--log shows it here); an error that ends the run shows its text, then the log's path and last lines.
 """
 
+import faulthandler
 import json
 import os
 import re
@@ -18,6 +21,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from array import array
 
 import numpy as np
@@ -77,6 +81,57 @@ NAME_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 def history_path():
     base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     return os.path.join(base, "stblarge", "history")
+
+
+def log_path():
+    """The engine's log of stblarge run on a terminal: beside the history file."""
+    return os.path.join(os.path.dirname(history_path()), "run.log")
+
+
+TERM = None  # the terminal while Quiet holds stderr: our own messages go here
+
+
+class Quiet:
+    """stblarge run on a terminal: file descriptor 2 (where the library writes its own lines, and Python's sys.stderr with
+    serve's log) goes to a log file, so nothing lands between the words of an answer. TERM, a copy of the terminal's descriptor,
+    takes our own messages (say), the load's progress line and Python's fatal-error reports (faulthandler); an error that ends
+    the run is shown there with the log's last lines and its path (failed)."""
+
+    def __init__(self, path):
+        self.path, self.log = path, None
+
+    def start(self):
+        global TERM
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            self.log = open(self.path, "w", buffering=1, errors="backslashreplace")
+        except OSError as e:
+            say(f"the engine's log not kept ({self.path}: {e.strerror}): its lines show here")
+            return False
+        sys.stderr.flush()
+        TERM = os.fdopen(os.dup(2), "w", buffering=1, encoding=sys.stderr.encoding, errors="backslashreplace")
+        os.dup2(self.log.fileno(), 2)
+        faulthandler.enable(file=TERM)
+        return True
+
+    def failed(self, e, n=12):
+        """The run ends with e: its message (a SystemExit's text, else the traceback), then the log's last n lines and its path."""
+        if isinstance(e, KeyboardInterrupt) or (isinstance(e, SystemExit) and e.code in (None, 0, 130)):
+            return
+        if isinstance(e, SystemExit):
+            if isinstance(e.code, str):
+                print(e.code, file=TERM, flush=True)
+        else:
+            traceback.print_exception(e, file=TERM)
+        sys.stderr.flush()
+        try:
+            with open(self.path, errors="replace") as f:
+                lines = f.read().splitlines()[-n:]
+        except OSError:
+            lines = []
+        say(f"the engine's log: {self.path}" + (", its last lines:" if lines else ""))
+        if lines:
+            print("\n".join(lines), file=TERM, flush=True)
 
 
 def think_mode(level):
@@ -504,7 +559,7 @@ class Chat:
 
 
 def say(text):
-    print(f"stblarge: {text}", file=sys.stderr, flush=True)
+    print(f"stblarge: {text}", file=TERM or sys.stderr, flush=True)
 
 
 def prompt_of(a):

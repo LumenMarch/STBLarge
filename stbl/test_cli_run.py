@@ -90,7 +90,9 @@ def child(tree, argv):
     """`stblarge ARGV` with TREE's cli.py, the engine library and the tokenizer replaced by test_serve.py's stand-ins (this file's
     directory), FAKE_* from the environment: STEP_DELAY / OPEN_DELAY (seconds), SCRIPT (the model's answer), LEAF_EVERY, TRACE
     (a file for the library calls), FREE_GB (what statvfs reports), PREFILL_C (seconds each prefill spends in one C call first, as
-    the real library's prefill: Python runs no signal handler meanwhile)."""
+    the real library's prefill: Python runs no signal handler meanwhile), STDERR_LINE (a line the library writes to file
+    descriptor 2 itself at its third verify forward, as the real one does), OPEN_FAIL (stbl_open writes a line to descriptor 2,
+    then fails with this text)."""
     sys.path.insert(0, os.path.join(tree, "stbl"))
     import serve  # noqa: F401  (TREE's, before test_serve puts its own directory first)
     import cli
@@ -109,6 +111,21 @@ def child(tree, argv):
         hashlib.pbkdf2_hmac("sha256", b"k", b"s", n)  # one C call; its rate sets the count for the wanted seconds
         n = max(n, int(n * work_s / max(time.monotonic() - t0, 1e-6)))
         lib.stbl_prefill = lambda *a: (hashlib.pbkdf2_hmac("sha256", b"k", b"s", n), real_prefill(*a))[1]
+    if os.environ.get("FAKE_STDERR_LINE"):
+        real_step, k = lib.stbl_step_n, [0]
+
+        def step(*a):
+            k[0] += 1
+            if k[0] == 3:
+                os.write(2, (os.environ["FAKE_STDERR_LINE"] + "\n").encode())
+            return real_step(*a)
+        lib.stbl_step_n = step
+    if os.environ.get("FAKE_OPEN_FAIL"):
+        def bad_open(path, ctx, x, err, n):
+            os.write(2, b"stbl: reading the checkpoint's index\n")
+            err.value = os.environ["FAKE_OPEN_FAIL"].encode()
+            return 0
+        lib.stbl_open = bad_open
     if os.environ.get("FAKE_OPEN_DELAY"):
         real_open = lib.stbl_open
         lib.stbl_open = lambda *a: (time.sleep(float(os.environ["FAKE_OPEN_DELAY"])), real_open(*a))[1]
@@ -139,6 +156,8 @@ def child(tree, argv):
         chat_cli.Stop.alive = lambda self: True
     elif broken == "stop_key":  # the key's time taken when Python's handler runs, not when the signal arrives
         chat_cli.Stop.watch = lambda self: None
+    elif broken == "quiet":  # the engine's descriptor 2 left on the terminal
+        chat_cli.Quiet.start = lambda self: False
     elif broken == "load":  # /load keeps the messages, not the engine state
         real_load = chat_cli.Chat.load
         chat_cli.Chat.load = lambda self, name: (real_load(self, name), self.eng.drop(self.sid))[0]
@@ -828,6 +847,32 @@ def check_chat(ckpt, root):
         f"shown {shown} ms, the key to the line {wall:.0f} ms (the key 0.5 s into a 1.5 s prefill call)")
     shown, wall, rc = ctrl_c_in_prefill(FAKE_BROKEN="stop_key")
     caught("P4b.key_time_at_the_handler", shown is not None and shown < wall - 500, f"shown {shown} ms, the key to the line {wall:.0f} ms")
+
+    # P4c: the engine's own lines (the library writes descriptor 2 itself) go to run.log, not between the words of an answer;
+    # --log shows them; an error that ends the run shows its text, the log's path and last lines
+    line, logf = "stbl: a line the library writes mid-answer", os.path.join(os.path.dirname(hist), "run.log")  # beside the history
+    ans = X.conv(["tell me"])[0]
+
+    def one_answer(*args, **env):
+        t = term(*args, FAKE_STDERR_LINE=line, **env)
+        t.expect(r">>> ")
+        t.wait_quiet(1)
+        t.send("tell me\r")
+        ok = answered(t, ans, "quiet")
+        t.send("/bye\r")
+        rc = t.wait()
+        return t.text, rc, open(logf, errors="replace").read() if os.path.isfile(logf) else ""
+    text, rc, log = one_answer()
+    say("P4c.engine_lines_to_the_log", rc == 0 and ans in text and line not in text and line in log,
+        f"rc {rc}; answer whole on the screen {ans in text}; the line on the screen {line in text}, in {logf} {line in log}")
+    text, rc, log = one_answer("--log")
+    say("P4c.log_shows_them", rc == 0 and line in text, f"rc {rc}; the line on the screen {line in text}")
+    text, rc, log = one_answer(FAKE_BROKEN="quiet")
+    caught("P4c.descriptor_2_left_on_the_terminal", line in text and ans not in text, f"the line on the screen {line in text}")
+    t = term(FAKE_OPEN_FAIL="fake: no memory for the model")
+    rc = t.wait()
+    say("P4c.error_shows_text_and_log", rc == 1 and "stbl: fake: no memory for the model" in t.text and f"the engine's log: {logf}" in t.text
+        and "stbl: reading the checkpoint's index" in t.text and "Traceback" not in t.text, f"rc {rc}; {t.text[-400:]!r}")
 
     # P5: Ctrl+C drops a typed line and a block of several lines, without ending the chat
     t = term()

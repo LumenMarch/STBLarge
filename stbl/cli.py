@@ -122,8 +122,9 @@ class Ticker:
     """A status line on stderr while something long runs: line() redrawn in place once a second on a terminal; elsewhere one
     line every `plain` seconds (logs stay short). stop() clears it."""
 
-    def __init__(self, line, plain=300.0):
-        self.line, self.plain, self.tty = line, plain, sys.stderr.isatty()
+    def __init__(self, line, plain=300.0, out=None):
+        self.line, self.plain, self.out = line, plain, out or sys.stderr
+        self.tty = self.out.isatty()
         self.ev = threading.Event()
         self.th = threading.Thread(target=self._run, daemon=True)
         self.th.start()
@@ -136,8 +137,8 @@ class Ticker:
             except Exception:  # noqa: BLE001  (a file gone while measured: next second)
                 continue
             if self.tty:
-                sys.stderr.write(f"\r\033[Kstblarge: {text}")
-                sys.stderr.flush()
+                self.out.write(f"\r\033[Kstblarge: {text}")
+                self.out.flush()
             elif time.monotonic() - last >= self.plain:
                 last = time.monotonic()
                 say(text)
@@ -146,8 +147,8 @@ class Ticker:
         self.ev.set()
         self.th.join()
         if self.tty:
-            sys.stderr.write("\r\033[K")
-            sys.stderr.flush()
+            self.out.write("\r\033[K")
+            self.out.flush()
 
 
 def meter(done, total, t0, done0):
@@ -577,6 +578,8 @@ def chat(argv):
     ap.add_argument("--verbose", action="store_true", help="after each answer: time to the first token, prefill and generation "
                     "speeds, tokens per verify forward")
     ap.add_argument("--format", choices=["json"], help="answer in JSON")
+    ap.add_argument("--log", action="store_true", help="show the engine's own lines here (on a terminal they go to run.log beside "
+                    "the history file by default)")
     ap.add_argument("--no-download", action="store_true", help="a model that is not here is an error (no download)")
     ap.add_argument("--no-convert", action="store_true", help="copies not made are not made now (it runs from the checkpoint's own "
                     "weights, more slowly)")
@@ -604,17 +607,26 @@ def chat(argv):
     run.apply_reserve(a.reserve, a.mode, a.ctx)
     if prompt is None:  # the chat keeps its session between turns (2 GiB of host memory set aside); one prompt (-p) has no next turn
         os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2")
-    t0 = time.monotonic()
-    tk = Ticker(lambda: f"{srv.MODEL}: loading the model ... {time.monotonic() - t0:.0f} s") if sys.stderr.isatty() else None
+    quiet = chat_cli.Quiet(chat_cli.log_path()) if sys.stderr.isatty() and not a.log else None
+    if quiet and not quiet.start():
+        quiet = None
     try:
-        eng = srv.Engine(argparse.Namespace(lib=a.lib, ctx=a.ctx, state_dir=a.state_dir, session_budget_gib=2.0,
-                                            max_prefixes=8, prefix_min=64))
-    finally:
+        t0 = time.monotonic()
+        term = chat_cli.TERM or sys.stderr
+        tk = Ticker(lambda: f"{srv.MODEL}: loading the model ... {time.monotonic() - t0:.0f} s", out=term) if term.isatty() else None
+        try:
+            eng = srv.Engine(argparse.Namespace(lib=a.lib, ctx=a.ctx, state_dir=a.state_dir, session_budget_gib=2.0,
+                                                max_prefixes=8, prefix_min=64))
+        finally:
+            if tk:
+                tk.stop()
         if tk:
-            tk.stop()
-    if tk:
-        say(f"{srv.MODEL} loaded in {time.monotonic() - t0:.0f} s")
-    chat_cli.run(srv, eng, srv.CKPT, a, think, prompt)
+            chat_cli.say(f"{srv.MODEL} loaded in {time.monotonic() - t0:.0f} s")
+        chat_cli.run(srv, eng, srv.CKPT, a, think, prompt)
+    except BaseException as e:
+        if quiet:
+            quiet.failed(e)
+        raise
 
 
 def list_models(argv):
