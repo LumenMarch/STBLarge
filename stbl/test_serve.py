@@ -3160,6 +3160,39 @@ def check_pfchunk(ckpt):
            f"prefill_stopped {se.get('prefill_stopped')}, gen_tokens {se.get('gen_tokens')}: the whole prompt prefilled first")
 
 
+# ---- /v1/completions refuses structured outputs (taken on chat and Responses only) instead of leaving them without effect
+def check_cmpl_struct(ckpt):
+    e = make_engine(ckpt)
+    h = Http(e)
+    try:
+        bad = {k: h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 8, k: v})
+               for k, v in (("guided_regex", "[0-9]+"), ("structured_outputs", {"choice": ["a"]}), ("response_format", {"type": "json_object"}),
+                            ("json_schema", {"type": "object"}), ("grammar", 'root ::= "a"'))}
+        ok = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 8})
+        text = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 8, "response_format": {"type": "text"}})
+    finally:
+        h.close()
+    say("cmpl_struct.refused", all(c == 400 and "/v1/chat/completions" in r["error"]["message"] for c, r in bad.values()) and ok[0] == 200,
+        f"{ {k: c for k, (c, _) in bad.items()} }; without them {ok[0]}; {list(bad.values())[0][1]['error']['message'][:120]}")
+    say("cmpl_struct.text_format_taken", text[0] == 200 and text[1]["choices"][0]["text"] == ok[1]["choices"][0]["text"],
+        f"response_format text: {text[0]}, the same text as without it {text[0] == 200 and text[1]['choices'][0]['text'] == ok[1]['choices'][0]['text']}")
+    import serve
+    keep = serve.Handler.completion
+
+    def text_refused(self, req, sid, stream):  # counter-example: {"type": "text"} counted as a structured output
+        if req.get("response_format") is not None:
+            raise ValueError("response_format: structured outputs are not taken on /v1/completions")
+        return keep(self, req, sid, stream)
+    serve.Handler.completion = text_refused
+    h = Http(e)
+    try:
+        c, _ = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 8, "response_format": {"type": "text"}})
+    finally:
+        h.close()
+        serve.Handler.completion = keep
+    caught("cmpl_struct.text_refused", c != 200, f"response_format text: {c}")
+
+
 def check_more_samplers(ckpt):
     import gen_opts
     import serve
@@ -3305,7 +3338,7 @@ def main():
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
-              "samplers": check_more_samplers, "pfchunk": check_pfchunk}
+              "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

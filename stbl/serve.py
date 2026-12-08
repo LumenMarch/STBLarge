@@ -2165,6 +2165,11 @@ class Handler(BaseHTTPRequestHandler):
                 if len(t) > sent[0]:
                     self.sse({**base, "choices": [{"index": 0, "text": t[sent[0]:], "logprobs": None, "finish_reason": None}]})
                     sent[0] = len(t)
+        held = [k for k in ("response_format", "structured_outputs", "grammar", "json_schema", *grammar_constraint.KINDS) if req.get(k) is not None
+                and not (k == "response_format" and req[k] == {"type": "text"})]  # {"type": "text"}: no constraint, as not given
+        if held:  # not taken here: never left without effect
+            raise ValueError(f"{', '.join(held)}: structured outputs are taken on /v1/chat/completions and /v1/responses, not on "
+                             "/v1/completions; send the request there (the prompt as a user message)")
         sess = eng.session(sid, True)
         ids, _ = eng.start(sess, eng.tok.encode(req["prompt"]), None)
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
