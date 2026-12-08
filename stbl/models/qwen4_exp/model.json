@@ -1,0 +1,37 @@
+{
+  "architecture": "Qwen4ExpForConditionalGeneration",
+  "variants": [
+    {"quant_method": "modelopt",
+     "dir": "~/models/Qwen3.8-Flash-Next-NVFP4",
+     "repo": "local-inference-lab/Qwen3.8-Flash-Next-NVFP4",
+     "download": "about 106 GB",
+     "convert": []},
+    {"dir": "~/models/Qwen3.8-Flash-Next",
+     "repo": "Qwen/Qwen3.8-Flash-Next",
+     "download": "about 360 GB",
+     "expert_tensors": ["model.language_model.layers.{L}.mlp.experts.gate_up_proj",
+                        "model.language_model.layers.{L}.mlp.experts.down_proj",
+                        "mtp.layers.{L}.mlp.experts.gate_up_proj",
+                        "mtp.layers.{L}.mlp.experts.down_proj"],
+     "convert": [
+       {"name": "f12", "copy": ".f12", "done": "f12.manifest", "format": "stbl-f12 2", "switch": "STBL_F12", "make": ["f12conv"], "gb": 186.6, "need_gb": 286.6,
+        "run": ["{python}", "{stbl}/cli.py", "f12-convert", "{ckpt}"]},
+       {"name": "f12res", "copy": ".f12res", "done": "res.manifest", "format": "stbl-f12res 2", "switch": "STBL_F12_RES", "make": ["f12resconv"],
+        "gb": 4.9, "need_gb": 105.2,
+        "run": ["{stbl}/f12resconv", "--model-type", "qwen4_exp", "{ckpt}", "{ckpt}.f12res",
+                "model.language_model.layers.{L}.linear_attn.in_proj_qkv.weight", "model.language_model.layers.{L}.linear_attn.in_proj_z.weight",
+                "model.language_model.layers.{L}.linear_attn.in_proj_a.weight", "model.language_model.layers.{L}.linear_attn.in_proj_b.weight",
+                "model.language_model.layers.{L}.linear_attn.out_proj.weight",
+                "model.language_model.layers.{L}.self_attn.q_proj.weight", "model.language_model.layers.{L}.self_attn.k_proj.weight",
+                "model.language_model.layers.{L}.self_attn.v_proj.weight", "model.language_model.layers.{L}.self_attn.o_proj.weight",
+                "model.language_model.layers.{L}.self_attn.indexer.index_qk_proj.weight",
+                "model.language_model.layers.{L}.attn_hyper_connection.input_mix_weight_down.weight",
+                "model.language_model.layers.{L}.attn_hyper_connection.block_inject_weight.weight",
+                "model.language_model.layers.{L}.mlp_hyper_connection.input_mix_weight_down.weight",
+                "model.language_model.layers.{L}.mlp_hyper_connection.block_inject_weight.weight",
+                "model.language_model.layers.{L}.mlp.shared_expert.gate_proj.weight", "model.language_model.layers.{L}.mlp.shared_expert.up_proj.weight",
+                "model.language_model.layers.{L}.ple.key_proj.weight", "model.language_model.layers.{L}.ple.value_proj.weight",
+                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"]}
+     ]}
+  ]
+}

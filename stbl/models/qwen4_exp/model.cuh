@@ -1,0 +1,31 @@
+// Qwen3.8-Flash-Next's entry header (core/parts.h): its files at the parts of the engine's compile unit. Its own kernels
+// (kernels_*.cu, *.cpp) are compile units of their own, linked after the rest of the library (stbl/Makefile QW_LAST).
+#if STBL_MODEL_PART == STBL_PART_GLOBAL
+#include "kq_dense.h"
+#include "kq_nvfp4.h"
+#include "kq_bf16.h"
+#include "ngram_hash.h"
+#include "res_io.h"  // STBL_F12_RES's reading and checks (res_io.cpp, its own compile unit)
+#elif STBL_MODEL_PART == STBL_PART_TYPES
+#include "qw_api.h"
+#include "qround.h"
+#include "state.h"
+#elif STBL_MODEL_PART == STBL_PART_ACCESS
+#include "access.h"
+#elif STBL_MODEL_PART == STBL_PART_RECIPE
+#include "../../core/wv12_format.h"
+#include "../../core/f11_format.h"
+#include "recipe.cu"
+#include "load.cu"
+#include "layer.cu"
+#include "ngram.cu"
+#include "experts_nvfp4.cu"
+#include "experts_bf16.cu"
+#elif STBL_MODEL_PART == STBL_PART_REGISTRY
+{"qwen4_exp", "Qwen4ExpForConditionalGeneration", qwen4_exp_recipe},
+#elif STBL_MODEL_PART == STBL_PART_PREFILL
+#include "prefill.cu"
+#include "experts_nvfp4_pf.cu"
+#include "experts_bf16_pf.cu"
+#include "mtp.cu"
+#endif
