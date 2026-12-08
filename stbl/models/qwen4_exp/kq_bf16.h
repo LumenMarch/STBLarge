@@ -54,6 +54,18 @@ int stbl_qw_pf_xbatch(void);
 int stbl_qw_xb_gemm(int form, int nm, const void *const *w, const int *q0, const int *cnt, const uint16_t *esc, const float *x, const int *xi,
                     int ldx, int xoff, float *y, int ldy, int yoff, int rows, int k, int round_out, cudaStream_t st);
 
+// models/qwen4_exp/kernels_zfold.cu (each output bit for bit the separate launches'; returns 0, nothing queued, for shapes or
+// alignments it does not take). stbl_qw_f11w_pair (STBL_QW_SHGU): two F11 W blocks of rows < 4096 x k with the same x in one launch,
+// y0 / y1 [n][rows], as stbl_gemv_f11 on each. stbl_qw_f11k_upmix (STBL_QW_UPMIX): the Gated Residual's up (F11 K block of kHc kDim
+// rows) on a [n] (xs floats a row) into G [n][rows], as stbl_gemv_f11, and in the same launch stbl_qw_hc_mix's outputs x [n][kDim]
+// and (inj non-null) inj from N, G, injl. stbl_qw_hc_mix_plain (STBL_QW_MIX_PLAIN): stbl_qw_hc_mix as a plain (not programmatic
+// dependent) launch.
+int stbl_qw_f11w_pair(float *y0, float *y1, const void *blk0, const void *blk1, int rows, int k, const float *x, size_t xs, int round_out,
+                      int n, cudaStream_t st);
+int stbl_qw_f11k_upmix(float *G, const void *blk, int rows, int k, const float *a, size_t xs, int round_out, int n, float *x, float *inj,
+                       const float *N, const float *injl, int mode, cudaStream_t st);
+void stbl_qw_hc_mix_plain(float *x, float *inj, const float *N, const float *G, const float *injl, int n, int mode, cudaStream_t st);
+
 // kernels_zzf11rd.cu (STBL_QW_F11_ROWRD): stbl_f11_cols (ops/gemv_f11.cu) with the same arguments, returns and outputs bit for bit;
 // a segment's code bytes read once by a row's eight threads together.
 int stbl_qw_f11rd_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k, const uint8_t *esc,

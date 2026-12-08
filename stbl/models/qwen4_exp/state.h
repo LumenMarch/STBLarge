@@ -248,6 +248,10 @@ struct QwState : RecipeState {
     // (their STBL_F12_RES blocks not read), the two in one launch (layer.cu qw_gr_mix); the same outputs
     int gr_bf16 = 0;
     ~QwState() override;  // waits for the n-gram reads (models/qwen4_exp/ngram.cu)
+    // The BF16 checkpoint's launch folds (load.cu qw_fold_switches; kernels_zfold.cu; the same outputs), each 0 / 1: shgu the shared
+    // expert's gate and up in one launch (layer.cu shared_ffn), upmix the Gated Residual's up with its mix (layer.cu qw_gr_up_mix),
+    // mix_plain the mix as a plain launch
+    int shgu = 0, upmix = 0, mix_plain = 0;
     // STBL_QW_F11_ROWRD (load.cu qw_f11rd_switch; kernels_zzf11rd.cu; the same outputs), 0 / 1: the routed experts' F11 launches
     // read a segment's code bytes once
     int f11rd = 0;

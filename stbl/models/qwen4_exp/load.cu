@@ -189,6 +189,22 @@ void qw_gr_switches(QwState &s) {
                         "each)\n");
 }
 
+// The BF16 checkpoint's launch folds (kernels_zfold.cu, the same outputs; QwState::shgu, upmix, mix_plain), read once at load, each
+// unset, empty or "0" off, "1" on; set on the 4-bit checkpoint refused. STBL_QW_UPMIX and STBL_QW_MIX_PLAIN change the same launch:
+// both set refused.
+void qw_fold_switches(QwState &s) {
+    s.shgu = qw_b_switch(s, "STBL_QW_SHGU");
+    s.upmix = qw_b_switch(s, "STBL_QW_UPMIX");
+    s.mix_plain = qw_b_switch(s, "STBL_QW_MIX_PLAIN");
+    if (s.upmix && s.mix_plain) throw std::runtime_error("qwen4_exp: STBL_QW_UPMIX folds the mix into the up's launch; STBL_QW_MIX_PLAIN does not go with it");
+    if (s.shgu)
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_SHGU: 1 (the shared expert's gate and up in one launch on their F11 blocks)\n");
+    if (s.upmix)
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_UPMIX: 1 (the Gated Residual's up on its F11 block forms the mix in the same launch; no mix launch)\n");
+    if (s.mix_plain)
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_MIX_PLAIN: 1 (the Gated Residual's mix as a plain launch, not a programmatic dependent one)\n");
+}
+
 // STBL_QW_QSA_PAR (kernels_qsa_par.cu reads it, once a process): unset or empty, 1 on the BF16 checkpoint (0 on the 4-bit one); "0"
 // off; "2" / "3" kq_qsa_par.cuh's forms 2 / 3 (one more line). Read here at the load, which prints on the BF16 checkpoint the value it
 // takes.
@@ -242,8 +258,12 @@ int qw_route_variant(const QwState &s, int rows) {
 void qw_eng_switches(QwState &s) {
     s.eng.preread = qw_switch_def(s, "STBL_QW_PREREAD", 1);
     s.eng.merge = qw_switch_def(s, "STBL_QW_MERGE", 1);
-    s.eng.fuse = qw_switch_def(s, "STBL_QW_FUSE", 1);
+    s.eng.fuse = s.kind == QwKind::kBf16 ? qw_draft_switch(s, "STBL_QW_FUSE") : qw_switch_def(s, "STBL_QW_FUSE", 1);
     s.eng.embed1 = qw_switch_def(s, "STBL_QW_EMBED1", 1);
+    // The BF16 checkpoint takes STBL_QW_FUSE (default off there) for GDN's convolution and prep in one launch (layer.cu qw_attn_mid,
+    // the same bits); the shared expert's fused path needs MXFP8 projections and is not taken there.
+    if (s.kind == QwKind::kBf16 && s.eng.fuse)
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_FUSE: 1 (GDN's convolution and its prep in one launch, kq_gdn_conv_prep)\n");
 }
 
 // The CuTe-derived kernels' multiply-add contraction, by kernel (QwState::cnorm_fma / gdn_fma): STBL_QW_CNORM_FMA for
@@ -382,6 +402,7 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
     }
     qw_x_switches(s);
     qw_gr_switches(s);
+    qw_fold_switches(s);
     qw_qsa_par_switch(s);
     qw_pf_xbatch_switch(s);
     qw_f11rd_switch(s);

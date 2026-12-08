@@ -127,24 +127,41 @@ QwBufs qw_bufs(QwState &s) {
             s.qn,  s.o,    s.go, s.qraw, s.kraw, s.vraw, s.q,    s.gate, s.kk,   s.iqk, s.iq, s.lin_ws};
 }
 
+// The up on the activations b.lra into b.G, then the mix (STBL_QW_UPMIX: one launch when the up is an F11 K block of n <= kMaxPos;
+// STBL_QW_MIX_PLAIN: the mix as a plain launch; the same outputs either way).
+void qw_gr_up_mix(stbl_model *m, const QwGr &r, const float *N, float *x, float *inj, const float *injl, int n, QwRole role, const QwBufs &b) {
+    const QwState &s = *qw_of(m);
+    const size_t L = s.c.hc_lowrank;
+    if (s.upmix && r.up.kind == QwLinKind::kF11 && n <= kMaxPos &&
+        stbl_qw_f11k_upmix(b.G, r.up.w, r.up.rows, r.up.k, b.lra, L, 1, n, x, inj, N, injl, s.round->gr_mix, m->st))
+        return;
+    qw_lin(m, r.up, b.G, b.lra, L, n, role, b.ws);
+    if (s.mix_plain) return stbl_qw_hc_mix_plain(x, inj, N, b.G, injl, n, s.round->gr_mix, m->st);
+    stbl_qw_hc_mix(x, inj, N, b.G, injl, n, s.round->gr_mix, m->st);
+}
+
 // A Gated Residual site's mix on the grouped norm N [n][hc dim]: the low-rank gate (down, silu(/4), up), the inject projection
 // (inj non-null) and the mix: the sublayer input x [n][dim] and the write-back coefficients inj [n][hc].
 void qw_gr_mix(stbl_model *m, const QwGr &r, const float *N, float *x, float *inj, int n, QwRole role, const QwBufs &b) {
     const QwState &s = *qw_of(m);
-    const size_t H = (size_t)m->c.hc * m->c.dim, L = s.c.hc_lowrank;
+    const size_t H = (size_t)m->c.hc * m->c.dim;
     if ((s.eng.merge || s.gr_bf16) && inj) {  // down and inject read N: one launch (STBL_QW_GR_BF16: both BF16)
         const QwLinear *l[2] = {&r.down, &r.inject};
         float *y[2] = {b.lr, b.injl};
         qw_lin_group(m, l, y, 2, N, H, n, role, b.ws);
         stbl_qw_hc_lowrank_act(b.lra, b.lr, n, s.round->gr_mix, m->st);
-        qw_lin(m, r.up, b.G, b.lra, L, n, role, b.ws);
-        return stbl_qw_hc_mix(x, inj, N, b.G, b.injl, n, s.round->gr_mix, m->st);
+        return qw_gr_up_mix(m, r, N, x, inj, b.injl, n, role, b);
     }
     qw_lin(m, r.down, b.lr, N, H, n, role, b.ws);
     stbl_qw_hc_lowrank_act(b.lra, b.lr, n, s.round->gr_mix, m->st);
-    qw_lin(m, r.up, b.G, b.lra, L, n, role, b.ws);
-    if (inj) qw_lin(m, r.inject, b.injl, N, H, n, role, b.ws);
-    stbl_qw_hc_mix(x, inj, N, b.G, inj ? b.injl : nullptr, n, s.round->gr_mix, m->st);
+    if (!inj) return qw_gr_up_mix(m, r, N, x, nullptr, nullptr, n, role, b);
+    if (s.upmix || s.mix_plain) {  // the inject before the up: the mix's inputs are all in when the up's launch forms it
+        qw_lin(m, r.inject, b.injl, N, H, n, role, b.ws);
+        return qw_gr_up_mix(m, r, N, x, inj, b.injl, n, role, b);
+    }
+    qw_lin(m, r.up, b.G, b.lra, s.c.hc_lowrank, n, role, b.ws);
+    qw_lin(m, r.inject, b.injl, N, H, n, role, b.ws);
+    stbl_qw_hc_mix(x, inj, N, b.G, b.injl, n, s.round->gr_mix, m->st);
 }
 
 // The attention's projections on b.x (graph-safe: nothing depends on the position).
@@ -423,7 +440,9 @@ void QwRecipe::shared_ffn(stbl_model *m, int il, const float *x, int n) {
         const QwLinear *l[2] = {&W.sh_gate, &W.sh_up};
         float *y[2] = {s.sg, s.su};
         qw_lin_group(m, l, y, 2, x, D, n, QwRole::kDecode, nullptr);
-    } else {
+    } else if (!(s.shgu && n <= kMaxPos && W.sh_gate.kind == QwLinKind::kF11 && W.sh_up.kind == QwLinKind::kF11 && W.sh_gate.rows == W.sh_up.rows &&
+                 W.sh_gate.k == W.sh_up.k &&
+                 stbl_qw_f11w_pair(s.sg, s.su, W.sh_gate.w, W.sh_up.w, W.sh_gate.rows, W.sh_gate.k, x, D, 1, n, m->st))) {  // STBL_QW_SHGU
         qw_lin(m, W.sh_gate, s.sg, x, D, n, QwRole::kDecode);
         qw_lin(m, W.sh_up, s.su, x, D, n, QwRole::kDecode);
     }
