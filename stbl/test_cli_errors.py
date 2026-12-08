@@ -45,6 +45,16 @@ def hf_hub_download(repo_id, filename, revision=None, **kw):
         return os.path.join(os.environ["STUB_HF_DIR"], filename)
     raise {"notfound": errors.RepositoryNotFoundError, "gated": errors.GatedRepoError,
            "revision": errors.RevisionNotFoundError}[mode]("from the stand-in Hub")
+class _Info:
+    def __init__(self, size):
+        self.siblings, self.sha = [type("S", (), {"size": size})()], "f" * 40
+class HfApi:
+    def model_info(self, repo_id, revision=None, files_metadata=False, **kw):
+        mode = os.environ.get("STUB_HF", "")
+        if mode in ("download", "sleep"):
+            return _Info(int(os.environ.get("STUB_HF_SIZE", "1000")))
+        raise {"notfound": errors.RepositoryNotFoundError, "gated": errors.GatedRepoError,
+               "revision": errors.RevisionNotFoundError}[mode]("from the stand-in Hub")
 '''
 STUB_ERRORS = '''
 class HfHubHTTPError(OSError): pass
@@ -71,12 +81,22 @@ def model_dir(name, model_type):
 
 
 def fake_cache(root, repo, model_type):
-    """A Hugging Face cache holding repo's snapshot (config.json only), as snapshot_download leaves it."""
+    """A Hugging Face cache holding repo's whole snapshot (config.json, tokenizer.json, model.safetensors: small stand-ins), as
+    snapshot_download leaves it."""
     rev = "0123456789abcdef0123456789abcdef01234567"
     base = os.path.join(root, "models--" + repo.replace("/", "--"))
     write(os.path.join(base, "refs", "main"), rev)
-    write(os.path.join(base, "snapshots", rev, "config.json"), json.dumps({"model_type": model_type}))
+    for f, text in (("config.json", json.dumps({"model_type": model_type})), ("tokenizer.json", "{}"), ("model.safetensors", "x")):
+        write(os.path.join(base, "snapshots", rev, f), text)
     return os.path.join(base, "snapshots", rev)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
 
 
 def busy_port():
@@ -165,25 +185,35 @@ def main():
     # 2: what only the Hub answers (the stand-in package)
     case("2 run repo that does not exist (Hub)", ["run", "tencent/Hy4-flsh"], stub="notfound", has=[r"is not a repo on Hugging Face"])
     case("2 convert repo that does not exist (Hub)", ["convert", "tencent/Hy4-flsh"], stub="notfound", has=[r"is not a repo on Hugging Face"])
-    case("2 serve gated repo (Hub)", ["serve", "someone/gated"], stub="gated", has=[r"gated repo"])
+    case("2 serve gated repo (Hub)", ["serve", "someone/gated", "--port", str(free_port())], stub="gated", has=[r"gated repo"])
     case("2 run --revision that does not exist (Hub)", ["run", HY, "--revision", "v9"], stub="revision", has=[r"has no revision 'v9'"])
-    case("2 run Ctrl+C during a download", ["run", HY], stub="sleep", interrupt_after=3, want_rc=130,
+    case("2 run Ctrl+C during a download", ["run", HY, "-p", "x", "--no-convert"], stub="sleep", interrupt_after=3, want_rc=130,
          has=[r"stopped \(Ctrl\+C\)"], timeout=60)
 
-    # 3: a port in use
+    # 3: a port in use: said before the model is looked for or fetched
     case("3 serve DIR on a port in use", ["serve", ds_dir, "--port", str(port)], has=[rf"cannot listen on 127.0.0.1:{port}: the port is in use",
                                                                                      r"--port N"])
+    case("3 serve REPO on a port in use: no download", ["serve", DS, "--port", str(port)], stub="download", env={"STUB_HF_DIR": ds_dir},
+         has=[r"port is in use"], lacks=[r"fetching", r"local copy"])
 
-    # 6: a repo already in the cache: no "fetching"; one that is not: "fetching" (then, here, the port in use stops it)
-    if real_hub:
-        cache = os.path.join(TMP, "hub-ds")
-        snap = fake_cache(cache, DS, "deepseek_v41")
-        for extra, name in (({}, "online"), (off, "HF_HUB_OFFLINE=1")):
-            case(f"6 serve cached repo ({name}): local copy, no fetching", ["serve", DS, "--port", str(port)],
-                 env={"HF_HUB_CACHE": cache, **extra, **({} if extra else {"HF_ENDPOINT": "http://127.0.0.1:9"})},
-                 has=[re.escape(f"using the local copy of {DS} at {snap}"), r"port is in use"], lacks=[r"fetching"], timeout=180)
-    case("6 serve repo not cached: fetching", ["serve", DS, "--port", str(port)], stub="download",
-         env={"STUB_HF_DIR": ds_dir}, has=[r"fetching .* from Hugging Face \(about 510 GB", r"port is in use"], lacks=[r"local copy"])
+    # 6: a repo already in the cache: no "fetching", no network (online, offline, or a Hub that cannot be reached); one that is
+    # not: "fetching". serve finds or fetches it after its port opens; here the engine library is not there, so the load fails.
+    nolib = ["--lib", os.path.join(TMP, "no-libstbl.so")]
+    cache = os.path.join(TMP, "hub-ds")
+    snap = fake_cache(cache, DS, "deepseek_v41")
+    for extra, name in (({}, "online"), (off, "HF_HUB_OFFLINE=1"), ({"HF_ENDPOINT": "http://127.0.0.1:9"}, "Hub unreachable")):
+        case(f"6 serve cached repo ({name}): local copy, no fetching", ["serve", DS, "--port", str(free_port()), *nolib],
+             env={"HF_HUB_CACHE": cache, **extra}, stub="notfound",
+             has=[re.escape(f"using the local copy of {DS} at {snap}"), r"nothing to download"], lacks=[r"fetching", r"not a repo"], timeout=180)
+    case("6 serve repo not cached: fetching", ["serve", DS, "--port", str(free_port()), *nolib], stub="download",
+         env={"STUB_HF_DIR": ds_dir}, has=[r"fetching .* from Hugging Face \(about 510 GB", r"load failed"], lacks=[r"local copy"])
+    case("6 run repo not cached, not enough free space: said before any download", ["run", HY, "-p", "x"], stub="download",
+         env={"STUB_HF_DIR": ds_dir, "STUB_HF_SIZE": str(10 ** 16)}, has=[r"needs about \d+ GB free in .* GB short", r"HF_HUB_CACHE",
+                                                                           r"--no-convert needs only the download"], lacks=[r"fetching"])
+    case("6 run repo not here, --no-download: no download, the places looked", ["run", HY, "-p", "x", "--no-download"], stub="notfound",
+         has=[r"is not here whole", r"--no-download is set", r"give that directory"], lacks=[r"fetching", r"not a repo"])
+    case("6 serve repo not here, --no-download", ["serve", HY, "--no-download", "--port", str(free_port()), *nolib], stub="notfound",
+         has=[r"--no-download is set"], lacks=[r"fetching", r"not a repo"])
 
     # 10: --help of a repo that is not cached: no download, no error
     case("10 serve REPO --help (not cached, offline)", ["serve", HY, "--help"], want_rc=0, env=off, stub=hub,
@@ -198,10 +228,22 @@ def main():
     case("other: convert DIR of an unsupported model", ["convert", other], has=[r"has no chat format here; supported"])
     case("other: run REPO of an unsupported model: said before its weights are fetched", ["run", "someone/llama"], stub="download",
          env={"STUB_HF_DIR": other}, has=[r"has no chat format here; supported"], lacks=[r"fetching"])
-    case("other: serve REPO of a supported model under another name: fetched", ["serve", "someone/ds-copy", "--port", str(port)],
-         stub="download", env={"STUB_HF_DIR": ds_dir}, has=[r"fetching someone/ds-copy from Hugging Face \(all of its weights", r"port is in use"])
+    case("other: serve REPO of a supported model under another name: fetched", ["serve", "someone/ds-copy", "--port", str(free_port()),
+                                                                                  *nolib],
+         stub="download", env={"STUB_HF_DIR": ds_dir}, has=[r"fetching someone/ds-copy from Hugging Face \(all of its weights", r"load failed"])
     case("other: run --reserve -1", ["run", ds_dir, "--reserve", "-1"], has=[r"is not a number of GiB >= 0"])
     case("other: unknown command", ["chat"], has=[r"no command .chat.", r"stblarge serve"])
+
+    # run's own options and its prompt, before any load
+    case("run: --format yaml", ["run", ds_dir, "--format", "yaml"], has=[r"invalid choice: 'yaml'"])
+    case("run: --think=a level that is no word", ["run", ds_dir, "--think=9 9", "-p", "x"], has=[r"--think=9 9: on, off or an effort"])
+    case("run: stdin empty and no prompt: the model made ready, nothing answered", ["run", ds_dir], want_rc=2,
+         has=[r"no prompt \(stdin was empty", r"the model is ready"])
+    case("run: a prompt given and stdin empty: not an error of the prompt", ["run", missing, "hello"], has=[r"no model in"],
+         lacks=[r"no prompt"])
+    case("list: nothing here", ["list"], want_rc=0, env={"HOME": os.path.join(TMP, "home-empty")}, has=[r"No models here"])
+    case("list: a whole snapshot in the cache", ["list"], want_rc=0, env={"HOME": os.path.join(TMP, "home-empty"), "HF_HUB_CACHE": cache},
+         has=[re.escape(DS), r"ready   yes", r"copies  none needed"])
     sock.close()
 
     print(f"{len(FAILED)} failed" + (": " + ", ".join(FAILED) if FAILED else ""))

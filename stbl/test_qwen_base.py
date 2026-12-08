@@ -87,16 +87,19 @@ def variants_part(root):
         setattr(hub.errors, name, type(name, (Exception,), {}))
     hub.errors.LocalEntryNotFoundError = type("LocalEntryNotFoundError", (hub.errors.EntryNotFoundError,), {})
     fetched = {}
-
-    def snapshot_download(model, revision=None, local_files_only=False):
-        if local_files_only:
-            raise hub.errors.LocalEntryNotFoundError(model)
-        return fetched.setdefault(model, os.path.join(root, "hf-" + model.replace("/", "--")))
-    hub.snapshot_download = snapshot_download
-    # a repo none of the model.json files names: resolve reads its config.json first (here DeepSeek-V4.1-Flash-1017's model_type)
-    hub.hf_hub_download = lambda model, name, revision=None: os.path.join(
-        ckpt_dir(root, "hf-config-" + model.replace("/", "--"), {"model_type": "deepseek_v41"}), name)
-    sys.modules["huggingface_hub"] = hub
+    hub.snapshot_download = lambda model, revision=None: fetched.setdefault(model, os.path.join(root, "hf-" + model.replace("/", "--")))
+    cfg = ckpt_dir(root, "hf-config", {"model_type": "deepseek_v41"})  # another repo's config.json: a model this engine runs
+    hub.hf_hub_download = lambda model, name, revision=None: os.path.join(cfg, name)
+    e = hub.errors = types.ModuleType("huggingface_hub.errors")  # the classes resolve tells apart, as huggingface_hub has them
+    e.HfHubHTTPError = type("HfHubHTTPError", (OSError,), {})
+    e.RepositoryNotFoundError = type("RepositoryNotFoundError", (e.HfHubHTTPError,), {})
+    e.GatedRepoError = type("GatedRepoError", (e.RepositoryNotFoundError,), {})
+    e.RevisionNotFoundError = type("RevisionNotFoundError", (e.HfHubHTTPError,), {})
+    e.EntryNotFoundError = type("EntryNotFoundError", (Exception,), {})
+    e.LocalEntryNotFoundError = type("LocalEntryNotFoundError", (FileNotFoundError, e.EntryNotFoundError), {})
+    e.HFValidationError = type("HFValidationError", (ValueError,), {})
+    sys.modules["huggingface_hub"], sys.modules["huggingface_hub.errors"] = hub, hub.errors
+    cli.free_gb = lambda path: 1e9  # the sizes here are the real models': the free space is not what is tested
     others = [t for t in R.MODELS if "variants" not in R.MODELS[t]]
     check("three model.json without variants", sorted(others) == ["deepseek_v41", "glm5_next", "hy_v4_flash"], str(sorted(R.MODELS)))
     for t in others:
@@ -134,11 +137,11 @@ def variants_part(root):
             _, _, err = quiet(cli.warn_copies, dq, None, None)
             check("stand-in: no copies to make for the NVFP4 checkpoint", err == "", err[:120])
             saved = cli.resolve
-            cli.resolve = lambda *a: (_ for _ in ()).throw(AssertionError("no download for a repo with nothing to make"))
+            cli.resolve = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no download for a repo with nothing to make"))
             r, out, _ = quiet(cli.convert_model, [nv["repo"]])
             cli.resolve = saved
             check("stand-in: stblarge convert of the NVFP4 repo needs no copies (no download)", "needs no copies" in out, out.strip()[:160])
-            cli.resolve = lambda *a: (db, None)
+            cli.resolve = lambda *a, **k: (db, None)
             r, out, _ = quiet(cli.convert_model, [bv["repo"]])
             cli.resolve = saved
             check("stand-in: stblarge convert of the BF16 repo takes its steps", "stand-in" in out and "all copies made" in out, out.strip()[:200])

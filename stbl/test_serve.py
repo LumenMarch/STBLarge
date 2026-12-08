@@ -1,0 +1,2259 @@
+"""serve.py's request handling on a stand-in library (no GPU, no weights): the real chat encoding of the checkpoint's model
+(models/<model_type>/chat.py, tools.py) and serve.py's own code, with libstbl replaced by FakeLib, which keeps the sequence the
+way the engine does (prefill, step_n with a leaf column, rollback_path, state save / load / reset) and whose "model" is a
+function of the whole sequence: a position's logits are drawn from a hash of every token before it, so any token fed out of
+place changes what follows. The tokenizer is one id per character (the special tokens one id each).
+
+usage: test_serve.py [CHECKPOINT_DIR]   (config.json and chat_template.jinja; default STBL_QWEN or ~/models/Qwen3.8-Flash-Next-NVFP4)
+Each check prints PASS / FAIL; a counter-example (the old code or a broken variant) must make its check fail ("caught").
+Exit status 0 only when every check passes and every counter-example is caught.
+"""
+
+import argparse
+import contextlib
+import ctypes
+import json
+import os
+import sys
+import socket
+import tempfile
+import threading
+import time
+import zlib
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+SPECIAL = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+           "<tool_response>", "</tool_response>"]
+EOS = 1  # <|im_end|>
+BASE = 1000  # a character c is id BASE + ord(c)
+VOCAB = BASE + 128  # ASCII; the model only draws from it
+
+
+class FakeTok:
+    """One id per character, the chat format's special strings one id each (as the real tokenizer's added tokens)."""
+    eos_token_id = EOS
+    eos_ids = frozenset([1, 2])
+
+    def encode(self, text, add_special_tokens=True):
+        ids, i = [], 0
+        while i < len(text):
+            for k, s in enumerate(SPECIAL):
+                if text.startswith(s, i):
+                    ids.append(k)
+                    i += len(s)
+                    break
+            else:
+                ids.append(BASE + ord(text[i]))
+                i += 1
+        return ids
+
+    def decode(self, ids):
+        return "".join(SPECIAL[t] if t < BASE else chr(t - BASE) for t in ids)
+
+    def token_bytes(self, t):
+        return None if t < BASE else chr(t - BASE).encode()
+
+
+class Model:
+    """The stand-in model: logits of the next token after a context. Random mode: drawn from a hash of the whole context
+    over printable ASCII and the end token. Script mode (script set): the script's next token (counted from the end of the
+    last prefill) is 40 above the rest, so the greedy output is the script."""
+
+    def __init__(self):
+        self.script, self.base, self.calls = None, 0, 0
+        self.allowed = np.array([EOS] + [BASE + c for c in range(32, 127)] + [BASE + 10])
+        self.bias = np.zeros(len(self.allowed), np.float32)
+        self.bias[0] = -1.5  # the end token less often
+
+    def logits(self, ctx):
+        self.calls += 1
+        h = zlib.crc32(np.asarray(ctx, np.int64).tobytes())
+        z = np.full(VOCAB, -30.0, np.float32)
+        z[self.allowed] = np.random.default_rng(h).normal(0.0, 2.0, len(self.allowed)).astype(np.float32) + self.bias
+        if self.script is not None:
+            i = len(ctx) - self.base
+            if 0 <= i < len(self.script):
+                z[self.script[i]] = 40.0
+        return z
+
+
+class FakeLib:
+    """libstbl's calls serve.py makes, with the engine's sequence semantics (stbl.h, core/leaf_api.cu): step_n verifies
+    [token, drafts, leaf] (the leaf at its depth's position), rollback_path keeps a prefix of the drafts' path or the leaf's
+    path and refuses the misuses the engine refuses; a saved state is the sequence (another format is refused)."""
+
+    def __init__(self, model):
+        self.M, self.seq, self.batch, self.leaf, self.err = model, [], None, None, b""
+        self.max_drafts, self.leaf_every, self.prefills, self.screen = 5, 0, [], 1
+        self.miss_rank, self.leaf_rank = 1, 0  # a missed draft: the token of this rank; the leaf: of this rank (else the next)
+        self.rounds, self.kept = 0, [0, 0, 0]  # rounds; rollbacks that kept the leaf, one position, more
+        self.full = 0  # forwards asked for the full logits
+        self.prefill_delay, self.step_delay = 0.0, 0.0  # seconds a prefill / a verify forward takes
+        self.last_rows, self.logit_at_calls, self.logit_at_shift = None, 0, 0  # logit_at_shift: a counter-example's wrong row
+        # stbl_sample_gpu (make_engine(sgpu=True)): calls; counter-examples: the noise at the position + sg_shift, the winner left out
+        self.batch_rows, self.sg_calls, self.sg_shift, self.sg_drop = None, 0, 0, False
+
+    # helpers
+    def _fail(self, msg):
+        self.err = msg.encode()
+        return -1
+
+    def _write(self, addr, rows):
+        self.full += bool(addr)
+        if addr:
+            a = np.ctypeslib.as_array((ctypes.c_float * (len(rows) * VOCAB)).from_address(addr))
+            a[:] = np.concatenate(rows)
+
+    def greedy(self, ctx):
+        return int(np.argmax(self.M.logits(ctx)))
+
+    # the C API
+    def stbl_open(self, path, ctx, x, err, n):
+        return 1
+
+    def stbl_vocab(self, m):
+        return VOCAB
+
+    def stbl_error(self, m):
+        return self.err
+
+    def stbl_stats(self, m, h, mi):
+        h._obj.value, mi._obj.value = 0, 0
+
+    def stbl_head_screen_mode(self, m):
+        return self.screen
+
+    def stbl_draft_lazy(self, m):
+        return 1
+
+    def stbl_pos(self, m):
+        return len(self.seq) + (self.batch[1] if self.batch else 0)
+
+    def stbl_reset(self, m):
+        self.seq, self.batch, self.leaf = [], None, None
+
+    def stbl_close(self, m):
+        pass
+
+    def stbl_prefill(self, m, arr, n, logits):
+        if self.batch:
+            return self._fail("prefill after an unresolved step_n")
+        ids = [arr[k] for k in range(n)]
+        time.sleep(self.prefill_delay)
+        self.prefills.append(ids)
+        self.seq += ids
+        self.M.base = len(self.seq)
+        z = self.M.logits(self.seq)
+        self._write(logits, [z])
+        return int(np.argmax(z))
+
+    def stbl_draft_auto(self, m, token, d, conf, a, s, draft_s):
+        """Drafts: the greedy continuation after `token`, every fourth position's draft the runner-up (a miss); a count that
+        varies with the position. Hangs a leaf (the first draft's runner-up at depth 1) every leaf_every rounds."""
+        self.rounds += 1
+        pos = len(self.seq)
+        nd = min(self.max_drafts, 1 + pos % 5)
+        ctx, out = self.seq + [token], []
+        for j in range(nd):
+            z = self.M.logits(ctx)
+            top = np.argsort(-z, kind="stable")
+            t = int(top[self.miss_rank] if (pos + j) % 4 == 3 else top[0])
+            out.append(t)
+            ctx = ctx + [t]
+        for j in range(8):
+            d[j] = out[j] if j < nd else -1
+            conf[j] = 2.0 if j < nd else float("nan")
+        self.leaf = None
+        if self.leaf_every and nd >= 1 and self.rounds % self.leaf_every == 0:
+            z = self.M.logits(self.seq + [token])
+            top = np.argsort(-z, kind="stable")
+            r = self.leaf_rank
+            alt = int(top[r + 1]) if int(top[r]) == out[0] else int(top[r])
+            self.leaf = (pos, 1, alt, nd + 1)  # p0, depth, token, column
+        return nd
+
+    def stbl_draft_leaf(self, m, ld, lt):
+        if not self.leaf or self.leaf[0] != len(self.seq):
+            return 0
+        ld._obj.value, lt._obj.value = self.leaf[1], self.leaf[2]
+        return 1
+
+    def stbl_step_n(self, m, arr, n, logits, nx):
+        if self.batch or n > 8 or n < 1:
+            return self._fail("step_n: bad batch")
+        toks, p0 = [arr[k] for k in range(n)], len(self.seq)
+        time.sleep(self.step_delay)
+        leaf = self.leaf if self.leaf and self.leaf[0] == p0 and self.leaf[3] == n - 1 else None
+        rows = []
+        for j in range(n):
+            ctx = self.seq + (toks[:leaf[1]] + [toks[j]] if leaf and j == leaf[3] else toks[:j + 1])
+            z = self.M.logits(ctx)
+            rows.append(z)
+            nx[j] = int(np.argmax(z))
+        self._write(logits, rows)
+        self.batch = (p0, n, toks, leaf)
+        self.last_rows = None if logits else rows  # stbl_top1 / stbl_logit_at: after a screened forward only
+        self.batch_rows = rows
+        return 0
+
+    SG_CAP = 256
+
+    def sample_gpu(self, m, n, pos, seed, choice, T, topk, cnt, tok, y, u, info):
+        """stbl_sample_gpu's contract (stbl.h): each row's candidates (a superset of what Sampler's pick can give: the winners and a
+        few more), their exact logits and uniforms; the GPU's way of finding them is core/sample.cu's (its CPU emulation)."""
+        if n == 0:
+            return self.SG_CAP
+        self.sg_calls += 1
+        if not self.batch or self.batch[1] != n:
+            return self._fail("stbl_sample_gpu: not right after a verify forward of n positions")
+        P = np.ctypeslib.as_array((ctypes.c_int64 * n).from_address(pos))
+        C = np.ctypeslib.as_array((ctypes.c_int * n).from_address(cnt))
+        TK, Y, U = (np.ctypeslib.as_array((ct * (n * self.SG_CAP)).from_address(a)) for ct, a in
+                    ((ctypes.c_int, tok), (ctypes.c_float, y), (ctypes.c_double, u)))
+        tot = 0
+        for j, z in enumerate(self.batch_rows):
+            uu = np.random.Generator(np.random.Philox(key=np.array([seed, choice], np.uint64),
+                                                      counter=np.array([0, int(P[j]) + self.sg_shift, 0, 0], np.uint64))).random(VOCAB)
+            if topk:
+                need = np.nonzero(z >= np.partition(z, VOCAB - topk)[VOCAB - topk])[0]
+            else:
+                with np.errstate(divide="ignore"):
+                    s = z.astype(np.float64) / T - np.log(-np.log(uu))
+                need = np.nonzero(s >= s.max() - 1e-9 * (1 + abs(s.max())))[0]
+                if self.sg_drop:
+                    need = need[need != int(np.argmax(s))]
+            extra = np.argsort(-z, kind="stable")[:5].tolist() + [(37 * j + int(P[j])) % VOCAB, 1000 + int(P[j]) % 100]
+            c = np.array(sorted(set(need.tolist()) | set(extra)), np.int64)[::-1]  # in no order
+            C[j] = len(c)
+            TK[j * self.SG_CAP:j * self.SG_CAP + len(c)] = c
+            Y[j * self.SG_CAP:j * self.SG_CAP + len(c)] = z[c]
+            U[j * self.SG_CAP:j * self.SG_CAP + len(c)] = uu[c]
+            tot += len(c)
+        if info:
+            np.ctypeslib.as_array((ctypes.c_int * 4).from_address(info))[:] = [0, tot, tot, int(C.max())]
+        return 0
+
+    def stbl_top1(self, m, out):
+        if not self.last_rows:
+            return -1
+        for j, z in enumerate(self.last_rows):
+            out[j] = float(z.max())
+        return len(self.last_rows)
+
+    def stbl_logit_at(self, m, count, rows, toks, out):
+        self.logit_at_calls += 1
+        if not self.last_rows:
+            return self._fail("stbl_logit_at: the last forward was not screened")
+        per = {}
+        for i in range(count):
+            r, t = rows[i], toks[i]
+            per[r] = per.get(r, 0) + 1
+            if not 0 <= r < len(self.last_rows) or not 0 <= t < VOCAB or per[r] > 2:
+                return self._fail("stbl_logit_at: bad pair")
+            out[i] = float(self.last_rows[r + self.logit_at_shift if r + self.logit_at_shift < len(self.last_rows) else r][t])
+        return 0
+
+    def stbl_rollback_path(self, m, keep, leaf, k, miss):
+        if not self.batch:
+            return self._fail("rollback_path without a forward")
+        p0, n, toks, lf = self.batch
+        if leaf and (not lf or keep != lf[1] + 1 or k != lf[1] - 1 or miss != lf[2]):
+            return self._fail("stbl_rollback_path: no leaf in the last forward to keep")
+        if lf and not leaf and keep > lf[3]:
+            return self._fail("stbl_rollback_path: kept past the drafts")
+        if keep < 1 or keep > n:
+            return self._fail("rollback: bad keep")
+        self.seq += toks[:lf[1]] + [lf[2]] if leaf else toks[:keep]
+        self.kept[0 if leaf else min(keep, 2)] += 1
+        self.batch, self.leaf = None, None
+        return 0
+
+    def stbl_rollback(self, m, keep):
+        return self.stbl_rollback_path(m, keep, 0, 0, -1)
+
+    def stbl_draft(self, m, token, d, conf):  # serve uses stbl_draft_auto (stbl_draft_lazy is 1)
+        return self._fail("stbl_draft: not with lazy drafts")
+
+    def stbl_state_size(self, m):
+        return 16 + 4 * len(self.seq)
+
+    def stbl_state_save(self, m, p, cap):
+        b = b"FAKESES1" + len(self.seq).to_bytes(8, "little") + np.asarray(self.seq, np.int32).tobytes()
+        if cap < len(b):
+            return self._fail("small")
+        ctypes.memmove(p, b, len(b))
+        return len(b)
+
+    def stbl_state_load(self, m, p, n):
+        b = ctypes.string_at(p, n)
+        if b[:8] != b"FAKESES1":
+            return self._fail("state of another model or format")
+        k = int.from_bytes(b[8:16], "little")
+        self.seq, self.batch, self.leaf = list(np.frombuffer(b[16:16 + 4 * k], np.int32).astype(int)), None, None
+        return 0
+
+    def stbl_cache_keys(self, m, k, n):
+        return 0
+
+    def stbl_cache_warm(self, m, k, n):
+        return 0
+
+    def stbl_cache_free_slots(self, m):
+        return 0
+
+
+class _Fn:
+    """A FakeLib method as ctypes hands out a library function: argtypes / restype can be set on it."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def __call__(self, *a):
+        return self.f(*a)
+
+
+class LibProxy:
+    def __init__(self, lib):
+        self._lib = lib
+
+    def __getattr__(self, name):
+        fn = _Fn(getattr(self._lib, name))
+        setattr(self, name, fn)
+        return fn
+
+
+class NoLeafProxy(LibProxy):
+    """A library without the leaf's entry points (stbl_draft_leaf, stbl_rollback_path: core/leaf_api.cu)."""
+
+    def __getattr__(self, name):
+        if name in ("stbl_draft_leaf", "stbl_rollback_path"):
+            raise AttributeError(name)
+        return super().__getattr__(name)
+
+
+def make_engine(ckpt, model=None, ctx=4096, prefix_min=8, budget_gib=0.5, sgpu=False, leaf=True):
+    """serve.Engine on FakeLib (patched in through ctypes.CDLL) with the real chat format of ckpt. sgpu: the library has
+    stbl_sample_gpu (else, as a library before it, sampling picks from the full logits on the host). leaf False: the library
+    has no leaf entry points (NoLeafProxy)."""
+    import serve
+    model = model or Model()
+    lib = FakeLib(model)
+    if sgpu:
+        lib.stbl_sample_gpu = lib.sample_gpu
+    work = tempfile.mkdtemp(prefix="stbl-test-serve-")
+    so = os.path.join(work, "fake.so")
+    with open(so, "wb") as f:
+        f.write(b"fake")
+    real = ctypes.CDLL
+    proxy = LibProxy if leaf else NoLeafProxy
+    ctypes.CDLL = lambda name, *a, **k: proxy(lib) if name == so else real(name, *a, **k)
+    serve.Tok = lambda ck: FakeTok()
+    serve.CKPT = ckpt
+    try:
+        eng = serve.Engine(argparse.Namespace(lib=so, ctx=ctx, state_dir=os.path.join(work, "state"), session_budget_gib=budget_gib,
+                                              max_prefixes=8, prefix_min=prefix_min))
+    finally:
+        ctypes.CDLL = real
+    eng.t_start = 0
+    eng.fake, eng.model = lib, model
+    return eng
+
+
+RESULTS = {"fail": 0, "uncaught": 0}
+
+
+def say(name, ok, detail=""):
+    print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}", flush=True)
+    RESULTS["fail"] += not ok
+
+
+def caught(name, ok, detail=""):
+    """A counter-example: ok is whether its check failed, as it must."""
+    print(f"{'caught' if ok else 'NOT CAUGHT'} {name}: {detail}", flush=True)
+    RESULTS["uncaught"] += not ok
+
+
+def run(fn):
+    """fn's result, or the exception it raised (as a string)."""
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
+
+
+SYS = {"role": "system", "content": "You are the assistant of the serve tests. Keep every answer short and exact."}
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "the weather of a city",
+                                           "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+                                                                                           "days": {"type": "integer"}}}}}]
+
+
+def chat(eng, req, sid=None):
+    """One chat request through Engine (no HTTP): (out ids, stats)."""
+    return eng.chat(req, sid or f"t-{os.urandom(4).hex()}", None)
+
+
+# ---- P1: a system message or tools
+def check_p1(ckpt):
+    eng = make_engine(ckpt)
+    msgs = [SYS, {"role": "user", "content": "hi"}]
+    r = run(lambda: chat(eng, {"messages": msgs, "max_tokens": 6}))
+    ok1 = isinstance(r, tuple) and r[1]["how"] == "fresh, prefix new"
+    say("p1.system", ok1, r[1]["how"] if ok1 else r)
+    r2 = run(lambda: chat(eng, {"messages": [SYS, {"role": "user", "content": "another question"}], "max_tokens": 6}))
+    ok2 = isinstance(r2, tuple) and r2[1]["how"] == "fresh, prefix hit"
+    # the prefix snapshot's output is the plain prefill's: the same request on an engine without snapshots
+    plain = make_engine(ckpt, prefix_min=10 ** 6)
+    r3 = run(lambda: chat(plain, {"messages": [SYS, {"role": "user", "content": "another question"}], "max_tokens": 6}))
+    ok3 = ok2 and isinstance(r3, tuple) and r3[0] == r2[0] and r3[1]["how"] == "fresh"
+    say("p1.prefix_hit_same_output", ok3, f"hit {r2[1]['how'] if ok2 else r2}, fed {r2[1]['prefill_tokens'] if ok2 else '?'} of "
+        f"{r3[1]['prefill_tokens'] if ok3 else '?'}; ids equal {ok3}")
+    r4 = run(lambda: chat(eng, {"messages": [{"role": "user", "content": "weather?"}], "tools": TOOLS, "max_tokens": 6}))
+    ok4 = isinstance(r4, tuple) and r4[1]["how"] == "fresh, prefix new"
+    say("p1.tools_no_system", ok4, r4[1]["how"] if ok4 else r4)
+    short = make_engine(ckpt, prefix_min=10 ** 6)
+    r5 = run(lambda: chat(short, {"messages": [{"role": "system", "content": "x"}, {"role": "user", "content": "y"}], "max_tokens": 4}))
+    say("p1.short_system", isinstance(r5, tuple) and r5[1]["how"] == "fresh", r5[1]["how"] if isinstance(r5, tuple) else r5)
+    r6 = run(lambda: chat(eng, {"messages": [{"role": "user", "content": "only a user"}], "max_tokens": 4}))
+    say("p1.user_only", isinstance(r6, tuple) and r6[1]["how"] == "fresh", r6[1]["how"] if isinstance(r6, tuple) else r6)
+    # the cut: the system turn ends where the first user turn begins
+    pt = eng.E.prefix(eng.with_tools(msgs, TOOLS)[0], "chat")
+    full = eng.enc(eng.with_tools(msgs, TOOLS)[0], "chat")
+    say("p1.cut", pt is not None and full.startswith(pt) and full[len(pt):].startswith("<|im_start|>user\n") and "<tools>" in pt,
+        f"prefix {len(pt or '')} chars, then {full[len(pt or ''):][:18]!r}")
+    # counter-example: the encoding of the system message alone (the code before) raises "No user query found"
+    import model_registry
+    keep = model_registry.Format.prefix
+    model_registry.Format.prefix = lambda self, m, t: self.chat.encode(m[:1], t) if m and m[0].get("role") == "system" else None
+    try:
+        e = make_engine(ckpt)
+        r = run(lambda: chat(e, {"messages": msgs, "max_tokens": 4}))
+        caught("p1.system_alone", not isinstance(r, tuple), str(r)[:80])
+    finally:
+        model_registry.Format.prefix = keep
+
+
+def answer(eng, out):
+    """The assistant message a client sends back for a completion (serve's parse, as the response gives it)."""
+    msg = eng.parse(out, "chat")
+    m = {"role": "assistant", "content": msg.get("content") or (None if msg.get("tool_calls") else "")}
+    if msg.get("tool_calls"):
+        m["tool_calls"] = msg["tool_calls"]
+    return m
+
+
+def script(eng, text):
+    eng.model.script = FakeTok().encode(text) + [EOS] if text is not None else None
+
+
+def fresh_ids(ckpt, req):
+    """The ids of req on a new engine without snapshots: the whole prompt prefilled."""
+    e = make_engine(ckpt, prefix_min=10 ** 6)
+    e.fake.leaf_every = 2
+    return chat(e, req)[0]
+
+
+# ---- P2: requests without a conversation id go on with the session their prompt starts with
+def check_p2(ckpt):
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+
+    def no_id(req):
+        return eng.chat(req, f"conv-{os.urandom(4).hex()}", None, given=False)
+    script(eng, "Sunny, 20 C.")
+    m1 = [SYS, {"role": "user", "content": "weather in Irvine?"}]
+    o1, s1 = no_id({"messages": m1, "max_tokens": 64})
+    script(eng, None)
+    m2 = m1 + [answer(eng, o1), {"role": "user", "content": "and tomorrow, in three words?"}]
+    o2, s2 = no_id({"messages": m2, "max_tokens": 40})
+    fed = len(eng.fake.prefills[-1])
+    want = fresh_ids(ckpt, {"messages": m2, "max_tokens": 40})
+    say("p2.resume", s2["how"] == "resumed by tokens" and s2["conversation_id"] == s1["conversation_id"] and o2 == want,
+        f"how {s2['how']!r}, same session {s2['conversation_id'] == s1['conversation_id']}, fed {fed} of "
+        f"{len(FakeTok().encode(eng.enc(m2, 'chat')))} prompt tokens, ids equal to the whole prefill {o2 == want} ({len(o2)} ids; "
+        f"rounds so far: leaf kept {eng.fake.kept[0]}, one kept {eng.fake.kept[1]}, more {eng.fake.kept[2]})")
+    # tool call round trip: the call parsed, the tool result sent back
+    script(eng, "Let me check.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nIrvine\n</parameter>\n"
+                "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>")
+    t1 = [SYS, {"role": "user", "content": "weather for 3 days?"}]
+    o, st = no_id({"messages": t1, "tools": TOOLS, "max_tokens": 200})
+    a = answer(eng, o)
+    script(eng, None)
+    t2 = t1 + [a, {"role": "tool", "tool_call_id": a["tool_calls"][0]["id"], "content": "{\"temp\": [20, 21, 19]}"}]
+    o2, s2 = no_id({"messages": t2, "tools": TOOLS, "max_tokens": 40})
+    want = fresh_ids(ckpt, {"messages": t2, "tools": TOOLS, "max_tokens": 40})
+    say("p2.tool_round_trip", s2["how"] == "resumed by tokens" and o2 == want,
+        f"call {a['tool_calls'][0]['function']}, how {s2['how']!r}, ids equal {o2 == want}")
+    # a cut answer (max_tokens): its session ends with the end token, as the template closes the answer
+    script(eng, "abcdefghijklmnop")
+    c1 = [SYS, {"role": "user", "content": "the alphabet"}]
+    o, _ = no_id({"messages": c1, "max_tokens": 5})
+    script(eng, None)
+    c2 = c1 + [answer(eng, o), {"role": "user", "content": "go on"}]
+    o2, s2 = no_id({"messages": c2, "max_tokens": 30})
+    want = fresh_ids(ckpt, {"messages": c2, "max_tokens": 30})
+    say("p2.cut_answer", s2["how"] == "resumed by tokens" and o2 == want, f"answer {answer(eng, o)['content']!r}, how {s2['how']!r}, ids equal {o2 == want}")
+    # two conversations interleaved: each goes on from its own saved state
+    script(eng, "A one.")
+    a1 = [SYS, {"role": "user", "content": "conversation A"}]
+    oa, sa = no_id({"messages": a1, "max_tokens": 20})
+    script(eng, "B one.")
+    b1 = [SYS, {"role": "user", "content": "conversation B"}]
+    ob, sb = no_id({"messages": b1, "max_tokens": 20})
+    script(eng, None)
+    a2 = a1 + [answer(eng, oa), {"role": "user", "content": "A again"}]
+    b2 = b1 + [answer(eng, ob), {"role": "user", "content": "B again"}]
+    ra, rb = no_id({"messages": a2, "max_tokens": 25}), no_id({"messages": b2, "max_tokens": 25})
+    wa, wb = fresh_ids(ckpt, {"messages": a2, "max_tokens": 25}), fresh_ids(ckpt, {"messages": b2, "max_tokens": 25})
+    say("p2.interleaved", ra[1]["how"] == rb[1]["how"] == "resumed by tokens" and ra[1]["conversation_id"] == sa["conversation_id"]
+        and rb[1]["conversation_id"] == sb["conversation_id"] and ra[0] == wa and rb[0] == wb,
+        f"A {ra[1]['how']!r} equal {ra[0] == wa}, B {rb[1]['how']!r} equal {rb[0] == wb}, loads {eng.counters['loads']}")
+    # a history that does not match (the answer sent back changed): from the checkpoint; without checkpoints, from the prefix
+    alt = a1 + [{"role": "assistant", "content": "A one, changed."}, {"role": "user", "content": "A again"}]
+    alt2 = a2 + [{"role": "assistant", "content": "A two, changed."}, {"role": "user", "content": "A third time"}]
+    r = no_id({"messages": alt2, "max_tokens": 25})
+    want2 = fresh_ids(ckpt, {"messages": alt2, "max_tokens": 25})
+    say("p2.mismatch_at_checkpoint", r[1]["how"] == "resumed at checkpoint" and r[0] == want2, f"how {r[1]['how']!r}, ids equal {r[0] == want2}")
+    want = fresh_ids(ckpt, {"messages": alt, "max_tokens": 25})
+    e = make_engine(ckpt)
+    e.prompt_ckpt = False
+    script(e, "A one.")
+    e.chat({"messages": a1, "max_tokens": 20}, "z1", None, given=False)
+    script(e, None)
+    r = e.chat({"messages": alt, "max_tokens": 25}, "z2", None, given=False)
+    say("p2.mismatch_starts_over", r[1]["how"] == "fresh, prefix hit" and r[0] == want, f"no checkpoints: how {r[1]['how']!r}, ids equal {r[0] == want}")
+    # a named conversation keeps its own rule (conversation_id: the session of that id only)
+    o, s = eng.chat({"messages": a2, "max_tokens": 5}, "named-1", None, given=True)
+    say("p2.named_not_by_tokens", s["how"].startswith("fresh") and s["conversation_id"] == "named-1", f"how {s['how']!r}")
+    # counter-examples: feeding one token too few; matching a session without comparing its tokens
+    import serve
+    keep = serve.Engine.resume_feed
+    serve.Engine.resume_feed = lambda self, sess, ids: ids[len(sess.hist) + 1:]
+    try:
+        e = make_engine(ckpt)
+        script(e, "Sunny, 20 C.")
+        o1, _ = e.chat({"messages": m1, "max_tokens": 64}, "x1", None, given=False)
+        script(e, None)
+        m2b = m1 + [answer(e, o1), {"role": "user", "content": "and tomorrow, in three words?"}]
+        o2b, s2b = e.chat({"messages": m2b, "max_tokens": 40}, "x2", None, given=False)
+        caught("p2.feed_off_by_one", o2b != fresh_ids(ckpt, {"messages": m2b, "max_tokens": 40}), f"how {s2b['how']!r}")
+    finally:
+        serve.Engine.resume_feed = keep
+    keep = serve.Sessions.by_tokens
+    serve.Sessions.by_tokens = lambda self, ids: (max((s for s in self.items.values() if s.pending and len(s.hist) <= len(ids)),
+                                                     key=lambda s: len(s.hist), default=None), False)
+    try:
+        e = make_engine(ckpt)
+        script(e, "A one.")
+        o, _ = e.chat({"messages": a1, "max_tokens": 20}, "y1", None, given=False)
+        script(e, None)
+        r = e.chat({"messages": alt, "max_tokens": 25}, "y2", None, given=False)
+        caught("p2.match_without_compare", r[0] != fresh_ids(ckpt, {"messages": alt, "max_tokens": 25}), f"how {r[1]['how']!r}")
+    finally:
+        serve.Sessions.by_tokens = keep
+
+
+# ---- P2 checkpoints: the answer comes back other than the model's tokens
+def check_ckpt(ckpt):
+    import serve
+    cases = [  # name, thinking mode, script of the first answer, max_tokens, how the client sends the answer back
+        ("reasoning_dropped", "thinking", "hmm, let me think\n</think>\n\nAnswer one.", 64, "content only"),
+        ("tool_call_rewritten", "chat", "Let me check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nIrvine\n</parameter>\n"
+                                        "</function>\n</tool_call>", 200, "parsed call"),
+        ("cut_answer_stripped", "chat", "abc def ghi", 4, "content stripped"),
+    ]
+
+    def first_turn(e, think, text, cap):
+        script(e, text)
+        m1 = [SYS, {"role": "user", "content": "question one"}]
+        o, st = e.chat({"messages": m1, "max_tokens": cap, "thinking_mode": think, "tools": TOOLS}, "c1", None, given=False)
+        msg = e.parse(o, think)
+        a = {"role": "assistant", "content": msg.get("content") or None}
+        if msg.get("tool_calls"):
+            a["tool_calls"] = msg["tool_calls"]
+        nxt = [{"role": "tool", "tool_call_id": a["tool_calls"][0]["id"], "content": "20 C"}] if msg.get("tool_calls") else []
+        script(e, None)
+        return m1 + [a] + nxt + [{"role": "user", "content": "question two"}], st
+
+    for name, think, text, cap, how_back in cases:
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        m2, st1 = first_turn(e, think, text, cap)
+        req = {"messages": m2, "max_tokens": 30, "thinking_mode": think, "tools": TOOLS}
+        o2, st2 = e.chat(req, "c2", None, given=False)
+        want = fresh_ids(ckpt, req)
+        n_prompt = len(FakeTok().encode(e.enc(e.with_tools(m2, TOOLS)[0], think)))
+        say(f"ckpt.{name}", st2["how"] == "resumed at checkpoint" and o2 == want,
+            f"{how_back}: how {st2['how']!r}, fed {st2['prefill_tokens']} of {n_prompt}, cached {st2['cached_tokens']}, "
+            f"ids equal to the whole prefill {o2 == want}; checkpoint {st1['checkpoint_s']} s")
+    # the checkpoints count in the session budget: a budget for about one conversation keeps the newest only
+    e = make_engine(ckpt, budget_gib=1500 / 2**30)
+    for i in range(3):
+        script(e, f"answer {i}")
+        e.chat({"messages": [SYS, {"role": "user", "content": f"conversation {i}"}], "max_tokens": 20}, f"b{i}", None, given=False)
+    say("ckpt.budget", e.stored_bytes() <= e.budget and e.counters["dropped"] >= 1,
+        f"{len(e.sessions)} sessions, {e.stored_bytes()} of {e.budget} bytes, dropped {e.counters['dropped']}")
+    # counter-examples: no checkpoint; a checkpoint resumed without loading its state
+    e = make_engine(ckpt)
+    e.prompt_ckpt = False
+    m2, _ = first_turn(e, *cases[0][1:4])
+    o2, st2 = e.chat({"messages": m2, "max_tokens": 30, "thinking_mode": "thinking", "tools": TOOLS}, "c2", None, given=False)
+    caught("ckpt.none", st2["how"] != "resumed at checkpoint", f"how {st2['how']!r}")
+    keep = serve.Engine.switch_to
+
+    def no_load(self, sess, at_checkpoint=False):
+        if not at_checkpoint:
+            return keep(self, sess)
+        self.cur, sess.state, sess.hist, sess.pending = sess, None, array_i(sess.ckpt_ids), []
+    serve.Engine.switch_to = no_load
+    try:
+        e = make_engine(ckpt)
+        m2, _ = first_turn(e, *cases[0][1:4])
+        req = {"messages": m2, "max_tokens": 30, "thinking_mode": "thinking", "tools": TOOLS}
+        o2, st2 = e.chat(req, "c2", None, given=False)
+        caught("ckpt.state_not_loaded", o2 != fresh_ids(ckpt, req), f"how {st2['how']!r}")
+    finally:
+        serve.Engine.switch_to = keep
+
+
+def array_i(x):
+    from array import array
+    return array("i", x)
+
+
+# ---- sampling
+def trunc_probs(z, T, k=None, p=1.0):
+    """{token: probability} of softmax(z / T) after top_k then top_p (written apart from serve's Sampler)."""
+    x = z.astype(np.float64) / T
+    order = np.argsort(-x, kind="stable")
+    if k:
+        order = order[:k]
+    pr = np.exp(x[order] - x[order[0]])
+    pr /= pr.sum()
+    n = len(order) if p >= 1 else min(int(np.searchsorted(np.cumsum(pr), p, "left")) + 1, len(order))
+    pr = pr[:n] / pr[:n].sum()
+    return {int(t): float(q) for t, q in zip(order[:n], pr)}
+
+
+def chi2_fit(counts, probs, n):
+    """(statistic, degrees of freedom, critical value at p = 0.001): cells expected >= 5, the rest pooled."""
+    cells, rest_e, rest_o = [], 0.0, 0
+    for key, q in probs.items():
+        if q * n >= 5:
+            cells.append((counts.get(key, 0), q * n))
+        else:
+            rest_e, rest_o = rest_e + q * n, rest_o + counts.get(key, 0)
+    rest_o += sum(c for key, c in counts.items() if key not in probs)  # outcomes the target gives no mass: all in the pool
+    if rest_e > 0 or rest_o:
+        cells.append((rest_o, max(rest_e, 1e-9)))
+    stat = sum((o - e) ** 2 / e for o, e in cells)
+    df = len(cells) - 1
+    crit = df * (1 - 2 / (9 * df) + 3.09 * (2 / (9 * df)) ** 0.5) ** 3  # Wilson-Hilferty
+    return stat, df, crit
+
+
+def check_sampling(ckpt):
+    import serve
+    m = [{"role": "user", "content": "sample something"}]
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    g0, _ = chat(e, {"messages": m, "max_tokens": 40})
+    g1, _ = chat(e, {"messages": m, "max_tokens": 40, "temperature": 0})
+    say("sample.greedy_path", g0 == g1 and e.fake.full == 0, f"no temperature and temperature 0 equal {g0 == g1}; forwards with full logits {e.fake.full}")
+    lo, st = chat(e, {"messages": m, "max_tokens": 40, "temperature": 1e-4, "seed": 3})
+    say("sample.t_to_0", lo == g0 and e.fake.full > 0, f"temperature 1e-4 equal to greedy {lo == g0} ({len(lo)} ids, full-logit forwards {e.fake.full})")
+    req = {"messages": m, "max_tokens": 60, "temperature": 1.0, "top_p": 0.9, "seed": 7}
+    a1, sa = chat(e, req)
+    a2, _ = chat(e, req)
+    b, _ = chat(e, {**req, "seed": 8})
+    say("sample.seed", a1 == a2 and a1 != b and sa["seed"] == 7, f"seed 7 twice equal {a1 == a2}, seed 8 differs {a1 != b}")
+    n0 = make_engine(ckpt)
+    n0.fake.max_drafts, n0.fake.leaf_every = 0, 0
+    c, _ = chat(n0, req)
+    say("sample.drafts_do_not_change_it", a1 == c, f"drafts and leaves (kept {e.fake.kept}) vs one token a forward: equal {a1 == c}")
+    _, s_none = chat(e, {**req, "seed": None})
+    say("sample.seed_reported", isinstance(s_none.get("seed"), int), f"no seed given: seed {s_none.get('seed')}")
+    bad = [run(lambda: Sampler_of({"temperature": -1})), run(lambda: Sampler_of({"temperature": 1, "top_p": 0})),
+           run(lambda: Sampler_of({"temperature": 1, "top_k": -2})), run(lambda: Sampler_of({"temperature": "hot"}))]
+    say("sample.bad_values", all(isinstance(x, str) and x.startswith("ValueError") for x in bad), "; ".join(str(x)[:60] for x in bad))
+
+    def fit(T, k, p, L, n):
+        """Chi-square of the first L sampled tokens against the model's distribution, token by token (the target's joint)."""
+        ee = make_engine(ckpt)
+        ee.fake.leaf_every = 2
+        P = FakeTok().encode(ee.enc(m, "chat"))
+        joint = {(): 1.0}
+        for _ in range(L):
+            joint = {seq + (y,): q * qy for seq, q in joint.items() for y, qy in trunc_probs(ee.model.logits(P + list(seq)), T, k, p).items()}
+        counts = {}
+        for i in range(n):
+            o, _ = chat(ee, {"messages": m, "max_tokens": L, "temperature": T, "top_k": k, "top_p": p, "seed": 1000 + i})
+            counts[tuple(o[:L])] = counts.get(tuple(o[:L]), 0) + 1
+        stat, df, crit = chi2_fit(counts, joint, n)
+        return stat < crit, (f"{n} samples of the first {L} tokens, chi2 {stat:.1f} on {df} df (critical {crit:.1f} at p 0.001); "
+                             f"rounds keeping the leaf / one / more: {ee.fake.kept}")
+    ok, d = fit(0.8, 4, 0.9, 3, 3000)
+    say("sample.fit_top_k_top_p", ok, d)
+    ok, d = fit(1.3, None, 1.0, 2, 3000)
+    say("sample.fit_plain", ok, d)
+    # counter-examples: noise keyed by the row of the forward instead of the position; the temperature applied wrong
+    keep = serve.Choice.round
+    def by_row(self, buf, toks, n_d, leaf, depth, p, nx):
+        self.buf, self.g = buf, ([self.pick(buf[q], q + 1, nx[q]) for q in range(n_d + 1)]
+                                 + ([self.pick(buf[n_d + 1], depth + 1, nx[n_d + 1])] if leaf else []))
+        return self.g
+    serve.Choice.round = by_row
+    try:
+        x = chat(make_engine(ckpt), req)[0]
+        caught("sample.noise_by_row", x != c, "drafts change the output")
+    finally:
+        serve.Choice.round = keep
+    keep = serve.Sampler.pick
+    serve.Sampler.pick = lambda self, z, t: keep(serve.Sampler(self.T * 1.5, self.k or None, self.p, self.seed, self.choice), z, t)
+    try:
+        ok, d = fit(0.8, 4, 0.9, 3, 3000)
+        caught("sample.wrong_temperature", not ok, d)
+    finally:
+        serve.Sampler.pick = keep
+
+
+def check_sample_gpu(ckpt):
+    """Engine.step_gpu (stbl_sample_gpu's candidates, Sampler.pick_from) against the host path (the full logits, Sampler.pick)."""
+    import serve
+    m = [{"role": "user", "content": "sample something"}]
+    cfgs = [{"temperature": 0.7, "top_k": 20, "top_p": 0.95, "seed": 7}, {"temperature": 1.0, "seed": 3}, {"temperature": 0.3, "top_k": 5, "seed": 11},
+            {"temperature": 1.3, "top_k": 1, "seed": 5}, {"temperature": 1.5, "top_k": 40, "top_p": 0.6, "seed": 2}]
+    prompts = ["sample something", "a second prompt, longer, to vary the rounds"]
+
+    def both(req, setup=None):
+        out = []
+        for sg in (True, False):
+            e = make_engine(ckpt, sgpu=sg)
+            e.fake.leaf_every = 2
+            if setup:
+                setup(e)
+            o, st = chat(e, req)
+            out.append((o, st, e.fake.full, e.fake.sg_calls))
+        return out
+    res = [both({"messages": [{"role": "user", "content": pr}], "max_tokens": 80, **c}) for c in cfgs for pr in prompts]
+    same = all(g[0] == h[0] for g, h in res)
+    say("sample_gpu.same_as_host", same and all(g[2] == 1 and g[3] > 0 and h[3] == 0 and h[2] > 1 for g, h in res),
+        f"{len(res)} runs (5 settings x 2 prompts, drafts and leaves): ids equal {same}; GPU path: full-logit forwards "
+        f"{[g[2] for g, _ in res]} (the prefill's), stbl_sample_gpu calls {sum(g[3] for g, _ in res)}; host path full-logit forwards "
+        f"{sum(h[2] for _, h in res)}; usage.sample_gpu {res[0][0][1].get('sample_gpu')}")
+    e = make_engine(ckpt, sgpu=True)
+    e.fake.leaf_every = 2
+    req = {"messages": m, "max_tokens": 60, "temperature": 1.0, "top_p": 1.0, "top_k": 30, "seed": 7}
+    a1, _ = chat(e, req)
+    a2, _ = chat(e, req)
+    b, _ = chat(e, {**req, "seed": 8})
+    n0 = make_engine(ckpt, sgpu=True)
+    n0.fake.max_drafts, n0.fake.leaf_every = 0, 0
+    c, _ = chat(n0, req)
+    say("sample_gpu.seed_and_drafts", a1 == a2 and a1 != b and a1 == c, f"seed 7 twice equal {a1 == a2}, seed 8 differs {a1 != b}, "
+        f"drafts and leaves vs one token a forward equal {a1 == c}")
+    g0, _ = chat(e, {"messages": m, "max_tokens": 40})
+    lo, _ = chat(e, {"messages": m, "max_tokens": 40, "temperature": 1e-4, "seed": 3})
+    say("sample_gpu.t_to_0", lo == g0, f"temperature 1e-4 on the GPU path equal to greedy {lo == g0} ({len(lo)} ids)")
+    calls = []
+    for extra in ({"logprobs": True}, {"response_format": {"type": "json_object"}}, {"draft_accept_ratio": 0.5}, {"top_p": 0.9},
+                  {"top_k": 200}):
+        ee = make_engine(ckpt, sgpu=True)
+        chat(ee, {"messages": m, "max_tokens": 30, "temperature": 0.8, "seed": 1, **extra})
+        calls.append(ee.fake.sg_calls)
+    say("sample_gpu.host_cases", calls == [0, 0, 0, 0, 0], f"logprobs, json_object, draft_accept_ratio, top_p alone, top_k 200: stbl_sample_gpu calls {calls}")
+
+    def fit(T, k, p, L, n):
+        ee = make_engine(ckpt, sgpu=True)
+        ee.fake.leaf_every = 2
+        P = FakeTok().encode(ee.enc(m, "chat"))
+        joint = {(): 1.0}
+        for _ in range(L):
+            joint = {seq + (y,): q * qy for seq, q in joint.items() for y, qy in trunc_probs(ee.model.logits(P + list(seq)), T, k, p).items()}
+        counts = {}
+        for i in range(n):
+            o, _ = chat(ee, {"messages": m, "max_tokens": L, "temperature": T, "top_k": k, "top_p": p, "seed": 1000 + i})
+            counts[tuple(o[:L])] = counts.get(tuple(o[:L]), 0) + 1
+        stat, df, crit = chi2_fit(counts, joint, n)
+        return stat < crit and ee.fake.sg_calls > 0, (f"{n} samples of the first {L} tokens, chi2 {stat:.1f} on {df} df (critical {crit:.1f} at "
+                                                      f"p 0.001); stbl_sample_gpu calls {ee.fake.sg_calls}")
+    ok, d = fit(0.8, 4, 0.9, 3, 3000)
+    say("sample_gpu.fit_top_k_top_p", ok, d)
+    ok, d = fit(1.3, None, 1.0, 2, 3000)
+    say("sample_gpu.fit_plain", ok, d)
+    # counter-examples: the noise of the next position; the winner left out of the candidates; pick_from without top_p
+    r = [both({"messages": m, "max_tokens": 80, **cfgs[1]}, lambda e: setattr(e.fake, "sg_shift", 1))]
+    caught("sample_gpu.wrong_position", r[0][0][0] != r[0][1][0], "the noise drawn at the next position")
+    r = both({"messages": m, "max_tokens": 80, **cfgs[1]}, lambda e: setattr(e.fake, "sg_drop", True))
+    caught("sample_gpu.winner_left_out", r[0][0] != r[1][0], "the winner not among the candidates")
+    keep = serve.Sampler.pick_from
+    serve.Sampler.pick_from = lambda self, t, y, u: keep(serve.Sampler(self.T, self.k or None, 1.0, self.seed, self.choice), t, y, u)
+    try:
+        r = both({"messages": m, "max_tokens": 80, **cfgs[4]})
+        caught("sample_gpu.no_top_p", r[0][0] != r[1][0], "pick_from ignoring top_p")
+    finally:
+        serve.Sampler.pick_from = keep
+
+
+def check_noleaf(ckpt):
+    """A library without the leaf (no stbl_draft_leaf / stbl_rollback_path): serve verifies [token, drafts] and keeps a round with
+    stbl_rollback; greedy and sampled outputs (host and GPU paths) are those of a library with the leaf and of one token a forward."""
+    m = [{"role": "user", "content": "sample something"}]
+    reqs = [{"messages": m, "max_tokens": 80}, {"messages": m, "max_tokens": 80, "temperature": 0.7, "top_k": 20, "top_p": 0.95, "seed": 7},
+            {"messages": m, "max_tokens": 80, "temperature": 1.0, "seed": 3}, {"messages": m, "max_tokens": 80, "temperature": 0.8, "top_p": 0.9, "seed": 5}]
+
+    def out(req, leaf, sgpu, drafts=True, setup=None):
+        e = make_engine(ckpt, sgpu=sgpu, leaf=leaf)
+        e.fake.leaf_every = 2 if leaf else 0
+        if not drafts:
+            e.fake.max_drafts = 0
+        if setup:
+            setup(e)
+        o, _ = chat(e, req)
+        return o, e.fake
+    res = []
+    for req in reqs:
+        for sg in (False, True):
+            a, fa = out(req, True, sg)
+            b, fb = out(req, False, sg)
+            c, _ = out(req, False, sg, drafts=False)
+            res.append((a == b == c, fa.kept[0], fb.kept[0], fb.rounds, sum(fb.kept)))
+    say("noleaf.same_tokens", all(r[0] for r in res) and all(r[2] == 0 and r[3] > 0 and r[4] > 0 for r in res) and any(r[1] for r in res),
+        f"{len(res)} runs (greedy, 3 samplings; host and GPU paths): with leaf = without = one token a forward {[r[0] for r in res]}; "
+        f"leaves kept with / without {[r[1] for r in res]} / {[r[2] for r in res]}; rounds without {[r[3] for r in res]}")
+    # counter-example: a fallback that keeps only the first position of each round
+    bad = lambda e: setattr(e.lib, "stbl_rollback_path", lambda mm, keep, leaf, k, miss: e.lib.stbl_rollback(mm, 1))  # noqa: E731
+    x = run(lambda: out(reqs[0], False, False, setup=bad)[0])
+    caught("noleaf.rollback_first_only", x != out(reqs[0], True, False)[0], "a round kept at one position whatever was accepted")
+
+
+def Sampler_of(req):
+    import serve
+    return serve.Sampler.of(req)
+
+
+class Http:
+    """serve's real HTTP handler on eng, on a free local port."""
+
+    def __init__(self, eng):
+        import threading
+        import serve
+        serve.Handler.eng = eng
+        self.httpd = serve.ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def post(self, path, body, raw=False, headers=None):
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(self.url + path, json.dumps(body).encode(), {"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                t = r.read().decode()
+                return r.status, (t if raw else json.loads(t))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def stream(self, body):
+        """(code, the data objects of the event stream, the raw text)."""
+        c, raw = self.post("/v1/chat/completions", {**body, "stream": True}, raw=True)
+        if c != 200:
+            return c, raw, ""
+        data = [ln[6:] for ln in raw.split("\n") if ln.startswith("data: ")]
+        return c, [json.loads(x) for x in data if x != "[DONE]"] + (["[DONE]"] if data and data[-1] == "[DONE]" else []), raw
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+def raw_post(url, body, close_after=None):
+    """POSTs body on a plain socket: (seconds until the reply was read, the raw reply) or, with close_after, closes the
+    connection that many seconds after sending (a client that gives up) and returns (None, b"")."""
+    host, port = url.split("//")[1].split(":")
+    data = json.dumps(body).encode()
+    s = socket.create_connection((host, int(port)), timeout=60)
+    t0 = time.time()
+    s.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n"
+              f"Connection: close\r\n\r\n".encode() + data)
+    if close_after is not None:
+        time.sleep(close_after)
+        s.close()
+        return None, b""
+    raw = b""
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        raw += b
+    s.close()
+    return time.time() - t0, raw
+
+
+# ---- streams: heartbeat while waiting / prefilling; generation stops when the client leaves
+def check_stream_io(ckpt):
+    import serve
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    keep_hb = serve.Handler.heartbeat_s
+    serve.Handler.heartbeat_s = 0.3
+    try:
+        m = [{"role": "user", "content": "slow prefill"}]
+        eng.fake.prefill_delay = 2.0
+        _, raw = raw_post(h.url, {"messages": m, "max_tokens": 5, "stream": True})
+        eng.fake.prefill_delay = 0.0
+        text = raw.decode(errors="replace")
+        body = text.split("\r\n\r\n", 1)[-1]
+        beats = body.count(": keep-alive")
+        first_data = body.find("data: ")
+        say("io.heartbeat_prefill", text.split(" ", 2)[1] == "200" and beats >= 3
+            and 0 <= body.find(": keep-alive") < first_data and "[DONE]" in body,
+            f"{beats} comment lines before the first chunk during a 2 s prefill (every 0.3 s)")
+        # a stream queued behind another request gets them too
+        eng.fake.step_delay = 0.02
+        script(eng, "x" * 400)
+        t = threading.Thread(target=lambda: h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "long"}], "max_tokens": 300}))
+        t.start()
+        time.sleep(0.2)
+        _, raw = raw_post(h.url, {"messages": m, "max_tokens": 3, "stream": True})
+        t.join()
+        body = raw.decode(errors="replace").split("\r\n\r\n", 1)[-1]
+        say("io.heartbeat_queued", body.count(": keep-alive") >= 2 and body.find(": keep-alive") < body.find("data: "),
+            f"{body.count(': keep-alive')} comment lines while waiting for the engine")
+        # an error found before the stream starts is still an HTTP error
+        c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "y" * 5000}], "stream": True, "max_tokens": 10})
+        say("io.early_error_http", c == 400, f"code {c} {(r.get('error') or {}).get('message', '')[:70]!r}")
+
+        # a client that leaves: the generation stops at the next verify forward and frees the engine
+        def leave_then_next(stream):
+            rounds0 = eng.fake.rounds
+            raw_post(h.url, {"messages": [{"role": "user", "content": "leave"}], "max_tokens": 300, "stream": stream}, close_after=0.3)
+            t0 = time.time()
+            c, _ = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "next"}], "max_tokens": 2})
+            return time.time() - t0, eng.fake.rounds - rounds0, c
+        for stream in (False, True):
+            wait, rounds, c = leave_then_next(stream)
+            say(f"io.abort_{'stream' if stream else 'plain'}", c == 200 and wait < 1.0,
+                f"the next request answered after {wait:.2f} s; rounds run in all {rounds} (the whole generation is about 150)")
+        keep = serve.Handler.alive
+        serve.Handler.alive = lambda self: True
+        try:
+            wait, rounds, _ = leave_then_next(False)
+            caught("io.no_abort", wait >= 1.0, f"without the check the next request waited {wait:.2f} s ({rounds} rounds)")
+        finally:
+            serve.Handler.alive = keep
+        eng.fake.step_delay = 0.0
+        serve.Handler.heartbeat_s = 1000.0
+        eng.fake.prefill_delay = 1.0
+        _, raw = raw_post(h.url, {"messages": m, "max_tokens": 3, "stream": True})
+        eng.fake.prefill_delay = 0.0
+        caught("io.no_heartbeat", ": keep-alive" not in raw.decode(errors="replace"), "no comment line without the heartbeat")
+    finally:
+        serve.Handler.heartbeat_s = keep_hb
+        script(eng, None)
+        h.close()
+
+
+# ---- tool calls: arguments typed by the tool's schema (as vLLM's qwen3_coder parser); streamed piece by piece
+TYPED = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+    "city": {"type": "string"}, "days": {"type": "integer"}, "ratio": {"type": "number"}, "flag": {"type": "boolean"},
+    "tags": {"type": "array", "items": {"type": "string"}}, "meta": {"type": "object"}, "note": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "g", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]
+
+
+def call_text(name, params):
+    return ("<tool_call>\n<function=" + name + ">\n" + "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in params)
+            + "</function>\n</tool_call>")
+
+
+def check_tools(ckpt):
+    import serve
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    try:
+        p = [("city", "123"), ("days", "3"), ("ratio", "2.0"), ("flag", "True"), ("tags", '["a", "b"]'), ("meta", '{"k": 1}'),
+             ("note", "null"), ("extra", "5")]
+        want = {"city": "123", "days": 3, "ratio": 2, "flag": True, "tags": ["a", "b"], "meta": {"k": 1}, "note": None, "extra": "5"}
+        text = "Calling.\n\n" + call_text("f", p) + "\n" + call_text("g", [("q", "true")])
+        body = {"messages": [{"role": "user", "content": "call"}], "tools": TYPED, "max_tokens": 400}
+        script(eng, text)
+        c, r = h.post("/v1/chat/completions", body)
+        tc = r["choices"][0]["message"].get("tool_calls") or []
+        args = [json.loads(x["function"]["arguments"]) for x in tc]
+        say("tools.typed_by_schema", c == 200 and len(args) == 2 and args[0] == want and args[1] == {"q": "true"}
+            and r["choices"][0]["finish_reason"] == "tool_calls", f"{args}")
+        script(eng, text)
+        c, objs, _ = h.stream(body)
+        deltas = [d for o in objs if isinstance(o, dict) and o.get("choices") for d in o["choices"][0]["delta"].get("tool_calls", [])]
+        last_content = max((k for k, o in enumerate(objs) if isinstance(o, dict) and o.get("choices") and o["choices"][0]["delta"].get("content")), default=-1)
+        heads = [d for d in deltas if "id" in d]
+        joined = ["".join(d["function"].get("arguments", "") for d in deltas if d["index"] == i) for i in range(2)]
+        pieces = sum(1 for d in deltas if d["index"] == 0 and d["function"].get("arguments"))
+        say("tools.stream_pieces", len(heads) == 2 and all(hd["function"]["arguments"] == "" and hd["type"] == "function" for hd in heads)
+            and heads[0]["id"] != heads[1]["id"] and joined == [x["function"]["arguments"] for x in tc] and pieces >= len(p) and last_content >= 0,
+            f"{len(deltas)} tool call deltas (the first call's arguments in {pieces} pieces), headers "
+            f"{[(hd['index'], hd['function']['name']) for hd in heads]}, arguments joined equal the non-stream ones "
+            f"{joined == [x['function']['arguments'] for x in tc]}")
+        script(eng, text)
+        c, r = h.post("/v1/chat/completions", {**body, "tool_choice": "none"})
+        m = r["choices"][0]["message"]
+        say("tools.choice_none", c == 200 and not m.get("tool_calls") and "<tool_call>" in (m.get("content") or "")
+            and r["choices"][0]["finish_reason"] == "stop", f"content {str(m.get('content'))[:40]!r}, finish {r['choices'][0]['finish_reason']}")
+        c, r = h.post("/v1/chat/completions", {**body, "tool_choice": {"type": "function", "function": {"name": "nope"}}})
+        say("tools.choice_unknown_refused", c == 400, f"code {c} {(r.get('error') or {}).get('message', '')[:80]!r}")
+        # counter-examples: the old typing (JSON when it parses); the calls only at the end of the stream
+        g = eng.E.tools.parse.__globals__
+        keep = g["convert"]
+        g["convert"] = lambda v, name, props: g["_value"](v)
+        try:
+            script(eng, text)
+            _, r = h.post("/v1/chat/completions", body)
+            a0 = json.loads(r["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            caught("tools.json_when_it_parses", a0 != want, f"city {a0.get('city')!r}, note {a0.get('note')!r}")
+        finally:
+            g["convert"] = keep
+        keep = serve.Streamer.tool_deltas
+        serve.Streamer.tool_deltas = lambda self, out: []
+        try:
+            script(eng, text)
+            _, objs, _ = h.stream(body)
+            n = sum(1 for o in objs if isinstance(o, dict) and o.get("choices") for d in o["choices"][0]["delta"].get("tool_calls", [])
+                    if d["index"] == 0 and d["function"].get("arguments"))
+            caught("tools.calls_only_at_end", n < len(p), f"the first call's arguments in {n} piece(s)")
+        finally:
+            serve.Streamer.tool_deltas = keep
+    finally:
+        script(eng, None)
+        h.close()
+
+
+# ---- thinking from the request (vLLM's keys) or the server's defaults; sampling defaults
+def check_defaults(ckpt):
+    import serve
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    m = [{"role": "user", "content": "think?"}]
+    THINK, NOTHINK = "<|im_start|>assistant\n<think>\n", "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+    def tail(body):
+        script(eng, "hm\n</think>\n\nYes.")
+        c, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 30, **body})
+        p = FakeTok().decode(eng.fake.prefills[-1])
+        return c, r, ("think" if p.endswith(THINK) else "chat" if p.endswith(NOTHINK) else "?"), run(lambda: eng.enc(m, eng.think_of(body)))
+    try:
+        cases = [("none given", {}, "chat"), ("enable_thinking true", {"chat_template_kwargs": {"enable_thinking": True}}, "think"),
+                 ("reasoning_effort alone", {"reasoning_effort": "medium"}, "think"),
+                 ("enable_thinking false wins", {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "low"}, "chat"),
+                 ("thinking_mode", {"thinking_mode": "thinking:low"}, "think")]
+        res = [(name, tail(b), want) for name, b, want in cases]
+        say("defaults.request_thinking", all(r[0] == 200 and r[2] == want for _, r, want in res),
+            "; ".join(f"{name}: {r[2]}" for name, r, _ in res))
+        c, r, mode, prompt = tail({"chat_template_kwargs": {"enable_thinking": True}})
+        msg = r["choices"][0]["message"]
+        say("defaults.reasoning_both_names", msg.get("reasoning_content") == "hm" and msg.get("reasoning") == "hm" and msg["content"] == "Yes."
+            and "Reasoning effort is set to xhigh" in prompt, f"{ {k: msg.get(k) for k in ('reasoning_content', 'reasoning', 'content')} }")
+        c, r, _, _ = tail({"reasoning_effort": "high"})
+        say("defaults.unknown_effort_400", c == 400, f"code {c} {(r.get('error') or {}).get('message', '')[:80]!r}")
+        eng.default_kwargs = {"enable_thinking": True, "reasoning_effort": "medium"}
+        r1, r2 = tail({}), tail({"chat_template_kwargs": {"enable_thinking": False}})
+        say("defaults.server_thinking", r1[2] == "think" and r2[2] == "chat" and "Reasoning effort" not in r1[3],
+            f"server default thinking medium: none given {r1[2]}, request false {r2[2]}")
+        eng.default_kwargs = {}
+        eng.default_gen = {"temperature": 0.9, "top_p": 0.95}
+        script(eng, None)
+        _, a = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 20})
+        _, b = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 20, "temperature": 0})
+        g = chat(make_engine(ckpt), {"messages": m, "max_tokens": 20})[0]
+        say("defaults.server_sampling", "seed" in a["stbl"] and "seed" not in b["stbl"] and b["usage"]["completion_tokens"] == len(g),
+            f"server temperature 0.9: sampled with seed {a['stbl'].get('seed')}; request temperature 0: greedy")
+        eng.default_gen = {}
+        bad = run(lambda: serve.defaults_arg(serve.TEMPLATE_KEYS)('{"enable_thinking": true, "max_tokens": 9}'))
+        say("defaults.unknown_key_refused", isinstance(bad, str) and "unknown keys" in bad, bad[:90])
+        # counter-example: the request's chat_template_kwargs not read (the code before)
+        keep = serve.think_mode
+        serve.think_mode = lambda req, d: req.get("thinking_mode") or "chat"
+        try:
+            caught("defaults.kwargs_ignored", tail({"chat_template_kwargs": {"enable_thinking": True}})[2] != "think", "enable_thinking true gave chat")
+        finally:
+            serve.think_mode = keep
+    finally:
+        script(eng, None)
+        h.close()
+
+
+# ---- the context: max_tokens by default what it leaves; vLLM's 400 when a request does not fit; a looping generation stops
+def check_limits(ckpt):
+    import serve
+    eng = make_engine(ckpt, ctx=400)
+    eng.repeat = None
+    h = Http(eng)
+    try:
+        m = [{"role": "user", "content": "long answer please"}]
+        n = prompt_len(eng, m)
+        script(eng, "z" * 1000)
+        c, r = h.post("/v1/chat/completions", {"messages": m})
+        u = r.get("usage") or {}
+        say("limits.default_max_tokens", c == 200 and u.get("completion_tokens") == 392 - n and r["choices"][0]["finish_reason"] == "length",
+            f"no max_tokens: {u.get('completion_tokens')} tokens = max_model_len 392 - prompt {n}, finish {r['choices'][0]['finish_reason'] if c == 200 else r}")
+        with urllib_open(h.url + "/v1/models") as f:
+            mm = json.loads(f.read().decode())
+        say("limits.models_max_len", mm["data"][0]["max_model_len"] == 392, f"{mm['data'][0]['max_model_len']}")
+        c1, r1 = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "y" * 500}]})
+        c2, r2 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 1000})
+        c3, r3 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 0})
+        e1, e2 = (r1.get("error") or {}).get("message", ""), (r2.get("error") or {}).get("message", "")
+        say("limits.overflow_400", c1 == c2 == c3 == 400 and "maximum context length" in e1 and "input tokens" in e1
+            and e2.startswith("'max_tokens' or 'max_completion_tokens' is too large: 1000."),
+            f"long prompt {c1} {e1[:70]!r}; max_tokens 1000: {c2} {e2[:60]!r}; max_tokens 0: {c3}")
+        # a loop stops once its last SPAN tokens repeat; text that does not loop runs on
+        eng2 = make_engine(ckpt)
+        eng2.repeat = (8, 64)
+        script(eng2, "intro: " + "ab cd " * 200)
+        o, st = chat(eng2, {"messages": m, "max_tokens": 1000})
+        say("limits.repetition_stop", st["stopped"] == "repetition" and 64 <= len(o) < 120 and not st["eos"],
+            f"stopped {st['stopped']!r} after {len(o)} tokens (the loop runs 1200)")
+        script(eng2, "".join(chr(97 + (i * 7) % 26) for i in range(300)))  # period 26 > 8: not caught at (8, 64)
+        o, st = chat(eng2, {"messages": [{"role": "user", "content": "no loop"}], "max_tokens": 200})
+        say("limits.no_false_stop", st["stopped"] is None and len(o) == 200, f"{len(o)} tokens, stopped {st['stopped']!r}")
+        eng2.repeat = None
+        script(eng2, "intro: " + "ab cd " * 200)
+        o, st = chat(eng2, {"messages": [{"role": "user", "content": "off"}], "max_tokens": 400})
+        caught("limits.repetition_off", st["stopped"] is None and len(o) == 400, f"off: {len(o)} tokens")
+        # counter-example: the old default (4096 tokens): the same request no longer fits the context
+        keep = serve.Engine.__dict__["cap_of"]
+        serve.Engine.cap_of = staticmethod(lambda req, default=None: req.get("max_tokens") or 4096)
+        try:
+            script(eng, "z" * 1000)
+            c, r = h.post("/v1/chat/completions", {"messages": m})
+            caught("limits.old_default_4096", c != 200, f"code {c}")
+        finally:
+            serve.Engine.cap_of = keep
+    finally:
+        script(eng, None)
+        h.close()
+
+
+# ---- stop strings and stop tokens
+def check_stop(ckpt):
+    import serve
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    try:
+        m = [{"role": "user", "content": "say it"}]
+        text = "alpha beta END gamma delta"
+        script(eng, text)
+        c, r = h.post("/v1/chat/completions", {"messages": m, "stop": ["END", "zzz"], "max_tokens": 100, "stbl_ids": True})
+        if c != 200:
+            return say("stop.string", False, f"code {c} {r}")
+        ch = r["choices"][0]
+        ids = r["stbl"]["ids"]
+        say("stop.string", ch["message"]["content"] == "alpha beta" and ch["finish_reason"] == "stop" and ch["stop_reason"] == "END"
+            and FakeTok().decode(ids) == "alpha beta END", f"content {ch['message']['content']!r}, finish {ch['finish_reason']}, "
+            f"stop_reason {ch['stop_reason']!r}, the tokens kept {FakeTok().decode(ids)!r} (the engine stops with the D)")
+        script(eng, text)
+        c, objs, raw = h.stream({"messages": [{"role": "user", "content": "say it, streamed"}], "stop": "END", "max_tokens": 100})
+        content = "".join(o["choices"][0]["delta"].get("content", "") for o in objs if isinstance(o, dict) and o.get("choices"))
+        fin = [o["choices"][0] for o in objs if isinstance(o, dict) and o.get("choices") and o["choices"][0].get("finish_reason")]
+        say("stop.stream_never_shows", content == "alpha beta " and "EN" not in raw.replace('"END"', "") and fin[0]["finish_reason"] == "stop",
+            f"streamed {content!r}, finish {fin[0]['finish_reason']}, stop_reason {fin[0].get('stop_reason')!r}")
+        script(eng, "one! two")
+        c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "ids"}], "stop_token_ids": [BASE + ord("!")], "max_tokens": 50})
+        ch = r["choices"][0]
+        say("stop.token_id", ch["message"]["content"] == "one" and ch["stop_reason"] == BASE + ord("!"), f"content {ch['message']['content']!r}, "
+            f"stop_reason {ch['stop_reason']}")
+        script(eng, "Xyz")
+        c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "first"}], "stop": "X", "max_tokens": 50, "stbl_ids": True})
+        say("stop.first_token", r["choices"][0]["message"]["content"] == "" and len(r["stbl"]["ids"]) == 1, f"{r['choices'][0]['message']!r}")
+        script(eng, text)
+        c, r = h.post("/v1/completions", {"prompt": "abc", "stop": ["END"], "max_tokens": 100})
+        say("stop.completions", r["choices"][0]["text"] == "alpha beta " and r["choices"][0]["finish_reason"] == "stop", f"{r['choices'][0]['text']!r}")
+        c, r = h.post("/v1/chat/completions", {"messages": m, "stop": [1, 2]})
+        say("stop.bad_value", c == 400, f"code {c} {(r.get('error') or {}).get('message')!r}")
+        # the next turn of the stopped conversation (its answer comes back cut) goes on as a whole prefill would
+        script(eng, text)
+        m1 = [SYS, {"role": "user", "content": "until END"}]
+        o1, _ = eng.chat({"messages": m1, "stop": "END", "max_tokens": 100}, "s1", None, given=False)
+        script(eng, None)
+        m2 = m1 + [{"role": "assistant", "content": eng.parse(o1, "chat", stop="END")["content"]}, {"role": "user", "content": "more"}]
+        o2, s2 = eng.chat({"messages": m2, "max_tokens": 30}, "s2", None, given=False)
+        want = fresh_ids(ckpt, {"messages": m2, "max_tokens": 30})
+        say("stop.next_turn", s2["how"].startswith("resumed") and o2 == want, f"how {s2['how']!r}, ids equal {o2 == want}")
+        keep = serve.Stopper.__dict__["of"]
+        serve.Stopper.of = staticmethod(lambda req, tok: None)
+        try:
+            script(eng, text)
+            _, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "ignored"}], "stop": ["END"], "max_tokens": 100})
+            caught("stop.ignored", "END" in (r["choices"][0]["message"]["content"] or ""), f"{r['choices'][0]['message']['content']!r}")
+        finally:
+            serve.Stopper.of = keep
+    finally:
+        script(eng, None)
+        h.close()
+
+
+# ---- n choices, logprobs, model names, images
+def check_misc(ckpt):
+    import serve
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    try:
+        m = [{"role": "user", "content": "choices"}]
+        c, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 12, "n": 3})
+        cs = r["choices"]
+        say("misc.n_greedy", c == 200 and [x["index"] for x in cs] == [0, 1, 2] and len({x["message"]["content"] for x in cs}) == 1
+            and r["usage"]["completion_tokens"] == 3 * r["stbl"]["choices"][0]["gen_tokens"],
+            f"3 choices, the same text {len({x['message']['content'] for x in cs}) == 1}, usage {r['usage']}, "
+            f"later choices {[s['how'] for s in r['stbl']['choices'][1:]]}")
+        body = {"messages": [{"role": "user", "content": "sampled choices"}], "max_tokens": 12, "temperature": 1.0, "seed": 5}
+        _, r = h.post("/v1/chat/completions", {**body, "n": 3})
+        _, one = h.post("/v1/chat/completions", body)
+        texts = [x["message"]["content"] for x in r["choices"]]
+        say("misc.n_sampled", len(set(texts)) == 3 and texts[0] == one["choices"][0]["message"]["content"],
+            f"{texts}; choice 0 = the n 1 request with the same seed {texts[0] == one['choices'][0]['message']['content']}")
+        c, objs, _ = h.stream({"messages": m, "max_tokens": 6, "n": 2})
+        idx = sorted({o["choices"][0]["index"] for o in objs if isinstance(o, dict) and o.get("choices")})
+        fins = [o["choices"][0]["index"] for o in objs if isinstance(o, dict) and o.get("choices") and o["choices"][0]["finish_reason"]]
+        say("misc.n_stream", idx == [0, 1] and fins == [0, 1], f"indexes {idx}, finishes {fins}")
+        # logprobs: the model's own log probabilities of the tokens kept, the top ones sorted
+        _, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "lp"}], "max_tokens": 20, "logprobs": True,
+                                               "top_logprobs": 3, "stbl_ids": True})
+        ids, lc = r["stbl"]["ids"], r["choices"][0]["logprobs"]["content"]
+        P = FakeTok().encode(eng.enc([{"role": "user", "content": "lp"}], "chat"))
+        ok, worst = len(lc) == len(ids), 0.0
+        for j, (t, e) in enumerate(zip(ids, lc)):
+            z = eng.model.logits(P + ids[:j]).astype(np.float64)
+            ls = z - (z.max() + np.log(np.exp(z - z.max()).sum()))
+            worst = max(worst, abs(ls[t] - e["logprob"]))
+            ok &= e["token"] == FakeTok().decode([t]) and e["top_logprobs"][0]["token"] == e["token"] and len(e["top_logprobs"]) == 3 \
+                and e["top_logprobs"][0]["logprob"] >= e["top_logprobs"][1]["logprob"] >= e["top_logprobs"][2]["logprob"]
+        say("misc.logprobs", ok and worst < 1e-9, f"{len(lc)} entries for {len(ids)} tokens, largest error {worst:.2e} "
+            f"(leaf kept so far {eng.fake.kept[0]})")
+        _, objs, _ = h.stream({"messages": [{"role": "user", "content": "lp"}], "max_tokens": 20, "logprobs": True, "top_logprobs": 3})
+        sl = [e for o in objs if isinstance(o, dict) and o.get("choices") and o["choices"][0].get("logprobs")
+              for e in o["choices"][0]["logprobs"]["content"]]
+        say("misc.logprobs_stream", [e["logprob"] for e in sl] == [e["logprob"] for e in lc], f"{len(sl)} streamed entries equal the non-stream ones")
+        c, r = h.post("/v1/chat/completions", {"messages": m, "top_logprobs": 2})
+        c2, r2 = h.post("/v1/chat/completions", {"messages": m, "model": "nope"})
+        c3, r3 = h.post("/v1/chat/completions", {"messages": m, "model": serve.names()[0], "max_tokens": 3})
+        c4, r4 = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]})
+        say("misc.errors", c == 400 and c2 == 404 and r2["error"]["message"] == "The model `nope` does not exist." and c3 == 200
+            and r3["model"] == serve.names()[0] and c4 == 400,
+            f"top_logprobs alone {c}; unknown model {c2} {r2['error']['message']!r}; served name {c3}; image {c4}")
+        keep = serve.Choice.took
+        serve.Choice.took = lambda self, rows: [self.record(self.buf[0], self.g[r]) for r in rows] if self.k is not None else None
+        try:
+            _, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "lp"}], "max_tokens": 20, "logprobs": True})
+            bad = [e["logprob"] for e in r["choices"][0]["logprobs"]["content"]]
+            caught("misc.logprobs_wrong_row", bad != [e["logprob"] for e in lc], "logprobs from the first row of each forward differ")
+        finally:
+            serve.Choice.took = keep
+    finally:
+        h.close()
+
+
+# ---- response_format: json_schema (every keyword json_constraint.py takes, in schemas of everyday shapes)
+SCHEMAS = {
+    "flag": {"title": "a", "type": "object", "properties": {"flag": {"type": "boolean"}, "q": {"type": "string"}}, "required": ["flag", "q"]},
+    "list": {"title": "b", "type": "object", "required": ["items"], "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 3, "items": {
+        "type": "object", "properties": {"q": {"type": "string"}, "goal": {"type": "string"}, "lang": {"type": "string"}}, "required": ["q", "goal"]}}}},
+    "step": {"title": "c", "type": "object", "properties": {
+        "reason": {"type": "string", "description": "why"}, "current": {"type": "integer", "minimum": 1, "maximum": 2},
+        "qs": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "object", "properties": {
+            "status": {"type": "string", "enum": ["open", "answered"]}, "answer": {"type": ["string", "null"]}}, "required": ["status", "answer"]}},
+        "action": {"type": "string", "enum": ["tool", "finish"]}, "tool": {"type": "string"}, "args": {"type": "object"}},
+        "required": ["reason", "current", "qs", "action"]},
+    "rows": {"title": "d", "type": "array", "items": {"type": "object", "properties": {
+        "id": {"type": "string"}, "score": {"type": "integer", "minimum": 0, "maximum": 3}, "ok": {"type": "boolean"}}, "required": ["id", "score", "ok"]}},
+    "page": {"title": "e", "type": "object", "properties": {"text": {"type": "string"}, "tables": {"type": "array", "items": {"type": "object",
+        "properties": {"rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}}, "required": ["rows"]}}},
+        "required": ["text", "tables"]},
+}
+
+
+def conforms(s, v):
+    """v against schema s, for the keywords above (written apart from json_constraint.py)."""
+    if "enum" in s:
+        return v in s["enum"]
+    t = s.get("type")
+    if isinstance(t, list):
+        return any(conforms({**s, "type": x}, v) for x in t)
+    if t == "object":
+        if not isinstance(v, dict):
+            return False
+        props = s.get("properties")
+        if props is None:
+            return True
+        order = [k for k in props if k in v]
+        return (all(k in props for k in v) and list(v) == order and all(r in v for r in s.get("required", []))
+                and all(conforms(props[k], x) for k, x in v.items()))
+    if t == "array":
+        return (isinstance(v, list) and s.get("minItems", 0) <= len(v) <= s.get("maxItems", 10 ** 9)
+                and all(conforms(s.get("items", {}), x) for x in v))
+    if t == "integer":
+        return isinstance(v, int) and not isinstance(v, bool) and s.get("minimum", -10 ** 18) <= v <= s.get("maximum", 10 ** 18)
+    return {"string": isinstance(v, str), "boolean": isinstance(v, bool), "null": v is None, None: True}[t]
+
+
+def check_p4(ckpt):
+    import json_constraint as jc
+    import serve
+    # the automaton on whole values: what conforms passes (compact, spaced, indented), what does not is refused
+    good = {"flag": [{"flag": True, "q": "x \"y\" \\ 中文"}], "list": [{"items": [{"q": "a", "goal": "b"}, {"q": "c", "goal": "d", "lang": "en"}]}],
+            "step": [{"reason": "r", "current": 2, "qs": [{"status": "open", "answer": None}, {"status": "answered", "answer": "4"}], "action": "tool",
+                      "tool": "fetch", "args": {"url": "u", "n": [1, 2.5e3, {"k": None}]}}],
+            "rows": [[], [{"id": "i", "score": 3, "ok": False}]], "page": [{"text": "t\nu", "tables": [{"rows": [["a", "b"], []]}]}]}
+    bad = {"flag": [{"flag": "yes", "q": "x"}, {"q": "x", "flag": True}, {"flag": True}, {"flag": True, "q": "x", "z": 1}],
+           "list": [{"items": []}, {"items": [{"q": "a", "goal": "b"}] * 4}, {"items": [{"goal": "b"}]}],
+           "step": [{"reason": "r", "current": 3, "qs": [{"status": "open", "answer": None}] * 2, "action": "tool"},
+                    {"reason": "r", "current": 1, "qs": [{"status": "open", "answer": None}], "action": "tool"},
+                    {"reason": "r", "current": 1, "qs": [{"status": "closed", "answer": None}] * 2, "action": "tool"},
+                    {"reason": "r", "current": 1, "qs": [{"status": "open", "answer": 5}] * 2, "action": "tool"}],
+           "rows": [[{"id": "i", "score": 4, "ok": False}], {"id": "i"}], "page": [{"text": "t", "tables": [{"rows": [[1]]}]}]}
+    res, wrong = 0, []
+    for name, s in SCHEMAS.items():
+        g = jc.Grammar(jc.compile_schema(s))
+        for v in good[name]:
+            for text in (json.dumps(v, ensure_ascii=False), json.dumps(v, ensure_ascii=False, separators=(",", ":")), json.dumps(v, indent=2)):
+                st = g.advance(g.start, text.encode())
+                res += 1
+                if not (st and g.done(st)) or not conforms(s, v):
+                    wrong.append(f"{name} good {text[:40]!r}")
+        for v in bad[name]:
+            st = g.advance(g.start, json.dumps(v, ensure_ascii=False).encode())
+            res += 1
+            if (st and g.done(st)) or conforms(s, v):
+                wrong.append(f"{name} bad {json.dumps(v)[:40]!r}")
+        for junk in (b" ", b"{", b"x", b"[1] 2"):
+            st = g.advance(g.start, json.dumps(good[name][0]).encode() + junk) if junk != b" " else g.advance(g.start, json.dumps(good[name][0]).encode() + junk)
+            res += 1
+            if st and g.done(st):
+                wrong.append(f"{name} trailing {junk!r}")
+    say("p4.automaton", not wrong, f"{res} values, wrong: {wrong[:4]}")
+    refused = []
+    for s in ({"type": "string", "pattern": "a"}, {"type": "object", "properties": {}, "additionalProperties": True}, {"type": "string", "format": "uri"},
+              {"anyOf": [{"type": "string"}], "type": "string"}, {"$ref": "#/x"}, {"type": "number", "minimum": 0}, {"type": "integer", "minimum": 0},
+              {"type": "string", "maxLength": 3}, {"enum": [{"a": 1}]}):
+        r = run(lambda: jc.compile_schema(s))
+        refused.append(isinstance(r, str) and r.startswith("SchemaError"))
+    say("p4.refuses_unknown", all(refused), f"{sum(refused)} of {len(refused)} schemas with other keywords refused")
+
+    # decoding: a script that leaves the schema comes out conforming and complete; one that keeps to it comes out as it is
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    try:
+        def ask(name, text, **more):
+            script(eng, text)
+            body = {"messages": [{"role": "user", "content": f"json {name} {os.urandom(2).hex()}"}], "max_tokens": 3000, "stbl_ids": True,
+                    "response_format": {"type": "json_schema", "json_schema": {"name": name, "schema": SCHEMAS[name]}}, **more}
+            return h.post("/v1/chat/completions", body)
+        outs = []
+        for name, text in (("flag", '{"flag": "yes", "q": "x", "extra": 1}'), ("list", '{"items": [{"q": "a"}]}'),
+                           ("step", '{"reason": "r", "current": 7, "qs": [], "action": "go"}'), ("rows", '{"id": "i"}'),
+                           ("page", '{"text": "t", "tables": [{"rows": [[1, 2]]}]}')):
+            c, r = ask(name, text)
+            content = r["choices"][0]["message"]["content"] if c == 200 else ""
+            v = run(lambda: json.loads(content))
+            outs.append((name, not isinstance(v, str) and conforms(SCHEMAS[name], v) and r["choices"][0]["finish_reason"] == "stop", len(content)))
+        say("p4.leaves_schema_fixed", all(o[1] for o in outs), f"{outs}")
+        same = []
+        for name, v in good.items():
+            text = json.dumps(v[0], ensure_ascii=False) if name != "flag" else '{"flag": true, "q": "x"}'
+            c, r = ask(name, text)
+            same.append(r["choices"][0]["message"]["content"] == text)
+        say("p4.keeps_conforming_as_is", all(same), f"{same}")
+        # thinking: the reasoning is free, the content conforms
+        c, r = ask("flag", 'not json at all { \n</think>\n\n{"flag": false, "q": "z"}', chat_template_kwargs={"enable_thinking": True})
+        msg = r["choices"][0]["message"]
+        say("p4.thinking", msg.get("reasoning_content", "").startswith("not json") and json.loads(msg["content"]) == {"flag": False, "q": "z"},
+            f"reasoning {msg.get('reasoning_content', '')[:20]!r}, content {msg['content']!r}")
+        # sampling: conforming for every seed; the drafts do not change a constrained output (greedy or one seed)
+        ok = [conforms(SCHEMAS["step"], json.loads(ask("step", "", temperature=0.8, seed=s)[1]["choices"][0]["message"]["content"])) for s in range(4)]
+        say("p4.sampled", all(ok), f"4 seeds: {ok}")
+        n0 = make_engine(ckpt)
+        n0.fake.max_drafts, n0.fake.leaf_every = 0, 0
+        h0 = Http(n0)
+        try:
+            pair = []
+            for more in ({}, {"temperature": 0.9, "seed": 11}):
+                script(eng, '{"reason": "r", "current": 7, "qs": [], "action": "go"}')
+                script(n0, '{"reason": "r", "current": 7, "qs": [], "action": "go"}')
+                body = {"messages": [{"role": "user", "content": "same"}], "max_tokens": 3000, "response_format": {"type": "json_schema",
+                        "json_schema": {"name": "c", "schema": SCHEMAS["step"]}}, **more}
+                pair.append(h.post("/v1/chat/completions", body)[1]["choices"][0]["message"]["content"]
+                            == h0.post("/v1/chat/completions", body)[1]["choices"][0]["message"]["content"])
+        finally:
+            h0.close()
+            serve.Handler.eng = eng
+        say("p4.drafts_do_not_change_it", all(pair), f"greedy, sampled: {pair} (rounds keeping the leaf / one / more {eng.fake.kept})")
+        script(eng, '{"flag": "yes", "q": "x", "extra": 1}')
+        _, objs, _ = h.stream({"messages": [{"role": "user", "content": "stream json"}], "max_tokens": 3000,
+                               "response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": SCHEMAS["flag"]}}})
+        sc = "".join(o["choices"][0]["delta"].get("content", "") for o in objs if isinstance(o, dict) and o.get("choices"))
+        say("p4.stream", conforms(SCHEMAS["flag"], json.loads(sc)), f"{sc[:60]!r}")
+        script(eng, 'text [1, 2] {"a": [true, null]} more')
+        c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "obj"}], "max_tokens": 3000, "response_format": {"type": "json_object"}})
+        v = run(lambda: json.loads(r["choices"][0]["message"]["content"]))
+        say("p4.json_object", isinstance(v, dict), f"{r['choices'][0]['message']['content'][:60]!r}")
+        codes = [h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "x"}], "response_format": rf})
+                 for rf in ({"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "string", "pattern": "a+"}}}, {"type": "xml"},
+                            {"type": "json_schema", "json_schema": {"name": "x"}})]
+        say("p4.refused_400", all(c == 400 for c, _ in codes), "; ".join(f"{c} {(r.get('error') or {}).get('message', '')[:60]!r}" for c, r in codes))
+        # counter-examples: response_format not applied (before); every verify row judged from the state before the round
+        keep = jc.response_format
+        jc.response_format = lambda rf: None
+        try:
+            c, r = ask("flag", '{"flag": "yes", "q": "x", "extra": 1}')
+            v = run(lambda: json.loads(r["choices"][0]["message"]["content"]))
+            caught("p4.not_applied", isinstance(v, str) or not conforms(SCHEMAS["flag"], v), f"{r['choices'][0]['message']['content'][:50]!r}")
+        finally:
+            jc.response_format = keep
+        keep = serve.Choice.round
+
+        def stale(self, buf, toks, n_d, leaf, depth, p, nx):
+            g = [self.pick(buf[q], p + q + 1, nx[q], self.cons.state) for q in range(n_d + 1)]
+            self.buf, self.g = buf, g + ([self.pick(buf[n_d + 1], p + depth + 1, nx[n_d + 1], self.cons.state)] if leaf else [])
+            return self.g
+        serve.Choice.round = stale
+        try:
+            bads = []
+            for name, text in (("step", '{"reason": "r", "current": 7, "qs": [], "action": "go"}'), ("list", '{"items": [{"q": "a"}]}')):
+                c, r = ask(name, text)
+                v = run(lambda: json.loads(r["choices"][0]["message"]["content"]))
+                bads.append(isinstance(v, str) or not conforms(SCHEMAS[name], v))
+            caught("p4.stale_row_state", any(bads), f"{bads}")
+        finally:
+            serve.Choice.round = keep
+    finally:
+        script(eng, None)
+        h.close()
+
+
+# ---- context shift (off by default): a conversation that does not fit drops its earliest turns
+def check_shift(ckpt):
+    import serve
+    eng = make_engine(ckpt, ctx=700)
+    h = Http(eng)
+    try:
+        conv = [SYS] + [m for i in range(8) for m in ({"role": "user", "content": f"question {i} " + "w" * 40},
+                                                      {"role": "assistant", "content": f"answer {i} " + "v" * 40})]
+        conv.append({"role": "user", "content": "the last question"})
+        small = [SYS, {"role": "user", "content": "fits"}]
+        c0, r0 = h.post("/v1/chat/completions", {"messages": conv, "max_tokens": 50})
+        eng.shift_on = True
+        c1, r1 = h.post("/v1/chat/completions", {"messages": small, "max_tokens": 20, "stbl_ids": True})
+        eng.shift_on = False
+        _, r1b = h.post("/v1/chat/completions", {"messages": small, "max_tokens": 20, "stbl_ids": True})
+        say("shift.off_unchanged", c0 == 400 and "maximum context length" in r0["error"]["message"], f"off: {c0} {r0['error']['message'][:50]!r}")
+        say("shift.on_fits_unchanged", r1["stbl"]["ids"] == r1b["stbl"]["ids"] and "context_shift" not in r1["usage"],
+            f"a request that fits: ids equal {r1['stbl']['ids'] == r1b['stbl']['ids']}, no marker {'context_shift' not in r1['usage']}")
+        c2, r2 = h.post("/v1/chat/completions", {"messages": conv, "max_tokens": 50, "context_shift": True, "stbl_ids": True})
+        cs = (r2.get("usage") or {}).get("context_shift") or {}
+        kept = [SYS] + conv[1 + cs.get("dropped_messages", 0):]
+        want = fresh_ids(ckpt, {"messages": kept, "max_tokens": 50})
+        n_kept = prompt_len(eng, kept)
+        say("shift.on_overflow", c2 == 200 and cs.get("dropped_messages", 0) % 2 == 0 and cs["dropped_messages"] > 0 and kept[1]["role"] == "user"
+            and n_kept <= 0.75 * eng.max_len() and r2["stbl"]["ids"] == want and r2["usage"]["prompt_tokens"] == n_kept,
+            f"code {c2}, marker {cs}, prompt {n_kept} of max {eng.max_len()} (target 75%), ids equal the shorter conversation's {r2['stbl']['ids'] == want}, "
+            f"re-read {r2['stbl']['prefill_tokens']} tokens ({r2['stbl']['how']})")
+        c3, r3 = h.post("/v1/chat/completions", {"messages": [SYS, {"role": "user", "content": "z" * 2000}], "context_shift": True})
+        say("shift.cannot_fit_400", c3 == 400, f"one turn too long: {c3}")
+        keep = serve.Engine.shift_turns
+        serve.Engine.shift_turns = lambda self, msgs, tools, think, cap, n0: (msgs, None)
+        try:
+            c, _ = h.post("/v1/chat/completions", {"messages": conv, "max_tokens": 50, "context_shift": True})
+            caught("shift.not_done", c == 400, f"code {c}")
+        finally:
+            serve.Engine.shift_turns = keep
+    finally:
+        h.close()
+
+
+# ---- the lenient knob without the full head: the top logit and the drafts' (stbl_top1, stbl_logit_at) decide the same
+def check_light(ckpt):
+    prompts = ["lenient drafts", "a second prompt, longer, to vary the rounds", "x"]
+
+    def run_all(light, shift=0):
+        out = []
+        for r in (0.7, 0.5, 0.3):
+            for pr in prompts:
+                e = make_engine(ckpt)
+                e.fake.leaf_every, e.fake.logit_at_shift = 2, shift
+                if not light:
+                    e.logit_at = None  # a library without stbl_logit_at: the full logits
+                o, st = chat(e, {"messages": [{"role": "user", "content": pr}], "max_tokens": 120, "draft_accept_ratio": r})
+                out.append((o, st["lenient_tokens"], e.fake.full, e.fake.logit_at_calls))
+        return out
+    lt, fu = run_all(True), run_all(False)
+    same = all(a[0] == b[0] and a[1] == b[1] for a, b in zip(lt, fu))
+    say("light.same_as_full", same and all(a[2] == 0 and a[3] > 0 for a in lt) and all(b[2] > 0 and b[3] == 0 for b in fu),
+        f"9 runs (0.7 / 0.5 / 0.3 x 3 prompts): ids and lenient_tokens equal {same}; lenient tokens {[a[1] for a in lt]}; "
+        f"light: full-logit forwards {sum(a[2] for a in lt)}, stbl_logit_at calls {sum(a[3] for a in lt)}; full path: full-logit forwards "
+        f"{sum(b[2] for b in fu)}")
+    bad = run_all(True, shift=1)
+    caught("light.wrong_row", any(a[0] != b[0] or a[1] != b[1] for a, b in zip(bad, fu)), "stbl_logit_at answering for the next row")
+
+
+# ---- a constrained reply cut by max_tokens: a valid start of the JSON, finish_reason length (never stop)
+def check_json_cut(ckpt):
+    import json_constraint as jc
+    import serve
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    s = SCHEMAS["step"]
+    rf = {"type": "json_schema", "json_schema": {"name": "c", "schema": s}}
+    long_text = '{"reason": "' + "long reasoning " * 60 + '", "current": 1, "qs": [{"status": "open", "answer": null}, ' \
+                '{"status": "open", "answer": null}], "action": "finish"}'
+    try:
+        res = []
+        for stream in (False, True):
+            script(eng, long_text)
+            body = {"messages": [{"role": "user", "content": f"cut {stream}"}], "max_tokens": 120, "response_format": rf}
+            if stream:
+                c, objs, _ = h.stream(body)
+                content = "".join(o["choices"][0]["delta"].get("content", "") for o in objs if isinstance(o, dict) and o.get("choices"))
+                finish = next(o["choices"][0]["finish_reason"] for o in objs if isinstance(o, dict) and o.get("choices") and o["choices"][0]["finish_reason"])
+            else:
+                c, r = h.post("/v1/chat/completions", body)
+                content, finish = r["choices"][0]["message"]["content"], r["choices"][0]["finish_reason"]
+            g = jc.Grammar(jc.compile_schema(s))
+            st = g.advance(g.start, content.encode())
+            res.append((finish, bool(st), g.done(st) if st else False, len(content)))
+        say("json_cut.length", all(f == "length" and pre and not done for f, pre, done, _ in res),
+            f"(finish, a valid start, complete, chars) not stream / stream: {res}")
+        script(eng, long_text)
+        c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "whole"}], "max_tokens": 3000, "response_format": rf})
+        v = run(lambda: json.loads(r["choices"][0]["message"]["content"]))
+        say("json_cut.room_enough", r["choices"][0]["finish_reason"] == "stop" and not isinstance(v, str) and conforms(s, v),
+            f"max_tokens 3000: finish {r['choices'][0]['finish_reason']}")
+        # counter-example: a cut reported as stop (what a caller would take for a finished reply)
+        keep = serve.Handler.chat_choice
+
+        def cut_as_stop(self, *a, **k):
+            ch, st = keep(self, *a, **k)
+            if ch is not None and ch["finish_reason"] == "length":
+                ch["finish_reason"] = "stop"
+            return ch, st
+        serve.Handler.chat_choice = cut_as_stop
+        try:
+            script(eng, long_text)
+            _, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "cut again"}], "max_tokens": 120, "response_format": rf})
+            caught("json_cut.reported_stop", r["choices"][0]["finish_reason"] != "length", f"finish {r['choices'][0]['finish_reason']}")
+        finally:
+            serve.Handler.chat_choice = keep
+    finally:
+        script(eng, None)
+        h.close()
+
+
+# ---- Sampler.pick (the tokens that can win) against pick_all (every token scored): the same token, faster
+def check_fastpick(ckpt, V=248320, seeds=12):
+    import serve
+    rng = np.random.default_rng(7)
+    shapes = {"llm": lambda: np.concatenate([rng.normal(0, 2.5, V - 20), rng.uniform(15, 25, 20)]),
+              "flat": lambda: rng.normal(0, 0.5, V), "peaked": lambda: np.where(np.arange(V) == 3, 40.0, rng.normal(0, 2, V)),
+              "ties": lambda: np.where(np.arange(V) % 50000 == 1, 9.0, rng.normal(0, 3, V))}
+    cfgs = [(None, None), (20, None), (20, 0.95), (1, None), (50, 0.5), (None, 0.9)]
+    n, bad, t_fast, t_all = 0, [], 0.0, 0.0
+    for name, mk in shapes.items():
+        z = mk().astype(np.float32)
+        for T in (0.3, 0.7, 1.0, 1.5):
+            for k, p in cfgs:
+                for s in range(seeds):
+                    smp = serve.Sampler(T, k, p, seed=1000 + s)
+                    t0 = time.perf_counter()
+                    a = smp.pick(z, 500 + s)
+                    t1 = time.perf_counter()
+                    b = smp.pick_all(z, 500 + s)
+                    t2 = time.perf_counter()
+                    n += 1
+                    if (k, p) == (None, None):
+                        t_fast, t_all = t_fast + t1 - t0, t_all + t2 - t1
+                    if a != b:
+                        bad.append((name, T, k, p, s, a, b))
+    m = len(shapes) * 4 * seeds
+    say("fastpick.same_token", not bad, f"{n} picks over {V} tokens (4 shapes x 4 temperatures x 6 truncations x {seeds} seeds): "
+        f"{len(bad)} differ {bad[:3]}; temperature alone: {t_fast / m * 1e3:.2f} ms a pick against {t_all / m * 1e3:.2f} ms scoring every token")
+    # counter-example: far tokens never looked at (a near window of 1 and no far check): other tokens come out
+    keep = serve.Sampler.D, serve.Sampler.U_FAR
+    serve.Sampler.D, serve.Sampler.U_FAR = 1.0, 2.0
+    try:
+        z = shapes["flat"]().astype(np.float32)
+        diff = sum(serve.Sampler(1.5, None, None, seed=s).pick(z, 9) != serve.Sampler(1.5, None, None, seed=s).pick_all(z, 9) for s in range(30))
+        caught("fastpick.no_far_check", diff > 0, f"{diff} of 30 picks differ")
+    finally:
+        serve.Sampler.D, serve.Sampler.U_FAR = keep
+
+
+# ---- tool_choice "required" / a named function: the reply is JSON held to the tools' schemas, read as the calls
+def check_forced(ckpt):
+    import gen_opts
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    two = TOOLS + [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {
+        "zone": {"type": "string", "enum": ["UTC", "PST"]}}, "required": ["zone"]}}}]
+    m = [{"role": "user", "content": "weather?"}]
+    named = {"type": "function", "function": {"name": "get_weather"}}
+
+    def ask(text, **body):
+        script(eng, text)
+        return h.post("/v1/chat/completions", {"messages": m, "max_tokens": 400, "tools": two, **body})
+    try:
+        res = []
+        for text in ('{"city": "Irvine", "days": 3}', "Sure, let me look that up for you."):
+            c, r = ask(text, tool_choice=named)
+            ch = r["choices"][0]
+            tc = ch["message"].get("tool_calls") or []
+            a = json.loads(tc[0]["function"]["arguments"]) if tc else None
+            res.append(c == 200 and ch["finish_reason"] == "tool_calls" and len(tc) == 1 and tc[0]["function"]["name"] == "get_weather"
+                       and isinstance(a, dict) and set(a) <= {"city", "days"} and ch["message"]["content"] is None)
+        say("forced.named", all(res), f"well formed and prose scripts: {res}")
+        res = []
+        for text in ('[{"name": "get_time", "parameters": {"zone": "PST"}}, {"name": "get_weather", "parameters": {"city": "x"}}]', "I think so."):
+            c, r = ask(text, tool_choice="required")
+            tc = r["choices"][0]["message"].get("tool_calls") or []
+            res.append((len(tc), [t["function"]["name"] for t in tc], r["choices"][0]["finish_reason"]))
+        say("forced.required", res[0] == (2, ["get_time", "get_weather"], "tool_calls") and res[1][0] >= 1 and res[1][2] == "tool_calls", f"{res}")
+        script(eng, '{"city": "Irvine", "days": 3}')
+        c, objs, _ = h.stream({"messages": m, "max_tokens": 400, "tools": two, "tool_choice": named})
+        content = "".join(o["choices"][0]["delta"].get("content", "") for o in objs if isinstance(o, dict) and o.get("choices"))
+        d = [x for o in objs if isinstance(o, dict) and o.get("choices") for x in o["choices"][0]["delta"].get("tool_calls", [])]
+        say("forced.stream", content == "" and d and json.loads("".join(x["function"].get("arguments", "") for x in d)) == {"city": "Irvine", "days": 3},
+            f"content {content!r}, {len(d)} tool call deltas")
+        codes = [h.post("/v1/chat/completions", b)[0] for b in (
+            {"messages": m, "tool_choice": "required"},
+            {"messages": m, "tools": two, "tool_choice": named, "response_format": {"type": "json_object"}},
+            {"messages": m, "tools": [{"type": "function", "function": {"name": "f", "strict": True, "parameters": {"type": "object", "properties": {
+                "s": {"type": "string", "pattern": "x"}}}}}]})]
+        say("forced.refused_400", codes == [400, 400, 400], f"required without tools, with response_format, strict with pattern: {codes}")
+        script(eng, "plain words")
+        c, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 40, "tools": [{"type": "function", "function": {
+            "name": "f", "strict": True, "parameters": {"type": "object", "properties": {"s": {"type": "string"}}}}}]})
+        say("forced.strict_auto_free", c == 200 and r["choices"][0]["message"]["content"] == "plain words", f"code {c}")
+        keep = gen_opts.forced_tools
+        gen_opts.forced_tools = lambda tools, tc: None
+        try:
+            c, r = ask("Sure, let me look that up for you.", tool_choice=named)
+            caught("forced.not_enforced", not r["choices"][0]["message"].get("tool_calls"), f"code {c}")
+        finally:
+            gen_opts.forced_tools = keep
+    finally:
+        script(eng, None)
+        h.close()
+
+
+# ---- logit processors: penalties, logit_bias, min_tokens, bad_words, min_p
+def ref_proc(z, out, prompt, q):
+    """The processors of request q on logits z after `out` (written apart from gen_opts.LogitProc)."""
+    z = np.array(z, np.float32)
+    for t, b in (q.get("logit_bias") or {}).items():
+        z[int(t)] += np.float32(b)
+    if len(out) < q.get("min_tokens", 0):
+        z[list(FakeTok.eos_ids)] = -np.inf
+    for w in q.get("bad_words") or []:
+        b = FakeTok().encode(w)
+        if out[len(out) - len(b) + 1:] == b[:-1] or len(b) == 1:
+            z[b[-1]] = -np.inf
+    r = q.get("repetition_penalty", 1.0)
+    for t in set(prompt) | set(out):
+        if r != 1.0:
+            z[t] = z[t] / np.float32(r) if z[t] > 0 else z[t] * np.float32(r)
+    for t in set(out):
+        z[t] -= np.float32(q.get("frequency_penalty", 0.0)) * np.float32(out.count(t)) + np.float32(q.get("presence_penalty", 0.0))
+    return z
+
+
+def check_procs(ckpt):
+    import serve
+    m = [{"role": "user", "content": "processors"}]
+    cases = {"logit_bias": {"logit_bias": {str(BASE + ord("Q")): 6}}, "min_tokens": {"min_tokens": 25},
+             "bad_words": {"bad_words": ["e", "th"]}, "repetition": {"repetition_penalty": 1.6},
+             "freq_pres": {"frequency_penalty": 1.2, "presence_penalty": 0.7},
+             "all": {"logit_bias": {str(BASE + ord("z")): 3}, "min_tokens": 10, "repetition_penalty": 1.3, "presence_penalty": 0.5}}
+    res, bad = [], []
+    for name, q in cases.items():
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        if name == "min_tokens":
+            e.model.bias[0] = 8.0  # the end token first almost everywhere
+        o, _ = chat(e, {"messages": m, "max_tokens": 60, **q})
+        P = FakeTok().encode(e.enc(m, "chat"))
+        want = []
+        while len(want) < 60:
+            t = int(np.argmax(ref_proc(e.model.logits(P + want), want, P, q)))
+            want.append(t)
+            if t in FakeTok.eos_ids:
+                break
+        res.append((name, o == want, len(o)))
+        if o != want:
+            bad.append(name)
+    say("procs.greedy_as_one_by_one", not bad, f"{res} (with drafts and leaves, against processing one token at a time)")
+    q = {"temperature": 0.8, "seed": 4, "presence_penalty": 1.0, "min_p": 0.05, "logit_bias": {str(BASE + ord("x")): 2}}
+    a = chat((lambda e: (setattr(e.fake, "leaf_every", 2), e)[1])(make_engine(ckpt)), {"messages": m, "max_tokens": 60, **q})[0]
+    n0 = make_engine(ckpt)
+    n0.fake.max_drafts, n0.fake.leaf_every = 0, 0
+    b = chat(n0, {"messages": m, "max_tokens": 60, **q})[0]
+    say("procs.sampled_drafts_do_not_change_it", a == b, f"sampled with presence_penalty, min_p, logit_bias: drafts vs one token a forward equal {a == b}")
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    plain = chat(e, {"messages": m, "max_tokens": 40})[0]
+    neutral = chat(e, {"messages": m, "max_tokens": 40, "repetition_penalty": 1.0, "frequency_penalty": 0, "presence_penalty": 0,
+                       "min_tokens": 0, "logit_bias": {}, "bad_words": []})
+    say("procs.neutral_is_plain", neutral[0] == plain and e.last_choice is None and e.fake.full == 0, "neutral values: no Choice, no full logits")
+    codes = []
+    h = Http(e)
+    try:
+        for q in ({"logit_bias": {"x": 1}}, {"logit_bias": {"5": 500}}, {"min_tokens": -1}, {"bad_words": "e"}, {"repetition_penalty": 0},
+                  {"presence_penalty": 3}, {"temperature": 1, "min_p": 2}):
+            codes.append(h.post("/v1/chat/completions", {"messages": m, **q})[0])
+    finally:
+        h.close()
+    say("procs.bad_values_400", codes == [400] * 7, f"{codes}")
+    keep = serve.Choice.processed
+    serve.Choice.processed = lambda self, buf, pres, nx: keep(self, buf, [list(self.out)] * len(pres), nx)
+    try:
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        o, _ = chat(e, {"messages": m, "max_tokens": 60, **cases["freq_pres"]})
+        P = FakeTok().encode(e.enc(m, "chat"))
+        want = []
+        while len(want) < 60:
+            want.append(int(np.argmax(ref_proc(e.model.logits(P + want), want, P, cases["freq_pres"]))))
+            if want[-1] in FakeTok.eos_ids:
+                break
+        caught("procs.drafts_not_in_context", o != want, "each row processed with the output before the round only")
+    finally:
+        serve.Choice.processed = keep
+
+
+# ---- thinking budget: after N reasoning tokens the thinking is closed and the answer generated
+def check_budget(ckpt):
+    import gen_opts
+    import serve
+    m = [{"role": "user", "content": "think briefly"}]
+    TK = {"chat_template_kwargs": {"enable_thinking": True}}
+
+    def run(script_text, **q):
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        script(e, script_text)
+        return e, chat(e, {"messages": m, "max_tokens": 300, **TK, **q})
+    long_r = "r" * 300
+    e, (o, st) = run(long_r, thinking_budget=20)
+    close = FakeTok().encode(gen_opts.think_close("</think>"))
+    P = FakeTok().encode(e.enc(m, "thinking"))
+    e.model.base = len(P) + 20 + len(close)  # the stand-in's script counts from the last prefill: the closing's end
+    want = []
+    while len(o[:20]) + len(close) + len(want) < 300:  # the answer after the closing, one token at a time
+        t = int(np.argmax(e.model.logits(P + o[:20] + close + want)))
+        want.append(t)
+        if t in FakeTok.eos_ids:
+            break
+    msg = e.parse(o, "thinking")
+    say("budget.closes", o[:20] == FakeTok().encode("r" * 20) and o[20:20 + len(close)] == close and o[20 + len(close):] == want
+        and msg["reasoning_content"].startswith("r" * 20) and "</think>" not in msg["content"] and st["think_budget"]["closed"],
+        f"20 reasoning tokens, the closing ({len(close)} tokens), an answer of {len(want)} tokens equal to one token at a time "
+        f"{o[20 + len(close):] == want}; gen_tokens {st['gen_tokens']} = {len(o)}")
+    _, (a, sa) = run("rr\n</think>\n\nShort.", thinking_budget=50)
+    _, (b, _) = run("rr\n</think>\n\nShort.")
+    _, (c, _) = (lambda e: (e, chat(e, {"messages": m, "max_tokens": 60, "thinking_budget": 5})))(make_engine(ckpt))
+    _, (d, _) = (lambda e: (e, chat(e, {"messages": m, "max_tokens": 60})))(make_engine(ckpt))
+    say("budget.unused_unchanged", a == b and "think_budget" not in sa and c == d,
+        f"budget above the reasoning: equal {a == b}; budget in chat mode (no thinking): equal {c == d}")
+    _, (o2, st2) = run(long_r, thinking_budget=20, max_tokens=22)
+    say("budget.no_room", len(o2) == 20 and st2["think_budget"]["closed"] is False and not st2["eos"],
+        f"max_tokens 22: {len(o2)} tokens, closed {st2['think_budget']['closed']}")
+    codes = []
+    h = Http(make_engine(ckpt))
+    try:
+        codes = [h.post("/v1/chat/completions", {"messages": m, "thinking_budget": v, **TK})[0] for v in (-1, "5", 1.5)]
+    finally:
+        h.close()
+    say("budget.bad_values_400", codes == [400] * 3, f"{codes}")
+    keep = serve.Engine.close_thinking
+    serve.Engine.close_thinking = lambda self, sess, out, st, *a: (out, st)
+    try:
+        _, (o3, _) = run(long_r, thinking_budget=20)
+        caught("budget.not_closed", o3 != o, f"the turn stopped at the budget and nothing after it ({len(o3)} tokens)")
+    finally:
+        serve.Engine.close_thinking = keep
+
+
+# ---- /v1/completions logprobs (an integer: the top alternatives per token)
+def check_cmpl_lp(ckpt):
+    import serve
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    h = Http(e)
+    try:
+        def lp_ok(r, prompt):
+            lp = r["choices"][0]["logprobs"]
+            P, worst, ok, ids = FakeTok().encode(prompt), 0.0, True, FakeTok().encode("".join(lp["tokens"]))
+            for j, (t, v, top) in enumerate(zip(ids, lp["token_logprobs"], lp["top_logprobs"])):
+                z = e.model.logits(P + ids[:j]).astype(np.float64)
+                worst = max(worst, abs(z[t] - (z.max() + np.log(np.exp(z - z.max()).sum())) - v))
+                ok &= len(top) <= 3 and FakeTok().decode([t]) in top
+            ok &= lp["text_offset"] == list(np.cumsum([0] + [len(s) for s in lp["tokens"][:-1]]))
+            return ok and len(ids) == r["usage"]["completion_tokens"], worst
+        c, r = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 24, "logprobs": 3})
+        ok, worst = lp_ok(r, "count with me")
+        say("cmpl_lp.values", c == 200 and ok and worst < 1e-9, f"{len(r['choices'][0]['logprobs']['tokens'])} tokens, largest error {worst:.1e}")
+        full0 = e.fake.full
+        c, r = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 24})
+        say("cmpl_lp.absent_plain", r["choices"][0]["logprobs"] is None and e.fake.full == full0, "no logprobs: no full logits")
+        codes = [h.post("/v1/completions", {"prompt": "x", "logprobs": 3, "stream": True}, raw=True)[0],
+                 h.post("/v1/completions", {"prompt": "x", "logprobs": 50})[0]]
+        say("cmpl_lp.refused", codes == [400, 400], f"stream with logprobs, logprobs 50: {codes}")
+        keep = serve.Choice.took
+        serve.Choice.took = lambda self, rows: keep(self, [rows[0]] * len(rows)) if rows else None
+        try:
+            _, r = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 24, "logprobs": 3})
+            caught("cmpl_lp.wrong_rows", not lp_ok(r, "count with me")[0] or lp_ok(r, "count with me")[1] > 1e-9, "each round's first row repeated")
+        finally:
+            serve.Choice.took = keep
+    finally:
+        h.close()
+
+
+# ---- continue_final_message: the last assistant message is continued
+def check_prefill(ckpt):
+    import serve
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    m = [{"role": "user", "content": "the capital?"}, {"role": "assistant", "content": "The capital of France is"}]
+    o, st = chat(e, {"messages": m, "max_tokens": 30, "continue_final_message": True})
+    P = FakeTok().encode(e.enc(m, "chat"))
+    P = P[:len(P) - 2]  # less the "<|im_end|>" and the newline after it
+    want = []
+    while len(want) < 30:
+        want.append(int(np.argmax(e.model.logits(P + want))))
+        if want[-1] in FakeTok.eos_ids:
+            break
+    say("prefill.continues", FakeTok().decode(P).endswith("The capital of France is") and o == want and st["prompt_tokens"] == len(P),
+        f"prompt ends with the assistant's text, continuation equal to one token at a time {o == want}")
+    o2, _ = chat(make_engine(ckpt), {"messages": m, "max_tokens": 30})
+    o3, _ = chat(make_engine(ckpt), {"messages": m, "max_tokens": 30, "continue_final_message": False})
+    say("prefill.off_unchanged", o2 == o3, "flag false = not given")
+    r = run(lambda: chat(make_engine(ckpt), {"messages": m[:1], "continue_final_message": True}))
+    say("prefill.needs_assistant", isinstance(r, str) and r.startswith("ValueError"), str(r)[:70])
+    keep = serve.Engine.enc
+    serve.Engine.enc = lambda self, msgs, think: keep(self, msgs, think) + "<|im_end|>\n" if msgs and msgs[-1].get("role") == "assistant" else keep(self, msgs, think)
+    try:
+        o4, _ = chat(make_engine(ckpt), {"messages": m, "max_tokens": 30, "continue_final_message": True})
+        caught("prefill.end_left_in", o4 != want, "the assistant turn closed before the reply")
+    finally:
+        serve.Engine.enc = keep
+
+
+# ---- a choice: the reply is one of the given strings
+def check_choice(ckpt):
+    import gen_opts
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    m = [{"role": "user", "content": "pick"}]
+    opts = ["yes", "no", "maybe later"]
+    outs = []
+    for text in ("nope, never", "maybe later", "yes"):
+        script(e, text)
+        o, _ = chat(e, {"messages": m, "max_tokens": 40, "guided_choice": opts})
+        outs.append(e.parse(o, "chat")["content"])
+    script(e, "no")
+    o, _ = chat(e, {"messages": m, "max_tokens": 40, "structured_outputs": {"choice": opts}})
+    outs.append(e.parse(o, "chat")["content"])
+    say("choice.one_of", all(x in opts for x in outs) and outs[1:] == ["maybe later", "yes", "no"], f"{outs}")
+    errs = [run(lambda q=q: chat(e, {"messages": m, **q})) for q in (
+        {"guided_regex": "a+"}, {"guided_grammar": "root ::= x"}, {"structured_outputs": {"regex": "a"}}, {"guided_choice": []},
+        {"guided_choice": ["a"], "response_format": {"type": "json_object"}})]
+    say("choice.refused", all(isinstance(x, str) and x.startswith("ValueError") for x in errs), "; ".join(str(x)[:50] for x in errs))
+    keep = gen_opts.guided_choice
+    gen_opts.guided_choice = lambda req: None
+    try:
+        script(e, "nope, never")
+        o, _ = chat(e, {"messages": m, "max_tokens": 40, "guided_choice": opts})
+        caught("choice.ignored", e.parse(o, "chat")["content"] not in opts, f"{e.parse(o, 'chat')['content']!r}")
+    finally:
+        gen_opts.guided_choice = keep
+        script(e, None)
+
+
+# ---- objects: without properties any keys (a research step's args), with properties no other keys; a run of keys ends at max_tokens
+def check_strict_obj(ckpt):
+    import json_constraint as jc
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    h = Http(e)
+    step = {"title": "research_step", "type": "object", "properties": {  # the research loop's step schema (default options)
+        "report_append": {"type": "string"}, "report_revise": {"type": "array", "maxItems": 3, "items": {
+            "type": "object", "properties": {"old": {"type": "string"}, "new": {"type": "string"}}, "required": ["old", "new"]}},
+        "action": {"type": "string", "enum": ["tool", "finish"]}, "tool": {"type": "string"}, "args": {"type": "object"},
+        "extract_goal": {"type": "string"}, "reason": {"type": "string"}}, "required": ["report_append", "action", "reason"]}
+    try:
+        def ask(schema, text, max_tokens=600):
+            script(e, text)
+            return h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": f"step {os.urandom(2).hex()}"}], "max_tokens": max_tokens,
+                                                   "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": schema}}})[1]
+        good = {"report_append": "", "action": "tool", "tool": "search", "args": {"query": "CATL 2025 revenue", "max_results": 5}, "reason": "find the figure"}
+        r = ask(step, json.dumps(good))
+        v = run(lambda: json.loads(r["choices"][0]["message"]["content"]))
+        say("strict_obj.args_keys", r["choices"][0]["finish_reason"] == "stop" and v == good and conforms(step, v),
+            f"finish {r['choices'][0]['finish_reason']}, args {v.get('args') if isinstance(v, dict) else v}")
+        closed = {**step, "properties": {**step["properties"], "args": {"type": "object", "properties": {"query": {"type": "string"}}}}}
+        r = ask(closed, json.dumps({**good, "args": {"query": "q", "site": "x"}}))
+        v = run(lambda: json.loads(r["choices"][0]["message"]["content"]))
+        g = jc.Grammar(jc.compile_schema(closed["properties"]["args"]))
+        say("strict_obj.props_closed", isinstance(v, dict) and v.get("args") == {"query": "q"} and not g.advance(g.start, b'{"query": "q", "s')
+            and not g.advance(g.start, b'{"s'), f"finish {r['choices'][0]['finish_reason']}, args {v.get('args') if isinstance(v, dict) else v}")
+        runaway = '{"report_append": "", "action": "tool", "tool": "search", "args": {' + ", ".join(f'"include_{i}": false' for i in range(400)) + '}, "reason": "r"}'
+        r = ask(step, runaway)
+        c = r["choices"][0]
+        say("strict_obj.runaway_length", c["finish_reason"] == "length" and r["usage"]["completion_tokens"] == 600
+            and runaway.startswith(c["message"]["content"]) and isinstance(run(lambda: json.loads(c["message"]["content"])), str),
+            f"finish {c['finish_reason']} after {r['usage']['completion_tokens']} tokens, the cut text returned as is")
+        g = jc.Grammar(jc.compile_schema({"type": "object", "additionalProperties": False}))
+        say("strict_obj.closed_bare_object", g.done(g.advance(g.start, b"{}")) and not g.advance(g.start, b'{"a"'),
+            "additionalProperties false on an object without properties: {} only")
+    finally:
+        script(e, None)
+        h.close()
+
+
+def urllib_open(url):
+    import urllib.request
+    return urllib.request.urlopen(url, timeout=30)
+
+
+def prompt_len(eng, msgs, tools=None):
+    return len(FakeTok().encode(eng.enc(eng.with_tools(msgs, tools)[0], "chat")))
+
+
+# ---- P3: usage reports the whole prompt and the reused part
+def check_p3(ckpt):
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    try:
+        def usage_ok(name, r, msgs, cached, tools=None):
+            u, n = r.get("usage") or {}, prompt_len(eng, msgs, tools)
+            ok = (u.get("prompt_tokens") == n and u.get("prompt_tokens_details", {}).get("cached_tokens") == cached
+                  and u.get("completion_tokens") == len(r["stbl"]["ids"]) and u.get("total_tokens") == n + u.get("completion_tokens", -1))
+            say(name, ok, f"usage {u}; prompt {n}, cached want {cached}, how {r['stbl']['how']!r}")
+            return ok
+        script(eng, "Fine.")
+        m = [{"role": "user", "content": "plain"}]
+        _, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 10, "stbl_ids": True})
+        usage_ok("p3.fresh", r, m, 0)
+        m = [SYS, {"role": "user", "content": "first"}]
+        _, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 10, "stbl_ids": True})
+        usage_ok("p3.prefix_new", r, m, 0)
+        pre = len(FakeTok().encode(eng.E.prefix(m, "chat")))
+        m = [SYS, {"role": "user", "content": "second"}]
+        _, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 10, "stbl_ids": True})
+        usage_ok("p3.prefix_hit", r, m, pre)
+        o = r["stbl"]["ids"]
+        m2 = m + [{"role": "assistant", "content": r["choices"][0]["message"]["content"]}, {"role": "user", "content": "third"}]
+        _, r2 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 10, "stbl_ids": True})
+        usage_ok("p3.resumed", r2, m2, prompt_len(eng, m) + len(o) - 1)  # the session's tokens less the pending last one
+        c, objs, _ = h.stream({"messages": m2 + [{"role": "assistant", "content": "x"}, {"role": "user", "content": "y"}], "max_tokens": 5,
+                               "stream_options": {"include_usage": True}})
+        u = next((x["usage"] for x in objs if isinstance(x, dict) and "usage" in x and not x.get("choices")), {})
+        say("p3.stream_usage", "prompt_tokens_details" in u and u.get("total_tokens") == u.get("prompt_tokens", 0) + u.get("completion_tokens", 0),
+            f"{u}")
+        # counter-example: the old usage (the tokens fed this turn) on the resumed request
+        import serve
+        keep = serve.usage_of
+        serve.usage_of = lambda st, n, *_: {"prompt_tokens": st["prefill_tokens"], "completion_tokens": n, "total_tokens": st["prefill_tokens"] + n}
+        try:
+            _, r3 = h.post("/v1/chat/completions", {"messages": m2 + [{"role": "assistant", "content": r2["choices"][0]["message"]["content"]},
+                                                                     {"role": "user", "content": "fourth"}], "max_tokens": 5, "stbl_ids": True})
+            caught("p3.fed_only", r3["usage"]["prompt_tokens"] != r3["stbl"]["prompt_tokens"], f"usage {r3['usage']}")
+        finally:
+            serve.usage_of = keep
+    finally:
+        h.close()
+
+
+# ---- draft_accept_ratio: lenient acceptance of drafts
+class EosNear(Model):
+    """The stand-in model with the end token always second, 0.2 below the top (so a missed draft is often the end token)."""
+
+    def logits(self, ctx):
+        z = super().logits(ctx)
+        z[EOS] = -30.0
+        z[EOS] = z.max() - 0.2
+        return z
+
+
+def rows_of(eng, buf):
+    """A round's full logit rows: buf itself, or (the light path's rows hold a few logits) the stand-in's rows of that forward."""
+    return buf.copy() if isinstance(buf, np.ndarray) else np.array(eng.fake.last_rows)
+
+
+def ratio_rule(z, t, r):
+    """The ratio rule, written apart from serve's Choice: t's logit at least the top one + ln r, and not an end token."""
+    z = np.asarray(z, np.float64)
+    return t not in FakeTok.eos_ids and z[t] >= z.max() + np.log(r)
+
+
+def replay_out(eng, out, r, sampler=None):
+    """Along the turn just run on eng: (tokens other than the model's own pick in their true context, of them meeting the
+    ratio rule and kept by the sampler's top_k / top_p)."""
+    full = list(eng.fake.seq) + [out[-1]]
+    P, off, ok = len(full) - len(out), 0, 0
+    for i, t in enumerate(out):
+        z = eng.model.logits(full[:P + i])
+        own = sampler.pick(z, P + i) if sampler else int(np.argmax(z))
+        if t != own:
+            kept = sampler.kept(z.astype(np.float64) / sampler.T) if sampler else None
+            off += 1
+            ok += bool(ratio_rule(z, t, r) and (kept is None or t in kept))
+    return off, ok
+
+
+def rounds_ok(rec, r):
+    """Each greedy round's decision against the rule: the drafts kept are the model's tokens or meet it; at the first one
+    not kept, the model's token when it is the draft or the leaf there, else the draft meets the rule only if kept, the leaf
+    (tried next) likewise, and both fail when the model's token comes out. (rounds checked, lenient leaves, first wrong)"""
+    n, leaves = 0, 0
+    for buf, toks, n_d, leaf, depth, g in rec:
+        k = next((q for q in range(n_d) if toks[q + 1] != g[q]), n_d)
+        for q in range(k):
+            own = int(np.argmax(buf[q]))
+            if toks[q + 1] != own and (not ratio_rule(buf[q], toks[q + 1], r) or (leaf and q == depth - 1 and toks[n_d + 1] == own)):
+                return n, leaves, f"draft {q} kept against the rule (or over the model's own leaf)"
+        if k == n_d:
+            n += 1
+            continue
+        own, d = int(np.argmax(buf[k])), toks[k + 1]
+        lt = toks[n_d + 1] if leaf and k == depth - 1 else None
+        if own == lt:
+            ok = g[k] == lt
+        elif ratio_rule(buf[k], d, r):
+            ok = False  # the draft meets it: it had to be kept
+        elif lt is not None and ratio_rule(buf[k], lt, r):
+            ok, leaves = g[k] == lt, leaves + 1
+        else:
+            ok = g[k] == own
+        if not ok:
+            return n, leaves, f"round at depth {k}: out {g[k]}, model {own}, draft {d}, leaf {lt}"
+        n += 1
+    return n, leaves, None
+
+
+def check_lenient(ckpt):
+    import json_constraint
+    import serve
+    msgs = [{"role": "user", "content": "lenient drafts"}]
+    # ratio 1 (and not given): the plain greedy path, no full logits, the same ids as one token a forward
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    a, sa = chat(e, {"messages": msgs, "max_tokens": 80})
+    full0, ch0 = e.fake.full, e.last_choice
+    b, sb = chat(e, {"messages": msgs, "max_tokens": 80, "draft_accept_ratio": 1})
+    n0 = make_engine(ckpt)
+    n0.fake.max_drafts = 0
+    c, _ = chat(n0, {"messages": msgs, "max_tokens": 80})
+    say("lenient.ratio_1_plain_path", a == b == c and e.fake.full == 0 and e.fake.logit_at_calls == 0 and ch0 is None
+        and e.last_choice is None and "lenient_tokens" not in sa and "lenient_tokens" not in sb,
+        f"not given / 1 / one token a forward equal {a == b == c} ({len(a)} ids); full-logit forwards {full0}, {e.fake.full}; "
+        f"stbl_logit_at calls {e.fake.logit_at_calls}")
+    req_s = {"messages": msgs, "max_tokens": 60, "temperature": 0.9, "top_k": 8, "seed": 5}
+    s1, _ = chat(e, req_s)
+    s2, _ = chat(e, {**req_s, "draft_accept_ratio": 1.0})
+    s3, _ = chat(n0, req_s)
+    say("lenient.ratio_1_sampling", s1 == s2 == s3 and e.last_choice.r is None, f"sampled, ratio not given / 1 / one token a forward equal {s1 == s2 == s3}")
+    # below 1: every token taken off the model's own pick meets the rule, their count is lenient_tokens; each round's decision
+    prompts = ["lenient drafts", "a second prompt here", "and a third, longer prompt for more rounds"]
+    tpp = {}
+    for knobs in ({}, {"miss_rank": 2, "leaf_rank": 1}):
+        for r in (1.0, 0.7, 0.5, 0.3):
+            toks, passes, len_n, info, all_ok = 0, 0, 0, [], True
+            for pr in prompts:
+                ee = make_engine(ckpt)
+                ee.fake.leaf_every = 2
+                for kk, v in knobs.items():
+                    setattr(ee.fake, kk, v)
+                rec, keep = [], serve.Choice.round
+
+                def rec_round(self, buf, tk, n_d, leaf, depth, p, nx):
+                    g = keep(self, buf, tk, n_d, leaf, depth, p, nx)
+                    rec.append((rows_of(ee, buf), list(tk), n_d, leaf, depth, list(g)))
+                    return g
+                serve.Choice.round = rec_round
+                try:
+                    out, st = chat(ee, {"messages": [{"role": "user", "content": pr}], "max_tokens": 150, "draft_accept_ratio": r})
+                finally:
+                    serve.Choice.round = keep
+                toks, passes = toks + len(out) - 1, passes + st["passes"]
+                if r < 1:
+                    off, ok = replay_out(ee, out, r)
+                    n, leaves, bad = rounds_ok(rec, r)
+                    len_n += st["lenient_tokens"]
+                    good = off == ok == st["lenient_tokens"] and bad is None and n == len(rec)
+                    all_ok &= good
+                    info.append(f"{st['lenient_tokens']}/{off}/{ok} lenient leaves {leaves}" + (f" {bad}" if bad else ""))
+            tpp[(bool(knobs), r)] = toks / passes
+            if r < 1:
+                say(f"lenient.rule_{'leaf' if knobs else 'chain'}_{r}", all_ok and len_n > 0,
+                    f"lenient / off the model's pick / meeting the rule: {'; '.join(info)}; tokens a forward {toks / passes:.2f} ({len_n} lenient)")
+    say("lenient.more_per_forward", tpp[(False, 0.3)] > tpp[(False, 1.0)] and tpp[(True, 0.3)] > tpp[(True, 1.0)],
+        "tokens a verify forward: " + ", ".join(f"{'leaf' if kn else 'chain'} {r}: {v:.2f}" for (kn, r), v in tpp.items()))
+    # sampling below 1: tokens off the sample meet the rule and top_k
+    es = make_engine(ckpt)
+    es.fake.leaf_every = 2
+    out, st = chat(es, {**req_s, "max_tokens": 150, "draft_accept_ratio": 0.5})
+    off, ok = replay_out(es, out, 0.5, serve.Sampler(0.9, 8, 1.0, 5, 0))
+    say("lenient.sampling", off == ok == st["lenient_tokens"] and off > 0, f"{len(out)} ids, lenient {st['lenient_tokens']}, off the sample {off}, meeting the rule {ok}")
+    # response_format: lenient tokens stay in the grammar
+    ej = make_engine(ckpt)
+    ej.fake.leaf_every = 2
+    rf = {"type": "json_object"}
+    out, st = chat(ej, {"messages": msgs, "max_tokens": 120, "draft_accept_ratio": 0.3, "response_format": rf})
+    cons = serve.Constraint(json_constraint.response_format(rf), FakeTok(), FakeTok.eos_ids)
+    stt, allowed = cons.state, True
+    for t in out:
+        if not cons.allowed(stt, t):
+            allowed = False
+            break
+        stt = cons.next(stt, t)
+    say("lenient.response_format", allowed, f"{len(out)} ids all allowed {allowed}, lenient {st['lenient_tokens']}")
+    # the server's default, HTTP usage, bad values
+    ed = make_engine(ckpt)
+    ed.fake.leaf_every = 2
+    ed.accept_ratio = 0.5
+    d1, sd1 = chat(ed, {"messages": msgs, "max_tokens": 80})
+    d2, sd2 = chat(ed, {"messages": msgs, "max_tokens": 80, "draft_accept_ratio": 1})
+    say("lenient.server_default", sd1.get("draft_accept_ratio") == 0.5 and d2 == a and "lenient_tokens" not in sd2,
+        f"--draft-accept-ratio 0.5: request without it lenient {sd1.get('lenient_tokens')}; request 1 equal to plain {d2 == a}")
+    h = Http(make_engine(ckpt))
+    try:
+        h_eng = serve.Handler.eng
+        h_eng.fake.leaf_every = 2
+        body = {"messages": msgs, "max_tokens": 80, "draft_accept_ratio": 0.4, "stbl_ids": True}
+        _, r1 = h.post("/v1/chat/completions", body)
+        u, s = r1.get("usage", {}), r1.get("stbl", {})
+        _, r0 = h.post("/v1/chat/completions", {**body, "draft_accept_ratio": None})
+        c2, objs, _ = h.stream({**body, "stream_options": {"include_usage": True}})
+        us = next((x["usage"] for x in objs if isinstance(x, dict) and "usage" in x and not x.get("choices")), {})
+        ss = next((x["stbl"] for x in objs if isinstance(x, dict) and "stbl" in x), {})
+        _, rn = h.post("/v1/chat/completions", {**body, "n": 2})
+        _, ra = h.post("/v1/messages", {"messages": msgs, "max_tokens": 80, "draft_accept_ratio": 0.4})
+        _, rc = h.post("/v1/completions", {"prompt": "abc", "max_tokens": 40, "draft_accept_ratio": 0.4})
+        ok = (u.get("lenient_tokens") == s.get("lenient_tokens") and isinstance(u.get("lenient_tokens"), int)
+              and "lenient_tokens" not in r0.get("usage", {}) and "lenient_tokens" not in r0.get("stbl", {})
+              and us.get("lenient_tokens") == ss.get("lenient_tokens") is not None
+              and rn["usage"].get("lenient_tokens") == sum(x["lenient_tokens"] for x in rn["stbl"]["choices"])
+              and "lenient_tokens" in ra.get("usage", {}) and "lenient_tokens" in rc.get("usage", {}))
+        say("lenient.usage", ok, f"chat {u.get('lenient_tokens')} (stbl {s.get('lenient_tokens')}), stream {us.get('lenient_tokens')} "
+            f"(stbl {ss.get('lenient_tokens')}), "
+            f"n 2 {rn['usage'].get('lenient_tokens')}, messages {ra.get('usage', {}).get('lenient_tokens')}, "
+            f"completions {rc.get('usage', {}).get('lenient_tokens')}, not given: {r0.get('usage')}")
+        codes = [h.post("/v1/chat/completions", {**body, "draft_accept_ratio": v})[0] for v in (0, 1.5, -0.2, "0.5", True)]
+        say("lenient.bad_values", codes == [400] * 5, f"0, 1.5, -0.2, \"0.5\", true: {codes}")
+    finally:
+        h.close()
+    args = [run(lambda v=v: serve.ratio_arg(v)) for v in ("0.5", "1", "0", "2", "x", "nan")]
+    say("lenient.server_arg", args[:2] == [0.5, 1.0] and all(isinstance(x, str) and "ArgumentTypeError" in x for x in args[2:]), f"{args}")
+
+    # counter-examples
+    def lenient_run(r=0.3, knobs=None, model=None, n_prompts=3):
+        res = []
+        for pr in prompts[:n_prompts]:
+            ee = make_engine(ckpt, model() if model else None)
+            ee.fake.leaf_every = 2
+            for kk, v in (knobs or {}).items():
+                setattr(ee.fake, kk, v)
+            rec, keep = [], serve.Choice.round
+
+            def rec_round(self, buf, tk, n_d, leaf, depth, p, nx):
+                g = keep(self, buf, tk, n_d, leaf, depth, p, nx)
+                rec.append((rows_of(ee, buf), list(tk), n_d, leaf, depth, list(g)))
+                return g
+            serve.Choice.round = rec_round
+            try:
+                out, st = chat(ee, {"messages": [{"role": "user", "content": pr}], "max_tokens": 150, "draft_accept_ratio": r})
+            finally:
+                serve.Choice.round = keep
+            off, ok = replay_out(ee, out, r)
+            res.append((off == ok == st["lenient_tokens"], rounds_ok(rec, r)[2] is None, st["lenient_tokens"]))
+        return all(x[0] for x in res), all(x[1] for x in res), [x[2] for x in res]
+
+    def swap(name, fn, check):
+        keep = serve.Choice.__dict__[name]
+        setattr(serve.Choice, name, fn)
+        try:
+            return check()
+        finally:
+            setattr(serve.Choice, name, keep)
+    tok_ok, _, n = swap("loose", lambda self, row, t, state: t not in self.eos, lenient_run)
+    caught("lenient.no_ratio", not tok_ok, f"any draft taken: lenient {n}")
+    orig_took = serve.Choice.__dict__["took"]
+
+    def took_uncounted(self, rows):
+        before = self.lenient
+        orig_took(self, rows)
+        self.lenient = before
+    tok_ok, _, n = swap("took", took_uncounted, lenient_run)
+    caught("lenient.not_counted", not tok_ok, f"lenient_tokens {n}")
+    keep_ro = serve.Engine.ratio_of
+    serve.Engine.ratio_of = lambda self, req: 1.0 if keep_ro(self, req) is None else keep_ro(self, req)
+    try:
+        ex = make_engine(ckpt)
+        ex.fake.leaf_every = 2
+        chat(ex, {"messages": msgs, "max_tokens": 80})
+        caught("lenient.choice_at_1", ex.fake.full > 0 or ex.fake.logit_at_calls > 0,
+               f"full-logit forwards {ex.fake.full}, stbl_logit_at calls {ex.fake.logit_at_calls}")
+    finally:
+        serve.Engine.ratio_of = keep_ro
+
+    def draft_only(self, buf, g, toks, q, n_d, leaf, depth, state=None):
+        lt = toks[n_d + 1] if leaf and q == depth - 1 else None
+        if g[q] in (toks[q + 1], lt) or not self.loose(buf[q], toks[q + 1], state):
+            return False
+        g[q] = toks[q + 1]
+        self.loose_rows.add(q)
+        return True
+    _, rounds_good, n = swap("loosen", draft_only, lambda: lenient_run(0.3, {"miss_rank": 2, "leaf_rank": 1}))
+    caught("lenient.leaf_never", not rounds_good, f"lenient {n}")
+
+    def before_exact(self, buf, g, toks, q, n_d, leaf, depth, state=None):
+        if self.loose(buf[q], toks[q + 1], state):
+            g[q] = toks[q + 1]
+            self.loose_rows.add(q)
+            return True
+        return False
+    _, rounds_good, n = swap("loosen", before_exact, lambda: lenient_run(0.3))
+    caught("lenient.before_exact_leaf", not rounds_good, f"lenient {n}")
+    tok_ok, rounds_good, n = lenient_run(0.3, None, EosNear)
+    say("lenient.end_token_refused", tok_ok and rounds_good, f"the end token always second, 0.2 below the top: lenient {n}")
+    tok_ok, _, n = swap("loose", lambda self, row, t, state: float(row[t]) >= float(row.max()) + self.ln_r, lambda: lenient_run(0.3, None, EosNear))
+    caught("lenient.end_token", not tok_ok, f"end tokens not refused: lenient {n}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
+    ap.add_argument("--only", help="comma-separated check groups (default: all)")
+    a = ap.parse_args()
+    os.environ["STBL_OFFICIAL"] = a.ckpt
+    groups = {"p1": check_p1, "p2": check_p2, "ckpt": check_ckpt, "p3": check_p3, "sample": check_sampling, "io": check_stream_io,
+              "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
+              "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
+              "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
+              "procs": check_procs, "budget": check_budget, "cmpl_lp": check_cmpl_lp,
+              "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj}
+    with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
+        for name, fn in groups.items():
+            if not a.only or name in a.only.split(","):
+                fn(a.ckpt)
+    print(f"test_serve: {RESULTS['fail']} failed, {RESULTS['uncaught']} counter-examples not caught")
+    sys.exit(1 if RESULTS["fail"] or RESULTS["uncaught"] else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1034 @@
+"""stblarge run / serve end to end on stand-ins (no GPU, no weights, no network): the engine library is test_serve.py's FakeLib
+(its tokens come from a hash of the whole sequence), the Hugging Face Hub a stand-in package serving a small repo from a local
+directory (it logs every request and byte), the copies a stand-in converter of a test model (fakeconv: two steps, an
+intermediate one), each command a real `stblarge` process (this file's --child mode puts the stand-ins in and runs cli.py).
+
+usage: test_cli_run.py CKPT_DIR [--only pins,fetch,chat,pipe,trace] [--base TREE]
+  CKPT_DIR: config.json (model_type qwen4_exp) and the checkpoint's chat_template.jinja.
+  pins   every model.json pins the Hugging Face revision the engine was checked with
+  fetch  where a model is found, fetched and converted (A-F), the free space (H), serve while it prepares (G)
+  chat   the chat in a pseudo-terminal: line editing, history, several lines, Ctrl+C, the / commands, /save and /load
+  pipe   a prompt from stdin, alone and before PROMPT words
+  trace  with --base: one prompt (-p) gives the same library calls and output as the tree TREE's cli.py
+Each check prints PASS / FAIL, each counter-example caught / NOT CAUGHT; exit 0 only when all pass and all are caught. One
+process at a time; each child is single-threaded but for stblarge's progress line.
+"""
+
+import argparse
+import ctypes
+import errno
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+THIS = os.path.abspath(__file__)
+PY = sys.executable
+RESULTS = {"fail": 0, "uncaught": 0}
+PIN = "a" * 40          # the revision fakeconv's model.json pins
+NEWER = "b" * 40        # a later revision of the stand-in repo
+REPO = "test-org/FakeConv"
+
+
+def say(name, ok, detail=""):
+    print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}", flush=True)
+    RESULTS["fail"] += not ok
+
+
+def caught(name, ok, detail=""):
+    print(f"{'caught' if ok else 'NOT CAUGHT'} {name}: {detail}", flush=True)
+    RESULTS["uncaught"] += not ok
+
+
+# ---------------------------------------------------------------- the child: stblarge with its stand-ins
+class Tracer:
+    """Every library call after it returns: its name, integer arguments, token arrays in and out ("addr" for a buffer)."""
+
+    def __init__(self, lib, log):
+        self._lib, self._log = lib, log
+
+    @staticmethod
+    def enc(x):
+        if isinstance(x, ctypes.Array):
+            if x._type_ is ctypes.c_char:
+                return "chars"
+            return [None if v != v else v for v in x] if x._type_ in (ctypes.c_float, ctypes.c_double) else list(x)
+        if hasattr(x, "_obj"):
+            return x._obj.value
+        if isinstance(x, bool) or x is None:
+            return x
+        if isinstance(x, int):
+            return x if abs(x) < 2 ** 31 else "addr"
+        return "f" if isinstance(x, float) else type(x).__name__
+
+    def __getattr__(self, name):
+        f = getattr(self._lib, name)
+
+        def call(*a):
+            r = f(*a)
+            self._log.append([name] + [self.enc(x) for x in a] + ["->", self.enc(r)])
+            return r
+        return call
+
+
+def child(tree, argv):
+    """`stblarge ARGV` with TREE's cli.py, the engine library and the tokenizer replaced by test_serve.py's stand-ins (this file's
+    directory), FAKE_* from the environment: STEP_DELAY / OPEN_DELAY (seconds), SCRIPT (the model's answer), LEAF_EVERY, TRACE
+    (a file for the library calls), FREE_GB (what statvfs reports)."""
+    sys.path.insert(0, os.path.join(tree, "stbl"))
+    import serve  # noqa: F401  (TREE's, before test_serve puts its own directory first)
+    import cli
+    spec = importlib.util.spec_from_file_location("test_serve", os.path.join(HERE, "test_serve.py"))
+    ts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ts)
+    model = ts.Model()
+    if os.environ.get("FAKE_SCRIPT"):
+        model.script = ts.FakeTok().encode(os.environ["FAKE_SCRIPT"]) + [ts.EOS]
+    lib = ts.FakeLib(model)
+    lib.step_delay = float(os.environ.get("FAKE_STEP_DELAY") or 0)
+    lib.leaf_every = int(os.environ.get("FAKE_LEAF_EVERY") or 2)
+    if os.environ.get("FAKE_OPEN_DELAY"):
+        real_open = lib.stbl_open
+        lib.stbl_open = lambda *a: (time.sleep(float(os.environ["FAKE_OPEN_DELAY"])), real_open(*a))[1]
+    log = []
+    proxy = ts.LibProxy(lib)
+    work = tempfile.mkdtemp(prefix="stbl-fake-lib-")
+    so = os.path.join(work, "libstbl.so")
+    open(so, "wb").write(b"fake")
+    real = ctypes.CDLL
+    ctypes.CDLL = lambda name, *a, **k: (Tracer(proxy, log) if os.environ.get("FAKE_TRACE") else proxy) if name == so else real(name, *a, **k)
+    serve.Tok = lambda ck: ts.FakeTok()
+    if os.environ.get("FAKE_FREE_GB"):
+        st = os.statvfs
+        gb = float(os.environ["FAKE_FREE_GB"])
+        os.statvfs = lambda p: type("SV", (), {"f_bavail": int(gb * 1e9 / 4096), "f_frsize": 4096, "f_bsize": 4096})() if os.path.exists(p) else st(p)
+    if os.environ.get("FAKE_TRACE"):
+        import atexit
+        atexit.register(lambda: json.dump(log, open(os.environ["FAKE_TRACE"], "w")))
+    broken = os.environ.get("FAKE_BROKEN", "")  # counter-examples: one rule of cli.py / chat_cli.py turned off
+    import chat_cli
+    if broken == "copy_state":  # a copy counts as made once its directory is there (no manifest needed)
+        cli.copy_state = lambda step, ck: ("done", "") if os.path.isdir(ck + step["copy"]) else ("to do", "")
+    elif broken == "missing_files":  # a checkpoint counts as whole whatever it lacks
+        cli.missing_files = lambda d: []
+    elif broken == "locate":  # nothing is looked for where it already is
+        cli.locate = lambda m, r: (None, [cli.repo_cache(m)], [])
+    elif broken == "stop":  # Ctrl+C stops the display only
+        chat_cli.Stop.alive = lambda self: True
+    elif broken == "load":  # /load keeps the messages, not the engine state
+        real_load = chat_cli.Chat.load
+        chat_cli.Chat.load = lambda self, name: (real_load(self, name), self.eng.drop(self.sid))[0]
+    if argv and argv[0] in ("run", "serve") and "--lib" not in argv:
+        argv = [*argv, "--lib", so]
+    sys.argv = ["stblarge", *argv]
+    cli.main()
+
+
+# ---------------------------------------------------------------- stand-in Hub, stand-in converter, test model
+STUB_HUB = r'''
+"""A stand-in huggingface_hub: the repo in STUB_REMOTE (a directory of files, its revision STUB_REMOTE_REV) downloaded into
+the cache layout (blobs, snapshots, refs) in chunks, a stopped one resumed from its .incomplete part; STUB_LOG gets a JSON line
+per request (kind, repo, bytes sent)."""
+import hashlib, json, os, time
+from . import errors
+
+def _cache():
+    if os.environ.get("HF_HUB_CACHE"):
+        return os.environ["HF_HUB_CACHE"]
+    return os.path.join(os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface"), "hub")
+
+def _log(kind, repo, n=0):
+    with open(os.environ["STUB_LOG"], "a") as f:
+        f.write(json.dumps({"kind": kind, "repo": repo, "bytes": n}) + "\n")
+
+def _offline():
+    if os.environ.get("HF_HUB_OFFLINE") == "1" or os.environ.get("HF_ENDPOINT", "").endswith(":9"):
+        raise errors.LocalEntryNotFoundError("offline or unreachable")
+
+def _remote(repo):
+    if repo != os.environ.get("STUB_REPO"):
+        raise errors.RepositoryNotFoundError(repo)
+    return os.environ["STUB_REMOTE"]
+
+def _fetch(repo, name, rev):
+    src = os.path.join(_remote(repo), name)
+    data_len = os.path.getsize(src)
+    base = os.path.join(_cache(), "models--" + repo.replace("/", "--"))
+    blob = os.path.join(base, "blobs", hashlib.sha256(open(src, "rb").read()).hexdigest())
+    snap = os.path.join(base, "snapshots", rev, name)
+    os.makedirs(os.path.dirname(blob), exist_ok=True)
+    os.makedirs(os.path.dirname(snap), exist_ok=True)
+    sent = 0
+    if not os.path.isfile(blob):
+        part = blob + ".incomplete"
+        have = os.path.getsize(part) if os.path.isfile(part) else 0
+        with open(src, "rb") as s, open(part, "ab") as d:
+            s.seek(have)
+            while True:
+                chunk = s.read(int(os.environ.get("STUB_CHUNK", "65536")))
+                if not chunk:
+                    break
+                d.write(chunk)
+                d.flush()
+                sent += len(chunk)
+                time.sleep(float(os.environ.get("STUB_CHUNK_DELAY", "0")))
+        os.replace(part, blob)
+    if not os.path.lexists(snap):
+        os.symlink(os.path.relpath(blob, os.path.dirname(snap)), snap)
+    return snap, sent
+
+def snapshot_download(repo_id, revision=None, local_files_only=False, **kw):
+    _offline()
+    rev = revision or os.environ["STUB_REMOTE_REV"]
+    _remote(repo_id)
+    if revision and revision not in (os.environ["STUB_REMOTE_REV"], os.environ.get("STUB_PIN", "")):
+        raise errors.RevisionNotFoundError(revision)
+    base = os.path.join(_cache(), "models--" + repo_id.replace("/", "--"))
+    total = 0
+    try:
+        for root, _, files in os.walk(_remote(repo_id)):
+            for f in sorted(files):
+                name = os.path.relpath(os.path.join(root, f), _remote(repo_id))
+                _, n = _fetch(repo_id, name, rev)
+                total += n
+    finally:
+        _log("snapshot_download", repo_id, total)
+    os.makedirs(os.path.join(base, "refs"), exist_ok=True)
+    if not revision:
+        open(os.path.join(base, "refs", "main"), "w").write(rev)
+    return os.path.join(base, "snapshots", rev)
+
+def hf_hub_download(repo_id, filename, revision=None, **kw):
+    _offline()
+    snap, n = _fetch(repo_id, filename, revision or os.environ["STUB_REMOTE_REV"])
+    _log("hf_hub_download", repo_id, n)
+    return snap
+
+class _S:
+    def __init__(self, size):
+        self.size = size
+
+class _Info:
+    def __init__(self, sizes, sha):
+        self.siblings, self.sha = [_S(n) for n in sizes], sha
+
+class HfApi:
+    def model_info(self, repo_id, revision=None, files_metadata=False, **kw):
+        _offline()
+        r = _remote(repo_id)
+        _log("model_info", repo_id)
+        sizes = [os.path.getsize(os.path.join(root, f)) for root, _, fs in os.walk(r) for f in fs]
+        return _Info(sizes, os.environ["STUB_REMOTE_REV"])
+'''
+STUB_ERRORS = '''
+class HfHubHTTPError(OSError): pass
+class RepositoryNotFoundError(HfHubHTTPError): pass
+class GatedRepoError(RepositoryNotFoundError): pass
+class RevisionNotFoundError(HfHubHTTPError): pass
+class EntryNotFoundError(Exception): pass
+class LocalEntryNotFoundError(FileNotFoundError, EntryNotFoundError): pass
+class HFValidationError(ValueError): pass
+'''
+FAKE_CONVERT = r'''
+"""fake_convert.py KIND SRC OUT: a stand-in converter with the real ones' contract (convert_common.h, f12conv.cpp): each "layer"
+(a file of SRC: the checkpoint's shards, or the intermediate copy's layers) written as Lnn.part, renamed, recorded in
+progress.tsv; a rerun goes on after progress.tsv's last layer; the manifest last (its format line and the checkpoint's shard
+sizes). FAKE_CONV_LOG gets a line per run (kind, layers skipped, layers made); FAKE_CONV_DELAY seconds between layers."""
+import hashlib, json, os, sys, time
+kind, src, out = sys.argv[1:4]
+ckpt = src if kind == "mid" else src[:-len(".mid")]
+os.makedirs(out, exist_ok=True)
+idx = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
+shards = sorted(set(idx.values()))
+inputs = [os.path.join(ckpt, s) for s in shards] if kind == "mid" else [os.path.join(src, f"L{i:02d}") for i in range(len(shards))]
+prog = os.path.join(out, "progress.tsv")
+done = len(open(prog).read().splitlines()) if os.path.isfile(prog) else 0
+made = 0
+for i, p in enumerate(inputs):
+    if i < done:
+        continue
+    data = open(p, "rb").read()
+    body = hashlib.sha256(kind.encode() + data).digest() * (len(data) // 32 + 1)
+    part = os.path.join(out, f"L{i:02d}.part")
+    with open(part, "wb") as f:
+        f.write(body[:len(data)])
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, os.path.join(out, f"L{i:02d}"))
+    with open(prog, "a") as f:
+        f.write(f"{i}\n")
+    made += 1
+    time.sleep(float(os.environ.get("FAKE_CONV_DELAY", "0")))
+with open(os.environ["FAKE_CONV_LOG"], "a") as f:
+    f.write(json.dumps({"kind": kind, "skipped": done, "made": made}) + "\n")
+with open(os.path.join(out, kind + ".manifest.part"), "w") as f:
+    f.write(f"fake-{kind} 1\n" + "".join(f"shard {s} {os.path.getsize(os.path.join(ckpt, s))}\n" for s in shards))
+os.replace(os.path.join(out, kind + ".manifest.part"), os.path.join(out, kind + ".manifest"))
+'''
+
+
+def fake_model_json(gb):
+    return {"architecture": "FakeConvForCausalLM", "dir": "~/models/FakeConv", "repo": REPO, "revision": PIN, "download": "about 0 GB",
+            "convert": [
+                {"name": "mid", "copy": ".mid", "done": "mid.manifest", "format": "fake-mid 1", "until": "fin", "gb": gb, "need_gb": 2 * gb,
+                 "run": ["{python}", "-B", "{stbl}/fake_convert.py", "mid", "{ckpt}", "{ckpt}.mid"]},
+                {"name": "fin", "copy": ".fin", "done": "fin.manifest", "format": "fake-fin 1", "switch": "STBL_FAKE_FIN", "gb": gb,
+                 "need_gb": 2 * gb, "run": ["{python}", "-B", "{stbl}/fake_convert.py", "fin", "{ckpt}.mid", "{ckpt}.fin"]}]}
+
+
+class World:
+    """One test's world: a tree (this tree's Python, plus the test model), a HOME, a stand-in Hub serving the repo, logs."""
+
+    def __init__(self, root, ckpt, name, shard_kb=192, seed=None):
+        self.root = os.path.join(root, name)
+        self.tree, self.home = os.path.join(self.root, "tree"), os.path.join(self.root, "home")
+        src = os.path.dirname(HERE)
+        stbl = os.path.join(self.tree, "stbl")
+        os.makedirs(stbl)
+        for f in os.listdir(HERE):
+            if f.endswith(".py"):
+                shutil.copy(os.path.join(HERE, f), stbl)
+        for t in os.listdir(os.path.join(HERE, "models")):
+            d = os.path.join(HERE, "models", t)
+            if os.path.isfile(os.path.join(d, "model.json")):
+                os.makedirs(os.path.join(stbl, "models", t))
+                for f in ("model.json", "chat.py", "tools.py"):
+                    shutil.copy(os.path.join(d, f), os.path.join(stbl, "models", t))
+        fk = os.path.join(stbl, "models", "fakeconv")
+        os.makedirs(fk)
+        for f in ("chat.py", "tools.py"):
+            shutil.copy(os.path.join(HERE, "models", "qwen4_exp", f), fk)
+        self.shard = shard_kb * 1024
+        json.dump(fake_model_json(3 * self.shard / 1e9), open(os.path.join(fk, "model.json"), "w"))
+        open(os.path.join(stbl, "fake_convert.py"), "w").write(FAKE_CONVERT)
+        hub = os.path.join(self.root, "stub", "huggingface_hub")
+        os.makedirs(hub)
+        open(os.path.join(hub, "__init__.py"), "w").write(STUB_HUB)
+        open(os.path.join(hub, "errors.py"), "w").write(STUB_ERRORS)
+        self.remote = os.path.join(self.root, "remote")
+        os.makedirs(self.remote)
+        rng = __import__("random").Random(seed or name)
+        json.dump({"model_type": "fakeconv"}, open(os.path.join(self.remote, "config.json"), "w"))
+        shutil.copy(os.path.join(ckpt, "chat_template.jinja"), self.remote)
+        open(os.path.join(self.remote, "tokenizer.json"), "w").write("{}")
+        shards = [f"model-0000{i + 1}-of-00003.safetensors" for i in range(3)]
+        json.dump({"weight_map": {f"w{i}": s for i, s in enumerate(shards)}}, open(os.path.join(self.remote, "model.safetensors.index.json"), "w"))
+        for s in shards:
+            open(os.path.join(self.remote, s), "wb").write(bytes(rng.getrandbits(8) for _ in range(self.shard)))
+        self.logs = os.path.join(self.root, "logs")
+        os.makedirs(self.logs)
+        self.n = 0
+
+    def env(self, **kw):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "STUB_", "FAKE_", "XDG_"))}
+        e.update({"HOME": self.home, "PYTHONPATH": os.path.join(self.root, "stub"), "PYTHONDONTWRITEBYTECODE": "1",
+                  "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "STUB_REMOTE": self.remote, "STUB_REPO": REPO,
+                  "STUB_REMOTE_REV": PIN, "STUB_PIN": PIN, "STUB_LOG": os.path.join(self.logs, "hub.jsonl"),
+                  "FAKE_CONV_LOG": os.path.join(self.logs, "conv.jsonl"), "TERM": "xterm"})
+        e.update({k: str(v) for k, v in kw.items()})
+        return e
+
+    def counts(self):
+        """(download requests, bytes downloaded, converter runs, metadata requests) so far; reset()."""
+        def lines(f):
+            p = os.path.join(self.logs, f)
+            return [json.loads(x) for x in open(p).read().splitlines()] if os.path.isfile(p) else []
+        hub, conv = lines("hub.jsonl"), lines("conv.jsonl")
+        dl = [x for x in hub if x["kind"] in ("snapshot_download", "hf_hub_download")]
+        return len(dl), sum(x["bytes"] for x in dl), len(conv), sum(x["kind"] == "model_info" for x in hub), conv
+
+    def reset(self):
+        for f in ("hub.jsonl", "conv.jsonl"):
+            p = os.path.join(self.logs, f)
+            if os.path.isfile(p):
+                os.replace(p, p + f".{time.monotonic_ns()}")  # kept, out of the way
+
+    def run(self, args, timeout=120, stdin=b"", interrupt=None, **env):
+        """A child stblarge (pipes); interrupt: (a regex on stderr, then SIGINT to its PID)."""
+        p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", self.tree, *args], env=self.env(**env), cwd=self.root,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if interrupt:
+            rx, delay = interrupt
+            os.set_blocking(p.stderr.fileno(), False)
+            p.stdin.close()
+            err, t0 = b"", time.monotonic()
+            while time.monotonic() - t0 < timeout and not re.search(rx.encode(), err) and p.poll() is None:
+                select.select([p.stderr], [], [], 0.05)
+                err += p.stderr.read() or b""
+            time.sleep(delay)
+            p.send_signal(signal.SIGINT)  # its own PID (nice execs python in place)
+            out, e2 = p.communicate(timeout=timeout)
+            return p.returncode, out.decode(), (err + e2).decode()
+        try:
+            out, err = p.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+            err += b"\n(timed out)"
+        return p.returncode, out.decode(), err.decode()
+
+
+def tree_bytes(d):
+    """{relative path: sha256} of the files under d (links followed)."""
+    res = {}
+    for root, _, files in os.walk(d):
+        for f in files:
+            p = os.path.join(root, f)
+            if not f.endswith((".log", ".part", ".incomplete")):
+                res[os.path.relpath(p, d)] = hashlib.sha256(open(p, "rb").read()).hexdigest()
+    return res
+
+
+def check_fetch(ckpt, root):
+    cache = lambda w: os.path.join(w.home, ".cache", "huggingface", "hub")  # noqa: E731
+    snap = lambda w, rev=PIN: os.path.join(cache(w), "models--test-org--FakeConv", "snapshots", rev)  # noqa: E731
+    P = ["-p", "hi", "-n", "12"]
+
+    # A1: nothing here: one download, both copies, an answer; the same command again: no download, no conversion, no request
+    w = World(root, ckpt, "a1")
+    rc, out, err = w.run(["run", REPO, *P])
+    dl, nb, cv, mi, _ = w.counts()
+    total = sum(os.path.getsize(os.path.join(w.remote, f)) for f in os.listdir(w.remote))
+    say("A1.first_run", rc == 0 and dl == 1 and nb == total and cv == 2 and out.strip() != "",
+        f"rc {rc}, downloads {dl}, bytes {nb} of {total}, converter runs {cv}, answer {out.strip()[:20]!r}; {err.strip().splitlines()[-1:]}")
+    say("A1.says_size_and_place", re.search(r"fetching test-org/FakeConv .* into .*hub, revision aaaaaaa", err) is not None
+        and "making its copies now" in err, "")
+    ref_fin = tree_bytes(snap(w) + ".fin")
+    w.reset()
+    rc, out2, err = w.run(["run", REPO, *P])
+    dl, nb, cv, mi, _ = w.counts()
+    say("A1.again_nothing_redone", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0) and out2 == out
+        and "nothing to download" in err and "its copies are made" in err, f"rc {rc}, downloads {dl}, bytes {nb}, converter runs {cv}, metadata {mi}")
+    w.reset()
+    w.run(["run", REPO, *P], FAKE_BROKEN="locate")
+    dl, nb, cv, mi, _ = w.counts()
+    caught("A1.without_the_lookup", dl + mi > 0, f"downloads {dl}, metadata requests {mi}")
+    # A2: the intermediate copy moved away (deleted, as README allows): still nothing redone
+    os.replace(snap(w) + ".mid", os.path.join(w.root, "mid-moved-away"))
+    w.reset()
+    rc, out3, err = w.run(["run", REPO, *P])
+    dl, nb, cv, mi, _ = w.counts()
+    say("A2.intermediate_gone_nothing_redone", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0) and out3 == out, f"rc {rc}, {dl} {nb} {cv} {mi}")
+    w.reset()
+    rc, o, err = w.run(["list"])
+    say("A2.list_ready", rc == 0 and "ready   yes" in o and "fin " in o, o.strip().replace("\n", " | ")[:200])
+
+    # A3: in a terminal: the download and each copy on one line rewritten in place (GB so far of all, rate, time left); the
+    # converters' own output into a log beside the copy
+    w = World(root, ckpt, "a3", shard_kb=384)
+    t = Term(w.tree, ["run", REPO, *P], w.env(STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.05", FAKE_CONV_DELAY="1.2"))
+    seen = [t.expect(r"downloading test-org/FakeConv: [\d.]+ of [\d.]+ GB, \d+ MB/s, about \d+ s left", 30) is not None,
+            t.expect(r"copy 1 of 2 \(mid\): [\d.]+ of [\d.]+ GB", 30) is not None, t.expect(r"mid made: [\d.]+ GB in ", 30) is not None,
+            t.expect(r"copy 2 of 2 \(fin\)", 30) is not None, t.expect(r"fin made", 30) is not None]
+    rc = t.wait(60)
+    logs = [os.path.isfile(snap(w) + c + ".log") for c in (".mid", ".fin")]
+    say("A3.terminal_progress", all(seen) and all(logs) and rc == 0 and t.raw.count("\n") < 20,
+        f"lines seen {seen}, converter logs {logs}, rc {rc}, {t.raw.count(chr(10))} lines on the screen")
+
+    # B: downloaded by hand to a directory: given as such, nothing fetched; as the model's own directory: found by repo id
+    w = World(root, ckpt, "b")
+    mine = os.path.join(w.root, "my-download", "FakeConv")
+    shutil.copytree(w.remote, mine)
+    rc, out_b, err = w.run(["run", mine, *P])
+    dl, nb, cv, mi, _ = w.counts()
+    say("B.local_dir", rc == 0 and dl == 0 and mi == 0 and cv == 2 and out_b == out, f"rc {rc}, downloads {dl}, converter runs {cv}")
+    own = os.path.join(w.home, "models", "FakeConv")
+    shutil.copytree(w.remote, own)
+    w.reset()
+    rc, o, err = w.run(["run", REPO, *P])
+    dl, nb, cv, mi, _ = w.counts()
+    say("B.models_dir_by_repo_id", rc == 0 and (dl, mi) == (0, 0) and cv == 2 and f"at {own} (the model's directory" in err,
+        f"rc {rc}, downloads {dl}, converter runs {cv}; {[x for x in err.splitlines() if 'local copy' in x][:1]}")
+    w.reset()
+    rc, o, err = w.run(["run", REPO, "--no-download", *P], HF_HUB_CACHE=os.path.join(w.root, "empty-hub"))
+    dl, nb, cv, mi, _ = w.counts()
+    say("B.no_download_flag_finds_it", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0), f"rc {rc}")
+
+    # C: the cache under another HF_HOME (another user, a service): found there and said
+    w = World(root, ckpt, "c")
+    other = os.path.join(w.root, "service-hf-home")
+    rc, o, err = w.run(["run", REPO, *P], HF_HOME=other)
+    w.reset()
+    rc, o, err = w.run(["run", REPO, *P], HF_HOME=other)
+    dl, nb, cv, mi, _ = w.counts()
+    say("C.hf_home_elsewhere", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0) and os.path.join(other, "hub") in err,
+        [x for x in err.splitlines() if "local copy" in x][:1])
+    w.reset()
+    rc, o, err = w.run(["run", REPO, "--no-download", *P])  # the default HOME cache: not there
+    say("C.not_there_says_where_looked", rc != 0 and "is not here whole" in err and "give that directory" in err and w.counts()[0] == 0,
+        err.strip().splitlines()[-1][:160])
+
+    # D: a newer upstream revision: nothing pulled while the pinned one is here; a download says it; only another revision
+    # here (not the pinned one): used, said, not downloaded again
+    w = World(root, ckpt, "d")
+    rc, o, err = w.run(["run", REPO, *P])
+    w.reset()
+    rc, o, err = w.run(["run", REPO, *P], STUB_REMOTE_REV=NEWER)
+    dl, nb, cv, mi, _ = w.counts()
+    say("D.newer_upstream_not_pulled", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0), f"rc {rc}, {dl} {nb} {cv} {mi}")
+    w2 = World(root, ckpt, "d2")
+    rc, o, err = w2.run(["run", REPO, *P], STUB_REMOTE_REV=NEWER)
+    say("D.download_says_newer", rc == 0 and "the Hub has a newer revision (bbbbbbb)" in err and os.path.isdir(snap(w2)),
+        [x for x in err.splitlines() if "newer" in x][:1])
+    w3 = World(root, ckpt, "d3")
+    rc, o, err = w3.run(["run", REPO, "--revision", NEWER, *P], STUB_REMOTE_REV=NEWER)  # only the newer revision here
+    w3.reset()
+    rc, o, err = w3.run(["run", REPO, *P], STUB_REMOTE_REV=NEWER)
+    dl, nb, cv, mi, _ = w3.counts()
+    say("D.other_revision_here_used", rc == 0 and (dl, nb, mi) == (0, 0, 0) and "not the aaaaaaa this engine was checked with" in err,
+        f"rc {rc}, downloads {dl}, converter runs {cv}")
+
+    # E: a download stopped part of the way: the rerun fetches the rest only, the files are the source's bytes; a half copy is
+    # not taken as made; a stopped conversion goes on with the layers it had not made; the copies equal a run in one go
+    w = World(root, ckpt, "e", shard_kb=384)
+    rc, o, err = w.run(["run", REPO, *P], interrupt=(r"fetching", 0.6), STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.02")
+    part = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(cache(w)) for f in fs if not os.path.islink(os.path.join(r, f)))
+    say("E.download_stopped", rc == 130 and "resumes the download" in err and 0 < part < total * 2, f"rc {rc}, {part} bytes kept")
+    rc, o, err = w.run(["run", REPO, "--no-download", *P])
+    say("E.part_not_taken_as_whole", rc != 0 and "not here whole" in err, err.strip().splitlines()[-1][:120] if err.strip() else "")
+    rc, o, err = w.run(["run", REPO, "--no-download", "--no-convert", *P], FAKE_BROKEN="missing_files")
+    caught("E.part_taken_as_whole_without_the_check", "not here whole" not in err, f"rc {rc}")
+    w.reset()
+    rc, o, err = w.run(["run", REPO, *P], interrupt=(r"making its copies", 1.0), FAKE_CONV_DELAY="0.6")
+    dl, nb, cv, mi, conv = w.counts()
+    total_e = sum(os.path.getsize(os.path.join(w.remote, f)) for f in os.listdir(w.remote))
+    say("E.download_resumed", dl == 1 and 0 < nb < total_e and nb + part >= total_e and tree_bytes(snap(w)) == tree_bytes(w.remote),
+        f"second download {nb} bytes (of {total_e}; {part} kept before), snapshot equals the source {tree_bytes(snap(w)) == tree_bytes(w.remote)}")
+    half = os.path.isdir(snap(w) + ".mid") and not os.path.isfile(os.path.join(snap(w) + ".mid", "mid.manifest"))
+    say("E.conversion_stopped_half_copy_not_made", rc == 130 and half, f"rc {rc}, a half copy without its manifest {half}")
+    w.reset()
+    w.run(["run", REPO, "--no-download", *P], FAKE_BROKEN="copy_state", STBL_FAKE_FIN="0")  # fin pointed elsewhere: mid alone
+    caught("E.half_copy_taken_as_made_without_the_manifest_rule", w.counts()[2] == 0, f"converter runs {w.counts()[2]}")
+    w.reset()
+    rc, o, err = w.run(["run", REPO, *P])
+    dl, nb, cv, mi, conv = w.counts()
+    skipped = conv[0]["skipped"] if conv else -1
+    ref = World(root, ckpt, "e-ref", shard_kb=384, seed="e")  # the same repo, made in one go
+    rc2, o2, _ = ref.run(["run", REPO, *P])
+    same = tree_bytes(snap(w) + ".fin") == tree_bytes(snap(ref) + ".fin") and tree_bytes(snap(w) + ".mid") == tree_bytes(snap(ref) + ".mid")
+    say("E.conversion_resumed_same_bytes", rc == 0 and dl == 0 and skipped > 0 and same and o == o2,
+        f"rc {rc}, downloads {dl}, layers skipped by the rerun {skipped}, copies equal a run in one go {same}")
+
+    # F: offline with every file here: no request at all
+    w = World(root, ckpt, "f")
+    rc, o, err = w.run(["run", REPO, *P])
+    w.reset()
+    for env, name in (({"HF_HUB_OFFLINE": "1"}, "HF_HUB_OFFLINE"), ({"HF_ENDPOINT": "http://127.0.0.1:9"}, "unreachable")):
+        rc, o, err = w.run(["run", REPO, *P], **env)
+        dl, nb, cv, mi, _ = w.counts()
+        say(f"F.offline_{name}", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0), f"rc {rc}, requests {dl + mi}")
+
+    # H: not enough free space: said before any download or conversion, with how much is short
+    w = World(root, ckpt, "h")
+    rc, o, err = w.run(["run", REPO, *P], FAKE_FREE_GB="0.0000001")
+    dl, nb, cv, mi, _ = w.counts()
+    say("H.space_before_download", rc != 0 and dl == 0 and cv == 0 and re.search(r"GB short", err) is not None, err.strip().splitlines()[-1][:160])
+    mine = os.path.join(w.root, "dl", "FakeConv")
+    shutil.copytree(w.remote, mine)
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="0.0000001")
+    say("H.space_before_conversion", rc != 0 and w.counts()[2] == 0 and "GB short" in err and "--no-convert" in err, err.strip().splitlines()[-1][:160])
+    rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001")
+    say("H.no_convert_runs", rc == 0 and w.counts()[2] == 0 and "not made yet" in err, f"rc {rc}")
+
+    # G: serve: the port answers 503 while the model is fetched and converted, then the model answers
+    w = World(root, ckpt, "g", shard_kb=384)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", w.tree, "serve", REPO, "--port", str(port), "--no-warm"],
+                         env=w.env(STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.01", FAKE_CONV_DELAY="0.3"), cwd=w.root,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    codes, t0, body = [], time.monotonic(), None
+    while time.monotonic() - t0 < 120 and p.poll() is None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                codes.append(r.status)
+                break
+        except urllib.error.HTTPError as e:
+            codes.append(e.code)
+        except OSError:
+            codes.append(0)
+        time.sleep(0.2)
+    if codes and codes[-1] == 200:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 12}).encode(), {"Content-Type": "application/json"})
+        body = json.loads(urllib.request.urlopen(req, timeout=60).read())
+    p.send_signal(signal.SIGTERM)  # its PID
+    log = p.communicate(timeout=60)[0].decode()
+    dl, nb, cv, mi, _ = w.counts()
+    say("G.serve_503_while_preparing", codes.count(503) >= 3 and codes[-1] == 200 and dl == 1 and cv == 2 and body is not None,
+        f"health {codes.count(503)} x 503 then {codes[-1] if codes else None}; downloads {dl}, converter runs {cv}; "
+        f"answer {((body or {}).get('choices') or [{}])[0].get('message', {}).get('content', '')[:16]!r}")
+    ok = "fetching test-org/FakeConv" in log and "making its copies now" in log and "listening on" in log
+    say("G.serve_log_progress", ok, "" if ok else log.strip().splitlines()[-4:])
+    w2 = World(root, ckpt, "g2")
+    r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", w2.tree, "serve", REPO, "--port", str(port), "--no-download"],
+                       env=w2.env(), cwd=w2.root, capture_output=True, text=True, timeout=60)
+    say("G.serve_no_download_exits", r.returncode != 0 and "--no-download is set" in r.stderr and w2.counts()[0] == 0,
+        f"rc {r.returncode}; {r.stderr.strip().splitlines()[-1:]}")
+
+
+# ---------------------------------------------------------------- the chat in a pseudo-terminal
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Z0-9]|\x1b[=>]|\r|\x07")
+
+
+class Term:
+    """A child stblarge on a pseudo-terminal (its controlling terminal: Ctrl+C is a SIGINT from the line discipline)."""
+
+    def __init__(self, tree, args, env):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            try:
+                os.execve(PY, [PY, "-B", THIS, "--child", tree, *args], env)
+            finally:
+                os._exit(127)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
+        self.raw, self.mark, self.rc = "", 0, None
+
+    def pump(self, t):
+        r, _, _ = select.select([self.fd], [], [], t)
+        if r:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError as e:
+                if e.errno != errno.EIO:
+                    raise
+                data = b""
+            self.raw += data.decode("utf-8", "replace")
+            return bool(data)
+        return False
+
+    @property
+    def text(self):
+        return ANSI.sub("", self.raw)
+
+    def expect(self, rx, timeout=20):
+        """The match of rx in the screen text after the last match (None on timeout)."""
+        t0 = time.monotonic()
+        while True:
+            m = re.compile(rx, re.S).search(self.text, self.mark)
+            if m:
+                self.mark = m.end()
+                return m
+            if time.monotonic() - t0 > timeout or (not self.pump(0.1) and self.done()):
+                return None
+
+    def send(self, s):
+        os.write(self.fd, s.encode())
+
+    def done(self):
+        if self.rc is None:
+            pid, st = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.rc = os.waitstatus_to_exitcode(st)
+        return self.rc is not None
+
+    def wait(self, timeout=20):
+        t0 = time.monotonic()
+        while not self.done():
+            self.pump(0.1)
+            if time.monotonic() - t0 > timeout:
+                os.kill(self.pid, signal.SIGKILL)  # its PID
+                os.waitpid(self.pid, 0)
+                self.rc = "killed"
+        while self.pump(0.05):
+            pass
+        return self.rc
+
+
+class Expect:
+    """The answers the chat must give: the same requests on an engine of the same stand-ins, in this process."""
+
+    def __init__(self, ckpt):
+        sys.path.insert(0, HERE)
+        spec = importlib.util.spec_from_file_location("test_serve_x", os.path.join(HERE, "test_serve.py"))
+        self.ts = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.ts)
+        self.ckpt = ckpt
+
+    def conv(self, turns, n=40, think="chat", system=None, script=None, **extra):
+        """The answer texts to the user messages `turns` in one conversation."""
+        import contextlib
+        with contextlib.redirect_stderr(open(os.devnull, "w")):
+            eng = self.ts.make_engine(self.ckpt)
+            eng.fake.leaf_every = 2
+            if script:
+                eng.model.script = self.ts.FakeTok().encode(script) + [self.ts.EOS]
+            msgs, res, self.ntok = ([{"role": "system", "content": system}] if system else []), [], []
+            for t in turns:
+                msgs.append({"role": "user", "content": t})
+                out, st = eng.chat({"messages": msgs, "max_tokens": n, "thinking_mode": think, **extra}, "cli", None)
+                self.ntok.append(len(out))
+                m = eng.parse(out, think)
+                res.append(m.get("content") or "")
+                msgs.append({"role": "assistant", "content": m.get("content") or "", **({"reasoning_content": m["reasoning_content"]}
+                                                                                          if m.get("reasoning_content") else {})})
+        return res
+
+
+def check_chat(ckpt, root):
+    X = Expect(ckpt)
+    home = os.path.join(root, "chat-home")
+    os.makedirs(home)
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
+    base_env.update({"HOME": home, "TERM": "xterm", "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+    tree = os.path.dirname(HERE)
+    run = ["run", ckpt, "-n", "40", "--state-dir", os.path.join(root, "chat-state")]
+
+    def term(*args, **env):
+        return Term(tree, [*run, *args], {**base_env, **{k: str(v) for k, v in env.items()}})
+
+    def answered(t, text, what):
+        """The answer text shown (its first line at least) and the prompt back."""
+        first = text.split("\n")[0][:30]
+        return t.expect(re.escape(first), 30) is not None and t.expect(r">>> ", 30) is not None
+
+    # P1: one message, Ctrl+D; the history file
+    a_hello = X.conv(["hello"])[0]
+    t = term()
+    ok = t.expect(r"send a message \(/\? for help") and t.expect(r">>> ")
+    t.send("hello\r")
+    ok = ok and answered(t, a_hello, "hello")
+    t.send("\x04")
+    rc = t.wait()
+    hist = os.path.join(home, ".local", "state", "stblarge", "history")
+    say("P1.message_and_ctrl_d", bool(ok) and rc == 0, f"rc {rc}, answer shown {bool(ok)}")
+    say("P1.history_file", os.path.isfile(hist) and "hello" in open(hist, errors="replace").read(), hist)
+
+    # P2: Up brings the line back; Ctrl+A edits it ("ello" -> "hello")
+    a2 = X.conv(["hello", "hello"])
+    t = term()
+    t.expect(r">>> ")
+    t.send("\x1b[A")
+    time.sleep(0.3)
+    t.send("\r")
+    ok1 = answered(t, a2[0], "up")
+    t.send("ello")
+    time.sleep(0.2)
+    t.send("\x01h\r")
+    ok2 = answered(t, a2[1], "ctrl-a")
+    t.send("/bye\r")
+    rc = t.wait()
+    say("P2.history_up", ok1, "")
+    say("P2.line_editing_ctrl_a", ok2 and rc == 0, f"rc {rc}")
+
+    # P3: several lines between triple quotes
+    a3 = X.conv(["line one\nline two"])[0]
+    t = term()
+    t.expect(r">>> ")
+    t.send('"""\r')
+    ok = t.expect(r"\.\.\. ") is not None
+    t.send("line one\r")
+    t.send('line two"""\r')
+    ok = ok and answered(t, a3, "multi")
+    t.send("/bye\r")
+    say("P3.multiline", ok and t.wait() == 0, "")
+
+    # P4: Ctrl+C stops the answer (the engine stops: no forward after it), back at the prompt; the chat goes on; Ctrl+C on an
+    # empty line ends it
+    trace = os.path.join(root, "p4-trace.json")
+    t = term("--verbose", "-n", "400", FAKE_STEP_DELAY="0.1", FAKE_TRACE=trace)
+    t.expect(r">>> ")
+    long_a = X.conv(["tell me"], n=400)[0]
+    n_full = X.ntok[0]
+    t.send("tell me\r")
+    t.expect(re.escape(long_a[:6]), 30)
+    t0 = time.monotonic()
+    t.send("\x03")
+    m = t.expect(r"stopped \(Ctrl\+C\) (\d+) ms after the key", 10)
+    back = t.expect(r">>> ", 10)
+    dt = time.monotonic() - t0
+    stats1 = re.findall(r"generation (\d+) tokens .*?\((\d+) forwards\)", t.text)
+    t.send("go on\r")
+    ok_next = t.expect(r"generation \d+ tokens", 60) is not None and t.expect(r">>> ", 30) is not None
+    stats = re.findall(r"generation (\d+) tokens .*?\((\d+) forwards\)", t.text)
+    t.send("\x03")  # after an answer that ran to its end: a hint, then the second one exits
+    hint = t.expect(r"Use Ctrl \+ c again, Ctrl \+ d or /bye to exit", 10) is not None and t.expect(r">>> ", 10) is not None
+    t.send("\x03")
+    rc = t.wait()
+    ok_next = ok_next and hint
+    calls = json.load(open(trace)) if os.path.isfile(trace) else []
+    fwd = sum(c[0] == "stbl_step_n" for c in calls)
+    n1 = int(stats1[0][0]) if stats1 else -1
+    say("P4.ctrl_c_stops_answer", m is not None and back is not None and 0 < n1 < n_full and dt < 3,
+        f"{n1} of the answer's {n_full} tokens, prompt back after {dt * 1000:.0f} ms (the engine {m.group(1) if m else '?'} ms after the key)")
+    say("P4.engine_stopped", len(stats) == 2 and fwd == sum(int(f) for _, f in stats), f"verify forwards {fwd} = the turns' {[f for _, f in stats]}")
+    say("P4.chat_goes_on_then_ctrl_c_exits", ok_next and rc == 0 and "Traceback" not in t.text, f"rc {rc}")
+    t = term("-n", "400", FAKE_STEP_DELAY="0.1")
+    t.expect(r">>> ")
+    t.send("tell me\r")
+    t.expect(re.escape(long_a[:6]), 30)
+    t.send("\x03")
+    t.expect(r"stopped \(Ctrl\+C\)", 10)
+    t.expect(r">>> ", 10)
+    t.send("\x03")  # the prompt right after a stopped answer: this one exits
+    rc = t.wait()
+    say("P4.stop_then_ctrl_c_on_the_empty_prompt_exits", rc == 0 and "Use Ctrl + c again" not in t.text, f"rc {rc}")
+    t = term("--verbose", "-n", "400", FAKE_STEP_DELAY="0.02", FAKE_BROKEN="stop")
+    t.expect(r">>> ")
+    t.send("tell me\r")
+    t.expect(re.escape(long_a[:6]), 30)
+    t.send("\x03")
+    m = t.expect(r"generation (\d+) tokens", 60)
+    t.send("/bye\r")
+    t.wait()
+    caught("P4.display_only_stop", m is not None and int(m.group(1)) == n_full,
+           f"{m.group(1) if m else '?'} tokens (the whole answer: {n_full}) after Ctrl+C when only the display stops")
+
+    # P5: Ctrl+C drops a typed line and a block of several lines, without ending the chat
+    t = term()
+    t.expect(r">>> ")
+    t.send("abc")
+    time.sleep(0.3)
+    t.send("\x03")
+    ok = t.expect(r">>> ", 5) is not None
+    t.send('"""\r')
+    t.expect(r"\.\.\. ")
+    t.send("half\r")
+    time.sleep(0.2)
+    t.send("\x03")
+    ok = ok and t.expect(r">>> ", 5) is not None and not t.done()
+    t.send("/bye\r")
+    say("P5.ctrl_c_drops_line", ok and t.wait() == 0, "")
+
+    # P6: the / commands
+    t = term()
+    t.expect(r">>> ")
+    seq = [("/?\r", r"Available Commands.*?/save <name>"), ("/? set\r", r"/set temperature"), ("/set temperature 0.7\r", r"Set parameter 'temperature' to '0.7'"),
+           ("/set top_k 5\r", r"to '5'"), ("/set top_p 0.9\r", r"to '0.9'"), ("/set seed 3\r", r"to '3'"),
+           ("/set temperature -1\r", r"Couldn't set parameter: temperature must be non-negative"),
+           ("/show parameters\r", r"temperature  0\.7.*?top_k        5.*?seed         3")]
+    res = []
+    for cmd, rx in seq:
+        t.send(cmd)
+        res.append(t.expect(rx, 10) is not None)
+        t.expect(r">>> ", 10)
+    a_s = X.conv(["sample"], temperature=0.7, top_k=5, top_p=0.9, seed=3)[0]
+    t.send("sample\r")
+    res.append(answered(t, a_s, "sample"))
+    for cmd, rx in [("/set accept 2\r", r"Couldn't set parameter: draft_accept_ratio must be"), ("/set accept 0.5\r", r"to '0.5'"),
+                    ("/set verbose\r", r"Set 'verbose' mode"), ("go\r", r"accepted leniently \(accept 0\.5\)"),
+                    ("/set quiet\r", r"Set 'quiet' mode"), ("/set accept none\r", r"to 'none'"),
+                    ("/set temperature none\r", r"to 'none'"), ("/set format json\r", r"Set format to 'json' mode"),
+                    ("json please\r", r"json please\s*\n(.*?)\n>>> "), ("/set noformat\r", r"Set 'noformat' mode"),
+                    ("/set think nonsense!\r", r"Couldn't set think"), ("/set think low\r", r"Set 'think' mode to 'low'"),
+                    ("/set nothink\r", r"Set 'nothink' mode"),
+                    ("/set system You are terse.\r", r"Set system message"), ("/show system\r", r"You are terse\."),
+                    ("/show info\r", r"qwen4_exp.*?context     32768"), ("/show context\r", r"\d+ of 32760 tokens"),
+                    ("/clear\r", r"Cleared session context"), ("/show context\r", r"0 of 32760 tokens"),
+                    ("/foo\r", r"Unknown command '/foo'"), ("/set foo 1\r", r"Unknown command '/set foo'")]:
+        t.send(cmd)
+        m = t.expect(rx, 30)
+        res.append(m is not None)
+        if cmd.startswith("json"):
+            try:
+                json.loads(m.group(1))
+            except (ValueError, AttributeError):
+                res[-1] = False
+            continue  # its match took the prompt
+        t.expect(r">>> ", 30)
+    a_c = X.conv(["after clear"], system="You are terse.")[0]
+    t.send("after clear\r")
+    res.append(answered(t, a_c, "clear"))
+    t.send("/bye\r")
+    rc = t.wait()
+    say("P6.commands", all(res) and rc == 0, f"{sum(res)} of {len(res)} steps as expected (first failing: {res.index(False) if False in res else '-'}), rc {rc}")
+
+    # P7: thinking shown between Thinking... and ...done thinking.; --hidethinking hides it; --think=low
+    script = "plan it</think>\n\nThe answer."
+    for args, want, lacks in ((["--think"], r"Thinking\.\.\.\nplan it\n\.\.\.done thinking\.\n\nThe answer\.", None),
+                              (["--think", "--hidethinking"], r"The answer\.", r"Thinking"),
+                              (["--think=low"], r"Thinking\.\.\.", None)):
+        t = term(*args, FAKE_SCRIPT=script)
+        t.expect(r">>> ")
+        t.send("think\r")
+        ok = t.expect(want, 30) is not None and t.expect(r">>> ", 10) is not None
+        t.send("/bye\r")
+        rc = t.wait()
+        ok = ok and rc == 0 and not (lacks and re.search(lacks, t.text))
+        say(f"P7.thinking {' '.join(args)}", ok, f"rc {rc}")
+
+    # P8: /save, exit, /load in a new process: only the new turn is prefilled, the answer is the one of a conversation kept open
+    a8 = X.conv(["q one", "q two"])
+    t = term()
+    t.expect(r">>> ")
+    t.send("q one\r")
+    answered(t, a8[0], "q1")
+    t.send("/save t1\r")
+    ok = t.expect(r"Saved session 't1' \(\d+ messages, (\d+) tokens\)", 10)
+    t.send("/bye\r")
+    t.wait()
+    t = term("--verbose")
+    t.expect(r">>> ")
+    t.send("/load\r")
+    lst = t.expect(r"Saved sessions: t1", 10) is not None
+    t.send("/load t1\r")
+    ld = t.expect(r"Loaded session 't1' \(2 messages, \d+ tokens\): it goes on from its saved state", 10) is not None
+    t.send("q two\r")
+    ok2 = answered(t, a8[1], "q2")
+    m = re.search(r"prefill (\d+) tokens in [\d.]+ s \([\d.]+ tok/s, resumed\)", t.text)
+    t.send("/load nosuch\r")
+    nos = t.expect(r"Couldn't load session 'nosuch'", 10) is not None
+    t.send("/bye\r")
+    rc = t.wait()
+    say("P8.save_load_resumes", bool(ok) and lst and ld and ok2 and m is not None and nos and rc == 0,
+        f"saved {ok.group(1) if ok else '?'} tokens; after /load the turn prefilled {m.group(1) if m else '?'} tokens (resumed)")
+    t = term("--verbose", FAKE_BROKEN="load")
+    t.expect(r">>> ")
+    t.send("/load t1\r")
+    t.expect(r"Loaded session", 10)
+    t.send("q two\r")
+    t.expect(r">>> ", 30)
+    t.send("/bye\r")
+    t.wait()
+    m2 = re.search(r"prefill (\d+) tokens in [\d.]+ s \([\d.]+ tok/s, (\w[^)]*)\)", t.text)
+    caught("P8.load_without_the_state", m2 is not None and m2.group(2) != "resumed",
+           f"prefilled {m2.group(1) if m2 else '?'} tokens ({m2.group(2) if m2 else '?'})")
+
+    # P9: the load's progress line (in place, one line) and Ctrl+C while loading
+    t = Term(tree, [*run, "hi"], {**base_env, "FAKE_OPEN_DELAY": "2.5"})
+    ok = t.expect(r"loading the model \.\.\. [12] s", 10) is not None and t.expect(r"loaded in \d+ s", 10) is not None
+    rc = t.wait(30)
+    say("P9.load_progress", ok and rc == 0 and t.raw.count("\n") < 12, f"rc {rc}, {t.raw.count(chr(10))} lines")
+    t = term(FAKE_OPEN_DELAY="5")
+    t.expect(r"loading the model", 10)
+    t.send("\x03")
+    rc = t.wait(15)
+    say("P9.ctrl_c_while_loading", rc == 130 and "Traceback" not in t.text, f"rc {rc}")
+
+    # P10: the context almost full is said; a turn that does not fit is said and the chat goes on; /clear starts over
+    t = Term(tree, ["run", ckpt, "-n", "60", "--ctx", "330", "--state-dir", os.path.join(root, "chat-state")], base_env)
+    t.expect(r">>> ")
+    warned = full = False
+    for i in range(8):
+        t.send(f"message number {i}\r")
+        m = t.expect(r"(uses \d+ of the 322 tokens of context)|(maximum context length is 322)|(>>> )", 30)
+        if m and m.group(1):
+            warned = True
+            t.expect(r">>> ", 10)
+        if m and m.group(2):
+            full = True
+            t.expect(r">>> ", 10)
+            break
+    t.send("/clear\r")
+    t.expect(r"Cleared", 10)
+    t.send("again\r")
+    ok = t.expect(r">>> ", 30) is not None and "Traceback" not in t.text
+    t.send("/bye\r")
+    rc = t.wait()
+    say("P10.context_full", warned and full and ok and rc == 0, f"warned {warned}, did not fit {full}, rc {rc}")
+
+
+def check_pipe(ckpt, root):
+    X = Expect(ckpt)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
+    env.update({"HOME": os.path.join(root, "pipe-home"), "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"})
+    tree = os.path.dirname(HERE)
+    for stdin, words, want in ((b"hello", [], "hello"), (b"some data", ["sum", "it", "up"], "some data sum it up"),
+                               (b"", ["hello"], "hello")):
+        r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, *words, "-n", "40"], input=stdin,
+                           capture_output=True, env=env, timeout=120)
+        a = X.conv([want])[0]
+        say(f"pipe {stdin[:9]!r} + {words}", r.returncode == 0 and r.stdout.decode() == a + "\n", f"rc {r.returncode}")
+    r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "40"], input=b"ignored",
+                       capture_output=True, env=env, timeout=120)
+    say("pipe: -p does not read stdin", r.returncode == 0 and r.stdout.decode() == X.conv(["hello"])[0] + "\n", "")
+
+
+def check_trace(ckpt, root, base):
+    """-p: the base tree's cli.py and this one's, each in its own process: the same library calls and the same stdout."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
+    env.update({"HOME": os.path.join(root, "trace-home"), "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"})
+    res = {}
+    cases = {"plain": ["-p", "trace this"], "system": ["-p", "trace this", "--system", "You answer in one word."],
+             "thinking": ["-p", "think about it", "--think"], "json": ["-p", "trace this", "--format", "json"]}
+    for tree_name, tree in (("base", base), ("new", os.path.dirname(HERE))):
+        for c, args in cases.items():
+            if tree_name == "base" and c == "json":
+                continue
+            tr = os.path.join(root, f"trace-{tree_name}-{c}.json")
+            r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, *args, "-n", "60"],
+                               capture_output=True, env={**env, "FAKE_TRACE": tr}, timeout=120, stdin=subprocess.DEVNULL)
+            res[tree_name, c] = (r.returncode, r.stdout.decode(), json.load(open(tr)) if os.path.isfile(tr) else None, r.stderr.decode())
+    for c in ("plain", "system", "thinking"):
+        b, n = res["base", c], res["new", c]
+        same_calls = b[2] is not None and b[2] == n[2]
+        same_out = b[1] == n[1] or c == "thinking"  # thinking: the labels around the reasoning changed, the tokens did not
+        say(f"trace.{c}", b[0] == 0 and n[0] == 0 and same_calls and same_out,
+            f"{len(n[2] or [])} library calls, equal {same_calls}; stdout equal {b[1] == n[1]}")
+    j = res["new", "json"]
+    caught("trace.json_differs", j[2] is not None and j[2] != res["base", "plain"][2],
+           f"{len(j[2] or [])} calls, {sum(1 for x in j[2] or [] if x[0] == 'stbl_step_n' and x[4] == 'addr')} forwards with full logits")
+    return res
+
+
+MODEL_PINS = {  # each checkpoint's revision on Hugging Face that the engine was checked with (model.json "revision")
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+    "tencent/Hy4-flash": "09aa8050d4ad90247ce3885f0dcd9ee347133f8d",
+    "zai-org/GLM-5.3-Flash": "2e28dddabe14c6e4a89807fba567e656bb434517",
+    "local-inference-lab/Qwen3.8-Flash-Next-NVFP4": "7c4f1bc1a2d6847e0cbc01ac6b823f00251de8dd",
+    "Qwen/Qwen3.8-Flash-Next": "812d96e10a0dd82b69d749e68693698cf6c36daa",
+}
+
+
+def model_pins(models):
+    """{repo: revision} of every model.json entry and variant (None where it pins none)."""
+    return {x["repo"]: x.get("revision") for v in models.values() for x in v.get("variants", [v])}
+
+
+def check_pins():
+    import model_registry
+    got = model_pins(model_registry.MODELS)
+    say("pins: every model pins the revision it was checked with", got == MODEL_PINS,
+        "; ".join(f"{r} {str(got.get(r))[:7]} (want {p[:7]})" for r, p in MODEL_PINS.items() if got.get(r) != p) or f"{len(got)} models")
+    bad = {k: {**v, "revision": None} if k == "deepseek_v41" else v for k, v in model_registry.MODELS.items()}
+    caught("pins: a model.json without its revision", model_pins(bad) != MODEL_PINS, "deepseek_v41 unpinned")
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--child":
+        return child(sys.argv[2], sys.argv[3:])
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ckpt")
+    ap.add_argument("--only", default="pins,fetch,chat,pipe,trace")
+    ap.add_argument("--base", help="the tree whose cli.py -p is compared with (trace)")
+    a = ap.parse_args()
+    ckpt = os.path.join(tempfile.mkdtemp(prefix="stbl-cli-run-"), "Qwen-test")
+    os.makedirs(ckpt)
+    json.dump({"model_type": "qwen4_exp", "quantization_config": {"quant_method": "modelopt"}}, open(os.path.join(ckpt, "config.json"), "w"))
+    shutil.copy(os.path.join(a.ckpt, "chat_template.jinja"), ckpt)
+    root = os.path.dirname(ckpt)
+    print(f"work: {root}", flush=True)
+    only = a.only.split(",")
+    if "pins" in only:
+        check_pins()
+    if "fetch" in only:
+        check_fetch(ckpt, root)
+    if "chat" in only:
+        check_chat(ckpt, root)
+    if "pipe" in only:
+        check_pipe(ckpt, root)
+    if "trace" in only and a.base:
+        check_trace(ckpt, root, a.base)
+    print(f"test_cli_run: {RESULTS['fail']} failed, {RESULTS['uncaught']} counter-examples not caught")
+    sys.exit(1 if RESULTS["fail"] or RESULTS["uncaught"] else 0)
+
+
+if __name__ == "__main__":
+    main()
