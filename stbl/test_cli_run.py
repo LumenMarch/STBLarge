@@ -89,7 +89,8 @@ class Tracer:
 def child(tree, argv):
     """`stblarge ARGV` with TREE's cli.py, the engine library and the tokenizer replaced by test_serve.py's stand-ins (this file's
     directory), FAKE_* from the environment: STEP_DELAY / OPEN_DELAY (seconds), SCRIPT (the model's answer), LEAF_EVERY, TRACE
-    (a file for the library calls), FREE_GB (what statvfs reports)."""
+    (a file for the library calls), FREE_GB (what statvfs reports), PREFILL_C (seconds each prefill spends in one C call first, as
+    the real library's prefill: Python runs no signal handler meanwhile)."""
     sys.path.insert(0, os.path.join(tree, "stbl"))
     import serve  # noqa: F401  (TREE's, before test_serve puts its own directory first)
     import cli
@@ -102,6 +103,12 @@ def child(tree, argv):
     lib = ts.FakeLib(model)
     lib.step_delay = float(os.environ.get("FAKE_STEP_DELAY") or 0)
     lib.leaf_every = int(os.environ.get("FAKE_LEAF_EVERY") or 2)
+    if os.environ.get("FAKE_PREFILL_C"):
+        work_s, real_prefill = float(os.environ["FAKE_PREFILL_C"]), lib.stbl_prefill
+        t0, n = time.monotonic(), 20000
+        hashlib.pbkdf2_hmac("sha256", b"k", b"s", n)  # one C call; its rate sets the count for the wanted seconds
+        n = max(n, int(n * work_s / max(time.monotonic() - t0, 1e-6)))
+        lib.stbl_prefill = lambda *a: (hashlib.pbkdf2_hmac("sha256", b"k", b"s", n), real_prefill(*a))[1]
     if os.environ.get("FAKE_OPEN_DELAY"):
         real_open = lib.stbl_open
         lib.stbl_open = lambda *a: (time.sleep(float(os.environ["FAKE_OPEN_DELAY"])), real_open(*a))[1]
@@ -130,6 +137,8 @@ def child(tree, argv):
         cli.locate = lambda m, r: (None, [cli.repo_cache(m)], [])
     elif broken == "stop":  # Ctrl+C stops the display only
         chat_cli.Stop.alive = lambda self: True
+    elif broken == "stop_key":  # the key's time taken when Python's handler runs, not when the signal arrives
+        chat_cli.Stop.watch = lambda self: None
     elif broken == "load":  # /load keeps the messages, not the engine state
         real_load = chat_cli.Chat.load
         chat_cli.Chat.load = lambda self, name: (real_load(self, name), self.eng.drop(self.sid))[0]
@@ -629,6 +638,12 @@ class Term:
             if time.monotonic() - t0 > timeout or (not self.pump(0.1) and self.done()):
                 return None
 
+    def wait_quiet(self, s):
+        """Read the screen for s seconds."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < s:
+            self.pump(0.05)
+
     def send(self, s):
         os.write(self.fd, s.encode())
 
@@ -790,6 +805,29 @@ def check_chat(ckpt, root):
     t.wait()
     caught("P4.display_only_stop", m is not None and int(m.group(1)) == n_full,
            f"{m.group(1) if m else '?'} tokens (the whole answer: {n_full}) after Ctrl+C when only the display stops")
+
+    # P4b: Ctrl+C during a prefill (one C call of 1.5 s here, as the real library's): the time shown is from the key, though
+    # Python's handler runs only after the call returns
+    def ctrl_c_in_prefill(**env):
+        t = term("--verbose", "-n", "400", FAKE_PREFILL_C="1.5", **env)
+        t.expect(r">>> ")
+        t.wait_quiet(3)  # a prefill at start (the prompt's prefix) takes its 1.5 s too; typing meanwhile is lost
+        t.send("tell me\r")
+        t.expect(r"tell me", 10)
+        time.sleep(0.5)
+        t0 = time.monotonic()
+        t.send("\x03")
+        m = t.expect(r"stopped \(Ctrl\+C\) (\d+) ms after the key", 30)
+        wall = (time.monotonic() - t0) * 1000
+        t.expect(r">>> ", 10)
+        t.send("/bye\r")
+        rc = t.wait()
+        return (int(m.group(1)) if m else None), wall, rc
+    shown, wall, rc = ctrl_c_in_prefill()
+    say("P4b.ctrl_c_time_from_the_key", shown is not None and shown >= 700 and abs(shown - wall) <= 150 and rc == 0,
+        f"shown {shown} ms, the key to the line {wall:.0f} ms (the key 0.5 s into a 1.5 s prefill call)")
+    shown, wall, rc = ctrl_c_in_prefill(FAKE_BROKEN="stop_key")
+    caught("P4b.key_time_at_the_handler", shown is not None and shown < wall - 500, f"shown {shown} ms, the key to the line {wall:.0f} ms")
 
     # P5: Ctrl+C drops a typed line and a block of several lines, without ending the chat
     t = term()

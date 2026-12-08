@@ -16,6 +16,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 from array import array
 
@@ -126,24 +127,46 @@ class Printer:
 
 
 class Stop:
-    """Ctrl+C while an answer streams: noted (the first press's time), the turn ends at the engine's next verify forward."""
+    """Ctrl+C while an answer streams: the turn ends at the engine's next verify forward. t: when Python's handler ran (the turn
+    stops from then); key: when the signal arrived. Python runs a handler only once the C call in progress returns (a verify
+    forward, or a whole prefill), so the key's time is taken apart: signal.set_wakeup_fd has the signal's C handler write its
+    number to a pipe at once, and a thread reading the pipe notes the time."""
 
     def __init__(self):
-        self.t = None
+        self.t = self.key = None
 
     def __enter__(self):
         self.old = signal.signal(signal.SIGINT, self.on)
+        self.r, self.w = os.pipe()
+        os.set_blocking(self.w, False)
+        self.old_fd = signal.set_wakeup_fd(self.w, warn_on_full_buffer=False)
+        self.reader = threading.Thread(target=self.watch, daemon=True)
+        self.reader.start()
         return self
+
+    def watch(self):
+        try:
+            while b := os.read(self.r, 1):
+                if b[0] == signal.SIGINT and self.key is None:
+                    self.key = time.monotonic()
+        except OSError:
+            pass
 
     def on(self, *_):
         if self.t is None:
             self.t = time.monotonic()
+            if self.key is None:
+                self.key = self.t
 
     def alive(self):
         return self.t is None
 
     def __exit__(self, *exc):
+        signal.set_wakeup_fd(self.old_fd)
         signal.signal(signal.SIGINT, self.old)
+        os.close(self.w)  # the reader's read returns empty: it ends
+        self.reader.join(timeout=1)
+        os.close(self.r)
 
 
 class Chat:
@@ -228,7 +251,7 @@ class Chat:
         if st.get("context_shift"):
             line += f"; context shift dropped {st['context_shift']['dropped_messages']} messages"
         if stop is not None and stop.t is not None:
-            line += f"; stopped (Ctrl+C) {(time.monotonic() - stop.t) * 1000:.0f} ms after the key"
+            line += f"; stopped (Ctrl+C) {(time.monotonic() - stop.key) * 1000:.0f} ms after the key"
         return line
 
     def new_sid(self):
