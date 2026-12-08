@@ -110,7 +110,11 @@ def child(tree, argv):
 
         def prefill_c(*a):
             """One C call of secs seconds that no signal cuts short, whatever the machine's load: pthread_join on a thread that
-            sleep()s (SIGINT blocked in that thread, so the key reaches this one, which keeps waiting in C)."""
+            sleep()s (SIGINT blocked in that thread, so the key reaches this one, which keeps waiting in C). FAKE_PREFILL_MARK: a
+            line appended to that file as the call starts (the test sends its key into the call, not before it)."""
+            if os.environ.get("FAKE_PREFILL_MARK"):
+                with open(os.environ["FAKE_PREFILL_MARK"], "a") as f:
+                    f.write("call\n")
             tid = ctypes.c_void_p()
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
             try:
@@ -837,11 +841,17 @@ def check_chat(ckpt, root):
     # P4b: Ctrl+C during a prefill (one C call of 2 s here, as the real library's): the time shown is from the key, though
     # Python's handler runs only after the call returns
     def ctrl_c_in_prefill(**env):
-        t = term("--verbose", "-n", "400", FAKE_PREFILL_C="2", **env)
+        mark = os.path.join(root, "p4b-prefill-calls-" + (env.get("FAKE_BROKEN") or "as-is"))  # in the run's directory
+        t = term("--verbose", "-n", "400", FAKE_PREFILL_C="2", FAKE_PREFILL_MARK=mark, **env)
         t.expect(r">>> ")
         t.wait_quiet(3)  # right after the prompt shows, editline has not taken the terminal yet: what is typed then is lost
+        calls = lambda: open(mark).read().count("\n") if os.path.isfile(mark) else 0  # noqa: E731
+        n0 = calls()
         t.send("tell me\r")
         t.expect(r"tell me", 10)
+        t1 = time.monotonic()
+        while calls() == n0 and time.monotonic() - t1 < 60:  # the turn's prefill call has begun (a loaded machine: later)
+            t.pump(0.05)
         time.sleep(0.5)
         t0 = time.monotonic()
         t.send("\x03")
