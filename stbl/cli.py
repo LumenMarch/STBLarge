@@ -580,6 +580,9 @@ def chat(argv):
     ap.add_argument("--format", choices=["json"], help="answer in JSON")
     ap.add_argument("--log", action="store_true", help="show the engine's own lines here (on a terminal they go to run.log beside "
                     "the history file by default)")
+    ap.add_argument("--prefill-chunk-s", type=float, default=3.0, metavar="S",
+                    help="a long prompt goes in pieces of about S seconds, so Ctrl+C stops it within about S seconds; the output is "
+                    "the same as one call, and each piece adds a fixed part of a prefill pass (0: one call)")
     ap.add_argument("--no-download", action="store_true", help="a model that is not here is an error (no download)")
     ap.add_argument("--no-convert", action="store_true", help="copies not made are not made now (it runs from the checkpoint's own "
                     "weights, more slowly)")
@@ -616,7 +619,7 @@ def chat(argv):
         tk = Ticker(lambda: f"{srv.MODEL}: loading the model ... {time.monotonic() - t0:.0f} s", out=term) if term.isatty() else None
         try:
             eng = srv.Engine(argparse.Namespace(lib=a.lib, ctx=a.ctx, state_dir=a.state_dir, session_budget_gib=2.0,
-                                                max_prefixes=8, prefix_min=64))
+                                                max_prefixes=8, prefix_min=64, prefill_chunk_s=a.prefill_chunk_s))
         finally:
             if tk:
                 tk.stop()

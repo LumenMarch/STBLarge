@@ -703,8 +703,9 @@ class Engine:
         self.shift_on = getattr(a, "context_shift", False)                           # shift_turns() when a prompt does not fit
         self.think_budget = getattr(a, "thinking_budget", None)                      # close_thinking() when the request does not say
         self.shift_ratio = getattr(a, "context_shift_ratio", 0.25)
-        self.chunk_s = getattr(a, "prefill_chunk_s", 1.0)  # a turn's prefill in pieces of about this many seconds (0: one call)
-        self.pf_rate, self.pf_alive = None, None  # prefill tokens / s measured on this engine's pieces; the turn's alive()
+        self.chunk_s = getattr(a, "prefill_chunk_s", 3.0)  # a turn's prefill in pieces of about this many seconds (0: one call)
+        self.chunk_streams_only = getattr(a, "prefill_chunk_streams_only", False)  # serve: only a stream's prefill in pieces
+        self.pf_rate, self.pf_alive, self.pf_stream = None, None, False  # tokens / s measured on the pieces; the turn's alive() and stream
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
@@ -775,7 +776,7 @@ class Engine:
         gives the same state and the same last logits. A piece is about chunk_s seconds at the rate measured on the
         pieces before it (the first one, with no rate yet, PF_PROBE tokens); PrefillStopped when alive() says no."""
         full = logits or not self.screen
-        if self.pf_alive is None or self.chunk_s <= 0:
+        if self.pf_alive is None or self.chunk_s <= 0 or (self.chunk_streams_only and not self.pf_stream):
             return self.prefill_call(ids, full)
         i = 0
         while True:
@@ -1024,7 +1025,7 @@ class Engine:
         return n_history - pos0
 
     # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
-    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=()):
+    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False):
         """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused.
         marks (--message-checkpoints): cuts in the tokens fed (message boundaries) where the state is saved as one of sess's
         message checkpoints, the prefill going on from there (as with ckpt_at).
@@ -1033,6 +1034,8 @@ class Engine:
         ch: a Choice picks each token from the full logits (sampling); None: greedy, the engine's own tokens.
         alive: called before each verify forward, and between the pieces of a long prefill (Engine.prefill); False (the client
         left) ends the turn there, as a cut turn (in the prefill: prefill_stopped).
+        stream: this request streams (with chunk_streams_only, the server's rule, only then a long prefill goes in pieces); it
+        is the turn's own, never left from an earlier request.
         stopper: a Stopper; the turn ends with the token that completes a stop string or is a stop id (the engine keeps
         nothing past it)."""
         feed = sess.pending + ids
@@ -1047,7 +1050,7 @@ class Engine:
                 ch.proc.prompt = list(sess.hist[:pos0]) + feed
         t0 = time.time()
         ck_s = 0.0
-        self.pf_alive = alive  # a long prefill goes in pieces, alive() asked between them
+        self.pf_alive, self.pf_stream = alive, stream  # a long prefill goes in pieces, alive() asked between them
         try:
             if marks:
                 prev = 0
@@ -1078,7 +1081,7 @@ class Engine:
         except PrefillStopped:
             return self.prefill_stopped(sess, feed, ids, pos0, fed_before, time.time() - t0, ck_s)
         finally:
-            self.pf_alive = None
+            self.pf_alive, self.pf_stream = None, False
         pre_s = time.time() - t0
         if self.req_t0 is not None:  # the request's first token
             self.mets.observe("time_to_first_token_seconds", time.time() - self.req_t0)
@@ -1353,7 +1356,7 @@ class Engine:
         B = gen_opts.think_budget_of(req, self.think_budget) if think != "chat" else None
         budget = (max(B, 1), self.think_end_id()) if B is not None else None
         out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
-                            marks)
+                            marks, bool(req.get("stream")))
         if st["stopped"] == "think_budget":
             out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
@@ -2172,7 +2175,7 @@ class Handler(BaseHTTPRequestHandler):
         if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
             raise ValueError(f"logprobs must be an integer from 0 to 20, got {k!r}")
         ch = Choice(sampler, k, ratio=ratio, eos=eng.eos_ids, proc=proc) if sampler or ratio or proc or k is not None else None
-        out, st = eng.turn(sess, ids, eng.cap_of(req, 16), emit, ch=ch, alive=self.alive, stopper=stopper)  # max_tokens: vLLM's 16
+        out, st = eng.turn(sess, ids, eng.cap_of(req, 16), emit, ch=ch, alive=self.alive, stopper=stopper, stream=stream)  # max_tokens: vLLM's 16
         finish = "stop" if st["eos"] or st["stop_reason"] is not None else "length"
         usage = usage_of(st, len(out))
         log(f"{sid} completion: {json.dumps(st)}")
@@ -2191,7 +2194,7 @@ class Handler(BaseHTTPRequestHandler):
         opts, think = anthropic_options(req, eng.think_of({}))  # thinking not given: the server's default
         msgs, tools = from_anthropic(req)
         creq = {"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think,
-                "draft_accept_ratio": req.get("draft_accept_ratio"), **opts}
+                "draft_accept_ratio": req.get("draft_accept_ratio"), "stream": stream, **opts}
         calls_on = tool_choice(creq)
         forced = gen_opts.forced_tools(tools, creq.get("tool_choice"), creq.get("parallel_tool_calls", True))
         mid = f"msg_{uuid.uuid4().hex[:24]}"
@@ -2306,9 +2309,11 @@ def main(prepare=None):
                     help="for requests without \"draft_accept_ratio\": accept a draft whose probability is at least R times the top "
                          "token's (1, the default: only the model's own tokens, the output is the model's; below 1 faster, and the "
                          "output may differ: usage.lenient_tokens counts the tokens taken that way)")
-    ap.add_argument("--prefill-chunk-s", type=float, default=1.0, metavar="S",
-                    help="a request's long prefill goes in pieces of about S seconds (at the rate measured on the pieces before), so "
-                         "a client leaving stops it at the next piece; the state is bit for bit the same as one call (0: one call)")
+    ap.add_argument("--prefill-chunk-s", type=float, default=4.0, metavar="S",
+                    help="a streamed request's long prefill goes in pieces of about S seconds (sized by the prefill rate measured on the "
+                         "pieces before), so a client that leaves stops it within about S seconds; the state is bit for bit the same as "
+                         "one call, and each piece adds a fixed part of a prefill pass (0: one call; a request that does not stream: "
+                         "one call)")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
                     help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line")
     ap.add_argument("--message-checkpoints", action="store_true",
@@ -2334,6 +2339,7 @@ def main(prepare=None):
                          "state in DIR (llama.cpp server's option; default: off)")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     a = ap.parse_args()
+    a.prefill_chunk_streams_only = True  # the server: a stream's prefill only (the terminal chat: every one, its Engine's default)
     if prepare is None:
         CKPT = use_model(a.model)
     NAMES = a.served_model_name or [os.path.basename(os.path.expanduser(a.model).rstrip("/"))]

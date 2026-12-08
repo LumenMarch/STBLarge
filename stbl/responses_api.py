@@ -508,6 +508,7 @@ def handle(h, S, req, sid, stream, given):
                     ev.item("function_call", call_id=tc["id"], name=tc["function"]["name"])
                 if tc["function"].get("arguments"):
                     ev.args(tc["function"]["arguments"])
+    chat["stream"] = stream  # the request's own: a stream's long prefill goes in pieces (Engine.turn)
     out, st = eng.chat(chat, sid, emit, given, h.alive)
     ch = eng.last_choice
     lp = ch.lp if ch is not None and ch.k is not None else None

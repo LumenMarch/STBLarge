@@ -3075,6 +3075,54 @@ def check_pfchunk(ckpt):
         and sum(a.fake.prefills, []) == sum(b.fake.prefills, []) and [lg for _, lg in a.rec][-1:] == [lg for _, lg in b.rec][-1:]
         and not any(lg for _, lg in b.rec[:-1]),
         f"calls {na}; pieces {ns}; logits asked on {[i for i, (_, lg) in enumerate(b.rec) if lg]}; outputs equal {oa == ob}")
+    g, g2 = engine(1e-9), engine(1e-9)  # the server's rule: only a stream's prefill in pieces
+    g.chunk_streams_only = g2.chunk_streams_only = True
+    og, _ = g.chat(req(msgs1), "s", None, True, lambda: True)
+    og2, _ = g2.chat({**req(msgs1), "stream": True}, "s", None, True, lambda: True)
+    say("pfchunk.streams_only", [n for n, _ in g.rec] == na and len(g2.rec) == len(b.rec) and og == og2 == oa,
+        f"not a stream: calls {[n for n, _ in g.rec]}; a stream: {len(g2.rec)} pieces; outputs equal {og == og2 == oa}")
+    # the server's rule on its four endpoints: a streamed request's long prefill in pieces, any other in one call, whatever the
+    # request before it was (the flag is each turn's own)
+    def endpoints(tag):
+        e = engine(1e-9)
+        e.chunk_streams_only = True
+        h = Http(e)
+        long = lambda k: f"{tag} {k}: " + text  # noqa: E731  (each its own text: no request goes on from another's tokens)
+        seq = [("chat", True), ("completions", False), ("completions", True), ("chat", False), ("responses", True), ("responses", False),
+               ("messages", True), ("messages", False)]
+        got = []
+        try:
+            for i, (ep, stream) in enumerate(seq):
+                n0 = len(e.rec)
+                body = {"chat": {"messages": [{"role": "user", "content": long(i)}], "max_tokens": 8, "temperature": 0},
+                        "completions": {"prompt": long(i), "max_tokens": 8, "temperature": 0},
+                        "responses": {"input": long(i), "max_output_tokens": 8, "temperature": 0},
+                        "messages": {"model": "m", "messages": [{"role": "user", "content": long(i)}], "max_tokens": 8}}[ep]
+                path = {"chat": "/v1/chat/completions", "completions": "/v1/completions", "responses": "/v1/responses", "messages": "/v1/messages"}[ep]
+                code, _ = h.post(path, {**body, **({"stream": True} if stream else {})}, raw=stream)
+                sizes = [n for n, _ in e.rec[n0:]]
+                got.append((ep, stream, code, bool(sizes) and max(sizes) < 3 * probe // 2 and len(sizes) > 2, sizes))
+        finally:
+            h.close()
+        return got
+    got = endpoints("A")
+    say("pfchunk.endpoints_each_own", all(c == 200 and pieced == stream for _, stream, c, pieced, _ in got),
+        "; ".join(f"{ep} {'stream' if st else 'not'}: {'pieces' if pc else 'one call'} ({c})" for ep, st, c, pc, _ in got))
+    real_turn, real_chat = serve.Engine.turn, serve.Engine.chat
+    try:  # counter-example: the flag left on the engine by the last chat request (completions, Responses and Anthropic follow it)
+        def chat_sticky(self, req, *a, **k):
+            self.sticky = bool(req.get("stream")) and "thinking_mode" not in req  # Anthropic's chat requests carried no flag
+            return real_chat(self, req, *a, **k)
+
+        def turn_sticky(self, *a, **k):
+            k["stream"] = getattr(self, "sticky", False)
+            return real_turn(self, *a[:11], **k)  # the request's own (the 12th argument) dropped
+        serve.Engine.chat, serve.Engine.turn = chat_sticky, turn_sticky
+        bad = endpoints("B")
+    finally:
+        serve.Engine.chat, serve.Engine.turn = real_chat, real_turn
+    caught("pfchunk.flag_left_by_the_last_chat", not all(pieced == stream for _, stream, _, pieced, _ in bad),
+           "; ".join(f"{ep} {'stream' if st else 'not'}: {'pieces' if pc else 'one call'}" for ep, st, _, pc, _ in bad))
     f = engine(0.05)
     f.fake.prefill_delay = 0.02  # each call 20 ms: the rate the first piece measures sizes the next for about 50 ms
     f.chat(req(msgs1), "s", None, True, lambda: True)
