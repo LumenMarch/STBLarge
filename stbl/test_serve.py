@@ -3321,7 +3321,8 @@ def check_endpoint_keys(ckpt):
             serve.Engine.chat = real_chat
         more = {k: post(h, "messages", v) for k, v in (
             ("effort, thinking disabled", {"reasoning_effort": "low", "thinking": {"type": "disabled"}}),
-            ("output_config.effort", {"output_config": {"effort": "low"}}),
+            ("another output_config key", {"output_config": {"task_budget": 5}}),
+            ("chat-shaped tools", {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]}),
             ("output_format text", {"output_format": {"type": "text"}}),
             ("two formats", {"output_format": {"type": "json_schema", "schema": schema}, "output_config": {"format": {"type": "json_schema", "schema": schema}}}),
             ("output_format and response_format", {"output_format": {"type": "json_schema", "schema": schema}, "response_format": {"type": "json_object"}}))}
@@ -3350,6 +3351,97 @@ def check_endpoint_keys(ckpt):
     caught("endpoint_keys.structured_dropped", not all(v for k, v in bad.items() if "output" not in k), f"{bad}")
     caught("endpoint_keys.anthropic_format_dropped", not bad["messages output_format"] and not bad["messages output_config"], f"{bad}")
     caught("endpoint_keys.refusals_dropped", c1 == 200 and c2 == 200, f"messages stop: {c1}; responses max_tokens: {c2}")
+
+
+# ---- /v1/messages: thinking and its effort (output_config.effort per the template's levels, reasoning_effort, the server's
+# default); count_tokens renders the same prompt as the request does
+def check_anthropic_effort(ckpt):
+    import importlib.util
+    import responses_api  # noqa: F401
+    import serve
+    e = make_engine(ckpt)
+    m = [{"role": "user", "content": "count with me"}]
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+    seen, texts, real_chat, real_enc = [], [], serve.Engine.chat, serve.Engine.enc
+
+    def chat_seen(self, req, *a, **k):
+        seen.append(req.get("thinking_mode"))
+        return real_chat(self, req, *a, **k)
+
+    def enc_seen(self, msgs, think):
+        t = real_enc(self, msgs, think)
+        texts.append(t)
+        return t
+
+    def ask(extra, path="/v1/messages"):  # 300 tokens: room for an answer after the thinking
+        seen.clear()
+        c, r = h.post(path, {"model": "m", "messages": m, "max_tokens": 300, **extra})
+        return c, r, (seen[0] if seen else None)
+    h = Http(e)
+    serve.Engine.chat = chat_seen
+    try:
+        levels = [ask({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": x}})[2] for x in serve.ANTHROPIC_EFFORTS]
+        forms = {k: ask(v) for k, v in (
+            ("adaptive", {"thinking": {"type": "adaptive"}}), ("adaptive, display", {"thinking": {"type": "adaptive", "display": "omitted"}}),
+            ("enabled 50", {"thinking": {"type": "enabled", "budget_tokens": 50}}), ("disabled", {"thinking": {"type": "disabled"}}),
+            ("effort alone", {"output_config": {"effort": "high"}}), ("effort, disabled", {"thinking": {"type": "disabled"}, "output_config": {"effort": "low"}}),
+            ("effort, enabled 50", {"thinking": {"type": "enabled", "budget_tokens": 50}, "output_config": {"effort": "low"}}))}
+        c, r, fmt_mode = ask({"thinking": {"type": "enabled", "budget_tokens": 20},  # (the stand-in's thinking ends only at a budget)
+                              "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": schema}}})
+        fmt_text = "".join(x["text"] for x in r.get("content", []) if x["type"] == "text")
+        bad = {k: ask(v)[:2] for k, v in (("effort huge", {"output_config": {"effort": "huge"}}),
+                                         ("two efforts", {"reasoning_effort": "low", "output_config": {"effort": "low"}}))}
+        e.default_kwargs = {"reasoning_effort": "medium"}
+        default_mode = ask({"thinking": {"type": "adaptive"}})[2]
+        e.default_kwargs = {}
+        # count_tokens: the same rendered prompt as the request
+        serve.Engine.enc = enc_seen
+        same = {}
+        for k, v in (("plain", {}), ("adaptive, reasoning_effort", {"thinking": {"type": "adaptive"}, "reasoning_effort": "low"}),
+                     ("enabled, reasoning_effort", {"thinking": {"type": "enabled", "budget_tokens": 50}, "reasoning_effort": "low"}),
+                     ("adaptive, output_config.effort", {"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}})):
+            texts.clear()
+            c1, r1 = h.post("/v1/messages/count_tokens", {"model": "m", "messages": m, **v})
+            counted = texts[-1] if texts else None
+            texts.clear()
+            c2, r2, _ = ask(v)
+            u = r2.get("usage", {})  # Anthropic's usage: input_tokens past the cached ones
+            same[k] = (c1, c2, r1.get("input_tokens"), u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0),
+                       counted is not None and counted in texts)
+    finally:
+        h.close()
+        serve.Engine.chat, serve.Engine.enc = real_chat, real_enc
+    say("anthropic_effort.levels", levels == ["thinking:low", "thinking:medium", "thinking:xhigh", "thinking:xhigh", "thinking:xhigh"], f"{levels}")
+    want = {"adaptive": "thinking", "adaptive, display": "thinking", "enabled 50": "thinking", "disabled": "chat", "effort alone": "chat",
+            "effort, disabled": "chat", "effort, enabled 50": "thinking:low"}
+    say("anthropic_effort.thinking_forms", all(forms[k][0] == 200 and forms[k][2] == v for k, v in want.items()),
+        "; ".join(f"{k}: {c} {t}" for k, (c, _, t) in forms.items()))
+    try:
+        fmt_ok = isinstance(json.loads(fmt_text).get("a"), int)
+    except (ValueError, AttributeError):
+        fmt_ok = False
+    say("anthropic_effort.with_format", c == 200 and fmt_mode == "thinking:low" and fmt_ok, f"{c} {fmt_mode} {fmt_text!r}")
+    say("anthropic_effort.bad_values_400", all(c == 400 for c, _ in bad.values()), f"{ {k: (c, r['error']['message'][:60]) for k, (c, r) in bad.items()} }")
+    say("anthropic_effort.server_default", default_mode == "thinking:medium", f"{default_mode}")
+    say("anthropic_effort.count_tokens_same", all(c1 == c2 == 200 and a == b and seen_ok for c1, c2, a, b, seen_ok in same.values()), f"{same}")
+    # the template levels of the table, against each model's chat module
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def module(t):
+        spec = importlib.util.spec_from_file_location(f"chat_{t}", os.path.join(here, "models", t, "chat.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    q, g, hy = module("qwen4_exp"), module("glm5_next"), module("hy_v4_flash")
+    glm_ok = all(f"Reasoning Effort: {lv.capitalize()}" in g.encode([{"role": "user", "content": "x"}], effort=lv) for lv in ("low", "high", "max"))
+    say("anthropic_effort.table_matches_templates", serve.TEMPLATE_EFFORTS["qwen4_exp"][0] == tuple(sorted(q.EFFORT_TEXT, key=serve.ANTHROPIC_EFFORTS.index))
+        and serve.TEMPLATE_EFFORTS["hy_v4_flash"][0] == tuple(x for x in reversed(hy.EFFORTS) if x != "no_think") and glm_ok
+        and serve.TEMPLATE_EFFORTS["glm5_next"][0] == ("low", "high", "max"), f"{serve.TEMPLATE_EFFORTS}")
+    # counter-example: count_tokens with the thinking of the request without its effort (the earlier rule)
+    old = serve.anthropic_options({"thinking": {"type": "adaptive"}}, e.think_of({"thinking": {"type": "adaptive"}}))[1]
+    n_old = len(FakeTok().encode(e.enc([*m], old)))
+    n_new = len(FakeTok().encode(e.enc([*m], "thinking:low")))
+    caught("anthropic_effort.count_without_effort", n_old != n_new, f"{n_old} tokens without the effort, {n_new} with it")
 
 
 def check_more_samplers(ckpt):
@@ -3539,7 +3631,7 @@ def main():
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
-              "endpoint_keys": check_endpoint_keys}
+              "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

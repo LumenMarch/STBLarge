@@ -50,12 +50,12 @@ POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each 
 POST /v1/responses (OpenAI Responses API; GET / DELETE /v1/responses/{id}): on the chat path (responses_api.py lists what it
 takes); previous_response_id reads the conversation of a response kept in memory (--responses-store).
 POST /v1/messages (Anthropic Messages API: system, messages with text / tool_use / tool_result blocks, tools, thinking,
-tool_choice, stop_sequences, temperature / top_p / top_k, output_config.format (or output_format) json_schema, stream; serve's
-own keys as on /v1/responses: seed, min_p, penalties, DRY / XTC / mirostat, structured outputs, ...; chat's response_format and
-reasoning_effort) and /v1/messages/count_tokens go through the same chat path. The keys of other APIs with a field here (stop,
-chat_template_kwargs, thinking_budget, max_completion_tokens, parallel_tool_calls), log probabilities and n above 1 are a 400
-that says what to send (responses_api.REFUSED); a key none of its tables knows is ignored.
-Decoding is greedy unless the request has a temperature
+tool_choice, stop_sequences, temperature / top_p / top_k, output_config format (or output_format) json_schema and effort (as
+the template's level: TEMPLATE_EFFORTS), stream; serve's own keys as on /v1/responses: seed, min_p, penalties, DRY / XTC /
+mirostat, structured outputs, ...; chat's response_format and reasoning_effort) and /v1/messages/count_tokens go through the
+same chat path. The keys of other APIs with a field here (stop, chat_template_kwargs, thinking_budget, max_completion_tokens,
+parallel_tool_calls), log probabilities and n above 1 are a 400 that says what to send (responses_api.REFUSED); a key none of
+its tables knows is ignored. Decoding is greedy unless the request has a temperature
 (>= 1e-5): then it samples (Sampler; top_k, top_p, seed; the response's "stbl" gives the seed used), verifying the same drafts,
 and its output for a seed does not depend on them (with a library that has stbl_sample_gpu, each verified position's few
 candidate tokens come from the GPU and the host picks among them by the same arithmetic: the same tokens, no full logits). "draft_accept_ratio" R (default --draft-accept-ratio, 1) below 1 also
@@ -1553,6 +1553,10 @@ def from_anthropic(req):
         if calls:
             a["tool_calls"] = calls
         msgs.append(a)
+    for t in req.get("tools") or []:  # (a tool without input_schema is one Anthropic's servers run: skipped)
+        if isinstance(t, dict) and t.get("type") == "function" and "function" in t:
+            raise ValueError(f"tools: {json.dumps(t)[:80]} is chat's form; /v1/messages takes a tool as {{\"name\", \"description\", "
+                             '"input_schema"}')
     tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t["input_schema"]}}
              for t in req.get("tools") or [] if "input_schema" in t]
     return msgs, tools or None
@@ -1598,15 +1602,68 @@ RESTORE_NEXT = {"saved by another engine build": ": save it again on a server of
                 "its state file is missing or of another size": ": save it again"}
 
 
+ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.effort, lowest first
+# The reasoning efforts each model's chat template takes (models/<type>/chat.py), lowest first, and the engine's thinking_mode
+# that asks for one. Anthropic's output_config.effort becomes the template's level of the same name, else the next higher one it
+# has, else its highest: Qwen3.8-Flash-Next high, xhigh, max -> xhigh (its default), GLM-5.3-Flash medium -> high, xhigh -> max,
+# Hunyuan low, medium -> high, xhigh -> max. A model not here (DeepSeek-V4.1) has no levels: the effort changes nothing there.
+TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
+                    "hy_v4_flash": (("high", "max"), "{}")}
+
+
+def template_effort(model_type, effort):
+    """The thinking_mode of Anthropic's output_config.effort on model_type (TEMPLATE_EFFORTS); None when it has no levels."""
+    levels, form = TEMPLATE_EFFORTS.get(model_type, ((), ""))
+    if not levels:
+        return None
+    r = ANTHROPIC_EFFORTS.index
+    return form.format(next((lv for lv in levels if r(lv) >= r(effort)), levels[-1]))
+
+
+def anthropic_request(eng, req):
+    """(chat options, thinking_mode) of an Anthropic request, the same for /v1/messages and its count_tokens: the refusals
+    (responses_api.REFUSED); thinking (enabled with budget_tokens, adaptive, disabled; not given: the server's default); the
+    effort of the thinking it turns on: chat's reasoning_effort (with thinking not given it turns thinking on, as on chat),
+    else Anthropic's output_config.effort (template_effort), else the server's --default-chat-template-kwargs one. With
+    thinking off, output_config.effort has nothing to set (Anthropic's effort also weighs the answer; here it is the
+    thinking's)."""
+    responses_api.refuse_known("messages", req)
+    eff = req.get("reasoning_effort")
+    if eff is not None and not isinstance(eff, str):
+        raise ValueError(f"reasoning_effort must be a string, got {json.dumps(eff)}")
+    oc = req.get("output_config")
+    aeff = oc.get("effort") if isinstance(oc, dict) else None
+    if aeff is not None and aeff not in ANTHROPIC_EFFORTS:
+        raise ValueError(f"output_config.effort {json.dumps(aeff)}: low, medium, high, xhigh or max")
+    if eff and aeff is not None:
+        raise ValueError("reasoning_effort and output_config.effort: give one of them")
+    opts, think = anthropic_options(req, eng.think_of({"reasoning_effort": eff} if eff else {}))  # thinking not given: the server's default
+    if eff and (req.get("thinking") or {}).get("type") == "disabled":
+        raise ValueError(f"reasoning_effort {json.dumps(eff)} with thinking disabled: leave one of them out")
+    if think == "chat" or think.startswith("thinking:") and (eff or aeff is None):
+        return opts, think  # no thinking, or its effort already set (reasoning_effort, the server's default)
+    if eff:
+        return opts, f"thinking:{eff}"
+    if aeff is not None:
+        try:
+            mt = model_registry.model_type(CKPT)
+        except (OSError, ValueError):
+            mt = None
+        return opts, template_effort(mt, aeff) or think
+    d = eng.default_kwargs.get("reasoning_effort")
+    return opts, f"thinking:{d}" if d and think == "thinking" else think
+
+
 def anthropic_format(req):
     """Anthropic's structured outputs, output_config.format (or the earlier top-level output_format) {"type": "json_schema",
-    "schema"}, as chat's response_format; None when not given. Other output_config keys are a 400 (only format is taken)."""
+    "schema"}, as chat's response_format; None when not given. output_config.effort is anthropic_request's; another
+    output_config key is a 400."""
     oc = req.get("output_config")
     if oc is not None and not isinstance(oc, dict):
         raise ValueError("output_config must be an object")
-    other = sorted(k for k in (oc or {}) if k != "format")
+    other = sorted(k for k in (oc or {}) if k not in ("format", "effort"))
     if other:
-        raise ValueError(f"output_config.{other[0]} is not supported (output_config.format is)")
+        raise ValueError(f"output_config.{other[0]} is not supported (format and effort are): leave it out")
     f, g = (oc or {}).get("format"), req.get("output_format")
     if f is not None and g is not None:
         raise ValueError("output_format and output_config.format: give one of them")
@@ -2049,7 +2106,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"content": text, "prompt": text})
         if path == "/v1/messages/count_tokens" or isinstance(req.get("messages"), list):
             msgs, tools = from_anthropic(req) if path == "/v1/messages/count_tokens" else (req["messages"], req.get("tools") or None)
-            think = anthropic_options(req, e.think_of(req))[1] if req.get("thinking") else e.think_of(req)
+            think = anthropic_request(e, req)[1] if path == "/v1/messages/count_tokens" else e.think_of(req)  # as /v1/messages
             ids = tok.encode(e.enc(e.with_tools(msgs, tools)[0], think))
             if path == "/v1/messages/count_tokens":
                 return self.reply(200, {"input_tokens": len(ids)})
@@ -2256,15 +2313,7 @@ class Handler(BaseHTTPRequestHandler):
         """POST /v1/messages (Anthropic Messages API) on the chat path (anthropic_options: thinking, tool_choice, stop_sequences,
         temperature / top_p / top_k); tool calls come back as tool_use blocks."""
         eng = self.eng
-        responses_api.refuse_known("messages", req)  # the MAPPED keys are read here, CHAT_KEYS passed on below
-        eff = req.get("reasoning_effort")  # chat's: the effort of the thinking that thinking (or the server's default) turns on
-        if eff is not None and not isinstance(eff, str):
-            raise ValueError(f"reasoning_effort must be a string, got {json.dumps(eff)}")
-        opts, think = anthropic_options(req, eng.think_of({"reasoning_effort": eff} if eff else {}))  # thinking not given: the server's default
-        if eff and (req.get("thinking") or {}).get("type") == "disabled":
-            raise ValueError(f"reasoning_effort {json.dumps(eff)} with thinking disabled: leave one of them out")
-        if eff and think == "thinking":
-            think = f"thinking:{eff}"
+        opts, think = anthropic_request(eng, req)  # the MAPPED keys are read there and here, CHAT_KEYS passed on below
         rf = anthropic_format(req)
         if rf is not None and req.get("response_format") is not None:
             raise ValueError("output_config.format (or output_format) and response_format: give one of them")
