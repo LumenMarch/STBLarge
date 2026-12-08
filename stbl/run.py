@@ -39,17 +39,53 @@ TURBO_BASE_GIB, HOST_PER_POS = 4.0, 4096  # = kTurboBaseGiB, kHostPerPos
 
 
 def use_model(path):
-    """Points CKPT at the official checkpoint directory; exits with a hint when it is not there."""
+    """Points CKPT at the official checkpoint directory; exits with a hint when it is not there, or lacks a file besides the
+    weights that its model reads (model_registry.missing_files)."""
     global CKPT
     CKPT = os.path.expanduser(path)
+    name = os.path.basename(os.path.abspath(CKPT))  # a model's own directory name names its repo
+    each = [x for v in model_registry.MODELS.values() for x in v.get("variants", [v])]  # a model.json's checkpoints
+    repos = [x["repo"] for x in each if os.path.basename(os.path.expanduser(x["dir"])) == name] or [x["repo"] for x in each]
     if not os.path.isfile(os.path.join(CKPT, "config.json")):
-        name = os.path.basename(os.path.abspath(CKPT))  # a model's own directory name names its repo
-        each = [x for v in model_registry.MODELS.values() for x in v.get("variants", [v])]  # a model.json's checkpoints
-        repos = [x["repo"] for x in each if os.path.basename(os.path.expanduser(x["dir"])) == name]
-        repos = repos or [x["repo"] for x in each]
         sys.exit(f"stblarge: no model in {CKPT} (config.json missing): give the directory that holds it, or its Hugging Face repo "
                  f"id ({' or '.join(repos)}), which is downloaded if needed (README, \"Use it\")")
+    miss = model_registry.missing_files(CKPT)
+    if miss:
+        sys.exit(f"stblarge: {CKPT} lacks {', '.join(miss)}, which its model's chat format reads: copy the checkpoint's whole "
+                 f"directory (hf download {' or '.join(repos)} --local-dir DIR fetches every file), or give the Hugging Face repo id "
+                 "to download it")
     return CKPT
+
+
+def check_lib(lib):
+    """Before a model is fetched, converted or loaded: the engine library is there and loads; else why, and what to do
+    (SystemExit)."""
+    try:
+        ctypes.CDLL(lib)
+    except OSError as e:
+        tree = os.path.dirname(os.path.abspath(lib))
+        if os.path.isfile(lib):
+            sys.exit(f"stblarge: the engine library {lib} does not load ({e}): build it again on this machine, with make -C {tree} "
+                     "(it needs the CUDA runtime it was built against)")
+        cuda = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+        nvcc = any(os.access(os.path.join(d, "nvcc"), os.X_OK) for d in [*os.environ.get("PATH", "").split(os.pathsep), os.path.join(cuda, "bin")])
+        sys.exit(f"stblarge: the engine library {lib} is not built: build it with make -C {tree} (nothing was downloaded or loaded)"
+                 + ("" if nvcc else f"; it needs the CUDA toolkit's nvcc, and nvcc is neither on PATH nor in {cuda}/bin: install the "
+                    "CUDA toolkit, or give its directory as make -C " + tree + " CUDA_HOME=DIR"))
+
+
+def raise_memlock():
+    """The locked-memory soft limit (RLIMIT_MEMLOCK, ulimit -l) raised to its hard limit, for io_uring's registered read
+    buffers: before the engine library opens and before any thread starts. Above the hard limit only an administrator can go;
+    a limit that cannot be raised is not an error. (soft before, soft now, hard), or None where there are no such limits."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        if soft != hard:
+            resource.setrlimit(resource.RLIMIT_MEMLOCK, (hard, hard))
+        return soft, resource.getrlimit(resource.RLIMIT_MEMLOCK)[0], hard
+    except (ImportError, AttributeError, ValueError, OSError):
+        return None
 
 
 class Tok:
@@ -245,6 +281,7 @@ def drafts_to_verify(conf, cost, draft_s):
 
 
 def main():
+    raise_memlock()  # before the engine library opens
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--prompt", required=True)

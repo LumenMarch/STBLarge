@@ -148,7 +148,20 @@ def child(tree, argv):
     so = os.path.join(work, "libstbl.so")
     open(so, "wb").write(b"fake")
     real = ctypes.CDLL
-    ctypes.CDLL = lambda name, *a, **k: (Tracer(proxy, log) if os.environ.get("FAKE_TRACE") else proxy) if name == so else real(name, *a, **k)
+    if os.environ.get("FAKE_MEMLOCK_SOFT"):  # a locked-memory soft limit below the hard one (FAKE_MEMLOCK_HARD_TOO: the hard one too)
+        import resource
+        v = int(os.environ["FAKE_MEMLOCK_SOFT"])
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (v, v if os.environ.get("FAKE_MEMLOCK_HARD_TOO") else resource.getrlimit(resource.RLIMIT_MEMLOCK)[1]))
+
+    def cdll(name, *a, **k):
+        if name != so:
+            return real(name, *a, **k)
+        if os.environ.get("FAKE_MEMLOCK_OUT"):  # the limits as the engine library opens (each time it is opened)
+            import resource
+            with open(os.environ["FAKE_MEMLOCK_OUT"], "a") as f:
+                f.write(json.dumps(resource.getrlimit(resource.RLIMIT_MEMLOCK)) + "\n")
+        return Tracer(proxy, log) if os.environ.get("FAKE_TRACE") else proxy
+    ctypes.CDLL = cdll
     serve.Tok = lambda ck: ts.FakeTok()
     if os.environ.get("FAKE_FREE_GB"):
         st = os.statvfs
@@ -167,6 +180,9 @@ def child(tree, argv):
         cli.locate = lambda m, r: (None, [cli.repo_cache(m)], [])
     elif broken == "stop":  # Ctrl+C stops the display only
         chat_cli.Stop.alive = lambda self: True
+    elif broken == "memlock":  # the locked-memory limit left as it was
+        import run
+        run.raise_memlock = lambda: None
     elif broken == "stop_key":  # the key's time taken when Python's handler runs, not when the signal arrives
         chat_cli.Stop.watch = lambda self: None
     elif broken == "quiet":  # the engine's descriptor 2 left on the terminal
@@ -1053,6 +1069,31 @@ def check_pipe(ckpt, root):
     say("pipe: -p does not read stdin", r.returncode == 0 and r.stdout.decode() == X.conv(["hello"])[0] + "\n", "")
 
 
+def check_memlock(ckpt, root):
+    """The locked-memory soft limit is raised to the hard one before the engine library opens; equal limits are left as they
+    are, without an error."""
+    import resource
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
+    env.update({"HOME": os.path.join(root, "memlock-home"), "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1"})
+    tree, hard = os.path.dirname(HERE), resource.getrlimit(resource.RLIMIT_MEMLOCK)[1]
+    low = 8 << 20
+
+    def go(tag, **extra):
+        out = os.path.join(root, f"memlock-{tag}.txt")
+        r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", tree, "run", ckpt, "-p", "hello", "-n", "8"], capture_output=True,
+                           env={**env, "FAKE_MEMLOCK_OUT": out, **extra}, timeout=120, stdin=subprocess.DEVNULL)
+        seen = [json.loads(ln) for ln in open(out)] if os.path.isfile(out) else []
+        return r.returncode, seen, r.stderr.decode()
+    rc, seen, err = go("raised", FAKE_MEMLOCK_SOFT=str(low))
+    say("memlock.raised_before_the_library", rc == 0 and seen and all(x == [hard, hard] for x in seen),
+        f"rc {rc}; soft {low} with hard {hard} before; as the library opens {seen}")
+    rc, seen, err = go("equal", FAKE_MEMLOCK_SOFT=str(64 << 20), FAKE_MEMLOCK_HARD_TOO="1")
+    say("memlock.equal_left_alone", rc == 0 and seen and all(x == [64 << 20, 64 << 20] for x in seen) and "Traceback" not in err,
+        f"rc {rc}; {seen}")
+    rc, seen, err = go("broken", FAKE_MEMLOCK_SOFT=str(low), FAKE_BROKEN="memlock")
+    caught("memlock.not_raised", not (seen and all(x == [hard, hard] for x in seen)), f"as the library opens {seen}")
+
+
 def check_trace(ckpt, root, base):
     """-p: the base tree's cli.py and this one's, each in its own process: the same library calls and the same stdout."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "FAKE_", "XDG_"))}
@@ -1108,7 +1149,7 @@ def main():
         return child(sys.argv[2], sys.argv[3:])
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
-    ap.add_argument("--only", default="pins,fetch,chat,pipe,trace")
+    ap.add_argument("--only", default="pins,fetch,chat,pipe,memlock,trace")
     ap.add_argument("--base", help="the tree whose cli.py -p is compared with (trace)")
     a = ap.parse_args()
     ckpt = os.path.join(tempfile.mkdtemp(prefix="stbl-cli-run-"), "Qwen-test")
@@ -1126,6 +1167,8 @@ def main():
         check_chat(ckpt, root)
     if "pipe" in only:
         check_pipe(ckpt, root)
+    if "memlock" in only:
+        check_memlock(ckpt, root)
     if "trace" in only and a.base:
         check_trace(ckpt, root, a.base)
     print(f"test_cli_run: {RESULTS['fail']} failed, {RESULTS['uncaught']} counter-examples not caught")

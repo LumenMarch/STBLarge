@@ -109,6 +109,7 @@ import responses_api  # noqa: E402
 import session_files  # noqa: E402
 import metrics_hist  # noqa: E402
 import model_registry  # noqa: E402
+import run  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
@@ -1708,6 +1709,8 @@ def anthropic_format(req):
     f = f if f is not None else g
     if f is None:
         return None
+    if req.get("response_format") is not None:
+        raise ValueError("output_config.format (or output_format) and response_format: give one of them")
     if not isinstance(f, dict) or f.get("type") != "json_schema" or not isinstance(f.get("schema"), dict):
         raise ValueError(f'output format {json.dumps(f)}: {{"type": "json_schema", "schema": {{...}}}} is the one taken')
     return {"type": "json_schema", "json_schema": {"name": "output", "schema": f["schema"]}}
@@ -2368,8 +2371,6 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.eng
         opts, think = anthropic_request(eng, req)  # the MAPPED keys are read there and here, CHAT_KEYS passed on below
         rf = anthropic_format(req)
-        if rf is not None and req.get("response_format") is not None:
-            raise ValueError("output_config.format (or output_format) and response_format: give one of them")
         msgs, tools = from_anthropic(req)
         creq = {"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think,
                 "draft_accept_ratio": req.get("draft_accept_ratio"), "stream": stream, **opts,
@@ -2547,6 +2548,8 @@ def main(prepare=None):
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
+    run.check_lib(a.lib)  # before the port opens and anything is fetched
+    run.raise_memlock()  # before any thread (stblarge serve: done already)
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     except OSError as e:

@@ -1,5 +1,6 @@
 {
   "architecture": "Qwen4ExpForConditionalGeneration",
+  "files": ["chat_template.jinja"],
   "variants": [
     {"quant_method": "modelopt",
      "dir": "~/models/Qwen3.8-Flash-Next-NVFP4",

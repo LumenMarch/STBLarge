@@ -3463,6 +3463,8 @@ def check_anthropic_effort(ckpt):
            "n": 2, "max_completion_tokens": 8, "parallel_tool_calls": False}
     cases = {k: {k: v} for k, v in bad.items()}
     cases.update({"effort huge": {"output_config": {"effort": "huge"}}, "output_format text": {"output_format": {"type": "text"}},
+                  "format and response_format": {"output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
+                                                 "response_format": {"type": "json_object"}},
                   "thinking odd": {"thinking": {"type": "odd"}},
                   "chat-shaped tools": {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]}})
 

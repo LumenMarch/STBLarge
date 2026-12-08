@@ -27,7 +27,10 @@ FAILED = []
 STUB = '''
 import os, time
 from . import errors
+XET_AT_IMPORT = os.environ.get("HF_HUB_DISABLE_XET")  # read when the package is imported, as huggingface_hub's constants are
 def snapshot_download(repo_id, revision=None, local_files_only=False, **kw):
+    if os.environ.get("STUB_XET_OUT"):
+        open(os.environ["STUB_XET_OUT"], "w").write(str(XET_AT_IMPORT))
     mode = os.environ.get("STUB_HF", "")
     if local_files_only:
         raise errors.LocalEntryNotFoundError("not cached")
@@ -74,13 +77,22 @@ def write(path, text):
     return path
 
 
-def model_dir(name, model_type):
+def model_files(d, model_type):
+    """The files besides the weights that model_type's chat format reads (its model.json "files"), as small stand-ins."""
+    import model_registry
+    for f in model_registry.MODELS.get(model_type, {}).get("files", []):
+        write(os.path.join(d, f), "# a stand-in\n")
+
+
+def model_dir(name, model_type, files=True):
     d = os.path.join(TMP, "models", name)
     write(os.path.join(d, "config.json"), json.dumps({"model_type": model_type}))
+    if files:
+        model_files(d, model_type)
     return d
 
 
-def fake_cache(root, repo, model_type):
+def fake_cache(root, repo, model_type, files=True):
     """A Hugging Face cache holding repo's whole snapshot (config.json, tokenizer.json, model.safetensors: small stand-ins), as
     snapshot_download leaves it."""
     rev = "0123456789abcdef0123456789abcdef01234567"
@@ -88,6 +100,8 @@ def fake_cache(root, repo, model_type):
     write(os.path.join(base, "refs", "main"), rev)
     for f, text in (("config.json", json.dumps({"model_type": model_type})), ("tokenizer.json", "{}"), ("model.safetensors", "x")):
         write(os.path.join(base, "snapshots", rev, f), text)
+    if files:
+        model_files(os.path.join(base, "snapshots", rev), model_type)
     return os.path.join(base, "snapshots", rev)
 
 
@@ -106,13 +120,43 @@ def busy_port():
     return s, s.getsockname()[1]
 
 
+RUNNER = '''
+"""cli.py ARGS with, when STUB_LIB is 1 and the engine library it would open (--lib, else cli.py's) is not there, a stand-in that
+loads but holds no engine (the load then fails, saying why); STUB_BROKEN turns one rule off (counter-examples)."""
+import ctypes, os, sys
+cli_py = sys.argv[1]
+sys.argv = [cli_py, *sys.argv[2:]]
+sys.path.insert(0, os.path.dirname(cli_py))
+args = sys.argv[1:]
+lib = next((args[i + 1] for i, x in enumerate(args[:-1]) if x == "--lib"), os.path.join(os.path.dirname(cli_py), "libstbl.so"))
+if os.environ.get("STUB_LIB") == "1" and not os.path.isfile(lib):
+    class NoEngine:
+        def __getattr__(self, name):
+            raise AttributeError(f"{name}: a stand-in library without the engine")
+    real = ctypes.CDLL
+    ctypes.CDLL = lambda name, *a, **k: NoEngine() if name == lib else real(name, *a, **k)
+import cli
+import model_registry
+import run
+broken = os.environ.get("STUB_BROKEN", "")
+if broken == "lib_check":
+    run.check_lib = lambda lib: None
+elif broken == "model_files":
+    model_registry.missing_files = lambda d: []
+elif broken == "xet":
+    cli.setup = lambda cmd: None
+cli.main()
+'''
+
+
 def stblarge(args, env=None, stub=None, timeout=120, interrupt_after=None):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "STUB_HF"))}
-    e.update({"HF_HUB_CACHE": os.path.join(TMP, "hub-empty"), "HF_HUB_DISABLE_TELEMETRY": "1", "PYTHONDONTWRITEBYTECODE": "1", **(env or {})})
+    e.update({"HF_HUB_CACHE": os.path.join(TMP, "hub-empty"), "HF_HUB_DISABLE_TELEMETRY": "1", "PYTHONDONTWRITEBYTECODE": "1",
+              "STUB_LIB": "1", **(env or {})})
     if stub:
         e["PYTHONPATH"] = os.path.join(TMP, "stub")
         e["STUB_HF"] = stub
-    p = subprocess.Popen([sys.executable, CLI, *args], cwd=TMP, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    p = subprocess.Popen([sys.executable, os.path.join(TMP, "runner.py"), CLI, *args], cwd=TMP, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          stdin=subprocess.DEVNULL)
     if interrupt_after:
         time.sleep(interrupt_after)
@@ -149,10 +193,22 @@ def case(name, args, want_rc="nonzero", has=(), lacks=(), **kw):
         print("     " + "; ".join(problems) + "\n     stdout: " + out[-600:] + "\n     stderr: " + err[-1500:])
 
 
+def counter(name, args, has=(), lacks=(), **kw):
+    """A counter-example: one rule turned off (STUB_BROKEN), so the case's own expectations must not all hold."""
+    n = len(FAILED)
+    case(name, args, has=has, lacks=lacks, **kw)
+    if len(FAILED) > n:
+        FAILED.pop()
+        print("     (caught: the counter-example breaks it)")
+    else:
+        FAILED.append(name + " (not caught)")
+
+
 def main():
     sys.path.insert(0, HERE)
     write(os.path.join(TMP, "stub", "huggingface_hub", "__init__.py"), STUB)
     write(os.path.join(TMP, "stub", "huggingface_hub", "errors.py"), STUB_ERRORS)
+    write(os.path.join(TMP, "runner.py"), RUNNER)
     try:
         import huggingface_hub  # noqa: F401
         real_hub = True
@@ -249,6 +305,43 @@ def main():
     case("list: nothing here", ["list"], want_rc=0, env={"HOME": os.path.join(TMP, "home-empty")}, has=[r"No models here"])
     case("list: a whole snapshot in the cache", ["list"], want_rc=0, env={"HOME": os.path.join(TMP, "home-empty"), "HF_HUB_CACHE": cache},
          has=[re.escape(DS), r"ready   yes", r"copies  none needed"])
+    # the engine library: not built, or built but not loading: said before any download, with what to do
+    no_cuda = {"STUB_LIB": "", "PATH": "/usr/bin:/bin", "CUDA_HOME": os.path.join(TMP, "no-cuda")}
+    nolib_says = [r"the engine library .*libstbl\.so is not built", r"make -C ", r"nothing was downloaded", r"nvcc is neither on PATH"]
+    case("lib: run REPO, no library", ["run", HY, "-p", "x"], stub="download", env={"STUB_HF_DIR": ds_dir, **no_cuda}, has=nolib_says,
+         lacks=[r"fetching"])
+    case("lib: serve REPO, no library", ["serve", HY, "--port", str(free_port())], stub="download", env={"STUB_HF_DIR": ds_dir, **no_cuda},
+         has=nolib_says, lacks=[r"fetching", r"port .* open"])
+    bad = os.path.join(TMP, "badlib", "libstbl.so")
+    write(bad, "not a library")
+    case("lib: run with a library that does not load", ["run", HY, "-p", "x", "--lib", bad], stub="download",
+         env={"STUB_HF_DIR": ds_dir, "STUB_LIB": ""}, has=[r"does not load", r"build it again on this machine"], lacks=[r"fetching"])
+    counter("lib: counter-example, no check (the download starts)", ["run", HY, "-p", "x", "--no-convert"], stub="download",
+            env={"STUB_HF_DIR": ds_dir, **no_cuda, "STUB_BROKEN": "lib_check"}, has=nolib_says, lacks=[r"fetching"])
+
+    # a checkpoint without a file its chat format reads besides the weights (DeepSeek-V4.1's encoding/encoding.py)
+    bare = model_dir("DeepSeek-bare", "deepseek_v41", files=False)
+    case("files: run DIR without encoding/", ["run", bare, "-p", "x"], has=[r"lacks encoding/encoding\.py", r"--local-dir", re.escape(DS)])
+    counter("files: counter-example, not checked (a traceback)", ["run", bare, "-p", "x"], env={"STUB_BROKEN": "model_files"},
+            has=[r"lacks encoding/encoding\.py"])
+    cache2 = os.path.join(TMP, "hub-ds-bare")
+    fake_cache(cache2, DS, "deepseek_v41", files=False)
+    case("files: cached snapshot without encoding/ is not whole", ["run", DS, "-p", "x", "--no-download"], env={"HF_HUB_CACHE": cache2},
+         has=[r"is not here whole"], lacks=[r"local copy"])
+
+    # downloads go without xet unless HF_HUB_DISABLE_XET is set (any value: the user's)
+    def xet(tag, **env):
+        out = os.path.join(TMP, f"xet-{tag}.txt")
+        stblarge(["run", HY, "-p", "x", "--no-convert"], stub="download", env={"STUB_HF_DIR": ds_dir, "STUB_XET_OUT": out, **env})
+        return open(out).read() if os.path.isfile(out) else None
+    seen = {"default": xet("default"), "user 0": xet("user0", HF_HUB_DISABLE_XET="0"), "counter-example": xet("broken", STUB_BROKEN="xet")}
+    ok = seen["default"] == "1" and seen["user 0"] == "0"
+    print(f"{'ok  ' if ok else 'FAIL'} xet: HF_HUB_DISABLE_XET as huggingface_hub is imported: {seen}")
+    if not ok:
+        FAILED.append("xet")
+    if seen["counter-example"] == "1":
+        print("NOT CAUGHT xet: counter-example (not set) still 1")
+        FAILED.append("xet counter-example")
     sock.close()
 
     print(f"{len(FAILED)} failed" + (": " + ", ".join(FAILED) if FAILED else ""))

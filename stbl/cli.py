@@ -85,7 +85,8 @@ def missing_files(d):
             return ["model.safetensors.index.json (unreadable)"]
     else:
         need.append("model.safetensors")
-    return [f for f in need if f and not os.path.isfile(os.path.join(d, f))]
+    import model_registry
+    return [f for f in need if f and not os.path.isfile(os.path.join(d, f))] + model_registry.missing_files(d)
 
 
 def file_bytes(path):
@@ -593,7 +594,9 @@ def chat(argv):
     if think is None:
         ap.error(f"--think={level}: on, off or an effort the model's chat format takes (e.g. low)")
     prompt = chat_cli.prompt_of(a)  # before the load: an empty pipe is said at once
-    path, _ = resolve(a.model, a.revision, not a.no_download, not a.no_convert)
+    import run
+    run.check_lib(a.lib)  # before a download or a conversion
+    path, repo = resolve(a.model, a.revision, not a.no_download, not a.no_convert)
     import serve as srv
     srv.CKPT = run.use_model(path)
     ensure_copies(srv.CKPT, a.model, a.revision, "run", not a.no_convert)
@@ -606,7 +609,7 @@ def chat(argv):
             model_registry.Format(srv.CKPT).encode([{"role": "user", "content": "x"}], think)
         except ValueError as e:
             ap.error(f"--think={level}: {e}")
-    srv.MODEL = os.path.basename(srv.CKPT.rstrip("/"))
+    srv.MODEL = repo or os.path.basename(srv.CKPT.rstrip("/"))  # a repo's snapshot directory is named by its revision
     run.apply_reserve(a.reserve, a.mode, a.ctx)
     if prompt is None:  # the chat keeps its session between turns (2 GiB of host memory set aside); one prompt (-p) has no next turn
         os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2")
@@ -896,6 +899,16 @@ def convert_model(argv):
     say(f"all copies made: {again('run', a.model, a.revision)}")
 
 
+def setup(cmd):
+    """Before a command fetches or opens anything, and before any thread: downloads without Hugging Face's xet transfer unless
+    HF_HUB_DISABLE_XET is set (huggingface_hub reads it when it is imported), and, for a command that opens the engine library,
+    the locked-memory soft limit raised to the hard one (run.raise_memlock)."""
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    if cmd != "list":
+        import run
+        run.raise_memlock()
+
+
 def main():
     cmds = {"serve": serve, "run": chat, "list": list_models, "convert": convert_model, "f12-convert": lambda a: convert("f12", a),
             "ent-convert": lambda a: convert("ent", a), "entx-convert": entx_convert}
@@ -904,6 +917,7 @@ def main():
             print(f"stblarge: no command {sys.argv[1]!r}: the commands are run, serve, list and convert", file=sys.stderr)
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
+    setup(sys.argv[1])
     try:
         cmds[sys.argv[1]](sys.argv[2:])
     except KeyboardInterrupt:  # Ctrl+C outside the places that say more (a chat, a load): no traceback

@@ -1,7 +1,8 @@
 """The per-model Python layer (S11 of the generic-engine migration; design 3.7): config.json's model_type (else its
 architectures[0]) names the model, as it names the engine's recipe (stbl/core/registry.cu). Its directory
 stbl/models/<model_type>/ holds model.json (its architectures[0], default checkpoint directory, Hugging Face repo and
-download size; "default": true for the model without --model / a MODEL argument; one model_type with several checkpoints
+download size; "default": true for the model without --model / a MODEL argument; "files": the checkpoint's files besides the
+weights that its chat.py reads, checked before a load (missing_files); one model_type with several checkpoints
 lists their own keys in "variants": entry()), chat.py (Chat: the chat encoding) and
 tools.py (Tools: a completion's reasoning, content and tool calls); Format(ckpt) puts the two together for run.py,
 serve.py and scripts/bench_suite.py. The models are the directories that have a model.json, found when this module loads."""
@@ -26,6 +27,16 @@ def _models():
 
 
 MODELS = _models()
+
+
+def missing_files(ckpt):
+    """The files besides the weights that ckpt's model reads and ckpt lacks: its model.json "files" (its chat format's own, e.g.
+    DeepSeek-V4.1's encoding/encoding.py); [] when ckpt's config.json names no model here."""
+    try:
+        t = model_type(ckpt)
+    except (OSError, ValueError, SystemExit):
+        return []
+    return [f for f in MODELS[t].get("files", []) if not os.path.isfile(os.path.join(ckpt, f))]
 DEFAULT = next((t for t, v in MODELS.items() if v.get("default")), next(iter(MODELS), None))  # without --model
 
 
