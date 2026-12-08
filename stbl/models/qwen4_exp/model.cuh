@@ -28,4 +28,8 @@
 #include "experts_nvfp4_pf.cu"
 #include "experts_bf16_pf.cu"
 #include "mtp.cu"
+#elif STBL_MODEL_PART == STBL_PART_CONC
+#include "conc.cu"
+#elif STBL_MODEL_PART == STBL_PART_CONC_TABLE
+{"qwen4_exp", &kQwConcOps},
 #endif

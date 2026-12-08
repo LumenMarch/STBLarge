@@ -19,3 +19,6 @@
 #define STBL_PART_RECIPE 11    // after core/engine_graph.cu: the recipe (every core function before the forward is declared)
 #define STBL_PART_REGISTRY 12  // inside core/registry.cu's table: {"model_type", "architectures[0]", factory},
 #define STBL_PART_PREFILL 13   // prefill.cuh, after core/prefill.cu: the recipe's layer-wise prefill
+#define STBL_PART_CONC 14      // anonymous namespace, last in stbl/model.cu (core/conc_types.h before it): the model's sequence slots and
+                               // the steps of a batched forward that depend on the sequence (core/conc.cu), defining its ConcOps
+#define STBL_PART_CONC_TABLE 15  // inside core/conc.cu's table: {"model_type", &its ConcOps},

@@ -518,3 +518,15 @@ extern "C" {
 #include "core/logit_at.cu"  // stbl_logit_at: called by nothing in the engine
 #include "core/sample_api.cu"  // stbl_sample_gpu / stbl_sample_logits (core/sample.cu): called by nothing in the engine
 }  // extern "C"
+
+// Concurrency (core/conc.cu): sequence slots and the batched verify forward, after everything else so that the code before keeps its place
+namespace {
+#include "core/conc_types.h"
+#define STBL_MODEL_PART STBL_PART_CONC
+#include "build/models.gen.cuh"
+}  // namespace
+#include "core/conc.cu"
+#include "core/conc_rows.h"  // a batched forward's rows of one sequence (core/conc_rows.cu, a compile unit of its own)
+extern "C" {
+#include "core/conc_api.cu"
+}  // extern "C"

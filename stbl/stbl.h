@@ -170,6 +170,31 @@ int stbl_timing(const stbl_model *m, double *sec, int n);
 int stbl_last_route(const stbl_model *m, int *ids);
 void stbl_close(stbl_model *m);
 
+// Concurrency: sequence slots sharing the weights and the expert cache (a recipe with a batched forward: Qwen3.8-Flash-Next's 4-bit
+// checkpoint with every expert resident). stbl_conc_open makes `seqs` slots (2 .. 64): slot 0 is the load's own sequence, the others
+// get buffers of ctx_each positions (<= 0: the load's ctx), each starting empty as after stbl_reset; NULL on error (stbl_error).
+// stbl_conc_bind makes a slot the engine's sequence: every other entry point then acts on it (pointers swapped, nothing copied).
+// stbl_conc_step runs R slots' positions in one verify forward (R distinct slots, ns[i] positions each from the slot's position, at
+// most 8 in all, each slot prefilled first): next[j] the greedy token after column j's position, logits [N][vocab] when not null; each
+// slot's logits are bit for bit those of its own stbl_step_n. stbl_conc_draft / stbl_conc_rollback: a batched round's draft (at most cap
+// drafts, no leaf) and rollback of one slot. The slots live as long as the model.
+typedef struct stbl_conc stbl_conc;
+stbl_conc *stbl_conc_open(stbl_model *m, int seqs, int ctx_each);
+int stbl_conc_bind(stbl_conc *c, int seq);
+int stbl_conc_bound(const stbl_conc *c);
+int stbl_conc_slots(const stbl_conc *c);
+int stbl_conc_seq_ctx(const stbl_conc *c, int seq);
+int stbl_conc_seq_pos(const stbl_conc *c, int seq);
+int stbl_conc_draft(stbl_conc *c, int seq, int token, int cap, int *ids, float *conf, double a, double s, double draft_s);
+int stbl_conc_step(stbl_conc *c, int R, const int *seqs, const int *ns, const int *tokens, float *logits, int *next);
+int stbl_conc_rollback(stbl_conc *c, int seq, int keep);
+// A slot's rows of the last batched forward it was in, right after it (before its rollback and any other forward): stbl_top1,
+// stbl_logit_at and stbl_sample_gpu as after its own forward of those positions (the same values, bit for bit).
+int stbl_conc_top1(stbl_conc *c, int seq, float *out);
+int stbl_conc_logit_at(stbl_conc *c, int seq, int count, const int *rows, const int *tokens, float *out);
+int stbl_conc_sample_gpu(stbl_conc *c, int seq, int n, const int64_t *pos, uint64_t seed, uint64_t choice, double T, int top_k, int *cnt,
+                         int *tok, float *y, double *u, int *info);
+
 #ifdef __cplusplus
 }
 #endif
