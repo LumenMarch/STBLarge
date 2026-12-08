@@ -323,6 +323,21 @@ EntStore *ent_open(stbl_model *m, const std::string &ckpt) {
         if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), close(fd);
         return base_name(s->paths[fi]) + "/" + std::to_string(e);
     });
+    // the cover check: every layer file, one piece's official bytes now against index.bin's CRC32C of the bytes it was made from
+    // (a checkpoint whose contents changed with its shards' names, sizes and headers: core/derived_store.cu)
+    derived_cover((int)s->paths.size(), [&](int fi, std::mt19937_64 &rng) {
+        const uint64_t e = rng() % s->experts;
+        const int p = (int)(rng() % ns);
+        const uint64_t o = rng() % (s->dseg_bytes[p] / ent::kPiece) * ent::kPiece, doff = e * s->stride + s->dseg_at[p] + o;
+        const ExpSrc &os = s->orig[fi].src[p][e];
+        uint32_t was;  // index.bin: the official bytes' CRC32C
+        memcpy(&was, idx.data() + (((uint64_t)ford[fi] * s->experts + e) * PE + doff % s->stride / ent::kPiece) * 16 + 12, 4);
+        const uint32_t now = stblcrc::crc32c(0, f.map[os.shard] + os.w + o, ent::kPiece);
+        if (now != was)
+            throw bad(dir, base_name(s->paths[fi]) + " expert " + std::to_string(e) + " at " + std::to_string(doff) +
+                               ": the checkpoint's bytes are not those the copy was made from (CRC32C " + dvs::hex8(now) + " / " + dvs::hex8(was) +
+                               "): " + dvs::again(dir, ckpt));
+    });
     if (const char *sv = getenv("STBL_ENT_STATS"); sv && sv[0] && atoi(sv)) s->stats = true;
     fprintf(stderr, "stbl: STBL_ENT: %s (format %u, converter %s): %d expert groups, an expert %.2f MB on the drive (%.4f of %llu); "
             "sample check %d experts decoded identical to the checkpoint%s%s%s\n", dir.c_str(), ent::kVersion, s->tag.c_str(), groups,

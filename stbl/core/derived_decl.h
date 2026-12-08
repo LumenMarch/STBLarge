@@ -11,6 +11,9 @@ struct F12Store {
     uint64_t esc_n = 0;
     int f11 = 0;                     // STBL_F11 (core/f11_store.cu): the blocks are F11's, esc holds its exception bytes
 };
+// The derived copies' source sha256s their manifests lacked (core/derived_store.cu): written at the end of a load that
+// succeeded (ok), else dropped.
+void derived_writeback(bool ok);
 F12Store *f12_open(stbl_model *m, const std::string &ckpt);  // after LoadStep::kWeights, before the slot size; nullptr with STBL_F12 off
 void f12_fds(stbl_model *m);                                 // the f12 files' read descriptors, after the shards' in m->rfd
 // STBL_F11 (core/f11_store.cu): the experts' F11 form, for a recipe whose expert kernels read it (at the end of its LoadStep::kWeights;

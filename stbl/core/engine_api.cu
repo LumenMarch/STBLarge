@@ -5,8 +5,10 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
     stbl_model *m = new stbl_model();
     try {
         load(m, path, ctx, expert_slots);
+        derived_writeback(true);  // the derived copies' source sha256s their manifests lacked, now that every check passed
         return m;
     } catch (const std::exception &e) {
+        derived_writeback(false);
         if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
         delete m;
         return nullptr;

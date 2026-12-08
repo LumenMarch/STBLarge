@@ -209,6 +209,26 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
                                (rd ? "decoded, not the checkpoint's bytes (or not its index entry)" : "cannot be read"));
         return std::to_string(L) + "/" + std::to_string(e) + "/" + std::to_string(p);
     });
+    // the cover check: every layer file, one block's official bytes now against index.bin's CRC32C of the bytes it was made from
+    // (a checkpoint whose contents changed with its shards' names, sizes and headers: core/derived_store.cu)
+    derived_cover((int)moes.size(), [&](int i, std::mt19937_64 &rng) {
+        const int L = moes[i], e = (int)(rng() % experts), p = (int)(rng() % nblocks);
+        const auto &ly = lay[L];
+        const auto &q = ly.src.at(p);
+        const StTensor *t = f.tensor(q.tensor);
+        uint32_t ix[4] = {};
+        const int xd = ::open((dir + "/index.bin").c_str(), O_RDONLY);
+        const uint64_t ioff = (((uint64_t)ly.ordinal * experts + e) * nblocks + p) * sizeof ix;
+        const bool rd = xd >= 0 && pread(xd, ix, sizeof ix, (off_t)ioff) == (ssize_t)sizeof ix;
+        if (xd >= 0) close(xd);
+        if (!rd) throw bad(dir, "index.bin cannot be read");
+        const uint8_t *orig = f.map[t->shard] + q.off + (uint64_t)e * q.rows * q.k * 2;
+        const uint32_t now = f12::crc32c(0, orig, (size_t)q.rows * q.k * 2);
+        if (now != ix[1])
+            throw bad(dir, "layer " + std::to_string(L) + " (expert " + std::to_string(e) + " block " + std::to_string(p) + ", from " + q.tensor +
+                               "): the checkpoint's bytes are not those the copy was made from (CRC32C " + dvs::hex8(now) + " / " +
+                               dvs::hex8(ix[1]) + "): " + dvs::again(dir, ckpt));
+    });
     fprintf(stderr, "stbl: STBL_F12: %s (format %u, converter %s): %d layers, an expert %llu bytes in the slot (the checkpoint's %llu), "
             "escape list %.1f MB on the device; sample check %d blocks decoded identical to the checkpoint%s%s%s\n", dir.c_str(), ver,
             tag.c_str(), moe, (unsigned long long)xbytes, (unsigned long long)raw_slot, 2e-6 * esc_total, sample, sample ? " (layer/expert/block " : "",

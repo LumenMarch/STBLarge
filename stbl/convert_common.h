@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/content_id.h"
 #include "core/crc32c.h"
 #include "safetensors.h"
 
@@ -141,8 +142,9 @@ inline double free_bytes(const std::string &dir) {
     return (double)sv.f_bavail * sv.f_frsize;
 }
 
-// The checkpoint's identity for a manifest: "model_type T", "config_crc32c X", and per source shard "shard NAME SIZE HEADERCRC"
-// (the header: its 8-byte length and the JSON).
+// The checkpoint's identity for a manifest: "model_type T", "config_crc32c X", and per source shard "shard NAME SIZE HEADERCRC
+// [SHA256]" (the header: its 8-byte length and the JSON; the content's sha256 when it is known without reading the shard:
+// core/content_id.h).
 inline std::string identity(const StDir &f, const std::string &ckpt, const std::string &model_type, const std::vector<int> &shards) {
     std::string s = "model_type " + model_type + "\n";
     const std::string cp = ckpt + "/config.json";
@@ -156,7 +158,9 @@ inline std::string identity(const StDir &f, const std::string &ckpt, const std::
     for (int sh : shards) {
         uint64_t hlen;
         memcpy(&hlen, f.map[sh], 8);
-        s += "shard " + base_name(f.paths[sh]) + " " + std::to_string(f.size[sh]) + " " + hex8(stblcrc::crc32c(0, f.map[sh], 8 + hlen)) + "\n";
+        const std::string sha = stblid::content_sha256(ckpt, base_name(f.paths[sh]));
+        s += "shard " + base_name(f.paths[sh]) + " " + std::to_string(f.size[sh]) + " " + hex8(stblcrc::crc32c(0, f.map[sh], 8 + hlen)) +
+             (sha.empty() ? "" : " " + sha) + "\n";
     }
     return s;
 }

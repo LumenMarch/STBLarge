@@ -234,6 +234,7 @@
 #include <vector>
 
 #include "kernels.h"
+#include "core/content_id.h"  // a checkpoint file's sha256 without reading it (the derived copies' manifests)
 #include "core/head_rows.h"  // STBL_HEAD_ROWS: core/head_rows.cpp
 #include "core/p7c_api.h"  // STBL_GDEC_P7: stbl/p7c.cu
 #include "safetensors.h"

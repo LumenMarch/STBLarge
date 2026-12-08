@@ -298,6 +298,32 @@ const char *qw_res_io_f11_auto(const StDir *f) {
     return nullptr;
 }
 
+// The cover check: for each checkpoint shard the matrices come from, its smallest matrix decoded and compared with the
+// checkpoint's bytes now (a checkpoint whose contents changed with its shards' names, sizes and headers: core/derived_store.cu).
+// keep(name): the matrices this close checks.
+template <class Keep>
+static int qw_res_cover(QwResIo *r, const StDir *f, Keep &&keep, char *err, int n) {
+    std::map<std::string, std::string> pick;  // shard -> its smallest matrix
+    for (const auto &kv : r->mats) {
+        if (!keep(kv.first)) continue;
+        auto it = pick.find(kv.second.shard);
+        const uint64_t v = (uint64_t)kv.second.rows * kv.second.k;
+        if (it == pick.end() || v < (uint64_t)r->mats.at(it->second).rows * r->mats.at(it->second).k) pick[kv.second.shard] = kv.first;
+    }
+    const std::string picks = r->picks;
+    for (const auto &kv : pick) {
+        const StTensor &t = *f->tensor(kv.second);
+        if (!qw_res_compare(r, kv.second.c_str(), f->data(t), f->fd[t.shard], t.offset, t.nbytes, err, n)) {
+            std::string ckpt = f->paths[t.shard];
+            ckpt = ckpt.substr(0, ckpt.rfind('/'));
+            return qw_res_bad(r, err, n, kv.second + " (from " + kv.first + "): the checkpoint's bytes are not those the copy was made from: the checkpoint "
+                                  "changed since the copy was made; move " + r->dir + " aside and run stblarge convert " + ckpt + ", which makes it again");
+        }
+    }
+    r->picks = picks;
+    return 1;
+}
+
 int qw_res_io_close(QwResIo *r, const StDir *f, char *err, int n) {
     if (!qw_res_all_used(r, err, n)) return 0;
     for (int i = 0, k = qw_res_samples(r); i < k; i++) {
@@ -305,6 +331,7 @@ int qw_res_io_close(QwResIo *r, const StDir *f, char *err, int n) {
         const StTensor &t = *f->tensor(tn);
         if (!qw_res_compare(r, tn, f->data(t), f->fd[t.shard], t.offset, t.nbytes, err, n)) return 0;
     }
+    if (!qw_res_cover(r, f, [](const std::string &) { return true; }, err, n)) return 0;
     qw_res_summary(r);
     return 1;
 }

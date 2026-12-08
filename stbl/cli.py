@@ -768,6 +768,35 @@ def _elsewhere(step):
     return [(v, os.environ[v]) for v in _switches(step) if os.environ.get(v) and os.environ[v] != "1"]
 
 
+def content_sha256(ckpt, name):
+    """The sha256 of ckpt/name when it is known without reading the file (core/content_id.h, the same rules): the Hugging Face
+    cache blob its snapshot link points at, else the etag `hf download --local-dir` noted for it while the file is not newer than
+    the note; None when neither."""
+    path = os.path.join(ckpt, name)
+    try:
+        b = os.path.basename(os.readlink(path))
+        if re.fullmatch(r"[0-9a-f]{64}", b):
+            return b
+    except OSError:
+        pass
+    try:
+        lines = open(os.path.join(ckpt, ".cache", "huggingface", "download", name + ".metadata")).read().splitlines()
+        etag, when, mtime = lines[1].strip(), float(lines[2]), os.stat(path).st_mtime
+    except (OSError, IndexError, ValueError):
+        return None
+    return etag if re.fullmatch(r"[0-9a-f]{64}", etag) and mtime - 1 <= when else None
+
+
+def side_shas(manifest):
+    """A copy's source sha256s kept in the state directory when its manifest could not be written (core/content_id.h)."""
+    state = os.environ.get("STBL_STATE_DIR") or os.path.expanduser("~/.cache/stblarge")
+    try:
+        lines = open(os.path.join(state, "copy-sources", manifest.replace("/", "%"))).read().splitlines()
+    except OSError:
+        return {}
+    return {w[1]: w[2] for w in (ln.split() for ln in lines) if len(w) >= 3 and w[0] == "shard"}
+
+
 def _stale(step, ckpt):
     """Why the finished copy (its manifest there) does not fit this checkpoint or this version's format; None when it does."""
     d = ckpt + step["copy"]
@@ -784,18 +813,22 @@ def _stale(step, ckpt):
     if step.get("format") and (not lines or lines[0] != step["format"]):
         return f"made in another format ({lines[0] if lines else 'an empty manifest'!r}; this version writes {step['format']!r})"
     kv, layers, shards = {}, [], []
+    side = side_shas(os.path.join(d, step["done"]))
     for ln in lines:
         w = ln.split()
         if len(w) >= 3 and w[0] == "shard":
-            shards.append((w[1], w[2]))
+            shards.append((w[1], w[2], w[4] if len(w) >= 5 else side.get(w[1])))
         elif len(w) >= 3 and w[0] == "layer":
             layers.append(w[2])
         elif len(w) >= 2:
             kv.setdefault(w[0], w[1:])
     try:
-        for name, n in shards:
+        for name, n, was in shards:
             if size(os.path.join(ckpt, name)) != int(n):
                 return f"made from another {name} than this checkpoint's (its size)"
+            now = content_sha256(ckpt, name) if was else None
+            if now and now != was:
+                return f"made from another {name} than this checkpoint's (its contents: sha256 {now[:12]}, the copy's {was[:12]})"
         kind, total, want = lines[0].split()[0], kv.get("total", []), {}
         if kind in ("stbl-f12", "stbl-f11"):  # an exception 2 bytes in f12's list, 1 in F11's
             e, xb = int(kv["experts"][0]), int(kv["expert_bytes"][0])

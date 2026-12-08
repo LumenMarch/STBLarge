@@ -444,6 +444,20 @@ bool gdec_xopen(stbl_model *m, const std::string &ckpt) {
             s->picks.append(pk);
         }
     }
+    // the cover check: every derived file, one piece's official bytes now against index.bin's CRC32C of the bytes it was made from
+    // (a checkpoint whose contents changed with its shards' names, sizes and headers: core/derived_store.cu)
+    derived_cover(groups, [&](int fi, std::mt19937_64 &rng) {
+        const uint64_t e = rng() % s->experts;
+        const int p = (int)(rng() % ns);
+        const uint64_t o = rng() % (s->dseg_bytes[p] / ent::kPiece) * ent::kPiece, doff = e * s->stride + s->dseg_at[p] + o;
+        const GdecOrig &os = gdec_orig(*s, fi, p, e);
+        uint32_t was;  // index.bin: the official bytes' CRC32C
+        memcpy(&was, idx.data() + (((uint64_t)ford[fi] * s->experts + e) * PE + doff % s->stride / ent::kPiece) * 16 + 12, 4);
+        const uint32_t now = stbl_entx_crc32c(f.map[os.shard] + os.w + o, ent::kPiece);
+        if (now != was)
+            gdec_fail("%s: %s expert %llu at %llu: the checkpoint's bytes are not those the copy was made from (CRC32C %08x / %08x): %s", dc,
+                      dvs::base_name(s->paths[fi]).c_str(), (unsigned long long)e, (unsigned long long)doff, now, was, dvs::again(dir, ckpt).c_str());
+    });
     if (const char *sv = getenv("STBL_ENT_STATS"); sv && sv[0] && atoi(sv)) s->stats = true;
     fprintf(stderr, "stbl: STBL_ENT: %s (format x64, converter %s): %d expert groups, an expert %.2f MB on the drive (%.4f of %llu); "
             "sample check %d experts decoded identical to the checkpoint%s%s%s\n", dc, s->tag.c_str(), groups,
