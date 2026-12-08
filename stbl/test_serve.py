@@ -3363,6 +3363,16 @@ def check_more_samplers(ckpt):
     finally:
         h.close()
     say("samplers.bad_values_400", codes == [400] * 8, f"{codes}")
+    # a server default top_k with a request's mirostat: the 400 says where it comes from; the request's top_k 0 lifts it
+    e.default_gen = {"top_k": 5}
+    h = Http(e)
+    try:
+        c1, r1 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 5, "temperature": 1, "mirostat": 2})
+        c2, _ = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 5, "temperature": 1, "mirostat": 2, "top_k": 0})
+    finally:
+        h.close()
+        e.default_gen = {}
+    say("samplers.default_named", c1 == 400 and "--override-generation-config" in r1["error"]["message"] and c2 == 200, f"{c1} {c2}")
     # counter-examples: mirostat's bound of the round's start for every row; XTC drawn by the row, not the position; DRY without breakers
     keep_r = serve.Choice.round
 

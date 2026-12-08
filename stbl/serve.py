@@ -249,7 +249,8 @@ class Sampler:
         if mi is not None and (isinstance(mi, bool) or mi not in (0, 1, 2)):
             raise ValueError(f"mirostat must be 0 (off), 1 or 2, got {mi!r}")
         if mi and (k not in (None, -1, 0) or (p is not None and p < 1) or mp or num["xtc_probability"]):
-            raise ValueError("mirostat does not go with top_k, top_p, min_p or xtc_probability (it truncates the distribution itself)")
+            raise ValueError("mirostat does not go with top_k, top_p, min_p or xtc_probability (it truncates the distribution itself; "
+                             "one set by --override-generation-config counts too: give it in the request as 0, or top_p 1)")
         if T is None or T < Sampler.EPS:
             return None
         return Sampler(T, None if k in (None, -1, 0) else k, p, seed, choice, mp, (num["xtc_probability"], num["xtc_threshold"]),

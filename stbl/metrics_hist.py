@@ -1,7 +1,8 @@
 """serve.py's /metrics histograms and speculative-decoding counters, in the Prometheus text format (no dependency).
 
 Names follow vLLM's ("vllm:time_to_first_token_seconds" -> "stblarge:time_to_first_token_seconds"; vLLM's names as remembered,
-not checked against its source), label model_name as vLLM's; the ones vLLM has no counterpart of are marked "ours":
+not checked against its source), label model_name as vLLM's (serve's older stblarge_* metrics on the same page keep their
+label model); the ones vLLM has no counterpart of are marked "ours":
   stblarge:time_to_first_token_seconds        request arrival to its first token (waiting for the engine included)
   stblarge:request_queue_time_seconds         request arrival to the engine taking it
   stblarge:e2e_request_latency_seconds        request arrival to its reply written
@@ -48,7 +49,7 @@ class Histogram:
 
 class Metrics:
     """The histograms and counters a serve process keeps; observed inside the engine's exclusive section, read by /metrics
-    without it (a scrape may see one observation half counted)."""
+    without it (one lock of their own: a scrape sees each observation whole)."""
 
     def __init__(self):
         H = Histogram
@@ -68,14 +69,15 @@ class Metrics:
         self.lock = threading.Lock()
 
     def observe(self, name, v):
-        self.h[name].observe(v)
+        with self.lock:
+            self.h[name].observe(v)
 
     def verify(self, n_drafts, n_accepted, kept):
         """One verify forward: n_drafts drafts (positions 0 ..), the first n_accepted of them accepted, kept tokens kept."""
-        self.h["spec_decode_tokens_per_verify"].observe(kept)
-        if n_drafts <= 0:
-            return
         with self.lock:
+            self.h["spec_decode_tokens_per_verify"].observe(kept)
+            if n_drafts <= 0:
+                return
             while len(self.pos_drafted) < n_drafts:
                 self.pos_drafted.append(0)
                 self.pos_accepted.append(0)
@@ -89,9 +91,9 @@ class Metrics:
     def text(self, model):
         label = f'model_name="{model}"'
         out = []
-        for h in self.h.values():
-            out += h.text(label)
         with self.lock:
+            for h in self.h.values():
+                out += h.text(label)
             drafted, acc = list(self.pos_drafted), list(self.pos_accepted)
             counters = (("spec_decode_num_drafts", "verify forwards with drafts", self.drafts),
                         ("spec_decode_num_draft_tokens", "draft tokens verified", self.draft_tokens),
