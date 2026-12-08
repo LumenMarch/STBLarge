@@ -2895,6 +2895,83 @@ def check_metrics(ckpt):
         h.close()
 
 
+# ---- POST /slots/{id}?action=save | restore | erase (llama.cpp's slot actions on conversations)
+def check_slots(ckpt):
+    import serve
+    import session_files
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    d = tempfile.mkdtemp(prefix="stbl-test-slots-")
+    keep_dir = serve.Handler.slot_dir
+    try:
+        c0, e0 = h.post("/slots/c1?action=save", {"filename": "s1"})
+        serve.Handler.slot_dir = os.path.join(d, "slots")
+        m1 = [SYS, {"role": "user", "content": "first question"}]
+        c, r1 = h.post("/v1/chat/completions", {"messages": m1, "max_tokens": 20, "conversation_id": "c1"})
+        m2 = m1 + [r1["choices"][0]["message"], {"role": "user", "content": "second question"}]
+        c, r2 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 20, "conversation_id": "c1"})
+        hist = len(eng.store.get("c1").hist)
+        c1, s1 = h.post("/slots/c1?action=save", {"filename": "s1"})
+        files = sorted(os.listdir(serve.Handler.slot_dir))
+        c2, er = h.post("/slots/c1?action=erase", {})
+        c3, rs = h.post("/slots/c2?action=restore", {"filename": "s1"})
+        m3 = m2 + [r2["choices"][0]["message"], {"role": "user", "content": "third question"}]
+        c4, r3 = h.post("/v1/chat/completions", {"messages": m3, "max_tokens": 20, "conversation_id": "c2", "stbl_ids": True})
+        ref = make_engine(ckpt)  # the same conversation, never saved: what the restored one must go on with
+        ref.fake.leaf_every = 2
+        for m in (m1, m2):
+            ref.chat({"messages": m, "max_tokens": 20}, "r1", None)
+        want = ref.chat({"messages": m3, "max_tokens": 20}, "r1", None)[0]
+        say("slots.save_restore", c0 == 501 and c1 == 200 and s1["n_saved"] == hist and s1["n_written"] > 0 and files == ["s1.json", "s1.state"]
+            and c2 == 200 and er["n_erased"] == hist and "c1" not in eng.sessions and c3 == 200 and rs["n_restored"] == hist
+            and c4 == 200 and r3["stbl"]["how"] == "resumed" and r3["stbl"]["ids"] == want,
+            f"no dir {c0}; save {c1} {s1}; files {files}; erase {er}; restore {rs}; then {r3['stbl']['how']!r}, "
+            f"prefilled {r3['stbl']['prefill_tokens']} of {r3['usage']['prompt_tokens']}, ids equal to the conversation never saved {r3['stbl']['ids'] == want}")
+        bad = [h.post("/slots/c2?action=save", {"filename": f}) for f in ("../x", "a/b", ".hidden", "", None)]
+        outside = os.path.exists(os.path.join(d, "x.json"))
+        c5, _ = h.post("/slots/c2?action=restore", {"filename": "nope"})
+        c6, _ = h.post("/slots/c2?action=jump", {"filename": "s1"})
+        c7, _ = h.post("/slots/nobody?action=save", {"filename": "s2"})
+        p = os.path.join(serve.Handler.slot_dir, "s1.json")
+        data = json.load(open(p))
+        data["lib_md5"] = "0" * 32
+        json.dump(data, open(p, "w"))
+        c8, e8 = h.post("/slots/c3?action=restore", {"filename": "s1"})
+        say("slots.refused", [c for c, _ in bad] == [400] * 5 and not outside and [c5, c6, c7, c8] == [404, 400, 404, 400]
+            and "another engine build" in e8["error"]["message"],
+            f"names {[c for c, _ in bad]}, nothing outside {not outside}; missing {c5}, bad action {c6}, no conversation {c7}, other build {c8}")
+        # counter-examples: a restore that keeps the record but not the state; the name joined as it is (a path out of the directory)
+        keep = session_files.load
+
+        def no_state(e, base, S, sid):
+            data, sess, why = keep(e, base, S, sid)
+            e.drop(sid)
+            return data, None, "dropped"
+        h.post("/slots/c4?action=erase", {})
+        serve.Handler.slot_dir = os.path.join(d, "slots2")
+        for m in (m1, m2):
+            h.post("/v1/chat/completions", {"messages": m, "max_tokens": 20, "conversation_id": "c5"})
+        h.post("/slots/c5?action=save", {"filename": "s5"})
+        session_files.load = no_state
+        try:
+            c, _ = h.post("/slots/c6?action=restore", {"filename": "s5"})
+            c2, r = h.post("/v1/chat/completions", {"messages": m3, "max_tokens": 20, "conversation_id": "c6", "stbl_ids": True})
+            caught("slots.state_not_restored", c != 200 or r["stbl"]["ids"] != want, f"restore {c}, then {r['stbl']['how']!r}")
+        finally:
+            session_files.load = keep
+        keep = session_files.path_of
+        session_files.path_of = lambda dd, name: os.path.join(dd, name or "")
+        try:
+            c, _ = h.post("/slots/c2?action=save", {"filename": "../x"})
+            caught("slots.traversal", c == 200 and os.path.exists(os.path.join(d, "x.json")), f"code {c}, written outside")
+        finally:
+            session_files.path_of = keep
+    finally:
+        serve.Handler.slot_dir = keep_dir
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
@@ -2907,7 +2984,7 @@ def main():
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
-              "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics}
+              "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

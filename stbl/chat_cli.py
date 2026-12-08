@@ -14,7 +14,6 @@ between the words of an answer (--log shows it here); an error that ends the run
 """
 
 import faulthandler
-import json
 import os
 import re
 import signal
@@ -22,9 +21,8 @@ import sys
 import threading
 import time
 import traceback
-from array import array
 
-import numpy as np
+import session_files
 
 GREY, BOLD, RESET = "\033[90m", "\033[1m", "\033[0m"
 HELP = """Available Commands:
@@ -509,20 +507,7 @@ class Chat:
         if not NAME_RX.fullmatch(name or ""):
             return print("Usage:\n  /save <name>   (letters, digits, '.', '_', '-')")
         eng, d = self.eng, self.chats_dir()
-        os.makedirs(d, exist_ok=True)
-        data = {"format": "stblarge-chat 1", "model": os.path.abspath(self.ckpt), "lib_md5": eng.lib_md5, "ctx": eng.ctx,
-                "messages": self.msgs, "settings": self.s, "time": time.time()}
-        sess, n = eng.store.get(self.sid), 0
-        if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None):
-            buf = eng.save_state() if eng.cur is sess else sess.state
-            buf.tofile(os.path.join(d, name + ".state.part"))
-            os.replace(os.path.join(d, name + ".state.part"), os.path.join(d, name + ".state"))
-            data["session"] = {"msgs": sess.msgs, "tools": sess.tools, "think": sess.think, "pending": list(sess.pending),
-                               "hist": list(sess.hist), "state_bytes": int(buf.nbytes)}
-            n = len(sess.hist)
-        with open(os.path.join(d, name + ".json.part"), "w") as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.replace(os.path.join(d, name + ".json.part"), os.path.join(d, name + ".json"))
+        n, _ = session_files.save(eng, eng.store.get(self.sid), os.path.join(d, name), {"messages": self.msgs, "settings": self.s})
         print(f"Saved session '{name}' ({len(self.msgs)} messages, {n} tokens) in {d}")
 
     def load(self, name):
@@ -530,30 +515,17 @@ class Chat:
         if not name:
             have = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json")) if os.path.isdir(d) else []
             return print("Usage:\n  /load <name>" + (f"\nSaved sessions: {', '.join(have)}" if have else f"\nNo saved sessions in {d}"))
+        eng = self.eng
         try:
-            with open(os.path.join(d, name + ".json")) as f:
-                data = json.load(f)
+            data, sess, why = session_files.load(eng, os.path.join(d, name), self.srv.Session, f"cli-{self.n_sid + 1}")
         except (OSError, ValueError) as e:
             return print(f"Couldn't load session '{name}': {getattr(e, 'strerror', None) or e}")
-        if data.get("format") != "stblarge-chat 1":
-            return print(f"Couldn't load session '{name}': not a session file of this version")
-        if data["model"] != os.path.abspath(self.ckpt):
-            return print(f"Couldn't load session '{name}': it was saved with {data['model']}, not this model")
-        eng, ses = self.eng, data.get("session")
         eng.drop(self.sid)
         self.new_sid()
         self.msgs = data["messages"]
         self.s.update({k: v for k, v in data["settings"].items() if k in self.s and k not in ("verbose", "hidethinking")})
-        self.pos, how = 0, "the whole conversation is fed with the next message"
-        if ses and data["lib_md5"] == eng.lib_md5:
-            path = os.path.join(d, name + ".state")
-            buf = np.fromfile(path, np.uint8) if os.path.isfile(path) else None
-            if buf is not None and buf.nbytes == ses["state_bytes"]:
-                sess = eng.store.put(self.srv.Session(self.sid))
-                sess.msgs, sess.tools, sess.think = ses["msgs"], ses["tools"], ses["think"]
-                sess.pending, sess.hist, sess.state, sess.turns = list(ses["pending"]), array("i", ses["hist"]), buf, 1
-                self.pos, how = len(sess.hist), "it goes on from its saved state"
-        elif ses:
+        self.pos, how = (len(sess.hist), "it goes on from its saved state") if sess else (0, "the whole conversation is fed with the next message")
+        if why == "saved by another engine build":
             how = "saved by another engine build: " + how
         print(f"Loaded session '{name}' ({len(self.msgs)} messages, {self.pos} tokens): {how}")
 

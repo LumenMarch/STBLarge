@@ -62,7 +62,8 @@ frequency_penalty, presence_penalty, and min_p with sampling; they take the full
 with the output up to it. tool_choice "required" / a named function: the reply is JSON held to the tools' schemas, returned
 as tool_calls (gen_opts.forced_tools).
 
-Also: GET /health, GET /v1/models, GET /metrics (Prometheus text), POST /tokenize and /detokenize (llama.cpp's "content"
+POST /slots/{conversation id}?action=save | restore | erase {"filename"} (llama.cpp's slot actions; --slot-save-path).
+Also: GET /health, GET /v1/models, GET /metrics (Prometheus text, with histograms: metrics_hist.py), POST /tokenize and /detokenize (llama.cpp's "content"
 or vLLM's "prompt" / "messages"), GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
 feeds token ids as a turn (for tests: the same turn loop as bench_suite.py), POST /v1/stbl/drop {"conversation_id"}.
 The port opens before the model loads: until then every endpoint answers 503 "Loading model" (as llama-server), and
@@ -95,6 +96,7 @@ sys.path.insert(0, HERE)
 import gen_opts  # noqa: E402
 import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
+import session_files  # noqa: E402
 import metrics_hist  # noqa: E402
 import model_registry  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
@@ -555,6 +557,7 @@ class Stopper:
 class Engine:
     def __init__(self, a):
         self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
+        self.ckpt_path = CKPT  # the model a saved session (session_files.py) belongs to
         self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
         os.environ.setdefault("STBL_DSPARK", "1")
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
@@ -1604,6 +1607,7 @@ class Handler(BaseHTTPRequestHandler):
     api_key = None
     resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
+    slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
 
     def log_message(self, fmt, *args):
         pass
@@ -1695,6 +1699,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/tokenize", "/detokenize", "/v1/messages/count_tokens"):
             with eng.exclusive():  # the tokenizer is not shared across threads
                 return self.tokenize(req, path)
+        if path.startswith("/slots/"):
+            return self.slots(path[len("/slots/"):], req)
         if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/stbl/turn", "/v1/stbl/drop"):
             return self.fail(404, "not found")
         if path in ("/v1/chat/completions", "/v1/messages") and not isinstance(req.get("messages"), list):
@@ -1763,6 +1769,48 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 eng.req_t0 = None
                 eng.mets.observe("e2e_request_latency_seconds", time.time() - t_arr)
+
+    def slots(self, sid, req):
+        """POST /slots/{id}?action=save | restore | erase, as llama.cpp server's (its slot is a conversation id here):
+        save {"filename"}: conversation id's engine state and tokens to files in --slot-save-path (session_files.py, the terminal
+        chat's /save format); restore {"filename"}: they become conversation id's (a request with that conversation_id, or
+        whose prompt starts with its tokens, goes on from there); erase: the conversation is dropped from memory."""
+        from urllib.parse import parse_qs, urlsplit
+        eng, action = self.eng, (parse_qs(urlsplit(self.path).query).get("action") or [None])[0]
+        if action not in ("save", "restore", "erase"):
+            return self.fail(400, "action must be save, restore or erase")
+        if action == "erase":
+            with eng.exclusive():
+                s = eng.store.get(sid)
+                n = len(s.hist) if s is not None else 0
+                eng.drop(sid)
+            return self.reply(200, {"id_slot": sid, "n_erased": n})
+        if not self.slot_dir:
+            return self.fail(501, "This server does not support slots action (start it with --slot-save-path DIR)")
+        try:
+            base = session_files.path_of(self.slot_dir, req.get("filename"))
+        except ValueError as e:
+            return self.fail(400, str(e))
+        t0 = time.time()
+        with eng.exclusive():
+            if action == "save":
+                sess = eng.store.get(sid)
+                if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None):
+                    return self.fail(404, f"no conversation {sid!r} with an engine state to save")
+                n, nb = session_files.save(eng, sess, base, {"messages": sess.msgs or [], "settings": {}})
+                return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_saved": n, "n_written": nb,
+                                        "timings": {"save_ms": round((time.time() - t0) * 1000, 3)}})
+            try:
+                data, sess, why = session_files.load(eng, base, Session, sid)
+            except OSError as e:
+                return self.fail(404, f"cannot restore {req['filename']!r}: {e.strerror or e}")
+            except (ValueError, KeyError) as e:
+                return self.fail(400, f"cannot restore {req['filename']!r}: {e}")
+            if sess is None or len(sess.hist) >= eng.max_len():
+                eng.drop(sid)
+                return self.fail(400, f"cannot restore {req['filename']!r}: {why or 'longer than this server context'}")
+            return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_restored": len(sess.hist), "n_read": int(sess.state.nbytes),
+                                    "timings": {"restore_ms": round((time.time() - t0) * 1000, 3)}})
 
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
@@ -2112,6 +2160,9 @@ def main(prepare=None):
     ap.add_argument("--responses-strict-tools", action="store_true",
                     help="/v1/responses: a tool the API's own servers run (web_search, file_search, mcp, ...) is a 400 instead of "
                          "skipped (logged, not echoed in the response's tools)")
+    ap.add_argument("--slot-save-path", metavar="DIR",
+                    help="POST /slots/{conversation id}?action=save / restore {\"filename\": NAME} keep a conversation's engine "
+                         "state in DIR (llama.cpp server's option; default: off)")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     a = ap.parse_args()
     if prepare is None:
@@ -2126,6 +2177,7 @@ def main(prepare=None):
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
+    Handler.slot_dir = a.slot_save_path
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     except OSError as e:
