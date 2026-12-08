@@ -2716,6 +2716,95 @@ def check_anthropic(ckpt):
         h.close()
 
 
+# ---- message checkpoints (--message-checkpoints): a history changed in its middle goes on from the boundary before the change
+def mark_engine(ckpt, budget_gib=0.5, on=True, ctx=4096):
+    e = make_engine(ckpt, budget_gib=budget_gib, ctx=ctx)
+    e.fake.leaf_every = 2
+    if on:  # as --message-checkpoints sets them at load (the engine is empty)
+        e.mark_on, e.mark_s = True, [float(e.fake.stbl_state_size(e.m)), None]
+    return e
+
+
+def converse(e, turns, cap=12):
+    """turns user messages, each request resending the whole history (no conversation id): the final messages."""
+    msgs = [SYS]
+    for i in range(turns):
+        msgs = msgs + [{"role": "user", "content": f"question number {i}, please answer"}]
+        o, _ = e.chat({"messages": msgs, "max_tokens": cap}, f"cv-{os.urandom(3).hex()}", None, given=False)
+        msgs = msgs + [answer(e, o)]
+    return msgs
+
+
+def check_marks(ckpt):
+    import serve
+    e = mark_engine(ckpt)
+    msgs = converse(e, 5)
+    k = 5  # the third user message (index 5: SYS, u0, a0, u1, a1, u2)
+    alt = msgs[:k] + [{"role": "user", "content": "a different third question"}] + msgs[k + 1:] + [{"role": "user", "content": "and now?"}]
+    req = {"messages": alt, "max_tokens": 20}
+    o, st = e.chat(req, "cv-alt", None, given=False)
+    want = fresh_ids(ckpt, req)
+    full = FakeTok().encode(e.enc(alt, "chat"))
+    before = len(FakeTok().encode(e.E.history(alt[:k], "chat")))
+    say("marks.mid_change", st["how"] == "resumed at message checkpoint" and o == want and st["prefill_tokens"] == len(full) - before,
+        f"how {st['how']!r}, prefilled {st['prefill_tokens']} of {len(full)} (the change starts at {before}), ids equal to the whole prefill {o == want}")
+    off = mark_engine(ckpt, on=False)
+    converse(off, 5)
+    o2, st2 = off.chat(req, "cv-alt", None, given=False)
+    say("marks.off_unchanged", o2 == want and st2["how"] != "resumed at message checkpoint" and st2["prefill_tokens"] > st["prefill_tokens"],
+        f"without: how {st2['how']!r}, prefilled {st2['prefill_tokens']}")
+    # every request's output is the whole prefill's, with checkpoints on or off
+    e3, e4 = mark_engine(ckpt), mark_engine(ckpt, on=False)
+    same = True
+    for i in range(3):
+        m = converse(e3, 3 + i, cap=8)
+        same &= m == converse(e4, 3 + i, cap=8)
+    say("marks.outputs_same", same, "three conversations, checkpoints on and off: the same answers")
+    # the gap: the smallest whose checkpoints over a whole context fit what the budget leaves; the budget kept
+    small = mark_engine(ckpt, budget_gib=16000 / 2**30, ctx=1024)
+    converse(small, 8, cap=6)
+    G = small.mark_gap()
+    s0, s1 = small.mark_s
+
+    def cost(g):
+        m = small.ctx // g
+        return m * s0 + s1 * g * m * (m + 1) / 2
+    room = small.budget - 2 * (s0 + s1 * small.ctx)
+    marks = [len(mk[0]) for s in small.sessions.values() for mk in s.marks]
+    spaced = all(b - a >= G for a, b in zip(marks[1:], marks[2:]))  # the first one was saved before the gap was known
+    say("marks.gap", G > 1 and cost(G) <= room < cost(G - 1) and len(marks) >= 2 and spaced and small.stored_bytes() <= small.budget,
+        f"gap {G} tokens (s0 {s0:.0f} B, s1 {s1:.1f} B per position, room {room:.0f} B), checkpoints at {marks}, "
+        f"stored {small.stored_bytes()} of {small.budget} B")
+    # eviction: past the budget, another conversation's message checkpoints go before any session
+    ev = mark_engine(ckpt, ctx=1024)
+    converse(ev, 6, cap=6)
+    first = next(iter(ev.sessions.values()))
+    had = len(first.marks)
+    ev.budget = ev.store.budget = ev.stored_bytes() + 600
+    for i in range(1):
+        script(ev, "x" * 40)
+        ev.chat({"messages": [{"role": "user", "content": f"another conversation {i} " + "y" * 200}], "max_tokens": 40}, f"o{i}", None, given=False)
+    script(ev, None)
+    say("marks.evicted_first", had > 0 and first.marks == [] and first.sid in ev.sessions and ev.stored_bytes() <= ev.budget,
+        f"the first conversation had {had} message checkpoints, now {len(first.marks)}, kept {first.sid in ev.sessions}; "
+        f"stored {ev.stored_bytes()} of {ev.budget} B")
+    # counter-example: a message checkpoint resumed without loading its state
+    keep = serve.Engine.switch_to
+
+    def no_load(self, sess, at_checkpoint=False):
+        if not isinstance(at_checkpoint, tuple):
+            return keep(self, sess, at_checkpoint)
+        self.cur, sess.state, sess.hist, sess.pending = sess, None, array_i(at_checkpoint[0]), []
+    serve.Engine.switch_to = no_load
+    try:
+        e5 = mark_engine(ckpt)
+        converse(e5, 5)
+        o5, st5 = e5.chat(req, "cv-alt", None, given=False)
+        caught("marks.state_not_loaded", o5 != want, f"how {st5['how']!r}")
+    finally:
+        serve.Engine.switch_to = keep
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
@@ -2728,7 +2817,7 @@ def main():
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
-              "responses": check_responses, "anthropic": check_anthropic}
+              "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

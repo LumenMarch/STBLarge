@@ -116,12 +116,13 @@ class Session:
     """A conversation's sequence: hist, every token it holds (those in the engine, then `pending`, the tokens fed with the next
     turn: the last generated one, and the end token after a cut turn); state, its saved engine state while another session has
     the engine (None while it has it, or before it starts); msgs / tools / think: the request it last answered; ckpt: the saved
-    state at the end of its last prompt's history (before the generation prompt), of the tokens ckpt_ids (None: none)."""
+    state at the end of its last prompt's history (before the generation prompt), of the tokens ckpt_ids (None: none); marks
+    (--message-checkpoints): saved states at earlier message boundaries, [(tokens, state)] shortest first."""
 
     def __init__(self, sid):
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
         self.pending, self.state, self.turns, self.hist = [], None, 0, array("i")
-        self.ckpt, self.ckpt_ids = None, array("i")
+        self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
 
 
 class Sessions:
@@ -147,8 +148,8 @@ class Sessions:
 
     def by_tokens(self, ids):
         """(session, at_checkpoint) for the longest prefix of ids (a prompt that repeats a conversation so far, as clients
-        that resend the whole history send it) among the sessions' tokens (at_checkpoint False) and their checkpoints' (True);
-        (None, False) for none."""
+        that resend the whole history send it) among the sessions' tokens (at_checkpoint False), their checkpoints' (True) and
+        their message checkpoints' (the mark: (tokens, state)); (None, False) for none."""
         ids, best, n_best, at = array("i", ids), None, -1, False
         for s in self.items.values():
             n = len(s.hist)
@@ -157,19 +158,32 @@ class Sessions:
             n = len(s.ckpt_ids)
             if s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids:
                 best, n_best, at = s, n, True
+            for mk in s.marks:
+                n = len(mk[0])
+                if n_best < n < len(ids) and ids[:n] == mk[0]:
+                    best, n_best, at = s, n, mk
         return best, at
 
     def stored_bytes(self):
         return (sum(s.state.nbytes for s in self.items.values() if s.state is not None)
-                + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values()))
+                + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values())
+                + sum(b.nbytes for s in self.items.values() for _, b in s.marks))
 
     def trim(self, keep):
-        """Drops the least recently used snapshots past max_prefixes, then sessions (never `keep`) and snapshots past the budget;
+        """Drops the least recently used snapshots past max_prefixes; then, past the budget: message checkpoints (all of the least
+        recently used session's that has any, `keep`'s last, its earliest first), then sessions (never `keep`) and snapshots;
         returns how many sessions it dropped."""
         dropped = 0
         while len(self.prefixes) > self.max_prefixes:
             self.prefixes.popitem(last=False)
         while self.stored_bytes() > self.budget:
+            mk = next((s for s in self.items.values() if s.marks and s is not keep), None)
+            if mk is not None:
+                mk.marks = []
+                continue
+            if keep is not None and keep.marks:
+                keep.marks.pop(0)
+                continue
             old = next((s for s in self.items.values() if s is not keep), None)
             if old is not None:
                 del self.items[old.sid]
@@ -613,6 +627,11 @@ class Engine:
                          "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
         self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
         self.load_prefixes()
+        # --message-checkpoints: saved states at message boundaries (mark_cuts); a state's bytes are s0 + s1 * positions, s0
+        # measured here (the engine is empty after load_prefixes), s1 from each state saved at a mark
+        self.mark_on, self.mark_s, self.mark_n = bool(getattr(a, "message_checkpoints", False)), None, [0, 0]  # mark_n: saved, used
+        if self.mark_on:
+            self.mark_s = [float(lib.stbl_state_size(self.m)), None]
         log(f"loaded in {self.load_s:.0f}s, ctx {a.ctx}, lib md5 {self.lib_md5[:8]}, {len(self.prefixes)} prefix snapshots from disk")
 
     # ---- engine calls
@@ -750,7 +769,10 @@ class Engine:
         if self.cur is not None and self.cur is not sess and self.sessions.get(self.cur.sid) is self.cur:
             self.cur.state = self.save_state()
         self.cur = None
-        if at_checkpoint:
+        if isinstance(at_checkpoint, tuple):  # a message checkpoint (tokens, state)
+            self.load_state(at_checkpoint[1])
+            sess.state, sess.hist, sess.pending = None, array("i", at_checkpoint[0]), []
+        elif at_checkpoint:
             self.load_state(sess.ckpt)
             sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []
         elif sess.state is not None:
@@ -797,14 +819,73 @@ class Engine:
         """The ids a prompt adds to sess's tokens (which it starts with)."""
         return ids[len(sess.hist):]
 
+    def mark_gap(self):
+        """Tokens between message checkpoints (--message-checkpoints): the smallest gap G whose checkpoints at G, 2G, ... over a
+        whole context fit in what the session budget leaves after a conversation's own state and its history-end checkpoint at
+        a whole context (budget - 2 s(ctx), s(p) = s0 + s1 p bytes, measured); None while s1 is not known yet (the first mark
+        measures it); 0: none fit."""
+        s0, s1 = self.mark_s
+        if s1 is None:
+            return None
+        room = self.budget - 2 * (s0 + s1 * self.ctx)
+
+        def cost(g):
+            m = self.ctx // g
+            return m * s0 + s1 * g * m * (m + 1) / 2
+        if room <= 0 or cost(self.ctx) > room:
+            return 0
+        lo, hi = 1, self.ctx  # cost falls as the gap grows: the smallest gap that fits
+        while lo < hi:
+            mid = (lo + hi) // 2
+            lo, hi = (lo, mid) if cost(mid) <= room else (mid + 1, hi)
+        return lo
+
+    def mark_cuts(self, sess, M, think, text, full, pos0, ckpt_at):
+        """The message boundaries of prompt M (encoded text, tokens full) past the tokens the engine has (pos0) and before its
+        history end (pos0 + ckpt_at, else the prompt's end), at least mark_gap() tokens apart (from sess's last message checkpoint
+        before pos0, else the start, and from each other; the latest boundary alone while the gap is not known): the cuts in the
+        tokens fed where turn() saves message checkpoints.
+        A boundary is the end of the history of M's first j messages, taken where its tokens begin the prompt's (positions
+        estimated from its length in characters first, the chosen ones encoded and checked)."""
+        G = self.mark_gap()
+        end = pos0 + ckpt_at if ckpt_at else len(full)
+        if G == 0 or end <= pos0 + 1:
+            return ()
+        cands, prev, n = [], None, 0
+        for j in range(1, len(M)):
+            try:
+                h = self.E.history(M[:j], think)
+            except (ValueError, NotImplementedError):  # no user message yet, ...
+                continue
+            if not h or not text.startswith(h):
+                continue
+            n = n + len(self.tok.encode(h[len(prev):], add_special_tokens=False)) if prev is not None and h.startswith(prev) \
+                else len(self.tok.encode(h))  # its position, from the boundary before (the chosen ones are checked whole)
+            prev = h
+            if pos0 < n < end:
+                cands.append((n, h))
+        if G is None:
+            cands = cands[-1:]
+        cuts, last = [], max([len(mk[0]) for mk in sess.marks if len(mk[0]) <= pos0], default=0)
+        for est, h in cands:
+            if G is not None and est - last < G:
+                continue
+            hb = self.tok.encode(h)
+            if pos0 < len(hb) < end and full[:len(hb)] == hb:
+                cuts.append(len(hb) - pos0)
+                last = len(hb)
+        return cuts
+
     @staticmethod
     def ckpt_at(n_history, pos0):
         """How many of the tokens fed (from position pos0) come before the checkpoint at the end of the history's n_history."""
         return n_history - pos0
 
     # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
-    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None):
+    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=()):
         """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused.
+        marks (--message-checkpoints): cuts in the tokens fed (message boundaries) where the state is saved as one of sess's
+        message checkpoints, the prefill going on from there (as with ckpt_at).
         ckpt_at (0 < ckpt_at < the tokens fed): the first ckpt_at tokens fed are prefilled, the state saved as sess's checkpoint,
         then the rest (the same sequence: the engine's prefill is bit for bit the same split or not).
         ch: a Choice picks each token from the full logits (sampling); None: greedy, the engine's own tokens.
@@ -823,7 +904,23 @@ class Engine:
                 ch.proc.prompt = list(sess.hist[:pos0]) + feed
         t0 = time.time()
         ck_s = 0.0
-        if 0 < ckpt_at < len(feed):
+        if marks:
+            prev = 0
+            for c in sorted({c for c in marks if 0 < c < len(feed)} | ({ckpt_at} if 0 < ckpt_at < len(feed) else set())):
+                self.prefill(feed[prev:c])
+                prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
+                if c == ckpt_at:
+                    sess.ckpt, sess.ckpt_ids = None, ids_c
+                    sess.ckpt = self.save_state()
+                else:
+                    buf = self.save_state()
+                    sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf)], key=lambda mk: len(mk[0]))
+                    self.mark_s[1] = (buf.nbytes - self.mark_s[0]) / max(len(ids_c), 1)
+                    self.mark_n[0] += 1
+                self.trim()
+                ck_s += time.time() - t1
+            out = [prefill(feed[prev:])]
+        elif 0 < ckpt_at < len(feed):
             self.prefill(feed[:ckpt_at])
             t1 = time.time()
             sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
@@ -1050,13 +1147,15 @@ class Engine:
                 sess = self.session(sid, False)
                 self.switch_to(sess)
                 ids, how = self.tok.encode(text[len(head):], add_special_tokens=False), "resumed"
-        ckpt_at = 0
+        ckpt_at, marks = 0, ()
         if ids is None:
             hit, at =(None, False) if given else self.store.by_tokens(full)
             if hit is not None:
                 sess = self.store.put(hit)
                 self.switch_to(sess, at)
-                ids, how = self.resume_feed(sess, full), "resumed at checkpoint" if at else "resumed by tokens"
+                ids, how = self.resume_feed(sess, full), ("resumed at message checkpoint" if isinstance(at, tuple) else
+                                                          "resumed at checkpoint" if at else "resumed by tokens")
+                self.mark_n[1] += isinstance(at, tuple)
             else:
                 sess = self.session(sid, True)
                 pt = self.E.prefix(M, think)
@@ -1068,11 +1167,14 @@ class Engine:
                 pos0 = len(sess.hist) - len(sess.pending)
                 if pos0 < len(hb) < len(full) and full[:len(hb)] == hb:
                     ckpt_at = self.ckpt_at(len(hb), pos0)
+            if self.mark_on:
+                marks = self.mark_cuts(sess, M, think, text, full, len(sess.hist) - len(sess.pending), ckpt_at)
         self.last_sid = sess.sid
         self.counters["resumed" if how.startswith("resumed") else "fresh"] += 1
         B = gen_opts.think_budget_of(req, self.think_budget) if think != "chat" else None
         budget = (max(B, 1), self.think_end_id()) if B is not None else None
-        out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget)
+        out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
+                            marks)
         if st["stopped"] == "think_budget":
             out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
@@ -1188,6 +1290,8 @@ class Engine:
                 "sessions": len(self.sessions), "prefixes": len(self.prefixes), "stored_mib": round(self.stored_bytes() / 2**20, 1),
                 "budget_mib": round(self.budget / 2**20), "expert_hits": h, "expert_misses": mi,
                 "free_cache_slots": self.lib.stbl_cache_free_slots(self.m), "rss_gib": round(rss() / GiB, 2),
+                **({"message_checkpoints": sum(len(s.marks) for s in self.sessions.values()), "message_checkpoint_gap": self.mark_gap(),
+                    "message_checkpoints_saved": self.mark_n[0], "message_checkpoints_used": self.mark_n[1]} if self.mark_on else {}),
                 **{k: round(v, 3) if isinstance(v, float) else v for k, v in self.counters.items()}}
 
 
@@ -1973,6 +2077,10 @@ def main(prepare=None):
                          "output may differ: usage.lenient_tokens counts the tokens taken that way)")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
                     help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line")
+    ap.add_argument("--message-checkpoints", action="store_true",
+                    help="also save each conversation's state at earlier message boundaries (spaced by what --session-budget-gib "
+                         "leaves, given the context and the measured state size), so a resent history changed in its middle is "
+                         "prefilled only from the last boundary before the change")
     ap.add_argument("--no-prompt-checkpoint", action="store_true",
                     help="do not save each conversation's state where its prompt's history ends (a resent history whose last answer "
                          "comes back changed then starts over from the system prefix)")
