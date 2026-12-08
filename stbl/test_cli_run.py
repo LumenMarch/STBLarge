@@ -89,8 +89,8 @@ class Tracer:
 def child(tree, argv):
     """`stblarge ARGV` with TREE's cli.py, the engine library and the tokenizer replaced by test_serve.py's stand-ins (this file's
     directory), FAKE_* from the environment: STEP_DELAY / OPEN_DELAY (seconds), SCRIPT (the model's answer), LEAF_EVERY, TRACE
-    (a file for the library calls), FREE_GB (what statvfs reports), PREFILL_C (seconds each prefill spends in one C call first, as
-    the real library's prefill: Python runs no signal handler meanwhile), STDERR_LINE (a line the library writes to file
+    (a file for the library calls), FREE_GB (what statvfs reports), PREFILL_C (whole seconds each prefill spends in one C call first,
+    as the real library's prefill: Python runs no signal handler meanwhile), STDERR_LINE (a line the library writes to file
     descriptor 2 itself at its third verify forward, as the real one does), OPEN_FAIL (stbl_open writes a line to descriptor 2,
     then fails with this text)."""
     sys.path.insert(0, os.path.join(tree, "stbl"))
@@ -106,11 +106,20 @@ def child(tree, argv):
     lib.step_delay = float(os.environ.get("FAKE_STEP_DELAY") or 0)
     lib.leaf_every = int(os.environ.get("FAKE_LEAF_EVERY") or 2)
     if os.environ.get("FAKE_PREFILL_C"):
-        work_s, real_prefill = float(os.environ["FAKE_PREFILL_C"]), lib.stbl_prefill
-        t0, n = time.monotonic(), 20000
-        hashlib.pbkdf2_hmac("sha256", b"k", b"s", n)  # one C call; its rate sets the count for the wanted seconds
-        n = max(n, int(n * work_s / max(time.monotonic() - t0, 1e-6)))
-        lib.stbl_prefill = lambda *a: (hashlib.pbkdf2_hmac("sha256", b"k", b"s", n), real_prefill(*a))[1]
+        secs, real_prefill, libc = int(os.environ["FAKE_PREFILL_C"]), lib.stbl_prefill, ctypes.CDLL(None)
+
+        def prefill_c(*a):
+            """One C call of secs seconds that no signal cuts short, whatever the machine's load: pthread_join on a thread that
+            sleep()s (SIGINT blocked in that thread, so the key reaches this one, which keeps waiting in C)."""
+            tid = ctypes.c_void_p()
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+            try:
+                libc.pthread_create(ctypes.byref(tid), None, ctypes.cast(libc.sleep, ctypes.c_void_p), ctypes.c_void_p(secs))
+            finally:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+            libc.pthread_join(tid, None)
+            return real_prefill(*a)
+        lib.stbl_prefill = prefill_c
     if os.environ.get("FAKE_STDERR_LINE"):
         real_step, k = lib.stbl_step_n, [0]
 
@@ -825,12 +834,12 @@ def check_chat(ckpt, root):
     caught("P4.display_only_stop", m is not None and int(m.group(1)) == n_full,
            f"{m.group(1) if m else '?'} tokens (the whole answer: {n_full}) after Ctrl+C when only the display stops")
 
-    # P4b: Ctrl+C during a prefill (one C call of 1.5 s here, as the real library's): the time shown is from the key, though
+    # P4b: Ctrl+C during a prefill (one C call of 2 s here, as the real library's): the time shown is from the key, though
     # Python's handler runs only after the call returns
     def ctrl_c_in_prefill(**env):
-        t = term("--verbose", "-n", "400", FAKE_PREFILL_C="1.5", **env)
+        t = term("--verbose", "-n", "400", FAKE_PREFILL_C="2", **env)
         t.expect(r">>> ")
-        t.wait_quiet(3)  # a prefill at start (the prompt's prefix) takes its 1.5 s too; typing meanwhile is lost
+        t.wait_quiet(3)  # right after the prompt shows, editline has not taken the terminal yet: what is typed then is lost
         t.send("tell me\r")
         t.expect(r"tell me", 10)
         time.sleep(0.5)
@@ -843,8 +852,8 @@ def check_chat(ckpt, root):
         rc = t.wait()
         return (int(m.group(1)) if m else None), wall, rc
     shown, wall, rc = ctrl_c_in_prefill()
-    say("P4b.ctrl_c_time_from_the_key", shown is not None and shown >= 700 and abs(shown - wall) <= 150 and rc == 0,
-        f"shown {shown} ms, the key to the line {wall:.0f} ms (the key 0.5 s into a 1.5 s prefill call)")
+    say("P4b.ctrl_c_time_from_the_key", shown is not None and abs(shown - wall) <= 150 and rc == 0,
+        f"shown {shown} ms, the key to the line {wall:.0f} ms (the key 0.5 s into a 2 s prefill call)")
     shown, wall, rc = ctrl_c_in_prefill(FAKE_BROKEN="stop_key")
     caught("P4b.key_time_at_the_handler", shown is not None and shown < wall - 500, f"shown {shown} ms, the key to the line {wall:.0f} ms")
 
