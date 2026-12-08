@@ -237,6 +237,7 @@
 #include "safetensors.h"
 #include "stbl.h"
 #include "core/leaf.h"  // the draft head's runner-up as a leaf of the verify forward: core/leaf.cu
+#include "core/sample.h"  // sampling's candidates on the GPU: core/sample.cu
 #include "core/parts.h"  // the models' parts of this compile unit (build/models.gen.cuh)
 #define STBL_MODEL_PART STBL_PART_GLOBAL
 #include "build/models.gen.cuh"
@@ -514,4 +515,6 @@ namespace {
 // The draft head's runner-up as a leaf (core/leaf.h): its C entry points, after everything else so that the code before keeps its place
 extern "C" {
 #include "core/leaf_api.cu"
+#include "core/logit_at.cu"  // stbl_logit_at: called by nothing in the engine
+#include "core/sample_api.cu"  // stbl_sample_gpu / stbl_sample_logits (core/sample.cu): called by nothing in the engine
 }  // extern "C"

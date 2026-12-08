@@ -31,6 +31,20 @@ int stbl_head_screen_mode(const stbl_model *m);
 // After a screened stbl_step / stbl_step_n (no logits, STBL_HEAD_SCREEN=1): the top logit of each position [n]; returns n,
 // or -1 when the last forward was not screened.
 int stbl_top1(const stbl_model *m, float *out);
+// After a screened stbl_step_n, before anything else runs: out[i] = token tokens[i]'s logit at position rows[i] of that forward,
+// the value the full output head would give (bit for bit), at most 2 tokens a position (core/logit_at.cu); returns 0, or -1.
+int stbl_logit_at(stbl_model *m, int count, const int *rows, const int *tokens, float *out);
+// After a stbl_step_n of n positions, before anything else runs: for serve.py's Sampler at temperature T, top_k (0: none; at most
+// 512) and key (seed, choice), row j's token taking position pos[j]: a set of tokens holding every token its pick can give, cnt[j]
+// of them at tok / y / u [j * cap ...], each with its exact logit (the full head's, bit for bit) and its uniform u; on a screened
+// forward without the full head unless a row has more than cap candidates (core/sample.cu). info [4]: {0 from the screen, 1 from
+// the full logits, 2 the full head computed for it; entries; rows valued exactly; the most in a row}. n = 0: cap when the model
+// can, else -2. Returns 0, -1 on error, -2 when it cannot (the head is not on the device).
+int stbl_sample_gpu(stbl_model *m, int n, const int64_t *pos, uint64_t seed, uint64_t choice, double T, int top_k, int *cnt,
+                    int *tok, float *y, double *u, int *info);
+// After a stbl_step_n of n positions, before anything else runs: its full output head on the device, into out [n][vocab] when
+// out != NULL (for checks; stbl_sample_gpu then reads these logits). Returns 0, -1 on error, -2 when it cannot.
+int stbl_sample_logits(stbl_model *m, int n, float *out);
 // Keep only the first `keep` positions of the last stbl_step_n (undoes the cache writes of the rest).
 int stbl_rollback(stbl_model *m, int keep);
 // Start over at position 0 (the caches are rewritten as positions are fed again); a new request: the draft rule's prices and
