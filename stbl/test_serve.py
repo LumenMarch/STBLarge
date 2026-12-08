@@ -3047,6 +3047,71 @@ def ref_xtc_keep(x, p_draw, prob, thr):
     return [i for i in range(len(x)) if i not in above or i == least]
 
 
+# ---- a long prefill in pieces (Engine.prefill): the same tokens as one call; a stop between pieces keeps the session, the rest of
+# the prompt pending, and the next turn goes on from there as a fresh engine fed the whole conversation would
+def check_pfchunk(ckpt):
+    import serve
+    probe = serve.Engine.PF_PROBE
+    text = " ".join(f"line {i}: the keeper logs the weather at dawn." for i in range(100))  # about 4,800 tokens (FakeTok: one per character)
+    msgs1 = [{"role": "user", "content": text}]
+    msgs2 = msgs1 + [{"role": "assistant", "content": ""}, {"role": "user", "content": "Now name the keeper."}]
+
+    def req(msgs):
+        return {"messages": msgs, "max_tokens": 40, "temperature": 0}
+
+    def engine(chunk_s):
+        e = make_engine(ckpt, ctx=16384)
+        e.chunk_s = chunk_s
+        rec, real = [], e.lib.stbl_prefill
+        e.lib.stbl_prefill = lambda m, arr, n, lg: (rec.append((n, bool(lg))), real(m, arr, n, lg))[1]
+        e.rec = rec
+        return e
+    a, b = engine(0), engine(1e-9)  # one call; pieces of PF_PROBE tokens (no rate makes a piece bigger)
+    oa, sa = a.chat(req(msgs1), "s", None, True, lambda: True)
+    ob, sb = b.chat(req(msgs1), "s", None, True, lambda: True)
+    ns = [n for n, _ in b.rec]
+    na = [n for n, _ in a.rec]  # two segments (the history, then the generation prompt: the prompt checkpoint between)
+    say("pfchunk.same_tokens", oa == ob and len(ns) > len(na) + 2 and sum(ns) == sum(na) and ns.count(probe) >= 4
+        and sum(a.fake.prefills, []) == sum(b.fake.prefills, []) and [lg for _, lg in a.rec][-1:] == [lg for _, lg in b.rec][-1:]
+        and not any(lg for _, lg in b.rec[:-1]),
+        f"calls {na}; pieces {ns}; logits asked on {[i for i, (_, lg) in enumerate(b.rec) if lg]}; outputs equal {oa == ob}")
+    f = engine(0.05)
+    f.fake.prefill_delay = 0.02  # each call 20 ms: the rate the first piece measures sizes the next for about 50 ms
+    f.chat(req(msgs1), "s", None, True, lambda: True)
+    nf = [n for n, _ in f.rec]
+    say("pfchunk.piece_from_rate", len(nf) >= 3 and nf[0] == probe and nf[1] > probe and nf[1] % 8 == 0,
+        f"pieces {nf} (the rate after the first: {f.pf_rate and round(f.pf_rate)} tokens/s)")
+    k = [0]
+
+    def gone_after_two():
+        k[0] += 1
+        return k[0] <= 2
+    c = engine(1e-9)
+    oc, sc = c.chat(req(msgs1), "s", None, True, gone_after_two)
+    sess = c.store.get("s")
+    say("pfchunk.stop_between_pieces", oc == [c.eos] and sc.get("prefill_stopped") == 2 * probe and sc.get("gen_tokens") == 0
+        and sum(n for n, _ in c.rec) == 2 * probe and sess is not None and sess.pending[:-1] == list(sess.hist[2 * probe:-1])
+        and sess.pending[-1] == c.eos,
+        f"out {oc}, prefill_stopped {sc.get('prefill_stopped')}, fed {sum(n for n, _ in c.rec)}, pending {len(sess.pending) if sess else None}")
+    oc2, sc2 = c.chat(req(msgs2), "s", None, True, lambda: True)
+    seq = list(c.store.get("s").hist)
+    prompt2 = seq[:len(seq) - len(oc2) - (len(c.store.get("s").pending) - 1)]  # what the engine held before turn 2 generated
+    d = engine(0)
+    od2, _ = d.turn(serve.Session("r"), prompt2, 40)  # the same tokens fed to a fresh engine in one go
+    say("pfchunk.goes_on_after_the_stop", oc2 == od2 and str(sc2.get("how", "")).startswith("resumed") and prompt2[2 * probe - 1] != c.eos
+        and c.eos in prompt2, f"how {sc2.get('how')}; prefilled {sc2.get('prefill_tokens')} of {len(prompt2)}; the same as one prefill of them "
+        f"{oc2 == od2}")
+    serve.Engine.pf_alive = property(lambda self: None, lambda self, v: None)  # counter-example: no stop check between the pieces
+    try:
+        k[0] = 0
+        e = engine(1e-9)
+        oe, se = e.chat(req(msgs1), "s", None, True, gone_after_two)
+    finally:
+        del serve.Engine.pf_alive
+    caught("pfchunk.no_check_between_pieces", se.get("prefill_stopped") is None and se.get("gen_tokens", 0) >= 1,
+           f"prefill_stopped {se.get('prefill_stopped')}, gen_tokens {se.get('gen_tokens')}: the whole prompt prefilled first")
+
+
 def check_more_samplers(ckpt):
     import gen_opts
     import serve
@@ -3192,7 +3257,7 @@ def main():
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
-              "samplers": check_more_samplers}
+              "samplers": check_more_samplers, "pfchunk": check_pfchunk}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

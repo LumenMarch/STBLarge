@@ -617,6 +617,10 @@ class Choice:
         self.lp.append((tok, float(x[tok] - lse), [(int(i), float(x[i] - lse)) for i in top]))
 
 
+class PrefillStopped(Exception):
+    """A prefill fed in pieces stopped between two of them (the turn's alive() said no): the engine has what was fed so far."""
+
+
 class Stopper:
     """A request's stop strings and stop_token_ids. cut() tells how many of a round's tokens to keep: through the token that
     completes a stop string (also one that began in earlier tokens) or that is a stop id; `hit` is what stopped it."""
@@ -699,6 +703,8 @@ class Engine:
         self.shift_on = getattr(a, "context_shift", False)                           # shift_turns() when a prompt does not fit
         self.think_budget = getattr(a, "thinking_budget", None)                      # close_thinking() when the request does not say
         self.shift_ratio = getattr(a, "context_shift_ratio", 0.25)
+        self.chunk_s = getattr(a, "prefill_chunk_s", 1.0)  # a turn's prefill in pieces of about this many seconds (0: one call)
+        self.pf_rate, self.pf_alive = None, None  # prefill tokens / s measured on this engine's pieces; the turn's alive()
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
@@ -762,9 +768,42 @@ class Engine:
         self.counters["state_load_s"] += time.time() - t0
         self.counters["loads"] += 1
 
-    def prefill(self, ids):
+    def prefill(self, ids, logits=None):
+        """Prefill ids; the greedy token after them (the last position's logits in self.logits when the output head is not
+        screened, or when logits is true). In a turn that can be stopped (pf_alive set, chunk_s > 0) a long prompt goes in
+        pieces, alive() asked before each: stbl_prefill is bit for bit stbl_step_n in chunks of 8 (stbl.h), so any split
+        gives the same state and the same last logits. A piece is about chunk_s seconds at the rate measured on the
+        pieces before it (the first one, with no rate yet, PF_PROBE tokens); PrefillStopped when alive() says no."""
+        full = logits or not self.screen
+        if self.pf_alive is None or self.chunk_s <= 0:
+            return self.prefill_call(ids, full)
+        i = 0
+        while True:
+            n = self.pf_piece()
+            if len(ids) - i <= n + n // 2:  # the rest in one call (no piece under half a piece's size)
+                n = len(ids) - i
+            if not self.pf_alive():
+                raise PrefillStopped()
+            t0 = time.time()
+            g = self.prefill_call(ids[i:i + n], full and i + n == len(ids))
+            dt = time.time() - t0
+            if n >= self.PF_PROBE and dt > 0:  # the rate of a piece big enough to stand for the next ones
+                self.pf_rate = n / dt if self.pf_rate is None else 0.5 * self.pf_rate + 0.5 * n / dt
+            i += n
+            if i >= len(ids):
+                return g
+
+    PF_PROBE = 512  # the first piece with no rate measured yet: a size the layer-wise prefill already takes as a batch
+
+    def pf_piece(self):
+        """The tokens of the next piece: chunk_s seconds at the measured rate, a multiple of 8, at least PF_PROBE."""
+        if self.pf_rate is None:
+            return self.PF_PROBE
+        return max(self.PF_PROBE, int(self.pf_rate * self.chunk_s) // 8 * 8)
+
+    def prefill_call(self, ids, logits):
         arr = (ctypes.c_int * len(ids))(*ids)
-        return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), None if self.screen else self.logits.ctypes.data))
+        return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
 
     def step_n(self, toks):
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -774,8 +813,7 @@ class Engine:
 
     # the same with the full logits, the tokens picked by a Choice (not greedy)
     def prefill_pick(self, ids, ch):
-        arr = (ctypes.c_int * len(ids))(*ids)
-        greedy = self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data))
+        greedy = self.prefill(ids, logits=True)
         return ch.first(self.logits, self.pos(), greedy)
 
     def step_pick(self, toks, ch, n_d, leaf, depth):
@@ -993,7 +1031,8 @@ class Engine:
         ckpt_at (0 < ckpt_at < the tokens fed): the first ckpt_at tokens fed are prefilled, the state saved as sess's checkpoint,
         then the rest (the same sequence: the engine's prefill is bit for bit the same split or not).
         ch: a Choice picks each token from the full logits (sampling); None: greedy, the engine's own tokens.
-        alive: called before each verify forward; False (the client left) ends the turn there, as a cut turn.
+        alive: called before each verify forward, and between the pieces of a long prefill (Engine.prefill); False (the client
+        left) ends the turn there, as a cut turn (in the prefill: prefill_stopped).
         stopper: a Stopper; the turn ends with the token that completes a stop string or is a stop id (the engine keeps
         nothing past it)."""
         feed = sess.pending + ids
@@ -1008,32 +1047,38 @@ class Engine:
                 ch.proc.prompt = list(sess.hist[:pos0]) + feed
         t0 = time.time()
         ck_s = 0.0
-        if marks:
-            prev = 0
-            for c in sorted({c for c in marks if 0 < c < len(feed)} | ({ckpt_at} if 0 < ckpt_at < len(feed) else set())):
-                self.prefill(feed[prev:c])
-                prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
-                if c == ckpt_at:
-                    sess.ckpt, sess.ckpt_ids = None, ids_c
-                    sess.ckpt = self.save_state()
-                else:
-                    buf = self.save_state()
-                    sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf)], key=lambda mk: len(mk[0]))
-                    self.mark_s[1] = (buf.nbytes - self.mark_s[0]) / max(len(ids_c), 1)
-                    self.mark_n[0] += 1
+        self.pf_alive = alive  # a long prefill goes in pieces, alive() asked between them
+        try:
+            if marks:
+                prev = 0
+                for c in sorted({c for c in marks if 0 < c < len(feed)} | ({ckpt_at} if 0 < ckpt_at < len(feed) else set())):
+                    self.prefill(feed[prev:c])
+                    prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
+                    if c == ckpt_at:
+                        sess.ckpt, sess.ckpt_ids = None, ids_c
+                        sess.ckpt = self.save_state()
+                    else:
+                        buf = self.save_state()
+                        sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf)], key=lambda mk: len(mk[0]))
+                        self.mark_s[1] = (buf.nbytes - self.mark_s[0]) / max(len(ids_c), 1)
+                        self.mark_n[0] += 1
+                    self.trim()
+                    ck_s += time.time() - t1
+                out = [prefill(feed[prev:])]
+            elif 0 < ckpt_at < len(feed):
+                self.prefill(feed[:ckpt_at])
+                t1 = time.time()
+                sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
+                sess.ckpt = self.save_state()
                 self.trim()
-                ck_s += time.time() - t1
-            out = [prefill(feed[prev:])]
-        elif 0 < ckpt_at < len(feed):
-            self.prefill(feed[:ckpt_at])
-            t1 = time.time()
-            sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
-            sess.ckpt = self.save_state()
-            self.trim()
-            ck_s = time.time() - t1
-            out = [prefill(feed[ckpt_at:])]
-        else:
-            out = [prefill(feed)]
+                ck_s = time.time() - t1
+                out = [prefill(feed[ckpt_at:])]
+            else:
+                out = [prefill(feed)]
+        except PrefillStopped:
+            return self.prefill_stopped(sess, feed, ids, pos0, fed_before, time.time() - t0, ck_s)
+        finally:
+            self.pf_alive = None
         pre_s = time.time() - t0
         if self.req_t0 is not None:  # the request's first token
             self.mets.observe("time_to_first_token_seconds", time.time() - self.req_t0)
@@ -1125,6 +1170,24 @@ class Engine:
             st["draft_accept_ratio"], st["lenient_tokens"] = ch.r, ch.lenient
             log(f"{sess.sid}: draft accept ratio {ch.r:g}: {ch.lenient} of {len(out)} tokens taken leniently, {passes} verify forwards")
         return out, st
+
+    def prefill_stopped(self, sess, feed, ids, pos0, fed_before, pre_s, ck_s):
+        """A turn stopped in its prefill, between two pieces, kept as a turn cut in its answer is: the session goes on from
+        what the engine has (the prompt fed so far), the rest of the prompt pending (fed first by the next turn) and the answer
+        empty, closed with EOS as a cut answer is (out = [EOS], nothing generated)."""
+        k = self.pos() - pos0  # the tokens fed of this turn's feed
+        sess.pending = list(feed[k:]) + [self.eos]
+        sess.hist.extend(ids)
+        sess.hist.append(self.eos)
+        sess.turns += 1
+        c = self.counters
+        c["prompt_tokens"] += k
+        c["prefill_s"] += pre_s
+        log(f"{sess.sid}: stopped in the prefill after {k} of {len(feed)} tokens")
+        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before, "prefill_tokens": k, "prefill_s": round(pre_s, 3),
+              "checkpoint_s": round(ck_s, 3), "gen_tokens": 0, "decode_s": 0.0, "decode_tok_s": None, "passes": 0, "misses_per_token": 0.0,
+              "eos": False, "stopped": "client left", "stop_reason": None, "pos": self.pos() + len(sess.pending), "prefill_stopped": k}
+        return [self.eos], st
 
     def max_len(self):
         """The longest sequence a request can ask for (prompt and completion): the context less the 8 positions a verify
@@ -2243,6 +2306,9 @@ def main(prepare=None):
                     help="for requests without \"draft_accept_ratio\": accept a draft whose probability is at least R times the top "
                          "token's (1, the default: only the model's own tokens, the output is the model's; below 1 faster, and the "
                          "output may differ: usage.lenient_tokens counts the tokens taken that way)")
+    ap.add_argument("--prefill-chunk-s", type=float, default=1.0, metavar="S",
+                    help="a request's long prefill goes in pieces of about S seconds (at the rate measured on the pieces before), so "
+                         "a client leaving stops it at the next piece; the state is bit for bit the same as one call (0: one call)")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
                     help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line")
     ap.add_argument("--message-checkpoints", action="store_true",
