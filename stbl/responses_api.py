@@ -566,7 +566,7 @@ def handle(h, S, req, sid, stream, given):
             msg["content"] = ""
     finish = "tool_calls" if msg.get("tool_calls") else ("stop" if st["eos"] or st["stop_reason"] is not None else "length")
     S.log(f"{st['conversation_id']} response {st['how']}: {json.dumps(st)}")
-    te = eng.think_end_id() if think != "chat" else None
+    te = eng.think_end_id() if eng.E.thinks(think) else None
     usage = {"input_tokens": st["prompt_tokens"], "input_tokens_details": {"cached_tokens": st["cached_tokens"]},
              "output_tokens": st["gen_tokens"], "output_tokens_details": {"reasoning_tokens": reasoning_tokens(out, te, te is not None)},
              "total_tokens": st["prompt_tokens"] + st["gen_tokens"]}

@@ -7,7 +7,8 @@ Differences from the template, on input the template refuses or the engine does 
 fallback_strategy / add_vision_id switches are not offered.
 
 thinking_mode: the engine's "chat" is reasoning_effort "no_think" (what the DeepSeek suite's thinking_mode="chat" is to
-DeepSeek), "thinking" is "high" (the template's default); "no_think" / "high" / "max" are taken as they are.
+DeepSeek), "thinking" is "high" (the template's default), "thinking:<effort>" (chat's reasoning_effort) that effort;
+"no_think" / "high" / "max" are taken as they are.
 """
 
 import json
@@ -219,7 +220,10 @@ def encode(messages, reasoning_effort="high", tools=None, add_generation_prompt=
 
 
 def effort_of(thinking_mode):
-    return {"chat": "no_think", "thinking": "high"}.get(thinking_mode, thinking_mode)
+    """The template's reasoning_effort of the engine's thinking_mode: "chat" no_think, "thinking" high, "thinking:<effort>"
+    and a bare effort that effort."""
+    mode = {"chat": "no_think", "thinking": "high"}.get(thinking_mode, thinking_mode)
+    return mode.partition(":")[2] if mode.startswith("thinking:") else mode
 
 
 class Chat:
@@ -228,6 +232,11 @@ class Chat:
     def __init__(self, ckpt):
         self.ckpt = ckpt
         self.S = types.SimpleNamespace(**{k: v for k, v in globals().items() if k.isupper()})  # the special strings (tools.py)
+
+    @staticmethod
+    def thinks(thinking_mode):
+        """Whether a turn in thinking_mode thinks (its output starts with the reasoning): every effort but no_think."""
+        return effort_of(thinking_mode) != "no_think"
 
     def encode(self, msgs, thinking_mode="chat"):
         """The prompt text for msgs (tools, as serve.py attaches them, in the leading system message's "tools")."""

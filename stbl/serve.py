@@ -1320,7 +1320,7 @@ class Engine:
             if gram:
                 raise ValueError("tool_choice that forces a call does not go with response_format")
             gram = json_constraint.Grammar(json_constraint.compile_schema(forced[0], "tools"))
-        cons = Constraint(gram, self.tok, self.eos_ids, None if think == "chat" else self.think_end_id()) if gram else None
+        cons = Constraint(gram, self.tok, self.eos_ids, self.think_end_id() if self.E.thinks(think) else None) if gram else None
         ratio = self.ratio_of(req)
         if sampler is not None and (sampler.miro or sampler.xtc_p) and (ratio or (cons and sampler.miro)):
             raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1, nor mirostat with a constrained reply")
@@ -1380,7 +1380,7 @@ class Engine:
                 marks = self.mark_cuts(sess, M, think, text, full, len(sess.hist) - len(sess.pending), ckpt_at)
         self.last_sid = sess.sid
         self.counters["resumed" if how.startswith("resumed") else "fresh"] += 1
-        B = gen_opts.think_budget_of(req, self.think_budget) if think != "chat" else None
+        B = gen_opts.think_budget_of(req, self.think_budget) if self.E.thinks(think) else None
         budget = (max(B, 1), self.think_end_id()) if B is not None else None
         out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
                             marks, bool(req.get("stream")))
@@ -1423,7 +1423,7 @@ class Engine:
             msg = self.E.parse(text if out[-1] in self.eos_ids else text + eos, think, tools)
         except Exception:  # noqa: BLE001  (not the model's format: the raw text)
             msg = {"role": "assistant", "content": text[:-len(eos)] if text.endswith(eos) else text, "reasoning_content": "", "tool_calls": []}
-        if think.startswith("thinking") and self.E.thinking_end not in text:  # the thinking never closed (cut by max_tokens or a
+        if self.E.thinks(think) and self.E.thinking_end not in text:  # the thinking never closed (cut by max_tokens or a
             # stop): all of it is reasoning, as the stream (Streamer.deltas) and vLLM's reasoning parsers give it
             body = text[:-len(eos)] if text.endswith(eos) else text
             msg = {"role": "assistant", "content": "", "reasoning_content": body.strip(), "tool_calls": []}
@@ -1532,17 +1532,58 @@ def anthropic_error(code, msg):
     return {"type": "error", "error": {"type": ANTHROPIC_ERROR_TYPES.get(code, "api_error"), "message": msg}}
 
 
+def tool_results(blocks, calls):
+    """A user message's content blocks after an assistant message with tool_use blocks (calls: their ids in order): its
+    tool_result blocks as chat's tool messages, in the order of the calls (each one's tool_use_id pairs it), then its other
+    blocks (text) as a user message. A result's content is a string or text blocks (joined by newlines); "is_error": true
+    puts "Error: " before it. As Anthropic's API has it, the results come first and every call has one."""
+    first = next((i for i, b in enumerate(blocks) if not (isinstance(b, dict) and b.get("type") == "tool_result")), len(blocks))
+    res, rest = blocks[:first], blocks[first:]
+    if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in rest):
+        raise ValueError("tool_result blocks come first in a user message, before its other blocks")
+    by = {}
+    for b in res:
+        cid = b.get("tool_use_id")
+        if cid not in calls:
+            raise ValueError(f"tool_result tool_use_id {json.dumps(cid)} answers no tool_use of the assistant message before it "
+                             f"({', '.join(calls) or 'none'})")
+        if cid in by:
+            raise ValueError(f"tool_use_id {json.dumps(cid)}: two tool_result blocks")
+        c = b.get("content")
+        if c is None:
+            c = ""
+        elif not isinstance(c, str):
+            if not isinstance(c, list) or not all(isinstance(x, dict) for x in c):
+                raise ValueError("tool_result content: a string or a list of content blocks")
+            other = [x.get("type") for x in c if x.get("type") != "text"]
+            if other:
+                raise ValueError(f"tool_result content: {other[0]} blocks are not taken (text only); send the result as text")
+            c = "\n".join(x.get("text", "") for x in c)
+        by[cid] = ("Error: " + c) if b.get("is_error") else c
+    missing = [cid for cid in calls if cid not in by]
+    if missing:
+        raise ValueError(f"tool_use {', '.join(missing)}: no tool_result for it in the next user message")
+    out = [{"role": "tool", "tool_call_id": cid, "content": by[cid]} for cid in calls]
+    return out + ([{"role": "user", "content": rest}] if rest else [])
+
+
 def from_anthropic(req):
     """An Anthropic Messages request as the chat path takes it: (OpenAI-style messages, tools or None). User content blocks
-    (text, tool_result) go to the encoding as they are; assistant text / thinking / tool_use blocks become content,
-    reasoning_content and tool_calls."""
+    go to the encoding as they are (text), but for tool_result blocks, which become chat's tool messages (tool_results);
+    assistant text / thinking / tool_use blocks become content, reasoning_content and tool_calls."""
     def text(c):
         return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
     msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
     for m in req["messages"]:
         c = m.get("content")
         if m.get("role") != "assistant" or isinstance(c, str):
-            msgs.append({"role": m.get("role"), "content": c})
+            calls = [x["id"] for x in (msgs[-1].get("tool_calls") or [])] if msgs and msgs[-1].get("role") == "assistant" else []
+            if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+                if m.get("role") != "user":
+                    raise ValueError("tool_result blocks go in a user message")
+                msgs.extend(tool_results(c, calls))
+            else:
+                msgs.append({"role": m.get("role"), "content": c})
             continue
         a = {"role": "assistant", "content": text(c)}
         r = "".join(b.get("thinking", "") for b in c if b.get("type") == "thinking")
@@ -1607,8 +1648,9 @@ ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.e
 # that asks for one. Anthropic's output_config.effort becomes the template's level of the same name, else the next higher one it
 # has, else its highest: Qwen3.8-Flash-Next high, xhigh, max -> xhigh (its default), GLM-5.3-Flash medium -> high, xhigh -> max,
 # Hunyuan low, medium -> high, xhigh -> max. A model not here (DeepSeek-V4.1) has no levels: the effort changes nothing there.
+# Whether the turn then thinks is the model's chat.py's to say (Format.thinks), as for every thinking_mode.
 TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
-                    "hy_v4_flash": (("high", "max"), "{}")}
+                    "hy_v4_flash": (("high", "max"), "thinking:{}")}
 
 
 def template_effort(model_type, effort):
@@ -1640,16 +1682,12 @@ def anthropic_request(eng, req):
     opts, think = anthropic_options(req, eng.think_of({"reasoning_effort": eff} if eff else {}))  # thinking not given: the server's default
     if eff and (req.get("thinking") or {}).get("type") == "disabled":
         raise ValueError(f"reasoning_effort {json.dumps(eff)} with thinking disabled: leave one of them out")
-    if think == "chat" or think.startswith("thinking:") and (eff or aeff is None):
+    if not eng.E.thinks(think) or think.startswith("thinking:") and (eff or aeff is None):
         return opts, think  # no thinking, or its effort already set (reasoning_effort, the server's default)
     if eff:
         return opts, f"thinking:{eff}"
     if aeff is not None:
-        try:
-            mt = model_registry.model_type(CKPT)
-        except (OSError, ValueError):
-            mt = None
-        return opts, template_effort(mt, aeff) or think
+        return opts, template_effort(eng.E.model_type, aeff) or think
     d = eng.default_kwargs.get("reasoning_effort")
     return opts, f"thinking:{d}" if d and think == "thinking" else think
 
@@ -1866,7 +1904,7 @@ class Streamer:
     def deltas(self, out):
         text = self.eng.tok.decode([t for t in out if t not in self.stop_ids] if self.stop_ids else out)
         parts = {"content": text}
-        if self.think.startswith("thinking"):  # "thinking" or "thinking:<effort>"
+        if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
             end = self.eng.E.thinking_end
             r, sep, c = text.partition(end)
             parts = {"reasoning_content": self.hold(r, [end]) if not sep else r, "content": c if sep else ""}
@@ -1975,7 +2013,7 @@ class Handler(BaseHTTPRequestHandler):
         sid = str(given or f"conv-{uuid.uuid4().hex[:16]}")
         if path in ("/tokenize", "/detokenize", "/v1/messages/count_tokens"):
             with eng.shared():  # the tokenizer is not shared across threads
-                return self.tokenize(req, path)
+                return self.answered(self.tokenize, req, path)
         if path.startswith("/slots/"):
             return self.slots(path[len("/slots/"):], req)
         if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/stbl/turn", "/v1/stbl/drop"):
@@ -2094,6 +2132,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_restored": len(sess.hist), "n_read": int(sess.state.nbytes),
                                     "timings": {"restore_ms": round((time.time() - t0) * 1000, 3)}})
 
+    def answered(self, fn, *a):
+        """fn(*a), a request's answer; a bad request (ValueError, NotImplementedError: images) a 400 with its reason, as the
+        generation endpoints give it, not a closed connection."""
+        try:
+            return fn(*a)
+        except (ValueError, NotImplementedError) as e:
+            return self.fail(400, str(e))
+
+    def count_tokens(self, req):
+        """/v1/messages/count_tokens: the prompt /v1/messages renders for the same request (anthropic_request's thinking and
+        refusals, anthropic_format's), counted."""
+        e = self.eng
+        msgs, tools = from_anthropic(req)
+        _, think = anthropic_request(e, req)
+        anthropic_format(req)
+        return self.reply(200, {"input_tokens": len(e.tok.encode(e.enc(e.with_tools(msgs, tools)[0], think)))})
+
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
         (default true)} or {"messages", "tools"} (encoded as the chat path does); /detokenize: {"tokens"};
@@ -2104,12 +2159,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(400, "tokens (a list of token ids) required")
             text = tok.decode([int(t) for t in req["tokens"]])
             return self.reply(200, {"content": text, "prompt": text})
-        if path == "/v1/messages/count_tokens" or isinstance(req.get("messages"), list):
-            msgs, tools = from_anthropic(req) if path == "/v1/messages/count_tokens" else (req["messages"], req.get("tools") or None)
-            think = anthropic_request(e, req)[1] if path == "/v1/messages/count_tokens" else e.think_of(req)  # as /v1/messages
-            ids = tok.encode(e.enc(e.with_tools(msgs, tools)[0], think))
-            if path == "/v1/messages/count_tokens":
-                return self.reply(200, {"input_tokens": len(ids)})
+        if path == "/v1/messages/count_tokens":
+            return self.count_tokens(req)
+        if isinstance(req.get("messages"), list):
+            ids = tok.encode(e.enc(e.with_tools(req["messages"], req.get("tools") or None)[0], e.think_of(req)))
         else:
             text = req.get("content", req.get("prompt"))
             if not isinstance(text, str):

@@ -103,6 +103,13 @@ class Format:
     def encode(self, msgs, thinking_mode="chat"):
         return self.chat.encode(msgs, thinking_mode)
 
+    def thinks(self, thinking_mode):
+        """Whether a turn in the engine's thinking_mode thinks (its output starts with the reasoning, up to thinking_end):
+        chat.py's thinks() when the model has one (its own names for the levels), else "thinking" or "thinking:<effort>"."""
+        if hasattr(self.chat, "thinks"):
+            return self.chat.thinks(thinking_mode)
+        return (thinking_mode or "chat").partition(":")[0] == "thinking"
+
     def history(self, msgs, thinking_mode="chat"):
         """The prompt for msgs without its generation prompt (chat.py's history()); None when the model's chat.py has none."""
         return self.chat.history(msgs, thinking_mode) if hasattr(self.chat, "history") else None

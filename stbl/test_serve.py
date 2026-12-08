@@ -3437,11 +3437,255 @@ def check_anthropic_effort(ckpt):
     say("anthropic_effort.table_matches_templates", serve.TEMPLATE_EFFORTS["qwen4_exp"][0] == tuple(sorted(q.EFFORT_TEXT, key=serve.ANTHROPIC_EFFORTS.index))
         and serve.TEMPLATE_EFFORTS["hy_v4_flash"][0] == tuple(x for x in reversed(hy.EFFORTS) if x != "no_think") and glm_ok
         and serve.TEMPLATE_EFFORTS["glm5_next"][0] == ("low", "high", "max"), f"{serve.TEMPLATE_EFFORTS}")
-    # counter-example: count_tokens with the thinking of the request without its effort (the earlier rule)
-    old = serve.anthropic_options({"thinking": {"type": "adaptive"}}, e.think_of({"thinking": {"type": "adaptive"}}))[1]
-    n_old = len(FakeTok().encode(e.enc([*m], old)))
-    n_new = len(FakeTok().encode(e.enc([*m], "thinking:low")))
-    caught("anthropic_effort.count_without_effort", n_old != n_new, f"{n_old} tokens without the effort, {n_new} with it")
+    # counter-example: serve's count_tokens with the earlier rule (the thinking of the request without its effort)
+    keep = serve.Handler.count_tokens
+
+    def count_old(self, req):
+        msgs, tools = serve.from_anthropic(req)
+        think = serve.anthropic_options(req, self.eng.think_of(req))[1] if req.get("thinking") else self.eng.think_of(req)
+        return self.reply(200, {"input_tokens": len(self.eng.tok.encode(self.eng.enc(self.eng.with_tools(msgs, tools)[0], think)))})
+    serve.Handler.count_tokens = count_old
+    h = Http(e)
+    try:
+        v = {"thinking": {"type": "adaptive"}, "reasoning_effort": "low"}
+        _, r1 = h.post("/v1/messages/count_tokens", {"model": "m", "messages": m, **v})
+        _, r2 = h.post("/v1/messages", {"model": "m", "messages": m, "max_tokens": 8, **v})
+    finally:
+        h.close()
+        serve.Handler.count_tokens = keep
+    u = r2.get("usage", {})
+    caught("anthropic_effort.count_without_effort", r1.get("input_tokens") != u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0),
+           f"count_tokens {r1.get('input_tokens')}, the request's prompt {u.get('input_tokens', 0) + u.get('cache_read_input_tokens', 0)}")
+    # count_tokens answers what /v1/messages refuses with the same 400, not a closed connection
+    import http.client
+    import responses_api
+    bad = {"stop": ["3"], "chat_template_kwargs": {"enable_thinking": True}, "thinking_budget": 8, "logprobs": True, "top_logprobs": 2,
+           "n": 2, "max_completion_tokens": 8, "parallel_tool_calls": False}
+    cases = {k: {k: v} for k, v in bad.items()}
+    cases.update({"effort huge": {"output_config": {"effort": "huge"}}, "output_format text": {"output_format": {"type": "text"}},
+                  "thinking odd": {"thinking": {"type": "odd"}},
+                  "chat-shaped tools": {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]}})
+
+    def both():
+        out = {}
+        h = Http(e)
+        try:
+            for k, v in cases.items():
+                try:
+                    c1, r1 = h.post("/v1/messages/count_tokens", {"model": "m", "messages": m, **v})
+                except (http.client.HTTPException, ConnectionError) as x:
+                    c1, r1 = 0, {"error": {"message": type(x).__name__}}
+                c2, r2 = h.post("/v1/messages", {"model": "m", "messages": m, "max_tokens": 8, **v})
+                out[k] = (c1, c2, r1["error"]["message"] == r2["error"]["message"] if c1 == c2 == 400 else False)
+        finally:
+            h.close()
+        return out
+    got = both()
+    say("anthropic_effort.count_tokens_400", sorted(bad) == sorted(responses_api.REFUSED["messages"]) and all(ok for _, _, ok in got.values()),
+        f"{got}")
+    keep = serve.Handler.answered
+    serve.Handler.answered = lambda self, fn, *a: fn(*a)
+    try:
+        with contextlib.redirect_stderr(open(os.devnull, "w")):
+            got = both()
+    finally:
+        serve.Handler.answered = keep
+    caught("anthropic_effort.count_tokens_closes", not all(ok for _, _, ok in got.values()), f"{ {k: c1 for k, (c1, _, _) in got.items()} }")
+
+
+# ---- whether a turn thinks is each model's chat.py's to say (Format.thinks): every route to a thinking_mode (Anthropic's
+# effort, reasoning_effort, thinking), streamed or not, the thinking closed or cut, gives the reasoning apart from the answer
+DS_ENCODING = """eos_token, thinking_end_token = "<eos>", "</think>"
+dsml_token, tool_calls_block_name = "|DSML|", "function_calls"
+
+
+def encode_messages(msgs, thinking_mode="chat"):  # a stand-in of DeepSeek-V4.1's encoding (chat and thinking modes)
+    return "".join(f"<{m['role']}>{m.get('content') or ''}" for m in msgs) + "<assistant>" + ("<think>" if thinking_mode == "thinking" else "")
+
+
+def parse_message_from_completion_text(text, thinking_mode):
+    r, c = ("", text)
+    if thinking_mode == "thinking" and thinking_end_token in text:
+        r, _, c = text.partition(thinking_end_token)
+    return {"role": "assistant", "content": c.removesuffix(eos_token), "reasoning_content": r, "tool_calls": []}
+"""
+
+
+def check_thinks(ckpt):
+    import serve
+    root = tempfile.mkdtemp(prefix="stbl-test-thinks-")
+    for t in ("glm5_next", "hy_v4_flash", "deepseek_v41"):  # stand-in checkpoints: the model's config.json (DeepSeek: its encoding)
+        d = os.path.join(root, t)
+        os.makedirs(os.path.join(d, "encoding"))
+        json.dump({"model_type": t}, open(os.path.join(d, "config.json"), "w"))
+        open(os.path.join(d, "encoding", "encoding.py"), "w").write(DS_ENCODING)
+    m = [{"role": "user", "content": "count with me"}]
+    rows, bad, fake_eos = 0, [], FakeTok().decode([EOS])
+    for t, d in [("qwen4_exp", ckpt)] + [(t, os.path.join(root, t)) for t in ("glm5_next", "hy_v4_flash", "deepseek_v41")]:
+        e = make_engine(d)
+        end = e.E.thinking_end
+        levels = serve.TEMPLATE_EFFORTS.get(t, ((), ""))[0]
+        routes = [("messages", f"effort {x}", {"thinking": {"type": "adaptive"}, "output_config": {"effort": x}}) for x in serve.ANTHROPIC_EFFORTS]
+        routes += [("messages", "adaptive", {"thinking": {"type": "adaptive"}})]
+        try:  # a budget needs the end of thinking as one token: on the stand-in tokenizer Hunyuan's is several (no budget route)
+            e.think_end_id()
+            routes += [("messages", "enabled", {"thinking": {"type": "enabled", "budget_tokens": 500}})]
+        except ValueError:
+            pass
+        routes += [("messages", f"reasoning_effort {x}", {"thinking": {"type": "adaptive"}, "reasoning_effort": x}) for x in levels]
+        routes += [("chat", f"reasoning_effort {x}", {"reasoning_effort": x}) for x in levels]
+        routes += [("chat", "enable_thinking", {"chat_template_kwargs": {"enable_thinking": True}})]
+        h = Http(e)
+        try:
+            for ep, name, extra in routes:
+                for stream in (False, True):
+                    for cut in (False, True):
+                        script(e, "Plan it." if cut else "Plan it." + end + "Done.")
+                        if ep == "chat":
+                            c, r = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 60, "stream": stream, **extra}, raw=stream)
+                        else:
+                            c, r = h.post("/v1/messages", {"model": "m", "messages": m, "max_tokens": 60, "stream": stream, **extra}, raw=stream)
+                        think, text = "", ""
+                        if c == 200 and stream:
+                            for name_, ev in sse_events(r):
+                                if ep == "chat" and isinstance(ev, dict) and ev.get("choices"):
+                                    dl = ev["choices"][0].get("delta") or {}
+                                    think, text = think + (dl.get("reasoning_content") or ""), text + (dl.get("content") or "")
+                                elif ep == "messages" and name_ == "content_block_delta":
+                                    think += ev["delta"].get("thinking", "")
+                                    text += ev["delta"].get("text", "")
+                        elif c == 200 and ep == "chat":
+                            msg = r["choices"][0]["message"]
+                            think, text = msg.get("reasoning_content") or "", msg.get("content") or ""
+                        elif c == 200:
+                            think = "".join(b.get("thinking", "") for b in r["content"] if b["type"] == "thinking")
+                            text = "".join(b.get("text", "") for b in r["content"] if b["type"] == "text")
+                        if t != "qwen4_exp":  # the stand-in's end token is Qwen's: on another model's format it shows as text
+                            think, text = think.replace(fake_eos, ""), text.replace(fake_eos, "")
+                        ok = c == 200 and think.strip() == "Plan it." and text.strip() == ("" if cut else "Done.")
+                        rows += 1
+                        if not ok:
+                            bad.append(f"{t} {ep} {name} {'stream' if stream else 'not'} {'cut' if cut else 'closed'}: {c} think {think!r} text {text!r}")
+            script(e, None)
+        finally:
+            h.close()
+    say("thinks.every_route", not bad, f"{rows} requests; " + ("; ".join(bad[:4]) if bad else "the reasoning apart from the answer in each"))
+    # counter-example: the earlier rule (a thinking_mode thinks when it starts with "thinking"; Hunyuan's levels bare)
+    keep, keep_tab = model_registry_thinks(), dict(serve.TEMPLATE_EFFORTS)
+    import model_registry
+    model_registry.Format.thinks = lambda self, mode: (mode or "chat").startswith("thinking")
+    serve.TEMPLATE_EFFORTS["hy_v4_flash"] = (("high", "max"), "{}")
+    try:
+        e = make_engine(os.path.join(root, "hy_v4_flash"))
+        h = Http(e)
+        try:
+            script(e, "Plan it." + e.E.thinking_end + "Done.")
+            c, raw = h.post("/v1/messages", {"model": "m", "messages": m, "max_tokens": 60, "stream": True,
+                                             "thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}, raw=True)
+            script(e, None)
+        finally:
+            h.close()
+    finally:
+        model_registry.Format.thinks, serve.TEMPLATE_EFFORTS = keep, keep_tab
+    text = "".join(ev["delta"].get("text", "") for n_, ev in sse_events(raw) if n_ == "content_block_delta")
+    caught("thinks.prefix_rule", "Plan it." in text, f"the streamed answer {text!r}")
+
+
+def model_registry_thinks():
+    import model_registry
+    return model_registry.Format.thinks
+
+
+# ---- /v1/messages: tool_use blocks, then tool_result blocks in the next user message, as chat's tool calls and tool messages
+def check_anthropic_tools(ckpt):
+    import serve
+    e = make_engine(ckpt)
+    seen, real_chat = [], serve.Engine.chat
+
+    def chat_seen(self, req, *a, **k):
+        seen.append(req["messages"])
+        return real_chat(self, req, *a, **k)
+    u0 = {"role": "user", "content": "weather in a and b?"}
+
+    def use(i, city):
+        return {"type": "tool_use", "id": f"toolu_{i}", "name": "get_weather", "input": {"city": city}}
+
+    def res(i, content, **k):
+        return {"type": "tool_result", "tool_use_id": f"toolu_{i}", "content": content, **k}
+    conv = {
+        "one": [u0, {"role": "assistant", "content": [{"type": "text", "text": "Let me look."}, use(1, "a")]},
+                {"role": "user", "content": [res(1, "sunny")]}],
+        "two, out of order, text after": [u0, {"role": "assistant", "content": [use(1, "a"), use(2, "b")]},
+                                          {"role": "user", "content": [res(2, "rain"), res(1, "sunny"), {"type": "text", "text": "and tomorrow?"}]}],
+        "error": [u0, {"role": "assistant", "content": [use(1, "a")]}, {"role": "user", "content": [res(1, "no such city", is_error=True)]}],
+        "blocks": [u0, {"role": "assistant", "content": [use(1, "a")]},
+                   {"role": "user", "content": [res(1, [{"type": "text", "text": "sunny"}, {"type": "text", "text": "22 C"}])]}]}
+    want = {"one": [("tool", "toolu_1", "sunny")], "two, out of order, text after": [("tool", "toolu_1", "sunny"), ("tool", "toolu_2", "rain"), ("user", None, None)],
+            "error": [("tool", "toolu_1", "Error: no such city")], "blocks": [("tool", "toolu_1", "sunny\n22 C")]}
+    refused = {
+        "image in a result": [u0, {"role": "assistant", "content": [use(1, "a")]},
+                              {"role": "user", "content": [res(1, [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}])]}],
+        "no such tool_use": [u0, {"role": "assistant", "content": [use(1, "a")]}, {"role": "user", "content": [res(9, "x")]}],
+        "a call without its result": [u0, {"role": "assistant", "content": [use(1, "a"), use(2, "b")]}, {"role": "user", "content": [res(1, "x")]}],
+        "text before the results": [u0, {"role": "assistant", "content": [use(1, "a")]},
+                                    {"role": "user", "content": [{"type": "text", "text": "here"}, res(1, "x")]}]}
+    h = Http(e)
+    serve.Engine.chat = chat_seen
+    try:
+        got = {}
+        for k, msgs in conv.items():
+            seen.clear()
+            c, r = h.post("/v1/messages", {"model": "m", "messages": msgs, "max_tokens": 20, "tools": ATOOLS})
+            tail = seen[0][len(seen[0]) - len(want[k]):] if seen else []
+            got[k] = (c, [(x["role"], x.get("tool_call_id"), x.get("content") if x["role"] == "tool" else None) for x in tail],
+                      seen[0][-len(want[k]) - 1].get("tool_calls") if seen else None)
+        bad = {k: h.post("/v1/messages", {"model": "m", "messages": msgs, "max_tokens": 20, "tools": ATOOLS}) for k, msgs in refused.items()}
+        # streamed tool_use: the event order of Anthropic's API
+        script(e, call_text("get_weather", [("city", "Irvine")]))
+        c, raw = h.post("/v1/messages", {"model": "m", "messages": [u0], "max_tokens": 200, "tools": ATOOLS, "stream": True}, raw=True)
+        script(e, None)
+        evs = sse_events(raw)
+        # a conversation as Claude Code sends it: question, tool call, tool result, answer (system blocks, metadata, stream)
+        cc = {"model": "m", "max_tokens": 200, "stream": True, "tools": ATOOLS, "metadata": {"user_id": "u"},
+              "system": [{"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}]}
+        script(e, call_text("get_weather", [("city", "Irvine")]))
+        c1, raw1 = h.post("/v1/messages", {**cc, "messages": [{"role": "user", "content": [{"type": "text", "text": "weather in Irvine?"}]}]}, raw=True)
+        ev1 = sse_events(raw1)
+        tu = next((ev["content_block"] for n_, ev in ev1 if n_ == "content_block_start" and ev["content_block"]["type"] == "tool_use"), None)
+        args = "".join(ev["delta"].get("partial_json", "") for n_, ev in ev1 if n_ == "content_block_delta")
+        script(e, "It is sunny in Irvine.")
+        turn2 = [{"role": "user", "content": [{"type": "text", "text": "weather in Irvine?"}]},
+                 {"role": "assistant", "content": [{**tu, "input": json.loads(args)}] if tu else []},
+                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tu["id"] if tu else "x", "content": "sunny, 22 C"}]}]
+        c2, raw2 = h.post("/v1/messages", {**cc, "messages": turn2}, raw=True)
+        script(e, None)
+        ev2 = sse_events(raw2)
+    finally:
+        h.close()
+        serve.Engine.chat = real_chat
+    say("anthropic_tools.results_as_tool_messages", all(c == 200 and tail == want[k] and calls for k, (c, tail, calls) in got.items()),
+        "; ".join(f"{k}: {c} {tail}" for k, (c, tail, _) in got.items()))
+    say("anthropic_tools.refused", all(c == 400 for c, _ in bad.values()), "; ".join(f"{k}: {c} {r['error']['message'][:70]!r}" for k, (c, r) in bad.items()))
+    names = [n_ for n_, _ in evs]
+    starts = [ev["content_block"]["type"] for n_, ev in evs if n_ == "content_block_start"]
+    deltas = [ev["delta"]["type"] for n_, ev in evs if n_ == "content_block_delta"]
+    stop = next((ev["delta"]["stop_reason"] for n_, ev in evs if n_ == "message_delta"), None)
+    say("anthropic_tools.stream_events", c == 200 and names[0] == "message_start" and names[-1] == "message_stop" and starts == ["tool_use"]
+        and deltas and set(deltas) == {"input_json_delta"} and names.count("content_block_stop") == 1 and stop == "tool_use",
+        f"{names}; blocks {starts}; deltas {sorted(set(deltas))}; stop_reason {stop}")
+    answer = "".join(ev["delta"].get("text", "") for n_, ev in ev2 if n_ == "content_block_delta")
+    say("anthropic_tools.claude_code_turns", c1 == 200 and tu is not None and json.loads(args) == {"city": "Irvine"} and c2 == 200
+        and answer == "It is sunny in Irvine.", f"turn 1 {c1} {tu and tu['name']} {args}; turn 2 {c2} {answer!r}")
+    # counter-example: tool_result blocks passed to the encoding as they are (the earlier rule)
+    keep = serve.tool_results
+    serve.tool_results = lambda blocks, calls: [{"role": "user", "content": blocks}]
+    h = Http(e)
+    try:
+        c, _ = h.post("/v1/messages", {"model": "m", "messages": conv["one"], "max_tokens": 20, "tools": ATOOLS})
+    finally:
+        h.close()
+        serve.tool_results = keep
+    caught("anthropic_tools.blocks_as_they_are", c != 200, f"{c}")
 
 
 def check_more_samplers(ckpt):
@@ -3631,7 +3875,8 @@ def main():
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
-              "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort}
+              "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
+              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
