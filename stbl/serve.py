@@ -2,10 +2,11 @@
 
 usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--cache-max-gib GIB]
                 [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--model DIR]
-                [--host 127.0.0.1] [--served-model-name NAME] [--api-key KEY]
+                [--host 127.0.0.1] [--served-model-name NAME] [--api-key KEY] [--parallel N] [--max-queue N]
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens, temperature / top_k / top_p / seed),
-one request at a time (the others wait). Without max_tokens a completion may take what the context leaves (/v1/models
+one request at a time (the others wait); --parallel N: N at once on a model with sequence slots (serve_conc.py: Qwen3.8-Flash-Next's
+4-bit checkpoint), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
 max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This model's maximum context length is ...");
 --repetition-stop ends a generation that keeps repeating itself. --context-shift (off by default; a request's "context_shift"
 too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from
@@ -892,6 +893,21 @@ class Engine:
         with self.lock:
             self.waiting -= request
             yield
+
+    def shared(self):
+        """What /tokenize and /v1/stbl/stats hold (serve_conc.py: no slot)."""
+        return self.exclusive()
+
+    def busy(self):
+        """True when a request is to be turned away (503) before it waits (serve_conc.py: --max-queue)."""
+        return False
+
+    def hold(self, sid):
+        """(inside exclusive()) Conversation sid for this request alone, before it is read or dropped outside a turn (serve_conc.py:
+        a request on it is waited for, and the slot it lives in becomes this request's)."""
+
+    def extra_metrics(self):
+        return []
 
     # ---- sessions
     def stored_bytes(self):
@@ -1828,7 +1844,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/metrics":
             return self.reply(200, self.metrics(), "text/plain; version=0.0.4")
         if path == "/v1/stbl/stats":
-            with self.eng.exclusive():
+            with self.eng.shared():
                 return self.reply(200, self.eng.stats())
         if path.startswith("/v1/responses/"):  # a stored response
             got = self.resp_store.get(path[len("/v1/responses/"):])
@@ -1862,7 +1878,7 @@ class Handler(BaseHTTPRequestHandler):
                 ("requests_waiting", "gauge", "requests waiting for the engine", e.waiting),
                 ("sessions", "gauge", "conversations kept in host memory", len(e.sessions)),
                 ("load_seconds", "gauge", "model load time", round(e.load_s, 1)),
-                ("resident_memory_bytes", "gauge", "resident memory of the server", rss())]
+                ("resident_memory_bytes", "gauge", "resident memory of the server", rss())] + e.extra_metrics()
         return "".join(f"# HELP stblarge_{n} {h}\n# TYPE stblarge_{n} {t}\nstblarge_{n}{{model=\"{MODEL}\"}} {v}\n"
                        for n, t, h, v in rows) + e.mets.text(MODEL)
 
@@ -1877,7 +1893,7 @@ class Handler(BaseHTTPRequestHandler):
         given = req.get("conversation_id") or self.headers.get("X-Conversation-Id")
         sid = str(given or f"conv-{uuid.uuid4().hex[:16]}")
         if path in ("/tokenize", "/detokenize", "/v1/messages/count_tokens"):
-            with eng.exclusive():  # the tokenizer is not shared across threads
+            with eng.shared():  # the tokenizer is not shared across threads
                 return self.tokenize(req, path)
         if path.startswith("/slots/"):
             return self.slots(path[len("/slots/"):], req)
@@ -1903,6 +1919,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, req, path, sid, given, stream):
         eng, t_arr = self.eng, time.time()
+        if eng.busy():
+            return self.fail(503, f"The server is busy: {eng.max_queue} requests are waiting (--max-queue). Try again later.")
         with eng.exclusive():
             if not self.alive():
                 return log(f"{sid}: the client left before its turn")
@@ -1912,6 +1930,7 @@ class Handler(BaseHTTPRequestHandler):
             eng.req_t0 = t_arr
             try:
                 if path == "/v1/stbl/drop":
+                    eng.hold(sid)
                     return self.reply(200, {"dropped": eng.drop(sid)})
                 if path == "/v1/stbl/turn":
                     sess = eng.session(sid, bool(req.get("new")))
@@ -1961,6 +1980,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, "action must be save, restore or erase")
         if action == "erase":
             with eng.exclusive():
+                eng.hold(sid)
                 s = eng.store.get(sid)
                 n = len(s.hist) if s is not None else 0
                 eng.drop(sid)
@@ -1973,6 +1993,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, str(e))
         t0 = time.time()
         with eng.exclusive():
+            eng.hold(sid)
             if action == "save":
                 sess = eng.store.get(sid)
                 if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None):
@@ -2361,7 +2382,18 @@ def main(prepare=None):
                     help="POST /slots/{conversation id}?action=save / restore {\"filename\": NAME} keep a conversation's engine "
                          "state in DIR (llama.cpp server's option; default: off)")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
+    ap.add_argument("--parallel", type=int, default=1, metavar="N",
+                    help="requests served at once (default 1: one at a time). N > 1 (at most 64): N sequence slots of --ctx positions each, "
+                         "on a model that has them (Qwen3.8-Flash-Next's 4-bit checkpoint); each request's output is the one it gets alone "
+                         "(draft_accept_ratio 1: a lower ratio's output follows the drafts by its definition)")
+    ap.add_argument("--max-queue", type=int, default=0, metavar="N",
+                    help="with --parallel: a request that finds N others waiting gets a 503 (default 0: no bound, they wait)")
     a = ap.parse_args()
+    if not 1 <= a.parallel <= 64 or a.max_queue < 0:
+        ap.error("--parallel N: 1 <= N <= 64 (the engine's most sequence slots); --max-queue N: N >= 0")
+    if a.max_queue and a.parallel == 1:
+        ap.error("--max-queue bounds the requests waiting for a slot of --parallel N (N > 1); add --parallel N, or leave --max-queue "
+                 "out (one at a time, the others wait without bound)")
     a.prefill_chunk_streams_only = True  # the server: a stream's prefill only (the terminal chat: every one, its Engine's default)
     if prepare is None:
         CKPT = use_model(a.model)
@@ -2397,7 +2429,11 @@ def main(prepare=None):
         try:
             if prepare is not None:
                 CKPT = prepare()
-            eng = Engine(a)
+            if a.parallel > 1:
+                import serve_conc
+                eng = serve_conc.conc_engine(sys.modules[__name__])(a)
+            else:
+                eng = Engine(a)
         except BaseException as e:  # noqa: BLE001  (stbl_open failing exits with its reason)
             log(f"load failed: {e}")
             os._exit(1)
