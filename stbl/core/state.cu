@@ -3,9 +3,12 @@
 
 constexpr int64_t kStateMagic = 0x32534553'4c425453;   // "STBLSES2": the state list's format (S6 of the generic-engine migration)
 constexpr int64_t kStateMagic1 = 0x31534553'4c425453;  // "STBLSES1": the format before it (refused: the caller prefills again)
-// int64 header words: magic, version 2, position, the state list's hash (state_hash), the model_type (16 bytes, zero
-// padded), the list's entries, whether the next draft takes the long block (STBL_DRAFT_EXT; the last word)
+// int64 header words: magic, version (3; 2 is still loaded), position, the state list's hash (state_hash), the model_type (16
+// bytes, zero padded), the list's entries, whether the next draft takes the long block (STBL_DRAFT_EXT; the last word).
+// Version 3 ends with the draft rule's learning (spec.cu rule_save): an int64 word count, then that many doubles. A version-2
+// state has none: its load starts the rule from the priors, as stbl_reset does.
 constexpr int kStateHdr = 8;
+constexpr int64_t kStateVer = 3;
 
 struct StateBlk {
     float *p;
@@ -40,17 +43,18 @@ uint64_t state_hash(const stbl_model *m) {
     return h;
 }
 
-void state_header(stbl_model *m, int64_t pos, int64_t *h) {
+void state_header(stbl_model *m, int64_t pos, int64_t *h, int64_t ver = kStateVer) {
     int64_t type[2] = {};
     strncpy((char *)type, m->recipe->name(), sizeof type);
-    const int64_t v[kStateHdr] = {kStateMagic, 2, pos, (int64_t)state_hash(m), type[0], type[1], (int64_t)m->state.e.size(),
+    const int64_t v[kStateHdr] = {kStateMagic, ver, pos, (int64_t)state_hash(m), type[0], type[1], (int64_t)m->state.e.size(),
                                   m->ext_next ? 1 : 0};
     std::copy(v, v + kStateHdr, h);
 }
 
-size_t state_size(stbl_model *m, int64_t pos) {
+size_t state_size(stbl_model *m, int64_t pos, int64_t ver = kStateVer) {
     size_t n = kStateHdr * 8 + (m->state.hist ? (size_t)pos * 8 : 0);
     for (const StateBlk &b : state_blocks(m, pos)) n += b.n * 4;
+    if (ver >= 3) n += 8 + rule_words(m) * 8;
     return n;
 }
 
@@ -77,6 +81,11 @@ size_t state_save(stbl_model *m, void *dst, size_t cap) {
         CK(cudaMemcpyAsync(o, b.p, b.n * 4, cudaMemcpyDeviceToHost, m->st));
         o += b.n * 4;
     }
+    const int64_t nw = (int64_t)rule_words(m);  // the draft rule's learning (version 3)
+    memcpy(o, &nw, 8);
+    std::vector<double> w(nw);
+    rule_save(m, w.data());
+    memcpy(o + 8, w.data(), (size_t)nw * 8);
     CK(cudaStreamSynchronize(m->st));
     return need;
 }
@@ -85,12 +94,20 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     const int64_t *h = (const int64_t *)src;
     if (len < kStateHdr * 8) throw std::runtime_error("state too short");
     if (h[0] == kStateMagic1) throw std::runtime_error("state of an older format (STBLSES1): prefill the sequence again");
-    const int64_t pos = h[2];
+    const int64_t pos = h[2], ver = h[1] == 2 ? 2 : kStateVer;
     int64_t want[kStateHdr];
-    state_header(m, pos, want);
+    state_header(m, pos, want, ver);
     if (!std::equal(want, want + kStateHdr - 1, h)) throw std::runtime_error("state of another model or format");
     if (pos < 0 || pos > m->ctx) throw std::runtime_error("state longer than the context");
-    if (len != state_size(m, pos)) throw std::runtime_error("state size mismatch");
+    if (len != state_size(m, pos, ver)) throw std::runtime_error("state size mismatch");
+    const size_t nw = rule_words(m);
+    std::vector<double> rule(nw);
+    if (ver >= 3) {  // the draft rule's learning at the end: its word count must be this engine's
+        int64_t got;
+        memcpy(&got, (const uint8_t *)src + len - 8 * (nw + 1), 8);
+        if (got != (int64_t)nw) throw std::runtime_error("state of another model or format");
+        memcpy(rule.data(), (const uint8_t *)src + len - 8 * nw, 8 * nw);
+    }
     const uint8_t *s = (const uint8_t *)src + kStateHdr * 8;
     CK(cudaStreamSynchronize(m->st));  // nothing of the previous sequence still in flight
     if (m->state.hist) {
@@ -108,6 +125,8 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     m->undo.clear(), m->undo_used = 0;
     m->rec_pend = 0;  // kRecurrent: saved folded
     if (m->drafter) m->drafter->sync(m);  // saved flushed
+    if (ver >= 3) rule_load(m, rule.data());
+    else rule_reset(m);  // a version-2 state carries none: the priors, as for a new request
     m->top1_n = -1;
     m->round_open = false;  // saved after a rollback: no draft round open
     m->ext_next = h[kStateHdr - 1] & 1, m->ext_nv = 0;

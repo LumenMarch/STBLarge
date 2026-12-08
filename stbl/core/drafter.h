@@ -114,4 +114,13 @@ class Drafter {
     // Its counters at close; its expert cache lookups (stbl_draft_stats).
     virtual void close(stbl_model *m) {}
     virtual void lookups(const stbl_model *m, uint64_t *hits, uint64_t *misses) const { *hits = *misses = 0; }
+    // STBL_DRAFT_FORGET (m->draft_forget): a rule round starts, before the rule reads `cal` (a drafter that fits its calibration
+    // online lets its evidence fade by the weight the core's draft prices keep a round, 0.9, and refits)
+    virtual void round_start(stbl_model *m) {}
+    // The rule's calibration the drafter learns online, as rule_words() doubles: back to its load-time prior at stbl_reset (a
+    // new request: hard constraint 6), saved with a state and restored by its load (the same conversation goes on). None by default.
+    virtual void rule_reset(stbl_model *m) {}
+    virtual size_t rule_words() const { return 0; }
+    virtual void rule_save(const stbl_model *m, double *w) const {}
+    virtual void rule_load(stbl_model *m, const double *w) {}
 };

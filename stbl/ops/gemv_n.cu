@@ -352,6 +352,7 @@ void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x,
 }
 void stbl_gemv_bf16_n(float *y, const void *w, const float *x, size_t xs, int rows, int k, int round_out, int group_rows,
                       int n, cudaStream_t st) {
+    if (stbl_hb_gemv(y, w, x, xs, rows, k, round_out, group_rows, n, st)) return;  // the BF16 output head (ops/head_bf16.cu)
     if (stbl_hr_gemv(y, w, x, xs, rows, k, round_out, group_rows, n, st)) return;  // STBL_HEAD_ROWS: the head from the drive (core/head_rows.cpp)
     if (n == 1) return stbl_gemv_bf16(y, w, x, rows, k, round_out, group_rows, st);
     if (wv_ok(w, nullptr, x, xs, rows, k, n))

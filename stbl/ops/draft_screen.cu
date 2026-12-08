@@ -253,5 +253,18 @@ void stbl_ds_screen(int *out, float *vals, int *count, const float *a, const flo
     else launch(k_ds_rows, 32, 256, 0, st, val, (const uint8_t *)w, (const uint8_t *)scale, x, bias, k, cand, count, cap);
     launch(k_ds_reduce, 1, 256, 0, st, out, vals, val, cand, count, cap);
 }
+void stbl_ds_screen_v(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *q6,
+                      const float *x, const float *xnorm, float c, int rows, int all, int k, int cap, void *scratch,
+                      cudaStream_t st) {
+    float *part = (float *)scratch, *val = part + 2 * kScreenParts;
+    int *cand = (int *)(val + cap);
+    cudaMemsetAsync(count, 0, sizeof(int), st);
+    // int(rows), int(cap): passed as values, these calls get launch() instances of their own; sharing stbl_ds_screen's would
+    // change how the compiler inlines them there (stbl_ds_screen is DeepSeek-V4.1's draft screen, every draft)
+    launch(k_ds_lo, kScreenParts, 256, 0, st, part, a, bias, cb, xnorm, c, int(rows));
+    launch(k_ds_select, kScreenParts, 256, 0, st, cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, int(cap));
+    launch(k_ds_rows_6, 32, 256, 0, st, val, (const uint8_t *)q6, all, x, bias, k, cand, count, int(cap));  // the planes: all rows'
+    launch(k_ds_reduce, 1, 256, 0, st, out, vals, val, cand, count, int(cap));
+}
 
 }  // extern "C"

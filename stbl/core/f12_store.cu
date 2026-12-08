@@ -8,6 +8,9 @@
 // The manifest (f12.manifest) must name this checkpoint: its model_type, config.json's CRC32C, the size and header CRC32C of
 // every shard the experts come from, and per layer and segment the very tensor offset and shape the recipe's segment table
 // reads; every MoE layer must be in it. Anything else is an error (no quiet fall back to the checkpoint's form).
+// Format 1 or 2 (core/f12_format.h; the manifest's first line), each block of a shape its format takes. Layers numbered past the
+// model's (a draft head's experts, f12conv's later pattern groups) are checked the same way against their tensors, their files
+// opened after the MoE layers', and left to the recipe that reads them (Qwen3.8-Flash-Next's draft head).
 // Not a compile unit: stbl/model.cu includes it at its end inside the anonymous namespace, after core/derived_store.cu (the
 // declarations are in core/derived_decl.h).
 
@@ -39,11 +42,24 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
     std::string tag;
+    uint32_t ver = f12::kVersion;  // the manifest's format, 1 or 2 (derived_identity refuses any other)
+    {
+        // Its first two words, read from the bytes in place: no std::string built from the vector's iterators, a template
+        // instance derived_identity has to itself.
+        std::vector<uint8_t> man;
+        if (slurp(dir + "/f12.manifest", man)) {
+            char head[64] = {};
+            if (!man.empty()) memcpy(head, man.data(), man.size() < sizeof head - 1 ? man.size() : sizeof head - 1);
+            char magic[16] = {};
+            unsigned v = 0;
+            if (sscanf(head, "%15s %u", magic, &v) == 2 && !strcmp(magic, "stbl-f12") && (v == 1 || v == 2)) ver = v;
+        }
+    }
     std::map<int, LayerLine> lay;
     uint64_t experts = 0, xbytes = 0, esc_total = 0, raw_total = 0, f12_total = 0;
     int nblocks = 0;
     bool total = false;
-    for (const std::string &line : derived_identity(m, ckpt, dir, "STBL_F12", "f12.manifest", "stbl-f12", f12::kVersion, &tag)) {
+    for (const std::string &line : derived_identity(m, ckpt, dir, "STBL_F12", "f12.manifest", "stbl-f12", ver, &tag)) {
         std::istringstream ls(line);
         std::string key;
         ls >> key;
@@ -111,7 +127,7 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
             const SrcLine &q = st->second;
             const StTensor *t = f.tensor(q.tensor);
             if (g.sdiv || g.cs_bytes) throw bad(dir, at + "segment " + std::to_string(p) + " has scales: not a BF16 matrix");
-            if (!t || t->type != DT_BF16 || base_name(f.paths[t->shard]) != q.shard || t->offset != q.off ||
+            if (!t || t->type != DT_BF16 || base_name(f.paths[t->shard]) != q.shard || t->offset != q.off || !f12::shape_ok_v(ver, q.rows, q.k) ||
                 g.bytes != (uint64_t)q.rows * q.k * 2 || q.bytes != f12::block_bytes(q.rows, q.k) || q.at != blk_end || q.at % 4096)
                 throw bad(dir, at + "segment " + std::to_string(p) + " is not the manifest's " + q.tensor + " (" + std::to_string(q.rows) + " x " + std::to_string(q.k) + ")");
             for (int e = 0; e < c.experts; e++)
@@ -133,10 +149,34 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
         s->paths.push_back(dir + "/" + ly.file);
         xs = nx;
     }
-    if ((size_t)moe != lay.size()) throw bad(dir, "f12.manifest has " + std::to_string(lay.size()) + " layers, the model " + std::to_string(moe) + " MoE layers");
-    if (raw_total != raw_sum || f12_total != xbytes * experts * moe)
+    int past = 0;  // layers numbered past the model's: their blocks' tensors and file checked here, the recipe reads them
+    for (const auto &kv : lay) {
+        if (kv.first < c.layers) continue;
+        const LayerLine &ly = kv.second;
+        const std::string at = "layer " + std::to_string(kv.first) + " (past the model's layers): ";
+        if ((int)ly.src.size() != nblocks) throw bad(dir, at + std::to_string(ly.src.size()) + " blocks, the manifest's blocks line " + std::to_string(nblocks));
+        uint64_t blk_end = 0;
+        int p = 0;
+        for (const auto &pq : ly.src) {
+            const SrcLine &q = pq.second;
+            const StTensor *t = f.tensor(q.tensor);
+            if (pq.first != p++ || !t || t->type != DT_BF16 || base_name(f.paths[t->shard]) != q.shard || t->offset != q.off || !f12::shape_ok_v(ver, q.rows, q.k) ||
+                t->nbytes != (uint64_t)q.rows * q.k * 2 * experts || q.bytes != f12::block_bytes(q.rows, q.k) || q.at != blk_end || q.at % 4096)
+                throw bad(dir, at + "block " + std::to_string(pq.first) + " is not the manifest's " + q.tensor + " (" + std::to_string(q.rows) + " x " + std::to_string(q.k) + ")");
+            blk_end = q.at + q.bytes;
+            raw_sum += (uint64_t)q.rows * q.k * 2 * experts;
+        }
+        if (blk_end != xbytes) throw bad(dir, at + "the blocks end at " + std::to_string(blk_end) + ", not at expert_bytes " + std::to_string(xbytes));
+        struct stat st;
+        if (stat((dir + "/" + ly.file).c_str(), &st) || (uint64_t)st.st_size != experts * xbytes)
+            throw bad(dir, at + ly.file + " missing or not " + std::to_string(experts * xbytes) + " bytes");
+        s->paths.push_back(dir + "/" + ly.file);
+        past++;
+    }
+    if ((size_t)(moe + past) != lay.size()) throw bad(dir, "f12.manifest has " + std::to_string(lay.size()) + " layers, the model " + std::to_string(moe) + " MoE layers");
+    if (raw_total != raw_sum || f12_total != xbytes * experts * (moe + past))
         throw bad(dir, "the total line (" + std::to_string(raw_total) + " / " + std::to_string(f12_total) + ") is not these layers' " +
-                           std::to_string(raw_sum) + " / " + std::to_string(xbytes * experts * moe));
+                           std::to_string(raw_sum) + " / " + std::to_string(xbytes * experts * (moe + past)));
     // the escape list: on the device for the kernels; its host copy for the sample check
     std::vector<uint8_t> esc;
     if (!slurp(dir + "/exc.bin", esc) || esc.size() != esc_total * 2) throw bad(dir, "exc.bin missing or not " + std::to_string(esc_total * 2) + " bytes");
@@ -170,9 +210,10 @@ F12Store *f12_open(stbl_model *m, const std::string &ckpt) {
         return std::to_string(L) + "/" + std::to_string(e) + "/" + std::to_string(p);
     });
     fprintf(stderr, "stbl: STBL_F12: %s (format %u, converter %s): %d layers, an expert %llu bytes in the slot (the checkpoint's %llu), "
-            "escape list %.1f MB on the device; sample check %d blocks decoded identical to the checkpoint%s%s%s\n", dir.c_str(), f12::kVersion,
+            "escape list %.1f MB on the device; sample check %d blocks decoded identical to the checkpoint%s%s%s\n", dir.c_str(), ver,
             tag.c_str(), moe, (unsigned long long)xbytes, (unsigned long long)raw_slot, 2e-6 * esc_total, sample, sample ? " (layer/expert/block " : "",
             picks.c_str(), sample ? ")" : "");
+    if (past) fprintf(stderr, "stbl: STBL_F12: %d layer(s) past the model's (a draft head's experts), left to the recipe\n", past);
     return s.release();
 }
 

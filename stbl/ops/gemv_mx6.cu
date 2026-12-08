@@ -144,5 +144,12 @@ int stbl_gemv_mx6_r(float *y, const void *q6, const float *x, size_t xs, int row
 int stbl_gemv_mx6_n(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, cudaStream_t st) {
     return stbl_gemv_mx6_r(y, q6, x, xs, rows, k, n, 0, st);
 }
+int stbl_gemv_mx6_v(float *y, const void *q6, const float *x, int rows, int all, int k, cudaStream_t st) {
+    if (rows == all) return stbl_gemv_mx6_n(y, q6, x, (size_t)k, rows, k, 1, st);
+    if (k % 512 || ((uintptr_t)x & 15) || rows < 32 || rows % 32 || rows > all) return 0;
+    // stbl_gemv_mx6_n's kernel for one column with the copy's own row count (its planes' offsets); its blocks of 32 rows end at rows
+    launch(k_gemv_mx6<1, 4>, GRID(rows, 32), 256, 0, st, y, (const uint8_t *)q6, x, (size_t)k, all, k);
+    return 1;
+}
 
 }  // extern "C"

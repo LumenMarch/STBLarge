@@ -26,8 +26,14 @@ __global__ void k_sigmoid_to(float *h, const float *s, int n) {
 
 extern "C" {
 
-void stbl_sigmoid(float *s, int n, cudaStream_t st) { launch(k_sigmoid, GRID(n, 256), 256, 0, st, s, n); }
+void stbl_sigmoid(float *s, int n, cudaStream_t st) {
+    if (stbl_rs_take(s, s, n, st)) return;  // the router softmax when set (ops/router_softmax.cu)
+    launch(k_sigmoid, GRID(n, 256), 256, 0, st, s, n);
+}
 
-void stbl_sigmoid_to(float *h, const float *s, int n, cudaStream_t st) { launch(k_sigmoid_to, GRID(n, 256), 256, 0, st, h, s, n); }
+void stbl_sigmoid_to(float *h, const float *s, int n, cudaStream_t st) {
+    if (stbl_rs_take(h, s, n, st)) return;  // the router softmax when set (ops/router_softmax.cu)
+    launch(k_sigmoid_to, GRID(n, 256), 256, 0, st, h, s, n);
+}
 
 }  // extern "C"

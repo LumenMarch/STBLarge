@@ -9,6 +9,10 @@ struct F12Store {
     int shard0 = 0;                  // the checkpoint's shards come first
     uint16_t *esc = nullptr;         // the escape list (u16 BF16 bits, all the matrices'), on the device
     uint64_t esc_n = 0;
+    int f11 = 0;                     // STBL_F11 (core/f11_store.cu): the blocks are F11's, esc holds its exception bytes
 };
 F12Store *f12_open(stbl_model *m, const std::string &ckpt);  // after LoadStep::kWeights, before the slot size; nullptr with STBL_F12 off
 void f12_fds(stbl_model *m);                                 // the f12 files' read descriptors, after the shards' in m->rfd
+// STBL_F11 (core/f11_store.cu): the experts' F11 form, for a recipe whose expert kernels read it (at the end of its LoadStep::kWeights;
+// the core's f12_open is then not called); nullptr with STBL_F11 off.
+F12Store *f11_open(stbl_model *m, const std::string &ckpt);

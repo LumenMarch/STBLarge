@@ -263,6 +263,9 @@ void stbl_head_bound_mx6(float *cb, const void *w, const void *q6, int rows, int
 // aligned and xs % 4 == 0. _r: r rows per warp (1, 2, 4; 0: 4), for measuring.
 int stbl_gemv_mx6_n(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, cudaStream_t st);
 int stbl_gemv_mx6_r(float *y, const void *q6, const float *x, size_t xs, int rows, int k, int n, int r, cudaStream_t st);
+// y [rows] = the first rows rows of an MXFP6 copy of `all` rows (its planes laid out for all) times one column x [k], each row's
+// value bit for bit stbl_gemv_mx6_n's; rows == all: stbl_gemv_mx6_n; otherwise 0 (nothing queued) unless rows % 32 == 0.
+int stbl_gemv_mx6_v(float *y, const void *q6, const float *x, int rows, int all, int k, cudaStream_t st);
 // Draft output head screening (STBL_DS_SCREEN): the FP8 copy (q, tile scales) as MXFP4 codes [rows][k / 2] and E8M0
 // scales [rows][k / 32]; cb[r] bounds |L_r - A_r| / |x| for their computed values (before A's BF16 rounding).
 // scale null (STBL_HEAD_MX6=2): q is an MXFP6 copy (stbl_quant_mx6) in place of the FP8 copy, here and in stbl_ds_screen
@@ -279,6 +282,11 @@ void stbl_ds_screen(int *out, float *vals, int *count, const float *a, const flo
                     const void *scale, const float *x, const float *xnorm, float c, int rows, int k, int cap, void *scratch,
                     cudaStream_t st);
 size_t stbl_ds_screen_scratch(int cap);
+// stbl_ds_screen on the MXFP6 copy q6 of `all` rows over its first rows rows (a, bias, cb: those rows; the copy's planes
+// laid out for all of them).
+void stbl_ds_screen_v(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *q6,
+                      const float *x, const float *xnorm, float c, int rows, int all, int k, int cap, void *scratch,
+                      cudaStream_t st);
 // bf16 copies of fp32 values that are bf16 values, and back (exact).
 void stbl_f32_to_bf16_async(void *out, const float *in, size_t n, cudaStream_t st);
 void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t st);
@@ -299,6 +307,16 @@ int stbl_gemv_f12_cols(const void *const *w, const int *nc, const float *const *
 // escapes); bit for bit stbl_gemv_bf16_n on the decoded matrix. 0 = not covered (ops/gemv_wv_f12.cu).
 int stbl_gemv_wv_f12(float *y, const void *dense, const void *rec, const uint16_t *esc, const float *x, size_t xs, int rows, int k,
                      int round_out, int n, cudaStream_t st);
+// F11 (core/f11_format.h; ops/gemv_f11.cu), each output bit for bit the BF16 kernel's on the decoded matrix; 0 = not covered.
+// stbl_f11_cols: K-layout blocks w[j] (experts) with the exception list esc, columns as stbl_gemv_bf16_cols (x / y [j * 8 + c]).
+int stbl_f11_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k, const uint8_t *esc,
+                  int round_out, cudaStream_t st);
+// stbl_gemv_f11: y[n][rows] = W x[n][k], W a resident F11 block (dense, records, its exceptions), n 1..8: stbl_gemv_bf16_n's outputs.
+int stbl_gemv_f11(float *y, const void *blk, int rows, int k, const float *x, size_t xs, int round_out, int n, cudaStream_t st);
+// stbl_f11_decode: the block's matrix as BF16 into out [rows][k] (esc: nullptr for a resident block's own list).
+int stbl_f11_decode(uint16_t *out, const void *blk, int rows, int k, const uint8_t *esc, cudaStream_t st);
+// stbl_gemv_f11w_il: the W kernel on a block whose codes are lane-interleaved 4-byte words (a measurement arm of the probe).
+int stbl_gemv_f11w_il(float *y, const void *blk, int rows, int k, const float *x, size_t xs, int round_out, int n, cudaStream_t st);
 // cnt pairs of merged gate / up rows gu [cnt][2 inter] -> mid [cnt][inter] = bf16(bf16(silu(gate')) * up'), gate' = min(gate,
 // limit), up' = up clamped to +-limit (limit <= 0: no clamp).
 void stbl_swiglu2_bf16(float *mid, const float *gu, int cnt, int inter, float limit, cudaStream_t st);
@@ -448,6 +466,41 @@ int stbl_pf_fp8gemm(float *y, size_t ys, const void *w, const float *ws, const f
 int stbl_pf_fp8gemm_tile(int v, float *y, size_t ys, const void *w, const float *ws, const float *xq, size_t xs, int rows, int k, int round_out,
                          int n, cudaStream_t st);
 int stbl_pf_fp8gemm_tile_shape(int v, int *cols, int *rows);
+
+// ---- Qwen4Exp's router softmax and BF16 output head (ops/router_softmax.cu, ops/head_bf16.cu: compile units of their own with
+// their state, linked last). Both off until the recipe sets them; then the hooks at the top of stbl_sigmoid / stbl_sigmoid_to,
+// stbl_head_screen and stbl_gemv_bf16_n take the calls (each hook: 0 = nothing done).
+// stbl_router_softmax_set's variant: 0 off; else STBL_RS_EPL(l) | STBL_RS_EXP(e) | STBL_RS_NORM(k) [| STBL_RS_GROUPED]
+// (ops/router_softmax.cu has the arithmetic).
+#define STBL_RS_EPL(l) ((l) + 1)    // a lane's values in runs of 1 << l columns (l 0 .. 3)
+#define STBL_RS_EXP(e) ((e) << 4)   // 0 expf; 1 __expf; 2 ex2.approx.f32(x * log2 e)
+#define STBL_RS_NORM(k) ((k) << 6)  // 0 e / sum (IEEE); 1 e * (1 / sum) (IEEE); 2 e * rcp.approx.ftz(sum); 3 div.full.f32
+#define STBL_RS_GROUPED 256         // the sum by run first (each over the lanes), then the runs' sums by halving
+#define STBL_RS_TORCH STBL_RS_EPL(0)                                                           // Transformers
+#define STBL_RS_VLLM_TRITON (STBL_RS_EPL(2) | STBL_RS_EXP(2) | STBL_RS_NORM(3) | STBL_RS_GROUPED)  // vLLM, <= 128 rows
+#define STBL_RS_VLLM_CUDA (STBL_RS_EPL(3) | STBL_RS_NORM(1))                                    // vLLM, more rows
+// From now on the router's scores of E experts by row (E = 512) queued on stream st (a model's own): softmax(bf16(logit)) instead of
+// the sigmoid; other streams keep the sigmoid. Variant 0: st's off again. Throws on other E.
+void stbl_router_softmax_set(cudaStream_t st, int E, int variant);
+// The hook of stbl_sigmoid (h = s) and stbl_sigmoid_to: n values, rows of E.
+int stbl_rs_take(float *h, const float *s, int n, cudaStream_t st);
+// From now on head (rows x k BF16) has its logits rounded to BF16 before the argmax, ties to the lowest row; throws with
+// STBL_HEAD_ROWS (stbl_hr_owns(head)). Each head its own entry; stbl_hb_close(head): that head's off again.
+void stbl_hb_open(const void *head, int rows, int k);
+void stbl_hb_close(const void *head);
+int stbl_hb_owns(const void *w);
+// The hooks of stbl_head_screen and stbl_gemv_bf16_n (same arguments): 0 unless w is the opened head.
+int stbl_hb_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n, int cap,
+                   void *scratch, cudaStream_t st);
+int stbl_hb_gemv(float *y, const void *w, const float *x, size_t xs, int rows, int k, int round_out, int group_rows, int n,
+                 cudaStream_t st);
+// Qwen4Exp's STBL_QW_HEAD_PIPE (models/qwen4_exp/kernels_q4pipe.cu, linked last): from stbl_qw_q4_open on, the hook at the top of
+// stbl_gemv_mxfp4_cols_split takes its one-matrix, one-column calls on that copy (w codes [rows][k / 2], s scale bytes [rows][k / 32])
+// with the same outputs (0 = not taken: anything else).
+void stbl_qw_q4_open(const void *w, const void *s, int rows, int k);
+int stbl_qw_q4_take(const void *w, const void *s, const float *x, float *y, int rows, int k, cudaStream_t st);
+// The probe's entry: cfg null derived, else {P blocks a stage (4 or 8), stages (2 .. 6), CTAs a SM (> 0) or -CTAs in all}; 0 if declined.
+int stbl_qw_q4_pipe(const void *w, const void *s, const float *x, float *y, int rows, int k, const int *cfg, cudaStream_t st);
 
 #ifdef __cplusplus
 }

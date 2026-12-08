@@ -31,6 +31,12 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         throw std::runtime_error(std::string(m->recipe->name()) + ": the router's pair-tree sum (RouterSpec::sum_rule kPairTree) takes a power "
                                  "of 2 up to 64 routed experts; the checkpoint's routed experts per token (Cfg::topk, from the config's "
                                  "num_experts_per_tok) is " + std::to_string(c.topk));
+    if (c.router.sum_rule == SumRule::kRankTree && (c.topk < 1 || c.topk > 64))
+        throw std::runtime_error(std::string(m->recipe->name()) + ": the router's rank-order tree sum (RouterSpec::sum_rule kRankTree) takes up to 64 "
+                                 "routed experts; the checkpoint routes " + std::to_string(c.topk));
+    if (c.router.rank_rule == RankRule::kTorchSorted && (c.topk < 1 || c.topk > 32))
+        throw std::runtime_error(std::string(m->recipe->name()) + ": torch.topk's rank order (RouterSpec::rank_rule kTorchSorted) is its 32-slot "
+                                 "sort's, for up to 32 routed experts; the checkpoint routes " + std::to_string(c.topk));
     m->ctx = ctx;
     // the compute stream at the highest priority: work on the copy streams only takes the SMs it leaves
     int prio_lo, prio_hi;
@@ -63,7 +69,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
                 ckpt_src[((size_t)il * kExpSegs + p) * c.experts + e] = (uint64_t)xs.src[p][e].shard << 48 | xs.src[p][e].w;
         }
     }
-    m->f12 = f12_open(m, dir);  // STBL_F12: the MoE layers' segments turned to the f12 directory's blocks (core/f12_store.cu)
+    // STBL_F12: the MoE layers' segments turned to the f12 directory's blocks (core/f12_store.cu); unless the recipe opened
+    // STBL_F11's F11 form already (core/f11_store.cu, at its kWeights)
+    if (!m->f12) m->f12 = f12_open(m, dir);
     uint64_t expert_bytes = 0;  // a cache slot: the largest expert of any layer
     for (const Layer &l : m->L) expert_bytes = std::max(expert_bytes, l.xs.slot);
     for (int il = 0; il < c.layers; il++) {
@@ -141,6 +149,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.retain = env("STBL_PF_RETAIN", 1);
         p.par = std::max(1, env("STBL_PF_PAR", 8));
         p.timing = env("STBL_PF_TIMING", 0);
+        p.keys = env("STBL_PF_KEYS", 0);
         if (const char *d = getenv("STBL_PF_DUMP"); d && d[0] && !(p.dump = fopen(d, "wb"))) throw std::runtime_error("cannot open STBL_PF_DUMP");
         if (m->L[0].kind == LayerKind::kDense && !m->recipe->pf_dense_layers())
             throw std::runtime_error(std::string(m->recipe->name()) + ": no dense layers in the layer-wise prefill: STBL_PREFILL_LAYERWISE=0");
@@ -356,6 +365,10 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     if (const char *v = getenv("STBL_PF_BW_MS"); v && v[0]) m->pa_bw = atof(v);
     if (const char *v = getenv("STBL_PF_KEEPQ"); v && v[0]) m->pf_keep = atoi(v);
+    if (const char *v = getenv("STBL_PF_COLDCAP"); v && v[0] && atoi(v)) {
+        m->pf_coldcap = 1;
+        fprintf(stderr, "stbl: STBL_PF_COLDCAP: a guess's count counts the uncached experts it reads\n");
+    }
     if (const char *v = getenv("STBL_PF_NOTAKE"); v && v[0]) m->pf_notake = atoi(v);
     if (const char *v = getenv("STBL_PF_PIECE"); v && v[0])
         m->pf_piece = std::max<uint64_t>(64, std::min<uint64_t>(kPiece >> 10, (uint64_t)atoi(v))) << 10;
@@ -476,6 +489,18 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             q = nx ? nx + 1 : c2 + strlen(c2);
         }
     if (const char *cm = getenv("STBL_CONF_MARGIN"); cm && cm[0]) m->conf_margin = atoi(cm);
+    if (const char *df = getenv("STBL_DRAFT_FORGET"); df && df[0]) m->draft_forget = atoi(df) != 0;
+    if (const char *dc = getenv("STBL_DRAFT_CAL"); dc && dc[0] && atoi(dc)) {  // core/draft_cal.h
+        if (m->drafter && m->conf_margin) {
+            const DraftCalib &cl = m->drafter->cal;
+            m->dcal = std::make_unique<DraftCal>();
+            m->dcal->start(cl.mg_w[1], cl.mg_w[2]);
+            fprintf(stderr, "stbl: STBL_DRAFT_CAL: the draft rule's acceptance curve fitted on the request's own verified drafts, from "
+                            "the drafter's (%.4f + %.4f margin)\n", cl.mg_w[1], cl.mg_w[2]);
+        } else {
+            fprintf(stderr, "stbl: STBL_DRAFT_CAL: off (%s)\n", m->drafter ? "STBL_CONF_MARGIN=0: the rule prices no margin" : "no draft head");
+        }
+    }
     if (const char *dv = getenv("STBL_DRAFT_VOCAB"); dv && dv[0]) m->draft_vocab = atoi(dv) / 32 * 32;
     if (const char *tp = getenv("STBL_TRACE"); tp && tp[0]) m->trace = true, m->trace_path = tp;
     const char *dmoe = getenv("STBL_DUMP_MOE");
@@ -541,6 +566,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     m->resident = (double)(g_uploaded - uploaded0);
     print_bound(m, moe_layers);
+    m->rule0[0] = m->dc_b, m->rule0[1] = m->dc_hm, m->rule0[2] = m->dc_m, m->rule0[3] = m->rt_tok, m->rule0[4] = m->rt_sec;  // stbl_reset's
     bw_probe(m);  // STBL_BW_PROBE (a measurement, default off)
+    graph_warm(m);  // STBL_GRAPH_WARM (default off; a recipe may turn it on for its load)
     mg_start(m);  // STBL_MEMGUARD: its sampler, once the load is over
 }

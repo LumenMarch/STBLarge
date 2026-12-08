@@ -10,11 +10,22 @@ FLAGS = -O2 -std=c++17 -arch=$(ARCH) -Xcompiler -fPIC -I.
 KERNEL_LAST = ops/expert_f12.cu ops/gemv_wv_f12.cu
 # STBL_PF_XSUM's kernels and state (ops/prefill_xsum.cu): a compile unit linked after everything else (GDEC_LAST too)
 XSUM_LAST = ops/prefill_xsum.cu
-KERNEL_SRCS = $(filter-out $(KERNEL_LAST) $(XSUM_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
+# Qwen4Exp's compile units (the router softmax and the BF16 output head behind ops hooks, the recipe's kernels and host-only units):
+# linked last of all, so that the code before keeps its place in the library
+QW_LAST = $(wildcard ops/router_softmax.cu ops/head_bf16.cu models/qwen4_exp/kernels_*.cu models/qwen4_exp/*.cpp)
+# those of them with arch-specific instructions (block-scaled FP4 / FP8 MMA, e2m1 conversion): compiled one by one for $(ARCH) with
+# the a suffix (sm_121 -> sm_121a) into objects that take their place on the link line; every other unit keeps FLAGS as it is
+QW_ARCH = $(ARCH:%a=%)a
+QW_ARCHA_SRCS = $(wildcard models/qwen4_exp/kernels_nvfp4.cu models/qwen4_exp/kernels_mxfp8.cu models/qwen4_exp/kernels_w4a16.cu \
+                           models/qwen4_exp/kernels_xpipe.cu models/qwen4_exp/kernels_mxpipe.cu models/qwen4_exp/kernels_w4pipe.cu \
+                           models/qwen4_exp/kernels_shpipe.cu)
+QW_ARCHA_OBJS = $(QW_ARCHA_SRCS:.cu=.o)
+QW_LINK = $(filter-out $(QW_ARCHA_SRCS),$(QW_LAST)) $(QW_ARCHA_OBJS)
+KERNEL_SRCS = $(filter-out $(KERNEL_LAST) $(XSUM_LAST) $(QW_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
 KERNEL_HDRS = $(wildcard ops/*.cuh)
 # a recipe's host-only compile units (models/<model_type>/*.cpp: load-time state a switch keeps out of model.cu), compiled by the
 # same nvcc command and flags as safetensors.cpp and linked last, after the kernels
-RECIPE_HOST = $(wildcard models/*/*.cpp)
+RECIPE_HOST = $(filter-out $(QW_LAST),$(wildcard models/*/*.cpp))
 # STBL_GDEC's GPU side and its x64 layout on the CPU (on by default with an x64 directory, STBL_GDEC_AUTO; core/gdec_store.cu is its engine side): compile units of their own,
 # after everything else
 GDEC_LAST = gdec.cu gdec_cpu.o p7c.cu kc10_gpu.o kc10_engine.o
@@ -34,10 +45,13 @@ GDEC_LAST += prefill_strided.cu
 # STBL_PF_XBATCH's kernel and state (kc10_xbatch.cu): a compile unit of its own, linked after everything else
 XBATCH_LAST = kc10_xbatch.cu
 # STBL_PF_FP8GEMM (the layer-wise prefill's FP8 128-block linear layers on a tiled tensor-core GEMM; default off): a compile unit of
-# its own, linked last
+# its own, linked after everything else but the qwen units
 PFFP8_LAST = pf_fp8gemm.cu
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST)
-	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) -o $@ -lcuda -Xlinker --no-undefined
+# the draft head's runner-up as a leaf of the verify forward (core/leaf.h; its rule, fit, kernels): a compile unit of its own, linked
+# after everything else
+LEAF_LAST = core/leaf.cu
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LAST) $(QW_ARCHA_OBJS)
+	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LINK) $(LEAF_LAST) -o $@ -lcuda -Xlinker --no-undefined
 
 # STBL_ENT's decode inner loop (the reader's hot path): built by the host compiler at -O3 on its own (through nvcc it would get
 # -O2 and the decode would not inline: 1.13 against 4.02 GB/s a thread, a decode benchmark, 11-24); no -march / -mcpu (no difference)
@@ -57,15 +71,18 @@ entxconv: entxconv.cpp ordered_writer.h core/entx_format.h core/ent_format.h cor
 	$(CXX) -O3 -std=c++17 -pthread -I. -Icore entxconv.cpp -o $@
 
 # the f12 converter (STBL_F12; host only): `stblarge f12-convert` runs it
-f12conv: f12conv.cpp safetensors.cpp safetensors.h convert_common.h core/f12_format.h core/crc32c.h
+f12conv: f12conv.cpp safetensors.cpp safetensors.h convert_common.h core/f12_format.h core/f11_format.h core/crc32c.h
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12conv.cpp safetensors.cpp -o $@
 
 # the STBL_F12_RES converter (Hy4-flash's resident linear_gate / q_b / o_proj in their wv12 form; host only)
-f12resconv: f12resconv.cpp safetensors.cpp safetensors.h convert_common.h core/wv12_format.h core/crc32c.h
+f12resconv: f12resconv.cpp safetensors.cpp safetensors.h convert_common.h core/wv12_format.h core/f11_format.h core/crc32c.h
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12resconv.cpp safetensors.cpp -o $@
 
 clean:
 	rm -f libstbl.so ent_decode.o kc10_gpu.o kc10_engine.o
+
+$(QW_ARCHA_OBJS): %.o: %.cu $(KERNEL_HDRS) kernels.h $(wildcard models/qwen4_exp/*.h models/qwen4_exp/*.cuh)
+	$(NVCC) $(subst -arch=$(ARCH),-arch=$(QW_ARCH),$(FLAGS)) -c $< -o $@
 
 # Keep kc10 launch stubs and their guards out of the baseline device objects.
 kc10_gpu.o: kc10_gpu.cu core/kc10_layout.h core/kc11_meta.h core/kc10_api.h kernels.h ops/common.cuh

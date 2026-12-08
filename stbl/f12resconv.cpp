@@ -8,7 +8,9 @@
 // res.bin anew over it (the part file truncated first, so no page of the old one stays where the new one leaves a hole; the
 // rename replaces a res.bin). The bytes are those of one run that never stopped.
 //   build: make f12resconv (stbl/Makefile)
-//   f12resconv [--min-free-gb G] [--tag TEXT] [--model-type T] [--skip-shape ROWSxK ...] [--not-bf16 stop|pass] CKPT OUT PATTERN...
+//   f12resconv [--format f12|f11] [--min-free-gb G] [--tag TEXT] [--model-type T] [--skip-shape ROWSxK ...] [--not-bf16 stop|pass] CKPT OUT PATTERN...
+// --format f11: the F11 blocks (core/f11_format.h: 11 bits a value, any rows % 4 and k % 32; STBL_F11_RES reads `<checkpoint>.f11res`),
+// res.manifest headed "stbl-f11res 1"; the rest as for f12 (the default, wv12).
 // PATTERN: a 2-D BF16 tensor name with {L} for the layer number; every L from 0 up whose tensor exists. A PATTERN without {L} is
 // that one tensor (Hy4-flash's draft head: model.dfly_layers.mtp_fusion.eh_proj.weight, its hidden_correction's three).
 // --not-bf16 (default stop): a matching tensor that is not 2-D BF16 stops the run; pass: it is passed over and counted (GLM-5.3:
@@ -22,6 +24,7 @@
 #include <set>
 
 #include "convert_common.h"
+#include "core/f11_format.h"
 #include "core/wv12_format.h"
 
 using namespace conv;
@@ -59,13 +62,14 @@ int main(int argc, char **argv) {
     double min_free_gb = 100;
     std::string tag = "unknown", model_type = "unknown", scope;
     std::set<std::pair<int, int>> skip_shape;
-    bool pass_other = false;
+    bool pass_other = false, f11 = false;
     int passed = 0;
     int a = 1;
     for (; a < argc && !strncmp(argv[a], "--", 2); a += 2) {
         if (a + 1 >= argc) die(2, "usage");
         const std::string k = argv[a], v = argv[a + 1];
-        if (k == "--min-free-gb") min_free_gb = atof(v.c_str());
+        if (k == "--format" && (v == "f12" || v == "f11")) f11 = v == "f11";
+        else if (k == "--min-free-gb") min_free_gb = atof(v.c_str());
         else if (k == "--tag") tag = v;
         else if (k == "--model-type") model_type = v;
         else if (k == "--skip-shape") {
@@ -110,7 +114,8 @@ int main(int argc, char **argv) {
                 skips.push_back(m);
                 continue;
             }
-            if (!wv12::shape_ok(m.rows, m.k)) die(2, name + ": a shape the wv12 kernel does not cover (rows % 4, k % 512)");
+            if (f11 ? !f11::shape_ok(m.rows, m.k) : !wv12::shape_ok(m.rows, m.k))
+                die(2, name + (f11 ? ": a shape F11 does not cover (rows % 4, k % 32)" : ": a shape the wv12 kernel does not cover (rows % 4, k % 512)"));
             mats.push_back(m);
         }
     }
@@ -148,7 +153,8 @@ int main(int argc, char **argv) {
         Mat &m = mats[i];
         const uint16_t *w = (const uint16_t *)read_range(sfd[m.shard], m.off, m.raw, sbuf);
         std::vector<uint8_t> blk;
-        if (!wv12::encode_block(w, m.rows, m.k, blk, m.esc)) die(5, m.tensor + ": a lane of a row has more than 255 escapes");
+        if (!(f11 ? f11::encode_block(w, m.rows, m.k, blk, m.esc) : wv12::encode_block(w, m.rows, m.k, blk, m.esc)))
+            die(5, m.tensor + ": a lane of a row has more than 255 escapes");
         m.at = at, m.bytes = blk.size(), m.crc = stblcrc::crc32c(0, blk.data(), blk.size());
         bbuf.get(blk.size());
         memcpy(bbuf.p, blk.data(), blk.size());
@@ -161,7 +167,8 @@ int main(int argc, char **argv) {
             const uint8_t *back = read_range(rfd, at, blk.size(), rbuf);
             close(rfd);
             dec.resize((size_t)m.rows * m.k);
-            if (memcmp(back, blk.data(), blk.size()) || !wv12::decode_block(back, m.rows, m.k, m.esc, dec.data()) ||
+            if (memcmp(back, blk.data(), blk.size()) ||
+                !(f11 ? f11::decode_block(back, m.rows, m.k, m.esc, dec.data()) : wv12::decode_block(back, m.rows, m.k, m.esc, dec.data())) ||
                 memcmp(dec.data(), w, m.raw))
                 die(5, m.tensor + ": read back differs from the official bytes");
         }
@@ -186,7 +193,7 @@ int main(int argc, char **argv) {
     for (const Mat &m : skips)
         if (std::find(shards.begin(), shards.end(), m.shard) == shards.end()) shards.push_back(m.shard);
     std::sort(shards.begin(), shards.end());
-    std::string man = "stbl-f12res " + std::to_string(wv12::kVersion) + "\ntag " + tag + "\n" + identity(f, ckpt, model_type, shards) +
+    std::string man = (f11 ? "stbl-f11res " + std::to_string(f11::kVersion) : "stbl-f12res " + std::to_string(wv12::kVersion)) + "\ntag " + tag + "\n" + identity(f, ckpt, model_type, shards) +
                       "scope" + (scope.empty() ? std::string(" all") : scope) + "\n";
     for (const Mat &m : skips)
         man += "skip " + m.tensor + " " + base_name(f.paths[m.shard]) + " " + std::to_string(m.off) + " " + std::to_string(m.rows) + " " +

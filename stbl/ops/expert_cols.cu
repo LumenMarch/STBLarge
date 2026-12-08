@@ -368,6 +368,7 @@ void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *co
 }
 void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, const int *ncol, const float *const *x,
                                 float *const *y, int n, int rows, int k, cudaStream_t st) {
+    if (n == 1 && ncol[0] == 1 && stbl_qw_q4_take(w[0], s[0], x[0], y[0], rows, k, st)) return;  // Qwen4Exp's STBL_QW_HEAD_PIPE
     MxCols b;
     for (int j = 0; j < n; j++) {
         b.w[j] = (const uint8_t *)w[j], b.s[j] = (const uint8_t *)s[j], b.n[j] = ncol[j];

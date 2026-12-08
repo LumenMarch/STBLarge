@@ -69,6 +69,10 @@ void pf_settle(stbl_model *m) {
     nur_flush(m);  // STBL_NURSERY: the prefill and its retention see only the cache
 }
 
+bool pft_take(stbl_model *m, PfState &p, int N);  // STBL_PF_DEVTMP (core/pf_devtmp.cu)
+void pft_back(stbl_model *m);
+void pf_keys_line(stbl_model *m, int n);
+
 // Borrows the run of p.nslots contiguous cache slots whose cached experts are the least used (free or never used slots
 // cost nothing; slots in no list, i.e. abandoned prefetches still being read, are never taken), drops their experts, and
 // allocates the buffers of a prefill of passes of at most N positions in them.
@@ -81,6 +85,7 @@ void pf_borrow(stbl_model *m, PfState &p, int N) {
         pf_alloc(m, p, N, m->pf_dev);
         return;
     }
+    if (m->pft && pft_take(m, p, N)) return;  // STBL_PF_DEVTMP: device memory for this prefill, in the room of the last slots
     const int k = (int)((p.bytes + ec.slot_bytes - 1) / ec.slot_bytes);
     if (k > ec.slots / 4) throw std::runtime_error("prefill buffers need more than a quarter of the expert cache");
     std::vector<double> cost(ec.slots, INFINITY);
@@ -128,6 +133,7 @@ void pf_return(stbl_model *m, PfState &p) {
     CK(cudaStreamSynchronize(m->st));
     for (void *h : p.pinned) CK(cudaFreeHost(h));
     p.pinned.clear();
+    if (m->pft) pft_back(m);  // STBL_PF_DEVTMP: the buffers freed, the slots' room mapped again (nothing when it lent none)
     for (int s = p.slot0; s < p.slot0 + p.nslots; s++) m->free_slots.push_back(s);
     p.slot0 = -1, p.nslots = 0;
 }

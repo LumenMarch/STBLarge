@@ -24,6 +24,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
     const int B = dr->block();
     if (n == 0) n = B;
     if (n < 1 || n > kMaxPos || shift < 0) throw std::runtime_error("bad draft block");
+    if (m->leaf) stbl_leaf_round(m->leaf, rule ? m->pos : -1);  // core/leaf.h: no leaf hung but by this round's rule
     // STBL_DS_NOWAIT (in a block-sized draft, the drafter's experts in the cache): which of them count as cached is fixed
     // here, before any block runs (nw_have [group - layers][expert], nw_stride apart)
     m->nw_on = m->nowait && n == B && m->nw_stride > 0 && m->ur;
@@ -48,32 +49,40 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         }
     };
     // Drafter::serial_head (Hy4-flash's DFly): draft k's row of the output head alone, once head_input has put its input in
-    // row k of m->xn (head1: as head on that row; screen1: as the STBL_DS_SCREEN scores below on that row)
+    // row k of m->xn (head1: as head on that row; screen1: as the STBL_DS_SCREEN scores below on that row), the first V rows
+    // of the head into logits [k][V] (V: the vocabulary, or the rows the drafter limits a round to, m->draft_vocab). The MXFP6
+    // copy keeps its planes at offsets of the whole vocabulary: its first V rows go through the _v entries (stbl_gemv_mx6_v,
+    // stbl_ds_screen_v), which take both counts.
     const bool serial = dr->serial_head();
-    auto head1 = [&](int k) {
+    auto mx6_v = [&](float *y, const float *xq, int V) {
+        if (V == c.vocab) stbl_gemv_mx6_n(y, dh.head6, xq, (size_t)c.dim, V, c.dim, 1, m->st);
+        else if (!stbl_gemv_mx6_v(y, dh.head6, xq, V, c.vocab, c.dim, m->st))
+            throw std::runtime_error("draft head: the MXFP6 copy's first " + std::to_string(V) + " rows (a multiple of 32 needed)");
+    };
+    auto head1 = [&](int k, int V) {
         const float *x = m->xn + (size_t)k * c.dim;
-        float *xq = m->xq + (size_t)k * c.dim, *y = m->logits + (size_t)k * c.vocab;
+        float *xq = m->xq + (size_t)k * c.dim, *y = m->logits + (size_t)k * V;
         if (dh.head8) {
             stbl_act_quant_fp8_to(xq, x, c.dim, m->st);
-            stbl_gemv_fp8_n(y, dh.head8, dh.head8_s, xq, c.vocab, c.dim, 0, 1, m->st);
+            stbl_gemv_fp8_n(y, dh.head8, dh.head8_s, xq, V, c.dim, 0, 1, m->st);
         } else if (dh.head6) {
             stbl_act_quant_fp8_to(xq, x, c.dim, m->st);
-            stbl_gemv_mx6_n(y, dh.head6, xq, (size_t)c.dim, c.vocab, c.dim, 1, m->st);
+            mx6_v(y, xq, V);
         } else {
-            stbl_gemv_bf16_n(y, m->head, x, (size_t)c.dim, c.vocab, c.dim, 0, 0, 1, m->st);
+            stbl_gemv_bf16_n(y, m->head, x, (size_t)c.dim, V, c.dim, 0, 0, 1, m->st);
         }
     };
-    auto screen1 = [&](int k) {
+    auto screen1 = [&](int k, int V) {
         float *xq = m->xq + (size_t)k * c.dim;
         stbl_act_quant_fp8_to(xq, m->xn + (size_t)k * c.dim, c.dim, m->st);
         const void *wp = dh.q4, *sp = dh.q4_s;
         const float *xs[1] = {xq};
-        float *ys[1] = {m->logits + (size_t)k * c.vocab};
+        float *ys[1] = {m->logits + (size_t)k * V};
         const int one = 1;
-        stbl_gemv_mxfp4_cols_split(&wp, &sp, &one, xs, ys, 1, c.vocab, c.dim, m->st);
+        stbl_gemv_mxfp4_cols_split(&wp, &sp, &one, xs, ys, 1, V, c.dim, m->st);
         stbl_norm_ru(dh.xnorm + k, xq, 1, c.dim, m->st);
-        if (dh.chk && dh.head6) stbl_gemv_mx6_n(dh.chk + (size_t)k * c.vocab, dh.head6, xq, (size_t)c.dim, c.vocab, c.dim, 1, m->st);
-        else if (dh.chk) stbl_gemv_fp8_n(dh.chk + (size_t)k * c.vocab, dh.head8, dh.head8_s, xq, c.vocab, c.dim, 0, 1, m->st);
+        if (dh.chk && dh.head6) mx6_v(dh.chk + (size_t)k * V, xq, V);
+        else if (dh.chk) stbl_gemv_fp8_n(dh.chk + (size_t)k * V, dh.head8, dh.head8_s, xq, V, c.dim, 0, 1, m->st);
     };
     if (!rule && !serial) head();
     dr->features(m, n);  // also completes the blocks (and the output head)
@@ -84,6 +93,10 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         m->dc_b = 0.9 * m->dc_b + 0.1 * since(t_start);
         m->round_t0 = t_start, m->round_open = true, m->fit_a = rule->a, m->fit_s = rule->s;
         for (int k = 0; k < n; k++) ids[k] = -1, conf[k] = NAN;
+        if (m->draft_forget) {  // STBL_DRAFT_FORGET: the drafter's online calibration fades a round's weight first
+            dr->round_start(m);
+            if (m->conf_log) fprintf(m->conf_log, "F %.6f %.6f %.6f\n", dr->cal.mg_w[0], dr->cal.mg_w[1], dr->cal.mg_w[2]);
+        }
         dr->ctx_token(m, token);
         const bool mg = m->conf_margin;
         const double H = std::max(m->dc_hm - m->dc_m, 0.0), rate = m->rt_tok / m->rt_sec;
@@ -97,22 +110,24 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             const double ext = k < B ? 0.0 : cl.ext_bias;
             return 1 / (1 + exp(-((mg ? cl.mg_w[0] * cf + cl.mg_w[1] + cl.mg_w[2] * margin : cl.acc_a * cf + cl.acc_b) + ext)));
         };
-        const int V = !serial && m->draft_vocab > 0 && dh.head8 ? std::min(m->draft_vocab, c.vocab) : c.vocab;  // rows scored
+        // rows scored: STBL_DRAFT_VOCAB with the FP8 head (a block drafter), or a serial drafter's screening copy limited by the
+        // drafter (qwen4_exp's STBL_QW_DRAFT_ROWS sets m->draft_vocab in its flush, before this)
+        const int V = m->draft_vocab > 0 && (serial ? dh.q4 != nullptr : dh.head8 != nullptr) ? std::min(m->draft_vocab, c.vocab) : c.vocab;
         std::vector<float> hvv(R + 2);  // host: the context of the newest draft, then its top two values
         float *hv = hvv.data();
         int id[kMaxPos];
         std::copy_n(to_host(m, dr->ctx_dev(), R).data(), R, hv);
         int steps = 0;  // STBL_HEAD_DUMP: drafts whose argmax ran
         // STBL_DS_SCREEN: logits hold the MXFP4 copy's scores until a position has too many candidates (then the full head)
-        bool exact = !(dh.q4 && V == c.vocab);
+        bool exact = !(dh.q4 && (V == c.vocab || serial));
         const float *bias = nullptr;
         auto step = [&](int k) {  // draft k: (with the first, the output head,) the bias, argmax and the next context
             const auto t0 = clk::now();
             steps++;
             if (serial) {
                 dr->head_input(m, k);
-                if (exact) head1(k);
-                else screen1(k);
+                if (exact) head1(k, V);
+                else screen1(k, V);
             } else if (k == 0 && V == c.vocab) {
                 if (exact) head();
                 else {
@@ -130,7 +145,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
                         stbl_gemv_fp8_n(dh.chk, dh.head8, dh.head8_s, m->xq, V, c.dim, 0, n, m->st);
                 }
             }
-            if (k == 0 && V < c.vocab) {  // STBL_DRAFT_VOCAB: logits [n][V]
+            if (!serial && k == 0 && V < c.vocab) {  // STBL_DRAFT_VOCAB: logits [n][V]
                 stbl_act_quant_fp8_to(m->xq, m->xn, n * c.dim, m->st);
                 stbl_gemv_fp8_n(m->logits, dh.head8, dh.head8_s, m->xq, V, c.dim, 0, n, m->st);
             }
@@ -138,6 +153,9 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             auto pick = [&] {
                 if (exact)
                     stbl_argmax2_add(dh.ids + k, dh.top2 + 2 * k, m->logits + (size_t)k * V, bias, V, dh.pv, dh.pi, dh.pv2, m->st);
+                else if (dh.head6 && V < c.vocab)
+                    stbl_ds_screen_v(dh.ids + k, dh.top2 + 2 * k, dh.cnt + k, m->logits + (size_t)k * V, bias, dh.cb, dh.head6,
+                                     m->xq + (size_t)k * c.dim, dh.xnorm + k, dh.screen_c, V, c.vocab, c.dim, kScreenCap, dh.scr, m->st);
                 else
                     stbl_ds_screen(dh.ids + k, dh.top2 + 2 * k, dh.cnt + k, m->logits + (size_t)k * V, bias, dh.cb,
                                    dh.head6 ? dh.head6 : dh.head8, dh.head6 ? nullptr : dh.head8_s, m->xq + (size_t)k * c.dim,
@@ -163,12 +181,14 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
                 if (cnt > kScreenCap) {  // too many candidates: the full head from here on
                     dh.full++;
                     exact = true;
-                    if (serial) head1(k);
+                    if (serial) head1(k, V);
                     else head();
                     pick();  // the bias is still that of draft k; the next embedding comes from the new id
                     CK(cudaStreamSynchronize(m->st));
                 }
             }
+            if (m->leaf)  // core/leaf.h: draft k's runner-up id, before the next step's screen reuses its scratch
+                stbl_leaf_id2(m->leaf, k, exact, m->logits + (size_t)k * V, bias, V, dh.scr, kScreenCap, dh.cnt + k, dh.top2 + 2 * k, dh.ids + k, m->st);
             double &avg = k == 0 ? m->dc_hm : m->dc_m;
             avg = 0.9 * avg + 0.1 * since(t0);
         };
@@ -176,23 +196,33 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         int nv = 0;
         const uint64_t rd = m->conf_rounds;
         const int force = rd < m->conf_force.size() ? m->conf_force[rd] : -1;
-        if (m->conf_log)
-            fprintf(m->conf_log, "R %llu %d %d %.6f %.6f %.6f %.6f %.6f %.6f\n", (unsigned long long)rd, m->pos, n, rule->a, rule->s,
-                    m->dc_b, H, m->dc_m, best);
+        if (m->conf_log)  // ... and last the rows the drafts are scored on
+            fprintf(m->conf_log, "R %llu %d %d %.6f %.6f %.6f %.6f %.6f %.6f %d\n", (unsigned long long)rd, m->pos, n, rule->a, rule->s,
+                    m->dc_b, H, m->dc_m, best, V);
         for (int k = 0; k < n; k++) {
             conf[k] = confidence(k, hv);
-            if (force >= 0 ? k >= force : mg && k == 0 && !(score(1, 1 + p_right(0, conf[0], cl.mg_gate)) < best)) break;  // not even then: skip the head
+            if (force >= 0 ? k >= force : mg && k == 0 && !(score(1, 1 + p_right(0, conf[0], cl.mg_gate)) < best)) {  // not even then: skip the head
+                if (m->draft_forget && force < 0)  // STBL_DRAFT_FORGET: unobserved, the step prices move toward the priors as an observation would
+                    m->dc_hm = 0.9 * m->dc_hm + 0.1 * cl.dc_hm, m->dc_m = 0.9 * m->dc_m + 0.1 * cl.dc_m;
+                break;
+            }
             if (mg) step(k);
             const double mgn = mg ? hv[R] - hv[R + 1] : 0.0, p = p_right(k, conf[k], mgn);
+            if (m->leaf) stbl_leaf_note(m->leaf, k, p, mgn);
             acc *= p;
             tokens += acc;
             const double v = score(k + 1, tokens);
-            if (m->conf_log) fprintf(m->conf_log, "k %d %.4f %.4f %.5f %.5f %.6f\n", k, conf[k], mgn, p, tokens, v);
+            if (m->conf_log) fprintf(m->conf_log, "k %d %.4f %.4f %.5f %.5f %.6f %d\n", k, conf[k], mgn, p, tokens, v, mg ? id[k] : -1);  // ... the draft
             if (force < 0 && !(v < best)) break;
             best = v, nv = k + 1;
             if (!mg) step(k);
         }
         if (m->conf_log) fprintf(m->conf_log, "N %d\n", nv);
+        if (m->leaf && mg && force < 0) {  // core/leaf.h: the runner-up of one draft as a leaf, where it beats the price of a position
+            const int lf = stbl_leaf_choose(m->leaf, nv, best, m->conf_dyn_ver == 2, rate, rule->s, m->st);
+            int lp0, ld, lt, lc;
+            if (m->conf_log && lf && stbl_leaf_get(m->leaf, &lp0, &ld, &lt, &lc)) fprintf(m->conf_log, "L %d %d %.4f\n", ld, lt, stbl_leaf_t(m->leaf));
+        }
         std::copy(id, id + nv, ids);
         if (m->hd_draft) {  // STBL_HEAD_DUMP: {pos, token, n, nv, steps, ids[kMaxPos]}, xq [n][dim], xn [n][dim]
             int hdr[5 + kMaxPos] = {m->pos, token, n, nv, steps};
@@ -212,7 +242,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
     for (int k = 0; k < n; k++) {  // on the device: the bias of the previous token's context, then argmax
         if (k == 0) dr->ctx_token(m, token);
         else dr->ctx_draft(m, dh.ids + k - 1);
-        if (serial) dr->head_input(m, k), head1(k);
+        if (serial) dr->head_input(m, k), head1(k, c.vocab);
         CK(cudaMemcpyAsync(dh.ctxs + (size_t)k * R, dr->ctx_dev(), R * 4, cudaMemcpyDeviceToDevice, m->st));
         const float *bias = dr->bias(m);
         stbl_argmax_add(dh.ids + k, m->logits + (size_t)k * c.vocab, bias, c.vocab, dh.pv, dh.pi, m->st);
@@ -253,4 +283,41 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
     for (int k = 0; k < n; k++) ids[k] = id[k], conf[k] = confidence(k, emb.data() + (size_t)k * R);
     trace_ev(m, 'e', 0, 0);
     return n;
+}
+
+// What the rule learns within a request: the draft prices (dc_b, dc_hm, dc_m, rt_tok, rt_sec) and the drafter's online calibration
+// (Drafter::rule_words). stbl_reset (a new request) puts them back to the load's priors, hard constraint 6; a saved state carries
+// them (core/state.cu), so that a conversation loaded again goes on with what it had learned. STBL_DRAFT_CAL's fit
+// (core/draft_cal.h) comes after the drafter's words.
+constexpr size_t kRuleCore = 5;
+void rule_reset(stbl_model *m) {
+    m->dc_b = m->rule0[0], m->dc_hm = m->rule0[1], m->dc_m = m->rule0[2], m->rt_tok = m->rule0[3], m->rt_sec = m->rule0[4];
+    if (m->drafter) m->drafter->rule_reset(m);
+    if (m->dcal) {  // a new request: the drafter's curve again
+        m->dcal->start(m->dcal->p1, m->dcal->p2);
+        m->drafter->cal.mg_w[1] = m->dcal->w1, m->drafter->cal.mg_w[2] = m->dcal->w2;
+    }
+    if (m->leaf) stbl_leaf_reset(m->leaf);  // core/leaf.h: the leaf's temperature from its prior
+}
+// With a leaf (core/leaf.h), its fit's words follow the drafter's and STBL_DRAFT_CAL's.
+static size_t rule_leaf_at(const stbl_model *m) {
+    return kRuleCore + (m->drafter ? m->drafter->rule_words() : 0) + (m->dcal ? DraftCal::kWords : 0);
+}
+size_t rule_words(const stbl_model *m) {
+    return rule_leaf_at(m) + (m->leaf ? stbl_leaf_words(m->leaf) : 0);
+}
+void rule_save(const stbl_model *m, double *w) {
+    w[0] = m->dc_b, w[1] = m->dc_hm, w[2] = m->dc_m, w[3] = m->rt_tok, w[4] = m->rt_sec;
+    if (m->drafter) m->drafter->rule_save(m, w + kRuleCore);
+    if (m->dcal) m->dcal->save(w + kRuleCore + m->drafter->rule_words());
+    if (m->leaf) stbl_leaf_save(m->leaf, w + rule_leaf_at(m));
+}
+void rule_load(stbl_model *m, const double *w) {
+    m->dc_b = w[0], m->dc_hm = w[1], m->dc_m = w[2], m->rt_tok = w[3], m->rt_sec = w[4];
+    if (m->drafter) m->drafter->rule_load(m, w + kRuleCore);
+    if (m->dcal) {
+        m->dcal->load(w + kRuleCore + m->drafter->rule_words());
+        m->drafter->cal.mg_w[1] = m->dcal->w1, m->drafter->cal.mg_w[2] = m->dcal->w2;
+    }
+    if (m->leaf) stbl_leaf_load(m->leaf, w + rule_leaf_at(m));
 }

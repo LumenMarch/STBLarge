@@ -53,9 +53,24 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     }
 }
 
+// STBL_DRAFT_CAL (core/draft_cal.h): a rule round's nv verified drafts, acc of them kept: their labels and the curve's new fit.
+void draft_cal_learn(stbl_model *m, int nv, int acc) {
+    nv = std::min(nv, kMaxPos), acc = std::max(0, std::min(acc, nv));
+    if (nv < 1) return;
+    float t2[2 * kMaxPos];
+    CK(cudaMemcpyAsync(t2, m->dh.top2, 2 * nv * sizeof(float), cudaMemcpyDeviceToHost, m->st));
+    CK(cudaStreamSynchronize(m->st));
+    DraftCal &q = *m->dcal;
+    for (int k = 0; k < acc; k++) q.add(t2[2 * k] - t2[2 * k + 1], true);
+    if (acc < nv) q.add(t2[2 * acc] - t2[2 * acc + 1], false);
+    q.fit();
+    m->drafter->cal.mg_w[1] = q.w1, m->drafter->cal.mg_w[2] = q.w2;
+}
+
 int stbl_rollback(stbl_model *m, int keep) {
     try {
         if (m->round_open) {  // a stbl_draft_auto round ends here: its tokens and seconds (draft + verify) for the rate
+            if (m->dcal) draft_cal_learn(m, m->ext_nv, keep - 1);
             m->round_open = false, m->conf_rounds++;
             m->rt_tok = 0.97 * m->rt_tok + keep;
             m->rt_sec = 0.97 * m->rt_sec + std::chrono::duration<double>(std::chrono::steady_clock::now() - m->round_t0).count();
@@ -92,6 +107,7 @@ void stbl_reset(stbl_model *m) {
     if (m->state.hist) m->state.hist->clear();
     m->batch_n = 0;
     if (m->drafter) m->drafter->sync(m);
+    rule_reset(m);  // a new request: the rule's prices and calibration from the load's priors
     m->round_open = false;
     m->ext_next = false, m->ext_nv = 0;
 }
@@ -285,7 +301,12 @@ void stbl_close(stbl_model *m) {
         fprintf(stderr, "stbl: conf auto: draft blocks %.2f ms, first draft (output head + markov) %.2f ms, later markov step "
                 "%.2f ms; rate %.2f tok/s over the last rounds; verify fit %.1f + %.1f ms x positions\n", m->dc_b * 1e3, m->dc_hm * 1e3,
                 m->dc_m * 1e3, m->rt_tok / m->rt_sec, m->fit_a * 1e3, m->fit_s * 1e3);
+    if (m && m->dcal)
+        fprintf(stderr, "stbl: draft cal: %.0f labels, curve %.4f + %.4f margin (from %.4f + %.4f): p at margin 0 / 2 / 4 %.3f / %.3f / %.3f\n",
+                m->dcal->labels, m->dcal->w1, m->dcal->w2, m->dcal->p1, m->dcal->p2, 1 / (1 + exp(-m->dcal->w1)),
+                1 / (1 + exp(-(m->dcal->w1 + 2 * m->dcal->w2))), 1 / (1 + exp(-(m->dcal->w1 + 4 * m->dcal->w2))));
     if (m && m->drafter) m->drafter->close(m);  // its counters (DSpark: STBL_DS_NOWAIT's)
+    if (m && m->leaf) stbl_leaf_close(m->leaf), stbl_leaf_free(m->leaf), m->leaf = nullptr;  // core/leaf.h
     if (m && m->spec_pf && m->spec_wait > 0) fprintf(stderr, "stbl: spec wait threshold %.2f ms\n", m->spec_wait);
     if (m && m->spec_pf)
         fprintf(stderr, "stbl: spec prefetch: guesses on time %llu, late %llu, reads issued %llu; at their layer: routed and "
@@ -318,6 +339,10 @@ void stbl_close(stbl_model *m) {
         if (m->spec_log) fclose(m->spec_log);
     }
     if (m && m->ev_long > 0) fprintf(stderr, "stbl: evict long: switched on %llu times\n", (unsigned long long)m->ev_long_switches);
+    if (m && m->timing == 2)  // STBL_TIMING=2: the GPU time between the marks, by section, over the whole run (forward() sums it)
+        fprintf(stderr, "stbl: timing s: hc %.4f engram %.4f attention %.4f router %.4f read %.4f expert %.4f shared %.4f head %.4f "
+                "attention-pos %.4f\n", m->tsum[T_HC], m->tsum[T_ENGRAM], m->tsum[T_ATTN], m->tsum[T_ROUTER], m->tsum[T_READ],
+                m->tsum[T_EXPERT], m->tsum[T_SHARED], m->tsum[T_HEAD], m->tsum[T_ATTN_POS]);
     if (m && m->lwp)
         fprintf(stderr, "stbl: prefill pool %d slots: short for a layer %llu times (room made; %llu batches of experts run early)%s\n",
                 m->lwp->pool_n, (unsigned long long)m->lwp->short_free, (unsigned long long)m->lwp->short_batch,

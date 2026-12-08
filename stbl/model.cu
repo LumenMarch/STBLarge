@@ -236,6 +236,7 @@
 #include "core/p7c_api.h"  // STBL_GDEC_P7: stbl/p7c.cu
 #include "safetensors.h"
 #include "stbl.h"
+#include "core/leaf.h"  // the draft head's runner-up as a leaf of the verify forward: core/leaf.cu
 #include "core/parts.h"  // the models' parts of this compile unit (build/models.gen.cuh)
 #define STBL_MODEL_PART STBL_PART_GLOBAL
 #include "build/models.gen.cuh"
@@ -260,6 +261,7 @@ namespace {
 #include "core/state_list.h"
 #include "core/calib.h"
 #include "core/drafter.h"
+#include "core/draft_cal.h"
 #include "core/recipe.h"
 #include "core/evict_scan.h"
 #define STBL_MODEL_PART STBL_PART_TYPES
@@ -313,8 +315,10 @@ namespace {
 #include "prefill.cuh"
 #include "core/memguard.cu"
 #include "core/bw_probe.cu"
+#include "core/graph_warm.cu"
 #include "core/engine_load.cu"
 #include "core/evict_scan.cu"  // the eviction scan's contiguous copy of the LRU order: last in the unit
+#include "core/pf_devtmp.cu"   // STBL_PF_DEVTMP, STBL_PF_KEYS: after it, so that the code before keeps its place
 
 }  // namespace
 
@@ -500,3 +504,14 @@ __attribute__((noinline)) void head_rows_open(stbl_model *m) {
             m->f.paths[t->shard].c_str(), (unsigned long long)t->offset, c.vocab, row, cmp_ms, mode == 1 ? "freed" : "kept", all, buf);
 }
 }  // namespace
+
+// STBL_F11 (core/f11_store.cu): last in the unit, so that the code before keeps its place
+namespace {
+#include "core/f11_format.h"  // (a recipe may have taken it already: once)
+#include "core/f11_store.cu"
+}  // namespace
+
+// The draft head's runner-up as a leaf (core/leaf.h): its C entry points, after everything else so that the code before keeps its place
+extern "C" {
+#include "core/leaf_api.cu"
+}  // extern "C"

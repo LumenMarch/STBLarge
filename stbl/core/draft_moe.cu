@@ -23,7 +23,7 @@ void group_moe(stbl_model *m, int g, const Layer &l, const float *x, const float
     std::vector<std::vector<int>> order(n);
     std::vector<float> sum(n, 0.f), wk((size_t)n * K);
     for (int j = 0; j < n; j++) {
-        order[j] = top_k(sc.data() + (size_t)j * E, l.bias_h, E, K);
+        order[j] = route_topk(c.router, sc.data() + (size_t)j * E, l.bias_h, E, K);
         sum[j] = route_sum(c.router, sc.data() + (size_t)j * E, order[j].data(), K);
         for (int i = 0; i < K; i++) wk[(size_t)j * K + i] = route_weight(c.router, sc[(size_t)j * E + order[j][i]], sum[j]);
     }

@@ -13,6 +13,14 @@ std::vector<int> top_k(const float *s, const std::vector<float> &bias, int n, in
     return o;
 }
 
+// A position's routed experts in the router's rank order (RouterSpec::rank_rule): top_k's set and order, reordered for
+// RankRule::kTorchSorted. Every routing whose rank order reaches a sum takes it (prefill, decode, waves, draft heads).
+std::vector<int> route_topk(const RouterSpec &r, const float *s, const std::vector<float> &bias, int n, int k) {
+    std::vector<int> o = top_k(s, bias, n, k);
+    if (r.rank_rule == RankRule::kTorchSorted) torch_topk_order(o.data(), s, bias.data(), k);
+    return o;
+}
+
 // ---- MoE ------------------------------------------------------------------------------------------
 
 // Each position's top k by s (+ bias), merged by rank: every position's best, then every second best, ...
@@ -162,7 +170,7 @@ void wave_launch(stbl_model *m, int il, int n, const std::vector<std::vector<int
         std::lock_guard<std::mutex> lk(m->pf_mu);
         for (int j = 0; j < P; j++) {
             const float *s = m->sp_rh + (size_t)j * E;
-            const std::vector<int> o = top_k(s, l.bias_h, E, K);
+            const std::vector<int> o = route_topk(c.router, s, l.bias_h, E, K);
             const float sum = route_sum(c.router, s, o.data(), K);
             for (int e : o) {
                 const uint64_t key = (uint64_t)t << 32 | (uint32_t)e;
@@ -312,7 +320,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     std::vector<float> sum(n, 0.f);
     std::vector<int> routed_all;  // distinct experts of all positions, by position then rank
     for (int j = 0; j < n; j++) {
-        order[j] = top_k(sc.data() + (size_t)j * E, l.bias_h, E, K);
+        order[j] = route_topk(c.router, sc.data() + (size_t)j * E, l.bias_h, E, K);
         sum[j] = route_sum(c.router, sc.data() + (size_t)j * E, order[j].data(), K);
         for (int e : order[j])
             if (std::find(routed_all.begin(), routed_all.end(), e) == routed_all.end()) routed_all.push_back(e);
@@ -740,8 +748,9 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
     const int gate = il + 1 >= c.layers ? 0 : !nmiss ? 1 : nmiss < m->spec_min ? 2 : m->spec_wait > 0 && read_ms() < m->spec_wait ? 3 : 4;
     const bool spf = m->spec_pf > 0 && !m->spec && m->ur && gate == 4;
     // under pf_mu; cls / bk: STBL_PF_ADAPT's guess source and rank bucket (bk < 0: the place in guess / positions)
+    // STBL_PF_COLDCAP: count counts the prefetches issued (uncached and admitted), not the guess's first entries
     auto issue = [&](int layer, const std::vector<int> &guess, int count, int cls = 0, int bk = -1) {
-        for (int i = 0; i < std::min<int>(count, (int)guess.size()); i++) {
+        for (int i = 0, got = 0; i < (int)guess.size() && (m->pf_coldcap ? got < count : i < count); i++) {
             const uint64_t key = (uint64_t)layer << 32 | (uint32_t)guess[i];
             if (resident(m, key)) continue;
             const int rk = bk >= 0 ? bk : i / std::max(n, 1), band = rk < 4 ? rk : rk < 6 ? 4 : 5;
@@ -771,7 +780,7 @@ void moe(stbl_model *m, int il, const float *x, float *out, int n) {
             m->pf_jobs[key] = jb;
             if (m->ur) jb->seq = ++m->ur->qseq;
             for (int pc = 0; pc < (int)jb->ps.size(); pc++) m->pf_queue.emplace_back(jb, pc);
-            m->pf[0]++;
+            m->pf[0]++, got++;
             trace_ev(m, 'P', layer, jb->e);
             if (jb->bk >= 0) trace_ev(m, 'q', layer, jb->bk);
         }

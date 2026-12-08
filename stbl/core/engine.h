@@ -346,6 +346,22 @@ struct stbl_model {
     // STBL_GDEC_P7 (core/gdec_store.cu gdec_p7_open): the recipe's experts' arithmetic on 7-bit slots (its load puts it here, on the heap)
     // and the arithmetic it stands in for
     const ExpertOp *p7_xop = nullptr, *p7_of = nullptr;
+    // STBL_DRAFT_FORGET (core/spec.cu draft()): what the rule's first-draft gate reads keeps 0.9 of its weight a round, as the
+    // draft prices' moving averages do; a round the gate skips moves the prices toward the drafter's priors (DraftCalib) and
+    // the drafter's online calibration fades the same way (Drafter::round_start), so a skipped head can be tried again
+    bool draft_forget = false;
+    // The draft rule's prices at the load's end (dc_b, dc_hm, dc_m, rt_tok, rt_sec; the recipe's priors): stbl_reset goes back to them
+    double rule0[5] = {};
+    std::unique_ptr<DraftCal> dcal;  // STBL_DRAFT_CAL (core/draft_cal.h): the rule's acceptance curve fitted on the request, when on
+    // The draft head's runner-up as a leaf of the verify forward (core/leaf.h): made by a recipe that keeps a leaf's path state, when
+    // its switch is on; null: the rule and the forward as before
+    StblLeaf *leaf = nullptr;
+    // STBL_PF_COLDCAP=1 (default 0): a guess's count (STBL_PREFETCH / STBL_PREFETCH_VERIFY) counts the uncached experts it reads,
+    // instead of its first entries (cached ones too)
+    int pf_coldcap = 0;
+    // STBL_PF_DEVTMP=1 (default off; core/pf_devtmp.cu): with STBL_DIRECT_SLOT, the prefill buffers in device memory a prefill,
+    // in the room of the cache's last slots (unmapped meanwhile), instead of pf_dev for the whole run
+    PfTmp *pft = nullptr;
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.

@@ -116,3 +116,5 @@ struct Uring {
     // lock is taken to look): demand pieces busy with STBL_PF_WITH_DEMAND prefetch pieces, STBL_URING_PF prefetch pieces busy
     std::atomic<uint64_t> held_wd{0}, held_max{0};
 };
+
+struct PfTmp;  // STBL_PF_DEVTMP (core/pf_devtmp.cu; stbl_model::pft)

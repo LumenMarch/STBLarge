@@ -134,6 +134,7 @@ size_t stbl_head_screen_scratch(int n, int cap) {
 }
 void stbl_head_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n,
                       int cap, void *scratch, cudaStream_t st) {
+    if (stbl_hb_screen(out, z, cb, w, x, rows, k, n, cap, scratch, st)) return;  // the BF16 output head (ops/head_bf16.cu)
     if (stbl_hr_screen(out, z, cb, w, x, rows, k, n, cap, scratch, st)) return;  // STBL_HEAD_ROWS: the rows from the drive (core/head_rows.cpp)
     float *part = (float *)scratch;
     float *xn = (float *)(part + (size_t)n * kScreenParts), *val = xn + n;

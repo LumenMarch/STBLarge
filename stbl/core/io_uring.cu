@@ -32,6 +32,9 @@ void io_piece(const stbl_model *m, const UrReq &rq, uint64_t n) {
 
 CUdeviceptr mg_map_bands(stbl_model *m, size_t sz, size_t gran, int slots, uint64_t slot_bytes, const CUmemAllocationProp &prop,
                          const CUmemAccessDesc *ad);  // STBL_MEMGUARD (core/memguard.cu)
+PfTmp *pft_want(stbl_model *m);                       // STBL_PF_DEVTMP (core/pf_devtmp.cu)
+CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint64_t eb, const CUmemAllocationProp &prop,
+                    const CUmemAccessDesc *ad);
 
 // STBL_DIRECT_SLOT: the expert cache in host NUMA memory when the checks pass (see dslot), else nullptr; on success the
 // prefill buffers' slots come off *slots and get device memory (pf_dev). STBL_MEMGUARD: mapped in bands (mg_map_bands).
@@ -61,18 +64,28 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     }
     const int take = (int)((pf_bytes + expert_bytes - 1) / expert_bytes);
     if (slots - take < m->c.topk) return no("too few slots");
+    // STBL_PF_DEVTMP: the cache keeps the take slots (its last ones, in bands) and lends their room to each prefill
+    PfTmp *tmp = pf_bytes ? pft_want(m) : nullptr;
+    const int kept = tmp ? slots : slots - take;
+    const auto t0 = std::chrono::steady_clock::now();
+    const double u0 = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, prop.location.id = 0;
     size_t gran = 0;
     if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran)
         return no("no host NUMA allocation granularity");
-    const size_t sz = ((size_t)(slots - take) * expert_bytes + gran - 1) / gran * gran;
+    const size_t sz = ((size_t)kept * expert_bytes + gran - 1) / gran * gran;
     CUdeviceptr ptr = 0;
     CUmemAccessDesc ad[2] = {};
     ad[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE, ad[0].location.id = 0, ad[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     ad[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, ad[1].location.id = 0, ad[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (m->mg) {
+    if (tmp) {
+        if (!(ptr = pft_map(*tmp, sz, gran, slots, take, expert_bytes, prop, ad))) {
+            delete tmp;
+            return no("mapping the host NUMA memory in bands failed (STBL_PF_DEVTMP)");
+        }
+    } else if (m->mg) {
         if (!(ptr = mg_map_bands(m, sz, gran, slots - take, expert_bytes, prop, ad))) return no("mapping the host NUMA memory in bands failed");
     } else {
         CUmemGenericAllocationHandle h;
@@ -85,15 +98,21 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
         }
         cuMemRelease(h);  // freed with the mapping
     }
-    if (pf_bytes) {
+    const auto t1 = std::chrono::steady_clock::now();
+    if (pf_bytes && !tmp) {
         m->pf_dev_bytes = pf_bytes;
         CK(cudaMalloc(&m->pf_dev, m->pf_dev_bytes));
     }
-    slots -= take;
+    const auto t2 = std::chrono::steady_clock::now();
+    slots = kept;
     m->dslot = true, m->dio_align = A;
+    m->pft = tmp;
     fprintf(stderr, "stbl: direct slots: expert cache %d slots (%.1f GiB) in host NUMA memory, reads land in place (%llu-byte "
             "alignment), prefill buffers %.2f GiB in device memory (%d slots)\n",
-            slots, slots * (double)expert_bytes / (1 << 30), (unsigned long long)A, m->pf_dev_bytes / (double)(1 << 30), take);
+            slots, slots * (double)expert_bytes / (1 << 30), (unsigned long long)A, m->pf_dev_bytes / (double)(1 << 30), tmp ? 0 : take);
+    fprintf(stderr, "stbl: direct slots: allocated from %.3f to %.3f (unix s): host NUMA mapping %.2f s, prefill buffers %.2f s\n", u0,
+            u0 + std::chrono::duration<double>(t2 - t0).count(), std::chrono::duration<double>(t1 - t0).count(),
+            std::chrono::duration<double>(t2 - t1).count());
     return (uint8_t *)ptr;
 }
 

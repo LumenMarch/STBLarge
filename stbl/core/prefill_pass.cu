@@ -214,14 +214,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             if (p.par > 1 && n >= 256) {
                 tops.resize((size_t)n * K);
                 pf_par(p.par, n, [&](int j) {
-                    const std::vector<int> o = top_k(p.scores_h + (size_t)j * E, L.bias_h, E, K);
+                    const std::vector<int> o = route_topk(c.router, p.scores_h + (size_t)j * E, L.bias_h, E, K);
                     std::copy(o.begin(), o.end(), tops.begin() + (size_t)j * K);
                 });
             }
             for (int j = 0; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
                 const std::vector<int> order = p.par > 1 && n >= 256 ? std::vector<int>(tops.begin() + (size_t)j * K, tops.begin() + (size_t)(j + 1) * K)
-                                                         : top_k(sc, L.bias_h, E, K);
+                                                         : route_topk(c.router, sc, L.bias_h, E, K);
                 if (j >= n - p.keep)
                     for (int e : order) keep_cur[e] = 1;
                 const float sum = route_sum(c.router, sc, order.data(), K);
@@ -577,6 +577,7 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         throw;
     }
     pf_return(m, *p);
+    if (p->keys) pf_keys_line(m, n);  // STBL_PF_KEYS
     if (p->timing) {
         const char *nm[8] = {"engram/hc", "attn products", "compressor/indexer", "sparse attn", "wo/ffn in/shared/moe sum",
                              "sync", "routing/reads queued", "experts"};

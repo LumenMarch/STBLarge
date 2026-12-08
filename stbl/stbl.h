@@ -33,7 +33,8 @@ int stbl_head_screen_mode(const stbl_model *m);
 int stbl_top1(const stbl_model *m, float *out);
 // Keep only the first `keep` positions of the last stbl_step_n (undoes the cache writes of the rest).
 int stbl_rollback(stbl_model *m, int keep);
-// Start over at position 0 (the caches are rewritten as positions are fed again).
+// Start over at position 0 (the caches are rewritten as positions are fed again); a new request: the draft rule's prices and
+// the draft head's online calibration go back to their priors from the load.
 void stbl_reset(stbl_model *m);
 // STBL_MEMGUARD (default off): carries out the running memory guard's pending shrink or growth of the expert cache (it is
 // otherwise done at the start of stbl_step / stbl_step_n / stbl_prefill); for a caller's idle loop. Returns the cache slots
@@ -41,10 +42,11 @@ void stbl_reset(stbl_model *m);
 int stbl_memguard_poll(stbl_model *m);
 // Session state (session.cuh): the sequence so far, positions 0 .. pos - 1, as bytes in host memory: the model's state list
 // (DeepSeek-V4.1: Engram history, window KV rings, compressed KV and index keys, compressor state, the draft windows; 6,400
-// bytes per position + about 11 MiB). stbl_state_load of a saved state (this model and engine layout, format STBLSES2, a
-// context at least that long) goes on bit for bit as the saved sequence would have; stbl_rollback then has nothing to drop.
-// A state of another model, layout or format (STBLSES1) is refused (-1): prefill the sequence again. The expert cache is not
-// part of it and stays as it is.
+// bytes per position + about 11 MiB) and what the draft rule learned so far (its prices, the draft head's online calibration).
+// stbl_state_load of a saved state (this model and engine layout, format STBLSES2 version 3, a context at least that long) goes
+// on bit for bit as the saved sequence would have; stbl_rollback then has nothing to drop. A version-2 state (no rule part) loads
+// with the rule at its priors, as after stbl_reset. A state of another model, layout or format (STBLSES1) is refused (-1):
+// prefill the sequence again. The expert cache is not part of it and stays as it is.
 size_t stbl_state_size(stbl_model *m);
 // Writes the state (flushing the draft windows first); returns its size, or -1 when cap is too small or on error.
 int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap);
@@ -69,6 +71,19 @@ int stbl_draft_lazy(const stbl_model *m);
 // the rule; with STBL_CONF_DYN_VER the engine measures the draft's cost itself and draft_s is unused.
 // STBL_DRAFT_EXT=1 (model.cu): up to the drafter's long block (DSpark: 7), so ids / conf need room for 8.
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s);
+// The draft head's runner-up as a leaf (core/leaf.h; a recipe's switch, e.g. STBL_QW_LEAF): 1 when the last stbl_draft_auto hung one
+// for the forward at the current position, with its depth (1: the runner-up of the first draft) and token, and the caller verifies
+// [token, drafts, leaf]; 0: none. Then stbl_rollback_path in place of stbl_rollback: leaf 1 when the leaf is kept (the drafts before
+// it right, draft depth - 1 wrong and the main model's token there the leaf; keep = depth + 1, the leaf's own greedy token the next
+// one); k the first rejected draft (the drafts verified: none) and miss the main model's token there. stbl_rollback_path without a
+// leaf state is stbl_rollback.
+int stbl_draft_leaf(const stbl_model *m, int *depth, int *token);
+int stbl_rollback_path(stbl_model *m, int keep, int leaf, int k, int miss);
+// A test's leaf: the next forward verifies nv drafts and this leaf at depth (1 hung, 0 refused, -1 no leaf state).
+int stbl_leaf_test(stbl_model *m, int nv, int depth, int token);
+// The leaf's counts: rounds, leaves hung (the rule's, a test's), kept, not hung by the group rule, by the width, runner-up not found,
+// labels, labels right, the temperature, its prior (11 values; 0 without a leaf state).
+int stbl_leaf_stats(const stbl_model *m, double *out, int n);
 // STBL_DRAFT_ALT=1: the runner-up token of each of the last draft's block positions (as many as stbl_draft returned).
 void stbl_draft_alt(const stbl_model *m, int *alt);
 // The draft head's expert cache lookups (0 with STBL_DRAFT_RESIDENT=1); not in stbl_stats.
