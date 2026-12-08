@@ -4,17 +4,35 @@ usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--
                 [--session-budget-gib 2] [--state-dir DIR] [--no-warm] [--lib SO] [--model DIR]
                 [--host 127.0.0.1] [--served-model-name NAME] [--api-key KEY]
 
-OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens), greedy only, one request at a
-time (the others wait). Prompts use the model's chat format (model_registry.py, by config.json's model_type; DeepSeek-V4.1: the
-checkpoint's own encoding/encode_messages, chat mode; "thinking_mode": "thinking" in the body for thinking mode) and tool
+OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens, temperature / top_k / top_p / seed),
+one request at a time (the others wait). Without max_tokens a completion may take what the context leaves (/v1/models
+max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This model's maximum context length is ...");
+--repetition-stop ends a generation that keeps repeating itself. --context-shift (off by default; a request's "context_shift"
+too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from
+the system prefix; its output then answers the shorter conversation. stop (strings, also across tokens) and stop_token_ids end it
+with the token that completes one: the text ends before the string (a stream never shows it), finish_reason "stop",
+stop_reason the string or the id. n choices run one after the other; logprobs / top_logprobs (<= 20) give the model's own
+log probabilities (before temperature); a "model" that is not one of --served-model-name's is a 404; images are a 400.
+response_format json_schema / json_object: the content is kept in the JSON the schema allows (json_constraint.py, which lists
+the keywords taken; others are a 400), token by token from the full logits, drafts verified as usual; in thinking mode from the
+end of the reasoning on. Prompts use the model's chat format (model_registry.py, by config.json's model_type; DeepSeek-V4.1: the
+checkpoint's own encoding/encode_messages, chat mode; thinking: "thinking_mode" in the body, else chat_template_kwargs
+{"enable_thinking", "reasoning_effort"} and reasoning_effort as vLLM takes them, else --default-chat-template-kwargs, else
+none; the reasoning comes back as reasoning_content and as reasoning) and tool
 calls are parsed from its completions (DeepSeek-V4.1: the DSML format); a top-level `tools` list goes on
 the system message (an empty one is added when there is none), as bench_suite.py builds its tool prompts.
 
 Sessions: a request's "conversation_id" (or the X-Conversation-Id header; the response carries the id it used) keeps that
 conversation's engine state. When the next request repeats the previous request's messages, then one assistant message,
 then new messages, only the new part is fed: the text that the encoding puts after that assistant message, with the model's
-own last tokens in the context (as bench_suite.py's multi-turn replay; the assistant text sent back is not re-read). Any other
-request starts over. Idle sessions are saved to host memory (stbl_state_save) and the least recently used are dropped past
+own last tokens in the context (as bench_suite.py's multi-turn replay; the assistant text sent back is not re-read). A request
+without a conversation id (a client that resends the whole history) goes on with the kept session whose tokens (its prompts
+and answers so far, the end token after a cut answer) its prompt's tokens start with, the longest one: only the rest is fed, so
+the output is the one of prefilling the whole prompt (the response carries that session's id). Each turn also saves a checkpoint,
+the state where its prompt's history ends (before the generation prompt), so a resent history whose last answer comes back
+other than the model's tokens (without its reasoning, tool calls written anew, a cut answer stripped) goes on from there:
+only that answer as the template renders it and the new messages are fed. Any other request starts over. Idle sessions are
+saved to host memory (stbl_state_save) and the least recently used are dropped when their states and checkpoints pass
 --session-budget-gib. Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
 saved state of exactly that prefix (made the first time it is seen, kept across restarts in --state-dir), so only the rest is
 prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output.
@@ -27,9 +45,20 @@ on start it reads them back into free cache slots between requests.
 
 POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each request, stream or not.
 POST /v1/messages (Anthropic Messages API: system, messages with text / tool_use / tool_result blocks, tools, thinking,
-stream) and /v1/messages/count_tokens go through the same chat path. Decoding is always greedy: temperature / top_p are
-accepted and not used; n must be 1. Streams carry usage only with "stream_options": {"include_usage": true}, in a last
-chunk with no choices (OpenAI's rule).
+stream) and /v1/messages/count_tokens go through the same chat path. Decoding is greedy unless the request has a temperature
+(>= 1e-5): then it samples (Sampler; top_k, top_p, seed; the response's "stbl" gives the seed used), verifying the same drafts,
+and its output for a seed does not depend on them (with a library that has stbl_sample_gpu, each verified position's few
+candidate tokens come from the GPU and the host picks among them by the same arithmetic: the same tokens, no full logits). "draft_accept_ratio" R (default --draft-accept-ratio, 1) below 1 also
+accepts a draft whose probability is at least R times the top token's (Choice), from the full logits: faster, but the output
+may then differ from the model's own (usage.lenient_tokens counts those tokens); at 1 nothing changes. Streams carry
+usage only with "stream_options": {"include_usage": true}, in a last
+chunk with no choices (OpenAI's rule). A stream starts with its first chunk (an error before then is an HTTP error); while it
+waits for the engine or its prompt is prefilled it gets a comment line (": keep-alive") every --heartbeat-s without bytes. A
+client that closes its connection ends its generation at the next verify forward (stream or not).
+Logit processors, each only when its key is given (gen_opts.py): logit_bias, min_tokens, bad_words, repetition_penalty,
+frequency_penalty, presence_penalty, and min_p with sampling; they take the full-logit path, each verified position processed
+with the output up to it. tool_choice "required" / a named function: the reply is JSON held to the tools' schemas, returned
+as tool_calls (gen_opts.forced_tools).
 
 Also: GET /health, GET /v1/models, GET /metrics (Prometheus text), POST /tokenize and /detokenize (llama.cpp's "content"
 or vLLM's "prompt" / "messages"), GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
@@ -45,29 +74,464 @@ import errno
 import hashlib
 import json
 import os
+import select
 import signal
+import socket
 import sys
 import threading
 import time
 import uuid
+from array import array
 from collections import OrderedDict
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import gen_opts  # noqa: E402
+import json_constraint  # noqa: E402
 import model_registry  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
 MODEL = os.path.basename(CKPT.rstrip("/"))
+NAMES = None  # --served-model-name's names (a request may give any as "model"; /v1/models lists each); None: MODEL alone
+
+
+def names():
+    return NAMES or [MODEL]
+
+
+def served_name(req):
+    """The model name a response carries: the request's when it is one of the served names, else the first."""
+    return req.get("model") if req.get("model") in names() else names()[0]
 
 
 class Session:
+    """A conversation's sequence: hist, every token it holds (those in the engine, then `pending`, the tokens fed with the next
+    turn: the last generated one, and the end token after a cut turn); state, its saved engine state while another session has
+    the engine (None while it has it, or before it starts); msgs / tools / think: the request it last answered; ckpt: the saved
+    state at the end of its last prompt's history (before the generation prompt), of the tokens ckpt_ids (None: none)."""
+
     def __init__(self, sid):
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
-        self.pending, self.state, self.turns = [], None, 0
+        self.pending, self.state, self.turns, self.hist = [], None, 0, array("i")
+        self.ckpt, self.ckpt_ids = None, array("i")
+
+
+class Sessions:
+    """The conversations and the prefix snapshots kept in host memory between requests, least recently used first, within
+    `budget` bytes of saved states (and at most max_prefixes snapshots). Plain data: it does no locking and calls no engine
+    function; the Engine uses it inside Engine.exclusive()."""
+
+    def __init__(self, budget, max_prefixes):
+        self.items = OrderedDict()     # id -> Session
+        self.prefixes = OrderedDict()  # key -> saved state of a system prompt prefix
+        self.budget, self.max_prefixes = budget, max_prefixes
+
+    def get(self, sid):
+        return self.items.get(sid)
+
+    def put(self, sess):
+        self.items[sess.sid] = sess
+        self.items.move_to_end(sess.sid)
+        return sess
+
+    def pop(self, sid):
+        return self.items.pop(sid, None)
+
+    def by_tokens(self, ids):
+        """(session, at_checkpoint) for the longest prefix of ids (a prompt that repeats a conversation so far, as clients
+        that resend the whole history send it) among the sessions' tokens (at_checkpoint False) and their checkpoints' (True);
+        (None, False) for none."""
+        ids, best, n_best, at = array("i", ids), None, -1, False
+        for s in self.items.values():
+            n = len(s.hist)
+            if s.pending and n_best < n <= len(ids) and ids[:n] == s.hist:
+                best, n_best, at = s, n, False
+            n = len(s.ckpt_ids)
+            if s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids:
+                best, n_best, at = s, n, True
+        return best, at
+
+    def stored_bytes(self):
+        return (sum(s.state.nbytes for s in self.items.values() if s.state is not None)
+                + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values()))
+
+    def trim(self, keep):
+        """Drops the least recently used snapshots past max_prefixes, then sessions (never `keep`) and snapshots past the budget;
+        returns how many sessions it dropped."""
+        dropped = 0
+        while len(self.prefixes) > self.max_prefixes:
+            self.prefixes.popitem(last=False)
+        while self.stored_bytes() > self.budget:
+            old = next((s for s in self.items.values() if s is not keep), None)
+            if old is not None:
+                del self.items[old.sid]
+                dropped += 1
+            elif self.prefixes:
+                self.prefixes.popitem(last=False)
+            else:
+                break
+        return dropped
+
+
+class Sampler:
+    """Sampling at temperature T (then top_k, then top_p, in vLLM's order) by the Gumbel-max trick: the token at position t is
+    argmax_v (logits_v / T + g_v) over the kept tokens, g_v = -ln(-ln u_v) with u drawn by Philox from (seed, choice) at counter
+    t. g depends on the position alone, not on how many positions the verify forward had, so a draft is accepted exactly when
+    it is the token sampling one position at a time would give: the output is a sample of the model's distribution, the same
+    for one seed whatever the drafts were."""
+    EPS = 1e-5  # below it, greedy (vLLM's _SAMPLING_EPS)
+
+    def __init__(self, temperature, top_k=None, top_p=None, seed=None, choice=0, min_p=0.0):
+        self.T, self.k, self.p = float(temperature), int(top_k or 0), float(1.0 if top_p is None else top_p)
+        self.seed = int.from_bytes(os.urandom(8), "little") if seed is None else int(seed) % 2**64
+        self.choice, self.min_p = choice, float(min_p or 0.0)  # min_p: kept() drops tokens below min_p times the top probability
+
+    @staticmethod
+    def of(req, choice=0):
+        """The request's sampler, or None for greedy (no temperature, or one below EPS). ValueError on a bad value."""
+        T, k, p, seed = req.get("temperature"), req.get("top_k"), req.get("top_p"), req.get("seed")
+        for name, v in (("temperature", T), ("top_p", p)):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v)):
+                raise ValueError(f"{name} must be a number, got {v!r}")
+        if T is not None and T < 0:
+            raise ValueError(f"temperature must be non-negative, got {T}.")
+        if p is not None and not 0 < p <= 1:
+            raise ValueError(f"top_p must be in (0, 1], got {p}.")
+        if k is not None and (isinstance(k, bool) or not isinstance(k, int) or k < -1):
+            raise ValueError(f"top_k must be -1 (disable), or at least 1, got {k}.")
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise ValueError(f"seed must be an integer, got {seed!r}")
+        mp = req.get("min_p")
+        if mp is not None and (isinstance(mp, bool) or not isinstance(mp, (int, float)) or not 0 <= mp <= 1):
+            raise ValueError(f"min_p must be in [0, 1], got {mp!r}")
+        if T is None or T < Sampler.EPS:
+            return None
+        return Sampler(T, None if k in (None, -1, 0) else k, p, seed, choice, mp)
+
+    def noise(self, t, n):
+        bg = np.random.Philox(key=np.array([self.seed, self.choice], np.uint64), counter=np.array([0, t, 0, 0], np.uint64))
+        with np.errstate(divide="ignore"):
+            return -np.log(-np.log(np.random.Generator(bg).random(n)))
+
+    def kept(self, x):
+        """The indices of x (logits / T) that top_k and top_p keep, or None for all."""
+        idx = None
+        if self.k and self.k < len(x):
+            idx = np.nonzero(x >= np.partition(x, len(x) - self.k)[len(x) - self.k])[0]
+        if self.p < 1:
+            cand = np.arange(len(x)) if idx is None else idx
+            order = cand[np.argsort(x[cand], kind="stable")]  # ascending, as vLLM's apply_top_k_top_p
+            pr = np.exp(x[order] - x[order[-1]])
+            cum = np.cumsum(pr / pr.sum())
+            drop = cum <= 1 - self.p
+            drop[-1] = False
+            idx = order[~drop]
+        if self.min_p > 0:  # min_p (after temperature, top_k, top_p): at least min_p times the top probability
+            keep = x >= x.max() + np.log(self.min_p)
+            idx = np.nonzero(keep)[0] if idx is None else idx[keep[idx]]
+        return idx
+
+    def pick(self, logits, t):
+        """The token at position t from the logits that chose it (pick_all's token, computed on the tokens that can win)."""
+        if (self.p < 1 and not self.k) or self.min_p > 0:
+            return self.pick_all(logits, t)  # top_p over the whole vocabulary (its sort needs every token), min_p: every token
+        u = self.uniforms(t, len(logits))
+        if self.k:  # the top_k set (then top_p inside it), as kept() makes it: its scores only
+            idx = self.kept_k(logits)
+            x = logits[idx].astype(np.float64) / self.T
+            return int(idx[np.argmax(x + self.gumbel(u[idx]))])
+        # temperature alone: a token v beats the best one's score B only if x_v + g_v >= B. Near ones (x_v >= B - D) are scored;
+        # a far one would need g_v > D, i.e. u_v > exp(-exp(-D)): those few are scored too, the rest cannot win.
+        j = int(np.argmax(logits))
+        B = float(np.float64(logits[j]) / self.T + self.gumbel(u[j:j + 1])[0])
+        thr = np.float32((B - self.D) * self.T)
+        thr = np.nextafter(thr - abs(thr) * np.float32(1e-6), np.float32(-np.inf))  # a float32 bound below, never above
+        mask = (logits >= thr) | (u > self.U_FAR)
+        mask[j] = True  # the best one itself (out of the window when its own noise is above D)
+        cand = np.flatnonzero(mask)
+        x = logits[cand].astype(np.float64) / self.T
+        return int(cand[np.argmax(x + self.gumbel(u[cand]))])
+
+    D = 12.0  # far: more than D below the best score (a far token wins only with noise above D: u above U_FAR)
+    U_FAR = float(np.exp(-np.exp(-(D - 1e-6))))  # a little below exp(-exp(-D)): compared as computed, it never misses one
+
+    def uniforms(self, t, n):
+        bg = np.random.Philox(key=np.array([self.seed, self.choice], np.uint64), counter=np.array([0, t, 0, 0], np.uint64))
+        return np.random.Generator(bg).random(n)
+
+    @staticmethod
+    def gumbel(u):
+        with np.errstate(divide="ignore"):
+            return -np.log(-np.log(u))
+
+    def kept_k(self, logits):
+        """kept(logits / T) for top_k (and top_p inside it), found among the top logits first (division by T keeps the order and
+        the ties, so the k-th largest is the same token set)."""
+        n, k = len(logits), self.k
+        if k >= n:
+            return self.kept(logits.astype(np.float64) / self.T)
+        top = np.partition(logits, n - k)[n - k] if n <= 4 * k else None
+        if top is None:
+            m, d = logits.max(), np.float32(1.0)
+            while True:  # a window under the max holding at least k tokens, then the k-th largest within it
+                w = logits[logits >= m - d]
+                if len(w) >= k or not np.isfinite(m - d):
+                    break
+                d *= 4
+            top = np.partition(w, len(w) - k)[len(w) - k] if len(w) >= k else np.partition(logits, n - k)[n - k]
+        idx = np.nonzero(logits >= top)[0]
+        if self.p < 1:  # top_p inside the top_k set: kept()'s own arithmetic on the same set, in the same order
+            order = idx[np.argsort(logits[idx].astype(np.float64) / self.T, kind="stable")]
+            xo = logits[order].astype(np.float64) / self.T
+            pr = np.exp(xo - xo[-1])
+            cum = np.cumsum(pr / pr.sum())
+            drop = cum <= 1 - self.p
+            drop[-1] = False
+            idx = order[~drop]
+        return idx
+
+    def pick_from(self, tok, y, u):
+        """pick's token from a set of tokens that holds every token it can give (stbl_sample_gpu): tok (any order), their logits y
+        (float32) and their uniforms u; the same arithmetic on the set in ascending token order as pick / kept_k on the full
+        logits."""
+        o = np.argsort(tok, kind="stable")
+        tok, y, u = tok[o], y[o], u[o]
+        if not self.k:
+            return int(tok[np.argmax(y.astype(np.float64) / self.T + self.gumbel(u))])
+        top = np.partition(y, len(y) - self.k)[len(y) - self.k]
+        idx = np.nonzero(y >= top)[0]
+        if self.p < 1:  # kept_k's top_p, on the same values in the same order
+            order = idx[np.argsort(y[idx].astype(np.float64) / self.T, kind="stable")]
+            xo = y[order].astype(np.float64) / self.T
+            pr = np.exp(xo - xo[-1])
+            cum = np.cumsum(pr / pr.sum())
+            drop = cum <= 1 - self.p
+            drop[-1] = False
+            idx = order[~drop]
+        x = y[idx].astype(np.float64) / self.T
+        return int(tok[idx][np.argmax(x + self.gumbel(u[idx]))])
+
+    def pick_all(self, logits, t):
+        """Every token scored: argmax over the kept tokens of logits / T + noise (the definition)."""
+        x = logits.astype(np.float64) / self.T
+        g = self.noise(t, len(x))
+        idx = self.kept(x)
+        if idx is None:
+            return int(np.argmax(x + g))
+        return int(idx[np.argmax(x[idx] + g[idx])])
+
+
+class TopRow:
+    """A verify row as the lenient rule reads it (Choice.loose): its top logit (max()) and the logits of a few tokens."""
+
+    def __init__(self, top):
+        self.top, self.v = np.float32(top), {}
+
+    def max(self):
+        return self.top
+
+    def __getitem__(self, t):
+        return self.v[t]
+
+
+class Constraint:
+    """A response_format's Grammar (json_constraint.py) over tokens: allowed(state, t), next(state, t). The state is None
+    while the model reasons (thinking mode: the grammar starts after the end-of-thinking token, as vLLM's reasoning parser
+    has it); `state` is the one after the tokens kept so far."""
+
+    def __init__(self, grammar, tok, eos_ids, think_end=None):
+        self.g, self.tok, self.eos, self.think_end = grammar, tok, eos_ids, think_end
+        self.state = None if think_end is not None else grammar.start
+        self.bytes = {}
+
+    def tb(self, t):
+        if t not in self.bytes:
+            self.bytes[t] = json_constraint.token_bytes(self.tok, t)
+        return self.bytes[t]
+
+    def allowed(self, state, t):
+        if state is None:
+            return True
+        if t in self.eos:
+            return self.g.done(state)
+        b = self.tb(t)
+        return bool(b) and bool(self.g.advance(state, b))
+
+    def next(self, state, t):
+        if state is None:
+            return self.g.start if t == self.think_end else None
+        return state if t in self.eos else self.g.advance(state, self.tb(t))
+
+
+class Choice:
+    """How a request that is not plain greedy picks its tokens, from the full logits of each position: by its sampler (None:
+    the engine's greedy token), among what its Constraint allows (cons; None: anything). round() picks the tokens of one
+    verify forward: the chain [token, drafts] at positions p + 1 ..., the leaf's column at the position of its depth (with a
+    constraint, each row from the grammar state after the drafts before it, as far as they are accepted). logprobs (k, or None
+    for none): took() records, for each token kept, its log probability under the model's own distribution (the logits
+    before temperature, truncation and the constraint, as vLLM's default) and the k most likely.
+    ratio (draft_accept_ratio below 1; None: off): where a round would reject (the token picked is neither the draft nor the
+    leaf there), the draft, else the leaf, is taken instead when its logit is at least the row's top logit + ln(ratio) (its
+    probability at least ratio times the top token's, under the model's own distribution), it is not an end token (eos), and
+    top_k / top_p keep it and the constraint allows it; `lenient` counts the tokens kept that way. The rows after it were
+    computed with it in their context, so the chain goes on. The output is then no longer the model's own."""
+
+    def __init__(self, sampler=None, logprobs=None, cons=None, ratio=None, eos=(), proc=None):
+        self.s, self.k, self.cons, self.lp, self.buf, self.g = sampler, logprobs, cons, [], None, None
+        self.r, self.eos, self.loose_rows, self.lenient = ratio, frozenset(eos), set(), 0
+        self.ln_r = float(np.log(ratio)) if ratio else 0.0
+        self.gpu = [0, 0, 0, 0]  # Engine.step_gpu: rounds, rounds that took the full head, rows valued exactly, candidates
+        # proc (gen_opts.LogitProc): each row's logits processed with the output up to it (out: the turn's tokens so far, set by
+        # the turn) before anything else reads them; raw: the rows as the model gave them (logprobs report those)
+        self.proc, self.out, self.raw = proc, [], None
+
+    def processed(self, buf, prefixes, nx):
+        """(rows, greedy tokens) after proc: buf's rows as they are without one."""
+        if self.proc is None:
+            return buf, nx
+        rows = np.stack([self.proc.apply(buf[q], pre) for q, pre in enumerate(prefixes)])
+        return rows, [int(np.argmax(r)) for r in rows]
+
+    def pick(self, logits, t, greedy, state=None):
+        if self.cons is None or state is None:
+            return self.s.pick(logits, t) if self.s else greedy
+        ok = lambda x: self.cons.allowed(state, x)  # noqa: E731
+        if self.s is None:  # greedy among the allowed: the engine's token when allowed, else the next best allowed
+            if ok(greedy):
+                return greedy
+            score, first = logits.astype(np.float64), None
+        else:  # Gumbel-max among the allowed (exact for temperature alone); top_k / top_p kept set first
+            x = logits.astype(np.float64) / self.s.T
+            score, first = x + self.s.noise(t, len(x)), self.s.kept(x)
+        if first is not None:
+            for c in first[np.argsort(-score[first], kind="stable")]:
+                if ok(int(c)):
+                    return int(c)
+        top = np.argpartition(-score, 64)[:64]
+        for order in (top[np.argsort(-score[top], kind="stable")], np.argsort(-score, kind="stable")):
+            for c in order:
+                if ok(int(c)):
+                    return int(c)
+        return min(self.cons.eos)  # nothing allowed: end
+
+    def first(self, logits, t, greedy):
+        self.raw = logits[None, :]
+        rows, gr = self.processed(self.raw, [[]], [greedy])
+        tok = self.pick(rows[0], t, gr[0], self.cons.state if self.cons else None)
+        self.buf, self.g, self.loose_rows = rows, [tok], set()
+        self.took([0])
+        return tok
+
+    def loose(self, row, t, state):
+        """Whether token t may be taken leniently at this row (ratio's rule)."""
+        if t in self.eos or float(row[t]) < float(row.max()) + self.ln_r:
+            return False
+        if self.s is not None:
+            idx = self.s.kept(row.astype(np.float64) / self.s.T)
+            if idx is not None and t not in idx:
+                return False
+        return self.cons is None or self.cons.allowed(state, t)
+
+    def loosen(self, buf, g, toks, q, n_d, leaf, depth, state=None):
+        """With ratio: row q's draft (else the leaf at its depth) in place of a rejection; True when one is taken."""
+        lt = toks[n_d + 1] if leaf and q == depth - 1 else None
+        if g[q] in (toks[q + 1], lt):
+            return False
+        for c in (toks[q + 1], lt):
+            if c is not None and self.loose(buf[q], c, state):
+                g[q] = c
+                self.loose_rows.add(q)
+                return True
+        return False
+
+    def round(self, buf, toks, n_d, leaf, depth, p, nx):
+        self.loose_rows, self.raw = set(), buf
+        if self.proc is not None:  # row q follows the output and the drafts before it; the leaf's row its depth's drafts and the leaf
+            pre = [self.out + list(toks[1:q + 1]) for q in range(n_d + 1)]
+            buf, nx = self.processed(buf, pre + ([self.out + list(toks[1:depth]) + [toks[n_d + 1]]] if leaf else []), nx)
+        if self.cons is None:
+            g = [self.pick(buf[q], p + q + 1, nx[q]) for q in range(n_d + 1)]
+            g += [self.pick(buf[n_d + 1], p + depth + 1, nx[n_d + 1])] if leaf else []
+            if self.r:
+                for q in range(n_d):
+                    if g[q] != toks[q + 1] and not self.loosen(buf, g, toks, q, n_d, leaf, depth):
+                        break
+        else:
+            st, states, g = self.cons.state, [], []
+            for q in range(n_d + 1):
+                states.append(st)
+                g.append(self.pick(buf[q], p + q + 1, nx[q], st))
+                if self.r and q < n_d:
+                    self.loosen(buf, g, toks, q, n_d, leaf, depth, st)
+                if q == n_d or toks[q + 1] != g[q]:
+                    break
+                st = self.cons.next(st, g[q])
+            k = len(g) - 1
+            g += [-1] * (n_d + 1 - len(g))  # rows past the first rejected draft: not used
+            if leaf:
+                lt = toks[n_d + 1]
+                g.append(self.pick(buf[n_d + 1], p + depth + 1, nx[n_d + 1], self.cons.next(states[k], lt))
+                         if k == depth - 1 and g[k] == lt else -1)
+        self.buf, self.g = buf, g
+        return g
+
+    def took(self, rows):
+        """The rows of the last round whose tokens were kept, in order."""
+        for r in rows:
+            self.lenient += r in self.loose_rows
+            if self.k is not None:
+                self.record((self.raw if self.raw is not None else self.buf)[r], self.g[r])
+            if self.cons is not None:
+                self.cons.state = self.cons.next(self.cons.state, self.g[r])
+
+    def record(self, logits, tok):
+        x = logits.astype(np.float64)
+        m = x.max()
+        lse = m + np.log(np.exp(x - m).sum())
+        top = np.argpartition(-x, self.k)[:self.k] if 0 < self.k < len(x) else np.arange(len(x)) if self.k else []
+        top = sorted(top, key=lambda i: -x[i])
+        self.lp.append((tok, float(x[tok] - lse), [(int(i), float(x[i] - lse)) for i in top]))
+
+
+class Stopper:
+    """A request's stop strings and stop_token_ids. cut() tells how many of a round's tokens to keep: through the token that
+    completes a stop string (also one that began in earlier tokens) or that is a stop id; `hit` is what stopped it."""
+
+    def __init__(self, tok, strings, ids):
+        self.tok, self.strings, self.ids, self.hit = tok, strings, frozenset(ids), None
+        self.window = max(map(len, strings), default=0) + 8  # tokens of the output before the round decoded with it
+
+    @staticmethod
+    def of(req, tok):
+        s, ids = req.get("stop"), req.get("stop_token_ids") or []
+        strings = [s] if isinstance(s, str) else s if isinstance(s, list) else [] if s is None else None
+        if strings is None or not all(isinstance(x, str) for x in strings):
+            raise ValueError("stop must be a string or a list of strings")
+        if not isinstance(ids, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in ids):
+            raise ValueError("stop_token_ids must be a list of integers")
+        strings = [x for x in strings if x]
+        return Stopper(tok, strings, ids) if strings or ids else None
+
+    def cut(self, out, new):
+        tail = out[-self.window:] if self.strings else []
+        prev = self.tok.decode(tail) if self.strings else ""
+        for q, t in enumerate(new):
+            if t in self.ids:
+                self.hit = t
+                return q + 1
+            if self.strings:
+                text = self.tok.decode(tail + new[:q + 1])
+                for s in self.strings:
+                    if s in text[max(0, len(prev) - len(s) + 1):]:  # it ends in this token
+                        self.hit = s
+                        return q + 1
+                prev = text
+        return None
 
 
 class Engine:
@@ -87,11 +551,35 @@ class Engine:
                "stbl_state_save": ([V, V, ctypes.c_size_t], ctypes.c_int64), "stbl_state_load": ([V, V, ctypes.c_size_t], I),
                "stbl_pos": ([V], I), "stbl_cache_keys": ([V, V, I], I), "stbl_cache_warm": ([V, V, I], I),
                "stbl_cache_free_slots": ([V], I), "stbl_draft_leaf": ([V, P(I), P(I)], I), "stbl_rollback_path": ([V, I, I, I, I], I)}
+        if not hasattr(lib, "stbl_draft_leaf"):  # a library without the leaf (core/leaf.h): no leaf hung, a round kept by its count
+            sig = {k: v for k, v in sig.items() if k not in ("stbl_draft_leaf", "stbl_rollback_path")}
+            lib.stbl_draft_leaf = lambda m, ld, lt: 0
+            lib.stbl_rollback_path = lambda m, keep, leaf, k, miss: lib.stbl_rollback(m, keep)
         for name, (args, res) in sig.items():
             f = getattr(lib, name)
             f.argtypes, f.restype = args, res
+        try:  # a library from before stbl_logit_at / stbl_top1 has none: the lenient knob then takes the full logits
+            self.logit_at, self.top1 = lib.stbl_logit_at, lib.stbl_top1
+            self.logit_at.argtypes, self.logit_at.restype = [V, I, V, V, V], I
+            self.top1.argtypes, self.top1.restype = [V, V], I
+        except AttributeError:
+            self.logit_at = self.top1 = None
+        try:  # a library from before stbl_sample_gpu: sampling picks from the full logits on the host
+            self.sgpu = lib.stbl_sample_gpu
+            self.sgpu.argtypes, self.sgpu.restype = [V, I, V, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_double, I, V, V, V, V, V], I
+        except AttributeError:
+            self.sgpu = None
         self.ctx, self.state_dir = a.ctx, a.state_dir
         self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
+        self.store = Sessions(self.budget, a.max_prefixes)
+        self.prompt_ckpt = not getattr(a, "no_prompt_checkpoint", False)
+        self.default_kwargs = getattr(a, "default_chat_template_kwargs", None) or {}  # thinking when the request does not say
+        self.default_gen = getattr(a, "override_generation_config", None) or {}      # sampling when the request does not say
+        self.repeat = getattr(a, "repetition_stop", (64, 1024))                      # (period, span) or None: looping()
+        self.shift_on = getattr(a, "context_shift", False)                           # shift_turns() when a prompt does not fit
+        self.think_budget = getattr(a, "thinking_budget", None)                      # close_thinking() when the request does not say
+        self.shift_ratio = getattr(a, "context_shift_ratio", 0.25)
+        self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
         t0 = time.time()
@@ -102,12 +590,21 @@ class Engine:
         self.vocab = lib.stbl_vocab(self.m)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
+        self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
+        if self.sg_cap > 0:  # stbl_sample_gpu's buffers: [8][cap] tokens, logits, uniforms
+            self.sg_buf = (np.empty(8, np.int32), np.empty(8 * self.sg_cap, np.int32), np.empty(8 * self.sg_cap, np.float32),
+                           np.empty(8 * self.sg_cap, np.float64), np.empty(4, np.int32))
+        else:
+            self.sgpu = None
+        # One sequence at a time: the engine holds one session's sequence (cur), with this logits buffer; exclusive() is the
+        # one place that serializes the requests (and the cache warm-up) on it.
         self.logits = np.empty(self.vocab, np.float32)
         self.cur = None                 # the Session whose sequence is in the engine
-        self.sessions = OrderedDict()   # id -> Session, least recently used first
-        self.prefixes = OrderedDict()   # key -> saved state of a system prompt prefix
+        self.sessions, self.prefixes = self.store.items, self.store.prefixes
         self.lock = threading.Lock()
-        self.waiting = 0                # requests waiting for the lock (the cache warm-up yields to them)
+        self.waiting = 0                # requests waiting for the engine (the cache warm-up yields to them)
+        self.last_sid = None            # the session the current request uses (dropped when the request fails)
+        self.last_choice = None         # the current request's Choice (its logprobs, read while streaming)
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
                          "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0,
                          "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
@@ -149,36 +646,111 @@ class Engine:
         self.check(self.lib.stbl_step_n(self.m, arr, len(toks), None if buf is None else buf.ctypes.data, nx))
         return list(nx)
 
+    # the same with the full logits, the tokens picked by a Choice (not greedy)
+    def prefill_pick(self, ids, ch):
+        arr = (ctypes.c_int * len(ids))(*ids)
+        greedy = self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data))
+        return ch.first(self.logits, self.pos(), greedy)
+
+    def step_pick(self, toks, ch, n_d, leaf, depth):
+        p, arr, nx = self.pos(), (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
+        buf = np.empty((len(toks), self.vocab), np.float32)
+        self.check(self.lib.stbl_step_n(self.m, arr, len(toks), buf.ctypes.data, nx))
+        return ch.round(buf, toks, n_d, leaf, depth, p, list(nx))
+
+    def light(self, ch):
+        """Whether ch needs only each row's top logit and its draft's and leaf's (the lenient knob alone: no sampling,
+        logprobs or constraint), which a screened forward gives with stbl_top1 and stbl_logit_at: no full head."""
+        return (ch is not None and ch.r and ch.s is None and ch.k is None and ch.cons is None and ch.proc is None and self.screen
+                and self.logit_at is not None)
+
+    def step_light(self, toks, ch, n_d, leaf, depth):
+        """step_pick for a light Choice: the screened forward's greedy tokens, rows that hold only the top logit and the
+        logits of the draft at each row and of the leaf at its depth's row (each bit for bit the full head's)."""
+        p, g = self.pos(), self.step_n(toks)
+        top = (ctypes.c_float * len(toks))()
+        if self.top1(self.m, top) != len(toks):
+            raise RuntimeError("stbl: the verify forward was not screened")
+        pairs = [(q, toks[q + 1]) for q in range(n_d)] + ([(depth - 1, toks[n_d + 1])] if leaf else [])
+        rows = [TopRow(top[q]) for q in range(len(toks))]
+        if pairs:
+            r, t, v = (ctypes.c_int * len(pairs))(*[a for a, _ in pairs]), (ctypes.c_int * len(pairs))(*[b for _, b in pairs]), \
+                (ctypes.c_float * len(pairs))()
+            self.check(self.logit_at(self.m, len(pairs), r, t, v))
+            for i, (q, tok) in enumerate(pairs):
+                rows[q].v[tok] = v[i]
+        return ch.round(rows, toks, n_d, leaf, depth, p, g)
+
+    SG_TOPK = 128  # top_k above it: the host path (the GPU's bound of the k-th logit gets loose)
+
+    def on_gpu(self, ch):
+        """Whether ch's picks come from stbl_sample_gpu: sampling alone (no logprobs, constraint or lenient knob), with top_k up
+        to SG_TOPK or no top_p (top_p over the whole vocabulary needs every token), on a screened engine."""
+        s = ch.s if ch is not None else None
+        return (s is not None and ch.k is None and ch.cons is None and not ch.r and ch.proc is None and not s.min_p and self.screen
+                and self.sgpu is not None
+                and (0 < s.k <= self.SG_TOPK or (not s.k and s.p >= 1)))
+
+    def step_gpu(self, toks, ch, n_d, leaf, depth):
+        """step_pick for a Choice on_gpu: a screened forward, then each row's candidates from stbl_sample_gpu (the row's token takes
+        position p + q + 1, the leaf's p + depth + 1, as Choice.round) and Sampler.pick_from on them: the same tokens."""
+        p, s, n = self.pos(), ch.s, len(toks)
+        self.step_n(toks)
+        pos = np.array([p + q + 1 for q in range(n_d + 1)] + ([p + depth + 1] if leaf else []), np.int64)
+        cnt, tok, y, u, info = self.sg_buf
+        self.check(self.sgpu(self.m, n, pos.ctypes.data, s.seed, s.choice, s.T, s.k, cnt.ctypes.data, tok.ctypes.data,
+                             y.ctypes.data, u.ctypes.data, info.ctypes.data))
+        c = self.sg_cap
+        if min(cnt[:n]) < 1:
+            raise RuntimeError("stbl: stbl_sample_gpu gave a row no candidate")
+        g = [s.pick_from(tok[j * c:j * c + cnt[j]], y[j * c:j * c + cnt[j]], u[j * c:j * c + cnt[j]]) for j in range(n)]
+        ch.gpu[0] += 1
+        ch.gpu[1] += int(info[0] == 2)
+        ch.gpu[2] += int(info[2])
+        ch.gpu[3] += int(info[1])
+        ch.buf, ch.g, ch.loose_rows = None, g, set()
+        return g
+
     def misses(self):
         h, mi = ctypes.c_uint64(), ctypes.c_uint64()
         self.lib.stbl_stats(self.m, ctypes.byref(h), ctypes.byref(mi))
         return h.value, mi.value
 
+    @contextmanager
+    def exclusive(self, request=True):
+        """The engine for one request (request False: one step of the cache warm-up, which yields to waiting requests):
+        whoever holds it has the engine, cur, the logits buffer and the session store to itself; the rest wait here."""
+        self.waiting += request
+        with self.lock:
+            self.waiting -= request
+            yield
+
     # ---- sessions
     def stored_bytes(self):
-        return sum(s.state.nbytes for s in self.sessions.values() if s.state is not None) + sum(p.nbytes for p in self.prefixes.values())
+        return self.store.stored_bytes()
 
     def trim(self):
-        while len(self.prefixes) > self.max_prefixes:
-            self.prefixes.popitem(last=False)
-        while self.stored_bytes() > self.budget:
-            old = next((s for s in self.sessions.values() if s is not self.cur), None)
-            if old is not None:
-                del self.sessions[old.sid]
-                self.counters["dropped"] += 1
-            elif self.prefixes:
-                self.prefixes.popitem(last=False)
-            else:
-                break
+        self.counters["dropped"] += self.store.trim(self.cur)
 
-    def switch_to(self, sess):
-        """Makes sess's sequence the engine's (saving the current one first); a session without saved state starts empty."""
-        if self.cur is sess:
+    def drop(self, sid):
+        """Forgets session sid (its state too); True when there was one."""
+        s = self.store.pop(sid)
+        if s is not None and s is self.cur:
+            self.cur = None
+        return s is not None
+
+    def switch_to(self, sess, at_checkpoint=False):
+        """Makes sess's sequence the engine's (saving the current one first); a session without saved state starts empty.
+        at_checkpoint: sess goes back to its checkpoint (its tokens after it and its saved state are dropped)."""
+        if self.cur is sess and not at_checkpoint:
             return
-        if self.cur is not None and self.sessions.get(self.cur.sid) is self.cur:
+        if self.cur is not None and self.cur is not sess and self.sessions.get(self.cur.sid) is self.cur:
             self.cur.state = self.save_state()
         self.cur = None
-        if sess.state is not None:
+        if at_checkpoint:
+            self.load_state(sess.ckpt)
+            sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []
+        elif sess.state is not None:
             self.load_state(sess.state)
             sess.state = None
         else:
@@ -188,13 +760,12 @@ class Engine:
 
     def session(self, sid, fresh):
         """The session to use for sid (a new one with fresh), most recently used."""
-        if fresh or sid not in self.sessions:
-            old = self.sessions.pop(sid, None)
-            if old is self.cur:
+        old = self.store.get(sid)
+        if fresh or old is None:
+            if old is self.cur and old is not None:
                 self.cur = None
-            self.sessions[sid] = Session(sid)
-        self.sessions.move_to_end(sid)
-        return self.sessions[sid]
+            return self.store.put(Session(sid))
+        return self.store.put(old)
 
     def start(self, sess, ids, prefix):
         """sess (new) becomes the engine's, at a saved prefix state when ids start with the prefix; returns the ids to feed."""
@@ -202,6 +773,7 @@ class Engine:
         if not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
             return ids, None
         key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()).hexdigest()[:32]
+        sess.hist = array("i", prefix)
         if key in self.prefixes:
             self.prefixes.move_to_end(key)
             try:
@@ -218,21 +790,60 @@ class Engine:
         self.trim()
         return ids[len(prefix):], "new"
 
+    def resume_feed(self, sess, ids):
+        """The ids a prompt adds to sess's tokens (which it starts with)."""
+        return ids[len(sess.hist):]
+
+    @staticmethod
+    def ckpt_at(n_history, pos0):
+        """How many of the tokens fed (from position pos0) come before the checkpoint at the end of the history's n_history."""
+        return n_history - pos0
+
     # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
-    def turn(self, sess, ids, cap, emit=None):
+    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None):
+        """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused.
+        ckpt_at (0 < ckpt_at < the tokens fed): the first ckpt_at tokens fed are prefilled, the state saved as sess's checkpoint,
+        then the rest (the same sequence: the engine's prefill is bit for bit the same split or not).
+        ch: a Choice picks each token from the full logits (sampling); None: greedy, the engine's own tokens.
+        alive: called before each verify forward; False (the client left) ends the turn there, as a cut turn.
+        stopper: a Stopper; the turn ends with the token that completes a stop string or is a stop id (the engine keeps
+        nothing past it)."""
         feed = sess.pending + ids
-        if self.pos() + len(feed) + cap + 8 > self.ctx:
-            raise ValueError(f"context full: {self.pos()} + {len(feed)} + {cap} > ctx {self.ctx}")
+        light = self.light(ch)
+        step_ch = self.step_light if light else self.step_gpu if self.on_gpu(ch) else self.step_pick
+        prefill = self.prefill if ch is None or light else lambda x: self.prefill_pick(x, ch)  # light: the first token is greedy
+        pos0 = self.pos()
+        cap = self.limit(pos0 + len(feed), cap)
+        if ch is not None:  # the logit processors' context: the prompt, and the output as it grows (the same list)
+            ch.out = []
+            if ch.proc is not None:
+                ch.proc.prompt = list(sess.hist[:pos0]) + feed
         t0 = time.time()
-        out = [self.prefill(feed)]
+        ck_s = 0.0
+        if 0 < ckpt_at < len(feed):
+            self.prefill(feed[:ckpt_at])
+            t1 = time.time()
+            sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
+            sess.ckpt = self.save_state()
+            self.trim()
+            ck_s = time.time() - t1
+            out = [prefill(feed[ckpt_at:])]
+        else:
+            out = [prefill(feed)]
         pre_s = time.time() - t0
         sess.pending = []  # fed; if the decode fails the session is dropped by the caller
+        if ch is not None:
+            ch.out = out  # grows with the turn (out += ... below)
         h0, m0 = self.misses()
         passes, cost, draft_avg = 0, VerifyCost(), 0.022
         if emit:
             emit(out)
         t0 = time.time()
-        while len(out) < cap and out[-1] not in self.eos_ids:
+        stopped = "stop" if stopper and stopper.cut([], out) else None
+        while len(out) < cap and out[-1] not in self.eos_ids and not stopped:
+            if alive is not None and not alive():
+                stopped = "client left"
+                break
             d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # 8: the most a round gives (STBL_DRAFT_EXT)
             t1 = time.time()
             if self.lazy:
@@ -246,7 +857,8 @@ class Engine:
                 n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
             ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
             leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
-            g = self.step_n([out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
+            toks = [out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else [])
+            g = self.step_n(toks) if ch is None else step_ch(toks, ch, n_d, leaf, ld.value)
             cost.add(n_d + 1 + leaf, time.time() - t2)
             k = 0
             while k < n_d and d[k] == g[k]:
@@ -254,11 +866,24 @@ class Engine:
             kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
             gk = g[:ld.value] + [g[n_d + 1]] if kept else g[:k + 1]
             keep = min(next((q + 1 for q in range(len(gk)) if gk[q] in self.eos_ids), len(gk)), cap - len(out))
+            q = stopper.cut(out, gk[:keep]) if stopper else None
+            if q:
+                keep, stopped = q, "stop"
+            if budget is not None and budget[1] not in out:  # the thinking budget: no reasoning token past it
+                q = next((i + 1 for i in range(keep) if gk[i] == budget[1]), None)
+                if q is None and len(out) + keep >= budget[0]:
+                    keep, stopped = max(budget[0] - len(out), 1), "think_budget"
             self.check(self.lib.stbl_rollback_path(self.m, keep, int(kept and keep == len(gk)), k, g[k] if k < n_d else -1))
+            if ch is not None:
+                ch.took((list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1)))[:keep])
             passes += 1
             out += gk[:keep]
             if emit:
                 emit(out)
+            if self.repeat and looping(out, *self.repeat):
+                stopped = "repetition"
+                log(f"{sess.sid}: stopped after {len(out)} tokens: the last {self.repeat[1]} repeat with a period of at most {self.repeat[0]}")
+                break
         dec_s = time.time() - t0
         h1, m1 = self.misses()
         c = self.counters  # for /metrics
@@ -267,14 +892,94 @@ class Engine:
         c["prefill_s"] += pre_s
         c["decode_s"] += dec_s
         self.hits_misses, self.last_tok_s = (h1, m1), (len(out) - 1) / dec_s if dec_s > 0 else 0.0
-        sess.pending = [out[-1]] + ([] if out[-1] in self.eos_ids else [self.eos])  # as bench_suite.py: a cut turn ends with EOS
+        sess.pending = [out[-1]] + ([] if out[-1] in self.eos_ids or stopped == "think_budget" else [self.eos])  # as bench_suite.py:
+        # a cut turn ends with EOS; one stopped at its thinking budget goes on (chat feeds the end of the thinking next)
+        sess.hist.extend(ids)
+        sess.hist.extend(out + sess.pending[1:])
         sess.turns += 1
-        return out, {"prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "gen_tokens": len(out), "decode_s": round(dec_s, 3),
-                     "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None, "passes": passes,
-                     "misses_per_token": round((m1 - m0) / max(len(out) - 1, 1), 2), "eos": out[-1] in self.eos_ids,
-                     "pos": self.pos() + len(sess.pending)}
+        st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before,
+              "prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "checkpoint_s": round(ck_s, 3),
+              "gen_tokens": len(out), "decode_s": round(dec_s, 3),
+              "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None, "passes": passes,
+              "misses_per_token": round((m1 - m0) / max(len(out) - 1, 1), 2), "eos": out[-1] in self.eos_ids, "stopped": stopped,
+              "stop_reason": stopper.hit if stopped == "stop" else None,
+              "pos": self.pos() + len(sess.pending)}
+        if ch is not None and ch.gpu[0]:
+            st["sample_gpu"] = dict(zip(("rounds", "full_head_rounds", "rows_valued", "candidates"), ch.gpu))
+        if ch is not None and ch.r:
+            st["draft_accept_ratio"], st["lenient_tokens"] = ch.r, ch.lenient
+            log(f"{sess.sid}: draft accept ratio {ch.r:g}: {ch.lenient} of {len(out)} tokens taken leniently, {passes} verify forwards")
+        return out, st
+
+    def max_len(self):
+        """The longest sequence a request can ask for (prompt and completion): the context less the 8 positions a verify
+        forward may write past the last token it keeps."""
+        return self.ctx - 8
+
+    def limit(self, n_prompt, cap):
+        """The completion's token budget for a prompt of n_prompt tokens: cap, or (None) what the context leaves; a request
+        that does not fit: ValueError in vLLM's words (400)."""
+        n = self.max_len()
+        if n_prompt >= n:
+            raise ValueError(f"This model's maximum context length is {n} tokens. However, your request has {n_prompt} input tokens. "
+                             "Please reduce the length of the input messages.")
+        if cap is None:
+            return n - n_prompt
+        if n_prompt + cap > n:
+            raise ValueError(f"'max_tokens' or 'max_completion_tokens' is too large: {cap}. This model's maximum context length is "
+                             f"{n} tokens and your request has {n_prompt} input tokens ({cap} > {n} - {n_prompt}).")
+        return cap
+
+    @staticmethod
+    def cap_of(req, default=None):
+        """The request's max_completion_tokens or max_tokens (default when neither: None, what the context leaves)."""
+        v = req.get("max_completion_tokens") if req.get("max_completion_tokens") is not None else req.get("max_tokens")
+        if v is None:
+            return default
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise ValueError(f"max_tokens must be at least 1, got {v}.")
+        return v
+
+    def shift_turns(self, msgs, tools, think, cap, n0):
+        """Context shift: msgs without their earliest turns (a user message and what follows it up to the next one; the
+        leading system message and the tools stay), the fewest that bring the prompt to (1 - shift_ratio) of the context and
+        leave room for max_tokens; (msgs, None) when even the last turn alone does not fit (the usual 400 follows). The
+        shorter conversation is then prefilled as any request (from the system prefix snapshot): the engine's state cannot
+        drop tokens from its middle (the linear-attention layers' recurrent state sums them all up, the rest hold positions)."""
+        head = 1 if msgs and msgs[0].get("role") == "system" else 0
+        target, n = self.max_len() * (1 - self.shift_ratio), self.max_len()
+        for j in [i for i in range(head, len(msgs)) if msgs[i].get("role") == "user"][1:]:
+            m2 = msgs[:head] + msgs[j:]
+            k = len(self.tok.encode(self.enc(self.with_tools(m2, tools)[0], think)))
+            if k <= target and (cap is None or k + cap <= n):
+                return m2, {"dropped_messages": j - head, "dropped_tokens": n0 - k}
+        return msgs, None
+
+    def think_end_id(self):
+        """The end-of-thinking token (where a response_format starts in thinking mode); ValueError when it is not one token."""
+        ids = self.tok.encode(self.E.thinking_end, add_special_tokens=False)
+        if len(ids) != 1:
+            raise ValueError("response_format with thinking: this model's end of thinking is not one token")
+        return ids[0]
 
     # ---- chat
+    def think_of(self, req):
+        return think_mode(req, self.default_kwargs)
+
+    def sampler_of(self, req, choice=0):
+        """The request's Sampler (None: greedy), its sampling keys over the server's --override-generation-config."""
+        return Sampler.of({**self.default_gen, **{k: req[k] for k in SAMPLING_KEYS if req.get(k) is not None},
+                           "seed": req.get("seed")}, choice)
+
+    def ratio_of(self, req):
+        """The request's draft_accept_ratio (else --draft-accept-ratio) when below 1; None at 1 (drafts accepted only when
+        they are the model's own tokens: the plain path). ValueError outside (0, 1]."""
+        v = req.get("draft_accept_ratio")
+        v = self.accept_ratio if v is None else v
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 1:
+            raise ValueError(f"draft_accept_ratio must be a number in (0, 1], got {v!r}")
+        return float(v) if v < 1 else None
+
     def enc(self, msgs, think):
         return self.E.encode(msgs, think)
 
@@ -286,40 +991,126 @@ class Engine:
             return [{**msgs[0], "tools": tools}] + msgs[1:], 0
         return [{"role": "system", "content": "", "tools": tools}] + msgs, 1
 
-    def chat(self, req, sid, emit):
+    def chat(self, req, sid, emit, given=True, alive=None):
+        """One chat turn in conversation sid. given (the request named it): it goes on from sid's last request when the
+        messages repeat it and its answer; not given: from the kept session whose tokens the prompt starts with (the longest),
+        if any. Otherwise a new sequence, from a prefix snapshot when one fits. st["conversation_id"]: the session used."""
         msgs, tools = req["messages"], req.get("tools") or None
-        think = req.get("thinking_mode") or "chat"
-        cap = int(req.get("max_tokens") or req.get("max_completion_tokens") or 4096)
+        think = self.think_of(req)
+        cap = self.cap_of(req)
+        sampler = self.sampler_of(req, int(req.get("_choice") or 0))
+        k = logprobs_of(req)
+        gram = json_constraint.response_format(req.get("response_format"))
+        choices = gen_opts.guided_choice(req)
+        if choices:
+            if gram:
+                raise ValueError("a choice does not go with response_format")
+            gram = json_constraint.choice_grammar(choices)
+        gen_opts.check_schemas(tools)
+        forced = gen_opts.forced_tools(tools, req.get("tool_choice"))
+        if forced:  # the reply is JSON for the calls
+            if gram:
+                raise ValueError("tool_choice that forces a call does not go with response_format")
+            gram = json_constraint.Grammar(json_constraint.compile_schema(forced[0], "tools"))
+        cons = Constraint(gram, self.tok, self.eos_ids, None if think == "chat" else self.think_end_id()) if gram else None
+        ratio = self.ratio_of(req)
+        stopper = Stopper.of(req, self.tok)
+        proc = gen_opts.LogitProc.of(req, self.tok, self.eos_ids, stopper.ids if stopper else ())
+        ch = self.last_choice = (Choice(sampler, k, cons, ratio, self.eos_ids, proc) if sampler or k is not None or cons or ratio or proc
+                                 else None)
         M, off = self.with_tools(msgs, tools)
-        old = self.sessions.get(sid)
+        old = self.store.get(sid) if given else None
         k = len(old.msgs) if old and old.msgs is not None else -1
-        ids, how = None, None
+        ids, how, text = None, None, self.enc(M, think)
+        if req.get("continue_final_message"):  # vLLM's: the last (assistant) message is the start of the reply, continued
+            i = text.rfind(self.E.eos_token)
+            if not msgs or msgs[-1].get("role") != "assistant" or i < 0:
+                raise ValueError("continue_final_message: the last message must be the assistant's")
+            text = text[:i]
+        full = self.tok.encode(text)
+        shift = None
+        on = self.shift_on if req.get("context_shift") is None else bool(req["context_shift"])
+        if on and len(full) + (cap or 0) > self.max_len():
+            msgs, shift = self.shift_turns(msgs, tools, think, cap, len(full))
+            if shift:
+                M, off = self.with_tools(msgs, tools)
+                text = self.enc(M, think)
+                full = self.tok.encode(text)
+                log(f"{sid}: context shift: dropped the first {shift['dropped_messages']} messages after the system prompt "
+                    f"({shift['dropped_tokens']} tokens), {len(full)} left")
+        self.limit(len(full), cap)  # before any session is touched (the turn checks the exact length again)
         if (k > 0 and old.think == think and old.tools == tools and old.pending and len(msgs) > k + 1
                 and msgs[:k] == old.msgs and msgs[k].get("role") == "assistant"):
-            full, head = self.enc(M, think), self.enc(M[:k + 1 + off], think)
-            if full.startswith(head):
+            head = self.enc(M[:k + 1 + off], think)
+            if text.startswith(head):
                 sess = self.session(sid, False)
                 self.switch_to(sess)
-                ids, how = self.tok.encode(full[len(head):], add_special_tokens=False), "resumed"
+                ids, how = self.tok.encode(text[len(head):], add_special_tokens=False), "resumed"
+        ckpt_at = 0
         if ids is None:
-            sess = self.session(sid, True)
-            full = self.tok.encode(self.enc(M, think))
-            prefix = self.tok.encode(self.enc(M[:1], think)) if M and M[0].get("role") == "system" else None
-            ids, pre = self.start(sess, full, prefix)
-            how = "fresh" + (f", prefix {pre}" if pre else "")
-        self.counters["resumed" if how == "resumed" else "fresh"] += 1
-        out, st = self.turn(sess, ids, cap, emit)
+            hit, at =(None, False) if given else self.store.by_tokens(full)
+            if hit is not None:
+                sess = self.store.put(hit)
+                self.switch_to(sess, at)
+                ids, how = self.resume_feed(sess, full), "resumed at checkpoint" if at else "resumed by tokens"
+            else:
+                sess = self.session(sid, True)
+                pt = self.E.prefix(M, think)
+                ids, pre = self.start(sess, full, self.tok.encode(pt) if pt else None)
+                how = "fresh" + (f", prefix {pre}" if pre else "")
+            h = self.E.history(M, think) if self.prompt_ckpt else None
+            if h and text.startswith(h):  # the checkpoint goes where the history ends (the generation prompt is not kept)
+                hb = self.tok.encode(h)
+                pos0 = len(sess.hist) - len(sess.pending)
+                if pos0 < len(hb) < len(full) and full[:len(hb)] == hb:
+                    ckpt_at = self.ckpt_at(len(hb), pos0)
+        self.last_sid = sess.sid
+        self.counters["resumed" if how.startswith("resumed") else "fresh"] += 1
+        B = gen_opts.think_budget_of(req, self.think_budget) if think != "chat" else None
+        budget = (max(B, 1), self.think_end_id()) if B is not None else None
+        out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget)
+        if st["stopped"] == "think_budget":
+            out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
-        st["how"] = how
+        st["how"], st["conversation_id"], st["context_shift"] = how, sess.sid, shift
+        if sampler:
+            st["seed"] = sampler.seed
         return out, st
 
-    def parse(self, out, think):
-        text = self.tok.decode(out)
+    def close_thinking(self, sess, out, st, cap, emit, ch, alive, stopper):
+        """The thinking budget reached (the turn stopped there, its last token pending): the end of the thinking
+        (gen_opts.think_close) is fed as if written, and the answer is generated after it in a second turn; the output is
+        the reasoning, that text and the answer. Only whether the thinking goes on is decided: the answer is the model's."""
+        close = self.tok.encode(gen_opts.think_close(self.E.thinking_end), add_special_tokens=False)
+        left = None if cap is None else cap - len(out) - len(close)
+        info = {"budget": len(out), "closed": True}
+        if left is not None and left < 1:  # no room for an answer: a cut turn, as any other
+            sess.pending.append(self.eos)
+            sess.hist.append(self.eos)
+            st.update(stopped=None, think_budget={**info, "closed": False})
+            return out, st
+        if ch is not None and ch.cons is not None:
+            ch.cons.state = ch.cons.g.start  # the end of the thinking is in: a response_format starts here
+        head = out + close
+        out2, st2 = self.turn(sess, close, left, (lambda o: emit(head + o)) if emit else None, ch=ch, alive=alive, stopper=stopper)
+        st2.update({k: st[k] for k in ("prompt_tokens", "cached_tokens")}, gen_tokens=len(head) + len(out2), think_budget=info)
+        return head + out2, st2
+
+    def parse(self, out, think, tools=None, calls=True, stop=None):
+        """The completion out as a message; tools (the request's) type the call arguments; calls False (tool_choice "none"):
+        no calls, their text stays in the content; stop (st["stop_reason"]): the text ends before that stop string, or
+        without that stop token."""
+        text = self.tok.decode(out[:-1] if isinstance(stop, int) else out)
         eos = self.E.eos_token
+        if isinstance(stop, str) and stop in text:
+            text = text[:text.index(stop)]
         try:
-            msg = self.E.parse(text if out[-1] in self.eos_ids else text + eos, think)
+            msg = self.E.parse(text if out[-1] in self.eos_ids else text + eos, think, tools)
         except Exception:  # noqa: BLE001  (not the model's format: the raw text)
             msg = {"role": "assistant", "content": text[:-len(eos)] if text.endswith(eos) else text, "reasoning_content": "", "tool_calls": []}
+        if not calls and msg.get("tool_calls"):
+            body, end = text[:-len(eos)] if text.endswith(eos) else text, self.E.thinking_end
+            msg["content"], msg["tool_calls"] = (body.partition(end)[2] if end in body else body).strip(), []
         for i, c in enumerate(msg.get("tool_calls") or []):
             c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", i
             if not isinstance(c["function"].get("arguments"), str):
@@ -371,7 +1162,7 @@ class Engine:
             if self.waiting:
                 time.sleep(0.05)
                 continue
-            with self.lock:
+            with self.exclusive(request=False):
                 if self.lib.stbl_cache_free_slots(self.m) <= 0:
                     break
                 chunk = keys[i:i + 32]
@@ -446,6 +1237,127 @@ def from_anthropic(req):
     return msgs, tools or None
 
 
+SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p")
+TEMPLATE_KEYS = ("enable_thinking", "reasoning_effort")
+
+
+def defaults_arg(keys):
+    """argparse type of a JSON object of defaults with these keys only."""
+    def parse(s):
+        try:
+            d = json.loads(s)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(f"not JSON: {e}")
+        bad = [k for k in d if k not in keys] if isinstance(d, dict) else ["(not an object)"]
+        if bad:
+            raise argparse.ArgumentTypeError(f"unknown keys {bad}; these are taken: {', '.join(keys)}")
+        return d
+    return parse
+
+
+def think_mode(req, default_kwargs):
+    """The engine's thinking_mode for a request: its own "thinking_mode"; else enable_thinking and reasoning_effort from the
+    server's --default-chat-template-kwargs, then the request's top-level reasoning_effort, then its chat_template_kwargs
+    (each over the one before, as vLLM merges them for the chat template, where an effort without enable_thinking means
+    thinking); with neither, "chat" (no thinking)."""
+    if req.get("thinking_mode"):
+        return req["thinking_mode"]
+    kw = req.get("chat_template_kwargs") or {}
+    if not isinstance(kw, dict):
+        raise ValueError("chat_template_kwargs must be an object")
+    kw = {**default_kwargs, **({"reasoning_effort": req["reasoning_effort"]} if req.get("reasoning_effort") else {}), **kw}
+    et, effort = kw.get("enable_thinking"), kw.get("reasoning_effort")
+    if et is not None and not isinstance(et, bool):
+        raise ValueError(f"chat_template_kwargs.enable_thinking must be true or false, got {et!r}")
+    if effort is not None and not isinstance(effort, str):
+        raise ValueError(f"reasoning_effort must be a string, got {effort!r}")
+    if et is False or (et is None and effort is None):
+        return "chat"
+    return "thinking" + (f":{effort}" if effort else "")
+
+
+def looping(out, period, span):
+    """True when the last `span` tokens of out each equal the token `p` before them, for some period p <= period: the
+    generation repeats a stretch of at most `period` tokens over and over (greedy decoding can fall into that)."""
+    if len(out) < span + 1:
+        return False
+    a = np.asarray(out[-(span + period):])
+    return any(len(a) >= span + p and np.array_equal(a[-span:], a[-span - p:-p]) for p in range(1, period + 1))
+
+
+def repeat_arg(s):
+    """--repetition-stop: "PERIOD,SPAN" (tokens), or 0 for off."""
+    if s.strip() == "0":
+        return None
+    try:
+        p, n = (int(x) for x in s.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{s!r}: PERIOD,SPAN (two integers) or 0")
+    if not 1 <= p < n:
+        raise argparse.ArgumentTypeError(f"{s!r}: 1 <= PERIOD < SPAN")
+    return p, n
+
+
+def ratio_arg(s):
+    """--draft-accept-ratio: a number in (0, 1]."""
+    try:
+        v = float(s)
+    except ValueError:
+        v = None
+    if v is None or not 0 < v <= 1:
+        raise argparse.ArgumentTypeError(f"{s!r}: a number in (0, 1]")
+    return v
+
+
+def logprobs_of(req):
+    """Chat's logprobs (true / false) and top_logprobs (0..20) as a Choice's k; None: none asked for."""
+    lp, k = req.get("logprobs"), req.get("top_logprobs")
+    if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
+        raise ValueError(f"top_logprobs must be an integer from 0 to 20, got {k!r}")
+    if k is not None and not lp:
+        raise ValueError("top_logprobs needs logprobs true")
+    return (k or 0) if lp else None
+
+
+def logprob_entries(tok, lp):
+    """OpenAI's chat logprobs "content" entries of Choice.lp (a log probability of -inf as vLLM gives it, -9999.0)."""
+    def one(t, v):
+        s = tok.decode([t])
+        return {"token": s, "logprob": max(v, -9999.0), "bytes": list(s.encode("utf-8", "replace"))}
+    return [{**one(t, v), "top_logprobs": [one(i, w) for i, w in top]} for t, v, top in lp]
+
+
+def completion_logprobs(tok, lp):
+    """The completions API's logprobs of Choice.lp: tokens, token_logprobs, top_logprobs ({token: logprob}), text_offset (each
+    token's start in the generated text)."""
+    toks = [tok.decode([t]) for t, _, _ in lp]
+    off = np.cumsum([0] + [len(s) for s in toks[:-1]]).tolist() if toks else []
+    return {"tokens": toks, "token_logprobs": [max(v, -9999.0) for _, v, _ in lp],
+            "top_logprobs": [{tok.decode([i]): max(w, -9999.0) for i, w in top} for _, _, top in lp], "text_offset": off}
+
+
+def reasoning_both(k, v):
+    """A message (or delta) field: the reasoning under both names vLLM has used for it, reasoning_content and reasoning."""
+    return {"reasoning_content": v, "reasoning": v} if k == "reasoning_content" else {k: v}
+
+
+def tool_choice(req):
+    """Whether the model's own tool-call text is parsed: "auto" (or none given) yes; "none" no (their text stays in the content,
+    as vLLM without a parser run); "required" / a named function no: the reply is JSON held to the tools' schemas and read
+    as the calls (gen_opts.forced_tools)."""
+    return req.get("tool_choice") in (None, "auto")
+
+
+def usage_of(st, n_out, n_lenient=None):
+    """OpenAI usage: the whole prompt (the reused part included, as prompt_tokens_details.cached_tokens) and the completion;
+    with a draft_accept_ratio below 1, lenient_tokens: the completion's tokens taken leniently (n_lenient, else st's)."""
+    u = {"prompt_tokens": st["prompt_tokens"], "completion_tokens": n_out, "total_tokens": st["prompt_tokens"] + n_out,
+         "prompt_tokens_details": {"cached_tokens": st["cached_tokens"]}}
+    if "lenient_tokens" in st:
+        u["lenient_tokens"] = st["lenient_tokens"] if n_lenient is None else n_lenient
+    return u
+
+
 def log(msg):
     print(f"serve: {time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
@@ -454,10 +1366,44 @@ class Streamer:
     """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the tool calls block
     (DeepSeek-V4.1: DSML), a special token or an unfinished character."""
 
-    def __init__(self, eng, think):
-        self.eng, self.think, self.sent = eng, think, {"reasoning_content": 0, "content": 0}
+    def __init__(self, eng, think, tools=None, calls=True, stops=(), stop_ids=()):
+        self.eng, self.think, self.sent, self.first = eng, think, {"reasoning_content": 0, "content": 0}, True
         E = eng.E
-        self.stops = [*E.tool_stops, E.eos_token]
+        self.stops = [*(E.tool_stops if calls else []), E.eos_token, *stops]  # stops: the request's stop strings
+        self.stop_ids = frozenset(stop_ids)  # the request's stop tokens: the last token, not shown
+        self.tools, self.calls, self.ids, self.args = tools, calls, [], []  # tool calls: their ids, the arguments sent
+
+    def _call_delta(self, i, name, target):
+        """The deltas that bring call i to its name and arguments text `target` (a header delta first, as vLLM streams
+        them: index, id, type, name and empty arguments; then argument pieces, which concatenate to the arguments)."""
+        res = []
+        if i >= len(self.ids):
+            self.ids.append(f"call_{uuid.uuid4().hex[:24]}")
+            self.args.append("")
+            res.append({"index": i, "id": self.ids[i], "type": "function", "function": {"name": name, "arguments": ""}})
+        if len(target) > len(self.args[i]) and target.startswith(self.args[i]):
+            res.append({"index": i, "function": {"arguments": target[len(self.args[i]):]}})
+            self.args[i] = target
+        return res
+
+    def tool_deltas(self, out):
+        """Tool call deltas of a growing completion: a call's header once its name is complete, each parameter once its
+        value is ("{" or ", " then "key": value as JSON), the "}" once the call is closed."""
+        sc = self.eng.E.stream_calls(self.eng.tok.decode(out), self.tools) if self.calls else None
+        res = []
+        for i, c in enumerate(sc or []):
+            items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
+            target = ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")
+            res += self._call_delta(i, c["name"], target)
+        return res
+
+    def final_tool_deltas(self, msg):
+        """The rest of the calls of the final message (ending them: their arguments text in all equals the message's)."""
+        res = []
+        for i, c in enumerate(msg.get("tool_calls") or []):
+            res += self._call_delta(i, c["function"]["name"], c["function"]["arguments"])
+            c["id"] = self.ids[i]
+        return res
 
     @staticmethod
     def hold(text, stops):
@@ -470,9 +1416,9 @@ class Streamer:
         return text.rstrip("�")
 
     def deltas(self, out):
-        text = self.eng.tok.decode(out)
+        text = self.eng.tok.decode([t for t in out if t not in self.stop_ids] if self.stop_ids else out)
         parts = {"content": text}
-        if self.think == "thinking":
+        if self.think.startswith("thinking"):  # "thinking" or "thinking:<effort>"
             end = self.eng.E.thinking_end
             r, sep, c = text.partition(end)
             parts = {"reasoning_content": self.hold(r, [end]) if not sep else r, "content": c if sep else ""}
@@ -523,12 +1469,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self.gate():
             return
         if path == "/v1/models":
-            return self.reply(200, {"object": "list", "data": [{"id": MODEL, "object": "model", "created": int(self.eng.t_start),
-                                                                    "owned_by": "stblarge", "max_model_len": self.eng.ctx}]})
+            return self.reply(200, {"object": "list", "data": [{"id": x, "object": "model", "created": int(self.eng.t_start),
+                                                                    "owned_by": "stblarge", "max_model_len": self.eng.max_len()} for x in names()]})
         if path == "/metrics":
             return self.reply(200, self.metrics(), "text/plain; version=0.0.4")
         if path == "/v1/stbl/stats":
-            with self.eng.lock:
+            with self.eng.exclusive():
                 return self.reply(200, self.eng.stats())
         self.fail(404, "not found")
 
@@ -560,9 +1506,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.gate():
             return
         eng, path = self.eng, self.path.split("?")[0]
-        sid = str(req.get("conversation_id") or self.headers.get("X-Conversation-Id") or f"conv-{uuid.uuid4().hex[:16]}")
+        given = req.get("conversation_id") or self.headers.get("X-Conversation-Id")
+        sid = str(given or f"conv-{uuid.uuid4().hex[:16]}")
         if path in ("/tokenize", "/detokenize", "/v1/messages/count_tokens"):
-            with eng.lock:  # the tokenizer is not shared across threads
+            with eng.exclusive():  # the tokenizer is not shared across threads
                 return self.tokenize(req, path)
         if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/stbl/turn", "/v1/stbl/drop"):
             return self.fail(404, "not found")
@@ -570,19 +1517,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, "messages required")
         if path == "/v1/completions" and not isinstance(req.get("prompt"), str):
             return self.fail(400, "prompt (one string) required")
-        if int(req.get("n") or 1) != 1:
-            return self.fail(400, "n must be 1: decoding is greedy, so every choice would be the same")
+        if path in ("/v1/chat/completions", "/v1/completions") and req.get("model") and req["model"] not in names():
+            return self.fail(404, f"The model `{req['model']}` does not exist.")
+        if path == "/v1/completions" and ((req.get("n") or 1) != 1 or (req.get("logprobs") is not None and req.get("stream"))):
+            return self.fail(400, "/v1/completions takes n 1, and logprobs only when not streamed (/v1/chat/completions takes both)")
         stream = bool(req.get("stream")) and path in ("/v1/chat/completions", "/v1/completions", "/v1/messages")
-        eng.waiting += 1
-        with eng.lock:
-            eng.waiting -= 1
+        self.wlock, self.dead, self.headers_sent, self.last_write = threading.Lock(), False, False, time.time()
+        stop = threading.Event()
+        if stream:
+            threading.Thread(target=self.beat, args=(stop,), daemon=True).start()
+        try:
+            self.post(req, path, sid, given, stream)
+        finally:
+            stop.set()
+
+    def post(self, req, path, sid, given, stream):
+        eng = self.eng
+        with eng.exclusive():
+            if not self.alive():
+                return log(f"{sid}: the client left before its turn")
             eng.counters["requests"] += 1
+            eng.last_sid = sid
             try:
                 if path == "/v1/stbl/drop":
-                    s = eng.sessions.pop(sid, None)
-                    if s is eng.cur:
-                        eng.cur = None
-                    return self.reply(200, {"dropped": s is not None})
+                    return self.reply(200, {"dropped": eng.drop(sid)})
                 if path == "/v1/stbl/turn":
                     sess = eng.session(sid, bool(req.get("new")))
                     eng.switch_to(sess)
@@ -592,24 +1550,26 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/v1/completions":
                     return self.completion(req, sid, stream)
                 if path == "/v1/messages":
-                    return self.messages(req, sid, stream)
-                return self.chat(req, sid, stream)
+                    return self.messages(req, sid, stream, bool(given))
+                return self.chat(req, sid, stream, bool(given))
             except Exception as e:  # noqa: BLE001
-                s = eng.sessions.pop(sid, None)  # its engine state may be half way: start it over next time
-                if s is eng.cur:
-                    eng.cur = None
+                eng.drop(sid)  # its engine state may be half way: start it over next time
+                eng.drop(eng.last_sid)
                 log(f"{sid} error: {e!r}")
-                code = 400 if isinstance(e, ValueError) else 500
-                try:
-                    if stream and self.headers_sent:
-                        if path == "/v1/messages":
-                            self.event("error", anthropic_error(500, str(e)))
-                        else:
-                            self.wfile.write(f"data: {json.dumps(error(500, str(e)))}\n\n".encode())
+                code = 400 if isinstance(e, (ValueError, NotImplementedError)) else 500  # NotImplementedError: images
+                with self.wlock:  # an HTTP error unless the stream has started (then an error in it)
+                    started = self.headers_sent
+                    if not started:
+                        try:
+                            self.fail(code, str(e))
+                        except OSError:
+                            pass
+                        self.dead = True  # the heartbeat writes nothing after the reply
+                if started:
+                    if path == "/v1/messages":
+                        self.event("error", anthropic_error(code, str(e)))
                     else:
-                        self.fail(code, str(e))
-                except OSError:
-                    pass
+                        self.write(f"data: {json.dumps(error(code, str(e)))}\n\n".encode())
 
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
@@ -623,7 +1583,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"content": text, "prompt": text})
         if path == "/v1/messages/count_tokens" or isinstance(req.get("messages"), list):
             msgs, tools = from_anthropic(req) if path == "/v1/messages/count_tokens" else (req["messages"], req.get("tools") or None)
-            think = "thinking" if (req.get("thinking") or {}).get("type") == "enabled" else req.get("thinking_mode") or "chat"
+            think = "thinking" if (req.get("thinking") or {}).get("type") == "enabled" else e.think_of(req)
             ids = tok.encode(e.enc(e.with_tools(msgs, tools)[0], think))
             if path == "/v1/messages/count_tokens":
                 return self.reply(200, {"input_tokens": len(ids)})
@@ -633,115 +1593,195 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(400, "content (or prompt, or messages) required")
             special = req.get("add_special", req.get("add_special_tokens", "content" not in req))
             ids = tok.encode(text, add_special_tokens=bool(special))
-        return self.reply(200, {"tokens": ids, "count": len(ids), "max_model_len": e.ctx})
+        return self.reply(200, {"tokens": ids, "count": len(ids), "max_model_len": e.max_len()})
 
-    headers_sent = False
+    # A stream's bytes go through write(), from the request's thread or its heartbeat (beat): the stream (status 200) starts with
+    # the first of them, so an error found before then (a bad request, a full context) is still an HTTP error.
+    headers_sent, dead, last_write, wlock = False, False, 0.0, None
+    heartbeat_s = 15.0  # --heartbeat-s
+
+    def write(self, data):
+        """Writes stream bytes, starting the stream first; False once the client is gone."""
+        with self.wlock:
+            if self.dead:
+                return False
+            try:
+                if not self.headers_sent:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.headers_sent = True
+                if data:
+                    self.wfile.write(data)
+                self.wfile.flush()
+                self.last_write = time.time()
+                return True
+            except OSError:  # the client left
+                self.dead = True
+                return False
+
+    def beat(self, stop):
+        """While the request waits for the engine or its prompt is prefilled, a comment line (": keep-alive", which SSE
+        clients skip) after every heartbeat_s without bytes: clients and proxies that give up on a silent stream keep it."""
+        while not stop.wait(1.0):
+            if time.time() - self.last_write >= self.heartbeat_s and not self.write(b": keep-alive\n\n"):
+                return
+
+    def alive(self):
+        """False once the client has closed its connection (checked between verify forwards: generation stops there)."""
+        if not self.dead:
+            try:
+                r, _, _ = select.select([self.connection], [], [], 0)
+                if r and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                    self.dead = True
+            except (OSError, ValueError):
+                self.dead = True
+        return not self.dead
 
     def start_stream(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.headers_sent, self.dead = True, False
+        self.write(b"")
 
     def sse(self, obj):
-        if self.dead:
-            return
-        try:
-            self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
-        except OSError:  # the client left: the turn still finishes so the session stays consistent
-            self.dead = True
+        self.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
 
     def event(self, name, obj):
         """An Anthropic stream event."""
-        if self.dead:
-            return
-        try:
-            self.wfile.write(f"event: {name}\ndata: ".encode() + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
-            self.wfile.flush()
-        except OSError:
-            self.dead = True
+        self.write(f"event: {name}\ndata: ".encode() + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
 
     def done(self, base, usage, req):
         """End of an OpenAI stream: the usage chunk when asked for, then [DONE]."""
         if (req.get("stream_options") or {}).get("include_usage"):
             self.sse({**base, "choices": [], "usage": usage})
-        if not self.dead:
-            try:
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except OSError:
-                pass
+        self.write(b"data: [DONE]\n\n")
 
-    def chat(self, req, sid, stream):
-        eng, think = self.eng, req.get("thinking_mode") or "chat"
+    def chat(self, req, sid, stream, given=True):
+        """n choices one after the other (each a turn; the later ones go on from the first one's checkpoint, so they prefill
+        only the generation prompt; sampled, choice i draws its own noise from the same seed)."""
+        n = req.get("n") or 1
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+            raise ValueError(f"n must be at least 1, got {n!r}")
         cid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
-        base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL, "conversation_id": sid}
-        emit = None
+        base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": served_name(req), "conversation_id": sid}
+        choices, sts = [], []
+        for i in range(n):
+            ch, st = self.chat_choice({**req, "_choice": i} if i else req, sid if i == 0 else f"conv-{uuid.uuid4().hex[:16]}",
+                                      stream, given and i == 0, base, i)
+            choices.append(ch)
+            sts.append(st)
+        st = sts[-1]
+        usage = usage_of(sts[0], sum(s["gen_tokens"] for s in sts), sum(s.get("lenient_tokens", 0) for s in sts))
+        if sts[0].get("context_shift"):
+            usage["context_shift"] = sts[0]["context_shift"]  # the earliest turns were dropped (--context-shift)
+        extra ={"stbl": st if n == 1 else {"choices": sts}}
+        if not stream:
+            return self.reply(200, {"id": cid, "object": "chat.completion", "created": created, "model": base["model"],
+                                    "conversation_id": st["conversation_id"], "choices": choices, "usage": usage, **extra})
+        self.done(base, usage, req)
+
+    def chat_choice(self, req, sid, stream, given, base, i):
+        """One choice (index i): its message (not stream), or its chunks streamed and its last chunk's choice."""
+        eng = self.eng
+        think = eng.think_of(req)
+        tools, calls = req.get("tools") or None, tool_choice(req)
+        forced = gen_opts.forced_tools(tools, req.get("tool_choice"))
+        emit, lp_sent = None, [0]
+
+        def chunk(delta, finish=None, **more):
+            return {**base, "choices": [{"index": i, "delta": delta, "finish_reason": finish, **more}]}
         if stream:
-            self.start_stream()
-            self.sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
-            sm = Streamer(eng, think)
+            stopper = Stopper.of(req, eng.tok)
+            sm = Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else ())
 
             def emit(out):
+                if sm.first:  # the session is known once the prompt is in: the conversation the request went on with
+                    sm.first, base["conversation_id"] = False, eng.last_sid
+                    self.sse(chunk({"role": "assistant", "content": ""}))
                 for k, v in sm.deltas(out):
-                    self.sse({**base, "choices": [{"index": 0, "delta": {k: v}, "finish_reason": None}]})
-        out, st = eng.chat(req, sid, emit)
-        msg = eng.parse(out, think)
-        finish = "tool_calls" if msg.get("tool_calls") else ("stop" if st["eos"] else "length")
-        usage = {"prompt_tokens": st["prefill_tokens"], "completion_tokens": len(out), "total_tokens": st["prefill_tokens"] + len(out)}
-        log(f"{sid} {st['how']}: {json.dumps(st)}")
-        extra = {"stbl": {**st, **({"ids": out} if req.get("stbl_ids") else {})}}
+                    if not (forced and k == "content"):  # a forced call's JSON comes as the call, at the end
+                        self.sse(chunk(reasoning_both(k, v)))
+                for tc in sm.tool_deltas(out):
+                    self.sse(chunk({"tool_calls": [tc]}))
+                ch = eng.last_choice
+                if ch is not None and ch.k is not None and len(ch.lp) > lp_sent[0]:  # the log probabilities of the new tokens
+                    self.sse(chunk({}, logprobs={"content": logprob_entries(eng.tok, ch.lp[lp_sent[0]:])}))
+                    lp_sent[0] = len(ch.lp)
+        out, st = eng.chat(req, sid, emit, given, self.alive)
+        lp = eng.last_choice.lp if eng.last_choice is not None and eng.last_choice.k is not None else None
+        msg = eng.parse(out, think, tools, calls, st["stop_reason"])
+        if forced:  # the JSON reply read as the calls (none when it was cut short)
+            msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
+            for j, c in enumerate(msg["tool_calls"]):
+                c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", j
+            if msg["tool_calls"]:
+                msg["content"] = ""
+        finish = "tool_calls" if msg.get("tool_calls") else ("stop" if st["eos"] or st["stop_reason"] is not None else "length")
+        log(f"{st['conversation_id']} {st['how']}: {json.dumps(st)}")
+        if req.get("stbl_ids"):
+            st = {**st, "ids": out}
         if not stream:
             m = {"role": "assistant", "content": msg.get("content") or (None if msg.get("tool_calls") else "")}
             if msg.get("reasoning_content"):
-                m["reasoning_content"] = msg["reasoning_content"]
+                m.update(reasoning_both("reasoning_content", msg["reasoning_content"]))
             if msg.get("tool_calls"):
                 m["tool_calls"] = msg["tool_calls"]
-            return self.reply(200, {"id": cid, "object": "chat.completion", "created": created, "model": MODEL, "conversation_id": sid,
-                                    "choices": [{"index": 0, "message": m, "finish_reason": finish}], "usage": usage, **extra})
+            return {"index": i, "message": m, "logprobs": {"content": logprob_entries(eng.tok, lp)} if lp is not None else None,
+                    "finish_reason": finish, "stop_reason": st["stop_reason"]}, st
         for k, v in sm.deltas(out + ([] if out[-1] in eng.eos_ids else [eng.eos])):  # what was held back, now final
-            self.sse({**base, "choices": [{"index": 0, "delta": {k: v}, "finish_reason": None}]})
-        if msg.get("tool_calls"):
-            self.sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": msg["tool_calls"]}, "finish_reason": None}]})
-        self.sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], **extra})
-        self.done(base, usage, req)
+            if not (forced and k == "content"):
+                self.sse(chunk(reasoning_both(k, v)))
+        if forced and not msg["tool_calls"] and msg.get("content"):  # cut short: the JSON so far, as content
+            self.sse(chunk({"content": msg["content"]}))
+        for tc in sm.final_tool_deltas(msg):
+            self.sse(chunk({"tool_calls": [tc]}))
+        self.sse({**chunk({}, finish, stop_reason=st["stop_reason"]), "stbl": st})
+        return None, st
 
     def completion(self, req, sid, stream):
         """POST /v1/completions: the prompt text as is, in a new sequence, greedy like chat."""
         eng = self.eng
         cid, created = f"cmpl-{uuid.uuid4().hex[:24]}", int(time.time())
-        base = {"id": cid, "object": "text_completion", "created": created, "model": MODEL}
+        base = {"id": cid, "object": "text_completion", "created": created, "model": served_name(req)}
         sent, emit = [0], None
+        stopper = Stopper.of(req, eng.tok)
+        stops, stop_ids = (stopper.strings, stopper.ids) if stopper else ([], frozenset())
 
-        def text(out):
-            return eng.tok.decode(out[:-1] if out and out[-1] in eng.eos_ids else out)
+        def text(out):  # without the end token or a stop token, and before a stop string
+            ids = [x for x in out if x not in stop_ids]
+            t = eng.tok.decode(ids[:-1] if ids and ids[-1] in eng.eos_ids else ids)
+            hit = stopper.hit if stopper else None
+            return t[:t.index(hit)] if isinstance(hit, str) and hit in t else t
         if stream:
-            self.start_stream()
-
             def emit(out, final=False):
-                t = text(out) if final else text(out).rstrip("�")  # an unfinished character waits
+                t = text(out) if final else Streamer.hold(text(out), stops)  # an unfinished character or stop string waits
                 if len(t) > sent[0]:
                     self.sse({**base, "choices": [{"index": 0, "text": t[sent[0]:], "logprobs": None, "finish_reason": None}]})
                     sent[0] = len(t)
         sess = eng.session(sid, True)
         ids, _ = eng.start(sess, eng.tok.encode(req["prompt"]), None)
-        out, st = eng.turn(sess, ids, int(req.get("max_tokens") or 4096), emit)
-        finish = "stop" if st["eos"] else "length"
-        usage = {"prompt_tokens": st["prefill_tokens"], "completion_tokens": len(out), "total_tokens": st["prefill_tokens"] + len(out)}
+        sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
+        proc = gen_opts.LogitProc.of(req, eng.tok, eng.eos_ids, stop_ids)
+        k = req.get("logprobs")  # the completions API's: an integer, the top alternatives per token
+        if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
+            raise ValueError(f"logprobs must be an integer from 0 to 20, got {k!r}")
+        ch = Choice(sampler, k, ratio=ratio, eos=eng.eos_ids, proc=proc) if sampler or ratio or proc or k is not None else None
+        out, st = eng.turn(sess, ids, eng.cap_of(req, 16), emit, ch=ch, alive=self.alive, stopper=stopper)  # max_tokens: vLLM's 16
+        finish = "stop" if st["eos"] or st["stop_reason"] is not None else "length"
+        usage = usage_of(st, len(out))
         log(f"{sid} completion: {json.dumps(st)}")
         if not stream:
-            return self.reply(200, {**base, "choices": [{"index": 0, "text": text(out), "logprobs": None, "finish_reason": finish}],
+            return self.reply(200, {**base, "choices": [{"index": 0, "text": text(out), "finish_reason": finish,
+                                                        "logprobs": completion_logprobs(eng.tok, ch.lp) if k is not None else None}],
                                     "usage": usage, "stbl": st})
         emit(out, final=True)
         self.sse({**base, "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": finish}], "stbl": st})
         self.done(base, usage, req)
 
-    def messages(self, req, sid, stream):
+    def messages(self, req, sid, stream, given=True):
         """POST /v1/messages (Anthropic Messages API) on the chat path; tool calls come back as tool_use blocks."""
         eng = self.eng
-        think = "thinking" if (req.get("thinking") or {}).get("type") == "enabled" else "chat"
+        t = (req.get("thinking") or {}).get("type")
+        think = "thinking" if t == "enabled" else "chat" if t == "disabled" else eng.think_of({})  # not given: the server's default
         msgs, tools = from_anthropic(req)
         mid = f"msg_{uuid.uuid4().hex[:24]}"
         head = {"id": mid, "type": "message", "role": "assistant", "model": MODEL}
@@ -753,12 +1793,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
                 cur[0] = None
         if stream:
-            self.start_stream()
-            self.event("message_start", {"type": "message_start", "message": {**head, "content": [], "stop_reason": None,
-                                                                             "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
             sm = Streamer(eng, think)
 
             def emit(out):
+                if sm.first:
+                    sm.first = False
+                    self.event("message_start", {"type": "message_start", "message": {**head, "content": [], "stop_reason": None,
+                                                                                     "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
                 for k, v in sm.deltas(out):
                     block, delta, field = kinds[k]
                     if cur[0] != block:
@@ -767,8 +1808,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
                                                            "content_block": {"type": block, field: ""}})
                     self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": delta, field: v}})
-        out, st = eng.chat({"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think}, sid, emit)
-        msg = eng.parse(out, think)
+        out, st = eng.chat({"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think,
+                            "draft_accept_ratio": req.get("draft_accept_ratio")}, sid, emit, given, self.alive)
+        msg = eng.parse(out, think, tools)
         log(f"{sid} messages {st['how']}: {json.dumps(st)}")
         calls = []
         for c in msg.get("tool_calls") or []:
@@ -778,7 +1820,10 @@ class Handler(BaseHTTPRequestHandler):
                 args = {"arguments": c["function"]["arguments"]}
             calls.append({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": args})
         stop = "tool_use" if calls else ("end_turn" if st["eos"] else "max_tokens")
-        usage = {"input_tokens": st["prefill_tokens"], "output_tokens": len(out)}
+        usage = {"input_tokens": st["prompt_tokens"] - st["cached_tokens"], "cache_read_input_tokens": st["cached_tokens"],
+                 "output_tokens": len(out)}  # Anthropic counts cache reads apart from input_tokens
+        if "lenient_tokens" in st:
+            usage["lenient_tokens"] = st["lenient_tokens"]
         if not stream:
             content = ([{"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""}] if msg.get("reasoning_content") else []) + \
                       ([{"type": "text", "text": msg["content"]}] if msg.get("content") else []) + calls
@@ -796,8 +1841,10 @@ class Handler(BaseHTTPRequestHandler):
         self.event("message_stop", {"type": "message_stop"})
 
 
-def main():
-    global CKPT, MODEL
+def main(prepare=None):
+    """prepare (stblarge serve's): called in the loading thread, after the port opens, before the engine loads; it returns the
+    checkpoint directory (found, fetched and converted meanwhile: every endpoint answers 503 until the engine is loaded)."""
+    global CKPT, MODEL, NAMES
     ap = argparse.ArgumentParser()
     mem = ap.add_mutually_exclusive_group()
     mem.add_argument("--reserve", type=reserve_arg, metavar="GIB", help="GiB of memory left to other programs beyond the engine's "
@@ -812,22 +1859,51 @@ def main():
     ap.add_argument("--session-budget-gib", type=float, default=2.0, help="host memory for saved sessions and prefix snapshots")
     ap.add_argument("--max-prefixes", type=int, default=8)
     ap.add_argument("--prefix-min", type=int, default=64, help="shortest system prompt prefix (tokens) worth a snapshot")
+    ap.add_argument("--default-chat-template-kwargs", type=defaults_arg(TEMPLATE_KEYS), metavar="JSON",
+                    help='thinking for requests that do not say, e.g. {"enable_thinking": true, "reasoning_effort": "medium"} '
+                         "(default: no thinking)")
+    ap.add_argument("--override-generation-config", type=defaults_arg(SAMPLING_KEYS), metavar="JSON",
+                    help='sampling for requests that do not say, e.g. {"temperature": 1.0, "top_k": 20, "top_p": 0.95} (default: greedy)')
+    ap.add_argument("--repetition-stop", type=repeat_arg, default=(64, 1024), metavar="PERIOD,SPAN",
+                    help="end a generation (finish_reason length, stbl.stopped repetition) once its last SPAN tokens repeat a stretch "
+                         "of at most PERIOD tokens (default 64,1024; 0: off)")
+    ap.add_argument("--thinking-budget", type=int, metavar="N",
+                    help="in thinking mode, for requests without \"thinking_budget\": after N reasoning tokens the thinking is closed "
+                         "(a closing line and the end of thinking are fed) and the answer generated (default: no budget)")
+    ap.add_argument("--context-shift", action="store_true",
+                    help="a conversation that does not fit drops its earliest turns (the system prompt and tools stay) instead of a 400; "
+                         "a request's \"context_shift\": true / false overrides it. Its output is then the model's answer to the shorter "
+                         "conversation, no longer the one to the request as sent")
+    ap.add_argument("--context-shift-ratio", type=float, default=0.25,
+                    help="with --context-shift: drop turns until the prompt is at most (1 - this) of the context (default 0.25)")
+    ap.add_argument("--draft-accept-ratio", type=ratio_arg, default=1.0, metavar="R",
+                    help="for requests without \"draft_accept_ratio\": accept a draft whose probability is at least R times the top "
+                         "token's (1, the default: only the model's own tokens, the output is the model's; below 1 faster, and the "
+                         "output may differ: usage.lenient_tokens counts the tokens taken that way)")
+    ap.add_argument("--heartbeat-s", type=float, default=15.0,
+                    help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line")
+    ap.add_argument("--no-prompt-checkpoint", action="store_true",
+                    help="do not save each conversation's state where its prompt's history ends (a resent history whose last answer "
+                         "comes back changed then starts over from the system prefix)")
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     ap.add_argument("--no-warm", action="store_true", help="do not read the expert cache manifest back at start")
     ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
-    ap.add_argument("--served-model-name", help="model id in /v1/models and responses (default: the directory name)")
+    ap.add_argument("--served-model-name", nargs="+", help="model ids in /v1/models, the names a request may give (default: the "
+                    "directory name); responses carry the request's, else the first")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     a = ap.parse_args()
-    CKPT = use_model(a.model)
-    MODEL = a.served_model_name or os.path.basename(CKPT.rstrip("/"))
+    if prepare is None:
+        CKPT = use_model(a.model)
+    NAMES = a.served_model_name or [os.path.basename(os.path.expanduser(a.model).rstrip("/"))]
+    MODEL = NAMES[0]
     if a.headroom is not None:
         os.environ["STBL_CACHE_HEADROOM_GIB"] = str(a.headroom)
     if a.cache_max_gib is not None:
         os.environ["STBL_CACHE_MAX_GIB"] = str(a.cache_max_gib)
     reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
-    Handler.api_key = a.api_key
+    Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     except OSError as e:
@@ -845,7 +1921,10 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
 
     def load():  # requests get 503 until Handler.eng is set
+        global CKPT
         try:
+            if prepare is not None:
+                CKPT = prepare()
             eng = Engine(a)
         except BaseException as e:  # noqa: BLE001  (stbl_open failing exits with its reason)
             log(f"load failed: {e}")
@@ -861,8 +1940,10 @@ def main():
     eng = Handler.eng
     if eng is None:
         log("exit before the model was loaded")
+        if prepare is not None and hasattr(prepare, "cancel"):
+            prepare.cancel()  # a converter it started (a rerun goes on from where it stopped)
         os._exit(0)
-    with eng.lock:  # the request in progress finishes first
+    with eng.exclusive(request=False):  # the request in progress finishes first
         n = eng.save_manifest()
         eng.save_prefixes()
         log(f"exit: cache manifest {n} experts, {len(eng.prefixes)} prefix snapshots in {a.state_dir}")

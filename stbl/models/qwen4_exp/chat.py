@@ -194,6 +194,22 @@ class Chat:
         gen = not msgs or msgs[-1].get("role") != "assistant"
         return self.enc(msgs, tools=tools or None, enable_thinking=think, effort=effort, add_generation_prompt=gen)
 
+    def history(self, msgs, thinking_mode="chat"):
+        """The prompt for msgs without its generation prompt: the text every later prompt of the conversation starts with, however
+        the answer comes back (with or without its reasoning, re-rendered tool calls)."""
+        tools = msgs[0].get("tools") if msgs and msgs[0].get("role") == "system" else None
+        think, effort = mode_of(thinking_mode)
+        return self.enc(msgs, tools=tools or None, enable_thinking=think, effort=effort, add_generation_prompt=False)
+
+    def prefix(self, msgs, thinking_mode="chat"):
+        """The prompt's leading system turn (through its "<|im_end|>\\n") for serve.py's prefix snapshot; None when the prompt has
+        none. The template renders that turn from the system message, the tools and the thinking mode alone, but renders nothing
+        without a user message, so the turn is cut from the whole prompt's encoding."""
+        text = self.encode(msgs, thinking_mode)
+        if not text.startswith(IM_START + "system\n"):
+            return None
+        return text[:text.index(IM_END + "\n") + len(IM_END) + 1]
+
     def segment(self, prev, full):
         """The multi-turn replay's new segment after a history `prev` (ending with an assistant turn) in `full`: the model ends a
         turn with <|im_end|>, which the replay already put in the context; the template's newline after it is not generated, so

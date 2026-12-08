@@ -7,6 +7,7 @@ tools.py (Tools: a completion's reasoning, content and tool calls); Format(ckpt)
 serve.py and scripts/bench_suite.py. The models are the directories that have a model.json, found when this module loads."""
 
 import importlib.util
+import inspect
 import json
 import os
 
@@ -102,5 +103,23 @@ class Format:
     def encode(self, msgs, thinking_mode="chat"):
         return self.chat.encode(msgs, thinking_mode)
 
-    def parse(self, text, thinking_mode):
+    def history(self, msgs, thinking_mode="chat"):
+        """The prompt for msgs without its generation prompt (chat.py's history()); None when the model's chat.py has none."""
+        return self.chat.history(msgs, thinking_mode) if hasattr(self.chat, "history") else None
+
+    def prefix(self, msgs, thinking_mode="chat"):
+        """The text a prompt for msgs starts with that later conversations with the same leading system message (and tools)
+        share: chat.py's prefix() when the model has one, else the encoding of that system message alone; None without one."""
+        if hasattr(self.chat, "prefix"):
+            return self.chat.prefix(msgs, thinking_mode)
+        return self.chat.encode(msgs[:1], thinking_mode) if msgs and msgs[0].get("role") == "system" else None
+
+    def parse(self, text, thinking_mode, tools=None):
+        """tools (the request's): passed on to a tools.py parse that takes them (to type the arguments by their schema)."""
+        if tools is not None and "tools" in inspect.signature(self.tools.parse).parameters:
+            return self.tools.parse(text, thinking_mode, tools=tools)
         return self.tools.parse(text, thinking_mode)
+
+    def stream_calls(self, text, tools=None):
+        """The tool calls of a growing completion so far, when tools.py can tell them (stream_calls); else None."""
+        return self.tools.stream_calls(text, tools) if hasattr(self.tools, "stream_calls") else None
