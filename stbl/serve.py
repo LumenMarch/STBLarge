@@ -44,6 +44,8 @@ On exit (SIGTERM / SIGINT) the server writes the expert cache manifest (the cach
 on start it reads them back into free cache slots between requests.
 
 POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each request, stream or not.
+POST /v1/responses (OpenAI Responses API; GET / DELETE /v1/responses/{id}): on the chat path (responses_api.py lists what it
+takes); previous_response_id reads the conversation of a response kept in memory (--responses-store).
 POST /v1/messages (Anthropic Messages API: system, messages with text / tool_use / tool_result blocks, tools, thinking,
 stream) and /v1/messages/count_tokens go through the same chat path. Decoding is greedy unless the request has a temperature
 (>= 1e-5): then it samples (Sampler; top_k, top_p, seed; the response's "stbl" gives the seed used), verifying the same drafts,
@@ -92,6 +94,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import gen_opts  # noqa: E402
 import json_constraint  # noqa: E402
+import responses_api  # noqa: E402
 import model_registry  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
@@ -1007,7 +1010,7 @@ class Engine:
                 raise ValueError("a choice does not go with response_format")
             gram = json_constraint.choice_grammar(choices)
         gen_opts.check_schemas(tools)
-        forced = gen_opts.forced_tools(tools, req.get("tool_choice"))
+        forced = gen_opts.forced_tools(tools, req.get("tool_choice"), req.get("parallel_tool_calls", True))
         if forced:  # the reply is JSON for the calls
             if gram:
                 raise ValueError("tool_choice that forces a call does not go with response_format")
@@ -1438,6 +1441,7 @@ class Streamer:
 class Handler(BaseHTTPRequestHandler):
     eng: Engine = None  # None while the model loads
     api_key = None
+    resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
 
     def log_message(self, fmt, *args):
         pass
@@ -1480,6 +1484,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/stbl/stats":
             with self.eng.exclusive():
                 return self.reply(200, self.eng.stats())
+        if path.startswith("/v1/responses/"):  # a stored response
+            got = self.resp_store.get(path[len("/v1/responses/"):])
+            return self.reply(200, got[0]) if got else self.fail(404, f"No response found with id '{path[len('/v1/responses/'):]}'.")
+        self.fail(404, "not found")
+
+    def do_DELETE(self):
+        path = self.path.split("?")[0]
+        if not self.gate():
+            return
+        if path.startswith("/v1/responses/"):
+            rid = path[len("/v1/responses/"):]
+            if self.resp_store.delete(rid):
+                return self.reply(200, {"id": rid, "object": "response.deleted", "deleted": True})
+            return self.fail(404, f"No response found with id '{rid}'.")
         self.fail(404, "not found")
 
     def metrics(self):
@@ -1515,17 +1533,17 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/tokenize", "/detokenize", "/v1/messages/count_tokens"):
             with eng.exclusive():  # the tokenizer is not shared across threads
                 return self.tokenize(req, path)
-        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/stbl/turn", "/v1/stbl/drop"):
+        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses", "/v1/stbl/turn", "/v1/stbl/drop"):
             return self.fail(404, "not found")
         if path in ("/v1/chat/completions", "/v1/messages") and not isinstance(req.get("messages"), list):
             return self.fail(400, "messages required")
         if path == "/v1/completions" and not isinstance(req.get("prompt"), str):
             return self.fail(400, "prompt (one string) required")
-        if path in ("/v1/chat/completions", "/v1/completions") and req.get("model") and req["model"] not in names():
+        if path in ("/v1/chat/completions", "/v1/completions", "/v1/responses") and req.get("model") and req["model"] not in names():
             return self.fail(404, f"The model `{req['model']}` does not exist.")
         if path == "/v1/completions" and ((req.get("n") or 1) != 1 or (req.get("logprobs") is not None and req.get("stream"))):
             return self.fail(400, "/v1/completions takes n 1, and logprobs only when not streamed (/v1/chat/completions takes both)")
-        stream = bool(req.get("stream")) and path in ("/v1/chat/completions", "/v1/completions", "/v1/messages")
+        stream = bool(req.get("stream")) and path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses")
         self.wlock, self.dead, self.headers_sent, self.last_write = threading.Lock(), False, False, time.time()
         stop = threading.Event()
         if stream:
@@ -1555,6 +1573,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.completion(req, sid, stream)
                 if path == "/v1/messages":
                     return self.messages(req, sid, stream, bool(given))
+                if path == "/v1/responses":
+                    return responses_api.handle(self, sys.modules[__name__], req, sid, stream, bool(given))
                 return self.chat(req, sid, stream, bool(given))
             except Exception as e:  # noqa: BLE001
                 eng.drop(sid)  # its engine state may be half way: start it over next time
@@ -1572,6 +1592,8 @@ class Handler(BaseHTTPRequestHandler):
                 if started:
                     if path == "/v1/messages":
                         self.event("error", anthropic_error(code, str(e)))
+                    elif path == "/v1/responses":
+                        responses_api.stream_error(self, code, str(e))
                     else:
                         self.write(f"data: {json.dumps(error(code, str(e)))}\n\n".encode())
 
@@ -1688,7 +1710,7 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.eng
         think = eng.think_of(req)
         tools, calls = req.get("tools") or None, tool_choice(req)
-        forced = gen_opts.forced_tools(tools, req.get("tool_choice"))
+        forced = gen_opts.forced_tools(tools, req.get("tool_choice"), req.get("parallel_tool_calls", True))
         emit, lp_sent = None, [0]
 
         def chunk(delta, finish=None, **more):
@@ -1895,6 +1917,8 @@ def main(prepare=None):
     ap.add_argument("--model", default=CKPT, help=f"official checkpoint directory (default: STBL_OFFICIAL or {CKPT})")
     ap.add_argument("--served-model-name", nargs="+", help="model ids in /v1/models, the names a request may give (default: the "
                     "directory name); responses carry the request's, else the first")
+    ap.add_argument("--responses-store", type=int, default=256, metavar="N",
+                    help="/v1/responses: keep the last N responses in memory for previous_response_id and GET /v1/responses/{id} (least recently used dropped; a request with \"store\": false is not kept; 0: none)")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     a = ap.parse_args()
     if prepare is None:
@@ -1908,6 +1932,7 @@ def main(prepare=None):
     reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
+    Handler.resp_store = responses_api.Store(a.responses_store)
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     except OSError as e:

@@ -25,9 +25,10 @@ import numpy as np
 import json_constraint
 
 
-def forced_tools(tools, tool_choice):
+def forced_tools(tools, tool_choice, parallel=True):
     """(json schema, mode) for a tool_choice that forces a call, or None for "auto" / "none" / not given. mode: the named
-    function's name, or "required". ValueError (400) for a choice that names no tool, or forced calls without tools."""
+    function's name, or "required" (parallel False, the request's parallel_tool_calls: exactly one call). ValueError (400) for
+    a choice that names no tool, or forced calls without tools."""
     if tool_choice in (None, "auto", "none"):
         return None
     fns = [t.get("function", t) for t in tools or []]
@@ -36,7 +37,8 @@ def forced_tools(tools, tool_choice):
     if tool_choice == "required":
         alts = [{"type": "object", "properties": {"name": {"const": f["name"]}, "parameters": f.get("parameters") or {"type": "object"}},
                  "required": ["name", "parameters"]} for f in fns]
-        return {"type": "array", "minItems": 1, "items": alts[0] if len(alts) == 1 else {"anyOf": alts}}, "required"
+        one = {} if parallel is not False else {"maxItems": 1}
+        return {"type": "array", "minItems": 1, **one, "items": alts[0] if len(alts) == 1 else {"anyOf": alts}}, "required"
     if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
         name = (tool_choice.get("function") or {}).get("name")
         f = next((f for f in fns if f.get("name") == name), None)

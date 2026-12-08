@@ -858,6 +858,18 @@ class Http:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read().decode())
 
+    def get(self, path, method="GET"):
+        import urllib.error
+        import urllib.request
+        try:
+            with urllib.request.urlopen(urllib.request.Request(self.url + path, method=method), timeout=60) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    def delete(self, path):
+        return self.get(path, "DELETE")
+
     def stream(self, body):
         """(code, the data objects of the event stream, the raw text)."""
         c, raw = self.post("/v1/chat/completions", {**body, "stream": True}, raw=True)
@@ -1638,7 +1650,7 @@ def check_forced(ckpt):
             "name": "f", "strict": True, "parameters": {"type": "object", "properties": {"s": {"type": "string"}}}}}]})
         say("forced.strict_auto_free", c == 200 and r["choices"][0]["message"]["content"] == "plain words", f"code {c}")
         keep = gen_opts.forced_tools
-        gen_opts.forced_tools = lambda tools, tc: None
+        gen_opts.forced_tools = lambda tools, tc, *a: None
         try:
             c, r = ask("Sure, let me look that up for you.", tool_choice=named)
             caught("forced.not_enforced", not r["choices"][0]["message"].get("tool_calls"), f"code {c}")
@@ -2308,6 +2320,237 @@ def check_lenient(ckpt):
     caught("lenient.end_token", not tok_ok, f"end tokens not refused: lenient {n}")
 
 
+# ---- /v1/responses (OpenAI Responses API) on the chat path
+RTOOLS = [{"type": "function", "name": "get_weather", "description": "the weather of a city",
+           "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}]
+
+
+def sse_events(raw):
+    """(event name, data object) of a raw event stream (comment lines skipped)."""
+    res = []
+    for block in raw.split("\n\n"):
+        lines = [ln for ln in block.split("\n") if ln and not ln.startswith(":")]
+        name = next((ln[7:] for ln in lines if ln.startswith("event: ")), None)
+        data = next((ln[6:] for ln in lines if ln.startswith("data: ")), None)
+        if data is not None:
+            res.append((name, json.loads(data) if data != "[DONE]" else data))
+    return res
+
+
+def chat_ref(ckpt, req, script_text=None):
+    """(message, out, stats) of a chat request on a new engine: what a Responses request must give."""
+    e = make_engine(ckpt, prefix_min=10 ** 6)
+    if script_text is not None:
+        script(e, script_text)
+    think = e.think_of(req)
+    out, st = chat(e, req)
+    return e.parse(out, think, req.get("tools")), out, st
+
+
+def stream_ok(evs, final):
+    """The Responses stream rules: created, in_progress first, completed / incomplete last; sequence numbers 0, 1, ...; each
+    output item added then done, in order; deltas joined = the done texts = the items' texts; the done items = final output."""
+    types = [d.get("type") for _, d in evs]
+    seq_ok = [d.get("sequence_number") for _, d in evs] == list(range(len(evs))) and all(n == d.get("type") for n, d in evs)
+    ends = types[:2] == ["response.created", "response.in_progress"] and types[-1] in ("response.completed", "response.incomplete")
+    added = [d["output_index"] for _, d in evs if d["type"] == "response.output_item.added"]
+    done = [d for _, d in evs if d["type"] == "response.output_item.done"]
+    items_ok = added == list(range(len(final["output"]))) and [d["output_index"] for d in done] == added and [d["item"] for d in done] == final["output"]
+    text_ok = True
+    for it in final["output"]:
+        if it["type"] == "function_call":
+            j = "".join(d["delta"] for _, d in evs if d["type"] == "response.function_call_arguments.delta" and d["item_id"] == it["id"])
+            fin = [d["arguments"] for _, d in evs if d["type"] == "response.function_call_arguments.done" and d["item_id"] == it["id"]]
+            text_ok &= fin == [j] == [it["arguments"]]
+        else:
+            kind = "output_text" if it["type"] == "message" else "reasoning_text"
+            j = "".join(d["delta"] for _, d in evs if d["type"] == f"response.{kind}.delta" and d["item_id"] == it["id"])
+            fin = [d["text"] for _, d in evs if d["type"] == f"response.{kind}.done" and d["item_id"] == it["id"]]
+            text_ok &= fin == [j] == [it["content"][0]["text"]]
+    return seq_ok and ends and items_ok and text_ok, f"{len(evs)} events, sequence {seq_ok}, ends {ends}, items {items_ok}, texts {text_ok}"
+
+
+def check_responses(ckpt):
+    import responses_api
+    import serve
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    serve.Handler.resp_store = responses_api.Store(64)
+
+    def post(body):
+        return h.post("/v1/responses", body)
+
+    def out_text(r):
+        return "".join(p["text"] for it in r["output"] if it["type"] == "message" for p in it["content"])
+    try:
+        # plain: instructions + a string input = chat with a system message
+        c, r = post({"instructions": "Be brief.", "input": "hello there", "max_output_tokens": 24})
+        m, out, st = chat_ref(ckpt, {"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello there"}], "max_tokens": 24})
+        u, rid1 = r.get("usage") or {}, r.get("id")
+        say("responses.plain", c == 200 and r["object"] == "response" and out_text(r) == m["content"] and u.get("input_tokens") == st["prompt_tokens"]
+            and u.get("output_tokens") == len(out) and u.get("total_tokens") == st["prompt_tokens"] + len(out)
+            and r["status"] == ("completed" if st["eos"] else "incomplete"),
+            f"code {c}, status {r.get('status')}, text equal {out_text(r) == m['content']}, usage {u}")
+        # developer and system items after the instructions: one system message
+        c, r2 = post({"instructions": "A.", "input": [{"role": "developer", "content": "B."},
+                                                     {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}], "max_output_tokens": 20})
+        m2, _, _ = chat_ref(ckpt, {"messages": [{"role": "system", "content": "A.\n\nB."}, {"role": "user", "content": "hi"}], "max_tokens": 20})
+        say("responses.system_merged", c == 200 and out_text(r2) == m2["content"], f"code {c}")
+        # previous_response_id: the stored conversation goes first (its instructions do not), only the new part is prefilled
+        c, r3 = post({"previous_response_id": r["id"], "input": "and then?", "max_output_tokens": 20})
+        conv = [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": out_text(r)}, {"role": "user", "content": "and then?"}]
+        m3, _, st3 = chat_ref(ckpt, {"messages": conv, "max_tokens": 20})
+        say("responses.previous", c == 200 and out_text(r3) == m3["content"] and r3["previous_response_id"] == r["id"],
+            f"code {c}, how {r3.get('stbl', {}).get('how')!r}, text equal {out_text(r3) == m3['content']}")
+        c, r4 = post({"previous_response_id": r3["id"], "input": "more", "max_output_tokens": 20})
+        s4 = r4.get("stbl") or {}
+        say("responses.previous_resumed", c == 200 and s4.get("how", "").startswith("resumed") and s4["prefill_tokens"] < r4["usage"]["input_tokens"],
+            f"how {s4.get('how')!r}, prefilled {s4.get('prefill_tokens')} of {r4['usage']['input_tokens']}, cached {r4['usage']['input_tokens_details']}")
+        # stored: GET, DELETE; store false: not kept
+        c1, g = h.get(f"/v1/responses/{r3['id']}")
+        c, r5 = post({"input": "not kept", "store": False, "max_output_tokens": 4})
+        c2, _ = h.get(f"/v1/responses/{r5['id']}")
+        c3, e3 = post({"previous_response_id": r5["id"], "input": "x"})
+        c4, d = h.delete(f"/v1/responses/{r3['id']}")
+        c5, _ = h.get(f"/v1/responses/{r3['id']}")
+        say("responses.store", c1 == 200 and g["id"] == r3["id"] and g["output"] == r3["output"] and c2 == 404 and c3 == 400
+            and "not found" in e3["error"]["message"] and c4 == 200 and d.get("deleted") is True and c5 == 404,
+            f"GET {c1}, store false GET {c2}, previous {c3} {e3['error']['message']!r}, DELETE {c4}, GET after {c5}")
+        # tools: a call, then its output (by previous_response_id, and as the whole history)
+        text = "Let me check.\n\n" + call_text("get_weather", [("city", "Irvine"), ("days", "3")])
+        script(eng, text)
+        c, r6 = post({"input": "weather?", "tools": RTOOLS, "max_output_tokens": 200})
+        script(eng, None)
+        fc = [it for it in r6["output"] if it["type"] == "function_call"]
+        say("responses.function_call", c == 200 and len(fc) == 1 and fc[0]["name"] == "get_weather" and json.loads(fc[0]["arguments"]) == {"city": "Irvine", "days": 3}
+            and fc[0]["call_id"].startswith("call_") and out_text(r6) == "Let me check." and r6["status"] == "completed",
+            f"items {[it['type'] for it in r6['output']]}, {fc[0]['arguments'] if fc else None}")
+        ctools = [{"type": "function", "function": {k: v for k, v in t.items() if k != "type"}} for t in RTOOLS]
+        cid = fc[0]["call_id"]
+        hist = [{"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "Let me check.", "tool_calls": [{"id": cid, "type": "function", "function": {"name": "get_weather", "arguments": fc[0]["arguments"]}}]},
+                {"role": "tool", "tool_call_id": cid, "content": "20 C"}]
+        m7, _, _ = chat_ref(ckpt, {"messages": hist, "tools": ctools, "max_tokens": 30})
+        c, r7 = post({"previous_response_id": r6["id"], "input": [{"type": "function_call_output", "call_id": cid, "output": "20 C"}], "tools": RTOOLS, "max_output_tokens": 30})
+        items = [{"role": "user", "content": "weather?"}, {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Let me check."}]},
+                 {"type": "function_call", "call_id": cid, "name": "get_weather", "arguments": fc[0]["arguments"]},
+                 {"type": "function_call_output", "call_id": cid, "output": "20 C"}]
+        c8, r8 = post({"input": items, "tools": RTOOLS, "max_output_tokens": 30, "store": False})
+        say("responses.tool_output", c == 200 and c8 == 200 and out_text(r7) == m7["content"] == out_text(r8)
+            and (r7.get("stbl") or {}).get("how", "").startswith("resumed"),
+            f"by previous id: how {(r7.get('stbl') or {}).get('how')!r}; as items: equal {out_text(r8) == m7['content']}")
+        # reasoning: effort -> thinking, the reasoning as a reasoning item; "none" -> no thinking
+        script(eng, "think a while\n</think>\n\nThe answer.")
+        c, r9 = post({"input": "q?", "reasoning": {"effort": "medium", "summary": "auto"}, "max_output_tokens": 80})
+        script(eng, None)
+        rs = [it for it in r9["output"] if it["type"] == "reasoning"]
+        n_think = len(FakeTok().encode("think a while\n"))
+        say("responses.reasoning", c == 200 and len(rs) == 1 and rs[0]["content"][0]["text"] == "think a while" and out_text(r9) == "The answer."
+            and r9["usage"]["output_tokens_details"]["reasoning_tokens"] == n_think,
+            f"items {[it['type'] for it in r9['output']]}, reasoning tokens {r9['usage']['output_tokens_details']}")
+        c, r10 = post({"input": "q?", "reasoning": {"effort": "none"}, "max_output_tokens": 20})
+        m10, _, _ = chat_ref(ckpt, {"messages": [{"role": "user", "content": "q?"}], "max_tokens": 20, "chat_template_kwargs": {"enable_thinking": False}})
+        say("responses.effort_none", c == 200 and out_text(r10) == m10["content"] and not any(it["type"] == "reasoning" for it in r10["output"]), f"code {c}")
+        # text.format json_schema; max_output_tokens cut
+        sch = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        script(eng, "nope, no JSON")
+        c, r11 = post({"input": "json", "text": {"format": {"type": "json_schema", "name": "x", "schema": sch, "strict": True}}, "max_output_tokens": 40})
+        script(eng, None)
+        v = run(lambda: json.loads(out_text(r11)))
+        say("responses.json_schema", c == 200 and isinstance(v, dict) and conforms(sch, v), f"{out_text(r11)!r}")
+        script(eng, "a long answer that goes on")
+        c, r12 = post({"input": "x", "max_output_tokens": 3})
+        script(eng, None)
+        say("responses.incomplete", c == 200 and r12["status"] == "incomplete" and r12["incomplete_details"] == {"reason": "max_output_tokens"}
+            and r12["output"][-1]["status"] == "incomplete", f"{r12['status']} {r12['incomplete_details']}")
+        # forced calls: required with parallel_tool_calls false is one call; a named function
+        two = '[{"name": "get_weather", "parameters": {"city": "a"}}, {"name": "get_weather", "parameters": {"city": "b"}}]'
+        script(eng, two)
+        c, r13 = post({"input": "w", "tools": RTOOLS, "tool_choice": "required", "parallel_tool_calls": False, "max_output_tokens": 200})
+        script(eng, two)
+        c2, r13b = post({"input": "w", "tools": RTOOLS, "tool_choice": "required", "max_output_tokens": 200})
+        script(eng, "Sure.")
+        c3, r14 = post({"input": "w", "tools": RTOOLS, "tool_choice": {"type": "function", "name": "get_weather"}, "max_output_tokens": 200})
+        script(eng, None)
+        n = [sum(it["type"] == "function_call" for it in x["output"]) for x in (r13, r13b, r14)]
+        say("responses.forced", [c, c2, c3] == [200] * 3 and n == [1, 2, 1], f"calls: one at a time {n[0]}, parallel {n[1]}, named {n[2]}")
+        # streams: the event rules, and the same output as without a stream
+        for name, body, txt in (("text", {"input": "hello there", "instructions": "Be brief.", "max_output_tokens": 24}, None),
+                                ("tool", {"input": "weather?", "tools": RTOOLS, "max_output_tokens": 200}, text),
+                                ("reasoning", {"input": "q?", "reasoning": {"effort": "medium"}, "max_output_tokens": 80}, "think a while\n</think>\n\nThe answer."),
+                                ("cut", {"input": "x", "max_output_tokens": 3}, "a long answer")):
+            script(eng, txt)
+            c, ns = post({**body, "store": False})
+            script(eng, txt)
+            c2, raw = h.post("/v1/responses", {**body, "stream": True, "store": False}, raw=True)
+            script(eng, None)
+            evs = sse_events(raw)
+            fin = evs[-1][1]["response"] if evs and isinstance(evs[-1][1], dict) and "response" in evs[-1][1] else {"output": []}
+            ok, detail = stream_ok(evs, fin)
+            strip = lambda o: [{k: v for k, v in it.items() if k not in ("id", "call_id")} for it in o]  # noqa: E731
+            same = strip(fin["output"]) == strip(ns["output"]) and fin.get("usage", {}).get("output_tokens") == ns["usage"]["output_tokens"]
+            say(f"responses.stream_{name}", c2 == 200 and ok and same, f"{detail}; same output as not streamed {same}")
+        # what is not taken: a 400 in OpenAI's error format
+        bad = [{"input": "x", "tools": [{"type": "web_search"}]}, {"input": "x", "background": True}, {"input": "x", "previous_response_id": "resp_nope"},
+               {"input": "x", "tools": RTOOLS, "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": []}},
+               {"input": [{"type": "custom_tool_call", "call_id": "c", "name": "p", "input": "x"}]}, {"input": "x", "text": {"format": {"type": "grammar"}}},
+               {"input": "x", "model": "no-such-model"}, {"input": [{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}]}]
+        codes = [post(b) for b in bad]
+        say("responses.refused", [c for c, _ in codes] == [400] * 6 + [404, 400] and all("message" in (r.get("error") or {}) for _, r in codes),
+            f"{[(c, (r.get('error') or {}).get('message', '')[:40]) for c, r in codes]}")
+        # counter-examples
+        keep = responses_api.to_messages
+
+        def unmerged(items):  # every function_call its own assistant message
+            msgs = []
+            for it in items:
+                if it.get("type") == "function_call":
+                    msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": it["call_id"], "type": "function",
+                                                                                   "function": {"name": it["name"], "arguments": it["arguments"]}}]})
+                else:
+                    msgs += keep([it])
+            return msgs
+        responses_api.to_messages = unmerged
+        try:
+            c, r = post({"input": items, "tools": RTOOLS, "max_output_tokens": 30, "store": False})
+            caught("responses.calls_not_merged", out_text(r) != m7["content"], f"code {c}")
+        finally:
+            responses_api.to_messages = keep
+        keep = responses_api.to_chat
+
+        def carried(req, store):  # the previous response's instructions carried over
+            ch, conv = keep(req, store)
+            if req.get("previous_response_id"):
+                ch["messages"] = [{"role": "system", "content": "Be brief."}] + ch["messages"]
+            return ch, conv
+        responses_api.to_chat = carried
+        try:
+            c, r = post({"previous_response_id": rid1, "input": "and then?", "max_output_tokens": 20})
+            caught("responses.instructions_carried", c != 200 or out_text(r) != m3["content"], f"code {c}")
+        finally:
+            responses_api.to_chat = keep
+        keep = responses_api.Events.send
+
+        def no_seq(self, typ, **f):
+            self.h.event(typ, {"type": typ, "sequence_number": 0, **f})
+        responses_api.Events.send = no_seq
+        try:
+            c, raw = h.post("/v1/responses", {"input": "hi", "stream": True, "store": False, "max_output_tokens": 8}, raw=True)
+            evs = sse_events(raw)
+            caught("responses.stream_sequence", not stream_ok(evs, evs[-1][1]["response"])[0], f"{len(evs)} events")
+        finally:
+            responses_api.Events.send = keep
+        serve.Handler.resp_store = responses_api.Store(0)
+        c, r0 = post({"input": "kept?", "max_output_tokens": 4})
+        c2, _ = post({"previous_response_id": r0["id"], "input": "x"})
+        caught("responses.not_stored", c2 == 400, f"previous of a response not kept: {c2}")
+    finally:
+        script(eng, None)
+        serve.Handler.resp_store = responses_api.Store(256)
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
@@ -2319,7 +2562,8 @@ def main():
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
-              "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj}
+              "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
+              "responses": check_responses}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
