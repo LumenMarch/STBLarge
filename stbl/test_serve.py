@@ -2818,6 +2818,16 @@ def check_marks(ckpt):
     say("marks.gap", G > 1 and cost(G) <= room < cost(G - 1) and len(marks) >= 2 and spaced and small.stored_bytes() <= small.budget,
         f"gap {G} tokens (s0 {s0:.0f} B, s1 {s1:.1f} B per position, room {room:.0f} B), checkpoints at {marks}, "
         f"stored {small.stored_bytes()} of {small.budget} B")
+    # a budget with no room for them: the log says so, once, with the size that keeps one
+    lines, keep_log = [], serve.log
+    serve.log = lines.append
+    try:
+        tiny = mark_engine(ckpt, budget_gib=4000 / 2**30, ctx=1024)
+        converse(tiny, 6, cap=6)
+    finally:
+        serve.log = keep_log
+    said = [x for x in lines if x.startswith("message checkpoints: none more")]
+    say("marks.no_room_said", tiny.mark_gap() == 0 and len(said) == 1 and "GiB keeps one" in said[0], f"gap {tiny.mark_gap()}; {said}")
     # eviction: past the budget, another conversation's message checkpoints go before any session
     ev = mark_engine(ckpt, ctx=1024)
     converse(ev, 6, cap=6)

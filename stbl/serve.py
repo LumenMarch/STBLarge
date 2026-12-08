@@ -1065,7 +1065,11 @@ class Engine:
                     else:
                         buf = self.save_state()
                         sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf)], key=lambda mk: len(mk[0]))
-                        self.mark_s[1] = (buf.nbytes - self.mark_s[0]) / max(len(ids_c), 1)
+                        first, self.mark_s[1] = self.mark_s[1] is None, (buf.nbytes - self.mark_s[0]) / max(len(ids_c), 1)
+                        if first and self.mark_gap() == 0:
+                            log(f"message checkpoints: none more are saved: --session-budget-gib {self.budget / GiB:g} leaves no room for "
+                                f"them at a {self.ctx}-token context; about {3 * (self.mark_s[0] + self.mark_s[1] * self.ctx) / GiB:.1f} "
+                                "GiB keeps one, more keeps them closer")
                         self.mark_n[0] += 1
                     self.trim()
                     ck_s += time.time() - t1
@@ -2336,7 +2340,8 @@ def main(prepare=None):
     ap.add_argument("--message-checkpoints", action="store_true",
                     help="also save each conversation's state at earlier message boundaries (spaced by what --session-budget-gib "
                          "leaves, given the context and the measured state size), so a resent history changed in its middle is "
-                         "prefilled only from the last boundary before the change")
+                         "prefilled only from the last boundary before the change; a budget under about three states at a whole "
+                         "context leaves no room for them (the log says so and the size)")
     ap.add_argument("--no-prompt-checkpoint", action="store_true",
                     help="do not save each conversation's state where its prompt's history ends (a resent history whose last answer "
                          "comes back changed then starts over from the system prefix)")
