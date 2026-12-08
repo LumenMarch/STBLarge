@@ -418,6 +418,9 @@ void QwRecipe::shared_ffn(stbl_model *m, int il, const float *x, int n) {
     QwState &s = *qw_of(m);
     const QwLayer &W = s.layer[il];
     const size_t D = m->c.dim, I = s.c.shared_inter;
+    // STBL_QW_XIN_EARLY: the routed experts' input copy moe() would queue after the host's routing, the same call, ahead of the shared
+    // expert (expert_input_ready: the core skips its own); moe() reads the same x (block_back's m->xn)
+    if (s.xin_early) m->L[il].xop->in_quant(m->moe_xq, expert_input(m, il, x, n), n * m->c.xw, m->st);
     const bool mx = W.sh_gate.kind == QwLinKind::kMXFP8 && W.sh_up.kind == QwLinKind::kMXFP8 && W.sh_down.kind == QwLinKind::kMXFP8;
     if (s.sh_pipe && mx && s.mx_off && n <= kMaxPos && W.sh_g.kind == QwLinKind::kBF16 && W.sh_g.rows == 1 && W.sh_g.k == (int)D &&
         W.sh_gate.rows == (int)I && W.sh_up.rows == (int)I && W.sh_gate.k == (int)D && W.sh_up.k == (int)D && W.sh_down.rows == (int)D &&

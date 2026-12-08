@@ -255,4 +255,8 @@ struct QwState : RecipeState {
     // STBL_QW_F11_ROWRD (load.cu qw_f11rd_switch; kernels_zzf11rd.cu; the same outputs), 0 / 1: the routed experts' F11 launches
     // read a segment's code bytes once
     int f11rd = 0;
+    // STBL_QW_XIN_EARLY (the BF16 checkpoint; load.cu qw_xin_early_switch): 1 shared_ffn queues the routed experts' input copy (the
+    // layer's ExpertOp::in_quant into m->moe_xq) ahead of the shared expert and expert_input_ready tells the core it is there. The
+    // same copy of the same rows, earlier on the same stream.
+    int xin_early = 0;
 };

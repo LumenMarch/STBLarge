@@ -246,6 +246,16 @@ void qw_f11rd_switch(QwState &s) {
                         "eight threads together)\n");
 }
 
+// STBL_QW_XIN_EARLY (QwState::xin_early), read once at load by qw_b_switch (0 or 1, the BF16 checkpoint's only): the copy of the FFN
+// input into m->moe_xq that the core's moe() queues once the host has routed (ExpertOp::in_quant) is queued by shared_ffn instead,
+// before the shared expert, and the core skips its own (expert_input_ready).
+void qw_xin_early_switch(QwState &s) {
+    s.xin_early = qw_b_switch(s, "STBL_QW_XIN_EARLY");
+    if (s.xin_early)
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_XIN_EARLY: 1 (the routed experts' input copied before the shared expert, not after the "
+                        "host's routing)\n");
+}
+
 // The router's softmax variant (ops/router_softmax.cu) for a forward of `rows` positions: the vLLM build routes a batch of at
 // most QwRound::route_split rows with its Triton kernel and a larger one with the CUDA topk_softmax (fused_topk_router.py:66-104);
 // Transformers' torch.softmax for the BF16 checkpoint and wherever the table's route_split is 0.
@@ -406,6 +416,7 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
     qw_qsa_par_switch(s);
     qw_pf_xbatch_switch(s);
     qw_f11rd_switch(s);
+    qw_xin_early_switch(s);
 }
 
 // ---------------------------------------------------------------- STBL_F12_RES

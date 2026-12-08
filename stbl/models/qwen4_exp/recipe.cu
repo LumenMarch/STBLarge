@@ -27,8 +27,9 @@ class QwRecipe final : public Recipe {
     const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
     void shared_ffn(stbl_model *m, int il, const float *x, int n) override;
     const ExpertOp &expert_op(int il) const override;
-    // STBL_QW_XQ_DIRECT: the experts read m->xn itself (qw_nvfp4_gemv), so the core's copy into m->moe_xq is skipped
-    bool expert_input_ready(const stbl_model *m, int il) const override { return qw_of(m)->xsw.xq_direct; }
+    // STBL_QW_XQ_DIRECT: the experts read m->xn itself (qw_nvfp4_gemv), so the core's copy into m->moe_xq is skipped; STBL_QW_XIN_EARLY:
+    // shared_ffn queued that copy already
+    bool expert_input_ready(const stbl_model *m, int il) const override { return qw_of(m)->xsw.xq_direct || qw_of(m)->xin_early; }
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;
     bool guesses() const override { return guess_ok; }
