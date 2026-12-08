@@ -1786,6 +1786,79 @@ def check_budget(ckpt):
         serve.Engine.close_thinking = keep
 
 
+# ---- a reply cut inside its thinking: the same split streamed or not; each model's format
+DS_STANDIN = '''"""A stand-in for DeepSeek-V4.1's encoding/encoding.py (the checkpoint's own; not on this machine): its names, a prompt that
+opens (thinking) or closes (chat) the thinking block, and a parse that splits at the end of thinking."""
+eos_token, thinking_end_token, dsml_token, tool_calls_block_name = "<|end_of_sentence|>", "</think>", "|DSML|", "function_calls"
+
+
+def encode_messages(msgs, thinking_mode="chat"):
+    return "".join(f"<|User|>{m['content']}" for m in msgs) + "<|Assistant|>" + ("<think>" if thinking_mode.startswith("thinking") else "</think>")
+
+
+def parse_message_from_completion_text(text, thinking_mode):
+    text = text.removesuffix(eos_token)
+    r, sep, c = text.partition(thinking_end_token)
+    return {"role": "assistant", "content": (c if sep else text).strip(), "reasoning_content": r.strip() if sep else "", "tool_calls": []}
+'''
+
+
+def check_think_cut(ckpt):
+    m = [{"role": "user", "content": "think briefly"}]
+    TK = {"chat_template_kwargs": {"enable_thinking": True}}
+    thought = "hmm, let me work this out step by step"
+
+    def both(req, text):
+        """(message, the stream's reasoning and content joined) of one request on a new engine scripted to say text."""
+        e = make_engine(ckpt)
+        h = Http(e)
+        try:
+            script(e, text)
+            c1, r1 = h.post("/v1/chat/completions", req)
+            script(e, text)
+            c2, ev, _ = h.stream(req)
+        finally:
+            h.close()
+        deltas = [x["choices"][0]["delta"] for x in ev if isinstance(x, dict) and x.get("choices")]
+        joined = {k: "".join(d.get(k) or "" for d in deltas) for k in ("reasoning_content", "content")}
+        return c1, c2, r1["choices"][0]["message"], joined
+
+    c1, c2, msg, st = both({"messages": m, "max_tokens": 12, **TK}, thought + "\n</think>\n\nThe answer.")
+    say("think_cut.split_as_stream", c1 == c2 == 200 and msg["content"] == "" == st["content"] and msg["reasoning_content"] == thought[:12].strip()
+        and st["reasoning_content"].strip() == msg["reasoning_content"],
+        f"max_tokens 12 inside the thinking: non-stream reasoning {msg['reasoning_content']!r}, content {msg['content']!r}; "
+        f"stream reasoning {st['reasoning_content']!r}, content {st['content']!r}")
+    c1, c2, msg, st = both({"messages": m, "max_tokens": 300, **TK}, thought + "\n</think>\n\nThe answer.")
+    say("think_cut.closed_unchanged", msg["reasoning_content"] == thought and msg["content"] == "The answer." and st["content"].strip() == "The answer."
+        and st["reasoning_content"].strip() == thought, f"closed thinking: {msg['reasoning_content']!r} / {msg['content']!r}")
+    c1, c2, msg, st = both({"messages": m, "max_tokens": 12}, "Plain answer, no thinking at all.")
+    say("think_cut.chat_unchanged", msg["content"] == "Plain answer" and msg.get("reasoning_content") in (None, "") and st["content"] == "Plain answer"
+        and not st["reasoning_content"], f"chat mode cut: {msg['content']!r}, stream {st['content']!r}")
+    # each model's format: a reply cut inside the thinking is all reasoning; a closed one splits; chat mode is all content
+    work = tempfile.mkdtemp(prefix="stbl-test-think-")
+    fmts = {"qwen4_exp": ckpt}
+    for t in ("glm5_next", "hy_v4_flash", "deepseek_v41"):
+        d = os.path.join(work, t)
+        os.makedirs(os.path.join(d, "encoding"))
+        json.dump({"model_type": t}, open(os.path.join(d, "config.json"), "w"))
+        if t == "deepseek_v41":
+            open(os.path.join(d, "encoding", "encoding.py"), "w").write(DS_STANDIN)
+        fmts[t] = d
+    tok = FakeTok()
+    for t, d in fmts.items():
+        e = make_engine(d)
+        end = e.E.thinking_end
+        cut = e.parse(tok.encode(thought), "thinking")
+        whole = e.parse(tok.encode(thought + end + "The answer."), "thinking")
+        chat_m = e.parse(tok.encode("The answer."), "chat")
+        say(f"think_cut.parse_{t}", cut["reasoning_content"] == thought and cut["content"] == "" and whole["reasoning_content"] == thought
+            and whole["content"] == "The answer." and chat_m["content"] == "The answer." and not chat_m["reasoning_content"],
+            f"cut {cut['reasoning_content'][:20]!r} / {cut['content']!r}; closed {whole['content']!r}; chat {chat_m['content']!r}")
+    e = make_engine(ckpt)
+    cut = e.E.parse(thought + e.E.eos_token, "thinking")  # counter-example: the model's parse alone, as serve took it before the rule
+    caught("think_cut.not_moved", cut["reasoning_content"] != thought, f"the model's parse alone: content {cut['content'][:20]!r}")
+
+
 # ---- /v1/completions logprobs (an integer: the top alternatives per token)
 def check_cmpl_lp(ckpt):
     import serve
@@ -2245,7 +2318,7 @@ def main():
               "tools": check_tools, "defaults": check_defaults, "limits": check_limits, "stop": check_stop, "misc": check_misc, "p4": check_p4, "shift": check_shift,
               "lenient": check_lenient, "light": check_light, "json_cut": check_json_cut,
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
-              "procs": check_procs, "budget": check_budget, "cmpl_lp": check_cmpl_lp,
+              "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():

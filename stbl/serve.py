@@ -1108,6 +1108,10 @@ class Engine:
             msg = self.E.parse(text if out[-1] in self.eos_ids else text + eos, think, tools)
         except Exception:  # noqa: BLE001  (not the model's format: the raw text)
             msg = {"role": "assistant", "content": text[:-len(eos)] if text.endswith(eos) else text, "reasoning_content": "", "tool_calls": []}
+        if think.startswith("thinking") and self.E.thinking_end not in text:  # the thinking never closed (cut by max_tokens or a
+            # stop): all of it is reasoning, as the stream (Streamer.deltas) and vLLM's reasoning parsers give it
+            body = text[:-len(eos)] if text.endswith(eos) else text
+            msg = {"role": "assistant", "content": "", "reasoning_content": body.strip(), "tool_calls": []}
         if not calls and msg.get("tool_calls"):
             body, end = text[:-len(eos)] if text.endswith(eos) else text, self.E.thinking_end
             msg["content"], msg["tool_calls"] = (body.partition(end)[2] if end in body else body).strip(), []
