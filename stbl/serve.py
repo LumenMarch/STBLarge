@@ -1442,6 +1442,7 @@ class Handler(BaseHTTPRequestHandler):
     eng: Engine = None  # None while the model loads
     api_key = None
     resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
+    strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
 
     def log_message(self, fmt, *args):
         pass
@@ -1919,6 +1920,9 @@ def main(prepare=None):
                     "directory name); responses carry the request's, else the first")
     ap.add_argument("--responses-store", type=int, default=256, metavar="N",
                     help="/v1/responses: keep the last N responses in memory for previous_response_id and GET /v1/responses/{id} (least recently used dropped; a request with \"store\": false is not kept; 0: none)")
+    ap.add_argument("--responses-strict-tools", action="store_true",
+                    help="/v1/responses: a tool the API's own servers run (web_search, file_search, mcp, ...) is a 400 instead of "
+                         "skipped (logged, not echoed in the response's tools)")
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     a = ap.parse_args()
     if prepare is None:
@@ -1932,7 +1936,7 @@ def main(prepare=None):
     reserve = apply_reserve(a.reserve, a.mode, a.ctx, "agent")
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
-    Handler.resp_store = responses_api.Store(a.responses_store)
+    Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     try:  # before the load: a port in use costs no memory
         httpd = ThreadingHTTPServer((a.host, a.port), Handler)
     except OSError as e:

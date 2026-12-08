@@ -10,8 +10,9 @@ Request fields taken:
   instructions          a system message first (not carried over to a later response, as the API has it)
   previous_response_id  the stored conversation of that response (its input and output) goes first
   store                 (default true) keep this response for previous_response_id and GET; false: not kept
-  tools                 type "function" (name, description, parameters, strict)
-  tool_choice           "auto", "none", "required", {"type": "function", "name"}
+  tools                 function; custom (a function of one string "input"; calls come back as custom_tool_call); namespace
+                        (its functions as "<namespace>__<name>"); the tools the API's own servers run are skipped (ToolMap)
+  tool_choice           "auto", "none", "required", {"type": "function" / "custom", "name"}
   parallel_tool_calls   false: a forced call ("required") is one call
   reasoning             effort: the chat template's reasoning effort; "none": no thinking. summary: echoed (the reasoning
                         comes back whole, as reasoning_text)
@@ -22,8 +23,8 @@ Request fields taken:
                         *.done, output_item.done, completed / incomplete; error then failed for an error after the start)
   metadata, user, prompt_cache_key, safety_identifier, service_tier, include, stream_options: taken, echoed or ignored
 serve's own keys go through as on chat (seed, top_k, min_p, stop, penalties, logit_bias, chat_template_kwargs, ...).
-A 400 names what is not taken: other tool types (custom, web_search, file_search, mcp, local_shell, ...), tool_choice
-allowed_tools and the built-in tools' forms, background, conversation, prompt, input_file parts, item types without a chat form.
+A 400 names what is not taken: tool_choice allowed_tools and the built-in tools' forms, background, conversation, prompt,
+input_file parts, item types without a chat form (built-in tool calls in the input are history only: skipped).
 """
 
 import json
@@ -36,6 +37,10 @@ CHAT_KEYS = ("seed", "top_k", "min_p", "stop", "stop_token_ids", "repetition_pen
              "logit_bias", "min_tokens", "bad_words", "chat_template_kwargs", "thinking_budget", "draft_accept_ratio",
              "context_shift", "guided_choice", "structured_outputs")
 NOT_TAKEN = ("background", "conversation", "prompt")
+CUSTOM_INPUT = "input"  # a custom tool's text, as the one string parameter of its function shim (vLLM's key)
+CUSTOM_PARAMS = {"type": "object", "properties": {CUSTOM_INPUT: {"type": "string", "description": "The freeform text payload for this tool."}},
+                 "required": [CUSTOM_INPUT]}
+HISTORY_ONLY = ("web_search_call", "file_search_call", "image_generation_call", "code_interpreter_call")
 
 
 class Store:
@@ -132,20 +137,23 @@ def to_messages(items):
                 a.pop("_open")
                 a = turn()
             a["reasoning_content"] = a.get("reasoning_content", "") + r
-        elif t == "function_call":
+        elif t in ("function_call", "custom_tool_call"):
             if not isinstance(it.get("name"), str) or not isinstance(it.get("call_id"), str):
-                raise ValueError(f"input[{i}]: a function_call needs name and call_id")
+                raise ValueError(f"input[{i}]: a {t} needs name and call_id")
+            args = it.get("arguments") or "{}" if t == "function_call" else json.dumps({CUSTOM_INPUT: it.get("input") or ""}, ensure_ascii=False)
             turn().setdefault("tool_calls", []).append(
-                {"id": it["call_id"], "type": "function", "function": {"name": it["name"], "arguments": it.get("arguments") or "{}"}})
-        elif t == "function_call_output":
+                {"id": it["call_id"], "type": "function", "function": {"name": flat(it.get("namespace"), it["name"]), "arguments": args}})
+        elif t in ("function_call_output", "custom_tool_call_output"):
             if not isinstance(it.get("call_id"), str):
-                raise ValueError(f"input[{i}]: a function_call_output needs call_id")
+                raise ValueError(f"input[{i}]: a {t} needs call_id")
             out = it.get("output")
             msgs.append({"role": "tool", "tool_call_id": it["call_id"],
                          "content": out if isinstance(out, str) else _parts(out or [], f"input[{i}].output")})
+        elif t in HISTORY_ONLY:  # a built-in tool's call, run by the API's own servers: history metadata (Ollama's reading)
+            continue
         else:
             raise ValueError(f"input[{i}]: item type {t!r} is not supported (message, function_call, function_call_output, "
-                             "reasoning are)")
+                             "custom_tool_call, custom_tool_call_output, reasoning are)")
     for m in msgs:
         m.pop("_open", None)
     return msgs
@@ -162,31 +170,84 @@ def lead_system(msgs):
     return [{"role": "system", "content": "\n\n".join(t for t in texts if t)}] + msgs[k:]
 
 
-def tools_of(tools):
-    """Chat tools of Responses function tools; a 400 for other tool types."""
-    if tools is None:
-        return None
-    if not isinstance(tools, list):
-        raise ValueError("tools must be a list")
-    out = []
-    for i, t in enumerate(tools):
-        if not isinstance(t, dict) or t.get("type") != "function":
-            raise ValueError(f"tools[{i}]: tool type {t.get('type') if isinstance(t, dict) else t!r} is not supported (function is)")
-        if not isinstance(t.get("name"), str):
-            raise ValueError(f"tools[{i}]: a function tool needs a name")
-        f = {"name": t["name"], "description": t.get("description") or "", "parameters": t.get("parameters") or {"type": "object", "properties": {}}}
-        if t.get("strict") is not None:
-            f["strict"] = t["strict"]
-        out.append({"type": "function", "function": f})
-    return out or None
+def flat(namespace, name):
+    """A namespace's function as one chat function name (vLLM's flattening)."""
+    return f"{namespace}__{name}" if namespace else name
+
+
+def _function(t, name, where):
+    if not isinstance(t.get("name"), str):
+        raise ValueError(f"{where}: a function tool needs a name")
+    f = {"name": name, "description": t.get("description") or "", "parameters": t.get("parameters") or {"type": "object", "properties": {}}}
+    if t.get("strict") is not None:
+        f["strict"] = t["strict"]
+    return {"type": "function", "function": f}
+
+
+class ToolMap:
+    """The request's tools as the chat path's function tools, and the way back for the calls:
+      function    as it is
+      custom      (freeform text input) a function of one required string "input" (vLLM's shim); a call comes back as a
+                  custom_tool_call with that string. A grammar format is not enforced (the text is the model's own)
+      namespace   its function tools, each named "<namespace>__<name>" (vLLM's flattening); a call comes back as a
+                  function_call with name and namespace
+      other       (web_search, file_search, code_interpreter, image_generation, mcp, computer use, local_shell, shell,
+                  apply_patch, tool_search, ...: tools the API's own servers run) skipped and logged, as vLLM and llama.cpp
+                  skip them; they are not echoed in the response's tools. strict (--responses-strict-tools): a 400 instead
+    """
+
+    def __init__(self, tools, strict=False):
+        self.chat, self.kept, self.skipped, self.custom, self.ns = [], [], [], set(), {}
+        if tools is None:
+            return
+        if not isinstance(tools, list):
+            raise ValueError("tools must be a list")
+        for i, t in enumerate(tools):
+            typ = t.get("type") if isinstance(t, dict) else None
+            if typ == "function":
+                self.chat.append(_function(t, t.get("name"), f"tools[{i}]"))
+            elif typ == "custom":
+                if not isinstance(t.get("name"), str):
+                    raise ValueError(f"tools[{i}]: a custom tool needs a name")
+                self.custom.add(t["name"])
+                self.chat.append({"type": "function", "function": {"name": t["name"], "description": t.get("description") or "",
+                                                                   "parameters": CUSTOM_PARAMS}})
+            elif typ == "namespace" and isinstance(t.get("tools"), list):
+                for j, c in enumerate(t["tools"]):
+                    if isinstance(c, dict) and c.get("type") == "function" and isinstance(c.get("name"), str):
+                        self.ns[flat(t.get("name"), c["name"])] = (t.get("name"), c["name"])
+                        self.chat.append(_function(c, flat(t.get("name"), c["name"]), f"tools[{i}].tools[{j}]"))
+            else:
+                if strict:
+                    raise ValueError(f"tools[{i}]: tool type {typ!r} is not supported (function, custom, namespace are)")
+                self.skipped.append(typ)
+                continue
+            self.kept.append(t)
+
+    def item(self, call):
+        """The output item of a chat tool call {"id", "function": {"name", "arguments"}}."""
+        name, args = call["function"]["name"], call["function"]["arguments"]
+        if name in self.custom:
+            try:
+                v = json.loads(args).get(CUSTOM_INPUT, "")
+            except (ValueError, AttributeError):
+                v = args
+            return {"type": "custom_tool_call", "id": "ctc_" + uuid.uuid4().hex[:24], "call_id": call["id"], "name": name,
+                    "input": v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}
+        it = {"type": "function_call", "id": "fc_" + uuid.uuid4().hex[:24], "call_id": call["id"], "name": name, "arguments": args,
+              "status": "completed"}
+        if name in self.ns:
+            it["namespace"], it["name"] = self.ns[name]
+        return it
 
 
 def tool_choice_of(tc):
     if tc is None or tc in ("auto", "none", "required"):
         return tc
-    if isinstance(tc, dict) and tc.get("type") == "function" and isinstance(tc.get("name"), str):
-        return {"type": "function", "function": {"name": tc["name"]}}
-    raise ValueError(f"tool_choice {json.dumps(tc)} is not supported (\"auto\", \"none\", \"required\", {{\"type\": \"function\", \"name\": ...}} are)")
+    if isinstance(tc, dict) and tc.get("type") in ("function", "custom") and isinstance(tc.get("name"), str):
+        return {"type": "function", "function": {"name": flat(tc.get("namespace"), tc["name"])}}
+    raise ValueError(f"tool_choice {json.dumps(tc)} is not supported (\"auto\", \"none\", \"required\", {{\"type\": \"function\" or "
+                     "\"custom\", \"name\": ...}} are)")
 
 
 def format_of(text):
@@ -208,8 +269,9 @@ def format_of(text):
     raise ValueError(f"text.format {json.dumps(f)} is not supported (text, json_object, json_schema are)")
 
 
-def to_chat(req, store):
-    """(chat request, the conversation before its instructions: previous response's and this input's messages)."""
+def to_chat(req, store, tm):
+    """(chat request, the conversation before its instructions: previous response's and this input's messages); tm: the
+    request's ToolMap."""
     for k in NOT_TAKEN:
         if req.get(k):
             raise ValueError(f"{k} is not supported")
@@ -226,7 +288,7 @@ def to_chat(req, store):
     if instr is not None and not isinstance(instr, str):
         raise ValueError("instructions must be a string")
     msgs = lead_system(([{"role": "system", "content": instr}] if instr else []) + conv)
-    chat = {"messages": msgs, "tools": tools_of(req.get("tools"))}
+    chat = {"messages": msgs, "tools": tm.chat or None}
     tc = tool_choice_of(req.get("tool_choice"))
     if tc is not None:
         chat["tool_choice"] = tc
@@ -271,9 +333,9 @@ def reasoning_tokens(out, think_end, thinking):
 class Events:
     """A response's stream events (each with its sequence_number) and its output items, built as the completion grows."""
 
-    def __init__(self, h, resp):
-        self.h, self.resp, self.seq, self.items, self.open = h, resp, 0, [], None  # open: the item being streamed
-        self.ws = ""  # the open item's trailing whitespace, held back
+    def __init__(self, h, resp, tm):
+        self.h, self.resp, self.seq, self.items, self.open, self.tm = h, resp, 0, [], None, tm  # open: the item being streamed
+        self.ws, self.cbuf = "", ""  # the open item's trailing whitespace, held back; a custom call's arguments so far
 
     def send(self, typ, **fields):
         self.h.event(typ, {"type": typ, "sequence_number": self.seq, **fields})
@@ -287,14 +349,20 @@ class Events:
         """Opens a new output item (closing the open one)."""
         self.close()
         oi = len(self.items)
-        iid = {"reasoning": "rs_", "message": "msg_", "function_call": "fc_"}[kind] + uuid.uuid4().hex[:24]
+        name = extra.get("name")
+        if kind == "function_call" and name in self.tm.custom:  # a custom tool's call: its input comes whole at the end
+            kind, self.cbuf = "custom_tool_call", ""
+        iid = {"reasoning": "rs_", "message": "msg_", "function_call": "fc_", "custom_tool_call": "ctc_"}[kind] + uuid.uuid4().hex[:24]
         if kind == "reasoning":
             it = {"type": "reasoning", "id": iid, "summary": [], "content": [], "status": "in_progress"}
         elif kind == "message":
             it = {"type": "message", "id": iid, "status": "in_progress", "role": "assistant", "content": []}
+        elif kind == "custom_tool_call":
+            it = {"type": "custom_tool_call", "id": iid, "call_id": extra["call_id"], "name": name, "input": ""}
         else:
-            it = {"type": "function_call", "id": iid, "call_id": extra["call_id"], "name": extra["name"], "arguments": "",
-                  "status": "in_progress"}
+            it = {"type": "function_call", "id": iid, "call_id": extra["call_id"], "name": name, "arguments": "", "status": "in_progress"}
+            if name in self.tm.ns:
+                it["namespace"], it["name"] = self.tm.ns[name]
         self.items.append(it)
         self.open = it
         self.send("response.output_item.added", output_index=oi, item=json.loads(json.dumps(it)))
@@ -327,6 +395,9 @@ class Events:
 
     def args(self, piece):
         it = self.open
+        if it["type"] == "custom_tool_call":
+            self.cbuf += piece
+            return
         it["arguments"] += piece
         self.send("response.function_call_arguments.delta", item_id=it["id"], output_index=len(self.items) - 1, delta=piece)
 
@@ -344,13 +415,19 @@ class Events:
             self.send("response.output_text.done", item_id=it["id"], output_index=oi, content_index=0, text=p["text"],
                       logprobs=p.get("logprobs") or [])
             self.send("response.content_part.done", item_id=it["id"], output_index=oi, content_index=0, part=p)
+        elif it["type"] == "custom_tool_call":
+            it["input"] = self.tm.item({"id": it["call_id"], "function": {"name": it["name"], "arguments": self.cbuf}})["input"]
+            if it["input"]:
+                self.send("response.custom_tool_call_input.delta", item_id=it["id"], output_index=oi, delta=it["input"])
+            self.send("response.custom_tool_call_input.done", item_id=it["id"], output_index=oi, input=it["input"])
         else:
             self.send("response.function_call_arguments.done", item_id=it["id"], output_index=oi, arguments=it["arguments"])
-        it["status"] = status if it["type"] != "reasoning" else "completed"
+        if it["type"] != "custom_tool_call":
+            it["status"] = status if it["type"] != "reasoning" else "completed"
         self.send("response.output_item.done", output_index=oi, item=it)
 
 
-def output_items(msg, finish, lp_entries):
+def output_items(msg, finish, lp_entries, tm):
     """The output items of a final chat message (not streamed)."""
     items = []
     if msg.get("reasoning_content"):
@@ -362,9 +439,7 @@ def output_items(msg, finish, lp_entries):
             part["logprobs"] = lp_entries
         items.append({"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "status": "incomplete" if finish == "length" else "completed",
                       "role": "assistant", "content": [part]})
-    for c in msg.get("tool_calls") or []:
-        items.append({"type": "function_call", "id": "fc_" + uuid.uuid4().hex[:24], "call_id": c["id"], "name": c["function"]["name"],
-                      "arguments": c["function"]["arguments"], "status": "completed"})
+    items += [tm.item(c) for c in msg.get("tool_calls") or []]
     return items
 
 
@@ -376,35 +451,39 @@ def assistant_of(items):
             m["reasoning_content"] = "".join(p["text"] for p in it["content"])
         elif it["type"] == "message":
             m["content"] = "".join(p.get("text", "") for p in it["content"])
-        elif it["type"] == "function_call":
+        elif it["type"] in ("function_call", "custom_tool_call"):
+            args = it["arguments"] if it["type"] == "function_call" else json.dumps({CUSTOM_INPUT: it["input"]}, ensure_ascii=False)
             m.setdefault("tool_calls", []).append({"id": it["call_id"], "type": "function",
-                                                   "function": {"name": it["name"], "arguments": it["arguments"]}})
+                                                   "function": {"name": flat(it.get("namespace"), it["name"]), "arguments": args}})
     return m
 
 
-def shell(req, rid, created, model):
-    """The response object's fields that echo the request (status in_progress, no output yet)."""
+def shell(req, rid, created, model, tm):
+    """The response object's fields that echo the request (status in_progress, no output yet; the tools taken)."""
     return {"id": rid, "object": "response", "created_at": created, "status": "in_progress", "error": None, "incomplete_details": None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"), "model": model,
             "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True), "previous_response_id": req.get("previous_response_id"),
             "reasoning": {"effort": (req.get("reasoning") or {}).get("effort"), "summary": (req.get("reasoning") or {}).get("summary")},
             "store": req.get("store", True), "temperature": req.get("temperature"), "text": req.get("text") or {"format": {"type": "text"}},
-            "tool_choice": req.get("tool_choice") or "auto", "tools": req.get("tools") or [], "top_p": req.get("top_p"),
+            "tool_choice": req.get("tool_choice") or "auto", "tools": tm.kept, "top_p": req.get("top_p"),
             "truncation": req.get("truncation") or "disabled", "usage": None, "user": req.get("user"), "metadata": req.get("metadata") or {}}
 
 
 def handle(h, S, req, sid, stream, given):
     """POST /v1/responses on Handler h (serve module S), inside the engine's exclusive section."""
     eng = h.eng
-    chat, conv = to_chat(req, h.resp_store)
+    tm = ToolMap(req.get("tools"), h.strict_tools)
+    chat, conv = to_chat(req, h.resp_store, tm)
+    if tm.skipped:
+        S.log(f"{sid} response: tools skipped (run by the API's own servers, not here): {', '.join(map(str, tm.skipped))}")
     rid, created = "resp_" + uuid.uuid4().hex[:24], int(time.time())
-    resp = shell(req, rid, created, S.served_name(req))
+    resp = shell(req, rid, created, S.served_name(req), tm)
     think = eng.think_of(chat)
     tools, calls = chat.get("tools"), S.tool_choice(chat)
     forced = S.gen_opts.forced_tools(tools, chat.get("tool_choice"), chat.get("parallel_tool_calls", True))
     emit, ev = None, None
     if stream:
-        ev = h.resp_events = Events(h, resp)
+        ev = h.resp_events = Events(h, resp, tm)
         stopper = S.Stopper.of(chat, eng.tok)
         sm = S.Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else ())
         lp_sent = [0]
@@ -448,7 +527,7 @@ def handle(h, S, req, sid, stream, given):
     if "lenient_tokens" in st:
         usage["lenient_tokens"] = st["lenient_tokens"]
     if not stream:
-        items = output_items(msg, finish, S.logprob_entries(eng.tok, lp) if lp is not None else None)
+        items = output_items(msg, finish, S.logprob_entries(eng.tok, lp) if lp is not None else None, tm)
     else:
         for k, v in sm.deltas(out + ([] if out[-1] in eng.eos_ids else [eng.eos])):  # what was held back, now final
             if k == "reasoning_content":
@@ -466,14 +545,15 @@ def handle(h, S, req, sid, stream, given):
             for c in msg["tool_calls"]:
                 ev.item("function_call", call_id=c["id"], name=c["function"]["name"])
                 ev.args(c["function"]["arguments"])
-        if not any(it["type"] in ("message", "function_call") for it in ev.items):  # an empty answer: an empty message, as not streamed
+        if not any(it["type"] in ("message", "function_call", "custom_tool_call") for it in ev.items):  # an empty answer: an empty message, as not streamed
             ev.item("message")
         if lp is not None and ev.open is not None and ev.open["type"] == "message":
             ev.open["content"][0]["logprobs"] = S.logprob_entries(eng.tok, lp)
         ev.close("incomplete" if finish == "length" else "completed")
         items = ev.items
     resp.update(status="incomplete" if finish == "length" else "completed", output=items, usage=usage,
-                incomplete_details={"reason": "max_output_tokens"} if finish == "length" else None, stbl=st)
+                incomplete_details={"reason": "max_output_tokens"} if finish == "length" else None,
+                stbl={**st, "skipped_tools": tm.skipped} if tm.skipped else st)
     resp["completed_at"] = int(time.time()) if finish != "length" else None
     if req.get("store", True):
         h.resp_store.put(rid, resp, conv + [assistant_of(items)])

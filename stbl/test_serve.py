@@ -2358,7 +2358,11 @@ def stream_ok(evs, final):
     items_ok = added == list(range(len(final["output"]))) and [d["output_index"] for d in done] == added and [d["item"] for d in done] == final["output"]
     text_ok = True
     for it in final["output"]:
-        if it["type"] == "function_call":
+        if it["type"] == "custom_tool_call":
+            j = "".join(d["delta"] for _, d in evs if d["type"] == "response.custom_tool_call_input.delta" and d["item_id"] == it["id"])
+            fin = [d["input"] for _, d in evs if d["type"] == "response.custom_tool_call_input.done" and d["item_id"] == it["id"]]
+            text_ok &= fin == [j] == [it["input"]]
+        elif it["type"] == "function_call":
             j = "".join(d["delta"] for _, d in evs if d["type"] == "response.function_call_arguments.delta" and d["item_id"] == it["id"])
             fin = [d["arguments"] for _, d in evs if d["type"] == "response.function_call_arguments.done" and d["item_id"] == it["id"]]
             text_ok &= fin == [j] == [it["arguments"]]
@@ -2491,10 +2495,60 @@ def check_responses(ckpt):
             strip = lambda o: [{k: v for k, v in it.items() if k not in ("id", "call_id")} for it in o]  # noqa: E731
             same = strip(fin["output"]) == strip(ns["output"]) and fin.get("usage", {}).get("output_tokens") == ns["usage"]["output_tokens"]
             say(f"responses.stream_{name}", c2 == 200 and ok and same, f"{detail}; same output as not streamed {same}")
+        # tools the API's own servers run: skipped (not echoed, listed in stbl), the answer the one without them; strict: 400
+        body = {"input": "weather?", "tools": [{"type": "web_search"}] + RTOOLS + [{"type": "mcp", "server_label": "x"}], "max_output_tokens": 30, "store": False}
+        c, rs1 = post(body)
+        c2, rs2 = post({**body, "tools": RTOOLS})
+        serve.Handler.strict_tools = True
+        c3, rs3 = post(body)
+        serve.Handler.strict_tools = False
+        say("responses.builtin_skipped", c == c2 == 200 and out_text(rs1) == out_text(rs2) and rs1["tools"] == RTOOLS
+            and rs1["stbl"].get("skipped_tools") == ["web_search", "mcp"] and c3 == 400 and "web_search" in rs3["error"]["message"],
+            f"codes {c}, {c2}; echoed {[t['type'] for t in rs1.get('tools', [])]}, skipped {rs1.get('stbl', {}).get('skipped_tools')}; "
+            f"strict {c3} {rs3.get('error', {}).get('message', '')[:60]!r}")
+        # custom (freeform) tools: a function of one string "input"; the call comes back as custom_tool_call
+        ctool = [{"type": "custom", "name": "apply_patch", "description": "edit files"}]
+        patch = "*** Begin Patch\n*** Update File: a.py\n-x\n+y\n*** End Patch"
+        script(eng, call_text("apply_patch", [("input", patch)]))
+        c, rc = post({"input": "fix a.py", "tools": ctool, "max_output_tokens": 300})
+        script(eng, None)
+        cc = [it for it in rc["output"] if it["type"] == "custom_tool_call"]
+        say("responses.custom_call", c == 200 and len(cc) == 1 and cc[0]["name"] == "apply_patch" and cc[0]["input"] == patch, f"{cc}")
+        shim = [{"type": "function", "function": {"name": "apply_patch", "description": "edit files", "parameters": responses_api.CUSTOM_PARAMS}}]
+        hc = [{"role": "user", "content": "fix a.py"}, {"role": "assistant", "content": "", "tool_calls": [{"id": cc[0]["call_id"], "type": "function",
+              "function": {"name": "apply_patch", "arguments": json.dumps({"input": patch})}}]}, {"role": "tool", "tool_call_id": cc[0]["call_id"], "content": "done"}]
+        mc, _, _ = chat_ref(ckpt, {"messages": hc, "tools": shim, "max_tokens": 20})
+        c, rc2 = post({"previous_response_id": rc["id"], "input": [{"type": "custom_tool_call_output", "call_id": cc[0]["call_id"], "output": "done"}],
+                       "tools": ctool, "max_output_tokens": 20})
+        c3, rc3 = post({"input": [{"role": "user", "content": "fix a.py"}, {"type": "custom_tool_call", "call_id": cc[0]["call_id"], "name": "apply_patch", "input": patch},
+                                  {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+                                  {"type": "custom_tool_call_output", "call_id": cc[0]["call_id"], "output": "done"}], "tools": ctool, "max_output_tokens": 20, "store": False})
+        say("responses.custom_output", c == c3 == 200 and out_text(rc2) == mc["content"] == out_text(rc3)
+            and (rc2.get("stbl") or {}).get("how", "").startswith("resumed"), f"how {(rc2.get('stbl') or {}).get('how')!r}, as items equal {out_text(rc3) == mc['content']}")
+        script(eng, call_text("apply_patch", [("input", patch)]))
+        c, raw = h.post("/v1/responses", {"input": "fix a.py", "tools": ctool, "max_output_tokens": 300, "stream": True, "store": False}, raw=True)
+        script(eng, None)
+        evs = sse_events(raw)
+        ok, detail = stream_ok(evs, evs[-1][1]["response"])
+        say("responses.custom_stream", ok and [it["input"] for it in evs[-1][1]["response"]["output"] if it["type"] == "custom_tool_call"] == [patch], detail)
+        # namespace: its functions as <namespace>__<name>; the call comes back with name and namespace
+        ntool = [{"type": "namespace", "name": "fs", "description": "files", "tools": [{"type": "function", "name": "read", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}}}}, {"type": "web_search"}]}]
+        script(eng, call_text("fs__read", [("path", "a.py")]))
+        c, rn = post({"input": "read a.py", "tools": ntool, "max_output_tokens": 200})
+        script(eng, None)
+        fn = [it for it in rn["output"] if it["type"] == "function_call"]
+        hn = {"input": [{"role": "user", "content": "read a.py"}, {"type": "function_call", "call_id": fn[0]["call_id"] if fn else "c", "name": "read",
+                                                                  "namespace": "fs", "arguments": '{"path": "a.py"}'},
+                        {"type": "function_call_output", "call_id": fn[0]["call_id"] if fn else "c", "output": "x = 1"}], "tools": ntool, "max_output_tokens": 20, "store": False}
+        c2, rn2 = post(hn)
+        c3, rn3 = post({"previous_response_id": rn["id"], "input": hn["input"][2:], "tools": ntool, "max_output_tokens": 20})
+        say("responses.namespace", c == c2 == c3 == 200 and len(fn) == 1 and fn[0]["name"] == "read" and fn[0].get("namespace") == "fs"
+            and out_text(rn2) == out_text(rn3), f"{fn}, history as items = by previous id {out_text(rn2) == out_text(rn3)}")
         # what is not taken: a 400 in OpenAI's error format
-        bad = [{"input": "x", "tools": [{"type": "web_search"}]}, {"input": "x", "background": True}, {"input": "x", "previous_response_id": "resp_nope"},
+        bad = [{"input": "x", "tools": [{"type": "function"}]}, {"input": "x", "background": True}, {"input": "x", "previous_response_id": "resp_nope"},
                {"input": "x", "tools": RTOOLS, "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": []}},
-               {"input": [{"type": "custom_tool_call", "call_id": "c", "name": "p", "input": "x"}]}, {"input": "x", "text": {"format": {"type": "grammar"}}},
+               {"input": [{"type": "local_shell_call", "call_id": "c", "action": {}}]}, {"input": "x", "text": {"format": {"type": "grammar"}}},
                {"input": "x", "model": "no-such-model"}, {"input": [{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}]}]
         codes = [post(b) for b in bad]
         say("responses.refused", [c for c, _ in codes] == [400] * 6 + [404, 400] and all("message" in (r.get("error") or {}) for _, r in codes),
@@ -2519,8 +2573,8 @@ def check_responses(ckpt):
             responses_api.to_messages = keep
         keep = responses_api.to_chat
 
-        def carried(req, store):  # the previous response's instructions carried over
-            ch, conv = keep(req, store)
+        def carried(req, store, tm):  # the previous response's instructions carried over
+            ch, conv = keep(req, store, tm)
             if req.get("previous_response_id"):
                 ch["messages"] = [{"role": "system", "content": "Be brief."}] + ch["messages"]
             return ch, conv
@@ -2545,6 +2599,17 @@ def check_responses(ckpt):
         c, r0 = post({"input": "kept?", "max_output_tokens": 4})
         c2, _ = post({"previous_response_id": r0["id"], "input": "x"})
         caught("responses.not_stored", c2 == 400, f"previous of a response not kept: {c2}")
+        serve.Handler.resp_store = responses_api.Store(64)
+        keep = responses_api.ToolMap.__init__
+
+        def refuse(self, tools, strict=False):  # every tool type but function a 400 (the first version)
+            keep(self, tools, True)
+        responses_api.ToolMap.__init__ = refuse
+        try:
+            c, _ = post({"input": "weather?", "tools": [{"type": "web_search"}] + RTOOLS, "max_output_tokens": 8})
+            caught("responses.builtin_refused", c != 200, f"code {c}")
+        finally:
+            responses_api.ToolMap.__init__ = keep
     finally:
         script(eng, None)
         serve.Handler.resp_store = responses_api.Store(256)
