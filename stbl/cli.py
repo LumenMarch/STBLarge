@@ -31,12 +31,13 @@ def resolve(model, revision=None):
         return path, None
     from huggingface_hub import errors, snapshot_download
     import model_registry
-    repos = [v["repo"] for v in model_registry.MODELS.values()]
+    repos = [x["repo"] for v in model_registry.MODELS.values() for x in v.get("variants", [v])]
     offline = os.environ.get("HF_HUB_OFFLINE", "").upper() in ("1", "ON", "YES", "TRUE")
     try:
         if model not in repos:  # another repo: its config.json says whether it runs here, before its weights are fetched
             from huggingface_hub import hf_hub_download
-            model_registry.model_type(os.path.dirname(hf_hub_download(model, "config.json", revision=revision)))
+            d = os.path.dirname(hf_hub_download(model, "config.json", revision=revision))
+            model_registry.entry(model_registry.model_type(d), d)
         try:
             have = snapshot_download(model, revision=revision, local_files_only=True)
         except (errors.LocalEntryNotFoundError, errors.HFValidationError):
@@ -44,7 +45,8 @@ def resolve(model, revision=None):
         if have:
             print(f"stblarge: using the local copy of {model} at {have}", file=sys.stderr, flush=True)
         elif not offline:
-            size = next((v["download"] for v in model_registry.MODELS.values() if v["repo"] == model), "all of its weights")
+            _, v = model_registry.by_repo(model)
+            size = v["download"] if v else "all of its weights"
             print(f"stblarge: fetching {model} from Hugging Face ({size} the first time; a rerun resumes)", file=sys.stderr, flush=True)
         return snapshot_download(model, revision=revision), model
     except KeyboardInterrupt:
@@ -108,7 +110,7 @@ def convert(kind, argv):
     import model_registry
     import run
     t = model_registry.model_type(run.use_model(path))
-    pats = model_registry.MODELS[t].get("expert_tensors")
+    pats = model_registry.entry(t, path).get("expert_tensors")
     if not pats:
         raise SystemExit(f"{prog}: {t} declares no expert_tensors in its model.json")
     exe = os.path.join(HERE, exe_name)
@@ -349,7 +351,7 @@ def warn_copies(path, model, revision):
     """Before a load: a box on stderr naming each copy of the model's recipe that is not made or is stale (the engine then reads the
     checkpoint's own weights, more slowly, or refuses the stale copy) and the command that makes them."""
     import model_registry
-    steps = model_registry.MODELS[model_registry.model_type(path)].get("convert") or []
+    steps = model_registry.entry(model_registry.model_type(path), path).get("convert") or []
     ckpt = os.path.abspath(path).rstrip("/")
     bad = [(s, st, why) for s, st, why in copies_state(ckpt, steps) if st in ("to do", "stale") and not s.get("until") and not _elsewhere(s)]
     if bad:
@@ -375,19 +377,19 @@ def convert_model(argv):
     def say(text):
         print(f"stblarge convert: {text}", flush=True)
 
-    t = next((k for k, v in model_registry.MODELS.items() if v.get("repo") == a.model), None)
-    if t and not model_registry.MODELS[t].get("convert"):  # a repo id with nothing to make: no download
+    t, v = model_registry.by_repo(a.model)
+    if t and not v.get("convert"):  # a repo id with nothing to make: no download
         return say(f"{a.model} needs no copies: {again('run', a.model, a.revision)} reads its checkpoint as is")
     if t:  # a repo id: what the copies will need, before a download
-        need, made = space_gb(model_registry.MODELS[t]["convert"])
-        temp = sum(s["gb"] for s in model_registry.MODELS[t]["convert"] if s.get("until"))  # intermediate copies, deletable afterwards
+        need, made = space_gb(v["convert"])
+        temp = sum(s["gb"] for s in v["convert"] if s.get("until"))  # intermediate copies, deletable afterwards
         say(f"{a.model}: its copies take about {made - temp:.0f} GB beside the download"
             + (f" (and an intermediate copy of about {temp:.0f} GB that can be deleted afterwards)" if temp else "")
             + f" and need about {need:.0f} GB free while they are made")
     path, _ = resolve(a.model, a.revision)
     import run
     t = model_registry.model_type(run.use_model(path))  # a directory without config.json: the same hint as run and serve
-    steps = model_registry.MODELS[t].get("convert")
+    steps = model_registry.entry(t, path).get("convert")
     if not steps:
         return say(f"{t} needs no copies: {again('run', a.model, a.revision)} reads its checkpoint as is")
     ckpt = os.path.abspath(path).rstrip("/")

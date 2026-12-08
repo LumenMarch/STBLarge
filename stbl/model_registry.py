@@ -1,7 +1,8 @@
 """The per-model Python layer (S11 of the generic-engine migration; design 3.7): config.json's model_type (else its
 architectures[0]) names the model, as it names the engine's recipe (stbl/core/registry.cu). Its directory
 stbl/models/<model_type>/ holds model.json (its architectures[0], default checkpoint directory, Hugging Face repo and
-download size; "default": true for the model without --model / a MODEL argument), chat.py (Chat: the chat encoding) and
+download size; "default": true for the model without --model / a MODEL argument; one model_type with several checkpoints
+lists their own keys in "variants": entry()), chat.py (Chat: the chat encoding) and
 tools.py (Tools: a completion's reasoning, content and tool calls); Format(ckpt) puts the two together for run.py,
 serve.py and scripts/bench_suite.py. The models are the directories that have a model.json, found when this module loads."""
 
@@ -43,6 +44,40 @@ def model_type(ckpt):
         known = ", ".join(f"{k} ({v['architecture']})" for k, v in MODELS.items())
         raise SystemExit(f"{ckpt}/config.json: model_type {t!r} has no chat format here; supported: {known}")
     return t
+
+
+def quant_method(ckpt):
+    """The checkpoint's config.json quantization_config.quant_method (None without one)."""
+    with open(os.path.join(ckpt, "config.json")) as f:
+        return (json.load(f).get("quantization_config") or {}).get("quant_method")
+
+
+def entry(t, ckpt=None, repo=None):
+    """model_type t's model.json. One with "variants" (one model_type, several checkpoints: each variant its own "dir", "repo",
+    "download", "convert", ...) gives the variant that fits over the rest of its keys: by repo (a Hugging Face repo id) when
+    given, else by the checkpoint's quantization_config.quant_method (a variant's "quant_method"; none: no quantization_config)."""
+    v = MODELS[t]
+    if "variants" not in v:
+        return v
+    if repo is not None:
+        hit = [x for x in v["variants"] if x.get("repo") == repo]
+        what = f"repo {repo!r}"
+    else:
+        q = quant_method(ckpt)
+        hit = [x for x in v["variants"] if x.get("quant_method") == q]
+        what = f"{ckpt}/config.json quantization_config.quant_method {q!r}"
+    if not hit:
+        have = ", ".join(f"{x.get('repo')} (quant_method {x.get('quant_method')!r})" for x in v["variants"])
+        raise SystemExit(f"{t}: no variant for {what}; its model.json has {have}")
+    return {**{k: x for k, x in v.items() if k != "variants"}, **hit[0]}
+
+
+def by_repo(repo):
+    """(model_type, entry) of the model.json (or variant) whose repo is repo; (None, None) for none."""
+    for t, v in MODELS.items():
+        if repo and any(x.get("repo") == repo for x in v.get("variants", [v])):
+            return t, entry(t, repo=repo)
+    return None, None
 
 
 def _module(t, name):

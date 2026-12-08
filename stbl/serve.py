@@ -86,7 +86,7 @@ class Engine:
                "stbl_close": ([V], None), "stbl_state_size": ([V], ctypes.c_size_t),
                "stbl_state_save": ([V, V, ctypes.c_size_t], ctypes.c_int64), "stbl_state_load": ([V, V, ctypes.c_size_t], I),
                "stbl_pos": ([V], I), "stbl_cache_keys": ([V, V, I], I), "stbl_cache_warm": ([V, V, I], I),
-               "stbl_cache_free_slots": ([V], I)}
+               "stbl_cache_free_slots": ([V], I), "stbl_draft_leaf": ([V, P(I), P(I)], I), "stbl_rollback_path": ([V, I, I, I, I], I)}
         for name, (args, res) in sig.items():
             f = getattr(lib, name)
             f.argtypes, f.restype = args, res
@@ -244,15 +244,19 @@ class Engine:
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
                 n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
-            g = self.step_n([out[-1]] + list(d)[:n_d])
-            cost.add(n_d + 1, time.time() - t2)
+            ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
+            leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+            g = self.step_n([out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
+            cost.add(n_d + 1 + leaf, time.time() - t2)
             k = 0
             while k < n_d and d[k] == g[k]:
                 k += 1
-            keep = min(next((q + 1 for q in range(k + 1) if g[q] in self.eos_ids), k + 1), cap - len(out))
-            self.check(self.lib.stbl_rollback(self.m, keep))
+            kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
+            gk = g[:ld.value] + [g[n_d + 1]] if kept else g[:k + 1]
+            keep = min(next((q + 1 for q in range(len(gk)) if gk[q] in self.eos_ids), len(gk)), cap - len(out))
+            self.check(self.lib.stbl_rollback_path(self.m, keep, int(kept and keep == len(gk)), k, g[k] if k < n_d else -1))
             passes += 1
-            out += g[:keep]
+            out += gk[:keep]
             if emit:
                 emit(out)
         dec_s = time.time() - t0

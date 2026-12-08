@@ -244,6 +244,18 @@ def run(out_path, name, bench, lib_path, tokens=0):
     layerwise = os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0")  # 逐层预填充（stbl_prefill；=0 关）
     if layerwise:
         lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    has_leaf = hasattr(lib, "stbl_draft_leaf")  # 叶子（草稿头第 2 名，core/leaf.h；配方开关打开时才会挂）
+    if has_leaf:
+        lib.stbl_draft_leaf.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+        lib.stbl_rollback_path.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.stbl_leaf_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+
+    def leaf_stats():  # 叶子的累计计数（进程内）；没有叶子状态时 None
+        v = (ctypes.c_double * 11)()
+        if lib.stbl_leaf_stats(m, v, 11) != 11:
+            return None
+        return dict(zip(["rounds", "hung", "test", "kept", "ref_group", "ref_width", "notfound", "labels", "right", "T", "T0"],
+                        [round(x, 4) if i >= 9 else int(x) for i, x in enumerate(v)]))
 
     def check(r):
         if r < 0:
@@ -419,6 +431,7 @@ def run(out_path, name, bench, lib_path, tokens=0):
         if t == 0:
             h_run = h1
         m0, passes, t_draft, t_verify, verified = misses(), 0, 0.0, 0.0, 0
+        leaves, leaves_kept = 0, 0
         n_hist, res_n, res_s, res_ss, t256, n256 = [0] * 8, 0, 0.0, 0.0, None, 0  # 验证长度分布、代价拟合残差、前 256 token
         dh0, dm0 = ctypes.c_uint64(), ctypes.c_uint64()
         lib.stbl_draft_stats(m, ctypes.byref(dh0), ctypes.byref(dm0))
@@ -440,11 +453,14 @@ def run(out_path, name, bench, lib_path, tokens=0):
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
                 n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
-            buf, g = step_n([out[-1]] + list(d)[:n_d])
+            ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # 这一轮挂的叶子：验证 [token, 草稿, 叶子]
+            leaf = lazy and not nospec and has_leaf and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+            buf, g = step_n([out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
             dt = time.time() - t2
-            cost.add(n_d + 1, dt)
+            width = n_d + 1 + leaf
+            cost.add(width, dt)
             n_hist[min(n_d, 7)] += 1
-            r = dt - (ca + cs * (n_d + 1))
+            r = dt - (ca + cs * width)
             res_n, res_s, res_ss = res_n + 1, res_s + r, res_ss + r * r
             if os.environ.get("SUITE_PASSES"):
                 plog.append([n_d, 0, round((t2 - t1) * 1000, 2), round((time.time() - t2) * 1000, 2), [round(x, 3) for x in conf]])
@@ -452,19 +468,26 @@ def run(out_path, name, bench, lib_path, tokens=0):
             k = 0
             while k < n_d and d[k] == g[k]:
                 k += 1
-            keep = min(next((q + 1 for q in range(k + 1) if g[q] in eos_ids), k + 1), cap - len(out))
+            # 叶子被接受：第一处被拒正好在它的深度、主模型那里的 token 就是它；输出前 depth 个 token 再加叶子那一列的下一个
+            kept = leaf and k == ld.value - 1 and g[k] == lt.value
+            rows = list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1))
+            gk = [g[q] for q in rows]
+            leaves, leaves_kept = leaves + leaf, leaves_kept + kept
+            keep = min(next((q + 1 for q in range(len(gk)) if gk[q] in eos_ids), len(gk)), cap - len(out))
             if ref_keep:  # SUITE_REPLAY
                 if rnd >= len(ref_keep) or keep < ref_keep[rnd]:
                     sys.exit(f"suite: replay left its rounds at {rnd}")
                 keep = ref_keep[rnd]
             rnd += 1
-            if not nospec:  # SUITE_NOSPEC：一个位置的前向没有要退回的
+            if not nospec and has_leaf:  # 同 stbl_rollback；叶子被接受时把它的行挪到位，并给叶子的温度一个标签（第一处被拒的草稿与主模型的 token）
+                check(lib.stbl_rollback_path(m, keep, int(kept and keep == len(gk)), k, g[k] if k < n_d else -1))
+            elif not nospec:  # SUITE_NOSPEC：一个位置的前向没有要退回的
                 check(lib.stbl_rollback(m, keep))  # 引擎里只留下已输出 token 之前的位置（最后一个输出 token 尚未喂入）
             passes += 1
             if plog:
                 plog[-1][1] = k
-            out += g[:keep]
-            tops += [top(buf[q]) for q in range(keep)]
+            out += gk[:keep]
+            tops += [top(buf[q]) for q in rows[:keep]]
             if t256 is None and len(out) - 1 >= 256:
                 t256, n256 = time.time(), len(out) - 1
         dec_s = time.time() - t0
@@ -477,7 +500,8 @@ def run(out_path, name, bench, lib_path, tokens=0):
         st = {"turn": t, "prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "gen_tokens": len(out),
               "decode_s": round(dec_s, 3), "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None,
               "passes": passes, "tokens_per_pass": round((len(out) - 1) / max(passes, 1), 3),
-              "drafts_verified_per_pass": round(verified / max(passes, 1), 3),
+              "drafts_verified_per_pass": round(verified / max(passes, 1), 3), "leaves": leaves, "leaves_kept": leaves_kept,
+              **({"leaf_stats": leaf_stats()} if has_leaf else {}),
               "draft_ms": round(t_draft / max(passes, 1) * 1000, 1), "verify_ms": round(t_verify / max(passes, 1) * 1000, 1),
               "misses_per_token": round((misses() - m0) / steps, 2), "draft_misses_per_pass": round((dm.value - dm0.value) / max(passes, 1), 2),
               **counter_fields(dc, steps, passes, delta(c0, c1)),

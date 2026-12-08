@@ -11,7 +11,8 @@ forward and keeps the agreeing prefix; the greedy output is the same as without 
 while their confidence logit is >= T; --conf auto (dynamic verification) picks each pass's draft count that minimises the expected
 time per token: drafts are accepted with p = sigmoid(1.15 conf - 0.1) (fitted on 96 prompts of 21 kinds,
 measured 2026-11-06, the same across kinds), and the verify time is fitted per run as
-a + s * positions (exponentially forgotten, with a fixed prior), so its expert reads are counted in. The engine applies that
+a + s * positions (exponentially forgotten, with a fixed prior: DeepSeek-V4.1-Flash's measured seconds, or the shape the
+model's recipe gives at load from its bytes and the read rate, STBL_VPRIOR_AS), so its expert reads are counted in. The engine applies that
 rule draft by draft (stbl_draft_auto; STBL_DRAFT_LAZY=0: here, after a full draft) and skips the drafts it will not verify.
 """
 
@@ -43,8 +44,9 @@ def use_model(path):
     CKPT = os.path.expanduser(path)
     if not os.path.isfile(os.path.join(CKPT, "config.json")):
         name = os.path.basename(os.path.abspath(CKPT))  # a model's own directory name names its repo
-        repos = [v["repo"] for v in model_registry.MODELS.values() if os.path.basename(os.path.expanduser(v["dir"])) == name]
-        repos = repos or [v["repo"] for v in model_registry.MODELS.values()]
+        each = [x for v in model_registry.MODELS.values() for x in v.get("variants", [v])]  # a model.json's checkpoints
+        repos = [x["repo"] for x in each if os.path.basename(os.path.expanduser(x["dir"])) == name]
+        repos = repos or [x["repo"] for x in each]
         sys.exit(f"stblarge: no model in {CKPT} (config.json missing): give the directory that holds it, or its Hugging Face repo "
                  f"id ({' or '.join(repos)}), which is downloaded if needed (README, \"Use it\")")
     return CKPT
@@ -120,15 +122,82 @@ def apply_reserve(reserve, mode, ctx, default="turbo"):
     return reserve
 
 
+def c_env(name):
+    """A variable as the process environment holds it now, read through the C library: a model's recipe sets its defaults
+    when the engine loads, in the C environment, which os.environ (a copy taken at start) does not see. None: not set."""
+    getenv = ctypes.CDLL(None).getenv
+    getenv.restype, getenv.argtypes = ctypes.c_char_p, [ctypes.c_char_p]
+    return getenv(name.encode())
+
+
+def c_switch(name):
+    v = c_env(name)
+    return bool(v) and v != b"0"
+
+
+def prior_given():
+    """STBL_VPRIOR_AS = "a,s" (seconds): the verify cost's prior, set by the user or by the model's recipe at load (Qwen3.8's:
+    its bytes per forward and per further position over the read rate measured at load). None: not set (or not two numbers,
+    s >= 0): VerifyCost's own (DeepSeek-V4.1-Flash's measured 0.10 + 0.025 positions)."""
+    v = c_env("STBL_VPRIOR_AS")
+    try:
+        a, s = (float(x) for x in v.decode().split(","))
+    except (AttributeError, ValueError):
+        return None
+    return (a, s) if math.isfinite(a) and math.isfinite(s) and s >= 0 else None
+
+
 class VerifyCost:
     """Verify seconds ~ a + s * positions: weighted least squares over the run's passes (weights decay by
-    `keep` per pass) plus a fixed prior of `prior` passes at 2 and at 4 positions."""
+    `keep` per pass) plus a fixed prior of `prior` passes at 2 and at 4 positions.
+    shape (default: STBL_VPRIOR_AS set, prior_given; the model's recipe gives it from its bytes): the prior's (a, s) is that, and
+    it is held as the cost's shape only. The level always comes from the passes (their weighted mean n, t), the slope is
+    s = (Sxy + P s0) / (Sxx + P), with Sxx, Sxy the passes' spread about that mean and P = 2 prior (= 4: what the two prior
+    passes at 2 and 4 put into Sxx about their mean). Passes all at one width cannot tell the slope from the level, and then the
+    slope stays the prior's (the level fits them); passes over several widths move it as far as their spread outweighs P.
+    No pass yet: the prior's (a, s).
+    carry (default: STBL_VCOST_CARRY set and not 0): a new instance in the same process starts where the last one with the
+    same prior left off (the passes it learned, e.g. the earlier turns of a conversation) instead of from the prior.
+    scale (default: STBL_VPRIOR_SCALE set and not 0; shape only): the prior's slope in the formula above is s0 r, r = t / (a0 + s0 n)
+    at the passes' mean (n, t): the prior's whole line scaled to the level the passes measure. Passes all at one width then give
+    r (a0, s0), the prior's shape at their level, instead of the prior's slope with the level left to make up the rest; passes
+    over several widths move the slope as before.
+    hold (default: STBL_VPRIOR_HOLD set and not 0; shape only): the passes move the slope only once they span three widths;
+    before that the slope is the prior's (scaled with scale), the level theirs, as when they are all at one width. Two widths
+    always fit a line, the third is the first that can show it wrong: the first passes of a request also read its cold experts,
+    and a wide one among them tilts a two-width line past the prior's (its level below 0, one position priced near nothing).
+    Whatever they are, only the number of drafts verified changes; the tokens are the greedy ones."""
 
-    def __init__(self, a=0.10, s=0.025, prior=2.0, keep=0.97):
+    _last = {}  # carry: the last instance by its prior
+    _said = False  # scale's line, once a process
+    _said_hold = False  # hold's line, once a process
+
+    def __init__(self, a=None, s=None, prior=2.0, keep=0.97, shape=None, carry=None, scale=None, hold=None):
+        given = prior_given() if a is None and s is None else None
+        self.shape = given is not None if shape is None else shape
+        a = (given[0] if given else 0.10) if a is None else a
+        s = (given[1] if given else 0.025) if s is None else s
         self.keep, self.sums = keep, [0.0] * 5
         self.prior = [0.0] * 5
         for n in (2, 4):
             self._add(self.prior, n, a + s * n, prior)
+        self.a0, self.s0, self.p = a, s, 2 * prior
+        self.scale = self.shape and (c_switch("STBL_VPRIOR_SCALE") if scale is None else scale)
+        if self.scale and not VerifyCost._said:
+            VerifyCost._said = True
+            print(f"stbl: STBL_VPRIOR_SCALE: the verify cost's prior {a * 1e3:.3f} + {s * 1e3:.3f} ms x positions scaled to the level "
+                  "the passes measure until they span several widths", file=sys.stderr, flush=True)
+        self.hold = self.shape and (c_switch("STBL_VPRIOR_HOLD") if hold is None else hold)
+        if self.hold and not VerifyCost._said_hold:
+            VerifyCost._said_hold = True
+            print("stbl: STBL_VPRIOR_HOLD: the verify cost's slope stays the prior's until the passes span three widths",
+                  file=sys.stderr, flush=True)
+        self.widths = set()
+        self.key = (a, s, prior, keep, self.shape) if (c_switch("STBL_VCOST_CARRY") if carry is None else carry) else None
+        last = VerifyCost._last.get(self.key) if self.key else None
+        if last:
+            self.sums = list(last.sums)
+            self.widths = set(last.widths)
 
     @staticmethod
     def _add(acc, n, t, w):
@@ -138,8 +207,23 @@ class VerifyCost:
     def add(self, n, t):
         self.sums = [v * self.keep for v in self.sums]
         self._add(self.sums, n, t, 1.0)
+        self.widths.add(n)
+        if self.key:
+            VerifyCost._last[self.key] = self
 
     def fit(self):
+        if self.shape:
+            w, wn, wnn, wt, wnt = self.sums
+            if w <= 0:
+                return self.a0, self.s0
+            nb, tb = wn / w, wt / w
+            s0 = self.s0
+            if self.scale and self.a0 + self.s0 * nb > 0:
+                s0 *= tb / (self.a0 + self.s0 * nb)
+            if self.hold and len(self.widths) < 3:
+                return tb - s0 * nb, s0
+            s = max((wnt - wn * tb + self.p * s0) / (max(wnn - wn * nb, 0.0) + self.p), 0.0)
+            return tb - s * nb, s
         w, wn, wnn, wt, wnt = (x + y for x, y in zip(self.sums, self.prior))
         s = max((w * wnt - wn * wt) / (w * wnn - wn * wn), 0.0)
         return (wt - s * wn) / w, s
@@ -202,6 +286,8 @@ def main():
     lib.stbl_prefetch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_step_n.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_rollback.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.stbl_draft_leaf.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    lib.stbl_rollback_path.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.stbl_draft.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_alt.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.stbl_draft_lazy.argtypes = [ctypes.c_void_p]
@@ -273,9 +359,11 @@ def main():
                 n_d += 1
             if conf[0] < a.conf:
                 n_d = 1
-        buf, g = step_n([out_ids[-1]] + list(d)[:n_d])
+        ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
+        leaf = lazy and lib.stbl_draft_leaf(m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+        buf, g = step_n([out_ids[-1]] + list(d)[:n_d] + ([lt.value] if leaf else []))
         if auto:
-            cost.add(n_d + 1, time.time() - t2)
+            cost.add(n_d + 1 + leaf, time.time() - t2)
         t_draft, t_verify = t_draft + t2 - t1, t_verify + time.time() - t2
         k = 0
         while k < n_d and d[k] == g[k]:
@@ -288,10 +376,12 @@ def main():
             pass_log.append((list(conf), n_d, k, list(d), list(g)))
         else:
             pass_log.append((list(conf), n_d, k))
-        if lib.stbl_rollback(m, k + 1) < 0:
+        kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
+        rows = list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1))
+        if lib.stbl_rollback_path(m, len(rows), int(kept), k, g[k] if k < n_d else -1) < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
         passes += 1
-        for q in range(k + 1):
+        for q in rows:
             out_ids.append(g[q]), all_logits.append(buf[q].copy())
             print(f"stbl: step {len(out_ids) - 1} token {g[q]} {tok.decode([g[q]])!r}", flush=True)
             if g[q] in tok.eos_ids:
