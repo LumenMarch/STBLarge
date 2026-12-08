@@ -16,7 +16,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.zh-CN.png">
-    <img src=".github/assets/speed.zh-CN.png" alt="三个模型在一台 DGX Spark 上每个样本的速度与平均" width="880">
+    <img src=".github/assets/speed.zh-CN.png" alt="各个模型在一台 DGX Spark 上每个样本的速度与平均" width="880">
   </picture>
 </p>
 
@@ -51,6 +51,19 @@ stblarge run tencent/Hy4-flash
 ```bash
 stblarge convert zai-org/GLM-5.3-Flash
 stblarge run zai-org/GLM-5.3-Flash
+```
+
+**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**（下载 360 GB；转换只做一次，盘上要有约 287 GB 空闲）
+
+```bash
+stblarge convert Qwen/Qwen3.8-Flash-Next
+stblarge run Qwen/Qwen3.8-Flash-Next
+```
+
+**[Qwen3.8-Flash-Next，NVFP4 权重](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4)**（下载 106 GB；第三方发布的 4 位权重）
+
+```bash
+stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 ```
 
 `stblarge convert` 结束时会列出这份副本的路径，中途停下后可以接着做。
@@ -91,12 +104,6 @@ stblarge run zai-org/GLM-5.3-Flash
 ## 为什么要转换？
 
 权重只是重新打包，没有量化。转换后的文件解码出来与官方权重逐位相同。文件更小，所以从 SSD 读得更少，内存里能放更多专家。输出与用原始文件时相同。
-
-## 限制
-
-- 只支持贪心解码，`temperature` 等采样参数不起作用。
-- 一次只服务一个请求，多个请求不合批、不并发。
-- 只支持上面三个模型，在一台 DGX Spark 上。
 
 ## 许可证
 

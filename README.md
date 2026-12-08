@@ -16,7 +16,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.png">
-    <img src=".github/assets/speed.png" alt="Speed of each sample and the average, for three models on one DGX Spark" width="880">
+    <img src=".github/assets/speed.png" alt="Speed of each sample and the average, for each supported model on one DGX Spark" width="880">
   </picture>
 </p>
 
@@ -51,6 +51,19 @@ stblarge run tencent/Hy4-flash
 ```bash
 stblarge convert zai-org/GLM-5.3-Flash
 stblarge run zai-org/GLM-5.3-Flash
+```
+
+**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (360 GB download; the one-time conversion needs about 287 GB of free space)
+
+```bash
+stblarge convert Qwen/Qwen3.8-Flash-Next
+stblarge run Qwen/Qwen3.8-Flash-Next
+```
+
+**[Qwen3.8-Flash-Next, NVFP4 weights](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4)** (106 GB download; 4-bit weights published by a third party)
+
+```bash
+stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 ```
 
 `stblarge convert` prints the path of that copy when it finishes, and it can be resumed after a stop.
@@ -91,12 +104,6 @@ stblarge run zai-org/GLM-5.3-Flash
 ## Why convert?
 
 The weights are repacked, not quantized. The converted files decode to the exact bits of the released weights. Because they are packed smaller, less is read from the SSD and more experts fit in memory. The output is the same as with the original files.
-
-## Limits
-
-- Greedy decoding only. `temperature` and the other sampling settings have no effect.
-- One request at a time. Requests are not batched or run concurrently.
-- Only the three models above are supported, on one DGX Spark.
 
 ## License
 
