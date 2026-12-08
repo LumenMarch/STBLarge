@@ -31,7 +31,22 @@
                 "model.language_model.layers.{L}.mlp_hyper_connection.block_inject_weight.weight",
                 "model.language_model.layers.{L}.mlp.shared_expert.gate_proj.weight", "model.language_model.layers.{L}.mlp.shared_expert.up_proj.weight",
                 "model.language_model.layers.{L}.ple.key_proj.weight", "model.language_model.layers.{L}.ple.value_proj.weight",
-                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"]}
+                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"]},
+       {"name": "f11res", "copy": ".f11res", "done": "res.manifest", "format": "stbl-f11res 1", "switch": "STBL_F11_RES", "make": ["f12resconv"],
+        "gb": 5.2, "need_gb": 105.8,
+        "run": ["{stbl}/f12resconv", "--format", "f11", "--model-type", "qwen4_exp", "{ckpt}", "{ckpt}.f11res",
+                "model.language_model.layers.{L}.linear_attn.in_proj_qkv.weight", "model.language_model.layers.{L}.linear_attn.in_proj_z.weight",
+                "model.language_model.layers.{L}.linear_attn.in_proj_a.weight", "model.language_model.layers.{L}.linear_attn.in_proj_b.weight",
+                "model.language_model.layers.{L}.linear_attn.out_proj.weight", "model.language_model.layers.{L}.self_attn.q_proj.weight",
+                "model.language_model.layers.{L}.self_attn.k_proj.weight", "model.language_model.layers.{L}.self_attn.v_proj.weight",
+                "model.language_model.layers.{L}.self_attn.o_proj.weight", "model.language_model.layers.{L}.self_attn.indexer.index_qk_proj.weight",
+                "model.language_model.layers.{L}.attn_hyper_connection.input_mix_weight_down.weight", "model.language_model.layers.{L}.attn_hyper_connection.block_inject_weight.weight",
+                "model.language_model.layers.{L}.mlp_hyper_connection.input_mix_weight_down.weight", "model.language_model.layers.{L}.mlp_hyper_connection.block_inject_weight.weight",
+                "model.language_model.layers.{L}.mlp.shared_expert.gate_proj.weight", "model.language_model.layers.{L}.mlp.shared_expert.up_proj.weight",
+                "model.language_model.layers.{L}.ple.key_proj.weight", "model.language_model.layers.{L}.ple.value_proj.weight",
+                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", "model.language_model.layers.{L}.attn_hyper_connection.input_mix_weight_up.weight",
+                "model.language_model.layers.{L}.mlp_hyper_connection.input_mix_weight_up.weight", "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+                "model.language_model.layers.{L}.mlp.shared_expert.down_proj.weight"]}
      ]}
   ]
 }
