@@ -3209,7 +3209,9 @@ def check_cmpl_struct(ckpt):
         text = h.post("/v1/completions", {"prompt": "count with me", "max_tokens": 8, "response_format": {"type": "text"}})
     finally:
         h.close()
-    say("cmpl_struct.refused", all(c == 400 and "/v1/chat/completions" in r["error"]["message"] for c, r in bad.values()) and ok[0] == 200,
+    say("cmpl_struct.refused", all(c == 400 and all(w in r["error"]["message"] for w in ("/v1/chat/completions", "/v1/messages", "/v1/responses",
+                                                                                       "guided_choice", "text.format"))
+                                   for c, r in bad.values()) and ok[0] == 200,
         f"{ {k: c for k, (c, _) in bad.items()} }; without them {ok[0]}; {list(bad.values())[0][1]['error']['message'][:120]}")
     say("cmpl_struct.text_format_taken", text[0] == 200 and text[1]["choices"][0]["text"] == ok[1]["choices"][0]["text"],
         f"response_format text: {text[0]}, the same text as without it {text[0] == 200 and text[1]['choices'][0]['text'] == ok[1]['choices'][0]['text']}")
@@ -3238,6 +3240,116 @@ def check_cmpl_struct(ckpt):
         h.close()
         serve.Handler.completion = keep
     caught("cmpl_struct.text_refused", c != 200, f"response_format text: {c}")
+
+
+# ---- /v1/responses and /v1/messages: each key of responses_api's tables (CHAT_KEYS, MAPPED, REFUSED) acts, or is a 400 that
+# names what to send; its values that change nothing are let through
+def check_endpoint_keys(ckpt):
+    import re
+    import responses_api
+    import serve
+    e = make_engine(ckpt)
+    m = [{"role": "user", "content": "count with me"}]
+
+    def text_of(ep, r):
+        if ep == "responses":
+            return "".join(x["text"] for it in r["output"] if it["type"] == "message" for x in it["content"])
+        if ep == "messages":
+            return "".join(x["text"] for x in r["content"] if x["type"] == "text")
+        return r["choices"][0]["message"]["content"]
+
+    def post(h, ep, extra):  # 60 tokens: room for the JSON answers to close
+        body = {"chat": {"messages": m, "max_tokens": 60}, "responses": {"input": m[0]["content"], "max_output_tokens": 60},
+                "messages": {"model": "m", "messages": m, "max_tokens": 60}}[ep]
+        c, r = h.post({"chat": "/v1/chat/completions", "responses": "/v1/responses", "messages": "/v1/messages"}[ep], {**body, **extra})
+        return c, (text_of(ep, r) if c == 200 else r["error"]["message"])
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+
+    def obj_a(t):
+        try:
+            v = json.loads(t)
+        except ValueError:
+            return False
+        return isinstance(v, dict) and isinstance(v.get("a"), int)
+    taken = (("guided_regex", "[0-9]{3}", lambda t: re.fullmatch("[0-9]{3}", t) is not None),
+             ("guided_grammar", 'root ::= "yes" | "no"', lambda t: t in ("yes", "no")),
+             ("grammar", 'root ::= "yes" | "no"', lambda t: t in ("yes", "no")),
+             ("guided_json", schema, obj_a), ("json_schema", schema, obj_a))
+    # a value that changes something for each REFUSED key, and a word of the field its 400 must name
+    BAD = {("responses", "response_format"): ({"type": "json_object"}, "text.format"), ("responses", "logprobs"): (True, "include"),
+           ("responses", "n"): (2, "n requests"), ("responses", "max_tokens"): (8, "max_output_tokens"),
+           ("responses", "max_completion_tokens"): (8, "max_output_tokens"), ("responses", "reasoning_effort"): ("low", "reasoning"),
+           ("responses", "stop_sequences"): (["3"], "stop"),
+           ("messages", "stop"): (["3"], "stop_sequences"), ("messages", "chat_template_kwargs"): ({"enable_thinking": True}, "thinking"),
+           ("messages", "thinking_budget"): (8, "budget_tokens"), ("messages", "logprobs"): (True, "/v1/chat/completions"),
+           ("messages", "top_logprobs"): (2, "/v1/chat/completions"), ("messages", "n"): (2, "n requests"),
+           ("messages", "max_completion_tokens"): (8, "max_tokens"), ("messages", "parallel_tool_calls"): (False, "disable_parallel_tool_use")}
+    table = [(ep, k) for ep, keys in responses_api.REFUSED.items() for k in keys]
+    say("endpoint_keys.table_covered", sorted(BAD) == sorted(table) and responses_api.MAPPED["messages"] == (
+        "response_format", "reasoning_effort", "output_format", "output_config") and not responses_api.MAPPED["responses"],
+        f"REFUSED {len(table)} keys, each with a request here; MAPPED {responses_api.MAPPED}")
+
+    def constrained(h):
+        out = {}
+        for k, v, ok in taken:
+            for ep in ("responses", "messages"):
+                c, t = post(h, ep, {k: v})
+                out[f"{ep} {k}"] = c == 200 and ok(t)
+        c, t = post(h, "messages", {"response_format": {"type": "json_object"}})
+        out["messages response_format"] = c == 200 and t.strip().startswith("{")
+        for k, v in (("output_format", {"type": "json_schema", "schema": schema}), ("output_config", {"format": {"type": "json_schema", "schema": schema}})):
+            c, t = post(h, "messages", {k: v})
+            out[f"messages {k}"] = c == 200 and obj_a(t)
+        return out
+    seen, real_chat = [], serve.Engine.chat
+
+    def chat_seen(self, req, *a, **k):
+        seen.append(req.get("thinking_mode"))
+        return real_chat(self, req, *a, **k)
+    h = Http(e)
+    try:
+        plain = {ep: post(h, ep, {}) for ep in ("chat", "responses", "messages")}
+        got = constrained(h)
+        refused = {f"{ep} {k}": (post(h, ep, {k: BAD[(ep, k)][0]}), BAD[(ep, k)][1]) for ep, k in table}
+        same = {f"{ep} {k} {json.dumps(v)}": post(h, ep, {k: v}) for ep, k in table for v in responses_api.REFUSED[ep][k][0]}
+        serve.Engine.chat = chat_seen
+        try:
+            for extra in ({"reasoning_effort": "low"}, {"reasoning_effort": "low", "thinking": {"type": "enabled", "budget_tokens": 50}},
+                          {"thinking": {"type": "adaptive"}}):
+                post(h, "messages", extra)
+        finally:
+            serve.Engine.chat = real_chat
+        more = {k: post(h, "messages", v) for k, v in (
+            ("effort, thinking disabled", {"reasoning_effort": "low", "thinking": {"type": "disabled"}}),
+            ("output_config.effort", {"output_config": {"effort": "low"}}),
+            ("output_format text", {"output_format": {"type": "text"}}),
+            ("two formats", {"output_format": {"type": "json_schema", "schema": schema}, "output_config": {"format": {"type": "json_schema", "schema": schema}}}),
+            ("output_format and response_format", {"output_format": {"type": "json_schema", "schema": schema}, "response_format": {"type": "json_object"}}))}
+    finally:
+        h.close()
+    say("endpoint_keys.taken", all(got.values()), f"{got}")
+    say("endpoint_keys.refused_with_the_field", all(c == 400 and word in t for (c, t), word in refused.values()),
+        "; ".join(f"{k}: {c} {t[:60]!r}" for k, ((c, t), _) in refused.items()))
+    say("endpoint_keys.neutral_values_plain", all(c == 200 and t == plain[k.split()[0]][1] for k, (c, t) in same.items()),
+        f"{ {k: c for k, (c, _) in same.items()} }")
+    say("endpoint_keys.messages_effort", seen == ["thinking:low", "thinking:low", "thinking"], f"thinking_mode {seen}")
+    say("endpoint_keys.messages_refusals", all(c == 400 for c, _ in more.values()), "; ".join(f"{k}: {c} {t[:60]!r}" for k, (c, t) in more.items()))
+    # counter-examples: the structured keys left out of CHAT_KEYS, the refusals and Anthropic's formats left out (each dropped)
+    keep_keys, keep_ref, keep_fmt = responses_api.CHAT_KEYS, responses_api.REFUSED, serve.anthropic_format
+    responses_api.CHAT_KEYS = tuple(k for k in keep_keys if k not in ("guided_regex", "guided_grammar", "guided_json", "grammar", "json_schema"))
+    responses_api.REFUSED = {"responses": {}, "messages": {}}
+    serve.anthropic_format = lambda req: None
+    h = Http(e)
+    try:
+        bad = constrained(h)
+        c1, _ = post(h, "messages", {"stop": ["3"]})
+        c2, _ = post(h, "responses", {"max_tokens": 8})
+    finally:
+        h.close()
+        responses_api.CHAT_KEYS, responses_api.REFUSED, serve.anthropic_format = keep_keys, keep_ref, keep_fmt
+    caught("endpoint_keys.structured_dropped", not all(v for k, v in bad.items() if "output" not in k), f"{bad}")
+    caught("endpoint_keys.anthropic_format_dropped", not bad["messages output_format"] and not bad["messages output_config"], f"{bad}")
+    caught("endpoint_keys.refusals_dropped", c1 == 200 and c2 == 200, f"messages stop: {c1}; responses max_tokens: {c2}")
 
 
 def check_more_samplers(ckpt):
@@ -3426,7 +3538,8 @@ def main():
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
-              "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct}
+              "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
+              "endpoint_keys": check_endpoint_keys}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

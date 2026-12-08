@@ -50,8 +50,12 @@ POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each 
 POST /v1/responses (OpenAI Responses API; GET / DELETE /v1/responses/{id}): on the chat path (responses_api.py lists what it
 takes); previous_response_id reads the conversation of a response kept in memory (--responses-store).
 POST /v1/messages (Anthropic Messages API: system, messages with text / tool_use / tool_result blocks, tools, thinking,
-tool_choice, stop_sequences, temperature / top_p / top_k, stream; serve's own keys as on /v1/responses: seed, min_p, penalties,
-DRY / XTC / mirostat, ...) and /v1/messages/count_tokens go through the same chat path. Decoding is greedy unless the request has a temperature
+tool_choice, stop_sequences, temperature / top_p / top_k, output_config.format (or output_format) json_schema, stream; serve's
+own keys as on /v1/responses: seed, min_p, penalties, DRY / XTC / mirostat, structured outputs, ...; chat's response_format and
+reasoning_effort) and /v1/messages/count_tokens go through the same chat path. The keys of other APIs with a field here (stop,
+chat_template_kwargs, thinking_budget, max_completion_tokens, parallel_tool_calls), log probabilities and n above 1 are a 400
+that says what to send (responses_api.REFUSED); a key none of its tables knows is ignored.
+Decoding is greedy unless the request has a temperature
 (>= 1e-5): then it samples (Sampler; top_k, top_p, seed; the response's "stbl" gives the seed used), verifying the same drafts,
 and its output for a seed does not depend on them (with a library that has stbl_sample_gpu, each verified position's few
 candidate tokens come from the GPU and the host picks among them by the same arithmetic: the same tokens, no full logits). "draft_accept_ratio" R (default --draft-accept-ratio, 1) below 1 also
@@ -1594,6 +1598,26 @@ RESTORE_NEXT = {"saved by another engine build": ": save it again on a server of
                 "its state file is missing or of another size": ": save it again"}
 
 
+def anthropic_format(req):
+    """Anthropic's structured outputs, output_config.format (or the earlier top-level output_format) {"type": "json_schema",
+    "schema"}, as chat's response_format; None when not given. Other output_config keys are a 400 (only format is taken)."""
+    oc = req.get("output_config")
+    if oc is not None and not isinstance(oc, dict):
+        raise ValueError("output_config must be an object")
+    other = sorted(k for k in (oc or {}) if k != "format")
+    if other:
+        raise ValueError(f"output_config.{other[0]} is not supported (output_config.format is)")
+    f, g = (oc or {}).get("format"), req.get("output_format")
+    if f is not None and g is not None:
+        raise ValueError("output_format and output_config.format: give one of them")
+    f = f if f is not None else g
+    if f is None:
+        return None
+    if not isinstance(f, dict) or f.get("type") != "json_schema" or not isinstance(f.get("schema"), dict):
+        raise ValueError(f'output format {json.dumps(f)}: {{"type": "json_schema", "schema": {{...}}}} is the one taken')
+    return {"type": "json_schema", "json_schema": {"name": "output", "schema": f["schema"]}}
+
+
 def read_forced(msg, forced):
     """A forced reply (tool_choice required / named: JSON) read as its tool calls; none when it was cut short (its text stays)."""
     msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
@@ -2202,9 +2226,10 @@ class Handler(BaseHTTPRequestHandler):
         held = [k for k in ("response_format", "structured_outputs", "grammar", "json_schema", *grammar_constraint.KINDS) if req.get(k) is not None
                 and not (k == "response_format" and req[k] == {"type": "text"})]  # {"type": "text"}: no constraint, as not given
         if held:  # not taken here: never left without effect
-            raise ValueError(f"{', '.join(held)}: structured outputs are not taken on /v1/completions; they are on "
-                             "/v1/chat/completions (all these fields), /v1/responses (text.format, structured_outputs) and /v1/messages "
-                             "(structured_outputs): send the prompt as a user message to /v1/chat/completions")
+            raise ValueError(f"{', '.join(held)}: structured outputs are not taken on /v1/completions; /v1/chat/completions and "
+                             "/v1/messages take each of response_format, structured_outputs, guided_choice, guided_regex, guided_grammar, "
+                             "guided_json, grammar and json_schema, /v1/responses each but response_format (text.format there): send "
+                             "the prompt as a user message to /v1/chat/completions")
         sess = eng.session(sid, True)
         ids, _ = eng.start(sess, eng.tok.encode(req["prompt"]), None)
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
@@ -2231,12 +2256,24 @@ class Handler(BaseHTTPRequestHandler):
         """POST /v1/messages (Anthropic Messages API) on the chat path (anthropic_options: thinking, tool_choice, stop_sequences,
         temperature / top_p / top_k); tool calls come back as tool_use blocks."""
         eng = self.eng
-        opts, think = anthropic_options(req, eng.think_of({}))  # thinking not given: the server's default
+        responses_api.refuse_known("messages", req)  # the MAPPED keys are read here, CHAT_KEYS passed on below
+        eff = req.get("reasoning_effort")  # chat's: the effort of the thinking that thinking (or the server's default) turns on
+        if eff is not None and not isinstance(eff, str):
+            raise ValueError(f"reasoning_effort must be a string, got {json.dumps(eff)}")
+        opts, think = anthropic_options(req, eng.think_of({"reasoning_effort": eff} if eff else {}))  # thinking not given: the server's default
+        if eff and (req.get("thinking") or {}).get("type") == "disabled":
+            raise ValueError(f"reasoning_effort {json.dumps(eff)} with thinking disabled: leave one of them out")
+        if eff and think == "thinking":
+            think = f"thinking:{eff}"
+        rf = anthropic_format(req)
+        if rf is not None and req.get("response_format") is not None:
+            raise ValueError("output_config.format (or output_format) and response_format: give one of them")
         msgs, tools = from_anthropic(req)
         creq = {"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think,
-                "draft_accept_ratio": req.get("draft_accept_ratio"), "stream": stream, **opts}
-        for k in responses_api.CHAT_KEYS:  # serve's own keys, as on /v1/responses (Anthropic's stop_sequences and thinking are its own)
-            if req.get(k) is not None and k not in creq and k not in ("stop", "chat_template_kwargs", "thinking_budget"):
+                "draft_accept_ratio": req.get("draft_accept_ratio"), "stream": stream, **opts,
+                **({"response_format": rf} if rf is not None else {})}
+        for k in (*responses_api.CHAT_KEYS, "response_format"):  # serve's own keys, as on /v1/responses, and chat's response_format
+            if req.get(k) is not None and k not in creq:
                 creq[k] = req[k]
         calls_on = tool_choice(creq)
         forced = gen_opts.forced_tools(tools, creq.get("tool_choice"), creq.get("parallel_tool_calls", True))

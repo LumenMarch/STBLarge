@@ -23,7 +23,9 @@ Request fields taken:
                         *.done, output_item.done, completed / incomplete; error then failed for an error after the start)
   metadata, user, prompt_cache_key, safety_identifier, service_tier, include, stream_options: taken, echoed or ignored
 serve's own keys go through as on chat (seed, top_k, min_p, stop, penalties, DRY / XTC / mirostat, logit_bias,
-chat_template_kwargs, ...: CHAT_KEYS).
+chat_template_kwargs, structured_outputs, guided_*, grammar, json_schema, ...: CHAT_KEYS). The keys of other APIs with a field
+here (response_format, logprobs, max_tokens, max_completion_tokens, reasoning_effort, stop_sequences) and n above 1 are a 400
+that says what to send (REFUSED); a key none of these tables knows is ignored.
 A 400 names what is not taken: tool_choice allowed_tools and the built-in tools' forms, background, conversation, prompt,
 input_file parts, item types without a chat form (built-in tool calls in the input are history only: skipped).
 """
@@ -38,8 +40,47 @@ CHAT_KEYS = ("seed", "top_k", "min_p", "stop", "stop_token_ids", "repetition_pen
              "logit_bias", "min_tokens", "bad_words", "chat_template_kwargs", "thinking_budget", "draft_accept_ratio",
              "context_shift", "guided_choice", "structured_outputs", "dry_multiplier", "dry_base", "dry_allowed_length",
              "dry_penalty_last_n", "dry_sequence_breakers", "xtc_probability", "xtc_threshold", "mirostat", "mirostat_tau",
-             "mirostat_eta")
+             "mirostat_eta", "guided_regex", "guided_grammar", "guided_json", "grammar", "json_schema")
 NOT_TAKEN = ("background", "conversation", "prompt")
+# The keys /v1/responses and /v1/messages know beyond their own fields: each one acts or is a 400 that says what to send. A key
+# none of these tables names is ignored, as OpenAI-compatible servers do (a client library that adds a field keeps working).
+#   CHAT_KEYS                passed to the chat path as they are, on both endpoints
+#   MAPPED[endpoint]         read by that endpoint's own code into the chat request (serve.py messages())
+#   REFUSED[endpoint][key]   (the values that change nothing and are let through, what the endpoint takes instead)
+MAPPED = {"responses": (), "messages": ("response_format", "reasoning_effort", "output_format", "output_config")}
+NO_LOGPROBS = 'returns no log probabilities: ask /v1/chat/completions, or /v1/responses with include ["message.output_text.logprobs"]'
+REFUSED = {
+    "responses": {
+        "response_format": (({"type": "text"},), 'takes the output format as text.format: {"text": {"format": {"type": "json_object"}}}, '
+                            'or {"text": {"format": {"type": "json_schema", "name": NAME, "schema": {...}}}}; send it there'),
+        "logprobs": ((False, 0), 'gives log probabilities with include ["message.output_text.logprobs"] and top_logprobs; send those'),
+        "n": ((1,), "gives one response; send n requests, or ask /v1/chat/completions for n choices"),
+        "max_tokens": ((), "takes the output limit as max_output_tokens; send it there"),
+        "max_completion_tokens": ((), "takes the output limit as max_output_tokens; send it there"),
+        "reasoning_effort": ((), 'takes the effort as reasoning {"effort": ...}; send it there'),
+        "stop_sequences": (([],), "takes stop strings as stop; send them there"),
+    },
+    "messages": {
+        "stop": (([],), "takes stop strings as stop_sequences; send them there"),
+        "chat_template_kwargs": (({},), 'sets the thinking with thinking {"type": "enabled" | "adaptive" | "disabled"} and its effort '
+                                 "with reasoning_effort; send those"),
+        "thinking_budget": ((), 'takes a thinking budget as thinking {"type": "enabled", "budget_tokens": N}; send it there'),
+        "logprobs": ((False, 0), NO_LOGPROBS),
+        "top_logprobs": ((0,), NO_LOGPROBS),
+        "n": ((1,), "gives one message; send n requests, or ask /v1/chat/completions for n choices"),
+        "max_completion_tokens": ((), "takes the output limit as max_tokens; send it there"),
+        "parallel_tool_calls": ((True,), 'takes it as tool_choice {"type": "auto" | "any" | "tool", "disable_parallel_tool_use": true}; '
+                                "send it there"),
+    },
+}
+
+
+def refuse_known(endpoint, req):
+    """ValueError (a 400) for the first key of REFUSED[endpoint] that req gives with a value that changes something."""
+    for k, (neutral, what) in REFUSED[endpoint].items():
+        v = req.get(k)
+        if v is not None and not any(v == x and isinstance(v, bool) == isinstance(x, bool) for x in neutral):
+            raise ValueError(f"{k} {json.dumps(v)}: /v1/{endpoint} {what}")
 CUSTOM_INPUT = "input"  # a custom tool's text, as the one string parameter of its function shim (vLLM's key)
 CUSTOM_PARAMS = {"type": "object", "properties": {CUSTOM_INPUT: {"type": "string", "description": "The freeform text payload for this tool."}},
                  "required": [CUSTOM_INPUT]}
@@ -278,6 +319,7 @@ def to_chat(req, store, tm):
     for k in NOT_TAKEN:
         if req.get(k):
             raise ValueError(f"{k} is not supported")
+    refuse_known("responses", req)
     prev = []
     if req.get("previous_response_id") is not None:
         got = store.get(req["previous_response_id"])
