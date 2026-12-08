@@ -49,7 +49,8 @@ POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each 
 POST /v1/responses (OpenAI Responses API; GET / DELETE /v1/responses/{id}): on the chat path (responses_api.py lists what it
 takes); previous_response_id reads the conversation of a response kept in memory (--responses-store).
 POST /v1/messages (Anthropic Messages API: system, messages with text / tool_use / tool_result blocks, tools, thinking,
-stream) and /v1/messages/count_tokens go through the same chat path. Decoding is greedy unless the request has a temperature
+tool_choice, stop_sequences, temperature / top_p / top_k, stream; serve's own keys as on /v1/responses: seed, min_p, penalties,
+DRY / XTC / mirostat, ...) and /v1/messages/count_tokens go through the same chat path. Decoding is greedy unless the request has a temperature
 (>= 1e-5): then it samples (Sampler; top_k, top_p, seed; the response's "stbl" gives the seed used), verifying the same drafts,
 and its output for a seed does not depend on them (with a library that has stbl_sample_gpu, each verified position's few
 candidate tokens come from the GPU and the host picks among them by the same arithmetic: the same tokens, no full logits). "draft_accept_ratio" R (default --draft-accept-ratio, 1) below 1 also
@@ -60,11 +61,12 @@ chunk with no choices (OpenAI's rule). A stream starts with its first chunk (an 
 waits for the engine or its prompt is prefilled it gets a comment line (": keep-alive") every --heartbeat-s without bytes. A
 client that closes its connection ends its generation at the next verify forward (stream or not).
 Logit processors, each only when its key is given (gen_opts.py): logit_bias, min_tokens, bad_words, repetition_penalty,
-frequency_penalty, presence_penalty, and min_p with sampling; they take the full-logit path, each verified position processed
-with the output up to it. tool_choice "required" / a named function: the reply is JSON held to the tools' schemas, returned
+frequency_penalty, presence_penalty, dry_* (DRY, greedy or sampled), and min_p, xtc_*, mirostat* with sampling; they take
+the full-logit path, each verified position processed with the output up to it. tool_choice "required" / a named function: the reply is JSON held to the tools' schemas, returned
 as tool_calls (gen_opts.forced_tools).
 
-POST /slots/{conversation id}?action=save | restore | erase {"filename"} (llama.cpp's slot actions; --slot-save-path).
+POST /slots/{conversation id}?action=save | restore | erase {"filename"} (llama.cpp's slot actions; save and restore need
+--slot-save-path, erase only drops the conversation from memory).
 Also: GET /health, GET /v1/models, GET /metrics (Prometheus text, with histograms: metrics_hist.py), POST /tokenize and /detokenize (llama.cpp's "content"
 or vLLM's "prompt" / "messages"), GET /v1/stbl/stats; POST /v1/stbl/turn {"conversation_id", "ids", "max_tokens", "new"}
 feeds token ids as a turn (for tests: the same turn loop as bench_suite.py), POST /v1/stbl/drop {"conversation_id"}.
@@ -2174,8 +2176,9 @@ class Handler(BaseHTTPRequestHandler):
         held = [k for k in ("response_format", "structured_outputs", "grammar", "json_schema", *grammar_constraint.KINDS) if req.get(k) is not None
                 and not (k == "response_format" and req[k] == {"type": "text"})]  # {"type": "text"}: no constraint, as not given
         if held:  # not taken here: never left without effect
-            raise ValueError(f"{', '.join(held)}: structured outputs are taken on /v1/chat/completions and /v1/responses, not on "
-                             "/v1/completions; send the request there (the prompt as a user message)")
+            raise ValueError(f"{', '.join(held)}: structured outputs are not taken on /v1/completions; they are on "
+                             "/v1/chat/completions (all these fields), /v1/responses (text.format, structured_outputs) and /v1/messages "
+                             "(structured_outputs): send the prompt as a user message to /v1/chat/completions")
         sess = eng.session(sid, True)
         ids, _ = eng.start(sess, eng.tok.encode(req["prompt"]), None)
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
@@ -2206,6 +2209,9 @@ class Handler(BaseHTTPRequestHandler):
         msgs, tools = from_anthropic(req)
         creq = {"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think,
                 "draft_accept_ratio": req.get("draft_accept_ratio"), "stream": stream, **opts}
+        for k in responses_api.CHAT_KEYS:  # serve's own keys, as on /v1/responses (Anthropic's stop_sequences and thinking are its own)
+            if req.get(k) is not None and k not in creq and k not in ("stop", "chat_template_kwargs", "thinking_budget"):
+                creq[k] = req[k]
         calls_on = tool_choice(creq)
         forced = gen_opts.forced_tools(tools, creq.get("tool_choice"), creq.get("parallel_tool_calls", True))
         mid = f"msg_{uuid.uuid4().hex[:24]}"

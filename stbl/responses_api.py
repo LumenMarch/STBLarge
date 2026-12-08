@@ -22,7 +22,8 @@ Request fields taken:
   stream                the events of a response (created, in_progress, output_item.added, content_part.added, *.delta,
                         *.done, output_item.done, completed / incomplete; error then failed for an error after the start)
   metadata, user, prompt_cache_key, safety_identifier, service_tier, include, stream_options: taken, echoed or ignored
-serve's own keys go through as on chat (seed, top_k, min_p, stop, penalties, logit_bias, chat_template_kwargs, ...).
+serve's own keys go through as on chat (seed, top_k, min_p, stop, penalties, DRY / XTC / mirostat, logit_bias,
+chat_template_kwargs, ...: CHAT_KEYS).
 A 400 names what is not taken: tool_choice allowed_tools and the built-in tools' forms, background, conversation, prompt,
 input_file parts, item types without a chat form (built-in tool calls in the input are history only: skipped).
 """
@@ -35,7 +36,9 @@ from collections import OrderedDict
 
 CHAT_KEYS = ("seed", "top_k", "min_p", "stop", "stop_token_ids", "repetition_penalty", "frequency_penalty", "presence_penalty",
              "logit_bias", "min_tokens", "bad_words", "chat_template_kwargs", "thinking_budget", "draft_accept_ratio",
-             "context_shift", "guided_choice", "structured_outputs")
+             "context_shift", "guided_choice", "structured_outputs", "dry_multiplier", "dry_base", "dry_allowed_length",
+             "dry_penalty_last_n", "dry_sequence_breakers", "xtc_probability", "xtc_threshold", "mirostat", "mirostat_tau",
+             "mirostat_eta")
 NOT_TAKEN = ("background", "conversation", "prompt")
 CUSTOM_INPUT = "input"  # a custom tool's text, as the one string parameter of its function shim (vLLM's key)
 CUSTOM_PARAMS = {"type": "object", "properties": {CUSTOM_INPUT: {"type": "string", "description": "The freeform text payload for this tool."}},

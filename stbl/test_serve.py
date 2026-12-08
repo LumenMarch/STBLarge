@@ -3203,6 +3203,16 @@ def check_cmpl_struct(ckpt):
         f"{ {k: c for k, (c, _) in bad.items()} }; without them {ok[0]}; {list(bad.values())[0][1]['error']['message'][:120]}")
     say("cmpl_struct.text_format_taken", text[0] == 200 and text[1]["choices"][0]["text"] == ok[1]["choices"][0]["text"],
         f"response_format text: {text[0]}, the same text as without it {text[0] == 200 and text[1]['choices'][0]['text'] == ok[1]['choices'][0]['text']}")
+    h = Http(e)
+    try:  # as the 400 says: structured_outputs on /v1/messages and /v1/responses
+        cm, rm = h.post("/v1/messages", {"model": "m", "messages": [{"role": "user", "content": "pick"}], "max_tokens": 8,
+                                          "structured_outputs": {"choice": ["red", "blue"]}})
+        cr, rr = h.post("/v1/responses", {"input": "pick", "max_output_tokens": 8, "structured_outputs": {"choice": ["red", "blue"]}})
+    finally:
+        h.close()
+    tm = "".join(x["text"] for x in rm.get("content", []) if x["type"] == "text")
+    tr = "".join(x["text"] for it in rr.get("output", []) if it["type"] == "message" for x in it["content"])
+    say("cmpl_struct.where_taken", cm == 200 and tm in ("red", "blue") and cr == 200 and tr in ("red", "blue"), f"messages {cm} {tm!r}; responses {cr} {tr!r}")
     import serve
     keep = serve.Handler.completion
 
@@ -3222,6 +3232,7 @@ def check_cmpl_struct(ckpt):
 
 def check_more_samplers(ckpt):
     import gen_opts
+    import responses_api
     import serve
     m = [{"role": "user", "content": "samplers"}]
 
@@ -3295,6 +3306,36 @@ def check_more_samplers(ckpt):
             break
     plain = FakeTok().encode(rep * 3)[:80]
     script(e, None)
+
+    # the same keys on /v1/responses and /v1/messages: the same text as on chat (DRY greedy on the repeating script; XTC and
+    # mirostat with a seed), and not the text without them
+    def three():
+        h = Http(e)
+        try:
+            out = {}
+            for name, q2, msgs in (("dry", q, mm), ("xtc", {"temperature": 0.9, "seed": 5, "xtc_probability": 0.5, "xtc_threshold": 0.05}, m),
+                                   ("mirostat", {"temperature": 1.0, "seed": 6, "mirostat": 2, "mirostat_tau": 2.0}, m)):
+                script(e, rep * 3 if name == "dry" else None)
+                bare = {k: v for k, v in q2.items() if k in ("temperature", "seed")}
+                t = [h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": 40, **w})[1]["choices"][0]["message"]["content"] for w in (q2, bare)]
+                _, r = h.post("/v1/responses", {"input": msgs[-1]["content"], "max_output_tokens": 40, **q2})
+                _, c = h.post("/v1/messages", {"messages": msgs, "max_tokens": 40, **q2})
+                got = ["".join(x["text"] for it in r["output"] if it["type"] == "message" for x in it["content"]),
+                       "".join(x["text"] for x in c["content"] if x["type"] == "text")]
+                out[name] = t[0] != t[1] and got == [t[0], t[0]]
+            script(e, None)
+            return out
+        finally:
+            h.close()
+    res = three()
+    say("samplers.on_every_endpoint", all(res.values()), f"chat = responses = messages, and not the text without them: {res}")
+    keep_keys = responses_api.CHAT_KEYS
+    responses_api.CHAT_KEYS = tuple(k for k in keep_keys if not k.startswith(("dry_", "xtc_", "mirostat")))
+    try:  # counter-example: the keys dropped on the way (the endpoints answer as without them)
+        res = three()
+    finally:
+        responses_api.CHAT_KEYS = keep_keys
+    caught("samplers.dropped_on_the_way", not all(res.values()), f"{res}")
     say("samplers.dry_greedy", o == want and o != plain, f"equal to one at a time {o == want}; left the script's loop at token "
         f"{next((i for i in range(min(len(o), len(plain))) if o[i] != plain[i]), None)}")
     # neutral values: the plain path; bad values and combinations: 400
