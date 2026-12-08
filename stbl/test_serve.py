@@ -2616,6 +2616,106 @@ def check_responses(ckpt):
         h.close()
 
 
+# ---- /v1/messages (Anthropic): tool_choice, thinking budget, stop_sequences, sampling, stream usage
+ATOOLS = [{"name": "get_weather", "description": "the weather of a city",
+           "input_schema": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}]
+
+
+def check_anthropic(ckpt):
+    import serve
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    m = [{"role": "user", "content": "weather?"}]
+
+    def ask(text, **body):
+        script(eng, text)
+        try:
+            return h.post("/v1/messages", {"messages": m, "max_tokens": 300, "tools": ATOOLS, **body})
+        finally:
+            script(eng, None)
+
+    def uses(r):
+        return [b for b in r.get("content", []) if b["type"] == "tool_use"]
+
+    def text(r):
+        return "".join(b["text"] for b in r.get("content", []) if b["type"] == "text")
+    two = '[{"name": "get_weather", "parameters": {"city": "a"}}, {"name": "get_weather", "parameters": {"city": "b"}}]'
+    try:
+        c1, r1 = ask("Sure, let me look.", tool_choice={"type": "any"})
+        c2, r2 = ask("Sure, let me look.", tool_choice={"type": "tool", "name": "get_weather"})
+        c3, r3 = ask(call_text("get_weather", [("city", "Irvine")]), tool_choice={"type": "none"})
+        c4, r4 = ask(two, tool_choice={"type": "any", "disable_parallel_tool_use": True})
+        c5, r5 = ask(two, tool_choice={"type": "any"})
+        c6, r6 = ask(call_text("get_weather", [("city", "a")]) + "\n" + call_text("get_weather", [("city", "b")]),
+                     tool_choice={"type": "auto", "disable_parallel_tool_use": True})
+        say("anthropic.tool_choice", [c1, c2, c3, c4, c5, c6] == [200] * 6 and len(uses(r1)) >= 1 and r1["stop_reason"] == "tool_use"
+            and len(uses(r2)) == 1 and uses(r2)[0]["name"] == "get_weather" and not uses(r3) and "<tool_call>" in text(r3)
+            and [len(uses(r)) for r in (r4, r5, r6)] == [1, 2, 1],
+            f"any {len(uses(r1))} {r1.get('stop_reason')}, tool {len(uses(r2))}, none: text keeps the call {'<tool_call>' in text(r3)}, "
+            f"any one / any / auto one: {[len(uses(r)) for r in (r4, r5, r6)]}")
+        # thinking budget: the same as the chat path's thinking_budget
+        think = "a long line of thought that goes on and on and on\n</think>\n\nDone."
+        script(eng, think)
+        c, ra = h.post("/v1/messages", {"messages": m, "max_tokens": 200, "thinking": {"type": "enabled", "budget_tokens": 12}})
+        mref, oref, sref = chat_ref(ckpt, {"messages": m, "max_tokens": 200, "thinking_mode": "thinking", "thinking_budget": 12}, think)
+        th = [b["thinking"] for b in ra.get("content", []) if b["type"] == "thinking"]
+        say("anthropic.thinking_budget", c == 200 and ra["stbl"].get("think_budget", {}).get("budget") == 12 and th == [mref["reasoning_content"]]
+            and text(ra) == mref["content"], f"budget {ra['stbl'].get('think_budget')}, thinking equal {th == [mref['reasoning_content']]}")
+        script(eng, think)
+        c, rb = h.post("/v1/messages", {"messages": m, "max_tokens": 200, "thinking": {"type": "adaptive"}})
+        script(eng, None)
+        say("anthropic.thinking_adaptive", c == 200 and any(b["type"] == "thinking" for b in rb["content"]), f"{[b['type'] for b in rb['content']]}")
+        # stop_sequences: stop_reason stop_sequence, the text before it, not streamed
+        script(eng, "abc END def")
+        c, rs = h.post("/v1/messages", {"messages": m, "max_tokens": 100, "stop_sequences": ["END"]})
+        script(eng, "abc END def")
+        c2, raw = h.post("/v1/messages", {"messages": m, "max_tokens": 100, "stop_sequences": ["END"], "stream": True}, raw=True)
+        script(eng, None)
+        evs = sse_events(raw)
+        streamed = "".join(d["delta"].get("text", "") for n, d in evs if n == "content_block_delta")
+        md = [d for n, d in evs if n == "message_delta"]
+        say("anthropic.stop_sequences", c == c2 == 200 and rs["stop_reason"] == "stop_sequence" and rs["stop_sequence"] == "END"
+            and text(rs).strip() == "abc" and "END" not in streamed and md and md[0]["delta"] == {"stop_reason": "stop_sequence", "stop_sequence": "END"},
+            f"{rs.get('stop_reason')} {rs.get('stop_sequence')!r} {text(rs)!r}; streamed {streamed!r}")
+        # sampling: temperature samples (a seed in stbl), top_k / top_p taken; temperature 0 is greedy
+        c, rt = h.post("/v1/messages", {"messages": m, "max_tokens": 20, "temperature": 0.8, "top_k": 5, "top_p": 0.9})
+        c2, rg = h.post("/v1/messages", {"messages": m, "max_tokens": 20, "temperature": 0})
+        c3, rn = h.post("/v1/messages", {"messages": m, "max_tokens": 20})
+        say("anthropic.sampling", c == c2 == c3 == 200 and "seed" in rt["stbl"] and "seed" not in rg["stbl"] and text(rg) == text(rn),
+            f"sampled seed {rt['stbl'].get('seed')}, temperature 0 = greedy {text(rg) == text(rn)}")
+        # stream: message_start carries the prompt's tokens (uncached and cache reads) as the final usage does
+        c, raw = h.post("/v1/messages", {"messages": m, "max_tokens": 20, "stream": True}, raw=True)
+        evs = sse_events(raw)
+        ms = [d for n, d in evs if n == "message_start"][0]["message"]["usage"]
+        fin = [d for n, d in evs if n == "message_delta"][0]["usage"]
+        say("anthropic.stream_usage", ms["input_tokens"] == fin["input_tokens"] and ms["cache_read_input_tokens"] == fin["cache_read_input_tokens"]
+            and ms["input_tokens"] + ms["cache_read_input_tokens"] > 0, f"start {ms}, end {fin}")
+        c, bad = h.post("/v1/messages", {"messages": m, "max_tokens": 20, "tool_choice": {"type": "sometimes"}})
+        c2, bad2 = h.post("/v1/messages", {"messages": m, "max_tokens": 20, "thinking": {"type": "maybe"}})
+        say("anthropic.refused", c == c2 == 400 and bad["type"] == "error", f"{c} {bad.get('error', {}).get('message', '')[:50]!r}; {c2}")
+        # counter-examples: the options dropped (the first version); message_start without the prompt's tokens
+        keep = serve.anthropic_options
+        serve.anthropic_options = lambda req, d: ({}, keep(req, d)[1])
+        try:
+            c, r = ask("Sure, let me look.", tool_choice={"type": "any"})
+            caught("anthropic.options_dropped", not uses(r), f"tool_use blocks {len(uses(r))}")
+        finally:
+            serve.anthropic_options = keep
+        serve.Engine.turn_prompt = property(lambda self: (0, 0), lambda self, v: None)  # the turn's mark never seen
+        try:
+            c, raw = h.post("/v1/messages", {"messages": m, "max_tokens": 20, "stream": True}, raw=True)
+            evs = sse_events(raw)
+            ms = [d for n, d in evs if n == "message_start"][0]["message"]["usage"]
+            fin = [d for n, d in evs if n == "message_delta"][0]["usage"]
+            caught("anthropic.start_usage_zero", ms["input_tokens"] != fin["input_tokens"], f"start {ms}")
+        finally:
+            del serve.Engine.turn_prompt
+    finally:
+        script(eng, None)
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
@@ -2628,7 +2728,7 @@ def main():
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
-              "responses": check_responses}
+              "responses": check_responses, "anthropic": check_anthropic}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

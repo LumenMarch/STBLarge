@@ -839,6 +839,7 @@ class Engine:
             ch.out = out  # grows with the turn (out += ... below)
         h0, m0 = self.misses()
         passes, cost, draft_avg = 0, VerifyCost(), 0.022
+        self.turn_prompt = (pos0 + len(feed), pos0 - fed_before)  # (prompt tokens, cached), for a stream's first event
         if emit:
             emit(out)
         t0 = time.time()
@@ -1244,6 +1245,50 @@ def from_anthropic(req):
     return msgs, tools or None
 
 
+def anthropic_options(req, default_think):
+    """An Anthropic request's options as the chat path's keys (only those given), and its thinking mode:
+      thinking      {"type": "enabled", "budget_tokens": N}: thinking, thinking_budget N (gen_opts: the thinking is closed
+                    after N tokens and the answer generated); "adaptive": thinking; "disabled": none; not given: the server's
+      tool_choice   auto / any (required) / tool (that one) / none; disable_parallel_tool_use: parallel_tool_calls false
+      stop_sequences  stop
+      temperature, top_p, top_k  as given
+    Anthropic's own limits on them (budget_tokens >= 1024, temperature <= 1) are its models'; not checked here."""
+    th = req.get("thinking") or {}
+    if not isinstance(th, dict):
+        raise ValueError("thinking must be an object")
+    t = th.get("type")
+    if t not in (None, "enabled", "adaptive", "disabled"):
+        raise ValueError(f"thinking.type {t!r}: enabled, adaptive or disabled")
+    think = "thinking" if t in ("enabled", "adaptive") else "chat" if t == "disabled" else default_think
+    o = {}
+    if t == "enabled" and th.get("budget_tokens") is not None:
+        o["thinking_budget"] = th["budget_tokens"]
+    tc = req.get("tool_choice")
+    if tc is not None:
+        if not isinstance(tc, dict) or tc.get("type") not in ("auto", "any", "tool", "none"):
+            raise ValueError(f"tool_choice {json.dumps(tc)}: {{\"type\": \"auto\" | \"any\" | \"tool\" (with name) | \"none\"}}")
+        o["tool_choice"] = {"auto": "auto", "any": "required", "none": "none"}.get(tc["type"]) or \
+            {"type": "function", "function": {"name": tc.get("name")}}
+        if tc.get("disable_parallel_tool_use"):
+            o["parallel_tool_calls"] = False
+    if req.get("stop_sequences") is not None:
+        o["stop"] = req["stop_sequences"]
+    for k in ("temperature", "top_p", "top_k"):
+        if req.get(k) is not None:
+            o[k] = req[k]
+    return o, think
+
+
+def read_forced(msg, forced):
+    """A forced reply (tool_choice required / named: JSON) read as its tool calls; none when it was cut short (its text stays)."""
+    msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
+    for j, c in enumerate(msg["tool_calls"]):
+        c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", j
+    if msg["tool_calls"]:
+        msg["content"] = ""
+    return msg
+
+
 SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p")
 TEMPLATE_KEYS = ("enable_thinking", "reasoning_effort")
 
@@ -1610,7 +1655,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"content": text, "prompt": text})
         if path == "/v1/messages/count_tokens" or isinstance(req.get("messages"), list):
             msgs, tools = from_anthropic(req) if path == "/v1/messages/count_tokens" else (req["messages"], req.get("tools") or None)
-            think = "thinking" if (req.get("thinking") or {}).get("type") == "enabled" else e.think_of(req)
+            think = anthropic_options(req, e.think_of(req))[1] if req.get("thinking") else e.think_of(req)
             ids = tok.encode(e.enc(e.with_tools(msgs, tools)[0], think))
             if path == "/v1/messages/count_tokens":
                 return self.reply(200, {"input_tokens": len(ids)})
@@ -1805,11 +1850,15 @@ class Handler(BaseHTTPRequestHandler):
         self.done(base, usage, req)
 
     def messages(self, req, sid, stream, given=True):
-        """POST /v1/messages (Anthropic Messages API) on the chat path; tool calls come back as tool_use blocks."""
+        """POST /v1/messages (Anthropic Messages API) on the chat path (anthropic_options: thinking, tool_choice, stop_sequences,
+        temperature / top_p / top_k); tool calls come back as tool_use blocks."""
         eng = self.eng
-        t = (req.get("thinking") or {}).get("type")
-        think = "thinking" if t == "enabled" else "chat" if t == "disabled" else eng.think_of({})  # not given: the server's default
+        opts, think = anthropic_options(req, eng.think_of({}))  # thinking not given: the server's default
         msgs, tools = from_anthropic(req)
+        creq = {"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think,
+                "draft_accept_ratio": req.get("draft_accept_ratio"), **opts}
+        calls_on = tool_choice(creq)
+        forced = gen_opts.forced_tools(tools, creq.get("tool_choice"), creq.get("parallel_tool_calls", True))
         mid = f"msg_{uuid.uuid4().hex[:24]}"
         head = {"id": mid, "type": "message", "role": "assistant", "model": MODEL}
         emit, cur = None, [None, -1]  # the open content block: type, index
@@ -1820,24 +1869,30 @@ class Handler(BaseHTTPRequestHandler):
                 self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
                 cur[0] = None
         if stream:
-            sm = Streamer(eng, think)
+            stopper = Stopper.of(creq, eng.tok)
+            sm = Streamer(eng, think, tools, calls_on, stopper.strings if stopper else ())
 
             def emit(out):
                 if sm.first:
                     sm.first = False
+                    n, cached = getattr(eng, "turn_prompt", (0, 0))
                     self.event("message_start", {"type": "message_start", "message": {**head, "content": [], "stop_reason": None,
-                                                                                     "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}})
+                                                                                     "stop_sequence": None, "usage": {"input_tokens": n - cached,
+                                                                                                                      "cache_read_input_tokens": cached, "output_tokens": len(out)}}})
                 for k, v in sm.deltas(out):
+                    if forced and k == "content":  # a forced call's JSON comes as the tool_use block
+                        continue
                     block, delta, field = kinds[k]
                     if cur[0] != block:
                         close()
                         cur[0], cur[1] = block, cur[1] + 1
                         self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
-                                                           "content_block": {"type": block, field: ""}})
+                                                           "content_block": {"type": block, field: "", **({"signature": ""} if block == "thinking" else {})}})
                     self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": delta, field: v}})
-        out, st = eng.chat({"messages": msgs, "tools": tools, "max_tokens": req.get("max_tokens"), "thinking_mode": think,
-                            "draft_accept_ratio": req.get("draft_accept_ratio")}, sid, emit, given, self.alive)
-        msg = eng.parse(out, think, tools)
+        out, st = eng.chat(creq, sid, emit, given, self.alive)
+        msg = eng.parse(out, think, tools, calls_on, st["stop_reason"])
+        if forced:
+            read_forced(msg, forced)
         log(f"{sid} messages {st['how']}: {json.dumps(st)}")
         calls = []
         for c in msg.get("tool_calls") or []:
@@ -1846,16 +1901,25 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 args = {"arguments": c["function"]["arguments"]}
             calls.append({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": args})
-        stop = "tool_use" if calls else ("end_turn" if st["eos"] else "max_tokens")
+        if opts.get("parallel_tool_calls") is False:
+            calls = calls[:1]  # disable_parallel_tool_use: at most one
+        seq = st["stop_reason"] if isinstance(st["stop_reason"], str) else None
+        stop = "tool_use" if calls else ("stop_sequence" if seq is not None else "end_turn" if st["eos"] else "max_tokens")
         usage = {"input_tokens": st["prompt_tokens"] - st["cached_tokens"], "cache_read_input_tokens": st["cached_tokens"],
-                 "output_tokens": len(out)}  # Anthropic counts cache reads apart from input_tokens
+                 "output_tokens": st["gen_tokens"]}  # Anthropic counts cache reads apart from input_tokens
         if "lenient_tokens" in st:
             usage["lenient_tokens"] = st["lenient_tokens"]
         if not stream:
             content = ([{"type": "thinking", "thinking": msg["reasoning_content"], "signature": ""}] if msg.get("reasoning_content") else []) + \
                       ([{"type": "text", "text": msg["content"]}] if msg.get("content") else []) + calls
-            return self.reply(200, {**head, "content": content, "stop_reason": stop, "stop_sequence": None, "usage": usage, "stbl": st})
+            return self.reply(200, {**head, "content": content, "stop_reason": stop, "stop_sequence": seq, "usage": usage, "stbl": st})
         emit(out + ([] if out[-1] in eng.eos_ids else [eng.eos]))  # what was held back, now final
+        if forced and not calls and msg.get("content"):  # cut short: the JSON so far, as text
+            sm.first = False
+            close()
+            cur[0], cur[1] = "text", cur[1] + 1
+            self.event("content_block_start", {"type": "content_block_start", "index": cur[1], "content_block": {"type": "text", "text": ""}})
+            self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": "text_delta", "text": msg["content"]}})
         close()
         for c in calls:
             cur[1] += 1
@@ -1864,7 +1928,7 @@ class Handler(BaseHTTPRequestHandler):
             self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1],
                                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(c["input"], ensure_ascii=False)}})
             self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
-        self.event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": usage, "stbl": st})
+        self.event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": seq}, "usage": usage, "stbl": st})
         self.event("message_stop", {"type": "message_stop"})
 
 
