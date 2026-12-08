@@ -592,7 +592,13 @@ void ring_setup(Uring &u, unsigned entries) {
     io_uring_params pr;
     memset(&pr, 0, sizeof pr);
     u.fd = (int)syscall(__NR_io_uring_setup, entries, &pr);
-    if (u.fd < 0) throw std::runtime_error("io_uring_setup failed");
+    if (u.fd < 0) {
+        const int e = errno;
+        throw std::runtime_error(std::string("io_uring_setup failed: ") + strerror(e) + " (errno " + std::to_string(e) +
+                                 "); the engine reads the checkpoint through io_uring: it may be turned off on this kernel (sysctl "
+                                 "kernel.io_uring_disabled) or blocked by a container's seccomp profile; run on the host, or allow "
+                                 "io_uring there");
+    }
     auto ring = [&](size_t bytes, uint64_t what) {
         void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u.fd, (off_t)what);
         if (p == MAP_FAILED) throw std::runtime_error("io_uring mmap failed");
@@ -638,6 +644,19 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
         fprintf(stderr, "stbl: nursery chunks %sregistered with io_uring\n", u->fixed ? "" : "not ");
     }
     if (!u->fixed) u->fixed = syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iov.data(), nb) == 0;
+    static std::atomic<bool> said{false};  // once a process
+    if (!u->fixed && !said.exchange(true)) {
+        const int e = errno;
+        rlimit rl{};
+        getrlimit(RLIMIT_MEMLOCK, &rl);
+        auto kib = [](rlim_t v) { return v == RLIM_INFINITY ? std::string("unlimited") : std::to_string((unsigned long long)(v >> 10)) + " KiB"; };
+        fprintf(stderr,
+                "stbl: io_uring could not register its read buffers (%s, errno %d): the locked-memory limit (ulimit -l) is %s, its "
+                "hard limit %s, and stblarge raises the first to the second at start; reads go on through io_uring without "
+                "registered buffers. A higher hard limit is an administrator's to set (memlock in /etc/security/limits.conf, or "
+                "LimitMEMLOCK= for a systemd service), then a new login\n",
+                strerror(e), e, kib(rl.rlim_cur).c_str(), kib(rl.rlim_max).c_str());
+    }
     m->ur = std::move(u);
     m->ur->th = std::thread(m->gdec ? gdec_reader_for(m) : m->ent ? uring_loop_ent : uring_loop, m);  // STBL_ENT: the reader with the decode (an x64 directory's: STBL_GDEC)
 }

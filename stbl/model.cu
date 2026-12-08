@@ -196,6 +196,7 @@
 // pick among them, mapped back to keys (stbl_pf_index_cand); the picks are those of the masked full row, bit for bit.
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
 #include <math.h>
@@ -206,6 +207,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
