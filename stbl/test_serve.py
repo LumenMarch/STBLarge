@@ -2667,6 +2667,15 @@ def check_anthropic(ckpt):
         c, rb = h.post("/v1/messages", {"messages": m, "max_tokens": 200, "thinking": {"type": "adaptive"}})
         script(eng, None)
         say("anthropic.thinking_adaptive", c == 200 and any(b["type"] == "thinking" for b in rb["content"]), f"{[b['type'] for b in rb['content']]}")
+        # a budget the reasoning does not reach: no think_budget in stbl, and the reply is the one without a budget
+        script(eng, think)
+        c, rc_ = h.post("/v1/messages", {"messages": m, "max_tokens": 200, "thinking": {"type": "enabled", "budget_tokens": 128}})
+        script(eng, think)
+        c2, rd = h.post("/v1/messages", {"messages": m, "max_tokens": 200, "thinking": {"type": "enabled"}})
+        script(eng, None)
+        n_think = len(FakeTok().encode(think.split("</think>")[0]))
+        say("anthropic.thinking_budget_not_reached", c == c2 == 200 and "think_budget" not in rc_["stbl"] and rc_["content"] == rd["content"],
+            f"reasoning {n_think} tokens < budget 128: stbl has no think_budget, reply = no budget {rc_['content'] == rd['content']}")
         # stop_sequences: stop_reason stop_sequence, the text before it, not streamed
         script(eng, "abc END def")
         c, rs = h.post("/v1/messages", {"messages": m, "max_tokens": 100, "stop_sequences": ["END"]})
@@ -3052,6 +3061,17 @@ def check_more_samplers(ckpt):
             s.append(-lp[t] / np.log(2))
         sur[tau] = float(np.mean(s))
     say("samplers.mirostat_target", sur[1.0] < sur[6.0], f"mean surprise (bits) at tau 1: {sur[1.0]:.2f}, at tau 6: {sur[6.0]:.2f}")
+    # a target above the text's own surprise: the bound only grows (mu -= eta (s - tau) with s < tau) and never cuts, so the output is plain
+    # sampling at the same seed (the same noise), whatever the target
+    outs = {}
+    for name, q in (("plain", {}), ("tau30", {"mirostat": 2, "mirostat_tau": 30.0}), ("tau60", {"mirostat": 2, "mirostat_tau": 60.0})):
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        outs[name] = chat(e, {"messages": m, "max_tokens": 80, "temperature": 1.0, "seed": 9, **q})[0]
+    say("samplers.mirostat_above_target_is_plain", outs["plain"] == outs["tau30"] == outs["tau60"] and outs["plain"] != chat(
+        (lambda e: (setattr(e.fake, "leaf_every", 2), e)[1])(make_engine(ckpt)), {"messages": m, "max_tokens": 80, "temperature": 1.0, "seed": 9, "mirostat": 2,
+                                                                              "mirostat_tau": 1.0})[0],
+        "targets 30 and 60 bits (above the stand-in's own surprise) give plain sampling's tokens; target 1 does not")
     # DRY (greedy) against one token at a time with DRY written apart, on a script that repeats the prompt
     rep = "the cat sat on the mat. " * 4
     mm = [{"role": "user", "content": rep}]
