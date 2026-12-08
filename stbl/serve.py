@@ -2331,11 +2331,11 @@ def main(prepare=None):
                     help="for requests without \"draft_accept_ratio\": accept a draft whose probability is at least R times the top "
                          "token's (1, the default: only the model's own tokens, the output is the model's; below 1 faster, and the "
                          "output may differ: usage.lenient_tokens counts the tokens taken that way)")
-    ap.add_argument("--prefill-chunk-s", type=float, default=4.0, metavar="S",
+    ap.add_argument("--prefill-chunk-s", type=float, default=0.0, metavar="S",
                     help="a streamed request's long prefill goes in pieces of about S seconds (sized by the prefill rate measured on the "
                          "pieces before), so a client that leaves stops it within about S seconds; the state is bit for bit the same as "
-                         "one call, and each piece adds a fixed part of a prefill pass (0: one call; a request that does not stream: "
-                         "one call)")
+                         "one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
+                         "leaves stops the turn after its prefill; a request that does not stream: always one call)")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
                     help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line")
     ap.add_argument("--message-checkpoints", action="store_true",
