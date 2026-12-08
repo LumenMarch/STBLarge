@@ -2984,6 +2984,33 @@ def check_slots(ckpt):
         say("slots.refused", [c for c, _ in bad] == [400] * 5 and not outside and [c5, c6, c7, c8] == [404, 400, 404, 400]
             and "another engine build" in e8["error"]["message"],
             f"names {[c for c, _ in bad]}, nothing outside {not outside}; missing {c5}, bad action {c6}, no conversation {c7}, other build {c8}")
+        # a restore that cannot be done leaves the conversation of that id as it was, says what to do, and names the model only
+        before = len(eng.store.get("c2").hist)
+        c9, e9 = h.post("/slots/c2?action=restore", {"filename": "s1"})  # s1: another build now
+        data["lib_md5"], data["model"] = eng.lib_md5, "/srv/models/Other-Model"
+        json.dump(data, open(p, "w"))
+        c10, e10 = h.post("/slots/c2?action=restore", {"filename": "s1"})
+        kept = eng.store.get("c2") is not None and len(eng.store.get("c2").hist) == before
+        say("slots.failed_restore_keeps", c9 == 400 and c10 == 400 and kept and "save it again" in e9["error"]["message"]
+            and "Other-Model" in e10["error"]["message"] and "/srv/models" not in e10["error"]["message"],
+            f"kept {kept}; {e9['error']['message'][:110]} | {e10['error']['message'][:110]}")
+        real_load = session_files.load
+
+        def load_dropping(e, base, S, sid):  # counter-example: the conversation dropped before knowing the restore can be done
+            got = real_load(e, base, S, sid)
+            if got[1] is None:
+                e.drop(sid)
+            return got
+        data["model"] = os.path.abspath(serve.CKPT)
+        data["lib_md5"] = "0" * 32
+        json.dump(data, open(p, "w"))
+        h.post("/v1/chat/completions", {"messages": m1, "max_tokens": 20, "conversation_id": "c7"})
+        session_files.load = load_dropping
+        try:
+            h.post("/slots/c7?action=restore", {"filename": "s1"})
+        finally:
+            session_files.load = real_load
+        caught("slots.failed_restore_drops", eng.store.get("c7") is None, "the conversation c7 gone after a restore that failed")
         # counter-examples: a restore that keeps the record but not the state; the name joined as it is (a path out of the directory)
         keep = session_files.load
 

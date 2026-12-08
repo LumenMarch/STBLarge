@@ -52,7 +52,8 @@ def load(eng, base, Session, sid):
     if data.get("format") != FORMAT:
         raise ValueError("not a session file of this version")
     if data["model"] != os.path.abspath(eng.ckpt_path):
-        raise ValueError(f"it was saved with {data['model']}, not this model")
+        raise ValueError(f"it was saved with {os.path.basename(str(data['model']).rstrip('/'))}, not this model: restore it where that "
+                         "model is served")
     ses = data.get("session")
     if not ses:
         return data, None, "no engine state saved"
@@ -61,7 +62,9 @@ def load(eng, base, Session, sid):
     buf = np.fromfile(base + ".state", np.uint8) if os.path.isfile(base + ".state") else None
     if buf is None or buf.nbytes != ses["state_bytes"]:
         return data, None, "its state file is missing or of another size"
-    eng.drop(sid)
+    if len(ses["hist"]) >= eng.max_len():
+        return data, None, "longer than this server's context"
+    eng.drop(sid)  # only now: a save that cannot be restored leaves the conversation sid as it was
     sess = eng.store.put(Session(sid))
     sess.msgs, sess.tools, sess.think = ses["msgs"], ses["tools"], ses["think"]
     sess.pending, sess.hist, sess.state, sess.turns = list(ses["pending"]), array("i", ses["hist"]), buf, 1

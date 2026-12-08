@@ -1565,6 +1565,12 @@ def anthropic_options(req, default_think):
     return o, think
 
 
+RESTORE_NEXT = {"saved by another engine build": ": save it again on a server of this build",
+                "longer than this server's context": ": start the server with a larger --ctx",
+                "no engine state saved": ": save it from a conversation that has run a request",
+                "its state file is missing or of another size": ": save it again"}
+
+
 def read_forced(msg, forced):
     """A forced reply (tool_choice required / named: JSON) read as its tool calls; none when it was cut short (its text stays)."""
     msg["tool_calls"] = gen_opts.forced_calls(msg.get("content") or "", forced[1])
@@ -1963,7 +1969,8 @@ class Handler(BaseHTTPRequestHandler):
             if action == "save":
                 sess = eng.store.get(sid)
                 if sess is None or not sess.turns or (eng.cur is not sess and sess.state is None):
-                    return self.fail(404, f"no conversation {sid!r} with an engine state to save")
+                    return self.fail(404, f"no conversation {sid!r} with an engine state to save: send a request with this conversation_id "
+                                          "first")
                 n, nb = session_files.save(eng, sess, base, {"messages": sess.msgs or [], "settings": {}})
                 return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_saved": n, "n_written": nb,
                                         "timings": {"save_ms": round((time.time() - t0) * 1000, 3)}})
@@ -1973,9 +1980,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(404, f"cannot restore {req['filename']!r}: {e.strerror or e}")
             except (ValueError, KeyError) as e:
                 return self.fail(400, f"cannot restore {req['filename']!r}: {e}")
-            if sess is None or len(sess.hist) >= eng.max_len():
-                eng.drop(sid)
-                return self.fail(400, f"cannot restore {req['filename']!r}: {why or 'longer than this server context'}")
+            if sess is None:  # the conversation sid is left as it was
+                return self.fail(400, f"cannot restore {req['filename']!r}: {why}{RESTORE_NEXT.get(why, '')}")
             return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_restored": len(sess.hist), "n_read": int(sess.state.nbytes),
                                     "timings": {"restore_ms": round((time.time() - t0) * 1000, 3)}})
 
