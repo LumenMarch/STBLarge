@@ -95,6 +95,7 @@ sys.path.insert(0, HERE)
 import gen_opts  # noqa: E402
 import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
+import metrics_hist  # noqa: E402
 import model_registry  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
@@ -622,6 +623,7 @@ class Engine:
         self.waiting = 0                # requests waiting for the engine (the cache warm-up yields to them)
         self.last_sid = None            # the session the current request uses (dropped when the request fails)
         self.last_choice = None         # the current request's Choice (its logprobs, read while streaming)
+        self.mets, self.req_t0 = metrics_hist.Metrics(), None  # /metrics' histograms; the current request's arrival time
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
                          "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0,
                          "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
@@ -931,6 +933,9 @@ class Engine:
         else:
             out = [prefill(feed)]
         pre_s = time.time() - t0
+        if self.req_t0 is not None:  # the request's first token
+            self.mets.observe("time_to_first_token_seconds", time.time() - self.req_t0)
+            self.req_t0 = None
         sess.pending = []  # fed; if the decode fails the session is dropped by the caller
         if ch is not None:
             ch.out = out  # grows with the turn (out += ... below)
@@ -978,6 +983,7 @@ class Engine:
             if ch is not None:
                 ch.took((list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1)))[:keep])
             passes += 1
+            self.mets.verify(n_d, k, keep)
             out += gk[:keep]
             if emit:
                 emit(out)
@@ -986,6 +992,12 @@ class Engine:
                 log(f"{sess.sid}: stopped after {len(out)} tokens: the last {self.repeat[1]} repeat with a period of at most {self.repeat[0]}")
                 break
         dec_s = time.time() - t0
+        for name, v in (("request_prefill_time_seconds", pre_s), ("request_decode_time_seconds", dec_s),
+                        ("request_prompt_tokens", pos0 + len(feed)), ("request_generation_tokens", len(out)),
+                        ("prefill_tokens_per_second", len(feed) / pre_s if pre_s > 0 and feed else None),
+                        ("decode_tokens_per_second", (len(out) - 1) / dec_s if dec_s > 0 and len(out) > 1 else None)):
+            if v is not None:
+                self.mets.observe(name, v)
         h1, m1 = self.misses()
         c = self.counters  # for /metrics
         c["prompt_tokens"] += len(feed)
@@ -1668,7 +1680,7 @@ class Handler(BaseHTTPRequestHandler):
                 ("load_seconds", "gauge", "model load time", round(e.load_s, 1)),
                 ("resident_memory_bytes", "gauge", "resident memory of the server", rss())]
         return "".join(f"# HELP stblarge_{n} {h}\n# TYPE stblarge_{n} {t}\nstblarge_{n}{{model=\"{MODEL}\"}} {v}\n"
-                       for n, t, h, v in rows)
+                       for n, t, h, v in rows) + e.mets.text(MODEL)
 
     def do_POST(self):
         try:
@@ -1704,12 +1716,14 @@ class Handler(BaseHTTPRequestHandler):
             stop.set()
 
     def post(self, req, path, sid, given, stream):
-        eng = self.eng
+        eng, t_arr = self.eng, time.time()
         with eng.exclusive():
             if not self.alive():
                 return log(f"{sid}: the client left before its turn")
             eng.counters["requests"] += 1
             eng.last_sid = sid
+            eng.mets.observe("request_queue_time_seconds", time.time() - t_arr)
+            eng.req_t0 = t_arr
             try:
                 if path == "/v1/stbl/drop":
                     return self.reply(200, {"dropped": eng.drop(sid)})
@@ -1746,6 +1760,9 @@ class Handler(BaseHTTPRequestHandler):
                         responses_api.stream_error(self, code, str(e))
                     else:
                         self.write(f"data: {json.dumps(error(code, str(e)))}\n\n".encode())
+            finally:
+                eng.req_t0 = None
+                eng.mets.observe("e2e_request_latency_seconds", time.time() - t_arr)
 
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"

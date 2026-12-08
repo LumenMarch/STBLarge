@@ -2805,6 +2805,96 @@ def check_marks(ckpt):
         serve.Engine.switch_to = keep
 
 
+# ---- /metrics: histograms (time to first token, queue, prefill / decode speed, tokens per verify) and draft acceptance
+def prom(text):
+    """{(name, frozenset of label pairs): value} of a Prometheus text exposition; ValueError on a malformed line."""
+    import re
+    rx = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{([^}]*)\})? (-?[0-9.e+-]+|\+Inf|NaN)$')
+    res, seen = {}, set()
+    for ln in text.splitlines():
+        if ln.startswith("# TYPE "):
+            n = ln.split()[2]
+            if n in seen:
+                raise ValueError(f"TYPE twice: {n}")
+            seen.add(n)
+            continue
+        if not ln or ln.startswith("#"):
+            continue
+        m = rx.match(ln)
+        if not m:
+            raise ValueError(f"bad line {ln!r}")
+        labels = frozenset(tuple(x.split("=", 1)) for x in m.group(3).split(",")) if m.group(3) else frozenset()
+        res[(m.group(1), labels)] = float(m.group(4))
+    return res
+
+
+def check_metrics(ckpt):
+    import serve
+    eng = make_engine(ckpt)
+    eng.fake.leaf_every = 2
+    h = Http(eng)
+    keep_rss = serve.rss
+    serve.rss = lambda: 0  # /proc/self/status: Linux only
+    try:
+        sts, posts = [], 0
+        for body in ({"messages": [{"role": "user", "content": "one"}], "max_tokens": 40},
+                     {"messages": [SYS, {"role": "user", "content": "two"}], "max_tokens": 30},
+                     {"messages": [{"role": "user", "content": "three"}], "max_tokens": 20, "temperature": 0.7, "seed": 3}):
+            c, r = h.post("/v1/chat/completions", body)
+            posts += 1
+            sts.append(r["stbl"])
+        c, objs, _ = h.stream({"messages": [{"role": "user", "content": "four"}], "max_tokens": 25})
+        posts += 1
+        sts.append(objs[-2]["stbl"])
+        c, r = h.post("/v1/messages", {"messages": [{"role": "user", "content": "five"}], "max_tokens": 25})
+        posts += 1
+        sts.append(r["stbl"])
+        import urllib.request
+        with urllib.request.urlopen(h.url + "/metrics", timeout=30) as resp:
+            text = resp.read().decode()
+        m = run(lambda: prom(text))
+        say("metrics.format", isinstance(m, dict) and ("stblarge_requests_total", frozenset({("model", f'"{serve.MODEL}"')})) in m,
+            f"{len(m) if isinstance(m, dict) else m} samples")
+        L = ("model_name", f'"{serve.MODEL}"')
+
+        def hist(name):
+            b = sorted(((float(dict(k)["le"].strip('"')), v) for (n, k), v in m.items() if n == f"stblarge:{name}_bucket"), key=lambda x: x[0])
+            return b, m[(f"stblarge:{name}_count", frozenset({L}))], m[(f"stblarge:{name}_sum", frozenset({L}))]
+        ok, detail = True, []
+        for name, want in (("time_to_first_token_seconds", posts), ("request_queue_time_seconds", posts), ("e2e_request_latency_seconds", posts),
+                           ("request_prefill_time_seconds", posts), ("request_generation_tokens", posts),
+                           ("spec_decode_tokens_per_verify", sum(s["passes"] for s in sts))):
+            b, n, total = hist(name)
+            cum = [v for _, v in b]
+            ok &= n == want and cum == sorted(cum) and b[-1] == (float("inf"), n)
+            detail.append(f"{name} {n:g}/{want}")
+        b, n, total = hist("spec_decode_tokens_per_verify")
+        kept = sum(s["gen_tokens"] - 1 for s in sts)
+        b2, n2, gen = hist("request_generation_tokens")
+        say("metrics.histograms", ok and total == kept and gen == sum(s["gen_tokens"] for s in sts), "; ".join(detail) + f"; tokens kept by verify forwards {total:g} = {kept}")
+        pos = sorted(int(dict(k)["position"].strip('"')) for (n, k) in m if n == "stblarge:spec_decode_num_draft_tokens_per_pos_total")
+        dr = [m[("stblarge:spec_decode_num_draft_tokens_per_pos_total", frozenset({L, ("position", f'"{p}"')}))] for p in pos]
+        ac = [m[("stblarge:spec_decode_num_accepted_tokens_per_pos_total", frozenset({L, ("position", f'"{p}"')}))] for p in pos]
+        rate = [m.get(("stblarge:spec_decode_draft_acceptance_rate", frozenset({L, ("position", f'"{p}"')}))) for p in pos]
+        say("metrics.acceptance", pos == list(range(len(pos))) and sum(dr) == m[("stblarge:spec_decode_num_draft_tokens_total", frozenset({L}))]
+            and sum(ac) == m[("stblarge:spec_decode_num_accepted_tokens_total", frozenset({L}))] and all(a <= d for a, d in zip(ac, dr))
+            and dr == sorted(dr, reverse=True) and all(abs(r - a / d) < 1e-5 for r, a, d in zip(rate, ac, dr)),
+            f"drafted per position {dr}, accepted {ac}")
+        # counter-example: each verify forward counted as its drafts + 1 (not what it kept)
+        keep = eng.mets.verify
+        eng.mets = serve.metrics_hist.Metrics()
+        eng.mets.verify = lambda n_d, k, kept: keep.__func__(eng.mets, n_d, k, n_d + 1)
+        h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "one"}], "max_tokens": 40})
+        with urllib.request.urlopen(h.url + "/metrics", timeout=30) as resp:
+            m = prom(resp.read().decode())
+        b, n, total = hist("spec_decode_tokens_per_verify")
+        c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "one"}], "max_tokens": 40})
+        caught("metrics.kept_not_drafts", total != 39, f"sum {total:g} for 39 tokens after the first")
+    finally:
+        serve.rss = keep_rss
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
@@ -2817,7 +2907,7 @@ def main():
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
-              "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks}
+              "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
