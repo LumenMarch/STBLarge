@@ -15,9 +15,11 @@ stop_reason the string or the id. n choices run one after the other; logprobs / 
 log probabilities (before temperature); a "model" that is not one of --served-model-name's is a 404; images are a 400.
 response_format json_schema / json_object: the content is kept in the JSON the schema allows (json_constraint.py, which lists
 the keywords taken; others are a 400), token by token from the full logits, drafts verified as usual; in thinking mode from the
-end of the reasoning on. Prompts use the model's chat format (model_registry.py, by config.json's model_type; DeepSeek-V4.1: the
-checkpoint's own encoding/encode_messages, chat mode; thinking: "thinking_mode" in the body, else chat_template_kwargs
-{"enable_thinking", "reasoning_effort"} and reasoning_effort as vLLM takes them, else --default-chat-template-kwargs, else
+end of the reasoning on. The same for vLLM's structured_outputs {choice, regex, grammar, json, json_object} (and its older
+guided_choice / guided_regex / guided_grammar / guided_json) and llama.cpp's grammar / json_schema (grammar_constraint.of_request;
+regex_constraint.py, grammar_constraint.py list the syntax taken). Prompts use the model's chat format (model_registry.py,
+by config.json's model_type; DeepSeek-V4.1: the checkpoint's own encoding/encode_messages, chat mode; thinking: "thinking_mode"
+in the body, else chat_template_kwargs {"enable_thinking", "reasoning_effort"} and reasoning_effort as vLLM takes them, else --default-chat-template-kwargs, else
 none; the reasoning comes back as reasoning_content and as reasoning) and tool
 calls are parsed from its completions (DeepSeek-V4.1: the DSML format); a top-level `tools` list goes on
 the system message (an empty one is added when there is none), as bench_suite.py builds its tool prompts.
@@ -94,6 +96,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import gen_opts  # noqa: E402
+import grammar_constraint  # noqa: E402
 import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
 import session_files  # noqa: E402
@@ -501,6 +504,12 @@ class Choice:
         else:  # Gumbel-max among the allowed (exact for temperature alone); top_k / top_p kept set first
             x = logits.astype(np.float64) / self.s.T
             score, first = x + self.s.noise(t, len(x)), self.s.kept(x, t)
+        if hasattr(self.cons.g, "token_mask"):  # regex / grammar: every allowed token at once (token_mask.py), the same pick
+            m = self.cons.g.token_mask(state, self.cons.tok, len(score), self.cons.eos)
+            for c in ((first[m[first]],) if first is not None else ()) + (np.flatnonzero(m),):
+                if c.size:
+                    return int(c[np.argmax(score[c])])
+            return min(self.cons.eos)
         if first is not None:
             for c in first[np.argsort(-score[first], kind="stable")]:
                 if ok(int(c)):
@@ -1207,11 +1216,11 @@ class Engine:
         sampler = self.sampler_of(req, int(req.get("_choice") or 0))
         k = logprobs_of(req)
         gram = json_constraint.response_format(req.get("response_format"))
-        choices = gen_opts.guided_choice(req)
-        if choices:
+        so = grammar_constraint.of_request(req)  # choice, regex, grammar, json (vLLM's and llama.cpp's fields)
+        if so:
             if gram:
-                raise ValueError("a choice does not go with response_format")
-            gram = json_constraint.choice_grammar(choices)
+                raise ValueError("structured outputs (choice, regex, grammar, json) do not go with response_format")
+            gram = so
         gen_opts.check_schemas(tools)
         forced = gen_opts.forced_tools(tools, req.get("tool_choice"), req.get("parallel_tool_calls", True))
         if forced:  # the reply is JSON for the calls

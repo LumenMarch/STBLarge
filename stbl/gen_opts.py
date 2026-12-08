@@ -193,26 +193,6 @@ class LogitProc:
             z[t] -= np.float32(v)
 
 
-def guided_choice(req):
-    """vLLM's choice (guided_choice, or structured_outputs.choice): the reply is exactly one of these strings; None when not
-    given. Its regex and grammar forms: ValueError (400), not taken here."""
-    so = req.get("structured_outputs") or {}
-    if not isinstance(so, dict):
-        raise ValueError("structured_outputs must be an object")
-    for k in ("guided_regex", "guided_grammar", "guided_json"):
-        if req.get(k) is not None:
-            raise ValueError(f"{k} is not supported (response_format json_schema takes JSON; a choice: guided_choice)")
-    for k in so:
-        if k != "choice":
-            raise ValueError(f"structured_outputs.{k} is not supported (choice is)")
-    c = req.get("guided_choice", so.get("choice"))
-    if c is None:
-        return None
-    if not isinstance(c, list) or not c or not all(isinstance(x, str) and x for x in c):
-        raise ValueError("a choice must be a non-empty list of non-empty strings")
-    return c
-
-
 def think_close(end):
     """What is fed when the thinking budget is reached: a closing line (Qwen's own wording for this, from its model card,
     from memory) and the model's end-of-thinking string `end`, then the blank line its answers start after."""

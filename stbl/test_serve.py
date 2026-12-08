@@ -1939,7 +1939,6 @@ def check_prefill(ckpt):
 
 # ---- a choice: the reply is one of the given strings
 def check_choice(ckpt):
-    import gen_opts
     e = make_engine(ckpt)
     e.fake.leaf_every = 2
     m = [{"role": "user", "content": "pick"}]
@@ -1954,17 +1953,19 @@ def check_choice(ckpt):
     outs.append(e.parse(o, "chat")["content"])
     say("choice.one_of", all(x in opts for x in outs) and outs[1:] == ["maybe later", "yes", "no"], f"{outs}")
     errs = [run(lambda q=q: chat(e, {"messages": m, **q})) for q in (
-        {"guided_regex": "a+"}, {"guided_grammar": "root ::= x"}, {"structured_outputs": {"regex": "a"}}, {"guided_choice": []},
-        {"guided_choice": ["a"], "response_format": {"type": "json_object"}})]
-    say("choice.refused", all(isinstance(x, str) and x.startswith("ValueError") for x in errs), "; ".join(str(x)[:50] for x in errs))
-    keep = gen_opts.guided_choice
-    gen_opts.guided_choice = lambda req: None
+        {"guided_regex": "(?=a)"}, {"guided_grammar": "root ::= x"}, {"structured_outputs": {"structural_tag": "a"}}, {"guided_choice": []},
+        {"guided_choice": ["a"], "response_format": {"type": "json_object"}}, {"guided_choice": ["a"], "guided_regex": "a"})]
+    say("choice.refused", all(isinstance(x, str) and x.startswith(("ValueError", "RegexError", "GrammarError")) for x in errs),
+        "; ".join(str(x)[:50] for x in errs))
+    import grammar_constraint
+    keep = grammar_constraint.of_request
+    grammar_constraint.of_request = lambda req: None
     try:
         script(e, "nope, never")
         o, _ = chat(e, {"messages": m, "max_tokens": 40, "guided_choice": opts})
         caught("choice.ignored", e.parse(o, "chat")["content"] not in opts, f"{e.parse(o, 'chat')['content']!r}")
     finally:
-        gen_opts.guided_choice = keep
+        grammar_constraint.of_request = keep
         script(e, None)
 
 
