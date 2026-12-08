@@ -232,6 +232,11 @@ def main():
                                                                                   *nolib],
          stub="download", env={"STUB_HF_DIR": ds_dir}, has=[r"fetching someone/ds-copy from Hugging Face \(all of its weights", r"load failed"])
     case("other: run --reserve -1", ["run", ds_dir, "--reserve", "-1"], has=[r"is not a number of GiB >= 0"])
+    case("other: serve --parallel 0", ["serve", ds_dir, "--parallel", "0", "--port", str(free_port())], has=[r"--parallel N: 1 <= N <= 64"])
+    case("other: serve --parallel 65", ["serve", ds_dir, "--parallel", "65", "--port", str(free_port())],
+         has=[r"--parallel N: 1 <= N <= 64 \(the engine's most sequence slots\)"])
+    case("other: serve --max-queue without --parallel", ["serve", ds_dir, "--max-queue", "2", "--port", str(free_port())],
+         has=[r"--max-queue bounds the requests waiting for a slot of --parallel N", r"add --parallel N, or leave --max-queue out"])
     case("other: unknown command", ["chat"], has=[r"no command .chat.", r"stblarge serve"])
 
     # run's own options and its prompt, before any load

@@ -1,0 +1,1350 @@
+"""serve.py --parallel N (serve_conc.py) on a stand-in library with sequence slots (no GPU, no weights).
+
+FakeConcLib is test_serve.py's FakeLib with slots: each slot its own sequence (bound with stbl_conc_bind; stbl_conc_draft /
+stbl_conc_step / stbl_conc_rollback as stbl.h has them), while the leaf's one-round state and the last forward's rows stay the
+engine's (one of each, as core/leaf.h and the output head have them: a round that is not atomic, or a GPU pick after a batched
+forward, reads someone else's). Its model is test_serve.py's: a position's logits are a hash of every token before it, so a token
+of another request in the context changes all that follows.
+
+Each scenario serves a set of requests from 4 client threads (different lengths, stream or not, greedy / sampled with seeds /
+json_schema / tools / logprobs / stop / n 2 / completions, one client that leaves, one prompt too long for a 400, two requests on
+one conversation id, then follow-ups that resume their conversations and checkpoints) and compares each request's output ids with
+the same request alone on serve.Engine (one request at a time). Counter-examples (broken variants) must make it fail.
+
+usage: test_serve_conc.py [CHECKPOINT_DIR]   (config.json and chat_template.jinja, as test_serve.py)
+Exit status 0 only when every check passes and every counter-example is caught.
+"""
+
+import argparse
+import contextlib
+import ctypes
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+from array import array
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import test_serve as ts  # noqa: E402
+
+TIMEOUT = 30.0
+
+
+class FakeConcLib(ts.FakeLib):
+    def __init__(self, model, rows=True):
+        self.slots, self.cur, self.nslot = {0: {"seq": [], "batch": None}}, 0, 1
+        super().__init__(model)
+        self.conc_ok, self.conc_err = True, b""
+        # a batched forward's rows of each slot (stbl_conc_top1 / _logit_at / _sample_gpu); a rollback after it overwrites the head's buffers
+        # (as the engine may: what reads them must come first); rows False: a library before those entry points
+        self.batch_no, self.windows, self.clobbered, self.conc_reads = 0, {}, False, {"top1": 0, "logit_at": 0, "sample_gpu": 0}
+        if rows:
+            self.stbl_conc_top1, self.stbl_conc_logit_at, self.stbl_conc_sample_gpu = self._conc_top1, self._conc_logit_at, self._conc_sample_gpu
+
+    seq = property(lambda self: self.slots[self.cur]["seq"], lambda self, v: self.slots[self.cur].__setitem__("seq", v))
+    batch = property(lambda self: self.slots[self.cur]["batch"], lambda self, v: self.slots[self.cur].__setitem__("batch", v))
+
+    def stbl_conc_open(self, m, seqs, ctx_each):
+        if not self.conc_ok:
+            self.err = self.conc_err
+            return None
+        self.nslot = seqs
+        for k in range(1, seqs):
+            self.slots[k] = {"seq": [], "batch": None}
+        print(f"stbl: STBL_CONC: {seqs} sequence slots (stand-in)", file=sys.stderr, flush=True)  # the line core/conc.cu prints
+        return 7
+
+    def stbl_conc_bind(self, c, k):
+        if not 0 <= k < self.nslot:
+            return self._fail(f"stbl_conc: no slot {k}")
+        if k != self.cur:
+            self.last_rows = None  # conc_load: top1_n = -1
+        self.cur = k
+        return 0
+
+    def stbl_conc_seq_pos(self, c, k):
+        b = self.slots[k]["batch"]
+        return len(self.slots[k]["seq"]) + (b[1] if b else 0)
+
+    def stbl_conc_seq_ctx(self, c, k):
+        return 4096
+
+    def stbl_conc_draft(self, c, seq, token, cap, d, conf, a, s, ds):
+        """stbl_draft_auto's drafts for slot seq, at most cap, no leaf (the engine's leaf left as it was)."""
+        self.stbl_conc_bind(c, seq)
+        leaf, rounds, mx = self.leaf, self.rounds, self.max_drafts
+        self.max_drafts = max(0, min(mx, cap))
+        n = self.stbl_draft_auto(None, token, d, conf, a, s, ds) if cap > 0 else 0
+        self.max_drafts, self.leaf, self.rounds = mx, leaf, rounds + 1
+        if cap <= 0:
+            for j in range(8):
+                d[j], conf[j] = -1, float("nan")
+        return min(n, cap)
+
+    def stbl_conc_step(self, c, R, seqs, ns, tokens, logits, nx):
+        S, n = [seqs[i] for i in range(R)], [ns[i] for i in range(R)]
+        if len(set(S)) != R or sum(n) > 8 or min(n) < 1:
+            return self._fail("stbl_conc_step: bad batch")
+        bound, rows, col = self.cur, [], 0
+        time.sleep(self.step_delay)
+        for i, k in enumerate(S):
+            self.cur = k
+            if self.batch or not self.seq:
+                self.cur = bound
+                return self._fail(f"stbl_conc_step: slot {k} not ready")
+            toks = [tokens[col + j] for j in range(n[i])]
+            for j in range(n[i]):
+                z = self.M.logits(self.seq + toks[:j + 1])
+                rows.append(z)
+                nx[col + j] = int(np.argmax(z))
+            self.batch = (len(self.seq), n[i], toks, None)
+            col += n[i]
+        self.cur = bound
+        self._write(logits, rows)
+        self.last_rows, self.batch_rows = None, rows  # the head's rows: the whole batch's (a GPU pick reads its first n)
+        self.batch_no, self.clobbered, col = self.batch_no + 1, False, 0
+        for i, k in enumerate(S):
+            self.windows[k] = (self.batch_no, rows[col:col + n[i]])
+            col += n[i]
+        return 0
+
+    def stbl_conc_rollback(self, c, seq, keep):
+        self.stbl_conc_bind(c, seq)
+        leaf = self.leaf
+        r = self.stbl_rollback_path(None, keep, 0, 0, -1)
+        self.leaf = leaf
+        self.clobbered = True
+        return r
+
+    def _rows(self, seq):
+        w = self.windows.get(seq)
+        if not w or w[0] != self.batch_no or self.clobbered or not self.slots[seq]["batch"]:
+            self._fail(f"stbl_conc: slot {seq} is not right after a batched forward it was in")
+            return None
+        return w[1]
+
+    def _conc_top1(self, c, seq, out):
+        rows = self._rows(seq)
+        if rows is None:
+            return -1
+        self.conc_reads["top1"] += 1
+        for j, z in enumerate(rows):
+            out[j] = float(z.max())
+        return len(rows)
+
+    def _conc_logit_at(self, c, seq, count, rows_, toks, out):
+        rows = self._rows(seq)
+        if rows is None:
+            return -1
+        self.conc_reads["logit_at"] += 1
+        for i in range(count):
+            r, t = rows_[i], toks[i]
+            if not 0 <= r < len(rows) or not 0 <= t < ts.VOCAB:
+                return self._fail("stbl_conc_logit_at: bad pair")
+            out[i] = float(rows[r][t])
+        return 0
+
+    def _conc_sample_gpu(self, c, seq, n, pos, seed, choice, T, topk, cnt, tok, y, u, info):
+        if n == 0:
+            return self.SG_CAP
+        rows = self._rows(seq)
+        if rows is None:
+            return -1
+        if n != len(rows):
+            return self._fail("stbl_conc_sample_gpu: wrong row count")
+        self.conc_reads["sample_gpu"] += 1
+        bound, keep = self.cur, self.batch_rows
+        self.cur, self.batch_rows = seq, rows
+        try:
+            return ts.FakeLib.sample_gpu(self, None, n, pos, seed, choice, T, topk, cnt, tok, y, u, info)
+        finally:
+            self.cur, self.batch_rows = bound, keep
+
+    def sample_gpu(self, m, n, pos, seed, choice, T, topk, cnt, tok, y, u, info):
+        keep = self.batch_rows
+        if n and keep is not None:
+            self.batch_rows = keep[:n]  # stbl_sample_gpu reads the last forward's first n rows
+        try:
+            return super().sample_gpu(m, n, pos, seed, choice, T, topk, cnt, tok, y, u, info)
+        finally:
+            self.batch_rows = keep
+
+
+def make_conc(ckpt, slots, sgpu=False, max_queue=0, model=None, lib=None, ctx=4096):
+    import serve
+    import serve_conc
+    model = model or ts.Model()
+    lib = lib or FakeConcLib(model)
+    if sgpu:
+        lib.stbl_sample_gpu = lib.sample_gpu
+    work = tempfile.mkdtemp(prefix="stbl-test-conc-")
+    so = os.path.join(work, "fake.so")
+    with open(so, "wb") as f:
+        f.write(b"fake")
+    real = ctypes.CDLL
+    ctypes.CDLL = lambda name, *a, **k: ts.LibProxy(lib) if name == so else real(name, *a, **k)
+    serve.Tok = lambda ck: ts.FakeTok()
+    serve.CKPT = ckpt
+    events = []
+    try:
+        eng = serve_conc.conc_engine(serve)(argparse.Namespace(
+            lib=so, ctx=ctx, state_dir=os.path.join(work, "state"), session_budget_gib=0.5, max_prefixes=8, prefix_min=8,
+            parallel=slots, max_queue=max_queue, conc_events=events))
+    finally:
+        ctypes.CDLL = real
+    eng.t_start, eng.fake, eng.model, eng.events = 0, lib, model, events
+    return eng
+
+
+class Server:
+    """serve's HTTP handler on eng (a Handler class of its own, so servers of earlier scenarios keep theirs)."""
+
+    def __init__(self, eng):
+        import serve
+        H = type("H", (serve.Handler,), {"eng": eng})
+        self.httpd = serve.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.port = self.httpd.server_address[1]
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def http(port, path, body, close_after=None):
+    """(status, reply bytes) of one POST on a plain socket (Connection: close); close_after: leave that many seconds after the
+    first bytes of the reply arrive (None, b"")."""
+    data = json.dumps(body).encode()
+    s = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+    deadline = time.time() + TIMEOUT  # in all (a stream that only gets heartbeats would never time out by itself)
+    try:
+        s.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n"
+                  f"Connection: close\r\n\r\n".encode() + data)
+        raw = b""
+        t_end = None
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                return -1, b""
+            s.settimeout(left)
+            try:
+                b = s.recv(65536)
+            except socket.timeout:
+                return -1, b""
+            if not b:
+                break
+            raw += b
+            if close_after is not None:
+                t_end = t_end or time.time() + close_after
+                if time.time() >= t_end:
+                    return None, b""
+    finally:
+        s.close()
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    return int(head.split(b" ", 2)[1]), rest
+
+
+def result(code, body, stream):
+    """What a reply says of the request's output: ids per choice (stbl_ids), or the text (completions), or the error."""
+    if code is None:
+        return ("left",)
+    text = body.decode(errors="replace")
+    if code != 200:
+        return ("http", code)
+    if not stream:
+        r = json.loads(text)
+        if "choices" in r and "text" in r["choices"][0]:
+            lp = r["choices"][0].get("logprobs")
+            return ("text", r["choices"][0]["text"]) + ((lp["token_logprobs"],) if lp else ())
+        st = r.get("stbl") or {}
+        return ("ids", [c.get("ids") for c in st["choices"]] if "choices" in st else [st.get("ids")])
+    data = [json.loads(x[6:]) for x in text.split("\n") if x.startswith("data: ") and x != "data: [DONE]"]
+    if any("error" in d for d in data):
+        return ("stream-error", [d["error"]["message"] for d in data if "error" in d])
+    if data and data[0].get("object") == "text_completion":
+        return ("text", "".join(c["text"] for d in data for c in d.get("choices", [])))
+    ids = [d["stbl"].get("ids") for d in data if "stbl" in d]
+    return ("ids", ids)
+
+
+SYS = ts.SYS
+LONG = "Summarize the following carefully. " + " ".join(f"item {i} is {'abc'[i % 3]}" for i in range(140))  # > 1500 tokens
+SCHEMA = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object", "properties": {
+    "city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city", "days"]}}}
+
+
+def requests_set():
+    """(name, path, body, stream, close_after) of the first wave."""
+    u = lambda t: [{"role": "user", "content": t}]  # noqa: E731
+    R = [("greedy_short", "/v1/chat/completions", {"messages": u("hello there"), "max_tokens": 40}, False, None),
+         ("greedy_long_prompt", "/v1/chat/completions", {"messages": u(LONG), "max_tokens": 60}, True, None),
+         ("sample_topk", "/v1/chat/completions", {"messages": u("tell a story"), "max_tokens": 70, "temperature": 0.8, "top_k": 6,
+                                                  "seed": 11}, True, None),
+         ("sample_topp_long", "/v1/chat/completions", {"messages": u(LONG[:900]), "max_tokens": 50, "temperature": 0.7, "top_p": 0.9,
+                                                       "seed": 5}, False, None),
+         ("sample_T", "/v1/chat/completions", {"messages": u("a poem"), "max_tokens": 60, "temperature": 1.0, "seed": 3}, False, None),
+         ("json_schema", "/v1/chat/completions", {"messages": u("weather as json"), "max_tokens": 80, "response_format": SCHEMA}, False, None),
+         ("tools_required", "/v1/chat/completions", {"messages": [SYS] + u("weather in Irvine?"), "tools": ts.TOOLS,
+                                                     "tool_choice": "required", "max_tokens": 60}, False, None),
+         ("tools_auto_stream", "/v1/chat/completions", {"messages": u("weather?"), "tools": ts.TOOLS, "max_tokens": 50}, True, None),
+         ("logprobs", "/v1/chat/completions", {"messages": u("count"), "max_tokens": 30, "logprobs": True, "top_logprobs": 3}, False, None),
+         ("stop", "/v1/chat/completions", {"messages": u("say e"), "max_tokens": 60, "stop": ["e"]}, True, None),
+         ("system_prefix", "/v1/chat/completions", {"messages": [SYS] + u("short one"), "max_tokens": 45}, False, None),
+         ("too_long_400", "/v1/chat/completions", {"messages": u("y" * 5000), "max_tokens": 10}, False, None),
+         ("leaves", "/v1/chat/completions", {"messages": u("a long answer please"), "max_tokens": 400}, True, 0.15),
+         ("n2_sampled", "/v1/chat/completions", {"messages": u("two ways"), "max_tokens": 30, "n": 2, "temperature": 0.9,
+                                                 "seed": 21}, False, None),
+         ("completion", "/v1/completions", {"prompt": "abc def", "max_tokens": 40}, False, None),
+         # the lenient knob (stbl_top1 / stbl_logit_at after the forward): its output depends on the drafts by its definition, so it is
+         # only run, not compared
+         ("lenient", "/v1/chat/completions", {"messages": u("lenient please"), "max_tokens": 50, "draft_accept_ratio": 0.5}, False, None),
+         ("conv_a1", "/v1/chat/completions", {"messages": u("first on conv"), "max_tokens": 35, "conversation_id": "same-conv"}, False, None),
+         ("conv_a2", "/v1/chat/completions", {"messages": u("second on conv"), "max_tokens": 35, "conversation_id": "same-conv"}, True, None)]
+    return [(n, p, {**b, "stbl_ids": True} if p == "/v1/chat/completions" else b, s, c) for n, p, b, s, c in R]
+
+
+def one(port, r):
+    name, path, body, stream, close_after = r
+    try:
+        code, raw = http(port, path, {**body, "stream": stream} if stream else body, close_after)
+    except OSError as e:
+        return ("oserror", str(e))
+    return result(code, raw, stream)
+
+
+def reference(ckpt, reqs, sgpu, before=None):
+    """Each request alone, on a new serve.Engine (one request at a time); a follow-up by conversation id ("<name>+id") after its
+    conversation's first request (before[name]) on the same engine: it goes on from the model's own tokens, as it does there."""
+    res = {}
+    for r in reqs:
+        e = ts.make_engine(ckpt, sgpu=sgpu)
+        e.fake.leaf_every = 2
+        srv = Server(e)
+        try:
+            if r[0].endswith("+id") and before:
+                one(srv.port, before[r[0][:-3]])
+            res[r[0]] = one(srv.port, r[:4] + (None,)) if r[4] is None else ("left",)
+        finally:
+            srv.close()
+    return res
+
+
+def second_wave(first_res, reqs, eng_for_parse):
+    """Follow-ups: with the conversation id (resumed: the session, from its slot or host memory) or, for every other
+    conversation, without it and the answer changed (resumed at the checkpoint where the history ends). (Not both on one
+    conversation: which one finds the session then depends on which comes first, as with one request at a time.)"""
+    out = []
+    for name, path, body, stream, close_after in reqs:
+        if path != "/v1/chat/completions" or name in ("too_long_400", "leaves", "n2_sampled", "tools_required", "conv_a1", "conv_a2",
+                                                      "json_schema", "logprobs", "stop", "lenient"):
+            continue
+        r = first_res.get(name)
+        if not r or r[0] != "ids" or not r[1] or r[1][0] is None:
+            continue
+        ans = ts.answer(eng_for_parse, r[1][0])
+        base = {k: v for k, v in body.items() if k != "conversation_id"}
+        nxt = {"role": "user", "content": "and then?"}
+        if len(out) % 2 == 0:
+            out.append((name + "+id", path, {**base, "messages": body["messages"] + [ans, nxt], "conversation_id": "c-" + name},
+                        stream, None))
+        else:
+            changed = {**ans, "content": (ans.get("content") or "") + " (edited)"}
+            out.append((name + "+ckpt", path, {**base, "messages": body["messages"] + [changed, nxt]}, not stream, None))
+    return out
+
+
+def with_ids(reqs):
+    """The first wave with conversation ids for the requests a follow-up resumes by id."""
+    return [(n, p, {**b, "conversation_id": "c-" + n} if p == "/v1/chat/completions" and "conversation_id" not in b else b, s, c)
+            for n, p, b, s, c in reqs]
+
+
+LOGS = []
+
+
+def scenario(ckpt, slots, sgpu, refs=None, patch=None, rows=True):
+    """Both waves on a ConcEngine of `slots` slots (rows False: a library without the reads of a member's own columns): (results,
+    references, events, logs, engine)."""
+    import serve
+    reqs = with_ids(requests_set())
+    if refs is None:
+        refs = {}
+    keep_log = serve.log
+    logs = []
+    serve.log = lambda m: logs.append(m)
+    eng = make_conc(ckpt, slots, sgpu, lib=FakeConcLib(ts.Model(), rows=rows))
+    eng.fake.leaf_every, eng.fake.step_delay, eng.fake.prefill_delay = 2, 0.004, 0.01
+    stack = contextlib.ExitStack()
+    if patch:
+        patch(stack, eng)
+    srv = Server(eng)
+    try:
+        res = run_reqs(srv.port, reqs)
+        key1 = ("first", sgpu)
+        if key1 not in refs:
+            refs[key1] = reference(ckpt, reqs, sgpu)
+        if patch and compare(res, refs[key1]):  # a counter-example already caught: the second wave is not needed
+            return res, refs[key1], eng.events, logs, eng
+        ref_eng = ts.make_engine(ckpt)
+        wave2 = second_wave(refs[key1], reqs, ref_eng)
+        res.update(run_reqs(srv.port, wave2))
+        key2 = ("second", sgpu)
+        if key2 not in refs:
+            refs[key2] = reference(ckpt, wave2, sgpu, {r[0]: r for r in reqs})
+        ref = {**refs[key1], **refs[key2]}
+    finally:
+        stack.close()
+        srv.close()
+        serve.log = keep_log
+    return res, ref, eng.events, logs, eng
+
+
+def run_reqs(port, reqs):
+    with ThreadPoolExecutor(4) as ex:  # 4 clients at once
+        futs = [(r[0], ex.submit(one, port, r)) for r in reqs]
+        out = {}
+        for n, f in futs:
+            try:
+                out[n] = f.result(timeout=TIMEOUT * 3)
+            except Exception as e:  # noqa: BLE001
+                out[n] = ("timeout", repr(e))
+        return out
+
+
+UNCOMPARED = ("leaves", "lenient")  # the client that leaves; the lenient knob (its output depends on the drafts by definition)
+
+
+def compare(res, ref):
+    bad = [n for n in ref if n not in UNCOMPARED and res.get(n) != ref[n]]
+    return bad
+
+
+RESULTS = {"fail": 0, "uncaught": 0}
+
+
+def say(name, ok, detail=""):
+    print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}", flush=True)
+    RESULTS["fail"] += not ok
+
+
+def caught(name, ok, detail=""):
+    print(f"{'caught' if ok else 'NOT CAUGHT'} {name}: {detail}", flush=True)
+    RESULTS["uncaught"] += not ok
+
+
+def check_same_as_alone(ckpt, refs):
+    for sgpu, rows in ((False, True), (True, True), (True, False)):
+        tag = ("gpu_pick" if sgpu else "host_pick") + ("" if rows else "_old_lib")
+        res, ref, ev, logs, eng = scenario(ckpt, 3, sgpu, refs, rows=rows)
+        bad = compare(res, ref)
+        batches = [e for e in ev if e[0] == "batch"]
+        chunks = [e for e in ev if e[0] == "prefill" and e[2] == eng.sched.chunk]
+        sts = [json.loads(m.split(": ", 1)[1]) for m in logs if ": {" in m and '"conc"' in m]
+        queued = sum(1 for s in sts if s["conc"]["queue_s"] > 0.05)
+        hows = {}
+        for s in sts:
+            hows[s.get("how")] = hows.get(s.get("how"), 0) + 1
+        left = [s for s in sts if s.get("stopped") == "client left"]
+        n_ok = sum(1 for n in ref if n not in UNCOMPARED and res.get(n) == ref[n])
+        say(f"conc.{tag}.same_as_alone", not bad, f"{n_ok} of {len(ref) - len(UNCOMPARED)} requests equal to alone; differ: {bad[:6]}")
+        say(f"conc.{tag}.lenient_ran", res.get("lenient", ("",))[0] == "ids", f"the lenient request: {str(res.get('lenient'))[:60]}")
+        if bad:
+            for n in bad[:3]:
+                print(f"   {n}: got {str(res.get(n))[:160]} | alone {str(ref.get(n))[:160]}")
+        say(f"conc.{tag}.batched", len(batches) >= (3 if not sgpu else 1) and max(len(b[1]) for b in batches) >= 2 if batches else False,
+            f"{len(batches)} batched rounds (sizes {sorted(set(len(b[1]) for b in batches))}), {sum(1 for e in ev if e[0] == 'single')} single")
+        say(f"conc.{tag}.prefill_chunked", len(chunks) >= 1, f"{len(chunks)} prefill chunks of {eng.sched.chunk} tokens while others decoded")
+        say(f"conc.{tag}.queued", queued >= 1, f"{queued} requests waited for a slot (3 slots, 4 clients)")
+        # (a follow-up without its id finds the checkpoint unless its conversation's own follow-up holds that session meanwhile)
+        say(f"conc.{tag}.paths", hows.get("resumed", 0) >= 3 and hows.get("resumed at checkpoint", 0) >= 1,
+            f"turns by how: {hows}")
+        say(f"conc.{tag}.left_alone", res.get("leaves") == ("left",) and len(left) == 1 and len(left[0].get("ids", [])) < 400
+            if left else False, f"the client that left: {len(left)} turn stopped 'client left'")
+        say(f"conc.{tag}.too_long_400", res.get("too_long_400") == ("http", 400), str(res.get("too_long_400")))
+        say(f"conc.{tag}.idle_after", eng.active == 0 and not eng.queue and eng.sched.round is None and not eng.sched.jobs,
+            f"running {eng.active}, waiting {len(eng.queue)}")
+        reads = eng.fake.conc_reads
+        if sgpu:
+            gpu_rounds = sum(s.get("sample_gpu", {}).get("rounds", 0) for s in sts)
+            say(f"conc.{tag}.gpu_used", gpu_rounds > 0 and (reads["sample_gpu"] > 0) == rows,
+                f"{gpu_rounds} rounds picked on the (stand-in) GPU, {reads['sample_gpu']} of them reading a member's own columns of a batched forward"
+                + ("" if rows else " (a library without them: GPU-picking rounds single)"))
+        else:
+            say(f"conc.{tag}.light_batched", reads["top1"] > 0 and reads["logit_at"] > 0,
+                f"the lenient request's reads of its own columns of a batched forward: top1 {reads['top1']}, logit_at {reads['logit_at']}")
+
+
+MUTANTS = {}
+
+
+def mutant(name, sgpu=False):
+    def reg(f):
+        MUTANTS[name] = (f, sgpu)
+        return f
+    return reg
+
+
+def setattr_ctx(stack, obj, name, val):
+    old = obj.__dict__.get(name, None) if isinstance(obj, type) else getattr(obj, name)
+    setattr(obj, name, val)
+    stack.callback(lambda: setattr(obj, name, old) if old is not None else delattr(obj, name))
+
+
+@mutant("session_state_mixed: jobs run on whatever slot is bound (no bind)")
+def m_nobind(stack, eng):
+    setattr_ctx(stack, eng.sched, "bind", lambda job: None)
+
+
+@mutant("one slot for two requests: a slot is claimed whoever holds it")
+def m_claim(stack, eng):
+    def claim(lane, sess):
+        k = min(range(eng.nslots), key=lambda j: eng.slot_used[j])
+        eng.slot_claim[k], lane.slot = lane, k
+        return k
+    setattr_ctx(stack, eng, "claim", claim)
+
+
+@mutant("sampling counter of another request: stbl_pos answered on the bound slot")
+def m_pos(stack, eng):
+    real = eng.sched.bind
+    setattr_ctx(stack, eng.sched, "bind", lambda job: None if job.name == "stbl_pos" else real(job))
+
+
+@mutant("sampler shared: the first request's sampler (seed) for the others")
+def m_sampler(stack, eng):
+    real, cache = eng.sampler_of, []
+
+    def shared(req, choice=0):
+        s = real(req, choice)
+        if s is not None and not cache:
+            cache.append(s)
+        return cache[0] if s is not None else None
+    setattr_ctx(stack, eng, "sampler_of", shared)
+
+
+@mutant("GPU picks in batched rounds read the forward's first rows (stbl_sample_gpu, not the member's own columns)", sgpu=True)
+def m_gpu_batch(stack, eng):
+    # every request batchable, the reads after the forward not mapped to the member's columns
+    base_turn = type(eng).__mro__[1].turn
+
+    def turn(sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False):
+        eng.lane().batchable = eng.lazy
+        return base_turn(eng, sess, ids, cap, emit, fed_before, ckpt_at, ch, alive, stopper, budget, marks, stream)
+    setattr_ctx(stack, eng, "turn", turn)
+    setattr_ctx(stack, eng.sched, "rows", {})
+
+
+@mutant("a member reads another member's columns (the batch's first slot)", sgpu=True)
+def m_rows_slot(stack, eng):
+    s = eng.sched
+    real = dict(s.rows)
+
+    def wrap(f):
+        return lambda c, seq, *a: f(c, s.round.lanes[0].slot if s.round and s.round.lanes else seq, *a)
+    setattr_ctx(stack, s, "rows", {k: wrap(f) for k, f in real.items()})
+
+
+@mutant("a member's rollback before every member has read the forward", sgpu=True)
+def m_rollback_early(stack, eng):
+    def ready(rd, mine, want):
+        return next((j for j in mine if j.name == "stbl_rollback_path"), None)
+    setattr_ctx(stack, eng.sched, "rollback_ready", ready)
+
+
+@mutant("state saved onto another session: a slot's session leaves it, its state kept by the one coming in")
+def m_tohost(stack, eng):
+    def to_host(live, k):
+        sess = eng.slot_sess[k]
+        st = eng.save_state()
+        for s in list(eng.sessions.values()):
+            if s is not live and getattr(s, "lane", None) is eng.lane():
+                s.state = st
+                break
+        live.slot = None
+    setattr_ctx(stack, eng, "to_host", to_host)
+
+
+@mutant("chunked prefill gives the logits to the first chunk, not the last")
+def m_chunk_logits(stack, eng):
+    s = eng.sched
+
+    def run_prefill(job):
+        m, arr, n, logits = job.args
+        with s.cv:
+            queued = job in s.jobs
+            left = n - job.off
+            c = min(s.chunk, left) if queued and s.others_busy(job.lane) else left
+        part = (ctypes.c_int * c).from_address(ctypes.addressof(arr) + 4 * job.off)
+        last = job.off + c == n
+        s.events.append(("prefill", job.lane.slot if job.lane else None, c))
+        r = s.call_raw(job, args=(m, part, c, logits if job.off == 0 else None))
+        job.off += c
+        if r < 0 or last:
+            with s.cv:
+                if queued:
+                    s.jobs.remove(job)
+            s.finish(job, r)
+    setattr_ctx(stack, s, "run_prefill", run_prefill)
+
+
+@mutant("single rounds not atomic: another request's calls between a draft and its rollback")
+def m_atomic(stack, eng):
+    s = eng.sched
+    real = s.run_single
+
+    def run_single(job):
+        real(job)
+        with s.cv:
+            s.round = None
+    setattr_ctx(stack, s, "run_single", run_single)
+
+
+def check_mutants(ckpt, refs):
+    global TIMEOUT
+    TIMEOUT = 20.0  # a broken variant may hang a request: it counts as failed after this long
+    for name, (patch, sgpu) in MUTANTS.items():
+        try:
+            if name in PAIR_MUTANTS:  # its own scenario (the scenario of both waves may or may not run into it)
+                same, seen, detail = PAIR_MUTANTS[name](ckpt, patch)
+                caught(f"conc.mutant: {name}", not (same and seen), detail)
+                continue
+            res, ref, ev, logs, eng = scenario(ckpt, 3, sgpu, refs, patch)
+            bad = compare(res, ref)
+            ok = bool(bad)
+            detail = f"{len(bad)} requests differ from alone or failed, e.g. {bad[:4]}"
+        except Exception as e:  # noqa: BLE001
+            ok, detail = True, f"raised {e!r}"[:200]
+        caught(f"conc.mutant: {name}", ok, detail)
+
+
+def disconnect(ckpt, patch=None):
+    """Two long requests decode; a third (a stream) starts after them and its client leaves: (the two outputs equal to alone,
+    the third stopped early, detail)."""
+    import serve
+    keep_log, logs = serve.log, []
+    serve.log = lambda m: logs.append(m)
+    model = ts.Model()
+    model.bias[0] = -50.0  # no end token: the two run their 300 tokens
+    u = lambda t: [{"role": "user", "content": t}]  # noqa: E731
+    reqs = [(f"long{i}", "/v1/chat/completions", {"messages": u(f"long answer {i}"), "max_tokens": 300, "stbl_ids": True}, i == 1, None)
+            for i in range(2)]
+    try:
+        ref = {}
+        for r in reqs:
+            e = ts.make_engine(ckpt, model=model)
+            srv = Server(e)
+            try:
+                ref[r[0]] = one(srv.port, r)
+            finally:
+                srv.close()
+        eng = make_conc(ckpt, 3, model=model)
+        eng.fake.step_delay = 0.01
+        stack = contextlib.ExitStack()
+        if patch:
+            patch(stack, eng)
+        srv = Server(eng)
+        try:
+            with ThreadPoolExecutor(3) as ex:
+                fs = [ex.submit(one, srv.port, r) for r in reqs]
+                time.sleep(0.3)
+                left = ex.submit(one, srv.port, ("leaves", "/v1/chat/completions", {"messages": u("leave"), "max_tokens": 300}, True, 0.2))
+                got = {r[0]: f.result(timeout=TIMEOUT * 2) for r, f in zip(reqs, fs)}
+                left.result(timeout=TIMEOUT)
+        finally:
+            stack.close()
+            srv.close()
+    finally:
+        serve.log = keep_log
+    sts = [json.loads(m.split(": ", 1)[1]) for m in logs if ": {" in m]
+    stopped = [s.get("stopped") for s in sts]
+    same = all(got[n] == ref[n] for n in ref)
+    return same, stopped.count("client left") == 1, f"two long outputs equal to alone {same}; turns stopped {stopped}"
+
+
+@mutant("a client that leaves stops the others: one alive check kept for all requests")
+def m_alive(stack, eng):
+    base_turn = type(eng).turn
+
+    def turn(sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False):
+        eng.alive_cb = alive
+        return base_turn(eng, sess, ids, cap, emit, fed_before, ckpt_at, ch, lambda: eng.alive_cb() if eng.alive_cb else True, stopper,
+                         budget, marks, stream)
+    setattr_ctx(stack, eng, "turn", turn)
+
+
+def chunked_sampled(ckpt, patch=None):
+    """A sampled request with a long prompt arrives while another decodes: its prompt is prefilled in chunks between the other's
+    rounds; its first token is picked from the last chunk's logits. (both outputs equal to alone, chunks seen, detail)."""
+    import serve
+    keep_log = serve.log
+    serve.log = lambda m: None
+    model = ts.Model()
+    model.bias[0] = -50.0
+    u = lambda t: [{"role": "user", "content": t}]  # noqa: E731
+    reqs = [("long", "/v1/chat/completions", {"messages": u("a long answer"), "max_tokens": 250, "stbl_ids": True}, False, None),
+            # /v1/completions: the whole prompt in the call that gives the first token (a chat turn prefills its history
+            # first, to its checkpoint, and then only the short generation prompt with the logits); logprobs: every token's
+            # value from its row, so a row from the wrong position shows even when it picks the same token
+            ("sampled_long_prompt", "/v1/completions", {"prompt": LONG, "max_tokens": 20, "temperature": 0.9, "top_p": 0.8, "seed": 9,
+                                                        "logprobs": 2}, False, None)]
+    try:
+        ref = {}
+        for r in reqs:
+            e = ts.make_engine(ckpt, model=model)
+            srv = Server(e)
+            try:
+                ref[r[0]] = one(srv.port, r)
+            finally:
+                srv.close()
+        eng = make_conc(ckpt, 2, model=model)
+        eng.fake.step_delay = 0.01
+        stack = contextlib.ExitStack()
+        if patch:
+            patch(stack, eng)
+        srv = Server(eng)
+        try:
+            with ThreadPoolExecutor(2) as ex:
+                f0 = ex.submit(one, srv.port, reqs[0])
+                time.sleep(0.3)
+                f1 = ex.submit(one, srv.port, reqs[1])
+                got = {reqs[0][0]: f0.result(timeout=TIMEOUT * 2), reqs[1][0]: f1.result(timeout=TIMEOUT * 2)}
+        finally:
+            stack.close()
+            srv.close()
+    finally:
+        serve.log = keep_log
+    chunks = [e for e in eng.events if e[0] == "prefill" and e[2] == eng.sched.chunk]
+    same = all(got[n] == ref[n] for n in ref)
+    return same, len(chunks) >= 2, f"outputs equal to alone {same} ({[n for n in ref if got[n] != ref[n]]}); {len(chunks)} chunks of {eng.sched.chunk}"
+
+
+PAIR_MUTANTS = {"chunked prefill gives the logits to the first chunk, not the last": chunked_sampled,
+                "a client that leaves stops the others: one alive check kept for all requests": disconnect}
+
+
+def check_disconnect(ckpt):
+    same, one_left, detail = disconnect(ckpt)
+    say("conc.disconnect_one", same and one_left, detail)
+    same, chunked, detail = chunked_sampled(ckpt)
+    say("conc.chunked_prefill_sampled", same and chunked, detail)
+
+
+def check_queue_and_errors(ckpt):
+    import serve
+    keep_log = serve.log
+    serve.log = lambda m: None
+    try:
+        queue_and_errors(ckpt)
+    finally:
+        serve.log = keep_log
+
+
+def queue_and_errors(ckpt):
+    import serve
+    # --max-queue: a request that finds that many waiting gets a 503; a queued stream gets the heartbeat
+    eng = make_conc(ckpt, 2, max_queue=1)
+    eng.fake.step_delay = 0.02
+    keep = serve.Handler.heartbeat_s
+    serve.Handler.heartbeat_s = 0.2
+    srv = Server(eng)
+    try:
+        u = lambda t: [{"role": "user", "content": t}]  # noqa: E731
+        reqs = [(f"q{i}", "/v1/chat/completions", {"messages": u(f"q{i}"), "max_tokens": 120, "stbl_ids": True}, i == 3, None) for i in range(4)]
+        raws = {}
+
+        def go(r):
+            c, b = http(srv.port, r[1], {**r[2], "stream": r[3]})
+            raws[r[0]] = (c, b)
+            return c
+        with ThreadPoolExecutor(4) as ex:
+            fs = []
+            for r in reqs:
+                fs.append(ex.submit(go, r))
+                time.sleep(0.05)
+            codes = [f.result(timeout=TIMEOUT) for f in fs]
+        n503 = codes.count(503)
+        say("conc.max_queue_503", n503 >= 1 and codes.count(200) >= 2, f"codes {codes} (2 slots, --max-queue 1, 4 at once)")
+        busy = [json.loads(b) for c, b in raws.values() if c == 503]
+        say("conc.503_body", busy and "busy" in busy[0]["error"]["message"], str(busy[0] if busy else None)[:120])
+    finally:
+        serve.Handler.heartbeat_s = keep
+        srv.close()
+    model = ts.Model()
+    model.bias[0] = -50.0  # no end token: the two requests ahead take their 200 tokens (the heartbeat thread looks once a second)
+    eng = make_conc(ckpt, 2, model=model)
+    eng.fake.step_delay = 0.05
+    serve.Handler.heartbeat_s = 0.2
+    srv = Server(eng)
+    try:
+        u = lambda t: [{"role": "user", "content": t}]  # noqa: E731
+        with ThreadPoolExecutor(3) as ex:
+            a = [ex.submit(http, srv.port, "/v1/chat/completions", {"messages": u(f"busy {i}"), "max_tokens": 200}) for i in range(2)]
+            time.sleep(0.15)
+            b = ex.submit(http, srv.port, "/v1/chat/completions", {"messages": u("queued stream"), "max_tokens": 3, "stream": True})
+            c, body = b.result(timeout=TIMEOUT)
+            [f.result(timeout=TIMEOUT) for f in a]
+        t = body.decode(errors="replace")
+        say("conc.queued_heartbeat", c == 200 and t.count(": keep-alive") >= 2 and t.find(": keep-alive") < t.find("data: "),
+            f"{t.count(': keep-alive')} comment lines while waiting for a slot")
+        code, m = http(srv.port, "/v1/stbl/stats", {})
+    finally:
+        serve.Handler.heartbeat_s = keep
+        srv.close()
+    # a model without slots: the engine's reason, as it says it
+    def exit_of(lib):
+        try:
+            make_conc(ckpt, 2, lib=lib)
+        except SystemExit as e:
+            return str(e)
+        return "no exit"
+    lib = FakeConcLib(ts.Model())
+    lib.conc_ok, lib.conc_err = False, b"qwen4_exp: batched forwards run on the 4-bit checkpoint (every expert resident) only"
+    r = exit_of(lib)
+    say("conc.refused_model", "4-bit checkpoint" in r and "--parallel 2" in r, r[:160])
+    r = exit_of(ts.FakeLib(ts.Model()))  # a library before sequence slots
+    say("conc.old_library", "no stbl_conc_open" in r and "build the engine again" in r, r[:160])
+    lib = FakeConcLib(ts.Model())  # each refusal of the engine with its way out
+    lib.conc_ok, lib.conc_err = False, b"stbl_conc: 1 slots of 4096 positions need 9000 MiB and 1 GiB to spare; MemAvailable is 100 MiB"
+    r = exit_of(lib)
+    say("conc.refused_memory_next_step", "lower N, or --ctx" in r and "--parallel 1 serves" in r, r[:200])
+    lib = FakeConcLib(ts.Model())
+    lib.conc_ok, lib.conc_err = False, b"stbl_conc: not with STBL_TIMING, the dumps, STBL_HEAD_DUMP, STBL_COSTLOG, STBL_SPEC_LOG / _CHECK or STBL_TRACE"
+    r = exit_of(lib)
+    say("conc.refused_debug_next_step", "unset those variables" in r, r[:200])
+    other = tempfile.mkdtemp(prefix="stbl-test-conc-ds-")  # another model type: refused before the load (the library never opened)
+    json.dump({"model_type": "deepseek_v41"}, open(os.path.join(other, "config.json"), "w"))
+    lib = FakeConcLib(ts.Model())
+    opened = []
+    lib.stbl_open = lambda *x: opened.append(1)
+    try:
+        make_conc(other, 2, lib=lib)
+        r = "no exit"
+    except SystemExit as e:
+        r = str(e)
+    say("conc.refused_model_before_load", "deepseek_v41 has no sequence slots" in r and "--parallel 1 serves" in r and not opened, r[:200])
+
+
+# ---- the server's other endpoints and options with --parallel: each request equal to alone, and the paths they take
+def outcome(path, code, body, stream):
+    """What a reply of any endpoint says of the request's output (the ids, the text; Anthropic's prompt tokens: input_tokens +
+    cache_read_input_tokens, which does not depend on what another request left cached)."""
+    if code is None or code != 200 or path in ("/v1/chat/completions", "/v1/completions"):
+        return result(code, body, stream)
+    text = body.decode(errors="replace")
+    if path == "/v1/messages" and stream:
+        ev = [json.loads(x[6:]) for x in text.split("\n") if x.startswith("data: ")]
+        u = next((e["message"]["usage"] for e in ev if e.get("type") == "message_start"), {})
+        return ("text", "".join(e["delta"].get("text", "") for e in ev if e.get("type") == "content_block_delta"),
+                (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0))
+    if stream:  # /v1/responses
+        ev = [json.loads(x[6:]) for x in text.split("\n") if x.startswith("data: ")]
+        return ("text", "".join(e.get("delta", "") for e in ev if e.get("type") == "response.output_text.delta"))
+    r = json.loads(text)
+    if path == "/v1/stbl/turn":
+        return ("ids", r["ids"])
+    if path == "/v1/messages":  # text and thinking blocks, tool calls (their ids aside)
+        return ("text", "".join(c.get("text", "") + c.get("thinking", "") for c in r["content"]),
+                r["usage"]["input_tokens"] + (r["usage"].get("cache_read_input_tokens") or 0),
+                [(c["name"], c["input"]) for c in r["content"] if c.get("type") == "tool_use"])
+    return ("text", "".join(c.get("text", "") for o in r["output"] if o.get("type") == "message" for c in o["content"]))  # /v1/responses
+
+
+def one_any(port, r):
+    name, path, body, stream, close_after = r
+    try:
+        code, raw = http(port, path, {**body, "stream": stream} if stream else body, close_after)
+    except OSError as e:
+        return ("oserror", str(e))
+    return outcome(path, code, raw, stream)
+
+
+SHIFT_CONV = [SYS] + [m for i in range(24) for m in ({"role": "user", "content": f"question {i} " + "w" * 120},
+                                                     {"role": "assistant", "content": f"answer {i} " + "v" * 120})] + \
+    [{"role": "user", "content": "the last question"}]  # longer than the 4,096 positions: the earliest turns are dropped
+
+
+def feature_requests():
+    u = lambda t: [{"role": "user", "content": t}]  # noqa: E731
+    R = [("responses", "/v1/responses", {"input": "a short answer", "max_output_tokens": 40, "temperature": 0.8, "seed": 4, "store": False}, False),
+         ("responses_stream", "/v1/responses", {"input": LONG[:700], "max_output_tokens": 30, "store": False}, True),
+         ("anthropic", "/v1/messages", {"messages": u("hi anthropic"), "max_tokens": 40, "stop_sequences": ["zq"]}, False),
+         ("anthropic_stream", "/v1/messages", {"messages": u(LONG[:1200]), "max_tokens": 40}, True),
+         ("xtc", "/v1/chat/completions", {"messages": u("xtc please"), "max_tokens": 40, "temperature": 0.9, "seed": 5,
+                                          "xtc_probability": 0.5, "xtc_threshold": 0.05}, False),
+         ("mirostat2", "/v1/chat/completions", {"messages": u("mirostat please"), "max_tokens": 40, "temperature": 1.0, "seed": 6,
+                                                "mirostat": 2, "mirostat_tau": 2.0, "mirostat_eta": 1.0}, True),
+         ("dry", "/v1/chat/completions", {"messages": u("dry please"), "max_tokens": 40, "temperature": 0.8, "seed": 8, "dry_multiplier": 0.8}, False),
+         ("regex", "/v1/chat/completions", {"messages": u("letters"), "max_tokens": 30, "structured_outputs": {"regex": "[a-c]{2,12}"}}, False),
+         ("choice", "/v1/chat/completions", {"messages": u("pick one"), "max_tokens": 30, "structured_outputs": {"choice": ["alpha", "beta", "gamma"]}}, True),
+         ("long_stream", "/v1/chat/completions", {"messages": u(LONG), "max_tokens": 30, "temperature": 0.6, "seed": 2}, True),
+         ("grammar", "/v1/chat/completions", {"messages": u("yes or no"), "max_tokens": 20,
+                                              "structured_outputs": {"grammar": 'root ::= "yes" | "no" | "maybe"'}}, False),
+         ("think_budget", "/v1/chat/completions", {"messages": u("think it over"), "max_tokens": 60, "thinking_mode": "thinking",
+                                                   "thinking_budget": 8}, True),
+         ("anthropic_tools", "/v1/messages", {"messages": u("weather in Irvine?"), "max_tokens": 60, "tools": ts.ATOOLS,
+                                              "tool_choice": {"type": "any"}}, False),
+         ("anthropic_thinking", "/v1/messages", {"messages": u("think, then answer"), "max_tokens": 80,
+                                                 "thinking": {"type": "enabled", "budget_tokens": 12}}, False),
+         ("context_shift", "/v1/chat/completions", {"messages": SHIFT_CONV, "max_tokens": 30, "context_shift": True}, False),
+         ("stbl_turn", "/v1/stbl/turn", {"ids": list(range(1000, 1040)), "max_tokens": 20, "new": True}, False)]
+    return [(n, p, {**b, "stbl_ids": True} if p == "/v1/chat/completions" else b, s, None) for n, p, b, s in R]
+
+
+def metric(text, name):
+    """The value of metric `name` (its first sample line) in a /metrics page."""
+    return next((float(x.rsplit(" ", 1)[1]) for x in text.splitlines() if x.startswith(name + "{") or x.startswith(name + " ")), None)
+
+
+def get(port, path):
+    s = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+    try:
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+        raw = b""
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            raw += b
+    finally:
+        s.close()
+    return raw.partition(b"\r\n\r\n")[2].decode()
+
+
+def mark_conc(ckpt, slots, model=None):
+    """A ConcEngine with --message-checkpoints (as the load sets them: the engine empty)."""
+    eng = make_conc(ckpt, slots, model=model)
+    eng.fake.leaf_every, eng.fake.step_delay, eng.fake.prefill_delay = 2, 0.004, 0.01
+    eng.mark_on, eng.mark_s = True, [float(eng.fake.stbl_state_size(eng.m)), None]
+    return eng
+
+
+def features(ckpt, patch=None):
+    """The endpoints and samplers (feature_requests) from 4 clients at once on 3 slots with --message-checkpoints and a slot save
+    path, then /metrics and /v1/stbl/stats; two conversations at once that change a middle message (message checkpoints); a
+    conversation saved, erased and restored (/slots) while another request decodes, and a save that waits for the turn on its
+    conversation. (dict of checks: (ok, detail))."""
+    import serve
+    out, keep_log, logs, keep_rss = {}, serve.log, [], serve.rss
+    serve.log = lambda m: logs.append(m)
+    serve.rss = lambda: 0  # /proc/self/status: Linux only
+    eng = mark_conc(ckpt, 3)
+    stack = contextlib.ExitStack()
+    if patch:
+        patch(stack, eng)
+    srv = Server(eng)
+    H = srv.httpd.RequestHandlerClass
+    H.slot_dir = tempfile.mkdtemp(prefix="stbl-test-conc-slots-")
+    H.resp_store = serve.responses_api.Store(16)
+    try:
+        reqs = feature_requests()
+        with ThreadPoolExecutor(4) as ex:
+            futs = [(r[0], ex.submit(one_any, srv.port, r)) for r in reqs]
+            res = {n: f.result(timeout=TIMEOUT * 3) for n, f in futs}
+        ref = {}
+        for r in reqs:
+            e = ts.make_engine(ckpt)
+            e.fake.leaf_every = 2
+            s1 = Server(e)
+            try:
+                ref[r[0]] = one_any(s1.port, r)
+            finally:
+                s1.close()
+        bad = [n for n in ref if res.get(n) != ref[n]]
+        ok200 = [n for n in ref if ref[n][0] in ("ids", "text")]
+        nb = sum(1 for e in eng.events if e[0] == "batch")
+        out["features.same_as_alone"] = (not bad and len(ok200) == len(ref) and nb > 0,
+                                         f"{len(ref) - len(bad)} of {len(ref)} equal to alone ({', '.join(r[0] for r in reqs)}); differ: {bad}; "
+                                         f"{nb} batched rounds"
+                                         + "".join(f"\n   {n}: got {str(res.get(n))[:140]} | alone {str(ref[n])[:140]}" for n in bad[:3]))
+        m = get(srv.port, "/metrics")
+        n_req = eng.counters["requests"]
+        e2e, qt, ttft = (metric(m, f"stblarge:{k}_count") for k in ("e2e_request_latency_seconds", "request_queue_time_seconds",
+                                                                         "time_to_first_token_seconds"))
+        running = metric(m, "stblarge_requests_running")
+        out["features.metrics"] = (e2e == n_req == len(reqs) and qt == n_req and ttft == len(reqs) and running == 0
+                                   and (metric(m, "stblarge:spec_decode_num_drafts_total") or 0) > 0,
+                                   f"requests {n_req}; e2e count {e2e}, queue time count {qt}, first token count {ttft}; running {running}")
+        st = json.loads(get(srv.port, "/v1/stbl/stats"))
+        out["features.stats"] = (st.get("parallel") == 3 and len(st.get("slots", [])) == 3 and "pos" not in st and "message_checkpoints" in st
+                                 and "rss_gib" in st, f"parallel {st.get('parallel')}, slots {len(st.get('slots', []))}, "
+                                 f"message checkpoints {st.get('message_checkpoints')}, saved {st.get('message_checkpoints_saved')}")
+        out.update(marks_two(ckpt, srv.port, logs))
+        out.update(slots_conc(ckpt, eng, srv.port))
+        out.update(responses_chains(ckpt, srv.port))
+        out.update(marks_trim(eng))
+    finally:
+        stack.close()
+        srv.close()
+        serve.log, serve.rss = keep_log, keep_rss
+    return out
+
+
+def marks_two(ckpt, port, logs):
+    """Two conversations at once, each 4 turns resending its history; then each changes its third user message: both go on from the
+    message checkpoint before the change, their outputs equal to the whole prompt alone."""
+    def converse(tag):
+        msgs = [SYS]
+        for i in range(4):
+            msgs = msgs + [{"role": "user", "content": f"{tag} question number {i}, please answer"}]
+            c, b = http(port, "/v1/chat/completions", {"messages": msgs, "max_tokens": 12, "stbl_ids": True})
+            r = json.loads(b)
+            msgs = msgs + [r["choices"][0]["message"]]
+        return msgs
+
+    def alt_of(msgs, tag):
+        return msgs[:5] + [{"role": "user", "content": f"{tag}: a different third question"}] + msgs[6:] + [{"role": "user", "content": "and now?"}]
+    with ThreadPoolExecutor(2) as ex:
+        hist = dict(zip("ab", ex.map(converse, "ab")))
+    alts = {t: {"messages": alt_of(hist[t], t), "max_tokens": 20, "stbl_ids": True} for t in "ab"}
+    n0 = len(logs)
+    with ThreadPoolExecutor(2) as ex:
+        got = dict(zip("ab", ex.map(lambda t: result(*http(port, "/v1/chat/completions", alts[t]), False), "ab")))
+    hows = [json.loads(x.split(": ", 1)[1]).get("how") for x in logs[n0:] if ": {" in x]
+    want = {}
+    for t in "ab":
+        e = ts.make_engine(ckpt, prefix_min=10 ** 6)
+        e.fake.leaf_every = 2
+        s1 = Server(e)
+        try:
+            want[t] = result(*http(s1.port, "/v1/chat/completions", alts[t]), False)
+        finally:
+            s1.close()
+    return {"features.marks_mid_change": (got == want and hows.count("resumed at message checkpoint") == 2,
+                                          f"turns by how {hows}; outputs equal to the whole prompt alone {got == want}")}
+
+
+def slots_conc(ckpt, eng, port):
+    """/slots on a server with 3 slots while other requests run: c1 (two turns) saved from the slot it is idle in, erased, restored as
+    c2, which goes on as the never-saved conversation does; a save of c3 sent while c3's turn runs waits for it (the whole turn saved)."""
+    u = lambda t: {"role": "user", "content": t}  # noqa: E731
+    m1 = [SYS, u("first question")]
+    c, b = http(port, "/v1/chat/completions", {"messages": m1, "max_tokens": 20, "conversation_id": "c1"})
+    m2 = m1 + [json.loads(b)["choices"][0]["message"], u("second question")]
+    c, b = http(port, "/v1/chat/completions", {"messages": m2, "max_tokens": 20, "conversation_id": "c1"})
+    m3 = m2 + [json.loads(b)["choices"][0]["message"], u("third question")]
+    hist = len(eng.store.get("c1").hist)
+    in_slot = getattr(eng.store.get("c1"), "slot", None) is not None
+    with ThreadPoolExecutor(3) as ex:
+        busy = [ex.submit(http, port, "/v1/chat/completions", {"messages": [u(f"busy {i}")], "max_tokens": 150}) for i in range(2)]
+        time.sleep(0.1)
+        cs, s1 = http(port, "/slots/c1?action=save", {"filename": "s1"})
+        ce, er = http(port, "/slots/c1?action=erase", {})
+        cr, rs = http(port, "/slots/c2?action=restore", {"filename": "s1"})
+        c4, r3 = http(port, "/v1/chat/completions", {"messages": m3, "max_tokens": 20, "conversation_id": "c2", "stbl_ids": True})
+        [f.result(timeout=TIMEOUT) for f in busy]
+    s1, er, rs, r3 = (json.loads(x) for x in (s1, er, rs, r3))
+    ref = ts.make_engine(ckpt)
+    ref.fake.leaf_every = 2
+    for m in (m1, m2):
+        ref.chat({"messages": m, "max_tokens": 20}, "r1", None)
+    want = ref.chat({"messages": m3, "max_tokens": 20}, "r1", None)[0]
+    ok = (in_slot and cs == 200 and s1.get("n_saved") == hist and ce == 200 and er.get("n_erased") == hist and cr == 200
+          and rs.get("n_restored") == hist and c4 == 200 and r3["stbl"]["how"] == "resumed" and r3["stbl"]["ids"] == want)
+    res = {"features.slots_save_restore": (ok, f"c1 idle in a slot {in_slot}; save {cs} {s1}; erase {ce} {er}; restore {cr} {rs}; then "
+                                               f"{r3.get('stbl', {}).get('how')!r}, ids equal to the never-saved conversation "
+                                               f"{r3.get('stbl', {}).get('ids') == want}")}
+    # a save sent while the conversation's turn runs: after the turn, all of it
+    with ThreadPoolExecutor(2) as ex:
+        t = ex.submit(http, port, "/v1/chat/completions", {"messages": [u("long turn")], "max_tokens": 120, "conversation_id": "c3"})
+        time.sleep(0.15)
+        cs3, s3 = http(port, "/slots/c3?action=save", {"filename": "s3"})
+        t.result(timeout=TIMEOUT)
+    s3 = json.loads(s3)
+    h3 = len(eng.store.get("c3").hist)
+    res["features.slots_save_waits"] = (cs3 == 200 and s3.get("n_saved") == h3, f"save during the turn: {cs3} {s3}; the turn's tokens {h3}")
+    return res
+
+
+def responses_chains(ckpt, port):
+    """Three /v1/responses conversations at once, each two requests (the second with the first's previous_response_id): the second
+    answers equal to the same chain alone."""
+    def chain(port, k):
+        c, b = http(port, "/v1/responses", {"input": f"first message {k}", "max_output_tokens": 20})
+        rid = json.loads(b)["id"] if c == 200 else None
+        c, b = http(port, "/v1/responses", {"input": "and then?", "previous_response_id": rid, "max_output_tokens": 20, "store": False})
+        return outcome("/v1/responses", c, b, False)
+    with ThreadPoolExecutor(3) as ex:
+        got = list(ex.map(lambda k: chain(port, k), range(3)))
+    want = []
+    for k in range(3):
+        e = ts.make_engine(ckpt)
+        e.fake.leaf_every = 2
+        s1 = Server(e)
+        try:
+            want.append(chain(s1.port, k))
+        finally:
+            s1.close()
+    return {"features.responses_previous_id": (got == want and all(g[0] == "text" for g in got),
+                                               f"three chains at once equal to alone {[g == w for g, w in zip(got, want)]}")}
+
+
+def marks_trim(eng):
+    """ConcSessions.trim past the budget: message checkpoints of a session no request holds go first, then sessions no request holds;
+    a session another request holds keeps its checkpoints and stays."""
+    import serve
+    other = object()  # stands for another request's lane
+    mk = lambda n: (array("i", range(n)), np.zeros(1 << 20, np.uint8))  # noqa: E731
+    store, keep, keep_pre = eng.store, dict(eng.store.items), dict(eng.store.prefixes)
+    s1, s2, s3 = serve.Session("t-free"), serve.Session("t-held"), serve.Session("t-plain")
+    s1.marks, s2.marks, s2.lane, s3.state = [mk(10), mk(20)], [mk(10), mk(20)], other, np.zeros(1 << 20, np.uint8)
+    budget = store.budget
+    try:
+        store.items.clear()
+        store.prefixes.clear()
+        for x in (s1, s2, s3):
+            store.put(x)
+        base = store.stored_bytes()
+        store.budget = base - 1
+        eng.trim()
+        first = (s1.marks == [] and len(s2.marks) == 2 and set(store.items) == {"t-free", "t-held", "t-plain"})
+        store.budget = 1
+        eng.trim()
+        second = len(s2.marks) == 2 and set(store.items) == {"t-held"}
+    finally:
+        store.budget = budget
+        store.items.clear()
+        store.items.update(keep)
+        store.prefixes.clear()
+        store.prefixes.update(keep_pre)
+    return {"features.marks_trim": (first and second, f"past the budget by a byte: the free session's checkpoints dropped {first}; past it by all: "
+                                                      f"only the held session left, its checkpoints kept {second}")}
+
+
+def pieces(ckpt, patch=None):
+    """The server's rule for a long prefill under --parallel: a streamed request's goes in pieces, a request without stream in one call,
+    each request by its own flag (two streamed and two not, at once, on /v1/completions: no history checkpoint splits the feed).
+    (pieces by request, outputs equal to alone, detail)."""
+    import serve
+    keep_log = serve.log
+    serve.log = lambda m: None
+    reqs = [(f"pc{i}", "/v1/completions", {"prompt": f"{i} " + LONG, "max_tokens": 6, "conversation_id": f"pc{i}"}, i % 2 == 0, None)
+            for i in range(4)]
+    try:
+        ref = {}
+        for r in reqs:
+            e = ts.make_engine(ckpt)
+            e.fake.leaf_every = 2
+            s1 = Server(e)
+            try:
+                ref[r[0]] = one(s1.port, r)
+            finally:
+                s1.close()
+        eng = make_conc(ckpt, 4)
+        eng.fake.leaf_every, eng.fake.step_delay, eng.fake.prefill_delay = 2, 0.004, 0.01
+        eng.chunk_streams_only, eng.chunk_s, eng.pf_rate = True, 1e-6, None  # the server's rule; every piece the first one's size
+        calls, real = {}, eng.prefill_call
+
+        def prefill_call(ids, logits):
+            calls.setdefault(eng.last_sid, []).append(len(ids))
+            return real(ids, logits)
+        eng.prefill_call = prefill_call
+        stack = contextlib.ExitStack()
+        if patch:
+            patch(stack, eng)
+        srv = Server(eng)
+        try:
+            got = run_reqs(srv.port, reqs)
+        finally:
+            stack.close()
+            srv.close()
+    finally:
+        serve.log = keep_log
+    same = all(got[n] == ref[n] for n in ref)
+    return calls, same, f"pieces by request {[(r[0], 'stream' if r[3] else 'not', calls.get(r[0])) for r in reqs]}; outputs equal to alone {same}"
+
+
+def check_pieces(ckpt, patch=None):
+    calls, same, detail = pieces(ckpt, patch)
+    ok = same and all((len(calls.get(f"pc{i}") or []) > 1) == (i % 2 == 0) for i in range(4))
+    return ok, detail
+
+
+def prefill_stop(ckpt, patch=None):
+    """A long streamed request whose client leaves in its prefill (in pieces of PF_PROBE tokens: its alive() says no at the third piece)
+    while two other requests run: it stops at the piece boundary (serve.py's prefill_stopped: 2 pieces fed, nothing generated), its slot
+    is released, the other two give what they give alone, and the same conversation's next request goes on from what was fed (as the
+    same tokens prefilled at once). The others start once the long one is in its prefill (its first alive() starts them and waits for
+    the first of them to generate), so their turns begin between its pieces. (ok, detail)."""
+    import serve
+    probe = serve.Engine.PF_PROBE
+    text = " ".join(f"line {i}: the keeper logs the weather at dawn." for i in range(100))  # about 4,800 tokens (one per character)
+    msgs1 = [{"role": "user", "content": text}]
+    msgs2 = msgs1 + [{"role": "assistant", "content": ""}, {"role": "user", "content": "Now name the keeper."}]
+    others = [{"messages": [{"role": "user", "content": f"another question {i}"}], "max_tokens": 60, "temperature": 0} for i in range(2)]
+    keep_log = serve.log
+    serve.log = lambda m: None
+    try:
+        ref = []
+        for r in others:
+            e = ts.make_engine(ckpt, ctx=16384)
+            e.fake.leaf_every = 2
+            ref.append(e.chat(r, f"ref{len(ref)}", None, True, lambda: True)[0])
+        eng = make_conc(ckpt, 3, ctx=16384)
+        eng.fake.leaf_every, eng.fake.step_delay, eng.fake.prefill_delay = 2, 0.004, 0.01
+        eng.chunk_s, eng.chunk_streams_only = 1e-9, True  # the server's rule; every piece PF_PROBE tokens
+        stack = contextlib.ExitStack()
+        if patch:
+            patch(stack, eng)
+        got, started, th, k = {}, threading.Event(), [], [0]
+
+        def other(i):
+            with eng.exclusive():
+                got[i] = eng.chat({**others[i], "stream": True}, f"o{i}", lambda out: started.set(), True, lambda: True)[0]
+
+        def alive():
+            k[0] += 1
+            if k[0] == 1:
+                for i in range(2):
+                    t = threading.Thread(target=other, args=(i,))
+                    th.append(t)
+                    t.start()
+                started.wait(10)
+            return k[0] <= 2
+        try:
+            with eng.exclusive():
+                o1, s1 = eng.chat({"messages": msgs1, "max_tokens": 40, "temperature": 0, "stream": True}, "s", None, True, alive)
+            for t in th:
+                t.join(TIMEOUT)
+            free = eng.active == 0 and all(c is None for c in eng.slot_claim) and eng.sched.round is None
+            sess = eng.store.get("s")
+            stopped = (o1 == [eng.eos] and s1.get("prefill_stopped") == 2 * probe and s1.get("gen_tokens") == 0 and sess is not None
+                       and sess.pending[-1] == eng.eos and sess.pending[:-1] == list(sess.hist[2 * probe:-1]))
+            with eng.exclusive():
+                o2, s2 = eng.chat({"messages": msgs2, "max_tokens": 40, "temperature": 0}, "s", None, True, lambda: True)
+            seq = list(eng.store.get("s").hist)
+            prompt2 = seq[:len(seq) - len(o2) - (len(eng.store.get("s").pending) - 1)]
+        finally:
+            stack.close()
+        d = ts.make_engine(ckpt, ctx=16384)
+        d.fake.leaf_every = 2
+        od2, _ = d.turn(serve.Session("r"), prompt2, 40)
+    except Exception as e:  # noqa: BLE001
+        return False, f"raised {e!r}"[:300]
+    finally:
+        serve.log = keep_log
+    same = [got.get(i) == ref[i] for i in range(2)]
+    goes_on = o2 == od2 and str(s2.get("how", "")).startswith("resumed")
+    ok = stopped and free and all(same) and goes_on
+    return ok, (f"stopped at the boundary {stopped} (prefill_stopped {s1.get('prefill_stopped')}, gen {s1.get('gen_tokens')}); slots free {free}; "
+                f"the others equal to alone {same}; the next request {s2.get('how')!r}, equal to one prefill of its tokens {o2 == od2}")
+
+
+FEATURE_MUTANTS = {}
+
+
+def fmutant(name, check):
+    def reg(f):
+        FEATURE_MUTANTS[name] = (f, check)
+        return f
+    return reg
+
+
+@fmutant("message checkpoints not looked up with --parallel", "features.marks_mid_change")
+def m_marks_lookup(stack, eng):
+    real = eng.store.by_tokens
+
+    def by_tokens(ids):
+        s, at = real(ids)
+        return (s, at) if not isinstance(at, tuple) else (None, False)
+    setattr_ctx(stack, eng.store, "by_tokens", by_tokens)
+
+
+@fmutant("a message checkpoint loaded as the history-end checkpoint", "features.marks_mid_change")
+def m_marks_load(stack, eng):
+    real = eng.switch_to
+
+    def switch_to(sess, at_checkpoint=False):
+        if isinstance(at_checkpoint, tuple):  # the state of the mark, the tokens of the history end
+            sess.ckpt, sess.ckpt_ids = at_checkpoint[1], sess.ckpt_ids
+            return real(sess, True)
+        return real(sess, at_checkpoint)
+    setattr_ctx(stack, eng, "switch_to", switch_to)
+
+
+@fmutant("the budget's trim drops what another request holds (serve.py's Sessions.trim)", "features.marks_trim")
+def m_trim(stack, eng):
+    import serve
+    setattr_ctx(stack, eng.store, "trim", lambda keep: serve.Sessions.trim(eng.store, keep))
+
+
+@fmutant("/slots without holding the conversation (no wait for its turn, no slot of its own)", "features.slots_save_waits")
+def m_slots_hold(stack, eng):
+    setattr_ctx(stack, eng, "hold", lambda sid: None)
+
+
+@fmutant("the first token's arrival time kept once for all requests", "features.metrics")
+def m_req_t0(stack, eng):
+    box = [None]
+    setattr_ctx(stack, type(eng), "req_t0", property(lambda self: box[0], lambda self, v: box.__setitem__(0, v)))
+
+
+def check_features(ckpt, mutants=True):
+    for name, (ok, detail) in features(ckpt).items():
+        say(name, ok, detail)
+    ok, detail = check_pieces(ckpt)
+    say("features.stream_pieces", ok, detail)
+    ok, detail = prefill_stop(ckpt)
+    say("features.prefill_stop", ok, detail)
+    if mutants:
+        def shared_alive(stack, eng):  # one stop check for every request's prefill (whoever set it last)
+            box = [None]
+            setattr_ctx(stack, type(eng), "pf_alive", property(lambda self: box[0], lambda self, v: box.__setitem__(0, v)))
+        ok, detail = prefill_stop(ckpt, shared_alive)
+        caught("conc.mutant: one prefill stop check for all requests", not ok, detail)
+    if mutants:
+        box = [False]
+
+        def put(v):  # (a stream's turn reads it 0.3 s after setting it; the others' writes land 0.1 s after their turns start: in between)
+            if v:
+                box[0] = v
+                time.sleep(0.3)
+            else:
+                time.sleep(0.1)
+                box[0] = v
+
+        def shared(stack, eng):  # one stream flag for every request (the flag of whoever set it last)
+            setattr_ctx(stack, type(eng), "pf_stream", property(lambda self: box[0], lambda self, v: put(v)))
+        ok, detail = check_pieces(ckpt, shared)
+        caught("conc.mutant: one prefill stream flag for all requests", not ok, detail)
+    if not mutants:
+        return
+    for name, (patch, check) in FEATURE_MUTANTS.items():
+        try:
+            ok, detail = features(ckpt, patch).get(check, (False, "no check"))
+            hit, detail = not ok, detail
+        except Exception as e:  # noqa: BLE001
+            hit, detail = True, f"raised {e!r}"[:200]
+        caught(f"conc.mutant: {name}", hit, detail.splitlines()[0][:200])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ckpt", nargs="?", default=os.environ.get("STBL_QWEN", os.path.expanduser("~/models/Qwen3.8-Flash-Next-NVFP4")))
+    ap.add_argument("--only", default="")
+    a = ap.parse_args()
+    os.environ["STBL_OFFICIAL"] = a.ckpt
+    refs = {}
+    t0 = time.time()
+    if a.only in ("", "same"):
+        check_same_as_alone(a.ckpt, refs)
+    if a.only in ("", "queue"):
+        check_queue_and_errors(a.ckpt)
+        check_disconnect(a.ckpt)
+    if a.only in ("", "features"):
+        check_features(a.ckpt, mutants=a.only == "features" or not a.only)
+    if a.only in ("", "mutants"):
+        check_mutants(a.ckpt, refs)
+    print(f"{RESULTS['fail']} failed, {RESULTS['uncaught']} counter-examples not caught ({time.time() - t0:.0f} s)")
+    sys.exit(1 if RESULTS["fail"] or RESULTS["uncaught"] else 0)
+
+
+if __name__ == "__main__":
+    main()
