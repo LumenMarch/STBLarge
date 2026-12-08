@@ -135,7 +135,7 @@ stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 - `--heartbeat-s S`: 流式输出等待期间，每 S 秒发一行注释（默认 15）。
 - `--prefill-chunk-s S`: 流式请求的长提示词按约 S 秒一块分块预填，客户端断开时在下一块就停下。输出不变，但预填会略慢。不带 `stream` 的请求一次喂完（默认 0，不分块）。
 - `--no-prompt-checkpoint`: 不在每段提示词的历史末尾保存对话状态（默认保存）。
-- `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下两份满上下文的状态时，之后不再存，日志会写明（默认关）。
+- `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。
 - `--responses-store N`: 在内存里保留 `/v1/responses` 最近的 N 个回答，供 `previous_response_id` 与 `GET /v1/responses/{id}` 使用。最久没用的先丢，重启后全部丢失（默认 256；0 表示不留）。
 - `--responses-strict-tools`: 在 `/v1/responses` 上，由 OpenAI 服务器执行的工具返回 400，而不是跳过（默认关）。
 - `--slot-save-path DIR`: `/slots` 存盘与读回文件用的目录（默认不设，此时存盘与读回返回 501）。
@@ -145,7 +145,7 @@ stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 #### 各接口
 
 - `/v1/completions` 不接受输出约束。带约束的请求（JSON 的 `response_format`、`structured_outputs`、`guided_choice`、正则或文法）返回 400，报错里说明改把提示词发到 `/v1/chat/completions`。
-- `/v1/responses` 是 OpenAI 的 Responses 接口。输入可以是字符串或消息、工具调用、工具结果、思考项；输出是 reasoning、message、function_call 项，流式事件照 OpenAI 的格式。`previous_response_id` 接着一个存下的回答继续；`GET`、`DELETE /v1/responses/{id}` 读取或删除一个；`"store": false` 的回答不存。工具可以是 `function`、`custom`（以 `custom_tool_call` 返回）或 `namespace`（其中的函数以 `<namespace>__<name>` 交给模型）。由 OpenAI 服务器执行的工具，如 `web_search`、`file_search`、`mcp`，会被跳过并记日志。`background`、`conversation`、`prompt`、`tool_choice` 里的 `allowed_tools`、`input_file` 返回 400。JSON 格式可以写在 `text.format` 里（`json_object` 或 `json_schema`）。
+- `/v1/responses` 是 OpenAI 的 Responses 接口。输入可以是字符串或消息、工具调用、工具结果、思考项；输出是 reasoning、message、function_call 项，流式事件照 OpenAI 的格式。`previous_response_id` 接着一个存下的回答继续；`GET`、`DELETE /v1/responses/{id}` 读取或删除一个；`"store": false` 的回答不存。工具可以是 `function`、`custom`（以 `custom_tool_call` 返回）或 `namespace`（其中的函数以 `<namespace>__<name>` 交给模型）。由 OpenAI 服务器执行的工具，如 `web_search`、`file_search`、`mcp`，会被跳过并记日志。`background`、`conversation`、`prompt`、`tool_choice` 里的 `allowed_tools`、`input_file` 返回 400。JSON 格式可以写在 `text.format` 里（`json_object` 或 `json_schema`），`structured_outputs` 与 `guided_choice` 在这里同样可用。
 - `/v1/messages`（Anthropic 的 Messages 接口）接受 `thinking`（`{"type": "enabled", "budget_tokens": N}` 思考满 N 个 token 就收尾作答；`adaptive` 开思考；`disabled` 关思考）、`tool_choice`（`auto`、`any`、`tool` 或 `none`）与 `disable_parallel_tool_use`、`stop_sequences`（此时 `stop_reason` 为 `stop_sequence`）、`temperature`、`top_p`、`top_k`。不检查 Anthropic 自己的限值，如 `budget_tokens` 至少 1024、`temperature` 最多 1。流式输出时，`message_start` 里的 usage 给出真实的输入 token 数。
 - `/v1/responses` 与 `/v1/messages` 也接受 `/v1/chat/completions` 的这些参数，名字与校验都相同：`seed`、`top_k`、`min_p`、`stop_token_ids`、三种惩罚、`logit_bias`、`min_tokens`、`bad_words`、DRY、XTC、mirostat、`draft_accept_ratio`、`context_shift`，以及用于输出约束的 `structured_outputs` 和 `guided_choice`。`/v1/responses` 另接受 `stop`、`chat_template_kwargs`、`thinking_budget`；在 `/v1/messages` 上，这些由 `stop_sequences` 与 `thinking` 来表达。
 - `POST /slots/{会话 id}?action=save|restore|erase` 把一个会话的引擎状态存进文件、从文件读回，或丢掉，做法同 llama.cpp 的服务器。存盘与读回要带 `{"filename": 名字}`，并要开 `--slot-save-path`；丢掉不需要。名字只能用字母、数字、`.`、`_`、`-`，最多 64 个字符，不以 `.` 开头。文件只能在同一个引擎构建、同一个模型上读回；别的构建存的文件（包括上一版发布的）返回 400。文件不存在或读不了时返回 404 或 400 并说明原因，会话保持原样。带 `--parallel` 时，这个请求要等到有空槽、且这个会话上正在跑的请求做完。
