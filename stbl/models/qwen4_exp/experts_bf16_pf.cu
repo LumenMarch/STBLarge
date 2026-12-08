@@ -12,8 +12,8 @@
 void qw_bf16_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
     const int D = m->c.dim, I = m->c.inter, GI = 2 * I, run = std::max(1, p.pairs_cap / 4);
     // STBL_QW_PF_XBATCH=1 (kernels_xbq.cu): the items of kQwXbMin pairs or more by the batched kernel, each column bit for bit the same;
-    // not with STBL_F11's blocks (core/f11_format.h: the batched kernel decodes f12 and BF16 only), which keep the decode kernels
-    const int xb = stbl_qw_pf_xbatch() && !(m->f12 && m->f12->f11);
+    // the experts' form: BF16 rows, f12 blocks (STBL_F12) or F11 blocks (STBL_F11, m->f12->f11)
+    const int xb = stbl_qw_pf_xbatch(), form = m->f12 ? (m->f12->f11 ? 2 : 1) : 0;
     for (int lo = 0; lo < b.q; lo += run) {
         const int hi = std::min(b.q, lo + run);
         // per expert its pairs in [lo, hi), 8 columns a matrix entry; with xb the items of kQwXbMin pairs or more by stbl_qw_xb_gemm
@@ -29,7 +29,7 @@ void qw_bf16_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Expe
                 }
                 for (size_t a = 0; a < bw.size(); a += 64) {
                     const int nm = (int)std::min<size_t>(64, bw.size() - a);
-                    if (!stbl_qw_xb_gemm(m->f12 ? 1 : 0, nm, bw.data() + a, bq.data() + a, bc.data() + a, m->f12 ? m->f12->esc : nullptr, xb_x, xb_xi,
+                    if (!stbl_qw_xb_gemm(form, nm, bw.data() + a, bq.data() + a, bc.data() + a, m->f12 ? m->f12->esc : nullptr, xb_x, xb_xi,
                                          ldx, lo, xb_y, ldy, lo, rows, k, 1, m->st)) {
                         std::fill(big.begin(), big.end(), 0);  // not taken (checked before anything is queued): all by the decode kernels
                         break;

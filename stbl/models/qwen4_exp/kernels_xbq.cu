@@ -2,26 +2,34 @@
 // (experts_bf16_pf.cu qw_bf16_batch) by a batched kernel, k_qw_xb, that reads a matrix's weights once for up to 32 or 64
 // columns (pairs) where the decode kernels (kernels_f12q.cu kq_f12q, kernels_bf16x.cu / ops/expert_bf16.cu) read them once for
 // 8. The method is Hy4-flash's batched prefill kernel's (stbl/hy4_xbatch.cu); this is its own compile unit for this checkpoint's
-// two forms: f12 blocks (core/f12_format.h format 2, k % 512 == 0 or 128: down's 640 is a segment and a tail of 128) and BF16 rows.
+// three forms: f12 blocks (core/f12_format.h format 2, k % 512 == 0 or 128: down's 640 is a segment and a tail of 128), F11 blocks
+// (core/f11_format.h K layout, the same k; STBL_F11's experts, the exception bytes one list) and BF16 rows.
 //
 // Every output is bit for bit the decode kernels' (kq_bf16.h): output (row r, column c) of a k-long dot product is
 //   1. 32 chains: chain L (0..31) starts at +0 and takes fmaf(x[32b + L], w[r][32b + L], acc) for b = 0, 1, .., k / 32 - 1 in order;
 //   2. the 8 threads of a row group hold chains 4j .. 4j + 3, add v + shfl_xor(v, 4 / 2 / 1), then (v0 + v2) + (v1 + v3);
 //   3. bf16r when round_out.
 // k_qw_xb computes exactly this: the same decoded value (f12: kq_f12q's fq_decode, the same escape cursor of thread j of the row,
-// in value order over the segments and then the tail; BF16 the value as it is), the same x value, fmaf in block order from +0,
+// in value order over the segments and then the tail; F11: f11::dec4 as ops/gemv_f11.cu's kernels, thread j's cursor likewise; BF16
+// the value as it is), the same x value, fmaf in block order from +0,
 // the same shuffles and additions, the same rounding. Nothing depends on the launch; the tile table only says which thread
 // computes which output.
 //
 // Columns: matrix e's columns are the pairs q = q0[e] .. q0[e] + cnt[e] - 1; column q reads x row (xi ? xi[q] : q - xoff) (ldx
 // floats a row) and writes y row q - yoff (ldy floats a row). Shapes it does not take (rows % the tile's rows, k % 128, k < 128,
-// ldx % 4, 16-byte alignment, f12 k % 512 not 0 or 128) are refused before anything is queued (return 0).
+// ldx % 4, 16-byte alignment, f12 / F11 k % 512 not 0 or 128, F11's exception list not 4-byte aligned) are refused before anything
+// is queued (return 0).
+#include <stdint.h>
+#include <string.h>
+
+#include <vector>
+
+#include "core/f11_format.h"
 #include "ops/common.cuh"
 #include "models/qwen4_exp/kq_bf16.h"
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include <algorithm>
 #include <mutex>
@@ -71,7 +79,7 @@ __device__ __forceinline__ void qx_decode(uint32_t raw, uint32_t nib, uint32_t b
 // takes rows tr * 8 + gi / 4 (tr < TR) and columns tc * 4 + gi % 4 (tc < TC), its thread j the chains 4j .. 4j + 3 of each. Per
 // stage of 128 values the rows' weights (BF16, [row][128]) and the columns' inputs ([column][128]) in shared memory, two buffers:
 // the next stage's global reads go out before this stage's products. DEC 0: f12 blocks, decoded by thread (row tid / 8, j = tid % 8)
-// for tid < RB * 8; DEC 2: BF16 rows, copied as they are.
+// for tid < RB * 8; DEC 1: F11 blocks (K layout), decoded by the same threads; DEC 2: BF16 rows, copied as they are.
 template <int DEC, int TR, int TC>
 __global__ void __launch_bounds__(256, 1) k_qw_xb(const __grid_constant__ QxTab tab, const uint16_t *esc, const float *x, const int *xi,
                                                   int ldx, int xoff, float *y, int ldy, int yoff, int rows, int k, int ro) {
@@ -83,25 +91,43 @@ __global__ void __launch_bounds__(256, 1) k_qw_xb(const __grid_constant__ QxTab 
     const uint8_t *W = tab.w[tab.mi[tile]];
     const int ns = k / kQxK, segs = k / 512;
     const float *xs[NX];
-    const bool own = DEC == 0 && tid < RB * 8;
-    const size_t rowb = (size_t)k / 2 * 3;
-    uint32_t base_lo = 0, base_hi = 0, cursor = 0;
+    const bool own = DEC != 2 && tid < RB * 8;
+    // a row's bytes: f12 768 a segment, a tail of 128 values 192; F11 704 a segment, a tail of 128 raw + 8 x 8 code bytes
+    constexpr int kSegB = DEC == 1 ? f11::kSegBytesK : 768;
+    const size_t rowb = DEC == 1 ? (size_t)segs * kSegB + (k % 512 ? 192 : 0) : (size_t)k / 2 * 3;
+    uint32_t base_lo = 0, base_hi = 0, cursor = 0;  // F11: base_lo the base in every byte
     const uint8_t *rp = nullptr;
     if (own) {
         const int r = r0 + tid / 8;
         rp = W + (size_t)r * rowb;
         const uint4 rec = *((const uint4 *)(W + (size_t)rows * rowb) + r);  // x escape start, y base | counts 0..2 << 8.., z counts 3..6
-        base_lo = (rec.y & 127u) * 0x01010101u, base_hi = (rec.y & 128u) * 0x01010101u;
+        if (DEC == 1) base_lo = (rec.y & 255u) * 0x01010101u;
+        else base_lo = (rec.y & 127u) * 0x01010101u, base_hi = (rec.y & 128u) * 0x01010101u;
         cursor = rec.x;
         for (int i = 0; i < j; ++i) cursor += (i < 3 ? rec.y >> (8 * (i + 1)) : rec.z >> (8 * (i - 3))) & 255u;
     }
-    uint4 raw = {};  // the next stage's 16 raw bytes and 8 index bytes (f12)
+    uint4 raw = {};  // the next stage's 16 raw bytes and 8 index bytes (f12) / 48 code bits (F11: nib.x bits 0..31, nib.y 32..47)
     uint2 nib = {};
     auto fetch = [&](int st) {
         if (!own) return;
         const int seg = st / 4, qq = st % 4;
-        const uint4 *q = (const uint4 *)(rp + (size_t)seg * 768);
-        if (seg < segs) {
+        const uint4 *q = (const uint4 *)(rp + (size_t)seg * kSegB);
+        if (DEC == 1) {
+            if (seg < segs) {  // thread j's 24 code bytes at 512 + 24 j, this stage's blocks 4 qq .. 4 qq + 3 at bit 48 qq
+                raw = __ldcs(q + qq * 8 + j);
+                const uint2 *cp = (const uint2 *)((const uint8_t *)q + 512 + 24 * j);
+                const int ua = (3 * qq) >> 2;
+                const uint2 a = __ldcs(cp + ua), b = __ldcs(cp + min(ua + 1, 2));
+                if (qq == 0) nib = make_uint2(a.x, a.y & 0xffffu);
+                else if (qq == 1) nib = make_uint2(f11::fsr(a.y, b.x, 16), b.x >> 16);
+                else if (qq == 2) nib = make_uint2(a.y, b.x & 0xffffu);
+                else nib = make_uint2(f11::fsr(a.x, a.y, 16), a.y >> 16);
+            } else {  // the tail of 128 values: 8 uint4 of raw bytes, then thread j's 8 code bytes at 128 + 8 j
+                raw = __ldcs(q + j);
+                const uint2 a = __ldcs((const uint2 *)(q + 8) + j);
+                nib = make_uint2(a.x, a.y & 0xffffu);
+            }
+        } else if (seg < segs) {
             raw = __ldcs(q + qq * 8 + j);
             nib = __ldcs((const uint2 *)(q + 32 + (qq / 2) * 8 + j) + (qq & 1));
         } else {  // the tail of 128 values: 8 uint4 of raw bytes, then 8 uint2 of index bytes
@@ -114,6 +140,17 @@ __global__ void __launch_bounds__(256, 1) k_qw_xb(const __grid_constant__ QxTab 
         uint16_t *row = (uint16_t *)ws + (size_t)(tid / 8) * kQxK;
 #pragma unroll
         for (int b = 0; b < 4; b++) {
+            if (DEC == 1) {  // block b's 12 code bits; the two exception words at the cursor only when a code is 7
+                const uint32_t c12 = (b == 0 ? nib.x : b == 1 ? nib.x >> 12 : b == 2 ? f11::fsr(nib.x, nib.y, 24) : nib.y >> 4) & 0xfffu;
+                uint32_t e0 = 0, e1 = 0, ab, cd;
+                if (c12 & (c12 >> 1) & (c12 >> 2) & 0x249u) {
+                    const uint32_t *ew = (const uint32_t *)esc + (cursor >> 2);
+                    e0 = ew[0], e1 = ew[1];
+                }
+                f11::dec4(qx_u4(raw, b), c12, base_lo, e0, e1, cursor, ab, cd);
+                *(uint2 *)(row + b * 32 + 4 * j) = make_uint2(ab, cd);
+                continue;
+            }
             uint32_t bits[4];
             qx_decode(qx_u4(raw, b), (b < 2 ? nib.x : nib.y) >> (16 * (b & 1)), base_lo, base_hi, esc, cursor, bits);
             *(uint2 *)(row + b * 32 + 4 * j) = make_uint2((bits[0] >> 16) | bits[1], (bits[2] >> 16) | bits[3]);
@@ -200,6 +237,7 @@ bool qx_wide() {
         int dev = 0, optin = 0;
         g_qx_wide = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
                     optin >= qx_smem<0, 2, 16>() && cudaFuncSetAttribute(k_qw_xb<0, 2, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, qx_smem<0, 2, 16>()) == cudaSuccess &&
+                    cudaFuncSetAttribute(k_qw_xb<1, 2, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, qx_smem<1, 2, 16>()) == cudaSuccess &&
                     cudaFuncSetAttribute(k_qw_xb<2, 2, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, qx_smem<2, 2, 16>()) == cudaSuccess;
         cudaGetLastError();
     }
@@ -236,11 +274,11 @@ int stbl_qw_pf_xbatch(void) {
     return v;
 }
 
-int stbl_qw_xb_gemm(int f12, int nm, const void *const *w, const int *q0, const int *cnt, const uint16_t *esc, const float *x, const int *xi,
+int stbl_qw_xb_gemm(int form, int nm, const void *const *w, const int *q0, const int *cnt, const uint16_t *esc, const float *x, const int *xi,
                     int ldx, int xoff, float *y, int ldy, int yoff, int rows, int k, int round_out, cudaStream_t st) {
     const int tile = qx_wide() ? 2 : 1, RB = tile == 1 ? 32 : 16, CB = tile == 1 ? 32 : 64;
     bool ok = nm >= 1 && nm <= kQxMats && rows >= RB && rows % RB == 0 && k >= kQxK && k % kQxK == 0 && ldx % 4 == 0 && !((uintptr_t)x & 15) &&
-              (!f12 || (esc && k >= 512 && (k % 512 == 0 || k % 512 == 128)));
+              form >= 0 && form <= 2 && (!form || (esc && k >= 512 && (k % 512 == 0 || k % 512 == 128))) && (form != 2 || !((uintptr_t)esc & 3));
     for (int e = 0; ok && e < nm; e++) ok = w[e] && !((uintptr_t)w[e] & 15) && cnt[e] >= 0;
     if (!ok) {
         std::lock_guard<std::mutex> lk(g_qx_mu);
@@ -256,9 +294,12 @@ int stbl_qw_xb_gemm(int f12, int nm, const void *const *w, const int *q0, const 
         if (!nt) return;
         const dim3 grid(rows / RB, nt);
 #define QXL(D, A, B) launch(k_qw_xb<D, A, B>, grid, 256, qx_smem<D, A, B>(), st, t, esc, x, xi, ldx, xoff, y, ldy, yoff, rows, k, round_out)
-        if (f12) {
+        if (form == 1) {
             if (tile == 1) QXL(0, 4, 8);
             else QXL(0, 2, 16);
+        } else if (form == 2) {
+            if (tile == 1) QXL(1, 4, 8);
+            else QXL(1, 2, 16);
         } else {
             if (tile == 1) QXL(2, 4, 8);
             else QXL(2, 2, 16);

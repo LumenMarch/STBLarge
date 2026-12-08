@@ -44,13 +44,14 @@ void stbl_qw_bf16_pipe_read(int bits);
 // batched kernel (fewer stay with the decode kernels: they read the weights once for them as well). stbl_qw_pf_xbatch: 1 when on
 // (read once a process; a line on stderr, and one of counts at exit), else 0; unset or empty, the value stbl_qw_pf_xbatch_default
 // gave before the first read (the recipe's load: 1 on the BF16 checkpoint), else 0; "0" off. stbl_qw_xb_gemm: nm matrices of rows x k
-// (f12 1: f12 blocks with esc; 0: BF16 rows) at w[e], matrix e's columns the pairs q0[e] .. q0[e] + cnt[e] - 1, column q reading x
-// row (xi ? xi[q] : q - xoff) of ldx floats and writing y row q - yoff of ldy floats, each column bit for bit the decode kernels'
-// (stbl_qw_expert_f12_gemv / stbl_qw_expert_bf16_gemv). Returns 0 (nothing queued) for shapes or alignments it does not take.
+// (form 1: f12 blocks with esc; 2: F11 blocks with esc the exception bytes, 4-byte aligned; 0: BF16 rows) at w[e], matrix e's columns
+// the pairs q0[e] .. q0[e] + cnt[e] - 1, column q reading x row (xi ? xi[q] : q - xoff) of ldx floats and writing y row q - yoff of
+// ldy floats, each column bit for bit the decode kernels' (stbl_qw_expert_f12_gemv / stbl_f11_cols / stbl_qw_expert_bf16_gemv).
+// Returns 0 (nothing queued) for shapes or alignments it does not take.
 enum { kQwXbMin = 16 };
 void stbl_qw_pf_xbatch_default(int on);
 int stbl_qw_pf_xbatch(void);
-int stbl_qw_xb_gemm(int f12, int nm, const void *const *w, const int *q0, const int *cnt, const uint16_t *esc, const float *x, const int *xi,
+int stbl_qw_xb_gemm(int form, int nm, const void *const *w, const int *q0, const int *cnt, const uint16_t *esc, const float *x, const int *xi,
                     int ldx, int xoff, float *y, int ldy, int yoff, int rows, int k, int round_out, cudaStream_t st);
 
 #ifdef __cplusplus
