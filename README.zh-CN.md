@@ -20,6 +20,10 @@
   </picture>
 </p>
 
+## 单台 DGX Spark 之外
+
+由于经费有限，引擎目前只在一台 NVIDIA DGX Spark 上开发和测试过。我很乐意和有其他机器的人合作，把这套方法用到别的机器上。
+
 ## 用法
 
 需要一台 NVIDIA DGX Spark（CUDA 13）和 Python 3.12 或更高版本。
@@ -93,10 +97,6 @@ stblarge run zai-org/GLM-5.3-Flash
 - 只支持贪心解码，`temperature` 等采样参数不起作用。
 - 一次只服务一个请求，多个请求不合批、不并发。
 - 只支持上面三个模型，在一台 DGX Spark 上。
-
-## 单台 DGX Spark 之外
-
-由于经费有限，引擎目前只在一台 NVIDIA DGX Spark 上开发和测试过。我很乐意和有其他机器的人合作，把这套方法用到别的机器上。
 
 ## 许可证
 

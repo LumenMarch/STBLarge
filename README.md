@@ -20,6 +20,10 @@
   </picture>
 </p>
 
+## Beyond the Single DGX Spark
+
+Due to limited funding, I have so far developed and tested the engine on only one NVIDIA DGX Spark. If you have other machines, I would be glad to work with you to bring this method to them.
+
 ## Use it
 
 It needs an NVIDIA DGX Spark (CUDA 13) and Python 3.12 or later.
@@ -93,10 +97,6 @@ The weights are repacked, not quantized. The converted files decode to the exact
 - Greedy decoding only. `temperature` and the other sampling settings have no effect.
 - One request at a time. Requests are not batched or run concurrently.
 - Only the three models above are supported, on one DGX Spark.
-
-## Beyond the Single DGX Spark
-
-Due to limited funding, I have so far developed and tested the engine on only one NVIDIA DGX Spark. If you have other machines, I would be glad to work with you to bring this method to them.
 
 ## License
 
