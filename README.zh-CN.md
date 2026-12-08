@@ -53,7 +53,7 @@ stblarge run tencent/Hy4-flash
 stblarge run zai-org/GLM-5.3-Flash
 ```
 
-**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**（下载 360 GB，转换只做一次；盘上一共要有约 652 GB 空闲）
+**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**（下载 360 GB，转换只做一次；盘上一共要有约 657 GB 空闲）
 
 ```bash
 stblarge run Qwen/Qwen3.8-Flash-Next
@@ -65,7 +65,7 @@ stblarge run Qwen/Qwen3.8-Flash-Next
 stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 ```
 
-`stblarge run` 开始前会先检查盘上的空闲空间。`stblarge list` 列出本机已有的模型，以及那份中间副本的路径。`stblarge convert 模型` 只下载和转换，不进入对话。
+`stblarge run` 开始前会先检查盘上的空闲空间。`stblarge list` 列出本机已有的模型，以及那份中间副本的路径。对需要转换的模型，`stblarge convert 模型` 只下载和转换，不进入对话。
 
 <details>
 <summary>全部参数与服务</summary>

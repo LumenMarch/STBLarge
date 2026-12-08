@@ -53,7 +53,7 @@ stblarge run tencent/Hy4-flash
 stblarge run zai-org/GLM-5.3-Flash
 ```
 
-**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (360 GB download and a one-time conversion; about 652 GB of free space in all)
+**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (360 GB download and a one-time conversion; about 657 GB of free space in all)
 
 ```bash
 stblarge run Qwen/Qwen3.8-Flash-Next
@@ -65,7 +65,7 @@ stblarge run Qwen/Qwen3.8-Flash-Next
 stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 ```
 
-`stblarge run` checks the free space before it starts. `stblarge list` shows the models on this machine and the path of that intermediate copy. `stblarge convert MODEL` downloads and converts without opening a chat.
+`stblarge run` checks the free space before it starts. `stblarge list` shows the models on this machine and the path of that intermediate copy. For a model that needs conversion, `stblarge convert MODEL` downloads and converts it without opening a chat.
 
 <details>
 <summary>All parameters and server</summary>
