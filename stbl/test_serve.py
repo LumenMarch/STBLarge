@@ -2972,6 +2972,159 @@ def check_slots(ckpt):
         h.close()
 
 
+# ---- DRY, XTC, mirostat (only when given)
+def ref_dry(z, ctx, m, b, a, brk):
+    """DRY after ctx (written apart from gen_opts.LogitProc.apply_dry: plain loops)."""
+    z = np.array(z, np.float32)
+    L, pen = len(ctx) - 1, {}
+    if L < 1 or ctx[L] in brk:
+        return z
+    for j in range(L):
+        n = 0
+        while j - n >= 0 and ctx[j - n] == ctx[L - n] and ctx[L - n] not in brk:
+            n += 1
+        t = ctx[j + 1]
+        if n >= a and t not in brk:
+            pen[t] = max(pen.get(t, 0.0), m * b ** (n - a))
+    for t, v in pen.items():
+        z[t] -= np.float32(v)
+    return z
+
+
+def ref_xtc_keep(x, p_draw, prob, thr):
+    """XTC's kept tokens of scores x (all kept before it) for one position whose draw is p_draw (written apart)."""
+    if p_draw >= prob:
+        return list(range(len(x)))
+    pr = np.exp(x - x.max())
+    pr = pr / pr.sum()
+    above = [i for i in range(len(x)) if pr[i] >= thr]
+    if len(above) < 2:
+        return list(range(len(x)))
+    least = min(above, key=lambda i: (pr[i], -i))
+    return [i for i in range(len(x)) if i not in above or i == least]
+
+
+def check_more_samplers(ckpt):
+    import gen_opts
+    import serve
+    m = [{"role": "user", "content": "samplers"}]
+
+    def run_both(q, n=60, mdl=None):
+        a = make_engine(ckpt, model=mdl)
+        a.fake.leaf_every = 2
+        o1 = chat(a, {"messages": m, "max_tokens": n, **q})[0]
+        b = make_engine(ckpt, model=mdl)
+        b.fake.max_drafts, b.fake.leaf_every = 0, 0
+        o2 = chat(b, {"messages": m, "max_tokens": n, **q})[0]
+        return o1, o2
+    # with drafts and leaves = one token a forward (sampled: the same seed)
+    res = {}
+    for name, q in (("xtc", {"temperature": 0.9, "seed": 5, "xtc_probability": 0.5, "xtc_threshold": 0.05}),
+                    ("mirostat2", {"temperature": 1.0, "seed": 6, "mirostat": 2, "mirostat_tau": 2.0, "mirostat_eta": 1.0}),
+                    ("mirostat1", {"temperature": 1.0, "seed": 7, "mirostat": 1, "mirostat_tau": 3.0}),
+                    ("dry_sampled", {"temperature": 0.8, "seed": 8, "dry_multiplier": 0.8})):
+        o1, o2 = run_both(q)
+        res[name] = o1 == o2
+    say("samplers.drafts_do_not_change_it", all(res.values()), f"{res}")
+    # XTC against its definition: which tokens stay, and how often it fires
+    S = serve.Sampler(1.0, seed=3, xtc=(0.5, 0.1))
+    x = np.log(np.array([0.5, 0.25, 0.12, 0.08, 0.05], np.float64))
+    fired, same = 0, True
+    for t in range(400):
+        got = S.kept(x.copy(), t)
+        want = ref_xtc_keep(x, S.xtc_draw(t), 0.5, 0.1)
+        same &= (list(range(5)) if got is None else sorted(got.tolist())) == want
+        fired += got is not None and len(got) < 5
+    say("samplers.xtc_definition", same and 160 <= fired <= 240 and sorted(S.kept(x.copy(), next(t for t in range(400) if S.xtc_draw(t) < 0.5)).tolist()) == [2, 3, 4],
+        f"kept sets as written apart {same}; fired at {fired} of 400 positions (probability 0.5); when it fires only the 0.12 one of those >= 0.1 stays")
+    # mirostat: a lower target surprise gives tokens of lower surprise; the bound follows the tokens
+    sur = {}
+    for tau in (1.0, 6.0):
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        o, _ = chat(e, {"messages": m, "max_tokens": 120, "temperature": 1.0, "seed": 9, "mirostat": 2, "mirostat_tau": tau})
+        P = FakeTok().encode(e.enc(m, "chat"))
+        s = []
+        for i, t in enumerate(o):
+            z = e.model.logits(P + o[:i]).astype(np.float64)
+            lp = z - (z.max() + np.log(np.exp(z - z.max()).sum()))
+            s.append(-lp[t] / np.log(2))
+        sur[tau] = float(np.mean(s))
+    say("samplers.mirostat_target", sur[1.0] < sur[6.0], f"mean surprise (bits) at tau 1: {sur[1.0]:.2f}, at tau 6: {sur[6.0]:.2f}")
+    # DRY (greedy) against one token at a time with DRY written apart, on a script that repeats the prompt
+    rep = "the cat sat on the mat. " * 4
+    mm = [{"role": "user", "content": rep}]
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    script(e, rep * 3)
+    q = {"dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 2}
+    o, _ = chat(e, {"messages": mm, "max_tokens": 80, **q})
+    P = FakeTok().encode(e.enc(mm, "chat"))
+    brk = {BASE + ord(c) for c in "\n:\"*"}
+    want = []
+    while len(want) < 80:
+        want.append(int(np.argmax(ref_dry(e.model.logits(P + want), P + want, 0.8, 1.75, 2, brk))))
+        if want[-1] in FakeTok.eos_ids:
+            break
+    plain = FakeTok().encode(rep * 3)[:80]
+    script(e, None)
+    say("samplers.dry_greedy", o == want and o != plain, f"equal to one at a time {o == want}; left the script's loop at token "
+        f"{next((i for i in range(min(len(o), len(plain))) if o[i] != plain[i]), None)}")
+    # neutral values: the plain path; bad values and combinations: 400
+    e = make_engine(ckpt)
+    e.fake.leaf_every = 2
+    plain = chat(e, {"messages": m, "max_tokens": 40})[0]
+    neutral = chat(e, {"messages": m, "max_tokens": 40, "dry_multiplier": 0, "xtc_probability": 0, "mirostat": 0})
+    say("samplers.neutral_is_plain", neutral[0] == plain and e.last_choice is None and e.fake.full == 0, "no Choice, no full logits")
+    h = Http(e)
+    try:
+        codes = [h.post("/v1/chat/completions", {"messages": m, "max_tokens": 5, **q})[0] for q in (
+            {"temperature": 1, "mirostat": 3}, {"temperature": 1, "mirostat": 2, "top_k": 5}, {"temperature": 1, "xtc_probability": 2},
+            {"dry_multiplier": 1, "dry_base": 1}, {"dry_multiplier": 1, "dry_sequence_breakers": "x"}, {"temperature": 1, "mirostat": 2, "draft_accept_ratio": 0.5},
+            {"temperature": 1, "mirostat": 2, "response_format": {"type": "json_object"}}, {"temperature": 1, "mirostat_tau": -1})]
+    finally:
+        h.close()
+    say("samplers.bad_values_400", codes == [400] * 8, f"{codes}")
+    # counter-examples: mirostat's bound of the round's start for every row; XTC drawn by the row, not the position; DRY without breakers
+    keep_r = serve.Choice.round
+
+    def round_start_mu(self, buf, toks, n_d, leaf, depth, p, nx):
+        if not (self.s is not None and self.s.miro):
+            return keep_r(self, buf, toks, n_d, leaf, depth, p, nx)
+        g = [self.s.miro_pick(buf[q], p + q + 1, self.s.mu) for q in range(n_d + 1)]
+        g += [self.s.miro_pick(buf[n_d + 1], p + depth + 1, self.s.mu)] if leaf else []
+        self.buf, self.g = buf, g
+        return g
+    serve.Choice.round = round_start_mu
+    try:
+        o1, o2 = run_both({"temperature": 1.0, "seed": 6, "mirostat": 2, "mirostat_tau": 2.0, "mirostat_eta": 1.0})
+        caught("samplers.mirostat_round_start", o1 != o2, "every row at the round's first bound")
+    finally:
+        serve.Choice.round = keep_r
+    keep = serve.Sampler.xtc_draw
+
+    def by_call(self, t):  # a draw per call (a running generator): rows verified and dropped use draws up
+        self.n_draw = getattr(self, "n_draw", 0) + 1
+        return keep(self, self.n_draw)
+    serve.Sampler.xtc_draw = by_call
+    try:
+        o1, o2 = run_both({"temperature": 0.9, "seed": 5, "xtc_probability": 0.5, "xtc_threshold": 0.05})
+        caught("samplers.xtc_not_by_position", o1 != o2, "a draw per call, not per position")
+    finally:
+        serve.Sampler.xtc_draw = keep
+    keep = gen_opts.LogitProc.breaker
+    gen_opts.LogitProc.breaker = lambda self, t: False
+    try:
+        e = make_engine(ckpt)
+        e.fake.leaf_every = 2
+        script(e, rep * 3)
+        o, _ = chat(e, {"messages": mm, "max_tokens": 80, **q})
+        script(e, None)
+        caught("samplers.dry_no_breakers", o != want, "matches run through the breakers")
+    finally:
+        gen_opts.LogitProc.breaker = keep
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
@@ -2984,7 +3137,8 @@ def main():
               "fastpick": check_fastpick, "sample_gpu": check_sample_gpu, "noleaf": check_noleaf, "forced": check_forced,
               "procs": check_procs, "budget": check_budget, "think_cut": check_think_cut, "cmpl_lp": check_cmpl_lp,
               "prefill": check_prefill, "choice": check_choice, "strict_obj": check_strict_obj,
-              "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots}
+              "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
+              "samplers": check_more_samplers}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

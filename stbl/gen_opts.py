@@ -13,6 +13,11 @@ Logit processors, applied to a verified position's logits before the token is pi
   bad_words [string]               the token that would complete one (its tokens, the earlier ones already out) at -inf
   repetition_penalty r (> 0)       a token in the prompt or the output: logit / r when positive, logit * r otherwise
   frequency_penalty f, presence_penalty p   minus f * (its count in the output) + p * (it is in the output)
+  dry_multiplier m (> 0), dry_base b (1.75), dry_allowed_length a (2), dry_penalty_last_n (-1: all), dry_sequence_breakers
+                                   DRY (text-generation-webui PR 5677): a token that would extend a stretch of the context
+                                   (prompt and output, the last dry_penalty_last_n tokens) repeating an earlier one, the match n
+                                   tokens long (n >= a), minus m * b^(n - a); a match does not run through a breaker (a token whose
+                                   text holds one of the strings; default "\n", ":", '"', "*"), and breakers are never penalized
   min_p m (after temperature)      Sampler: tokens below m times the top probability dropped
 Each position's processors see the output as it is up to that position (accepted drafts included), so verifying several
 positions at once gives the tokens one position at a time would.
@@ -70,7 +75,9 @@ def check_schemas(tools):
 
 class LogitProc:
     """The request's logit processors (module doc); of() gives None when it asks for none (the plain path)."""
-    KEYS = ("logit_bias", "min_tokens", "bad_words", "repetition_penalty", "frequency_penalty", "presence_penalty")
+    KEYS = ("logit_bias", "min_tokens", "bad_words", "repetition_penalty", "frequency_penalty", "presence_penalty", "dry_multiplier",
+            "dry_base", "dry_allowed_length", "dry_penalty_last_n", "dry_sequence_breakers")
+    BREAKERS = ["\n", ":", '"', "*"]  # DRY's default sequence breakers (text-generation-webui's, llama.cpp's)
 
     def __init__(self, req, tok, eos_ids, stop_ids=()):
         self.bias = {int(k): float(v) for k, v in (req.get("logit_bias") or {}).items()}
@@ -81,6 +88,12 @@ class LogitProc:
         self.bad = [tok.encode(w, add_special_tokens=False) for w in req.get("bad_words") or []]
         self.bad = [b for b in self.bad if b]
         self.prompt = None  # set by the turn: the prompt's tokens (repetition_penalty counts them too)
+        self.dry = float(req.get("dry_multiplier") or 0.0)
+        self.dry_base, self.dry_allowed = float(req.get("dry_base") or 1.75), int(req.get("dry_allowed_length") or 2)
+        n = req.get("dry_penalty_last_n")
+        self.dry_last = -1 if n is None else int(n)
+        self.breakers = self.BREAKERS if req.get("dry_sequence_breakers") is None else list(req["dry_sequence_breakers"])
+        self.tok, self.is_brk = tok, {}
 
     @staticmethod
     def of(req, tok, eos_ids, stop_ids=()):
@@ -102,7 +115,19 @@ class LogitProc:
             v = req.get(k)
             if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not -2 <= v <= 2):
                 raise ValueError(f"{k} must be from -2 to 2, got {v!r}")
-        if not (lb or mt or bw or (rp is not None and rp != 1) or req.get("frequency_penalty") or req.get("presence_penalty")):
+        for k, lo in (("dry_multiplier", 0), ("dry_base", 1)):
+            v = req.get(k)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not v >= lo or (k == "dry_base" and v == 1)):
+                raise ValueError(f"{k} must be a number {'>= 0' if lo == 0 else '> 1'}, got {v!r}")
+        for k, lo in (("dry_allowed_length", 1), ("dry_penalty_last_n", -1)):
+            v = req.get(k)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < lo):
+                raise ValueError(f"{k} must be an integer >= {lo}, got {v!r}")
+        sb = req.get("dry_sequence_breakers")
+        if sb is not None and (not isinstance(sb, list) or not all(isinstance(w, str) and w for w in sb)):
+            raise ValueError("dry_sequence_breakers must be a list of non-empty strings")
+        dry = bool(req.get("dry_multiplier")) and req.get("dry_penalty_last_n") != 0
+        if not (lb or mt or bw or (rp is not None and rp != 1) or req.get("frequency_penalty") or req.get("presence_penalty") or dry):
             return None
         return LogitProc(req, tok, eos_ids, stop_ids)
 
@@ -127,7 +152,45 @@ class LogitProc:
             keep = (ids >= 0) & (ids < len(z))
             ids, cnt = ids[keep], cnt[keep]
             z[ids] -= np.float32(self.freq) * cnt.astype(np.float32) + np.float32(self.pres)
+        if self.dry and self.dry_last != 0:
+            self.apply_dry(z, list(self.prompt or []) + list(out))
         return z
+
+    def breaker(self, t):
+        if t not in self.is_brk:
+            text = self.tok.decode([int(t)])
+            self.is_brk[t] = any(b in text for b in self.breakers)
+        return self.is_brk[t]
+
+    def apply_dry(self, z, ctx):
+        """DRY on z (in place) after the context ctx: for each earlier j with ctx[j] = the last token, the match n = how many
+        tokens ending at j equal those ending at the last one (breakers end it); the token after j loses m * b^(n - a) when
+        n >= a (the largest penalty when several j give it)."""
+        c = np.asarray(ctx[-self.dry_last:] if self.dry_last > 0 else ctx, np.int64)
+        L = len(c) - 1
+        if L < 1:
+            return
+        brk = np.array([self.breaker(int(t)) for t in c])
+        if brk[L]:
+            return
+        js = np.nonzero(c[:L] == c[L])[0]
+        n = np.ones(len(js), np.int64)
+        alive = np.ones(len(js), bool)
+        k = 1
+        while alive.any() and k <= L:
+            ok = alive & (js - k >= 0)
+            jj = np.where(ok, js - k, 0)
+            ok &= (c[jj] == c[L - k]) & ~brk[L - k]
+            n += ok
+            alive = ok
+            k += 1
+        pen = {}
+        for j, m in zip(js.tolist(), n.tolist()):
+            t = int(c[j + 1])
+            if m >= self.dry_allowed and not brk[j + 1] and 0 <= t < len(z):
+                pen[t] = max(pen.get(t, 0.0), self.dry * self.dry_base ** (m - self.dry_allowed))
+        for t, v in pen.items():
+            z[t] -= np.float32(v)
 
 
 def guided_choice(req):

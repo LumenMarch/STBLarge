@@ -206,10 +206,13 @@ class Sampler:
     for one seed whatever the drafts were."""
     EPS = 1e-5  # below it, greedy (vLLM's _SAMPLING_EPS)
 
-    def __init__(self, temperature, top_k=None, top_p=None, seed=None, choice=0, min_p=0.0):
+    def __init__(self, temperature, top_k=None, top_p=None, seed=None, choice=0, min_p=0.0, xtc=(0.0, 0.1), miro=None):
         self.T, self.k, self.p = float(temperature), int(top_k or 0), float(1.0 if top_p is None else top_p)
         self.seed = int.from_bytes(os.urandom(8), "little") if seed is None else int(seed) % 2**64
         self.choice, self.min_p = choice, float(min_p or 0.0)  # min_p: kept() drops tokens below min_p times the top probability
+        self.xtc_p, self.xtc_t = float(xtc[0]), float(xtc[1])  # XTC (kept(), with the position): probability, threshold
+        self.miro = miro                                      # mirostat (mode 1 / 2, tau, eta): miro_keep(); None: off
+        self.mu = 2.0 * miro[1] if miro else None             # its state: the surprise bound, 2 tau at the start
 
     @staticmethod
     def of(req, choice=0):
@@ -229,17 +232,31 @@ class Sampler:
         mp = req.get("min_p")
         if mp is not None and (isinstance(mp, bool) or not isinstance(mp, (int, float)) or not 0 <= mp <= 1):
             raise ValueError(f"min_p must be in [0, 1], got {mp!r}")
+        num = {}
+        for name, lo, hi, dflt in (("xtc_probability", 0, 1, 0.0), ("xtc_threshold", 0, 1, 0.1), ("mirostat_tau", 0, None, 5.0),
+                                   ("mirostat_eta", 0, None, 0.1)):
+            v = req.get(name)
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= (hi if hi is not None else v)
+                                  or (hi is None and v <= 0)):
+                raise ValueError(f"{name} must be a number in [{lo}, {hi}], got {v!r}" if hi is not None else f"{name} must be > 0, got {v!r}")
+            num[name] = float(dflt if v is None else v)
+        mi = req.get("mirostat")
+        if mi is not None and (isinstance(mi, bool) or mi not in (0, 1, 2)):
+            raise ValueError(f"mirostat must be 0 (off), 1 or 2, got {mi!r}")
+        if mi and (k not in (None, -1, 0) or (p is not None and p < 1) or mp or num["xtc_probability"]):
+            raise ValueError("mirostat does not go with top_k, top_p, min_p or xtc_probability (it truncates the distribution itself)")
         if T is None or T < Sampler.EPS:
             return None
-        return Sampler(T, None if k in (None, -1, 0) else k, p, seed, choice, mp)
+        return Sampler(T, None if k in (None, -1, 0) else k, p, seed, choice, mp, (num["xtc_probability"], num["xtc_threshold"]),
+                       (int(mi), num["mirostat_tau"], num["mirostat_eta"]) if mi else None)
 
     def noise(self, t, n):
         bg = np.random.Philox(key=np.array([self.seed, self.choice], np.uint64), counter=np.array([0, t, 0, 0], np.uint64))
         with np.errstate(divide="ignore"):
             return -np.log(-np.log(np.random.Generator(bg).random(n)))
 
-    def kept(self, x):
-        """The indices of x (logits / T) that top_k and top_p keep, or None for all."""
+    def kept(self, x, t=None):
+        """The indices of x (logits / T) that top_k, top_p, min_p and (at position t) XTC keep, or None for all."""
         idx = None
         if self.k and self.k < len(x):
             idx = np.nonzero(x >= np.partition(x, len(x) - self.k)[len(x) - self.k])[0]
@@ -254,11 +271,67 @@ class Sampler:
         if self.min_p > 0:  # min_p (after temperature, top_k, top_p): at least min_p times the top probability
             keep = x >= x.max() + np.log(self.min_p)
             idx = np.nonzero(keep)[0] if idx is None else idx[keep[idx]]
+        if self.xtc_p > 0 and t is not None and self.xtc_draw(t) < self.xtc_p:  # XTC, after the truncations (its authors' order)
+            cand = np.arange(len(x)) if idx is None else idx
+            pr = np.exp(x[cand] - x[cand].max())
+            pr /= pr.sum()
+            hi = pr >= self.xtc_t
+            if hi.sum() >= 2:  # all of the tokens at or above the threshold but the least probable of them go
+                above = cand[hi]
+                last = above[np.lexsort((-above, pr[hi]))[0]]  # the least probable; a tie: the highest id
+                idx = cand[~hi | (cand == last)]
         return idx
+
+    def xtc_draw(self, t):
+        """XTC's uniform for position t: Philox from (seed, choice) at counter (1, t), apart from the tokens' noise (0, t)."""
+        bg = np.random.Philox(key=np.array([self.seed, self.choice], np.uint64), counter=np.array([1, t, 0, 0], np.uint64))
+        return float(np.random.Generator(bg).random())
+
+    def miro_keep(self, logits, mu):
+        """(kept token ids, their log probabilities renormalized over them) of mirostat at surprise bound mu: mode 2 keeps the
+        tokens whose surprise -log2 p is at most mu (the top one at least); mode 1 (Basu et al. 2021, Algorithm 1) estimates the
+        Zipf exponent s from the top m = 100 probabilities and keeps the top k = (e 2^mu / (1 - N^-e))^(1/s), e = s - 1."""
+        x = logits.astype(np.float64) / self.T
+        lp = x - (x.max() + np.log(np.exp(x - x.max()).sum()))
+        if self.miro[0] == 2:
+            keep = np.nonzero(-lp / np.log(2) <= mu)[0]
+            if not len(keep):
+                keep = np.array([int(np.argmax(lp))])
+        else:
+            order = np.argsort(-lp, kind="stable")
+            top = lp[order[:100]]
+            i = np.arange(1, len(top))
+            ti, bi = np.log((i + 1) / i), top[:-1] - top[1:]
+            s_hat = float((ti * bi).sum() / (ti * ti).sum()) if len(i) else 1.0
+            e, N = s_hat - 1, len(lp)
+            try:
+                kk = (e * 2.0 ** mu / (1 - N ** -e)) ** (1 / s_hat) if e != 0 else N
+            except (OverflowError, ZeroDivisionError):
+                kk = N
+            kk = int(min(max(kk, 1), N)) if np.isfinite(kk) else N
+            keep = order[:kk]
+        sub = lp[keep]
+        return keep, sub - (sub.max() + np.log(np.exp(sub - sub.max()).sum()))
+
+    def miro_pick(self, logits, t, mu):
+        """Mirostat's token at position t at bound mu: Gumbel-max over the kept tokens (the same noise as any sampling)."""
+        keep, _ = self.miro_keep(logits, mu)
+        x = logits[keep].astype(np.float64) / self.T
+        return int(keep[np.argmax(x + self.gumbel(self.uniforms(t, len(logits))[keep]))])
+
+    def miro_next(self, logits, tok, mu):
+        """The bound after token tok at bound mu: mu - eta (surprise of tok - tau), its surprise -log2 of its probability among the
+        kept tokens (renormalized, as llama.cpp computes it, from memory)."""
+        keep, lpk = self.miro_keep(logits, mu)
+        j = np.nonzero(keep == tok)[0]
+        s = -float(lpk[j[0]]) / np.log(2) if len(j) else float("inf")
+        return mu - self.miro[2] * (min(s, 1e6) - self.miro[1])
 
     def pick(self, logits, t):
         """The token at position t from the logits that chose it (pick_all's token, computed on the tokens that can win)."""
-        if (self.p < 1 and not self.k) or self.min_p > 0:
+        if self.miro:
+            return self.miro_pick(logits, t, self.mu)
+        if (self.p < 1 and not self.k) or self.min_p > 0 or self.xtc_p > 0:
             return self.pick_all(logits, t)  # top_p over the whole vocabulary (its sort needs every token), min_p: every token
         u = self.uniforms(t, len(logits))
         if self.k:  # the top_k set (then top_p inside it), as kept() makes it: its scores only
@@ -340,7 +413,7 @@ class Sampler:
         """Every token scored: argmax over the kept tokens of logits / T + noise (the definition)."""
         x = logits.astype(np.float64) / self.T
         g = self.noise(t, len(x))
-        idx = self.kept(x)
+        idx = self.kept(x, t)
         if idx is None:
             return int(np.argmax(x + g))
         return int(idx[np.argmax(x[idx] + g[idx])])
@@ -427,7 +500,7 @@ class Choice:
             score, first = logits.astype(np.float64), None
         else:  # Gumbel-max among the allowed (exact for temperature alone); top_k / top_p kept set first
             x = logits.astype(np.float64) / self.s.T
-            score, first = x + self.s.noise(t, len(x)), self.s.kept(x)
+            score, first = x + self.s.noise(t, len(x)), self.s.kept(x, t)
         if first is not None:
             for c in first[np.argsort(-score[first], kind="stable")]:
                 if ok(int(c)):
@@ -474,6 +547,21 @@ class Choice:
         if self.proc is not None:  # row q follows the output and the drafts before it; the leaf's row its depth's drafts and the leaf
             pre = [self.out + list(toks[1:q + 1]) for q in range(n_d + 1)]
             buf, nx = self.processed(buf, pre + ([self.out + list(toks[1:depth]) + [toks[n_d + 1]]] if leaf else []), nx)
+        if self.s is not None and self.s.miro:  # mirostat: row q's bound follows the tokens before it (the drafts accepted so far)
+            s, mu, mus, g = self.s, self.s.mu, [], []
+            for q in range(n_d + 1):
+                mus.append(mu)
+                g.append(s.miro_pick(buf[q], p + q + 1, mu))
+                if q == n_d or toks[q + 1] != g[q]:
+                    break
+                mu = s.miro_next(buf[q], g[q], mu)
+            k = len(g) - 1
+            g += [-1] * (n_d + 1 - len(g))
+            if leaf:
+                lt = toks[n_d + 1]
+                g.append(s.miro_pick(buf[n_d + 1], p + depth + 1, s.miro_next(buf[k], lt, mus[k])) if k == depth - 1 and g[k] == lt else -1)
+            self.buf, self.g = buf, g
+            return g
         if self.cons is None:
             g = [self.pick(buf[q], p + q + 1, nx[q]) for q in range(n_d + 1)]
             g += [self.pick(buf[n_d + 1], p + depth + 1, nx[n_d + 1])] if leaf else []
@@ -508,6 +596,8 @@ class Choice:
                 self.record((self.raw if self.raw is not None else self.buf)[r], self.g[r])
             if self.cons is not None:
                 self.cons.state = self.cons.next(self.cons.state, self.g[r])
+            if self.s is not None and self.s.miro:
+                self.s.mu = self.s.miro_next(self.buf[r], self.g[r], self.s.mu)
 
     def record(self, logits, tok):
         x = logits.astype(np.float64)
@@ -714,7 +804,7 @@ class Engine:
         """Whether ch's picks come from stbl_sample_gpu: sampling alone (no logprobs, constraint or lenient knob), with top_k up
         to SG_TOPK or no top_p (top_p over the whole vocabulary needs every token), on a screened engine."""
         s = ch.s if ch is not None else None
-        return (s is not None and ch.k is None and ch.cons is None and not ch.r and ch.proc is None and not s.min_p and self.screen
+        return (s is not None and ch.k is None and ch.cons is None and not ch.r and ch.proc is None and not s.min_p and not s.xtc_p and not s.miro and self.screen
                 and self.sgpu is not None
                 and (0 < s.k <= self.SG_TOPK or (not s.k and s.p >= 1)))
 
@@ -1130,6 +1220,8 @@ class Engine:
             gram = json_constraint.Grammar(json_constraint.compile_schema(forced[0], "tools"))
         cons = Constraint(gram, self.tok, self.eos_ids, None if think == "chat" else self.think_end_id()) if gram else None
         ratio = self.ratio_of(req)
+        if sampler is not None and (sampler.miro or sampler.xtc_p) and (ratio or (cons and sampler.miro)):
+            raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1, nor mirostat with a constrained reply")
         stopper = Stopper.of(req, self.tok)
         proc = gen_opts.LogitProc.of(req, self.tok, self.eos_ids, stopper.ids if stopper else ())
         ch = self.last_choice = (Choice(sampler, k, cons, ratio, self.eos_ids, proc) if sampler or k is not None or cons or ratio or proc
@@ -1408,7 +1500,7 @@ def read_forced(msg, forced):
     return msg
 
 
-SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p")
+SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "xtc_probability", "xtc_threshold", "mirostat", "mirostat_tau", "mirostat_eta")
 TEMPLATE_KEYS = ("enable_thinking", "reasoning_effort")
 
 
@@ -2001,6 +2093,8 @@ class Handler(BaseHTTPRequestHandler):
         sess = eng.session(sid, True)
         ids, _ = eng.start(sess, eng.tok.encode(req["prompt"]), None)
         sampler, ratio = eng.sampler_of(req), eng.ratio_of(req)
+        if sampler is not None and (sampler.miro or sampler.xtc_p) and ratio:
+            raise ValueError("mirostat / xtc_probability do not go with draft_accept_ratio below 1")
         proc = gen_opts.LogitProc.of(req, eng.tok, eng.eos_ids, stop_ids)
         k = req.get("logprobs")  # the completions API's: an integer, the top alternatives per token
         if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
