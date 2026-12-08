@@ -2,6 +2,7 @@
   "architecture": "DeepseekV41ForCausalLM",
   "dir": "~/models/DeepSeek-V4.1-Flash-1017",
   "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
   "download": "about 510 GB",
   "default": true
 }
