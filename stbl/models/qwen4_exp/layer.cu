@@ -48,6 +48,20 @@ bool qw_bf_pipe(stbl_model *m, const QwLinear *const *l, float *const *y, int cn
     return stbl_qw_bf16_pipe(y, w, rows, cnt, x, xs, l[0]->k, n, 1, cls, nullptr, m->st);
 }
 
+// STBL_QW_F11_MERGE / STBL_QW_F11_XS: cnt <= 4 F11 W blocks of the same x and k, n <= kMaxPos, in one launch of kernels_zwm.cu's kernel
+// (QwState::f11xs: its form with a stage's x in shared memory); each output bit for bit its own qw_lin's. false: the caller goes on as
+// before.
+bool qw_f11_group(stbl_model *m, const QwLinear *const *l, float *const *y, int cnt, const float *x, size_t xs, int n) {
+    if (n < 1 || n > kMaxPos || cnt < 1 || cnt > 4) return false;
+    const void *w[4];
+    int rows[4];
+    for (int i = 0; i < cnt; i++) {
+        if (l[i]->kind != QwLinKind::kF11 || l[i]->k != l[0]->k) return false;
+        w[i] = l[i]->w, rows[i] = l[i]->rows;
+    }
+    return stbl_qw_f11w_m(y, w, rows, cnt, l[0]->k, x, xs, 1, n, qw_of(m)->f11xs, m->st) != 0;
+}
+
 // Up to 4 projections of the same x and k, each output bit for bit its own qw_lin's (QwEng::merge; the caller checks it): MXFP8 in the
 // A16 role in one launch (qw_a16_multi); 2 or 3 BF16 matrices of n <= kMaxPos in one launch (stbl_gemv_multi); otherwise one
 // qw_lin each.
@@ -89,6 +103,7 @@ void qw_lin(stbl_model *m, const QwLinear &l, float *y, const float *x, size_t x
         return;
     case QwLinKind::kF11:  // n > kMaxPos: the whole block decoded into BF16 once, then the BF16 matrices' prefill GEMM (same outputs)
         if (n <= kMaxPos) {
+            if (const QwLinear *one = &l; qw_of(m)->f11xs && qw_f11_group(m, &one, &y, 1, x, xs, n)) return;
             if (!stbl_gemv_f11(y, l.w, l.rows, l.k, x, xs, 1, n, m->st)) throw std::runtime_error("qwen4_exp: an F11 shape the kernel does not take");
         } else {
             uint16_t *ws = qw_of(m)->f11_ws;
@@ -171,6 +186,11 @@ void qw_attn_pre(stbl_model *m, const QwLayer &W, int n, QwRole role, const QwBu
         const QwLinear *l[4] = {&W.q, &W.k, &W.v, &W.idx_qk}, *g[4] = {&W.qkv, &W.z, &W.a, &W.b};
         float *yq[4] = {b.qraw, b.kraw, b.vraw, b.iqk}, *yg[4] = {b.qkv, b.z, b.a, b.b};
         return qw_lin_group(m, W.qsa ? l : g, W.qsa ? yq : yg, 4, b.x, D, n, role, b.ws);
+    }
+    if (qw_of(m)->f11m) {  // STBL_QW_F11_MERGE: the four F11 projections of b.x in one launch
+        const QwLinear *l[4] = {&W.q, &W.k, &W.v, &W.idx_qk}, *g[4] = {&W.qkv, &W.z, &W.a, &W.b};
+        float *yq[4] = {b.qraw, b.kraw, b.vraw, b.iqk}, *yg[4] = {b.qkv, b.z, b.a, b.b};
+        if (qw_f11_group(m, W.qsa ? l : g, W.qsa ? yq : yg, 4, b.x, D, n)) return;
     }
     if (W.qsa) {
         qw_lin(m, W.q, b.qraw, b.x, D, n, role, b.ws);

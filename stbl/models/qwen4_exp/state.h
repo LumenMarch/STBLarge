@@ -259,4 +259,8 @@ struct QwState : RecipeState {
     // layer's ExpertOp::in_quant into m->moe_xq) ahead of the shared expert and expert_input_ready tells the core it is there. The
     // same copy of the same rows, earlier on the same stream.
     int xin_early = 0;
+    // STBL_QW_F11_MERGE (the BF16 checkpoint; load.cu qw_f11m_switches): 1 the attention's F11 projections of one input in one launch
+    // (layer.cu qw_attn_pre: GDN qkv, z, a, b; QSA q, k, v, idx_qk); STBL_QW_F11_XS: 1 every F11 W launch through kernels_zwm.cu's
+    // kernel with a stage's x in shared memory. The same outputs.
+    int f11m = 0, f11xs = 0;
 };

@@ -166,6 +166,12 @@ void stbl_qw_shared_gate(float *out, const float *sh, const float *sg, int n, in
 void stbl_qw_moe_sum(float *out, const float *eo, const uint16_t *eo16, const float *shared, const float *w, const int *ids, int n,
                      int K, int mode, cudaStream_t st);
 
+// ---- kernels_zwm.cu: cnt <= 4 F11 W blocks blk[i] (rows[i] x k, k % 512 == 0) of the same x in one launch, y[i] [n][rows[i]] each
+// bit for bit stbl_gemv_f11(y[i], blk[i], rows[i], k, x, xs, round_out, n); xsm: the kernel with a stage's x in shared memory (the
+// same bits). 0: not taken (n outside 1 .. 8, a shape or an alignment it does not take), nothing queued.
+int stbl_qw_f11w_m(float *const *y, const void *const *blk, const int *rows, int cnt, int k, const float *x, size_t xs, int round_out, int n,
+                   int xsm, cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif

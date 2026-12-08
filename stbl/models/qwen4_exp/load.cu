@@ -256,6 +256,19 @@ void qw_xin_early_switch(QwState &s) {
                         "host's routing)\n");
 }
 
+// STBL_QW_F11_MERGE and STBL_QW_F11_XS (QwState::f11m / f11xs; kernels_zwm.cu), read once at load by qw_b_switch (0 or 1, the BF16
+// checkpoint's only). They act where the projections are F11 W blocks (STBL_F11_RES on, k % 512 == 0); elsewhere the launches are
+// as before. kernels_zwm.cu prints a line at the first launch each takes.
+void qw_f11m_switches(QwState &s) {
+    s.f11m = qw_b_switch(s, "STBL_QW_F11_MERGE");
+    s.f11xs = qw_b_switch(s, "STBL_QW_F11_XS");
+    if (s.f11m)
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_F11_MERGE: 1 (the attention's F11 projections of one input in one launch: GDN qkv, z, a, "
+                        "b; QSA q, k, v, idx_qk)\n");
+    if (s.f11xs)
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_F11_XS: 1 (the F11 W launches with a stage's x in shared memory)\n");
+}
+
 // The router's softmax variant (ops/router_softmax.cu) for a forward of `rows` positions: the vLLM build routes a batch of at
 // most QwRound::route_split rows with its Triton kernel and a larger one with the CUDA topk_softmax (fused_topk_router.py:66-104);
 // Transformers' torch.softmax for the BF16 checkpoint and wherever the table's route_split is 0.
@@ -417,6 +430,7 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
     qw_pf_xbatch_switch(s);
     qw_f11rd_switch(s);
     qw_xin_early_switch(s);
+    qw_f11m_switches(s);
 }
 
 // ---------------------------------------------------------------- STBL_F12_RES
