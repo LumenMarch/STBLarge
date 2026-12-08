@@ -13,11 +13,13 @@ void qw_bf16_in(float *dst, const float *x, int count, cudaStream_t st) {
 
 // STBL_F12 (core/f12_store.cu): the same products on f12 blocks, each column bit for bit qw_bf16_gemv's on the decoded matrix; the
 // kernel covers both expert shapes of the checkpoint (the converter takes no other). STBL_F11 (core/f11_store.cu, m->f12->f11): on
-// F11 blocks, stbl_f11_cols (ops/gemv_f11.cu), likewise bit for bit.
+// F11 blocks, stbl_f11_cols (ops/gemv_f11.cu), likewise bit for bit (STBL_QW_F11_ROWRD: kernels_zzf11rd.cu's copy).
 void qw_f12_gemv(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
                  int rows, int k) {
     if (m->f12->f11) {
-        if (!stbl_f11_cols(w.data(), nc, x, y, n, rows, k, reinterpret_cast<const uint8_t *>(m->f12->esc), 1, m->st))
+        const uint8_t *esc = reinterpret_cast<const uint8_t *>(m->f12->esc);
+        if (!(qw_of(m)->f11rd ? stbl_qw_f11rd_cols(w.data(), nc, x, y, n, rows, k, esc, 1, m->st)
+                              : stbl_f11_cols(w.data(), nc, x, y, n, rows, k, esc, 1, m->st)))
             throw std::runtime_error("STBL_F11: the F11 expert kernel does not cover " + std::to_string(rows) + " x " + std::to_string(k));
         return;
     }

@@ -221,6 +221,15 @@ void qw_pf_xbatch_switch(const QwState &s) {
     if (!stbl_qw_pf_xbatch()) fprintf(stderr, "stbl: STBL_QW_PF_XBATCH: off (the prefill's expert products 8 columns an item)\n");
 }
 
+// STBL_QW_F11_ROWRD (kernels_zzf11rd.cu, the same outputs; QwState::f11rd), read once at load by qw_b_switch (0 or 1, the BF16
+// checkpoint's only); it acts where experts_bf16.cu takes F11 blocks (STBL_F11).
+void qw_f11rd_switch(QwState &s) {
+    s.f11rd = qw_b_switch(s, "STBL_QW_F11_ROWRD");
+    if (s.f11rd)
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_F11_ROWRD: 1 (the routed experts' F11 launches read a segment's code bytes once, a row's "
+                        "eight threads together)\n");
+}
+
 // The router's softmax variant (ops/router_softmax.cu) for a forward of `rows` positions: the vLLM build routes a batch of at
 // most QwRound::route_split rows with its Triton kernel and a larger one with the CUDA topk_softmax (fused_topk_router.py:66-104);
 // Transformers' torch.softmax for the BF16 checkpoint and wherever the table's route_split is 0.
@@ -375,6 +384,7 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
     qw_gr_switches(s);
     qw_qsa_par_switch(s);
     qw_pf_xbatch_switch(s);
+    qw_f11rd_switch(s);
 }
 
 // ---------------------------------------------------------------- STBL_F12_RES

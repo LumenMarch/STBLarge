@@ -54,6 +54,11 @@ int stbl_qw_pf_xbatch(void);
 int stbl_qw_xb_gemm(int form, int nm, const void *const *w, const int *q0, const int *cnt, const uint16_t *esc, const float *x, const int *xi,
                     int ldx, int xoff, float *y, int ldy, int yoff, int rows, int k, int round_out, cudaStream_t st);
 
+// kernels_zzf11rd.cu (STBL_QW_F11_ROWRD): stbl_f11_cols (ops/gemv_f11.cu) with the same arguments, returns and outputs bit for bit;
+// a segment's code bytes read once by a row's eight threads together.
+int stbl_qw_f11rd_cols(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k, const uint8_t *esc,
+                       int round_out, cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif

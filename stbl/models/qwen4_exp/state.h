@@ -248,4 +248,7 @@ struct QwState : RecipeState {
     // (their STBL_F12_RES blocks not read), the two in one launch (layer.cu qw_gr_mix); the same outputs
     int gr_bf16 = 0;
     ~QwState() override;  // waits for the n-gram reads (models/qwen4_exp/ngram.cu)
+    // STBL_QW_F11_ROWRD (load.cu qw_f11rd_switch; kernels_zzf11rd.cu; the same outputs), 0 / 1: the routed experts' F11 launches
+    // read a segment's code bytes once
+    int f11rd = 0;
 };
