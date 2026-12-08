@@ -33,30 +33,29 @@ git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
 python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stbl
 ```
 
+`stblarge run MODEL` does everything in one step. The first time, it downloads the model and converts it if the model needs that, and then it opens a chat. Later runs start from what is already on the machine, and a download or a conversion that was stopped goes on from where it stopped.
+
 **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)** (510 GB download)
 
 ```bash
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 ```
 
-**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)** (441 GB download; the one-time conversion takes about 4 minutes and needs about 335 GB of free space)
+**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)** (441 GB download; the one-time conversion takes about 4 minutes; about 776 GB of free space in all)
 
 ```bash
-stblarge convert tencent/Hy4-flash
 stblarge run tencent/Hy4-flash
 ```
 
-**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (328 GB download; the one-time conversion takes about 32 minutes and needs about 625 GB of free space; 257 GB of that is an intermediate copy that can be deleted afterwards)
+**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)** (328 GB download; the one-time conversion takes about 30 minutes; about 954 GB of free space in all, of which 257 GB is an intermediate copy that can be deleted afterwards)
 
 ```bash
-stblarge convert zai-org/GLM-5.3-Flash
 stblarge run zai-org/GLM-5.3-Flash
 ```
 
-**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (360 GB download; the one-time conversion needs about 287 GB of free space)
+**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (360 GB download and a one-time conversion; about 652 GB of free space in all)
 
 ```bash
-stblarge convert Qwen/Qwen3.8-Flash-Next
 stblarge run Qwen/Qwen3.8-Flash-Next
 ```
 
@@ -66,7 +65,7 @@ stblarge run Qwen/Qwen3.8-Flash-Next
 stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 ```
 
-`stblarge convert` prints the path of that copy when it finishes, and it can be resumed after a stop.
+`stblarge run` checks the free space before it starts. `stblarge list` shows the models on this machine and the path of that intermediate copy. `stblarge convert MODEL` downloads and converts without opening a chat.
 
 <details>
 <summary>All parameters and server</summary>
@@ -81,6 +80,7 @@ stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 - `--think[=LEVEL]`, `--thinking`: thinking mode; the reasoning is printed too. `LEVEL` is an effort the model takes, such as `low`, or `off`.
 - `--hidethinking`: do not print the reasoning.
 - `--verbose`: after each answer, print the time to the first token and the prefill and generation speeds.
+- `--log`: show the engine's own lines in the terminal. Without it, on a terminal, they go to `run.log` beside the history file (`~/.local/state/stblarge/`), and after an error, the last 12 lines are printed.
 - `--format json`: answer in JSON.
 - `--ctx N`: context length in tokens (default 32768).
 - `--reserve GIB`: memory left to other programs (default 0, the fastest). The answers stay the same.

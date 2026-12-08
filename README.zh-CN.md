@@ -33,30 +33,29 @@ git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
 python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stbl
 ```
 
+`stblarge run 模型` 一步到位。第一次运行时，它先下载模型，需要转换的就转换，然后进入对话。以后再运行，直接用本机已有的；下载或转换中途停下，再运行会接着做。
+
 **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**（下载 510 GB）
 
 ```bash
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
 ```
 
-**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)**（下载 441 GB；转换只做一次，约 4 分钟，盘上要有约 335 GB 空闲）
+**[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)**（下载 441 GB；转换只做一次，约 4 分钟；盘上一共要有约 776 GB 空闲）
 
 ```bash
-stblarge convert tencent/Hy4-flash
 stblarge run tencent/Hy4-flash
 ```
 
-**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)**（下载 328 GB；转换只做一次，约 32 分钟，盘上要有约 625 GB 空闲；其中 257 GB 是中间副本，做完可以删掉）
+**[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)**（下载 328 GB；转换只做一次，约 30 分钟；盘上一共要有约 954 GB 空闲，其中 257 GB 是中间副本，做完可以删掉）
 
 ```bash
-stblarge convert zai-org/GLM-5.3-Flash
 stblarge run zai-org/GLM-5.3-Flash
 ```
 
-**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**（下载 360 GB；转换只做一次，盘上要有约 287 GB 空闲）
+**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**（下载 360 GB，转换只做一次；盘上一共要有约 652 GB 空闲）
 
 ```bash
-stblarge convert Qwen/Qwen3.8-Flash-Next
 stblarge run Qwen/Qwen3.8-Flash-Next
 ```
 
@@ -66,7 +65,7 @@ stblarge run Qwen/Qwen3.8-Flash-Next
 stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 ```
 
-`stblarge convert` 结束时会列出这份副本的路径，中途停下后可以接着做。
+`stblarge run` 开始前会先检查盘上的空闲空间。`stblarge list` 列出本机已有的模型，以及那份中间副本的路径。`stblarge convert 模型` 只下载和转换，不进入对话。
 
 <details>
 <summary>全部参数与服务</summary>
@@ -81,6 +80,7 @@ stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 - `--think[=LEVEL]`、`--thinking`: 思考模式，推理过程也会打印。`LEVEL` 是模型接受的思考力度，比如 `low`，或 `off`。
 - `--hidethinking`: 不打印推理过程。
 - `--verbose`: 每次回答后打印首个 token 的等待时间，以及预填和生成速度。
+- `--log`: 把引擎自己的日志行打在终端上。不加时，在终端里这些行写进历史文件旁边的 `run.log`（`~/.local/state/stblarge/`）；出错退出时会打出最后 12 行。
 - `--format json`: 用 JSON 回答。
 - `--ctx N`: 上下文长度，单位 token（默认 32768）。
 - `--reserve GIB`: 给别的程序留多少内存（默认 0，最快）。回答不变。
