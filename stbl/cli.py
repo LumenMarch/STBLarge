@@ -12,7 +12,8 @@
 MODEL is a local checkpoint directory or a Hugging Face repo id; without it, STBL_OFFICIAL or the default model's directory
 (model_registry.py: ~/models/DeepSeek-V4.1-Flash-1017). A repo id is looked for first where it already is: the model's own
 directory (its model.json "dir"), then the Hugging Face cache (at the revision its model.json pins, else any whole snapshot of
-it), without the network; only a model found nowhere whole is downloaded (a rerun resumes). `run` and `serve` then make the
+it), without the network; a copy there that lacks only files its chat format reads besides the weights (model.json "files")
+gets those files alone; otherwise the model is downloaded (a rerun resumes). `run` and `serve` then make the
 copies the model's recipe lists (model.json "convert", beside the checkpoint) that are not made yet; a stopped conversion goes
 on from where it stopped. Both check the free space first and say what they found. --no-download / --no-convert turn either
 off. `run` with a prompt answers it and exits; without one it is a chat in the terminal (chat_cli.py; /? lists its
@@ -181,9 +182,11 @@ def ready_count(path):
 
 
 def locate(model, revision):
-    """Where repo id `model` already is, whole, without the network: (path, where, revision note) or (None, places looked,
-    partial snapshots). Looked at: the model's own directory (model.json "dir", unless a revision is asked for), the cache's
-    snapshot at the asked or pinned revision, then (no revision asked) any other whole snapshot of it."""
+    """Where repo id `model` already is, without the network: (path, where, revision note, what it lacks) or (None, places
+    looked, partial snapshots). What it lacks is [] for a whole one; else only files its model.json "files" lists (the weights
+    are there), fetched alone (fetch_files). Looked at: the model's own directory (model.json "dir", unless a revision is asked
+    for), the cache's snapshot at the asked or pinned revision, then (no revision asked) any other snapshot of it; a whole one
+    first."""
     v, pinned = pin(model)
     want = revision or pinned
     cands, looked = [], []
@@ -199,12 +202,41 @@ def locate(model, revision):
                 note = f"; revision {os.path.basename(s)[:7]}, not the {pinned[:7]} this engine was checked with" if pinned else ""
                 cands.append((s, f"the Hugging Face cache {hub_cache()}", note))
     looked.append(repo_cache(model))
-    whole = [c for c in cands if os.path.isdir(c[0]) and not missing_files(c[0])]
+    import model_registry
+    here = [(*c, missing_files(c[0])) for c in cands if os.path.isdir(c[0])]
+    here = [c for c in here if set(c[3]) <= set(model_registry.missing_files(c[0]))]
+    whole = [c for c in here if not c[3]]
     if whole:
         best = max(whole, key=lambda c: ready_count(c[0])) if len(whole) > 1 else whole[0]
         return best
+    if here:
+        return here[0]
     partial = [c[0] for c in cands if os.path.isdir(c[0])]
     return None, looked, partial
+
+
+def fetch_files(model, d, lack, download):
+    """The files `lack` (model.json "files") fetched alone from repo `model` into d, which has the rest: the model's own
+    directory (as hf download --local-dir does, at the revision model.json pins), or a snapshot in the Hugging Face cache (into
+    that snapshot, at its revision); their bytes. When they cannot be fetched: which files, and the command that fetches them
+    (SystemExit); never the whole repo."""
+    cached = d.startswith(os.path.join(repo_cache(model), "snapshots") + os.sep)
+    rev = os.path.basename(d) if cached else pin(model)[1]
+    how = f"hf download {model} {' '.join(lack)}" + (f" --revision {rev}" if rev else "") + ("" if cached else f" --local-dir {d}")
+    them = "it" if len(lack) == 1 else "them"
+    if not download:
+        why = f"--no-download is set: the same command without it, or {how}, fetches {them} alone"
+    elif os.environ.get("HF_HUB_OFFLINE", "").upper() in ("1", "ON", "YES", "TRUE"):
+        why = f"HF_HUB_OFFLINE is set: without it, {how} fetches {them} alone"
+    else:
+        try:
+            from huggingface_hub import hf_hub_download
+            where = {"cache_dir": hub_cache()} if cached else {"local_dir": d}
+            return sum(os.path.getsize(hf_hub_download(model, f, revision=rev, **where)) for f in lack)
+        except Exception as e:  # noqa: BLE001  (huggingface_hub's errors, said in one line)
+            why = (f"fetching {them} failed ({type(e).__name__}: {(str(e).strip().splitlines() or [''])[0]}): {how} fetches {them} "
+                   "alone")
+    sys.exit(f"stblarge: {d} has the weights of {model} but lacks {', '.join(lack)}, which its model's chat format reads, and {why}")
 
 
 ELSEWHERE_HINT = "if it is already downloaded somewhere else (hf download --local-dir, git clone), give that directory: stblarge run DIR"
@@ -221,8 +253,14 @@ def resolve(model, revision=None, download=True, copies=True, sub="run"):
         return path, None
     found = locate(model, revision)
     if found[0]:
-        say(f"using the local copy of {model} at {found[0]} ({found[1]}{found[2]}): nothing to download")
-        return found[0], model
+        path, where, note, lack = found
+        if lack:
+            n = fetch_files(model, path, lack, download)
+            say(f"using the local copy of {model} at {path} ({where}{note}), which lacked {', '.join(lack)}: fetched "
+                f"{'it' if len(lack) == 1 else 'them'} alone from Hugging Face ({n:,} bytes); the weights were there")
+        else:
+            say(f"using the local copy of {model} at {path} ({where}{note}): nothing to download")
+        return path, model
     _, looked, partial = found
     if not download:
         sys.exit(f"stblarge: {model} is not here whole ({', '.join(looked)}) and --no-download is set: drop --no-download to "

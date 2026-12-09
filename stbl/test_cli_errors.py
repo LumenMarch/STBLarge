@@ -34,6 +34,9 @@ def snapshot_download(repo_id, revision=None, local_files_only=False, **kw):
     mode = os.environ.get("STUB_HF", "")
     if local_files_only:
         raise errors.LocalEntryNotFoundError("not cached")
+    if mode == "files":  # the whole repo asked for (STUB_WHOLE: a line per request), then refused
+        open(os.environ["STUB_WHOLE"], "a").write(repo_id + "\\n")
+        raise errors.RepositoryNotFoundError("from the stand-in Hub")
     if mode == "sleep":
         time.sleep(60)
     if mode == "download":
@@ -46,6 +49,21 @@ def hf_hub_download(repo_id, filename, revision=None, **kw):
     mode = os.environ.get("STUB_HF", "")
     if mode == "download":
         return os.path.join(os.environ["STUB_HF_DIR"], filename)
+    if mode == "files":  # one file, as huggingface_hub lays it out: in local_dir, else a blob and its link in the snapshot
+        if kw.get("local_dir"):
+            path = os.path.join(kw["local_dir"], filename)
+        else:
+            base = os.path.join(kw["cache_dir"], "models--" + repo_id.replace("/", "--"))
+            blob = os.path.join(base, "blobs", "stub-" + filename.replace("/", "-"))
+            path = os.path.join(base, "snapshots", revision, filename)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if kw.get("local_dir"):
+            open(path, "w").write("# fetched\\n")
+        else:
+            os.makedirs(os.path.dirname(blob), exist_ok=True)
+            open(blob, "w").write("# fetched\\n")
+            os.symlink(os.path.relpath(blob, os.path.dirname(path)), path)
+        return path
     raise {"notfound": errors.RepositoryNotFoundError, "gated": errors.GatedRepoError,
            "revision": errors.RevisionNotFoundError}[mode]("from the stand-in Hub")
 class _Info:
@@ -54,7 +72,7 @@ class _Info:
 class HfApi:
     def model_info(self, repo_id, revision=None, files_metadata=False, **kw):
         mode = os.environ.get("STUB_HF", "")
-        if mode in ("download", "sleep"):
+        if mode in ("download", "sleep", "files"):
             return _Info(int(os.environ.get("STUB_HF_SIZE", "1000")))
         raise {"notfound": errors.RepositoryNotFoundError, "gated": errors.GatedRepoError,
                "revision": errors.RevisionNotFoundError}[mode]("from the stand-in Hub")
@@ -145,6 +163,9 @@ elif broken == "model_files":
     model_registry.missing_files = lambda d: []
 elif broken == "xet":
     cli.setup = lambda cmd: None
+elif broken == "files_alone":  # a copy that lacks only model.json "files" counts as not here
+    real_locate = cli.locate
+    cli.locate = lambda m, r: (lambda f: (None, [], [f[0]]) if f[0] and f[3] else f)(real_locate(m, r))
 cli.main()
 '''
 
@@ -320,14 +341,60 @@ def main():
             env={"STUB_HF_DIR": ds_dir, **no_cuda, "STUB_BROKEN": "lib_check"}, has=nolib_says, lacks=[r"fetching"])
 
     # a checkpoint without a file its chat format reads besides the weights (DeepSeek-V4.1's encoding/encoding.py)
-    bare = model_dir("DeepSeek-bare", "deepseek_v41", files=False)
-    case("files: run DIR without encoding/", ["run", bare, "-p", "x"], has=[r"lacks encoding/encoding\.py", r"--local-dir", re.escape(DS)])
+    bare = model_dir("DeepSeek-bare", "deepseek_v41", files=False)  # a name no model.json gives: the repo from its config.json
+    case("files: run DIR without encoding/", ["run", bare, "-p", "x"],
+         has=[r"lacks encoding/encoding\.py", re.escape(f"hf download {DS} encoding/encoding.py --local-dir {bare}")], lacks=[HY, GLM])
     counter("files: counter-example, not checked (a traceback)", ["run", bare, "-p", "x"], env={"STUB_BROKEN": "model_files"},
             has=[r"lacks encoding/encoding\.py"])
     cache2 = os.path.join(TMP, "hub-ds-bare")
-    fake_cache(cache2, DS, "deepseek_v41", files=False)
-    case("files: cached snapshot without encoding/ is not whole", ["run", DS, "-p", "x", "--no-download"], env={"HF_HUB_CACHE": cache2},
-         has=[r"is not here whole"], lacks=[r"local copy"])
+    snap2 = fake_cache(cache2, DS, "deepseek_v41", files=False)
+    case("files: cached snapshot without encoding/, --no-download", ["run", DS, "-p", "x", "--no-download"],
+         env={"HF_HUB_CACHE": cache2, "HOME": os.path.join(TMP, "home-empty")}, stub="files",
+         has=[r"lacks encoding/encoding\.py", r"--no-download is set", re.escape(f"hf download {DS} encoding/encoding.py --revision "
+                                                                                   f"{os.path.basename(snap2)}")],
+         lacks=[r"fetching", r"--local-dir"])
+
+    # a copy that lacks only those files (its weights there): they alone are fetched, into the model's own directory (as
+    # hf download --local-dir) or into the cached snapshot; never the whole repo (STUB_WHOLE: the stand-in's whole-repo requests)
+    def alone(name, tag, enc=None, cache=None, env=None, **kw):
+        """Case `run DS --no-convert` with HOME TMP/home-TAG (the model's own directory there: its weights, no encoding/ unless
+        cache is given); enc: where the fetched encoding.py must be (a link in the cache); True when the whole repo was asked for."""
+        home, whole = os.path.join(TMP, "home-" + tag), os.path.join(TMP, f"whole-{tag}.txt")
+        d = os.path.join(home, "models", "DeepSeek-V4.1-Flash-1017")
+        if not cache:
+            for f, text in (("config.json", json.dumps({"model_type": "deepseek_v41"})), ("tokenizer.json", "{}"), ("model.safetensors", "x")):
+                write(os.path.join(d, f), text)
+        n = len(FAILED)
+        case(name, ["run", DS, "--no-convert"], env={"HOME": home, "HF_HUB_CACHE": cache or os.path.join(TMP, "hub-empty"),
+                                                     "STUB_WHOLE": whole, **(env or {})}, stub=kw.pop("stub", "files"),
+             lacks=[r"fetching \S+ from Hugging Face"], **kw)  # the whole repo's download line
+        placed = enc is None or os.path.isfile(enc) and os.path.islink(enc) == bool(cache)
+        if not placed or os.path.exists(whole):
+            print(f"     encoding.py fetched in place: {placed}; whole-repo requests: {os.path.exists(whole)}")
+            FAILED[n:] = [name]
+        return os.path.exists(whole)
+    own = os.path.join(TMP, "home-own", "models", "DeepSeek-V4.1-Flash-1017")
+    fetched = [r"lacked encoding/encoding\.py: fetched it alone from Hugging Face", r"the weights were there", r"the model is ready"]
+    alone("files: the model's directory lacks encoding/ only: it alone, into the directory", "own",
+          enc=os.path.join(own, "encoding", "encoding.py"), want_rc=2, has=[re.escape(f"at {own} (the model's directory"), *fetched])
+    cache3 = os.path.join(TMP, "hub-ds-bare3")
+    snap3 = fake_cache(cache3, DS, "deepseek_v41", files=False)
+    alone("files: a cached snapshot lacks encoding/ only: it alone, into the snapshot", "empty", cache=cache3,
+          enc=os.path.join(snap3, "encoding", "encoding.py"), want_rc=2, has=[re.escape(f"at {snap3} (the Hugging Face cache"), *fetched])
+    for tag, kw, says in (("offline", {"env": off}, r"HF_HUB_OFFLINE is set"),
+                          ("refused", {"stub": "notfound"}, r"fetching it failed \(RepositoryNotFoundError")):
+        d = os.path.join(TMP, "home-" + tag, "models", "DeepSeek-V4.1-Flash-1017")
+        alone(f"files: the model's directory lacks encoding/ only, {tag}", tag, **kw,
+              has=[r"lacks encoding/encoding\.py", says, re.escape(f"hf download {DS} encoding/encoding.py --revision 1bae0e1"),
+                   re.escape(f"--local-dir {d}")])
+    n = len(FAILED)
+    asked = alone("files: counter-example, such a copy not recognised (the whole repo)", "broken", env={"STUB_BROKEN": "files_alone"},
+                  has=fetched)
+    if len(FAILED) > n and asked:
+        del FAILED[n:]
+        print("     (caught: the counter-example asks for the whole repo)")
+    else:
+        FAILED[n:] = ["files: counter-example (not caught)"]
 
     # downloads go without xet unless HF_HUB_DISABLE_XET is set (any value: the user's)
     def xet(tag, **env):

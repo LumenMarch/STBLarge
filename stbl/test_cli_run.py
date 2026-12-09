@@ -180,6 +180,9 @@ def child(tree, argv):
         cli.locate = lambda m, r: (None, [cli.repo_cache(m)], [])
     elif broken == "stop":  # Ctrl+C stops the display only
         chat_cli.Stop.alive = lambda self: True
+    elif broken == "name":  # the chat names the model by its directory
+        real_run = chat_cli.run
+        chat_cli.run = lambda srv, eng, ck, *a: (setattr(srv, "MODEL", os.path.basename(ck.rstrip("/"))), real_run(srv, eng, ck, *a))[1]
     elif broken == "memlock":  # the locked-memory limit left as it was
         import run
         run.raise_memlock = lambda: None
@@ -475,6 +478,18 @@ def check_fetch(ckpt, root):
     w.run(["run", REPO, *P], FAKE_BROKEN="locate")
     dl, nb, cv, mi, _ = w.counts()
     caught("A1.without_the_lookup", dl + mi > 0, f"downloads {dl}, metadata requests {mi}")
+    # A1: the chat names the model by its repo; /show info gives the snapshot directory (named by its revision) on its path line
+    for broken in ("", "name"):
+        t = Term(w.tree, ["run", REPO, "-n", "12"], w.env(FAKE_BROKEN=broken))
+        named = t.expect(re.escape(REPO) + r": send a message", 30) is not None
+        t.send("/show info\r")
+        info = t.expect(r"model +" + re.escape(REPO) + r" \([^)]*\)\s+path +" + re.escape(snap(w)) + r"\s", 10) is not None
+        t.send("/bye\r")
+        rc = t.wait()
+        if broken:
+            caught("A1.chat_named_by_directory", not (named and info), f"named {named}, /info {info}")
+        else:
+            say("A1.chat_named_by_repo", named and info and rc == 0, f"named {named}, /info {info}, rc {rc}")
     # A2: the intermediate copy moved away (deleted, as README allows): still nothing redone
     os.replace(snap(w) + ".mid", os.path.join(w.root, "mid-moved-away"))
     w.reset()

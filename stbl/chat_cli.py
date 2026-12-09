@@ -374,7 +374,7 @@ class Chat:
     # ---- the chat
     def repl(self):
         self.setup_readline()
-        say(f"{os.path.basename(self.ckpt.rstrip('/'))}: send a message (/? for help, Ctrl+D or /bye to exit)")
+        say(f"{self.srv.MODEL}: send a message (/? for help, Ctrl+D or /bye to exit)")
         try:
             while True:
                 text = self.read()
@@ -479,7 +479,7 @@ class Chat:
 
     def show(self, rest):
         eng, s = self.eng, self.s
-        parts = {"info": [f"  model       {os.path.basename(self.ckpt.rstrip('/'))} ({eng.E.model_type})",
+        parts = {"info": [f"  model       {self.srv.MODEL} ({eng.E.model_type})",
                           f"  path        {self.ckpt}",
                           f"  context     {eng.ctx} tokens ({eng.max_len()} for prompt and answer)",
                           f"  per answer  at most {self.a.max_tokens} tokens (-n)",

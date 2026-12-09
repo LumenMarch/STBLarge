@@ -50,10 +50,15 @@ def use_model(path):
         sys.exit(f"stblarge: no model in {CKPT} (config.json missing): give the directory that holds it, or its Hugging Face repo "
                  f"id ({' or '.join(repos)}), which is downloaded if needed (README, \"Use it\")")
     miss = model_registry.missing_files(CKPT)
-    if miss:
-        sys.exit(f"stblarge: {CKPT} lacks {', '.join(miss)}, which its model's chat format reads: copy the checkpoint's whole "
-                 f"directory (hf download {' or '.join(repos)} --local-dir DIR fetches every file), or give the Hugging Face repo id "
-                 "to download it")
+    if miss:  # the repo of the model its config.json names (of several checkpoints of that model, the one it is)
+        t = model_registry.model_type(CKPT)
+        try:
+            repos = [model_registry.entry(t, CKPT)["repo"]]
+        except SystemExit:
+            repos = [x["repo"] for x in model_registry.MODELS[t].get("variants", [])]
+        sys.exit(f"stblarge: {CKPT} lacks {', '.join(miss)}, which its model's chat format reads: copy "
+                 f"{'it' if len(miss) == 1 else 'them'} from where the checkpoint came from (from Hugging Face: hf download "
+                 f"{' or '.join(repos)} {' '.join(miss)} --local-dir {CKPT})")
     return CKPT
 
 
