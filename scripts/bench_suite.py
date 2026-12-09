@@ -540,9 +540,9 @@ def run(out_path, name, bench, lib_path, tokens=0):
     dec = sum(s["decode_s"] for s in stats)
     pre = sum(s["prefill_s"] for s in stats)
     res = {"name": name, "cat": spec["cat"], "lib": lib_path, "ctx": ctx, "turns": stats,
-           "decode_tok_s": round(gen / dec, 3), "gen_tokens": sum(map(len, gens)),
+           "decode_tok_s": round(gen / dec, 3) if dec > 0 else None, "gen_tokens": sum(map(len, gens)),
            "prefill_tokens": sum(map(len, fed)), "prefill_s": round(pre, 1), "decode_s": round(dec, 1),
-           "prefill_tok_s": round(sum(map(len, fed)) / pre, 2),
+           "prefill_tok_s": round(sum(map(len, fed)) / pre, 2) if pre > 0 else None,
            "misses_per_token": round(sum(s["misses_per_token"] * max(s["gen_tokens"] - 1, 1) for s in stats) / max(gen, 1), 2),
            "tokens_per_pass": round(gen / max(sum(s["passes"] for s in stats), 1), 3),
            **counter_fields(dsum, max(gen, 1), sum(s["passes"] for s in stats)), **({"nospec": True} if nospec else {}),
