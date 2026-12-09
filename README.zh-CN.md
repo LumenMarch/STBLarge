@@ -9,7 +9,10 @@
 
 <p align="center"><b>SSD 串流推理引擎，消除等盘时间，把机器性能拉到极限。</b></p>
 
-<p align="center"><a href="docs/STBLarge-technical-report.pdf">技术报告</a></p>
+<p align="center">
+  <a href="docs/STBLarge-technical-report.pdf"><img src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-%E6%8A%80%E6%9C%AF%E6%8A%A5%E5%91%8A-blue" alt="文档：技术报告"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-AGPL--3.0-green" alt="许可证：AGPL-3.0"></a>
+</p>
 
 <p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
 

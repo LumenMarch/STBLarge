@@ -9,7 +9,10 @@
 
 <p align="center"><b>SSD-streaming inference engine that eliminates waiting on the disk and pushes the machine to its limit.</b></p>
 
-<p align="center"><a href="docs/STBLarge-technical-report.pdf">Technical report</a></p>
+<p align="center">
+  <a href="docs/STBLarge-technical-report.pdf"><img src="https://img.shields.io/badge/docs-Technical_report-blue" alt="docs: Technical report"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-green" alt="License: AGPL-3.0"></a>
+</p>
 
 <p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
 
