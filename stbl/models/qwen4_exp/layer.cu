@@ -277,6 +277,8 @@ void qw_gr_tune(stbl_model *m, QwState &s) {
             for (float x : t[a]) r[a] += (r[a].empty() ? "" : " ") + std::to_string(x).substr(0, 6);
         fprintf(stderr, "stbl: STBL_QW_GR_SEL: n %d: noise %.3f ms (each kernel's first and second half of its rounds, the larger median "
                         "difference); rounds in order, the core's GEMV %s, streamed %s\n", n, p.noise, r[0].c_str(), r[1].c_str());
+        if (std::fabs(p.med[0] - p.med[1]) <= p.noise)
+            fprintf(stderr, "stbl: STBL_QW_GR_SEL: n %d: a tie (the medians %.3f ms apart, within the noise)\n", n, p.med[0] - p.med[1]);
     }
     s.gr_force = -1;
     s.xrun = QwXRun();
