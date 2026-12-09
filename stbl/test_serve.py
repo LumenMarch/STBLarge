@@ -5031,6 +5031,26 @@ def check_stream_end(ckpt):
         say("stream.sigterm_refuses_new", new == "ConnectionRefusedError", f"a new client after the signal: {new}")
         caught("stream.sigterm_listen_open", stopped(lambda httpd: httpd.shutdown()) == "taken", "the accept loop ended, the socket left open")
 
+        # --heartbeat-s 0: no keep-alive lines, and no loop that spins on a zero wait
+        class Stop:
+            def __init__(self):
+                self.calls = 0
+
+            def wait(self, t):
+                self.calls += 1
+                return self.calls > 1000
+        st0, st1 = Stop(), Stop()
+        stub = argparse.Namespace(heartbeat_s=0.0, last_write=0.0, write=lambda d: True, ka=b"")
+        serve.Handler.beat(stub, st0)
+        say("stream.heartbeat_zero_idle", st0.calls == 0, f"{st0.calls} waits")
+
+        def spinning(self, stop):  # counter-example: the loop as it was
+            while not stop.wait(min(1.0, self.heartbeat_s)):
+                if time.time() - self.last_write >= self.heartbeat_s and not self.write(self.ka):
+                    return
+        spinning(stub, st1)
+        caught("stream.heartbeat_zero_spins", st1.calls > 1000, f"{st1.calls} waits")
+
         # max_completion_tokens: chat (and completions) take it; Anthropic and Responses name their own field
         c1, r1 = h.post("/v1/chat/completions", {"messages": u, "max_completion_tokens": 5})
         c2, r2 = h.post("/v1/completions", {"prompt": "hello", "max_completion_tokens": 5})

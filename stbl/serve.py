@@ -2458,7 +2458,10 @@ class Handler(BaseHTTPRequestHandler):
     def beat(self, stop):
         """While the request waits for the engine or its prompt is prefilled, a keep-alive line (ka: a comment line, which SSE
         clients skip; Anthropic's ping event) after every heartbeat_s without bytes: clients and proxies that give up on a
-        silent stream keep it. Its clock is the stream's own (the last bytes written), not the request's read deadline."""
+        silent stream keep it. Its clock is the stream's own (the last bytes written), not the request's read deadline.
+        heartbeat_s 0: none."""
+        if self.heartbeat_s <= 0:
+            return
         while not stop.wait(min(1.0, self.heartbeat_s)):
             if time.time() - self.last_write >= self.heartbeat_s and not self.write(self.ka):
                 return
@@ -2767,7 +2770,7 @@ def main(prepare=None):
                          "one call, and each piece adds a fixed part of a prefill pass (0, the default: one call, and a client that "
                          "leaves stops the turn after its prefill; a request that does not stream: always one call)")
     ap.add_argument("--heartbeat-s", type=float, default=15.0,
-                    help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line")
+                    help="a stream that has sent nothing for this long (waiting for the engine, prefilling) gets a comment line (0: none)")
     ap.add_argument("--message-checkpoints", action="store_true",
                     help="also save each conversation's state at earlier message boundaries (spaced by what --session-budget-gib "
                          "leaves, given the context and the measured state size), so a resent history changed in its middle is "
