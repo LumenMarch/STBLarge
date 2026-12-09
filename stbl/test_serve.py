@@ -4521,6 +4521,31 @@ def check_mid_system(ckpt):
     say("mid_system.no_role_dropped", not bad, "; ".join(rows))
     caught("mid_system.no_role_dropped_developer_as_sent", not missed, f"the dropped text still found: {missed}")
 
+    # serve's own message keys (INTERNAL_KEYS: the tools it puts on the system message, the mark of the system message that only
+    # carries them) are not a client's: on a message a request sends they are dropped, its prompt that of the message without them
+    sent = [{"role": "system", "content": "the rules", "tools": TOOLS, "tools_only": True}, ms_u("hello")]
+    clean = [ms_s("the rules"), ms_u("hello")]
+    rows, bad, missed = [], [], []
+    for t in ("qwen4_exp", "glm5_next", "hy_v4_flash"):
+        f = make_engine(ckpt if t == "qwen4_exp" else standin_ckpt(root, t, DS_ROLES))
+        got, ref = f.enc(f.placed(sent), "chat"), f.enc(clean, "chat")
+        rows.append(f"{t} {'ok' if got == ref else 'BAD'}")
+        bad += [] if got == ref and "the rules" in got else [t]
+        keep_keys, serve.INTERNAL_KEYS = serve.INTERNAL_KEYS, frozenset()  # counter-example: the keys left as sent
+        try:
+            missed += [] if f.enc(f.placed(sent), "chat") != ref else [t]
+        finally:
+            serve.INTERNAL_KEYS = keep_keys
+    e = held_engine(ckpt)
+    h = Http(e)
+    try:
+        c, _ = h.post("/v1/chat/completions", {"messages": sent, "max_tokens": 4})
+    finally:
+        h.close()
+    held_ok = c == 200 and e.held and e.held[-1] == e.tok.encode(e.enc(clean, e.think_of({})))
+    say("mid_system.internal_keys", not bad and held_ok, "; ".join(rows) + f"; chat {c}, prefilled the message without them {held_ok}")
+    caught("mid_system.internal_keys_as_sent", not missed, f"templates that render the keys the same: {missed}")
+
     # a Claude Code conversation resent each turn (no conversation id) with its system message where it stands: every turn
     # goes on from the turn before (the cache holds), and holds a new request's tokens; merge moves the text to the top, so a
     # new system message changes the prompt's start and the conversation is prefilled again

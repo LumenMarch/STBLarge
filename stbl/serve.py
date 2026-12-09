@@ -1324,9 +1324,14 @@ class Engine:
         """msgs with their system messages placed for this model's template (place_system, --mid-system). A developer message
         (OpenAI's newer name for a system message) goes to a template that renders that role as it is (keeps_developer), and is
         a system message for one that refuses or drops it."""
-        if not self.dev_keeps:
-            msgs = [{**m, "role": "system"} if m.get("role") == "developer" else m for m in msgs]
-        return place_system(msgs, self.mid_system, self.mid_keeps)
+        try:
+            msgs = [{k: v for k, v in m.items() if k not in INTERNAL_KEYS} if isinstance(m, dict) and not INTERNAL_KEYS.isdisjoint(m)
+                    else m for m in msgs]  # a client's message carries none of serve's own keys
+            if not self.dev_keeps:
+                msgs = [{**m, "role": "system"} if m.get("role") == "developer" else m for m in msgs]
+            return place_system(msgs, self.mid_system, self.mid_keeps)
+        except SHAPE_ERRORS as e:
+            raise ValueError(f"messages: a value the chat format cannot read ({type(e).__name__}: {e})") from None
 
     @staticmethod
     def with_tools(msgs, tools):
@@ -1564,6 +1569,9 @@ def anthropic_error(code, msg):
 
 
 REMINDER = ("<system-reminder>\n", "\n</system-reminder>")  # a later system message as a user message (place_system)
+# the keys serve puts on a message for the chat format, after Engine.placed took a request's messages without them: the
+# request's tools on the leading system message, and the mark of the empty system message that only carries them (with_tools)
+INTERNAL_KEYS = frozenset(("tools", "tools_only"))
 
 
 def system_text(m):
