@@ -182,6 +182,8 @@ def child(tree, argv):
     import chat_cli
     if broken == "copy_state":  # a copy counts as made once its directory is there (no manifest needed)
         cli.copy_state = lambda step, ck: ("done", "") if os.path.isdir(ck + step["copy"]) else ("to do", "")
+    elif broken == "older":  # a copy's older copies (model.json "older") not looked for
+        cli.older_copy = lambda step, ck: None
     elif broken == "missing_files":  # a checkpoint counts as whole whatever it lacks
         cli.missing_files = lambda d: []
     elif broken == "locate":  # nothing is looked for where it already is
@@ -359,7 +361,8 @@ def fake_model_json(gb):
                 {"name": "mid", "copy": ".mid", "done": "mid.manifest", "format": "fake-mid 1", "until": "fin", "gb": gb, "need_gb": 2 * gb,
                  "run": ["{python}", "-B", "{stbl}/fake_convert.py", "mid", "{ckpt}", "{ckpt}.mid"]},
                 {"name": "fin", "copy": ".fin", "done": "fin.manifest", "format": "fake-fin 1", "switch": "STBL_FAKE_FIN", "gb": gb,
-                 "need_gb": 2 * gb, "run": ["{python}", "-B", "{stbl}/fake_convert.py", "fin", "{ckpt}.mid", "{ckpt}.fin"]}]}
+                 "need_gb": 2 * gb, "run": ["{python}", "-B", "{stbl}/fake_convert.py", "fin", "{ckpt}.mid", "{ckpt}.fin"],
+                 "older": [{"name": "old", "copy": ".old", "done": "old.manifest"}]}]}
 
 
 class World:
@@ -628,6 +631,24 @@ def check_fetch(ckpt, root):
     say("H.space_before_conversion", rc != 0 and w.counts()[2] == 0 and "GB short" in err and "--no-convert" in err, err.strip().splitlines()[-1][:160])
     rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001")
     say("H.no_convert_runs", rc == 0 and w.counts()[2] == 0 and "not made yet" in err, f"rc {rc}")
+    # an older copy made in the final copy's place (model.json "older"): both messages name it as what the load reads meanwhile;
+    # one that does not fit this checkpoint is not named
+    old = os.path.join(mine + ".old", "old.manifest")
+    os.makedirs(os.path.dirname(old))
+    shards = sorted(s for s in os.listdir(mine) if s.endswith(".safetensors"))
+    fits, other = ("fake-old 1\n" + "".join(f"shard {s} {os.path.getsize(os.path.join(mine, s)) + d}\n" for s in shards) for d in (0, 1))
+    open(old, "w").write(fits)
+    meanwhile = r"runs from the older copy \S*FakeConv\.old"
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="0.0000001")
+    say("H.short_names_the_older_copy", rc != 0 and re.search(meanwhile + ", more slowly", err) is not None, err.strip().splitlines()[-1][-160:])
+    rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001")
+    say("H.no_convert_names_the_older_copy", rc == 0 and re.search("It " + meanwhile + " instead", err) is not None, f"rc {rc}")
+    rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001", FAKE_BROKEN="older")
+    caught("H.older_copy_not_looked_for", "It runs from the checkpoint's own weights instead" in err, f"rc {rc}")
+    open(old, "w").write(other)
+    rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001")
+    say("H.older_copy_not_fitting_not_named", rc == 0 and "It runs from the checkpoint's own weights instead" in err, f"rc {rc}")
+    open(old, "w").write(fits)
 
     # G: serve: the port answers 503 while the model is fetched and converted, then the model answers
     w = World(root, ckpt, "g", shard_kb=384)

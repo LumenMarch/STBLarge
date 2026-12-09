@@ -396,8 +396,8 @@ def ensure_copies(path, model, revision, sub, convert=True):
     if free < need - have:
         sys.exit(f"stblarge: {name}: its copies need about {need - have:.0f} GB free in {os.path.dirname(ckpt)} and {free:.0f} GB "
                  f"is: about {need - have - free:.0f} GB short (they take about {max(gb - have, 0):.0f} GB; the converters keep 100 GB "
-                 f"free). Free some space, then run {again(sub, model, revision)} again; or add --no-convert: it then runs from the "
-                 "checkpoint's own weights, more slowly")
+                 f"free). Free some space, then run {again(sub, model, revision)} again; or add --no-convert: it then runs from "
+                 f"{meanwhile(ckpt, todo)}, more slowly")
     what = ", ".join(f"{s['name']} about {s['gb']:.{0 if s['gb'] >= 10 else 1}f} GB" for s in todo)
     later = f"; {', '.join(s['name'] for s in temp)} can be deleted once the later copies are made" if temp else ""
     say(f"{name}: making its copies now ({what}, beside {ckpt}; {free:.0f} GB free, about {max(need - have, 0):.0f} GB needed{later}). "
@@ -738,6 +738,8 @@ def list_models(argv):
 #   switch   the environment variable(s) that point the engine elsewhere: set to anything but "1" (= the copy beside the
 #            checkpoint), stblarge run / serve do not look for this copy and stblarge convert says the engine will not read it
 #   until    an intermediate copy, needed only until the step of that name is done (then it can be deleted)
+#   older    the copies an earlier version made in this one's place ({name, copy, done}): while this copy is not made, the engine
+#            reads such a copy where it is made and fits
 # A copy with a manifest counts as made only when it fits: its format line, the checkpoint's shard sizes its manifest names, and
 # the sizes of the files it lists (stat only). One that does not is stale: convert names it and stops, and does not delete it.
 # A model.json (or variant) "revision" pins the Hugging Face revision the engine was checked with: a download takes it.
@@ -826,6 +828,23 @@ def copies_state(ckpt, steps):
     return [(s, "not needed", "") if st.get(s.get("until"), ("",))[0] == "done" else (s, *st[s["name"]]) for s in steps]
 
 
+def older_copy(step, ckpt):
+    """The first of step's older copies beside the checkpoint that is made and fits (what the engine reads while step's own copy
+    is not made); None when there is none."""
+    return next((o for o in step.get("older", []) if copy_state(o, ckpt)[0] == "done"), None)
+
+
+def meanwhile(ckpt, steps):
+    """What a load reads in place of the copies of steps (not made; intermediate ones aside): their older copies where those are
+    made, else the checkpoint's own weights."""
+    steps = [s for s in steps if not s.get("until")]
+    old = [o for o in (older_copy(s, ckpt) for s in steps) if o]
+    if not old:
+        return "the checkpoint's own weights"
+    return (f"the older cop{'y' if len(old) == 1 else 'ies'} {', '.join(ckpt + o['copy'] for o in old)}"
+            + ("" if len(old) == len(steps) else " and the checkpoint's own weights"))
+
+
 def disk_bytes(path):
     """What the files under path take on the drive (the blocks allocated, as du counts a sparse file)."""
     n = 0
@@ -855,8 +874,9 @@ STALE_HINT = "this is an old or incomplete copy: move that directory away (or de
 
 
 def warn_copies(path, model, revision):
-    """Before a load: a box on stderr naming each copy of the model's recipe that is not made or is stale (the engine then reads the
-    checkpoint's own weights, more slowly, or refuses the stale copy) and the command that makes them."""
+    """Before a load: a box on stderr naming each copy of the model's recipe that is not made or is stale (the engine then reads an
+    older copy made in its place or the checkpoint's own weights, more slowly, or refuses the stale copy) and the command that
+    makes them."""
     import model_registry
     steps = model_registry.entry(model_registry.model_type(path), path).get("convert") or []
     ckpt = os.path.abspath(path).rstrip("/")
@@ -865,7 +885,8 @@ def warn_copies(path, model, revision):
         bar = "!" * 100
         print("\n".join([bar, "stblarge: this model has copies that make it faster, and these are not made yet or not usable:",
                          *[f"  {ckpt}{s['copy']} ({s['name']})" + (f": {why}; {STALE_HINT}" if st == "stale" else "") for s, st, why in bad],
-                         "It runs from the checkpoint's own weights instead, more slowly. To make the copies (once):",
+                         f"It runs from {meanwhile(ckpt, [s for s, st, _ in bad if st == 'to do'])} instead, more slowly. "
+                         "To make the copies (once):",
                          f"  {again('convert', model, revision)}", bar]), file=sys.stderr, flush=True)
 
 
