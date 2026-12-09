@@ -3,6 +3,23 @@
 
 void head_rows_open(stbl_model *m);  // STBL_HEAD_ROWS: at the end of model.cu
 
+// The expert cache's slots from MemAvailable (load), no more than it can fill: every expert of its groups (those their owner does not
+// keep resident), the slots the layer-wise prefill borrows, and a forward's own (load's condition after the allocation: its routed
+// experts, STBL_WAVE's pinned next-layer ones, one to read into). Where all of them fit, the rest of MemAvailable stays free
+// (STBL_CACHE_CAP_ALL=0: every slot that fits); otherwise `slots` as it is.
+int cache_cap(const stbl_model *m, int slots, uint64_t expert_bytes) {
+    int64_t all = 0;
+    for (const ExpertGroup &x : m->xg)
+        if (!x.resident) all += x.experts;
+    const int64_t borrow = m->lwp ? (int64_t)((m->lwp->bytes + expert_bytes - 1) / expert_bytes) : 0;
+    const int64_t own = 2 * (int64_t)std::min(kMaxPos * m->c.topk, m->c.experts) + 1, cap = all + borrow + own;
+    if (slots <= cap) return slots;
+    fprintf(stderr, "stbl: expert cache capped at %lld slots: every expert of its groups %lld, the layer-wise prefill's %lld, a forward's "
+            "%lld; %.1f GiB of the room left free (STBL_CACHE_CAP_ALL=0: every slot that fits)\n", (long long)cap, (long long)all,
+            (long long)borrow, (long long)own, (slots - cap) * (double)expert_bytes / (1LL << 30));
+    return (int)cap;
+}
+
 void load(stbl_model *m, const char *path, int ctx, int slots) {
     // eager module loading: no kernel's first launch waits for the device under lazy loading
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
@@ -182,6 +199,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         head_gib = head;
         const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
+        if (const char *ca = getenv("STBL_CACHE_CAP_ALL"); !(ca && ca[0] && !atoi(ca))) slots = cache_cap(m, slots, expert_bytes);
         if (const char *mx = getenv("STBL_CACHE_MAX_GIB"); mx && mx[0] && atof(mx) > 0)  // a fixed upper bound
             slots = (int)std::min<int64_t>(slots, (int64_t)(atof(mx) * (1LL << 30)) / (int64_t)expert_bytes);
         if (slots < c.topk) throw std::runtime_error("not enough memory for the expert cache");
