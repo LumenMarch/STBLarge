@@ -3972,6 +3972,161 @@ def check_shapes(ckpt):
         h.close()
 
 
+# ---- the next turn after a turn that ended anywhere (its prefill stopped before a piece, the client gone before a verify
+# forward, max_tokens, a stop string, the end token, in a tool call or the reasoning): when the answer starts, the engine holds
+# the tokens a new request of the same messages holds, in a named conversation (conversation_id, the terminal) and not
+def check_resume_seq(ckpt):
+    import serve
+    long = " ".join(f"row {i}: the keeper logs the tide." for i in range(60))  # 2,039 tokens: pieces 512, 512, 512, the rest
+
+    def engine(chunk_s):
+        e = make_engine(ckpt, ctx=16384)
+        e.fake.leaf_every = 2
+        e.chunk_s = chunk_s  # 1e-9: pieces of PF_PROBE tokens (alive() asked before each); 0: one call
+        e.held, real = [], e.lib.stbl_prefill  # the sequence after each prefill call
+        e.lib.stbl_prefill = lambda m, arr, n, lg: (real(m, arr, n, lg), e.held.append(list(e.fake.seq)))[0]
+        return e
+
+    def stop_at(n):  # alive() that says no from its (n + 1)-th call
+        k = [n]
+
+        def alive():
+            k[0] -= 1
+            return k[0] >= 0
+        return alive
+
+    def turn(e, msgs, sid, given, extra, alive=None):
+        """(out, st, the tokens the engine holds when the answer starts, the assistant message a client sends back)"""
+        n0, req = len(e.held), {"messages": msgs, "max_tokens": 40, **extra}
+        out, st = e.chat(req, sid, None, given, alive or (lambda: True))
+        think = e.think_of(req)
+        msg = e.parse(out, think, req.get("tools"), True, st["stop_reason"])
+        back = {"role": "assistant", "content": msg.get("content") or ("" if not msg.get("tool_calls") else None),
+                **{k: msg[k] for k in ("reasoning_content", "tool_calls") if msg.get(k)}}
+        return out, st, (e.held[-1] if len(e.held) > n0 else None), back
+
+    think_script = "the keeper counts rows\n</think>\n\nSixty rows."
+    tool_script = "Let me check.\n\n" + call_text("get_weather", [("city", "Irvine"), ("days", "3")])
+    # a case: turns (user text, request keys, script or None, alive's calls before it says no or None, the engine's chunk_s);
+    # every turn after the first is compared with a new request of the same messages
+    P = 1e-9
+    cases = {
+        "prefill_stop_before_any": [(long, {}, None, 0, P), ("now name the keeper", {}, None, None, P)],
+        "prefill_stop_in_a_message": [(long, {}, None, 2, P), ("now name the keeper", {}, None, None, P)],
+        "prefill_stop_at_history_end": [(long, {}, None, 4, P), ("now name the keeper", {}, None, None, P)],
+        "prefill_stop_in_a_resumed_turn": [("hello", {}, None, None, P), (long, {}, None, 1, P), ("go on", {}, None, None, P)],
+        "decode_stop_before_the_first_forward": [("hello there", {}, "Fine, thanks.", 0, 0), ("say more", {}, None, None, 0)],
+        "decode_stop_midway": [("hello there", {}, "Fine, thanks.", 3, 0), ("say more", {}, None, None, 0)],
+        "max_tokens": [("hello there", {"max_tokens": 5}, "abcdefghijklmnop", None, 0), ("say more", {}, None, None, 0)],
+        "end_token_at_the_cap": [("hello there", {"max_tokens": 6}, "Fine.", None, 0), ("say more", {}, None, None, 0)],
+        "stop_string": [("count", {"stop": ["two"]}, "one two three", None, 0), ("say more", {}, None, None, 0)],
+        "in_a_tool_call": [("weather for 3 days?", {"tools": TOOLS, "max_tokens": 30}, tool_script, None, 0),
+                           ("go on", {"tools": TOOLS}, None, None, 0)],
+        "whole_tool_call": [("weather for 3 days?", {"tools": TOOLS, "max_tokens": 200}, tool_script, None, 0),
+                            ("go on", {"tools": TOOLS}, None, None, 0)],
+        "in_the_reasoning": [("how many rows?", {"thinking_mode": "thinking", "max_tokens": 8}, think_script, None, 0),
+                             ("and the keeper?", {"thinking_mode": "thinking"}, None, None, 0)],
+        "whole_reasoning": [("how many rows?", {"thinking_mode": "thinking"}, think_script, None, 0),
+                            ("and the keeper?", {"thinking_mode": "thinking"}, None, None, 0)],
+        "stopped_again_and_again": [(long, {}, None, 1, P), ("more " + long, {}, None, 2, P),
+                                    ("hello there", {}, "Fine, thanks.", 4, 0), ("say more", {}, None, None, 0)],
+        "after_three_turns": [("one", {}, None, None, 0), ("two", {}, None, None, 0), ("three", {}, None, None, 0),
+                              ("four", {}, "abcdefghijklmnop", 3, 0), ("five", {}, None, None, 0)],
+    }
+
+    def run_case(turns, given, system):
+        """[(turn, how it began, how the turn before ended, held equal, answer equal)] for the turns after the first (a turn
+        whose prefill stopped: the tokens it fed begin the new request's; a turn the client left: its answer not compared);
+        the conversation is then cleared (a new one under another id gives a new request's tokens too)."""
+        e, msgs, res, ended = engine(turns[0][4]), [SYS] if system else [], [], None
+        for j, (text, extra, scr, n_alive, chunk) in enumerate(turns):
+            e.chunk_s = chunk
+            msgs = msgs + [{"role": "user", "content": text}]
+            script(e, scr)
+            out, st, held, back = turn(e, msgs, "conv", given, extra, None if n_alive is None else stop_at(n_alive))
+            script(e, None)
+            if j:
+                f = engine(0)
+                script(f, scr)
+                fo, _, fheld, _ = turn(f, msgs, "new", True, extra)
+                cut = "prefill_stopped" in st
+                res.append((j, st["how"], ended, fheld[:len(held)] == held and len(held) < len(fheld) if cut else held == fheld,
+                            n_alive is not None or out == fo))
+            ended = (f"prefill stopped, {st['prefill_stopped']} tokens fed" if "prefill_stopped" in st else
+                     f"{st['gen_tokens']} tokens, {st['stopped'] or ('end token' if st['eos'] else 'max_tokens')}")
+            msgs = msgs + [back]
+        e.drop("conv")
+        msgs = ([SYS] if system else []) + [{"role": "user", "content": "a new conversation"}]
+        out, st, held, _ = turn(e, msgs, "conv-2", given, {})
+        f = engine(0)
+        fo, _, fheld, _ = turn(f, msgs, "new", True, {})
+        return res + [("cleared", st["how"], ended, held == fheld, out == fo)]
+
+    def show(res):
+        return "; ".join(f"{j} after ({ended}): {how}, held {'=' if h else '!='}, answer {'=' if a else '!='}" for j, how, ended, h, a in res)
+    for name, turns in cases.items():
+        for given in (True, False):
+            for system in (False, True):
+                res = run_case(turns, given, system)
+                say(f"resume_seq.{name}.{'named' if given else 'unnamed'}{'.system' if system else ''}",
+                    all(h and a for _, _, _, h, a in res), show(res))
+    # the endpoints: chat completions and Responses with a conversation id, the first answer cut by its token limit
+    for ep in ("chat", "responses"):
+        e = engine(0)
+        h = Http(e)
+        try:
+            msgs = [{"role": "user", "content": "hello there"}]
+            script(e, "abcdefghijklmnop")
+            if ep == "chat":
+                c, r = h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": 5, "conversation_id": "ep"})
+                back = {"role": "assistant", "content": r["choices"][0]["message"]["content"]}
+            else:
+                c, r = h.post("/v1/responses", {"input": msgs, "max_output_tokens": 5}, headers={"X-Conversation-Id": "ep"})
+                back = {"role": "assistant", "content": "".join(p["text"] for it in r["output"] if it["type"] == "message" for p in it["content"])}
+            script(e, None)
+            msgs = msgs + [back, {"role": "user", "content": "say more"}]
+            n0 = len(e.held)
+            if ep == "chat":
+                c2, r2 = h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": 12, "conversation_id": "ep", "stbl_ids": True})
+                how, out = r2["stbl"]["how"], r2["stbl"]["ids"]
+            else:
+                c2, r2 = h.post("/v1/responses", {"input": msgs, "max_output_tokens": 12}, headers={"X-Conversation-Id": "ep"})
+                how, out = (r2.get("stbl") or {}).get("how"), None
+            held = e.held[-1] if len(e.held) > n0 else None
+        finally:
+            h.close()
+        f = engine(0)
+        fo, _, fheld, _ = turn(f, msgs, "new", True, {"max_tokens": 12})
+        say(f"resume_seq.endpoint_{ep}", c == c2 == 200 and how == "resumed" and held == fheld and (out is None or out == fo),
+            f"codes {c} {c2}, how {how!r}, held equal {held == fheld}, answer equal {out == fo if out is not None else '-'}")
+    # counter-example: a named conversation fed the text the template puts after its rendered history, with the model's own
+    # tokens before it (the end token closing the turn, no newline after it, a cut turn not re-read): every named case fails
+    real = serve.Engine.chat
+
+    def text_after_history(self, req, sid, emit, given=True, alive=None):
+        old, msgs, tools, think = self.store.get(sid) if given else None, req["messages"], req.get("tools") or None, self.think_of(req)
+        k = len(old.msgs) if old and old.msgs is not None else -1
+        if (k > 0 and old.think == think and old.tools == tools and old.pending and len(msgs) > k + 1 and msgs[:k] == old.msgs
+                and msgs[k].get("role") == "assistant"):
+            M, off = self.with_tools(msgs, tools)
+            text, head = self.enc(M, think), self.enc(M[:k + 1 + off], think)
+            if text.startswith(head):
+                sess = self.session(sid, False)
+                self.switch_to(sess)
+                ids = self.tok.encode(text[len(head):], add_special_tokens=False)
+                out, st = self.turn(sess, ids, self.cap_of(req), emit, 0, 0, None, alive, serve.Stopper.of(req, self.tok))
+                sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
+                st["how"], st["conversation_id"] = "resumed", sess.sid
+                return out, st
+        return real(self, req, sid, emit, given, alive)
+    serve.Engine.chat = text_after_history
+    try:
+        missed = [name for name, turns in cases.items() if all(h and a for _, _, _, h, a in run_case(turns, True, False))]
+    finally:
+        serve.Engine.chat = real
+    caught("resume_seq.text_after_history", not missed, f"named cases that still pass: {missed}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
@@ -3987,7 +4142,8 @@ def main():
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
-              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token}
+              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
+              "resume_seq": check_resume_seq}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
