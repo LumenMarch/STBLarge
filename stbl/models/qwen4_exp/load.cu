@@ -269,6 +269,30 @@ void qw_f11m_switches(QwState &s) {
         fprintf(stderr, "stbl: qwen4_exp: STBL_QW_F11_XS: 1 (the F11 W launches with a stage's x in shared memory)\n");
 }
 
+// With the weights' forms known (LoadStep::kLookahead): how many sites each set launch fold can take, one line each, so that a switch
+// set where the forms keep it from acting says so (the sites it cannot take launch as before): STBL_QW_UPMIX the Gated Residual ups that
+// are F11 K blocks of 4 x hidden rows; STBL_QW_SHGU the shared experts whose gate and up are F11 W blocks of one shape;
+// STBL_QW_F11_MERGE the layers whose four input projections are F11 W blocks of one k.
+void qw_fold_report(const stbl_model *m, const QwState &s) {
+    auto f11 = [](const QwLinear &l, bool w) { return l.kind == QwLinKind::kF11 && (l.k % 512 == 0) == w; };
+    int up = 0, ups = 0, sh = 0, mg = 0;
+    auto gr = [&](const QwGr &r) { ups++, up += f11(r.up, false) && r.up.rows == m->c.hc * (int)m->c.dim; };
+    for (int il = 0; il < m->c.layers; il++) {
+        const QwLayer &y = s.layer[il];
+        gr(y.gr[0]), gr(y.gr[1]);
+        sh += f11(y.sh_gate, true) && f11(y.sh_up, true) && y.sh_gate.rows == y.sh_up.rows && y.sh_gate.k == y.sh_up.k;
+        const QwLinear *p[4] = {&y.q, &y.k, &y.v, &y.idx_qk}, *g[4] = {&y.qkv, &y.z, &y.a, &y.b}, *const *l = y.qsa ? p : g;
+        bool all = true;
+        for (int i = 0; i < 4; i++) all = all && f11(*l[i], true) && l[i]->k == l[0]->k;
+        mg += all;
+    }
+    gr(s.mixer);
+    const int L = m->c.layers;
+    if (s.upmix) fprintf(stderr, "stbl: qwen4_exp: STBL_QW_UPMIX: taken at %d of %d Gated Residual sites (the others: their up is not an F11 K block of 4 x %d rows, two launches)\n", up, ups, (int)m->c.dim);
+    if (s.shgu) fprintf(stderr, "stbl: qwen4_exp: STBL_QW_SHGU: taken at %d of %d shared experts (the others: gate and up not F11 W blocks of one shape)\n", sh, L);
+    if (s.f11m) fprintf(stderr, "stbl: qwen4_exp: STBL_QW_F11_MERGE: taken at %d of %d layers (the others: the four projections not F11 W blocks of one k)\n", mg, L);
+}
+
 // The router's softmax variant (ops/router_softmax.cu) for a forward of `rows` positions: the vLLM build routes a batch of at
 // most QwRound::route_split rows with its Triton kernel and a larger one with the CUDA topk_softmax (fused_topk_router.py:66-104);
 // Transformers' torch.softmax for the BF16 checkpoint and wherever the table's route_split is 0.
@@ -945,6 +969,7 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         // getenv; the prefetch workers), as stbl.h asks of stbl_open: no getenv walks an array a setenv moves. Every default the core
         // reads at the load has been read by now (the last ones, STBL_LOOKAHEAD and STBL_PREFETCH, just before this step).
         qw_env_restore(s);
+        qw_fold_report(m, s);
         if (s.kind == QwKind::kBf16) qw_rule_defaults(m, s);  // the 4-bit checkpoint's waits for qw_warm (kLate2)
         break;
     case LoadStep::kLate2: {  // the output head's BF16 logits (ops/head_bf16.cu); the 4-bit checkpoint's experts all resident
