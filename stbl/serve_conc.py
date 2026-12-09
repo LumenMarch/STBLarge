@@ -516,10 +516,10 @@ def conc_engine(srv):
             with self.eng.slk:
                 return super().stored_bytes()
 
-        def by_tokens(self, ids):
+        def by_tokens(self, ids, among=None):
             with self.eng.slk:
                 ids, best, n_best, at = array("i", ids), None, -1, False
-                for s in self.items.values():
+                for s in self.items.values() if among is None else among:
                     if not self.mine(s):
                         continue
                     n = len(s.hist)

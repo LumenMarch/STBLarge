@@ -26,12 +26,11 @@ calls are parsed from its completions (DeepSeek-V4.1: the DSML format); a top-le
 the system message (an empty one is added when there is none), as bench_suite.py builds its tool prompts.
 
 Sessions: a request's "conversation_id" (or the X-Conversation-Id header; the response carries the id it used) keeps that
-conversation's engine state. When the next request repeats the previous request's messages, then one assistant message,
-then new messages, only the new part is fed: the text that the encoding puts after that assistant message, with the model's
-own last tokens in the context (as bench_suite.py's multi-turn replay; the assistant text sent back is not re-read). A request
-without a conversation id (a client that resends the whole history) goes on with the kept session whose tokens (its prompts
-and answers so far, the end token after a cut answer) its prompt's tokens start with, the longest one: only the rest is fed, so
-the output is the one of prefilling the whole prompt (the response carries that session's id). Each turn also saves a checkpoint,
+conversation's engine state: the next request with that id goes on from it when its prompt's tokens start with that
+conversation's tokens (its prompts and answers so far, the end token after a cut answer). A request without a conversation id
+(a client that resends the whole history) goes on with the kept session whose tokens its prompt's tokens start with, the
+longest one (the response carries that session's id). Either way only the rest is fed, so the output is the one of
+prefilling the whole prompt. Each turn also saves a checkpoint,
 the state where its prompt's history ends (before the generation prompt), so a resent history whose last answer comes back
 other than the model's tokens (without its reasoning, tool calls written anew, a cut answer stripped) goes on from there:
 only that answer as the template renders it and the new messages are fed. Any other request starts over. Idle sessions are
@@ -181,12 +180,12 @@ class Sessions:
     def pop(self, sid):
         return self.items.pop(sid, None)
 
-    def by_tokens(self, ids):
+    def by_tokens(self, ids, among=None):
         """(session, at_checkpoint) for the longest prefix of ids (a prompt that repeats a conversation so far, as clients
         that resend the whole history send it) among the sessions' tokens (at_checkpoint False), their checkpoints' (True) and
-        their message checkpoints' (the mark: (tokens, state)); (None, False) for none."""
+        their message checkpoints' (the mark: (tokens, state)); (None, False) for none. among: only these sessions."""
         ids, best, n_best, at = array("i", ids), None, -1, False
-        for s in self.items.values():
+        for s in self.items.values() if among is None else among:
             n = len(s.hist)
             if s.pending and n_best < n <= len(ids) and ids[:n] == s.hist:
                 best, n_best, at = s, n, False
@@ -1325,9 +1324,10 @@ class Engine:
         return [{"role": "system", "content": "", "tools": tools}] + msgs, 1
 
     def chat(self, req, sid, emit, given=True, alive=None):
-        """One chat turn in conversation sid. given (the request named it): it goes on from sid's last request when the
-        messages repeat it and its answer; not given: from the kept session whose tokens the prompt starts with (the longest),
-        if any. Otherwise a new sequence, from a prefix snapshot when one fits. st["conversation_id"]: the session used."""
+        """One chat turn in conversation sid. given (the request named it): it goes on from sid's session when the prompt's
+        tokens start with its tokens or a checkpoint's; not given: from the kept session whose tokens (or a checkpoint's) the
+        prompt starts with (the longest), if any. Otherwise a new sequence, from a prefix snapshot when one fits.
+        st["conversation_id"]: the session used."""
         msgs, tools = req["messages"], req.get("tools") or None
         check_calls(msgs)
         think = self.think_of(req)
@@ -1356,7 +1356,6 @@ class Engine:
                                  else None)
         M, off = self.with_tools(msgs, tools)
         old = self.store.get(sid) if given else None
-        k = len(old.msgs) if old and old.msgs is not None else -1
         ids, how, text = None, None, self.enc(M, think)
         if req.get("continue_final_message"):  # vLLM's: the last (assistant) message is the start of the reply, continued
             i = text.rfind(self.E.eos_token)
@@ -1375,21 +1374,14 @@ class Engine:
                 log(f"{sid}: context shift: dropped the first {shift['dropped_messages']} messages after the system prompt "
                     f"({shift['dropped_tokens']} tokens), {len(full)} left")
         self.limit(len(full), cap)  # before any session is touched (the turn checks the exact length again)
-        if (k > 0 and old.think == think and old.tools == tools and old.pending and len(msgs) > k + 1
-                and msgs[:k] == old.msgs and msgs[k].get("role") == "assistant"):
-            head = self.enc(M[:k + 1 + off], think)
-            if text.startswith(head):
-                sess = self.session(sid, False)
-                self.switch_to(sess)
-                ids, how = self.tok.encode(text[len(head):], add_special_tokens=False), "resumed"
         ckpt_at, marks = 0, ()
-        if ids is None:
-            hit, at =(None, False) if given else self.store.by_tokens(full)
+        if ids is None:  # a named conversation: only its own session's tokens and checkpoints are looked at
+            hit, at = (self.store.by_tokens(full, among=[old]) if old else (None, False)) if given else self.store.by_tokens(full)
             if hit is not None:
                 sess = self.store.put(hit)
                 self.switch_to(sess, at)
                 ids, how = self.resume_feed(sess, full), ("resumed at message checkpoint" if isinstance(at, tuple) else
-                                                          "resumed at checkpoint" if at else "resumed by tokens")
+                                                          "resumed at checkpoint" if at else "resumed" if given else "resumed by tokens")
                 self.mark_n[1] += isinstance(at, tuple)
             else:
                 sess = self.session(sid, True)
