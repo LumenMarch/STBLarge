@@ -653,8 +653,9 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
         fprintf(stderr,
                 "stbl: io_uring could not register its read buffers (%s, errno %d): the locked-memory limit (ulimit -l) is %s, its "
                 "hard limit %s, and stblarge raises the first to the second at start; reads go on through io_uring without "
-                "registered buffers. A higher hard limit is an administrator's to set (memlock in /etc/security/limits.conf, or "
-                "LimitMEMLOCK= for a systemd service), then a new login\n",
+                "registered buffers. A higher hard limit is an administrator's to set: memlock in /etc/security/limits.conf, "
+                "in effect from the next login, or LimitMEMLOCK= in a systemd service's unit, in effect once the service "
+                "restarts after systemctl daemon-reload\n",
                 strerror(e), e, kib(rl.rlim_cur).c_str(), kib(rl.rlim_max).c_str());
     }
     m->ur = std::move(u);
