@@ -13,7 +13,8 @@
 
 class QwRecipe final : public Recipe {
    public:
-    const char *name() const override { return "qwen4_exp"; }
+    explicit QwRecipe(const char *t, int hnorm = 1) : type(t), mtp_hnorm_bf16(hnorm) {}
+    const char *name() const override { return type; }  // the registry's model_type (core/derived_store.cu checks copies against it)
     // the quantization records (quantization_config, top level of config.json) next to text_config's records
     void meta(CkptMeta &g, const std::string &dir) const override;
     void load(stbl_model *m, const CkptMeta &g, LoadStep step) override;  // load.cu
@@ -54,6 +55,8 @@ class QwRecipe final : public Recipe {
     int x_old = 7;                 // QwState::x_old, for expert_op (likewise)
     bool torch_ranks = false;      // RouterSpec::rank_rule kTorchSorted: the BF16 checkpoint unless STBL_QW_TIES_LOW=1 (likewise)
     bool tree_sum = false;         // RouterSpec::sum_rule kRankTree: the BF16 checkpoint unless STBL_QW_SUM_SEQ=1 (likewise)
+    const char *type;              // qwen4_exp (Qwen3.8-Flash-Next) or qwen4_moe (Qwen4-35B-A3B: the same classes at other sizes)
+    int mtp_hnorm_bf16;            // STBL_QW_MTP_HNORM where unset on the BF16 checkpoint (QwState::mtp_hnorm_def; the factory's)
 };
 
 void QwRecipe::meta(CkptMeta &g, const std::string &dir) const {
@@ -121,10 +124,13 @@ void QwRecipe::state_fold(stbl_model *m) {
     QwState &s = *qw_of(m);
     for (const QwLayer &W : s.layer)
         if (!W.qsa)
-            stbl_qw_gdn_rec(W.S, s.rec[m->rec_par] + (size_t)W.gidx * s.rec_layer, m->rec_pend, nullptr, nullptr, nullptr, 0, 0, 1, s.fma_gdn(),
-                            m->st);
+            stbl_qw_gdn_rec(W.S, s.rec[m->rec_par] + (size_t)W.gidx * s.rec_layer, m->rec_pend, nullptr, nullptr, nullptr, 0, 0, 1, s.c.lv_heads,
+                            s.fma_gdn(), m->st);
 }
 
 std::unique_ptr<Drafter> qw_mtp_make(stbl_model *m, const CkptMeta &g, uint64_t slot);  // mtp.cu
 
-std::unique_ptr<Recipe> qwen4_exp_recipe() { return std::make_unique<QwRecipe>(); }
+std::unique_ptr<Recipe> qwen4_exp_recipe() { return std::make_unique<QwRecipe>("qwen4_exp"); }
+// Qwen4-35B-A3B: the draft head's pre_fc_norm_hidden as one group by default (STBL_QW_MTP_HNORM 0; the draft head only decides what is
+// guessed, the outputs are the same either way)
+std::unique_ptr<Recipe> qwen4_moe_recipe() { return std::make_unique<QwRecipe>("qwen4_moe", 0); }  // models/qwen4_moe/model.cuh

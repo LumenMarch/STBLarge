@@ -8,6 +8,8 @@
 // The pass's streams and their norms stay in QwPf::X / N. Not a compile unit: stbl/model.cu includes it through prefill.cuh,
 // after core/prefill.cu (core/parts.h STBL_PART_PREFILL).
 
+size_t qw_pf_bytes(const PfState &p) { return p.bytes; }  // load.cu qw_fit_check (PfState is complete only here)
+
 void QwRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     const Cfg &c = m->c;
     QwState &s = *qw_of(m);
@@ -20,7 +22,7 @@ void QwRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     f.lr = a.dev(S * L), f.lra = a.dev(S * L), f.injl = a.dev(S * c.hc), f.inj = a.dev(2 * N * c.hc);
     f.x = a.dev(S * D), f.att = a.dev(S * D);
     f.qkv = a.dev(S * QKV), f.qkvc = a.dev(S * QKV), f.z = a.dev(S * V), f.a = a.dev(S * h.lv_heads), f.b = a.dev(S * h.lv_heads);
-    f.rec = a.dev(S * stbl_qw_gdn_rec_row()), f.qn = a.dev(S * h.lk_heads * h.lhd), f.o = a.dev(S * V), f.go = a.dev(S * std::max(V, A));
+    f.rec = a.dev(S * stbl_qw_gdn_rec_row(h.lv_heads)), f.qn = a.dev(S * h.lk_heads * h.lhd), f.o = a.dev(S * V), f.go = a.dev(S * std::max(V, A));
     f.qraw = a.dev(S * 2 * A), f.kraw = a.dev(S * KV), f.vraw = a.dev(S * KV), f.q = a.dev(S * A), f.gate = a.dev(S * A), f.kk = a.dev(S * KV);
     f.iqk = a.dev(S * (h.idx_heads + 1) * h.idx_dim), f.iq = a.dev(S * h.idx_heads * h.idx_dim);
     f.sg = a.dev(S * h.shared_inter), f.su = a.dev(S * h.shared_inter), f.smid = a.dev(S * h.shared_inter), f.sgate = a.dev(S);
@@ -51,7 +53,7 @@ void QwRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     if (m->pos == 0) qw_zero_states(m);
     s.hist.resize(m->pos);
     s.hist.insert(s.hist.end(), tokens, tokens + n);
-    qw_ng_pool(qw_ng_items(s, m->pos, n, f.ng_stage));
+    if (!s.ng_mem) qw_ng_pool(qw_ng_items(s, m->pos, n, f.ng_stage));  // the table in device memory: qw_ple gathers
     for (int j0 = 0; j0 < n; j0 += S) {
         const int sn = std::min(S, n - j0);
         if (m->emb.fd[0] >= 0) {
@@ -88,7 +90,7 @@ void QwRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     float *Xg = f.X + j0 * H, *Ng = f.N + j0 * H, *inj_a = f.inj, *inj_m = f.inj + ((size_t)p.ncap + j0) * c.hc;
     QwBufs b = qw_pf_bufs(s);
     b.N = Ng;
-    if (qw_norm_in_front(W, il)) stbl_qw_hc_norm(Ng, Xg, W.gr[0].norm, sn, s.round->rms, m->st);
+    if (qw_norm_in_front(W, il)) stbl_qw_hc_norm(Ng, Xg, W.gr[0].norm, sn, (int)D, s.round->rms, m->st);
     qw_gr_mix(m, W.gr[0], Ng, f.x, inj_a, sn, s.role, b);
     qw_attn_pre(m, W, sn, s.role, b);
     if (W.qsa) {
@@ -104,7 +106,7 @@ void QwRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         qw_attn_mid(m, W, sn, m->pos + j0, b, f.rec, j0 == 0 ? m->rec_pend : 0, 1, false);
     }
     qw_attn_post(m, W, sn, s.role, b, f.att);
-    stbl_qw_hc_combine_norm(Xg, Ng, Xg, f.att, inj_a, W.gr[1].norm, sn, s.round->gr_wb, s.fma_cnorm(), m->st);
+    stbl_qw_hc_combine_norm(Xg, Ng, Xg, f.att, inj_a, W.gr[1].norm, sn, (int)D, s.round->gr_wb, s.fma_cnorm(), m->st);
     qw_gr_mix(m, W.gr[1], Ng, p.xn, inj_m, sn, s.role, b);
     (void)D;
 }
@@ -120,10 +122,10 @@ void QwRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     float *out = p.shared + j0 * D;
     qw_lin(m, W.sh_gate, f.sg, p.xn, D, sn, s.role, f.lin_ws);
     qw_lin(m, W.sh_up, f.su, p.xn, D, sn, s.role, f.lin_ws);
-    stbl_qw_shared_act(f.smid, f.sg, f.su, sn, s.round->shared_act, m->st);
+    stbl_qw_shared_act(f.smid, f.sg, f.su, sn, (int)I, s.round->shared_act, m->st);
     qw_lin(m, W.sh_down, out, f.smid, I, sn, s.role, f.lin_ws);
     qw_lin(m, W.sh_g, f.sgate, p.xn, D, sn, s.role, f.lin_ws);
-    stbl_qw_shared_gate(out, out, f.sgate, sn, s.round->shared_gate, m->st);
+    stbl_qw_shared_gate(out, out, f.sgate, sn, (int)D, s.round->shared_gate, m->st);
 }
 
 void QwRecipe::pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) {

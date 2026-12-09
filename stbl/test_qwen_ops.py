@@ -208,7 +208,7 @@ with section("gdn_conv vs vLLM"):
             report(f"gdn_conv vllm {cnt} positions vs vLLM causal_conv1d_update", out, ry[0, :, :cnt].t())
 
 with section("gdn_prep"):
-    rr = lib.stbl_qw_gdn_rec_row()
+    rr = lib.stbl_qw_gdn_rec_row(ctypes.c_int(48))
     A_log, dt_b = w16(VH, scale=0.5), w16(VH, scale=0.5)
     av, bv = bf(torch.randn(T, VH, device=dev) * 3), bf(torch.randn(T, VH, device=dev) * 2)
     av[0, 0] = 25.0  # softplus past 20

@@ -141,11 +141,13 @@ def build(bench):
     for s in SUITE:
         src, meta = s["src"], {}
         if src[0] == "orig":
-            texts = [enc([{"role": "system", "content": SYSTEM}, {"role": "user", "content": PROMPTS[src[1]]}])]
+            conv = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": PROMPTS[src[1]]}]
+            texts = [enc(conv)]
         elif src[0] == "bfcl":
             row = next(r for r in map(json.loads, open(f"{bench}/bfcl/BFCL_v4_{src[1]}.json")) if r["id"] == src[2])
             tools = [bfcl_tool(f) for f in row["function"]]
-            texts = [enc([{"role": "system", "content": "", "tools": tools}] + row["question"][0])]
+            conv = [{"role": "system", "content": "", "tools": tools}] + row["question"][0]
+            texts = [enc(conv)]
         elif src[0] == "tau":
             ep = json.load(open(f"{bench}/tau-bench/gpt-4o-airline.json"))[src[1]]
             tools = [tau_tool(f"{bench}/tau-bench/tools/{t}.py") for t in TAU_TOOLS]
@@ -166,12 +168,25 @@ def build(bench):
                          ("$C_B$", row["choice_B"]), ("$C_C$", row["choice_C"]), ("$C_D$", row["choice_D"])):
                 p = p.replace(k, v.strip())
             meta = {k: row[k] for k in ("_id", "domain", "sub_domain", "difficulty", "length")}
-            texts = [enc([{"role": "user", "content": p}])]
+            conv = [{"role": "user", "content": p}]
+            texts = [enc(conv)]
         elif src[0] == "lbw":
             row = [json.loads(l) for l in open(f"{bench}/longbench-write/longbench_write.jsonl")][src[1]]
             meta = {"type": row["type"], "length": row["length"]}
-            texts = [enc([{"role": "user", "content": row["prompt"]}])]
-        ids = [tok.encode(texts[0])] + [tok.encode(t, add_special_tokens=False) for t in texts[1:]]
+            conv = [{"role": "user", "content": row["prompt"]}]
+            texts = [enc(conv)]
+        ids_of = getattr(fmt.chat, "encode_ids", None)  # an encoder that tokenizes segment by segment (Qwen4): its ids, not the text's
+        if not ids_of:
+            ids = [tok.encode(texts[0])] + [tok.encode(t, add_special_tokens=False) for t in texts[1:]]
+        elif src[0] != "tau":
+            ids = [ids_of(conv, "chat")]
+        else:  # the turns as the text's: each history's ids extend the previous one's, the model's segment rule at the cut
+            ids, prev = [], []
+            for i in turns:
+                full = ids_of(msgs[:i], "chat")
+                assert full[:len(prev)] == prev, f"{s['name']}: turn at message {i} does not extend the history (ids)"
+                ids.append(fmt.chat.segment_ids(prev, full) if prev else full)
+                prev = ids_of(msgs[:i + 1], "chat")
         json.dump({**s, "meta": meta, "turns": [{"text": t, "ids": i} for t, i in zip(texts, ids)]},
                   open(f"{bench}/inputs/{s['name']}.json", "w"), ensure_ascii=False)
         print(f"{s['name']}: {len(ids)} turns, input {sum(map(len, ids))} tokens "

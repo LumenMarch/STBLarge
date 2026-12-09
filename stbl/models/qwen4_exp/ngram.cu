@@ -97,6 +97,7 @@ int qw_ng_pre(const QwState &s, int64_t first, int n) {
 // staged after the history's (a slot the draft round may have queued for a draft past the verified ones: those reads reaped first).
 void qw_ng_read(stbl_model *m, int n) {
     QwState &s = *qw_of(m);
+    if (s.ng_mem) return;  // the table in device memory: qw_ple gathers its rows (the BF16 checkpoint: no leaf, no early reads)
     const bool leaf = s.lf_col >= 0;
     const int nc = n - leaf;
     const int64_t first = (int64_t)s.hist.size() - nc;
@@ -138,16 +139,26 @@ void qw_ng_wait(stbl_model *m) {
 // The PLE update of n positions' streams X [n][hc dim] from their staged rows (pinned stage [n][heads][ng_row], copied to dev): the
 // rows decoded into e [n][dim] (4-bit: NVFP4 with the table's weight_scale_2; BF16 as stored), key_proj and value_proj, and the
 // gated, normed, convolved update (stbl_qw_ple).
+// With the table in device memory (QwState::ng_mem) the rows are hashed and gathered on the GPU from the history's tokens instead
+// (kernels_engram.cu): the same rows, the same BF16 values in e.
 void qw_ple(stbl_model *m, const QwLayer &W, float *X, int n, int pos0, const uint8_t *stage, void *dev, float *e, float *key, float *val,
             QwRole role, void *ws, int lc, int lp) {
     QwState &s = *qw_of(m);
     const size_t D = m->c.dim, per = (size_t)(s.c.ngram - 1) * s.c.ngram_heads;
-    CK(cudaMemcpyAsync(dev, stage, n * per * s.ng_row, cudaMemcpyHostToDevice, m->st));
-    if (s.kind == QwKind::kNvfp4) stbl_qw_ngram_nvfp4(e, (const uint8_t *)dev, W.ng_scale2, n, m->st);
-    else stbl_qw_ngram_bf16(e, (const uint16_t *)dev, n, m->st);
+    if (s.ng_mem) {
+        const int ctx = s.c.ngram - 1;
+        std::vector<int64_t> win((size_t)n + ctx);
+        for (int i = 0; i < n + ctx; i++) win[i] = pos0 - ctx + i < 0 ? KQ_NG_BEFORE : s.hist.at((size_t)(pos0 - ctx + i));
+        stbl_qw_ng_gather(e, nullptr, s.ng_mem, s.c.ngram_hd, &s.ng_hash, win.data(), n, m->st);
+    } else {
+        CK(cudaMemcpyAsync(dev, stage, n * per * s.ng_row, cudaMemcpyHostToDevice, m->st));
+        if (s.kind == QwKind::kNvfp4) stbl_qw_ngram_nvfp4(e, (const uint8_t *)dev, W.ng_scale2, n, m->st);
+        else stbl_qw_ngram_bf16(e, (const uint16_t *)dev, n, (int)D, m->st);
+    }
     qw_lin(m, W.key, key, e, D, n, role, ws);
     qw_lin(m, W.value, val, e, D, n, role, ws);
-    stbl_qw_ple(X, key, val, W.norm_key, W.norm_query, W.norm_conv, W.ple_conv, W.ple_ring, s.c.ple_ring, pos0, n, 1, s.round->ple, m->st, lc, lp);
+    stbl_qw_ple(X, key, val, W.norm_key, W.norm_query, W.norm_conv, W.ple_conv, W.ple_ring, s.c.ple_ring, pos0, n, 1, (int)D, s.round->ple, m->st,
+                lc, lp);
 }
 
 // This model's entries of the ops layer's hooks (the router's softmax on its stream, the BF16 output head) off again, leaving any
@@ -157,10 +168,11 @@ QwState::~QwState() {
         qw_env_restore(*this);  // a load that threw before LoadStep::kLookahead
         for (const std::string &k : env_keep) unsetenv(k.c_str());  // the draft rule's defaults (load.cu qw_rule_defaults)
         if (hook_head) stbl_hb_close(hook_head);
-        if (hook_rs) stbl_router_softmax_set(hook_st, 512, 0);
-        if (hook_sp) stbl_router_softmax_set(hook_sp, 512, 0);
+        if (hook_rs) stbl_router_softmax_set(hook_st, 0, 0);  // 0: off (E is not read)
+        if (hook_sp) stbl_router_softmax_set(hook_sp, 0, 0);
         if (ng_read.valid()) ng_read.wait();
         if (ng_ring.ur) row_reap(ng_ring, -1);
+        if (ng_mem) cudaFree(ng_mem);
     } catch (...) {
     }
 }

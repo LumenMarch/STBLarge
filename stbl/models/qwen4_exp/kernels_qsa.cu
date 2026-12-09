@@ -20,7 +20,9 @@
 
 namespace {
 
-constexpr int kQh = 24, kKvh = 2, kHd = 256, kRot = 64, kHalf = kRot / 2;  // the table cs holds [pos][cos 32 | sin 32]
+// The query heads kQh are the Transformers forms' template parameter (KQ_QH: 24 for Qwen3.8-Flash-Next, 16 for Qwen4-35B-A3B); the
+// 4-bit checkpoint's forms (kVllm, the split tiles and merge) are built for its 24 (kQhVllm).
+constexpr int kQhVllm = 24, kKvh = 2, kHd = 256, kRot = 64, kHalf = kRot / 2;  // the table cs holds [pos][cos 32 | sin 32]
 constexpr int kIh = 4, kId = 128, kIdxRow = kIh * kId + kId;               // index_qk_proj: q [4][128] | k 128
 constexpr int kTopG = 512, kSelCap = KQ_SEL_CAP;                          // groups chosen; QwState's sel row (kQwSelCap)
 constexpr float kIdxScale = 0.0883883461356163f;                          // fp32(1 / sqrt(128)) (_score_cute.py:58, 169)
@@ -47,7 +49,7 @@ __device__ __forceinline__ float rope_bf16(const float *x, int i, const float *c
 // ce2ln5...py:43-241): the normed value stays fp32, out_i = fma(n_i, c, -(n_{i+32} s)), out_{i+32} = fma(n_{i+32}, c, n_i s)
 // (fp fusion; cos / sin BF16), one rounding; kHf: the norm rounded to BF16, then the eager BF16 RoPE. The gate (the second half
 // of each query head's 512) is copied.
-template <int M>
+template <int M, int kQh>
 __global__ void __launch_bounds__(256) kq_qk_post(float *q, float *gate, float *k, const float *qraw, const float *kraw,
                                                   const uint16_t *qn_w, const uint16_t *kn_w, const float *cs, int pos0, int lc, int lp) {
     pdl_wait();
@@ -252,7 +254,7 @@ __global__ void __launch_bounds__(1024) kq_idx_select(int *sel, int *nsel, const
 // exactly, the scale 1/16 log2e on the scores, ex2.approx, P rounded to BF16 before P V with the sum over the unrounded P,
 // O times rcp.approx(sum), BF16; Inductor's gate bf16(o sigmoid(gate)), the compile cache's 7j/c7jf6h...py:20-27); kHf (eager:
 // BF16 logits times 1/16, fp32 softmax, P BF16, P V BF16; the gate bf16(o bf16(sigmoid(gate))), modeling 914-920, 1007).
-template <int M, bool kFp8>
+template <int M, bool kFp8, int kQh>
 __global__ void __launch_bounds__(256) kq_qsa_attn(float *o, const float *q, const float *gate, const void *kc, const void *vc,
                                                    const int *sel, const int *nsel, int pos0) {
     pdl_wait();
@@ -324,6 +326,7 @@ template <bool kFma, int kG>
 __global__ void __launch_bounds__(128) kq_qsa_split(float *part, float *lse, float *o, const float *q, const float *gate,
                                                     const uint8_t *kc, const uint8_t *vc, const int *sel, const int *nsel, int splits) {
     pdl_wait();
+    constexpr int kQh = kQhVllm;
     __shared__ __align__(16) uint16_t qs[qsa::kRows * kSs], ks[qsa::kTile * kSs], vs[qsa::kTile * kSs], ps[qsa::kRows * 40];
     __shared__ float rs[qsa::kRows];
     __shared__ int tok[qsa::kTile];
@@ -444,6 +447,7 @@ __global__ void __launch_bounds__(128) kq_qsa_split(float *part, float *lse, flo
 template <bool kFma>
 __global__ void __launch_bounds__(128) kq_qsa_merge(float *o, const float *part, const float *lse, const float *gate, int splits) {
     pdl_wait();
+    constexpr int kQh = kQhVllm;
     __shared__ float w[64], inv;
     const int h = blockIdx.x, j = blockIdx.y, t = threadIdx.x;
     if (t == 0) {
@@ -478,11 +482,12 @@ __device__ __forceinline__ void mma1688(float *c, uint32_t a0, uint32_t a1, uint
 // (zeros elsewhere), warp w the scores of the piece's 8 columns 8 w.. (32 chained MMAs); the softmax step with 8 threads a
 // row (each 16 columns: lane q's of 2 warp column blocks); P V with warp w the dims 64 w .. 64 w + 63; the fp32 output in
 // registers between blocks. Then o = bf16(bf16(D) bf16(sigmoid(gate))) (modeling 1007).
-template <int kEpi>
+template <int kEpi, int kQh>
 __global__ void __launch_bounds__(128) kq_qsa_sdpa(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc,
                                                    const int *sel, const int *nsel, int pos0, int lc, int lp) {
     pdl_wait();
     constexpr int kS = kHd + 8, kP = qsdpa::kBlock + 8, kX = qsdpa::kBlock + 4;
+    static_assert(kQh % kKvh == 0 && kQh / kKvh <= 16, "a kv head's query heads in the 16 MMA rows");
     __shared__ __align__(16) uint16_t qs[16 * kS], kv[32 * kS], ps[16 * kP];
     __shared__ float xs[16 * kX], rsc[16], ssum[16];
     __shared__ int tok[qsdpa::kBlock];
@@ -652,11 +657,12 @@ __global__ void __launch_bounds__(128) kq_idx_score_mma(float *score, const floa
 extern "C" {
 
 void stbl_qw_qk_post(float *q, float *gate, float *k, const float *qraw, const float *kraw, const uint16_t *qn_w, const uint16_t *kn_w,
-                     const float *cs, int pos0, int n, int mode, cudaStream_t st, int lc, int lp) {
+                     const float *cs, int pos0, int n, int qh, int mode, cudaStream_t st, int lc, int lp) {
     if (n <= 0) return;
-    const dim3 g(kQh + kKvh, n);
-    if (mode != kVllm) launch(kq_qk_post<kHf>, g, kHd, 0, st, q, gate, k, qraw, kraw, qn_w, kn_w, cs, pos0, lc, lp);  // both Transformers forms
-    else launch(kq_qk_post<kVllm>, g, kHd, 0, st, q, gate, k, qraw, kraw, qn_w, kn_w, cs, pos0, lc, lp);
+    const dim3 g(qh + kKvh, n);
+    if (mode != kVllm) KQ_QH(qh, launch(kq_qk_post<kHf, Q>, g, kHd, 0, st, q, gate, k, qraw, kraw, qn_w, kn_w, cs, pos0, lc, lp));  // both Transformers forms
+    else if (qh == kQhVllm) launch(kq_qk_post<kVllm, kQhVllm>, g, kHd, 0, st, q, gate, k, qraw, kraw, qn_w, kn_w, cs, pos0, lc, lp);
+    else throw std::runtime_error("stbl_qw_qk_post: the 4-bit checkpoint's form is built for 24 query heads");
 }
 
 void stbl_qw_kv_write(void *kc, void *vc, const float *k, const float *v, int pos0, int n, int kv_fp8, int mode, cudaStream_t st) {
@@ -715,12 +721,14 @@ static int qw_qsa_fma() {
 }
 
 void stbl_qw_qsa_attn(float *o, const float *q, const float *gate, const void *kc, const void *vc, const int *sel, const int *nsel,
-                      int pos0, int n, int kv_fp8, int mode, int splits, int group, float *ws, cudaStream_t st, int lc, int lp) {
+                      int pos0, int n, int qh, int kv_fp8, int mode, int splits, int group, float *ws, cudaStream_t st, int lc, int lp) {
     if (n <= 0) return;
     if (lc >= 0 && (splits || (mode != kHfSdpa && mode != kHfSdpaB && mode != kHfSdpaC) || lc != n - 1 || lp <= pos0 || lp >= pos0 + lc))
         throw std::runtime_error("stbl_qw_qsa_attn: a leaf takes the sdpa form, as the last column, at a position of the drafts' after the first");
     if (splits) {
         if (mode != kVllm || !kv_fp8) throw std::runtime_error("stbl_qw_qsa_attn: the split form is the 4-bit checkpoint's (vLLM form, FP8 caches)");
+        if (qh != kQhVllm) throw std::runtime_error("stbl_qw_qsa_attn: the split form is built for 24 query heads");
+        constexpr int kQh = kQhVllm;
         if (splits != 1 && splits != 16 && splits != 32 && splits != 64) throw std::runtime_error("stbl_qw_qsa_attn: splits must be 1, 16, 32 or 64");
         if (group != 1 && group != kQh / kKvh) throw std::runtime_error("stbl_qw_qsa_attn: group must be 1 or 12");
         if (splits > 1 && !ws) throw std::runtime_error("stbl_qw_qsa_attn: the split form needs its scratch");
@@ -741,18 +749,19 @@ void stbl_qw_qsa_attn(float *o, const float *q, const float *gate, const void *k
         if (kv_fp8) throw std::runtime_error("stbl_qw_qsa_attn: the sdpa form reads BF16 caches");
         const dim3 g(n, kKvh);
         const uint16_t *k16 = (const uint16_t *)kc, *v16 = (const uint16_t *)vc;
-        if (stbl_qw_qsa_par_on()) return stbl_qw_qsa_sdpa_par(o, q, gate, k16, v16, sel, nsel, pos0, n, mode - kHfSdpa, st, lc, lp);
-        if (mode == kHfSdpa) launch(kq_qsa_sdpa<0>, g, 128, 0, st, o, q, gate, k16, v16, sel, nsel, pos0, lc, lp);
-        else if (mode == kHfSdpaB) launch(kq_qsa_sdpa<1>, g, 128, 0, st, o, q, gate, k16, v16, sel, nsel, pos0, lc, lp);
-        else launch(kq_qsa_sdpa<2>, g, 128, 0, st, o, q, gate, k16, v16, sel, nsel, pos0, lc, lp);
+        if (stbl_qw_qsa_par_on()) return stbl_qw_qsa_sdpa_par(o, q, gate, k16, v16, sel, nsel, pos0, n, qh, mode - kHfSdpa, st, lc, lp);
+        if (mode == kHfSdpa) KQ_QH(qh, launch(kq_qsa_sdpa<0, Q>, g, 128, 0, st, o, q, gate, k16, v16, sel, nsel, pos0, lc, lp));
+        else if (mode == kHfSdpaB) KQ_QH(qh, launch(kq_qsa_sdpa<1, Q>, g, 128, 0, st, o, q, gate, k16, v16, sel, nsel, pos0, lc, lp));
+        else KQ_QH(qh, launch(kq_qsa_sdpa<2, Q>, g, 128, 0, st, o, q, gate, k16, v16, sel, nsel, pos0, lc, lp));
         return;
     }
     if (mode != kVllm && mode != kHf) throw std::runtime_error("stbl_qw_qsa_attn: unknown form");
-    const dim3 g(kQh, n);
-    if (mode == kHf && kv_fp8) launch(kq_qsa_attn<kHf, true>, g, kHd, 0, st, o, q, gate, kc, vc, sel, nsel, pos0);
-    else if (mode == kHf) launch(kq_qsa_attn<kHf, false>, g, kHd, 0, st, o, q, gate, kc, vc, sel, nsel, pos0);
-    else if (kv_fp8) launch(kq_qsa_attn<kVllm, true>, g, kHd, 0, st, o, q, gate, kc, vc, sel, nsel, pos0);
-    else launch(kq_qsa_attn<kVllm, false>, g, kHd, 0, st, o, q, gate, kc, vc, sel, nsel, pos0);
+    const dim3 g(qh, n);
+    if (mode == kHf && kv_fp8) KQ_QH(qh, launch(kq_qsa_attn<kHf, true, Q>, g, kHd, 0, st, o, q, gate, kc, vc, sel, nsel, pos0));
+    else if (mode == kHf) KQ_QH(qh, launch(kq_qsa_attn<kHf, false, Q>, g, kHd, 0, st, o, q, gate, kc, vc, sel, nsel, pos0));
+    else if (qh != kQhVllm) throw std::runtime_error("stbl_qw_qsa_attn: the 4-bit checkpoint's form is built for 24 query heads");
+    else if (kv_fp8) launch(kq_qsa_attn<kVllm, true, kQhVllm>, g, kHd, 0, st, o, q, gate, kc, vc, sel, nsel, pos0);
+    else launch(kq_qsa_attn<kVllm, false, kQhVllm>, g, kHd, 0, st, o, q, gate, kc, vc, sel, nsel, pos0);
 }
 
 }  // extern "C"

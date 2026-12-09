@@ -39,6 +39,7 @@ __global__ void kq_shared_act(float *mid, const float *g, const float *u, int cn
 
 // out = bf16(bf16(sigmoid(sg)) * sh): the gate's sigmoid on its BF16 output, then the BF16 product, in both (vLLM runs the
 // shared expert and its gate eagerly inside the MoE op: models/qwen3_next.py's gate, torch.sigmoid; modeling 1105).
+template <int kDim>
 __global__ void kq_shared_gate(float *out, const float *sh, const float *sg, int n) {
     pdl_wait();
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -58,6 +59,7 @@ struct SumTerms {
 // the rank order is this kernel's); then Inductor's fp32 shared + routed, one rounding (moe_runner.py:806-809). kHf
 // (moe_sum 1): w rounded to BF16 (router_top_value.to(dtype)), the terms by expert id ascending (index_add_ per expert,
 // modeling 1048-1064), then expert_output + shared in BF16 (modeling 1107).
+template <int kDim>
 __global__ void kq_moe_sum(float *out, const float *eo, const uint16_t *eo16, const float *shared, SumTerms s, int n, int K) {
     pdl_wait();
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -77,6 +79,7 @@ struct EmbRows {
 };
 
 // Block (256 columns, position j): row r[j]'s value into each stream (ops/embed.cu k_embed's copy).
+template <int kDim>
 __global__ void kq_embed(float *h, const uint16_t *table, EmbRows e) {
     pdl_wait();
     const int i = blockIdx.x * 256 + threadIdx.x, j = blockIdx.y;
@@ -90,12 +93,12 @@ __global__ void kq_embed(float *h, const uint16_t *table, EmbRows e) {
 
 extern "C" {
 
-void stbl_qw_embed(float *h, const void *table, const int *rows, int n, cudaStream_t st) {
+void stbl_qw_embed(float *h, const void *table, const int *rows, int n, int dim, cudaStream_t st) {
     if (n <= 0) return;
     if (n > 8) throw std::runtime_error("stbl_qw_embed: " + std::to_string(n) + " positions");
     EmbRows e = {};
     for (int j = 0; j < n; j++) e.r[j] = rows[j];
-    launch(kq_embed, dim3(GRID(kDim, 256), n), 256, 0, st, h, (const uint16_t *)table, e);
+    KQ_DIM(dim, launch(kq_embed<D>, dim3(GRID(D, 256), n), 256, 0, st, h, (const uint16_t *)table, e));
 }
 
 void stbl_qw_rms1p(float *out, const float *x, const uint16_t *w, int rows, int dim, int mode, cudaStream_t st) {
@@ -104,20 +107,33 @@ void stbl_qw_rms1p(float *out, const float *x, const uint16_t *w, int rows, int 
     else launch(kq_rms1p<kVllm>, rows, 256, 0, st, out, x, w, dim);
 }
 
-void stbl_qw_shared_act(float *mid, const float *g, const float *u, int n, int mode, cudaStream_t st) {
-    const int cnt = n * 640;  // QwCfg::shared_inter (the load checks it)
+void stbl_qw_shared_act(float *mid, const float *g, const float *u, int n, int inter, int mode, cudaStream_t st) {
+    const int cnt = n * inter;  // QwCfg::shared_inter
     if (n <= 0) return;
     if (mode == kHf) launch(kq_shared_act<kHf>, GRID(cnt, 256), 256, 0, st, mid, g, u, cnt);
     else launch(kq_shared_act<kVllm>, GRID(cnt, 256), 256, 0, st, mid, g, u, cnt);
 }
 
-void stbl_qw_shared_gate(float *out, const float *sh, const float *sg, int n, int mode, cudaStream_t st) {
+void stbl_qw_shared_gate(float *out, const float *sh, const float *sg, int n, int dim, int mode, cudaStream_t st) {
     (void)mode;  // the same arithmetic in both forms
-    if (n > 0) launch(kq_shared_gate, GRID(n * kDim, 256), 256, 0, st, out, sh, sg, n);
+    if (n > 0) KQ_DIM(dim, launch(kq_shared_gate<D>, GRID(n * D, 256), 256, 0, st, out, sh, sg, n));
+}
+
+// The instances are asked through the entries' own macros (kq_dense_dev.cuh), so the answer cannot drift from what they run.
+int stbl_qw_shape_ok(int dim, int lk_heads, int lv_heads, int lhd, int heads, int kv_heads, int hd) {
+    if (lk_heads != 16 || lhd != 128 || kv_heads != 2 || hd != 256) return 0;
+    try {
+        KQ_DIM(dim, (void)D);
+        KQ_VH(lv_heads, (void)V);
+        KQ_QH(heads, (void)Q);
+    } catch (const std::exception &) {
+        return 0;
+    }
+    return 1;
 }
 
 void stbl_qw_moe_sum(float *out, const float *eo, const uint16_t *eo16, const float *shared, const float *w, const int *ids, int n,
-                     int K, int mode, cudaStream_t st) {
+                     int K, int dim, int mode, cudaStream_t st) {
     if (n <= 0) return;
     if (K <= 0 || K > kSumPairs) throw std::runtime_error("stbl_qw_moe_sum: " + std::to_string(K) + " routed experts a position");
     if (mode == kHf && !ids) throw std::runtime_error("stbl_qw_moe_sum: the Transformers order needs the expert ids");
@@ -136,9 +152,9 @@ void stbl_qw_moe_sum(float *out, const float *eo, const uint16_t *eo16, const fl
                 s.w[j * K + t] = mode == kHf ? __bfloat162float(__float2bfloat16_rn(wv)) : wv;
             }
         }
-        const size_t off = (size_t)j0 * K * kDim;
-        launch(kq_moe_sum, GRID(cnt * kDim, 256), 256, 0, st, out + (size_t)j0 * kDim, eo ? eo + off : nullptr,
-               eo16 ? eo16 + off : nullptr, shared + (size_t)j0 * kDim, s, cnt, K);
+        const size_t off = (size_t)j0 * K * dim;
+        KQ_DIM(dim, launch(kq_moe_sum<D>, GRID(cnt * D, 256), 256, 0, st, out + (size_t)j0 * D, eo ? eo + off : nullptr,
+                           eo16 ? eo16 + off : nullptr, shared + (size_t)j0 * D, s, cnt, K));
     }
 }
 

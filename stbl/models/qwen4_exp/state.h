@@ -18,7 +18,7 @@ struct QwCfg {
     int shared_inter = 0;   // shared_expert_intermediate_size
     // PLE: the layers (0-based; config.json's ple_layer_ids are 1-based), its convolution, the n-gram hash
     std::vector<int> ple_layers;
-    int ple_kw = 0, ple_dil = 3;
+    int ple_kw = 0, ple_dil = 0;  // ple_conv_kernel_size; the dilation = ngram_size (the modeling's conv_dilation)
     int ngram = 0, ngram_heads = 0, ngram_parts = 0, ngram_hd = 0;  // ngram_size, heads_per_ngram, split_ngram_parts, values a row
     int64_t ngram_part_rows = 0;  // rows of each n-gram table part (shard_k)
     int eos = 0;                  // the token that resets the n-gram context (text_config.eos_token_id)
@@ -263,4 +263,14 @@ struct QwState : RecipeState {
     // (layer.cu qw_attn_pre: GDN qkv, z, a, b; QSA q, k, v, idx_qk); STBL_QW_F11_XS: 1 every F11 W launch through kernels_zwm.cu's
     // kernel with a stage's x in shared memory. The same outputs.
     int f11m = 0, f11xs = 0;
+    // The load's fit (load.cu qw_fit, the BF16 checkpoint): resident, every routed expert in the cache (warmed at load; prefetch,
+    // look-ahead and the stall's waves off by default); ng_mem, the n-gram table in device memory (all parts back to back, row r of
+    // the hash at ng_mem + r * hidden / 16 values), hashed and gathered on the GPU (kernels_engram.cu) instead of read from the
+    // drive; ng_hash, the hash's constants for that kernel
+    bool resident = false;
+    uint16_t *ng_mem = nullptr;
+    size_t ng_mem_bytes = 0;
+    KqNgHash ng_hash = {};
+    // STBL_QW_MTP_HNORM where unset (mtp.cu QwMtp::alloc): the recipe's on the BF16 checkpoint (QwRecipe::mtp_hnorm_bf16), 1 on the 4-bit one
+    int mtp_hnorm_def = 1;
 };

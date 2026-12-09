@@ -5,10 +5,39 @@
 #pragma once
 #include "ops/common.cuh"
 
+#include <stdexcept>
+#include <string>
+
+// The sizes the kernels are built for (template instances), config.json's: hidden_size (KQ_DIM: Qwen3.8-Flash-Next 2560,
+// Qwen4-35B-A3B 2048), linear_num_value_heads over 16 key heads of 128 (KQ_VH: 48, 32), num_attention_heads over 2 KV heads of 256
+// (KQ_QH: 24, 16). An entry takes the model's size and runs its instance (the body sees it as the constant D, V or Q); a size
+// without one throws. stbl_qw_shape_ok (kernels_misc.cu) asks the same macros for the load.
+#define KQ_SIZE2(name, var, a, b, sym, ...)                                                                             \
+    do {                                                                                                                \
+        if ((var) == (a)) {                                                                                             \
+            constexpr int sym = (a);                                                                                    \
+            __VA_ARGS__;                                                                                                \
+        } else if ((var) == (b)) {                                                                                      \
+            constexpr int sym = (b);                                                                                    \
+            __VA_ARGS__;                                                                                                \
+        } else {                                                                                                        \
+            throw std::runtime_error(std::string("qwen4_exp kernels: ") + name + " " + std::to_string(var) + " has no instance"); \
+        }                                                                                                               \
+    } while (0)
+#define KQ_DIM(dim, ...) KQ_SIZE2("hidden size", dim, 2560, 2048, D, __VA_ARGS__)
+#define KQ_VH(vh, ...) KQ_SIZE2("GDN value heads", vh, 48, 32, V, __VA_ARGS__)
+#define KQ_QH(qh, ...) KQ_SIZE2("QSA query heads", qh, 24, 16, Q, __VA_ARGS__)
+// The 4-bit checkpoint's forms (kVllm) are built for Qwen3.8-Flash-Next's sizes only (their references are its vLLM build's).
+constexpr int kVllmDim = 2560;
+inline void kq_vllm_only(int dim, const char *entry) {
+    if (dim != kVllmDim)
+        throw std::runtime_error(std::string(entry) + ": the 4-bit checkpoint's form is built for hidden size 2560, not " + std::to_string(dim));
+}
+
 namespace {
 
 constexpr int kVllm = 0, kHf = 1;  // QwRound's kQwFormVllm / kQwFormHf
-constexpr int kDim = 2560, kHc = 4, kHcDim = kHc * kDim;
+constexpr int kHc = 4;
 constexpr float kLog2e = 1.4426950408889634f;
 
 __device__ __forceinline__ float bfw(uint16_t u) { return __uint_as_float((uint32_t)u << 16); }  // a BF16 weight's value

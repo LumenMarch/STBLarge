@@ -105,7 +105,7 @@ def variants_part(root):
     sys.modules["huggingface_hub"], sys.modules["huggingface_hub.errors"] = hub, hub.errors
     cli.free_gb = lambda path: 1e9  # the sizes here are the real models': the free space is not what is tested
     others = [t for t in R.MODELS if "variants" not in R.MODELS[t]]
-    check("three model.json without variants", sorted(others) == ["deepseek_v41", "glm5_next", "hy_v4_flash"], str(sorted(R.MODELS)))
+    check("four model.json without variants", sorted(others) == ["deepseek_v41", "glm5_next", "hy_v4_flash", "qwen4_moe"], str(sorted(R.MODELS)))
     for t in others:
         v = R.MODELS[t]
         d = ckpt_dir(root, t, {"model_type": t, "architectures": [v["architecture"]], "quantization_config": {"quant_method": "fp8"}})

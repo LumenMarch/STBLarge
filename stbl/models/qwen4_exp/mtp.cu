@@ -5,7 +5,8 @@
 //     s = fc_hidden applied to each stream of (1 + w) RMSNorm(H) (pre_fc_norm_hidden, 4 x dim weights); the layer's streams
 //     X[s] = bf16(s[s] + t). The norm's variance (STBL_QW_MTP_HNORM): 1 each stream its own, as Transformers' MtpLayerHC.hnorm
 //     (modeling_layers.py 344-346: group_size the hidden size), the default on both checkpoints; 0 one over all 4 x dim
-//     values, as vLLM / b12x (mtp_feedback's one flattened S*H group). On the 4-bit checkpoint the per-stream norm drafts better:
+//     values, as vLLM / b12x (mtp_feedback's one flattened S*H group), the qwen4_moe recipe's default (QwState::mtp_hnorm_def).
+//     On the 4-bit checkpoint the per-stream norm drafts better:
 //     on 48 training prompts (not the benchmark's), every draft run to 7 and verified, a_1 0.699 -> 0.759 (+0.060, standard
 //     error 0.011), tokens a round 3.03 -> 3.31, the outputs token for token the same;
 //   one decoder layer without a previous block (model.py:249-300 with prev_block_output None): the attention side's Gated
@@ -273,10 +274,10 @@ void QwMtp::mix(stbl_model *m, const QwGr &r, float *xo, float *inj, int n) {
     const QwState &s = *qw_of(m);
     const size_t H = (size_t)m->c.hc * m->c.dim;
     qw_lin(m, r.down, lr, N, H, n, QwRole::kDecode);
-    stbl_qw_hc_lowrank_act(lra, lr, n, s.round->gr_mix, m->st);
+    stbl_qw_hc_lowrank_act(lra, lr, n, s.c.hc_lowrank, s.round->gr_mix, m->st);
     qw_lin(m, r.up, G, lra, s.c.hc_lowrank, n, QwRole::kDecode);
     if (inj) qw_lin(m, r.inject, injl, N, H, n, QwRole::kDecode);
-    stbl_qw_hc_mix(xo, inj, N, G, inj ? injl : nullptr, n, s.round->gr_mix, m->st);
+    stbl_qw_hc_mix(xo, inj, N, G, inj ? injl : nullptr, n, (int)m->c.dim, s.round->gr_mix, m->st);
 }
 
 void QwMtp::layer(stbl_model *m, int n, int p0, Run r, const float *e_in, const float *h_in, float *head_out, const int *ns) {
@@ -292,18 +293,18 @@ void QwMtp::layer(stbl_model *m, int n, int p0, Run r, const float *e_in, const 
     // the feedback: X[s] = bf16(fc_hidden(norm(H))[s] + fc_embedding(norm(e))), the add as a write-back with coefficients 1
     stbl_qw_rms1p(tn, e_in, n_emb, n, (int)D, R.rms, m->st);
     qw_lin(m, fc_e, tp, tn, D, n, dec);
-    if (hnorm_each) stbl_qw_hc_norm(sn, h_in, n_hid, n, R.rms, m->st);
+    if (hnorm_each) stbl_qw_hc_norm(sn, h_in, n_hid, n, (int)D, R.rms, m->st);
     else stbl_qw_rms1p(sn, h_in, n_hid, n, (int)H, R.rms, m->st);
     qw_lin(m, fc_h, X, sn, D, n * m->c.hc, dec);
-    stbl_qw_hc_combine(X, X, tp, ones, n, kQwWbHfTwo, m->st);
+    stbl_qw_hc_combine(X, X, tp, ones, n, (int)D, kQwWbHfTwo, m->st);
     // the attention side
-    stbl_qw_hc_norm(N, X, gr[0].norm, n, R.rms, m->st);
+    stbl_qw_hc_norm(N, X, gr[0].norm, n, (int)D, R.rms, m->st);
     mix(m, gr[0], x, inj0, n);
     const bool query = r != Run::kCaches;
     if (query) qw_lin(m, q, qraw, x, D, n, dec);
     qw_lin(m, k, kraw, x, D, n, dec);
     qw_lin(m, v, vraw, x, D, n, dec);
-    stbl_qw_qk_post(qq, gate, kk, query ? qraw : qz, kraw, q_norm, k_norm, s.cs, p0, n, R.rope, m->st);
+    stbl_qw_qk_post(qq, gate, kk, query ? qraw : qz, kraw, q_norm, k_norm, s.cs, p0, n, h.heads, R.rope, m->st);
     stbl_qw_kv_write(kc, vc, kk, vraw, p0, n, R.kv_fp8, R.kv_fp8, m->st);
     if (r != Run::kDraft) {  // true tokens only: the indexer's raw keys and the groups these positions complete
         qw_lin(m, idx_qk, iqk, x, D, n, dec);
@@ -314,21 +315,21 @@ void QwMtp::layer(stbl_model *m, int n, int p0, Run r, const float *e_in, const 
     if (r == Run::kCaches) return;
     if (r == Run::kCommit)
         stbl_qw_idx_select(sel, nsel, s.score, s.gcap, iq, gk, p0, n, kQwSelCap, (s.qsa_split ? 1 : 0) | (s.qsa_idx ? 2 : 0), m->st);
-    stbl_qw_qsa_attn(go, qq, gate, kc, vc, sel, ns, p0, n, R.kv_fp8, R.rope, s.qsa_split ? 64 : 0, s.qsa_split == 2 ? 12 : 1, s.qsa_ws,
-                     m->st);  // one row: 64
+    stbl_qw_qsa_attn(go, qq, gate, kc, vc, sel, ns, p0, n, h.heads, R.kv_fp8, R.rope, s.qsa_split ? 64 : 0,
+                     s.qsa_split == 2 ? h.heads / h.kv_heads : 1, s.qsa_ws, m->st);  // one row: 64
     qw_lin(m, o, att, go, A, n, dec);
     // the MoE side
-    stbl_qw_hc_combine_norm(X, N, X, att, inj0, gr[1].norm, n, R.gr_wb, s.fma_cnorm(), m->st);
+    stbl_qw_hc_combine_norm(X, N, X, att, inj0, gr[1].norm, n, (int)D, R.gr_wb, s.fma_cnorm(), m->st);
     mix(m, gr[1], x, inj1, n);
     qw_lin(m, sh_gate, sg, x, D, n, dec);
     qw_lin(m, sh_up, su, x, D, n, dec);
-    stbl_qw_shared_act(smid, sg, su, n, R.shared_act, m->st);
+    stbl_qw_shared_act(smid, sg, su, n, h.shared_inter, R.shared_act, m->st);
     qw_lin(m, sh_down, sh, smid, h.shared_inter, n, dec);
     qw_lin(m, sh_g, sgate, x, D, n, dec);
-    stbl_qw_shared_gate(sh, sh, sgate, n, R.shared_gate, m->st);
+    stbl_qw_shared_gate(sh, sh, sgate, n, (int)D, R.shared_gate, m->st);
     experts(m, x, sh, ffn, n);
     // the final mixer: the next step's streams in X, the output head's input
-    stbl_qw_hc_combine_norm(X, N, X, ffn, inj1, mixer.norm, n, R.gr_wb, s.fma_cnorm(), m->st);
+    stbl_qw_hc_combine_norm(X, N, X, ffn, inj1, mixer.norm, n, (int)D, R.gr_wb, s.fma_cnorm(), m->st);
     mix(m, mixer, head_out, nullptr, n);
 }
 
@@ -593,15 +594,20 @@ void QwMtp::alloc(stbl_model *m) {
     const QwCfg &h = s.c;
     const int D = c.dim, H = c.hc * D, L = h.hc_lowrank, A = h.heads * h.hd, KV = h.kv_heads * h.hd, I = h.shared_inter;
     kv_only = s.kind == QwKind::kNvfp4;
-    // STBL_QW_MTP_HNORM: "1" per stream, "0" one group; unset or empty, 1 (the head's note); one line either way
+    // STBL_QW_MTP_HNORM: "1" per stream, "0" one group; unset or empty, QwState::mtp_hnorm_def (BF16: the recipe's, Transformers' 1
+    // but qwen4_moe's 0; 4-bit: 1, the head's note); one line either way
     const char *hv = getenv("STBL_QW_MTP_HNORM");
     const bool hset = hv && hv[0];
     if (hset && strcmp(hv, "0") && strcmp(hv, "1"))
-        throw std::runtime_error(std::string("qwen4_exp: STBL_QW_MTP_HNORM=") + hv + " is not a value it takes (0 or 1; unset or empty: 1)");
-    hnorm_each = hset ? hv[0] == '1' : true;
+        throw std::runtime_error(std::string("qwen4_exp: STBL_QW_MTP_HNORM=") + hv + " is not a value it takes (0 or 1; unset or empty: " +
+                                 (s.mtp_hnorm_def ? "1" : "0") + ")");
+    hnorm_each = hset ? hv[0] == '1' : s.mtp_hnorm_def != 0;
     fprintf(stderr, "stbl: qwen4_exp: STBL_QW_MTP_HNORM: %d, the draft head's pre_fc_norm_hidden %s (%s)\n", hnorm_each ? 1 : 0,
             hnorm_each ? "normalizes each stream on its own (Transformers MtpLayerHC.hnorm)" : "normalizes the 4 streams as one group (vLLM / b12x)",
-            hset ? "set" : s.kind == QwKind::kNvfp4 ? "the 4-bit checkpoint's default, not set" : "the BF16 checkpoint's default, not set");
+            hset                          ? "set"
+            : s.kind == QwKind::kNvfp4    ? "the 4-bit checkpoint's default, not set"
+            : s.mtp_hnorm_def             ? "the BF16 checkpoint's default, not set"
+                                          : "the recipe's default on the BF16 checkpoint, not set");
     // the caches
     const size_t kvb = (size_t)KV * (s.round->kv_fp8 ? 1 : 2), ikb = (size_t)h.idx_dim * (s.round->idx_key ? 1 : 2);
     kc = dalloc(((size_t)m->ctx * kvb + 3) / 4), vc = dalloc(((size_t)m->ctx * kvb + 3) / 4);
@@ -860,7 +866,7 @@ void qw_leaf_adopt(void *mv, int pos0, int dep, int col, int tok) {
     QwState &s = *qw_of(m);
     const QwCfg &h = s.c;
     const int pl = pos0 + dep, pc = pos0 + col;
-    const size_t QKV = 2 * h.lk_heads * h.lhd + h.lv_heads * h.lhd, H = (size_t)m->c.hc * m->c.dim, rr = stbl_qw_gdn_rec_row();
+    const size_t QKV = 2 * h.lk_heads * h.lhd + h.lv_heads * h.lhd, H = (size_t)m->c.hc * m->c.dim, rr = stbl_qw_gdn_rec_row(h.lv_heads);
     const size_t kv = (size_t)h.kv_heads * h.hd * (s.round->kv_fp8 ? 1 : 2) / 4, ik = (size_t)h.idx_dim * (s.round->idx_key ? 1 : 2) / 4;
     constexpr int kCap = 256;
     float *dst[kCap];

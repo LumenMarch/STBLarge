@@ -13,10 +13,14 @@
 
 namespace {
 
-constexpr int kHd = 128, kKh = 16, kVh = 48;  // head dim, key heads, value heads (value head h reads key head h / 3)
-constexpr int kConvCh = 2 * kKh * kHd + kVh * kHd;  // 10240: q 2048 | k 2048 | v 6144 (flat, not per key head)
-constexpr int kVRec = kHd + 2;                        // a value head's record: v [128], g, beta
-constexpr int kRecPos = kKh * kHd + kVh * kVRec;      // 8288 floats a position (kQwRecPos)
+// The value heads kVh are every kernel's template parameter (KQ_VH: 48 for Qwen3.8-Flash-Next, 32 for Qwen4-35B-A3B); value head h
+// reads key head h / (kVh / kKh) (Transformers' repeat_interleave of q and k, modeling 355-358).
+constexpr int kHd = 128, kKh = 16;  // head dim, key heads
+constexpr int kVRec = kHd + 2;      // a value head's record: v [128], g, beta
+// the convolution's channels (q 2048 | k 2048 | v kVh x 128, flat, not per key head: 10240 at 48 value heads, 8192 at 32) and a
+// position's record (kQwRecPos: 8288 floats at 48, 6208 at 32)
+__host__ __device__ constexpr int conv_ch(int vh) { return 2 * kKh * kHd + vh * kHd; }
+__host__ __device__ constexpr int rec_pos(int vh) { return kKh * kHd + vh * kVRec; }
 constexpr float kQScale = 0.0883883461356163f;       // fp32(128^-0.5) = fp32(1 / fp32(sqrt(128)))
 
 // One output of the convolution from its window win (tap 0 the oldest position) and weights wc. kVllm: the Triton update kernel's
@@ -31,9 +35,10 @@ __device__ __forceinline__ float gdn_conv_out(const float *win, const float *wc)
 }
 
 // Channel c (thread), positions in order; w [ch][4].
-template <int M>
+template <int M, int kVh>
 __global__ void kq_gdn_conv(float *out, float *ring, const float *x, const uint16_t *w, int n, int pos0, int R, int write) {
     pdl_wait();
+    constexpr int kConvCh = conv_ch(kVh);
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= kConvCh) return;
     float win[4], wc[4];
@@ -61,9 +66,11 @@ __global__ void kq_gdn_conv(float *out, float *ring, const float *x, const uint1
 // the identity past 20; libdevice expf / log1pf in both: _cute_kernels.py:614-626, modeling 669), beta: kVllm bf16(rcp.approx(1
 // + expf(-b))) (_cute_kernels.py:627-631), kHf bf16(sigmoid(b)) (modeling 668).
 // The block's work (key head kh, position j, thread t of 64); row(c): channel c of the position's convolution output.
-template <int M, bool F, typename Row>
+template <int M, bool F, int kVh, typename Row>
 __device__ __forceinline__ void gdn_prep_head(float *rec, float *qn, const Row &row, const float *a, const float *b, const uint16_t *A_log,
                                               const uint16_t *dt_bias, int kh, int j, int t) {
+    constexpr int kRecPos = rec_pos(kVh), kR = kVh / kKh;  // kR value heads a key head
+    static_assert(kR * kKh == kVh && kR <= 64, "value heads a multiple of the key heads");
     const int lane = t & 31, wi = t >> 5;
     const int src = wi * kKh * kHd + kh * kHd;  // warp 0: q, warp 1: k
     float v[4], ss = 0.f;
@@ -80,12 +87,12 @@ __device__ __forceinline__ void gdn_prep_head(float *rec, float *qn, const Row &
         if (wi == 0) qn[((size_t)j * kKh + kh) * kHd + col] = __fmul_rn(__fmul_rn(v[e], inv), kQScale);
         else r[kh * kHd + col] = __fmul_rn(v[e], inv);
     }
-    for (int i = t; i < 3 * kHd; i += 64) {
-        const int h = kh * 3 + i / kHd;
+    for (int i = t; i < kR * kHd; i += 64) {
+        const int h = kh * kR + i / kHd;
         r[kKh * kHd + h * kVRec + i % kHd] = row(2 * kKh * kHd + h * kHd + i % kHd);
     }
-    if (t < 3) {
-        const int h = kh * 3 + t;
+    if (t < kR) {
+        const int h = kh * kR + t;
         const float x = __fadd_rn(a[(size_t)j * kVh + h], bfw(dt_bias[h]));
         const float sp = x <= 20.f ? log1pf(expf(x)) : x;
         const float bv = b[(size_t)j * kVh + h];
@@ -95,32 +102,33 @@ __device__ __forceinline__ void gdn_prep_head(float *rec, float *qn, const Row &
     }
 }
 
-template <int M, bool F>
+template <int M, bool F, int kVh>
 __global__ void __launch_bounds__(64) kq_gdn_prep(float *rec, float *qn, const float *qkv, const float *a, const float *b,
                                                   const uint16_t *A_log, const uint16_t *dt_bias) {
     pdl_wait();
-    const float *row = qkv + (size_t)blockIdx.y * kConvCh;
-    gdn_prep_head<M, F>(rec, qn, [row](int c) { return row[c]; }, a, b, A_log, dt_bias, blockIdx.x, blockIdx.y, threadIdx.x);
+    const float *row = qkv + (size_t)blockIdx.y * conv_ch(kVh);
+    gdn_prep_head<M, F, kVh>(rec, qn, [row](int c) { return row[c]; }, a, b, A_log, dt_bias, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 
 // kq_gdn_conv and kq_gdn_prep in one launch (STBL_QW_FUSE): block (key head kh, position j), 64 threads. The convolution of the
-// 640 channels the block's prep reads (q and k of kh, v of its 3 value heads), each output from its window (the ring before pos0,
+// (2 + kR) 128 channels the block's prep reads (q and k of kh, v of its kR value heads), each output from its window (the ring before pos0,
 // x within the launch) as kq_gdn_conv computes it, into out, shared memory and (write) the ring row of pos0 + j; then the prep
 // on them. n <= R - 3: no position's ring row is one another position's window reads.
 // A leaf (core/leaf.h; lc its column, lp its position, -1: none): column lc's window is its path's, positions lp - 3 .. lp - 1
 // (the drafts' columns or the ring) and its own input; its input goes into ring row (pos0 + lc) % R as every column's does, a row
 // no window reads (R = 3 + kMaxPos, the leaf the last column), from which a kept leaf's row is copied into place.
-template <int M, bool F>
+template <int M, bool F, int kVh>
 __global__ void __launch_bounds__(64) kq_gdn_conv_prep(float *out, float *ring, const float *x, const uint16_t *w, int n, int pos0, int R,
                                                        int write, float *rec, float *qn, const float *a, const float *b,
                                                        const uint16_t *A_log, const uint16_t *dt_bias, int lc, int lp) {
     pdl_wait();
-    __shared__ float cv[5 * kHd];  // q of kh, k of kh, v of value heads 3 kh .. 3 kh + 2
+    constexpr int kConvCh = conv_ch(kVh);
+    __shared__ float cv[(2 + kVh / kKh) * kHd];  // q of kh, k of kh, v of value heads kR kh .. kR kh + kR - 1
     const int kh = blockIdx.x, j = blockIdx.y, t = threadIdx.x, pj = j == lc ? lp : pos0 + j;
     const auto ch = [kh](int i) {
-        return i < kHd ? kh * kHd + i : i < 2 * kHd ? kKh * kHd + kh * kHd + i - kHd : 2 * kKh * kHd + kh * 3 * kHd + i - 2 * kHd;
+        return i < kHd ? kh * kHd + i : i < 2 * kHd ? kKh * kHd + kh * kHd + i - kHd : 2 * kKh * kHd + kh * (kVh / kKh) * kHd + i - 2 * kHd;
     };
-    for (int i = t; i < 5 * kHd; i += 64) {
+    for (int i = t; i < (2 + kVh / kKh) * kHd; i += 64) {
         const int c = ch(i);
         float win[4], wc[4];
 #pragma unroll
@@ -135,24 +143,25 @@ __global__ void __launch_bounds__(64) kq_gdn_conv_prep(float *out, float *ring, 
     __syncthreads();
     const float *sv = cv;
     const auto row = [kh, sv](int c) {
-        return sv[c < kKh * kHd ? c - kh * kHd : c < 2 * kKh * kHd ? kHd + c - kKh * kHd - kh * kHd : 2 * kHd + c - 2 * kKh * kHd - kh * 3 * kHd];
+        return sv[c < kKh * kHd ? c - kh * kHd : c < 2 * kKh * kHd ? kHd + c - kKh * kHd - kh * kHd : 2 * kHd + c - 2 * kKh * kHd - kh * (kVh / kKh) * kHd];
     };
-    gdn_prep_head<M, F>(rec, qn, row, a, b, A_log, dt_bias, kh, j, t);
+    gdn_prep_head<M, F, kVh>(rec, qn, row, a, b, A_log, dt_bias, kh, j, t);
 }
 
 // Block (value head h, 32 value rows), 256 threads: value row vt * 32 + t / 8, key lane t % 8 holding the state's columns
-// k = lane + 8 e, e = 0 .. 15 (b12x _cute_kernels.py:527-541, 1024-1027; the state is [48][v 128][k 128]). Per position
+// k = lane + 8 e, e = 0 .. 15 (b12x _cute_kernels.py:527-541, 1024-1027; the state is [kVh][v 128][k 128]). Per position
 // (_cute_kernels.py:648-675): s *= exp(g); m = sum over e of s k (in e order), butterflied over the 8 key lanes (1, 2, 4);
 // delta = (v - m) beta; s += delta k; o = sum of s q the same way, BF16. F: the multiply-adds fused (the caller's fma).
 // A leaf (core/leaf.h; lc its column, the last; lpar the column it follows, -1: none): after column lpar's step a copy of the
 // state takes column lc's record (its output into column lc) and is dropped; the columns after lpar go on from the state itself.
 // A kept leaf's record is copied into the place of column lpar + 1, which the next launch folds.
-template <bool F>
+template <bool F, int kVh>
 __global__ void __launch_bounds__(256) kq_gdn_rec(float *S, const float *rec_old, int fold, const float *rec_new, const float *qn,
                                                   float *o, int n, int commit, int write, int lc, int lpar) {
     pdl_wait();
+    constexpr int kRecPos = rec_pos(kVh);
     __shared__ float kk[kHd], qq[kHd], vv[32], gb[2];
-    const int h = blockIdx.x, kh = h / 3, t = threadIdx.x, vr = blockIdx.y * 32 + (t >> 3), kl = t & 7;
+    const int h = blockIdx.x, kh = h / (kVh / kKh), t = threadIdx.x, vr = blockIdx.y * 32 + (t >> 3), kl = t & 7;
     float *Sh = S + ((size_t)h * kHd + vr) * kHd;
     float s[16];
 #pragma unroll
@@ -209,7 +218,7 @@ __global__ void __launch_bounds__(256) kq_gdn_rec(float *S, const float *rec_old
 // The gated RMSNorm per value head: block (head, position), 128 threads. o fp32 -> x rsqrt(sum / 128 + 1e-6) -> BF16 -> times w
 // -> BF16 -> times sigmoid(z) (fp32) -> BF16 (kVllm: b12x's Triton _gated_rmsnorm_kernel, _kernels.py:500-518, tl.sigmoid;
 // kHf: Qwen4ExpTextRMSNormGated with the sigmoid gate, torch.sigmoid). / 128 is exact in both.
-template <int M>
+template <int M, int kVh>
 __global__ void __launch_bounds__(128) kq_gdn_out(float *out, const float *o, const float *z, const uint16_t *w) {
     pdl_wait();
     __shared__ float sh[4];
@@ -226,51 +235,55 @@ __global__ void __launch_bounds__(128) kq_gdn_out(float *out, const float *o, co
 
 extern "C" {
 
-int stbl_qw_gdn_rec_row(void) { return kRecPos; }
+int stbl_qw_gdn_rec_row(int vh) {
+    int r = 0;
+    KQ_VH(vh, r = rec_pos(V));
+    return r;
+}
 
-void stbl_qw_gdn_conv(float *out, float *ring, const float *x, const uint16_t *w, int n, int pos0, int R, int write, int mode,
+void stbl_qw_gdn_conv(float *out, float *ring, const float *x, const uint16_t *w, int n, int pos0, int R, int write, int vh, int mode,
                       cudaStream_t st) {
     if (n <= 0) return;
-    if (mode == kHf) launch(kq_gdn_conv<kHf>, GRID(kConvCh, 256), 256, 0, st, out, ring, x, w, n, pos0, R, write);
-    else launch(kq_gdn_conv<kVllm>, GRID(kConvCh, 256), 256, 0, st, out, ring, x, w, n, pos0, R, write);
+    if (mode == kHf) KQ_VH(vh, launch(kq_gdn_conv<kHf, V>, GRID(conv_ch(V), 256), 256, 0, st, out, ring, x, w, n, pos0, R, write));
+    else KQ_VH(vh, launch(kq_gdn_conv<kVllm, V>, GRID(conv_ch(V), 256), 256, 0, st, out, ring, x, w, n, pos0, R, write));
 }
 
 void stbl_qw_gdn_prep(float *rec, float *qn, const float *qkv, const float *a, const float *b, const uint16_t *A_log,
-                      const uint16_t *dt_bias, int n, int mode, int fma, cudaStream_t st) {
+                      const uint16_t *dt_bias, int n, int vh, int mode, int fma, cudaStream_t st) {
     if (n <= 0) return;
     const dim3 g(kKh, n);
-    if (mode == kHf) launch(kq_gdn_prep<kHf, false>, g, 64, 0, st, rec, qn, qkv, a, b, A_log, dt_bias);
-    else if (fma) launch(kq_gdn_prep<kVllm, true>, g, 64, 0, st, rec, qn, qkv, a, b, A_log, dt_bias);
-    else launch(kq_gdn_prep<kVllm, false>, g, 64, 0, st, rec, qn, qkv, a, b, A_log, dt_bias);
+    if (mode == kHf) KQ_VH(vh, launch(kq_gdn_prep<kHf, false, V>, g, 64, 0, st, rec, qn, qkv, a, b, A_log, dt_bias));
+    else if (fma) KQ_VH(vh, launch(kq_gdn_prep<kVllm, true, V>, g, 64, 0, st, rec, qn, qkv, a, b, A_log, dt_bias));
+    else KQ_VH(vh, launch(kq_gdn_prep<kVllm, false, V>, g, 64, 0, st, rec, qn, qkv, a, b, A_log, dt_bias));
 }
 
 void stbl_qw_gdn_conv_prep(float *out, float *ring, const float *x, const uint16_t *w, int pos0, int R, int write, float *rec, float *qn,
-                           const float *a, const float *b, const uint16_t *A_log, const uint16_t *dt_bias, int n, int mode, int fma,
+                           const float *a, const float *b, const uint16_t *A_log, const uint16_t *dt_bias, int n, int vh, int mode, int fma,
                            cudaStream_t st, int lc, int lp) {
     if (n <= 0) return;
     if (n > R - 3) throw std::runtime_error("stbl_qw_gdn_conv_prep: " + std::to_string(n) + " positions on a ring of " + std::to_string(R));
     if (lc >= 0 && (lc != n - 1 || lp <= pos0 || lp >= pos0 + lc))
         throw std::runtime_error("stbl_qw_gdn_conv_prep: a leaf is the last column, at a position of the drafts' after the first");
     const dim3 g(kKh, n);
-    if (mode == kHf) launch(kq_gdn_conv_prep<kHf, false>, g, 64, 0, st, out, ring, x, w, n, pos0, R, write, rec, qn, a, b, A_log, dt_bias, lc, lp);
-    else if (fma) launch(kq_gdn_conv_prep<kVllm, true>, g, 64, 0, st, out, ring, x, w, n, pos0, R, write, rec, qn, a, b, A_log, dt_bias, lc, lp);
-    else launch(kq_gdn_conv_prep<kVllm, false>, g, 64, 0, st, out, ring, x, w, n, pos0, R, write, rec, qn, a, b, A_log, dt_bias, lc, lp);
+    if (mode == kHf) KQ_VH(vh, launch(kq_gdn_conv_prep<kHf, false, V>, g, 64, 0, st, out, ring, x, w, n, pos0, R, write, rec, qn, a, b, A_log, dt_bias, lc, lp));
+    else if (fma) KQ_VH(vh, launch(kq_gdn_conv_prep<kVllm, true, V>, g, 64, 0, st, out, ring, x, w, n, pos0, R, write, rec, qn, a, b, A_log, dt_bias, lc, lp));
+    else KQ_VH(vh, launch(kq_gdn_conv_prep<kVllm, false, V>, g, 64, 0, st, out, ring, x, w, n, pos0, R, write, rec, qn, a, b, A_log, dt_bias, lc, lp));
 }
 
 void stbl_qw_gdn_rec(float *S, const float *rec_old, int fold, const float *rec_new, const float *qn, float *o, int n, int commit,
-                     int write, int fma, cudaStream_t st, int lc, int lpar) {
+                     int write, int vh, int fma, cudaStream_t st, int lc, int lpar) {
     if (fold <= 0 && n <= 0) return;
     if (lc >= 0 && (lc != n - 1 || lpar < 0 || lpar >= lc - 1 || commit))
         throw std::runtime_error("stbl_qw_gdn_rec: a leaf is the last column, after a column of the drafts' but the last, in a forward");
-    const dim3 g(kVh, kHd / 32);
-    if (fma) launch(kq_gdn_rec<true>, g, 256, 0, st, S, rec_old, fold, rec_new, qn, o, n, commit, write, lc, lpar);
-    else launch(kq_gdn_rec<false>, g, 256, 0, st, S, rec_old, fold, rec_new, qn, o, n, commit, write, lc, lpar);
+    const dim3 g(vh, kHd / 32);
+    if (fma) KQ_VH(vh, launch(kq_gdn_rec<true, V>, g, 256, 0, st, S, rec_old, fold, rec_new, qn, o, n, commit, write, lc, lpar));
+    else KQ_VH(vh, launch(kq_gdn_rec<false, V>, g, 256, 0, st, S, rec_old, fold, rec_new, qn, o, n, commit, write, lc, lpar));
 }
 
-void stbl_qw_gdn_out(float *out, const float *o, const float *z, const uint16_t *w, int n, int mode, cudaStream_t st) {
+void stbl_qw_gdn_out(float *out, const float *o, const float *z, const uint16_t *w, int n, int vh, int mode, cudaStream_t st) {
     if (n <= 0) return;
-    if (mode == kHf) launch(kq_gdn_out<kHf>, dim3(kVh, n), kHd, 0, st, out, o, z, w);
-    else launch(kq_gdn_out<kVllm>, dim3(kVh, n), kHd, 0, st, out, o, z, w);
+    if (mode == kHf) KQ_VH(vh, launch(kq_gdn_out<kHf, V>, dim3(V, n), kHd, 0, st, out, o, z, w));
+    else KQ_VH(vh, launch(kq_gdn_out<kVllm, V>, dim3(V, n), kHd, 0, st, out, o, z, w));
 }
 
 }  // extern "C"

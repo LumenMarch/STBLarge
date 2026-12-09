@@ -21,7 +21,7 @@ extern "C" {
 // ops/router_softmax.cu's variant (kernels.h STBL_RS_*) computes them (the same arithmetic); ids [rows][K] each row's top K of
 // score + bias (bias [E] or null for none; ties to the lower expert: core/moe_sched.cu top_k), w [rows][K] its routed weights
 // (core/router.h route_weight on SumRule::kRank's sum: the K scores added one by one in rank order, then
-// w = s / (sum + 1e-20) * scale), and with rows <= kQwRtRows the list (non-null). E 512, K <= kQwRtK. Returns 0, or -1 for
+// w = s / (sum + 1e-20) * scale), and with rows <= kQwRtRows the list (non-null). E 512 (any variant; the 4-bit checkpoint's rules, so 256, a BF16 checkpoint's, is refused), K <= kQwRtK. Returns 0, or -1 for
 // arguments it does not take.
 int stbl_qw_route_topk(const float *logits, float *h, const float *bias, int rows, int E, int K, float scale, int variant, int *ids,
                        float *w, int *list, cudaStream_t st);

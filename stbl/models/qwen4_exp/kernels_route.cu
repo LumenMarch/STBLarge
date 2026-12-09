@@ -142,7 +142,11 @@ extern "C" int stbl_qw_route_topk(const float *logits, float *h, const float *bi
                                   int *ids, float *w, int *list, cudaStream_t st) {
     const int lg = (variant & 15) - 1, ex = (variant >> 4) & 3, norm = (variant >> 6) & 3;
     const bool grouped = variant & 256;
-    if (E != 512 || K < 1 || K > kQwRtK || rows < 1 || lg < 0 || lg > 3 || ex > 2 || (variant & ~511) || !logits || !ids || !w) return -1;
+    // E 512 only: the ranks and the sum here are the 4-bit checkpoint's rules (ties to the lower expert, SumRule::kRank); the BF16
+    // checkpoint's (torch.topk's order, RankRule::kTorchSorted, and SumRule::kRankTree) are not here, and 256 experts come only with a
+    // BF16 checkpoint (Qwen4-35B-A3B), so it is refused until those two rules are
+    if (E != 512 || K < 1 || K > kQwRtK || rows < 1 || lg < 0 || lg > 3 || ex > 2 || (variant & ~511) || !logits || !ids || !w)
+        return -1;
     const dim3 grid(rows <= kQwRtRows ? 1 : GRID(rows, 8));
     try {
 #define RTL(l, gr) launch(kq_route_topk<16, 1 << l, gr>, grid, 256, 0, st, logits, h, bias, rows, K, scale, ex, norm, ids, w, list)

@@ -7,6 +7,7 @@
 #include "models/qwen4_exp/kq_dense_dev.cuh"
 #include "models/qwen4_exp/kq_dense.h"
 
+#include <math.h>
 #include <stdexcept>
 
 namespace {
@@ -20,32 +21,36 @@ __device__ __forceinline__ float sqrt_approx(float x) {  // Triton's tl.sqrt on 
     return r;
 }
 
-// 1 / rms of a stream's 2560 values: kVllm the Triton kernels' sum / 2560 (div.full) + eps, rsqrt; kHf torch's mean.
-template <int M>
+// 1 / rms of a stream's kDim values: kVllm the Triton kernels' sum / kDim (div.full) + eps, rsqrt; kHf torch's mean.
+template <int M, int kDim>
 __device__ __forceinline__ float inv_rms(float ss) {
     return rsqrtf(__fadd_rn(M == kVllm ? div_full(ss, (float)kDim) : __fmul_rn(ss, 1.f / kDim), kEps));
 }
 
 // Block (stream s, position j), 256 threads, columns thread + 256 i. key / query = (1 + w) RMSNorm of the key projection's
-// and the stream's segment, BF16; g = their dot / sqrt(2560): kVllm the fp32 sum of the products / 50.596443 (div.full), then
-// sign(g) sqrt.approx(max(|g|, 1e-6)), gate = bf16(sigmoid) (_kernels.py:294-305); kHf each product BF16, the sum BF16, times
-// fp32(1 / sqrt(2560)) BF16, then sqrt(max(|g|, bf16(1e-6))) (BF16) times sign(g), gate = bf16(sigmoid) (modeling 1371-1373).
+// and the stream's segment, BF16; g = their dot / sqrt(hidden): kVllm the fp32 sum of the products / sq (div.full; sq =
+// fp32(sqrt(hidden)), 50.596443 at 2560), then sign(g) sqrt.approx(max(|g|, 1e-6)), gate = bf16(sigmoid) (_kernels.py:294-305);
+// kHf each product BF16, the sum BF16, times inv = fp32(1 / fp32(sqrt(hidden))) (0.019764235 at 2560; torch's tensor / scalar is
+// a times the opmath reciprocal of the scalar), BF16, then sqrt(max(|g|, bf16(1e-6))) (BF16) times sign(g), gate = bf16(sigmoid)
+// (modeling 1371-1373). sq and inv: the host's (stbl_qw_ple).
 // V = bf16(gate * value) over the key row; U = bf16 (1 + w) RMSNorm of V into ring row (pos0 + j) % R.
-template <int M>
+template <int M, int kDim>
 __global__ void __launch_bounds__(256) kq_ple_gate(float *X, float *key, const float *val, const uint16_t *knorm,
-                                                   const uint16_t *qnorm, const uint16_t *unorm, float *ring, int R, int pos0) {
+                                                   const uint16_t *qnorm, const uint16_t *unorm, float *ring, int R, int pos0,
+                                                   float sq, float inv) {
     pdl_wait();
+    constexpr int kHcDim = kHc * kDim;
     __shared__ float sh[8];
     constexpr int kI = kDim / 256;
     const int s = blockIdx.x, j = blockIdx.y, t = threadIdx.x;
     const size_t seg = (size_t)j * kHcDim + s * kDim;
-    float kv[kI], qv[kI], sk = 0.f, sq = 0.f;
+    float kv[kI], qv[kI], sk = 0.f, sqs = 0.f;
 #pragma unroll
     for (int i = 0; i < kI; i++) {
         kv[i] = key[seg + t + 256 * i], qv[i] = X[seg + t + 256 * i];
-        sk = __fadd_rn(sk, __fmul_rn(kv[i], kv[i])), sq = __fadd_rn(sq, __fmul_rn(qv[i], qv[i]));
+        sk = __fadd_rn(sk, __fmul_rn(kv[i], kv[i])), sqs = __fadd_rn(sqs, __fmul_rn(qv[i], qv[i]));
     }
-    const float rk = inv_rms<M>(block_sum256(sk, sh)), rq = inv_rms<M>(block_sum256(sq, sh));
+    const float rk = inv_rms<M, kDim>(block_sum256(sk, sh)), rq = inv_rms<M, kDim>(block_sum256(sqs, sh));
     float dot = 0.f;
 #pragma unroll
     for (int i = 0; i < kI; i++) {
@@ -57,11 +62,11 @@ __global__ void __launch_bounds__(256) kq_ple_gate(float *X, float *key, const f
     const float g0 = block_sum256(dot, sh);
     float gate;
     if (M == kVllm) {
-        const float g = div_full(g0, 50.596443f);  // fp32(sqrt(2560))
+        const float g = div_full(g0, sq);  // fp32(sqrt(hidden))
         const float sg = g > 0.f ? 1.f : (g < 0.f ? -1.f : 0.f);
         gate = bf16r(sig_triton(__fmul_rn(sg, sqrt_approx(fmaxf(fabsf(g), 1e-6f)))));
     } else {
-        const float g = bf16r(__fmul_rn(bf16r(g0), 0.019764235f));  // fp32(1 / fp32(sqrt(2560)))
+        const float g = bf16r(__fmul_rn(bf16r(g0), inv));  // fp32(1 / fp32(sqrt(hidden)))
         const float sg = g > 0.f ? 1.f : (g < 0.f ? -1.f : 0.f);
         gate = bf16r(sig_torch(__fmul_rn(bf16r(sqrtf(fmaxf(fabsf(g), bf16r(1e-6f)))), sg)));
     }
@@ -71,7 +76,7 @@ __global__ void __launch_bounds__(256) kq_ple_gate(float *X, float *key, const f
         v[i] = bf16r(__fmul_rn(gate, val[(size_t)j * kDim + t + 256 * i]));
         su = __fadd_rn(su, __fmul_rn(v[i], v[i]));
     }
-    const float ru = inv_rms<M>(block_sum256(su, sh));
+    const float ru = inv_rms<M, kDim>(block_sum256(su, sh));
     float *u = ring + (size_t)((pos0 + j) % R) * kHcDim + s * kDim;
 #pragma unroll
     for (int i = 0; i < kI; i++) {
@@ -85,9 +90,10 @@ __global__ void __launch_bounds__(256) kq_ple_gate(float *X, float *key, const f
 // from tap 0: kVllm fma per tap (Triton contracts `acc += source * weight`, _kernels.py:369-402), kHf the same order; conv
 // BF16; act = kVllm bf16(conv sigmoid(conv)) (tl.sigmoid), kHf bf16(silu(conv)); X = bf16(X + bf16(V + act)).
 // A leaf (core/leaf.h; lc its column, lp its position): taps at lp - 9, lp - 6, lp - 3 on its path, its own U from row (pos0 + lc) % R.
-template <int M>
+template <int M, int kDim>
 __global__ void kq_ple_conv(float *X, const float *V, const uint16_t *w, const float *ring, int R, int pos0, int lc, int lp) {
     pdl_wait();
+    constexpr int kHcDim = kHc * kDim;
     const int c = blockIdx.x * 256 + threadIdx.x, j = blockIdx.y, p = j == lc ? lp : pos0 + j;
     if (c >= kHcDim) return;
     float a = 0.f;
@@ -116,30 +122,33 @@ extern "C" {
 // key is overwritten (it holds the gated values V after the call); write 0 is not taken (the n-gram layer is never guessed: the
 // ring is the only place U goes).
 void stbl_qw_ple(float *X, float *key, const float *val, const uint16_t *knorm, const uint16_t *qnorm, const uint16_t *unorm,
-                 const uint16_t *conv_w, float *ring, int R, int pos0, int n, int write, int mode, cudaStream_t st, int lc, int lp) {
+                 const uint16_t *conv_w, float *ring, int R, int pos0, int n, int write, int dim, int mode, cudaStream_t st, int lc, int lp) {
     if (n <= 0) return;
     if (!write || R <= kSpan) throw std::runtime_error("stbl_qw_ple: the update writes its normed values into a ring of over 9 rows");
     if (lc >= 0 && (lc != n - 1 || n > R - kSpan || lp <= pos0 || lp >= pos0 + lc))
         throw std::runtime_error("stbl_qw_ple: a leaf is the last column of one chunk, at a position of the drafts' after the first");
+    if (mode != kHf) kq_vllm_only(dim, "stbl_qw_ple");
+    const float sq = (float)sqrt((double)dim), inv = 1.0f / sq;  // the Triton kernels' fp32 sqrt(dim); torch's reciprocal of it
+    const int HC = kHc * dim;
     float *V = key;
     for (int j0 = 0; j0 < n; j0 += R - kSpan) {
         const int cnt = n - j0 < R - kSpan ? n - j0 : R - kSpan;
-        float *Xc = X + (size_t)j0 * kHcDim, *Vc = V + (size_t)j0 * kHcDim;
-        const float *vc = val + (size_t)j0 * kDim;
+        float *Xc = X + (size_t)j0 * HC, *Vc = V + (size_t)j0 * HC;
+        const float *vc = val + (size_t)j0 * dim;
         if (mode == kHf) {
-            launch(kq_ple_gate<kHf>, dim3(kHc, cnt), 256, 0, st, Xc, Vc, vc, knorm, qnorm, unorm, ring, R, pos0 + j0);
-            launch(kq_ple_conv<kHf>, dim3(GRID(kHcDim, 256), cnt), 256, 0, st, Xc, (const float *)Vc, conv_w, (const float *)ring, R,
-                   pos0 + j0, lc, lp);
+            KQ_DIM(dim, launch(kq_ple_gate<kHf, D>, dim3(kHc, cnt), 256, 0, st, Xc, Vc, vc, knorm, qnorm, unorm, ring, R, pos0 + j0, sq, inv);
+                   launch(kq_ple_conv<kHf, D>, dim3(GRID(HC, 256), cnt), 256, 0, st, Xc, (const float *)Vc, conv_w, (const float *)ring, R,
+                          pos0 + j0, lc, lp));
         } else {
-            launch(kq_ple_gate<kVllm>, dim3(kHc, cnt), 256, 0, st, Xc, Vc, vc, knorm, qnorm, unorm, ring, R, pos0 + j0);
-            launch(kq_ple_conv<kVllm>, dim3(GRID(kHcDim, 256), cnt), 256, 0, st, Xc, (const float *)Vc, conv_w, (const float *)ring,
+            launch(kq_ple_gate<kVllm, kVllmDim>, dim3(kHc, cnt), 256, 0, st, Xc, Vc, vc, knorm, qnorm, unorm, ring, R, pos0 + j0, sq, inv);
+            launch(kq_ple_conv<kVllm, kVllmDim>, dim3(GRID(HC, 256), cnt), 256, 0, st, Xc, (const float *)Vc, conv_w, (const float *)ring,
                    R, pos0 + j0, lc, lp);
         }
     }
 }
 
-void stbl_qw_ngram_bf16(float *e, const uint16_t *rows, int n, cudaStream_t st) {
-    if (n > 0) launch(kq_ngram_bf16, GRID(n * kDim, 256), 256, 0, st, e, rows, n * kDim);
+void stbl_qw_ngram_bf16(float *e, const uint16_t *rows, int n, int dim, cudaStream_t st) {
+    if (n > 0) launch(kq_ngram_bf16, GRID(n * dim, 256), 256, 0, st, e, rows, n * dim);
 }
 
 }  // extern "C"

@@ -178,7 +178,7 @@ void qw_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch 
     if (s.eng.embed1) {
         int rows[kMaxPos];
         for (int j = 0; j < b.N; j++) rows[j] = m->emb.fd[0] >= 0 ? j : b.tokens[j];
-        stbl_qw_embed(m->h, m->embed, rows, b.N, m->st);
+        stbl_qw_embed(m->h, m->embed, rows, b.N, (int)c.dim, m->st);
     } else {
         for (int j = 0; j < b.N; j++) stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : b.tokens[j], c.dim, c.hc, m->st);
     }
@@ -201,7 +201,7 @@ void qw_conc_layer_input(stbl_model *m, int il, void *ctx, void *const *seqs, co
         const QwSeq &q = *(const QwSeq *)seqs[i];
         const size_t c0 = (size_t)b.col[i];
         stbl_qw_ple(m->h + c0 * H, s.key + c0 * H, s.val + c0 * D, W.norm_key, W.norm_query, W.norm_conv, W.ple_conv, q.L[il].ple_ring,
-                    s.c.ple_ring, b.pos[i], b.n[i], 1, s.round->ple, m->st, -1, 0);
+                    s.c.ple_ring, b.pos[i], b.n[i], 1, (int)D, s.round->ple, m->st, -1, 0);
     }
 }
 

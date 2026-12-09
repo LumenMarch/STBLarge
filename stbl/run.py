@@ -101,7 +101,9 @@ class Tok:
 
     def __init__(self, ckpt):
         from tokenizers import Tokenizer
-        self.t = Tokenizer.from_file(os.path.join(ckpt, "tokenizer.json"))
+        path = os.path.join(ckpt, "tokenizer.json")
+        compat = os.path.join(ckpt, "tokenizer-compat", "tokenizer.json")  # Qwen4: its tokenizers-format file (ids: chat.py encode_ids)
+        self.t = Tokenizer.from_file(path if os.path.isfile(path) or not os.path.isfile(compat) else compat)
 
         def cfg(name):
             path = os.path.join(ckpt, name)
@@ -313,7 +315,7 @@ def main():
     fmt = model_registry.Format(CKPT)
     tok = Tok(CKPT)
     messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
-    ids = tok.encode(fmt.encode(messages, "chat"))
+    ids = fmt.encode_ids(messages, "chat", tok)
 
     lib = ctypes.CDLL(os.path.join(HERE, "libstbl.so"))
     lib.stbl_open.restype = ctypes.c_void_p

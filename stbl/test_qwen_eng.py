@@ -203,10 +203,10 @@ def section_fuse(ck):
                         qn = torch.full((n, KH * HD), float("nan"), device=dev)
                         if fused:
                             lib.stbl_qw_gdn_conv_prep(p(out), p(rg), p(x), p(w), I(pos0), I(R), I(write), p(rec), p(qn), p(a), p(b),
-                                                      p(A_log), p(dt_bias), I(n), I(mode), I(fma), None, I(-1), I(0))
+                                                      p(A_log), p(dt_bias), I(n), I(48), I(mode), I(fma), None, I(-1), I(0))
                         else:
-                            lib.stbl_qw_gdn_conv(p(out), p(rg), p(x), p(w), I(n), I(pos0), I(R), I(write), I(mode), None)
-                            lib.stbl_qw_gdn_prep(p(rec), p(qn), p(out), p(a), p(b), p(A_log), p(dt_bias), I(n), I(mode), I(fma), None)
+                            lib.stbl_qw_gdn_conv(p(out), p(rg), p(x), p(w), I(n), I(pos0), I(R), I(write), I(48), I(mode), None)
+                            lib.stbl_qw_gdn_prep(p(rec), p(qn), p(out), p(a), p(b), p(A_log), p(dt_bias), I(n), I(48), I(mode), I(fma), None)
                         outs.append((out, rg, rec, qn))
                     for nm_, f, u in zip(("out", "ring", "rec", "qn"), outs[1], outs[0]):
                         report(f"gdn_conv_prep vs conv + prep mode={mode} fma={fma} n={n} pos0={pos0} write={write}: {nm_}", f, u)
@@ -223,7 +223,7 @@ def section_fuse(ck):
                 for mode in (0, 1):
                     sg_, su_ = a16(*g, x), a16(*u, x)
                     mid = torch.full((n, 640), float("nan"), device=dev)
-                    lib.stbl_qw_shared_act(p(mid), p(sg_), p(su_), I(n), I(mode), None)
+                    lib.stbl_qw_shared_act(p(mid), p(sg_), p(su_), I(n), I(640), I(mode), None)
                     for pre in (0, 1):
                         got = a16_multi([g, u], x, pre, 1 + mode)[0]
                         report(f"a16_multi act (form {mode}) pre={pre}{' big' if big else ''} vs a16 gate, up + shared_act {name} n={n}", got, mid)
@@ -237,7 +237,7 @@ def section_fuse(ck):
             if n > 2:
                 gate[1], gate[2] = 100.0, -100.0
             ref = a16(*d, xm)
-            lib.stbl_qw_shared_gate(p(ref), p(ref), p(gate), I(n), I(0), None)
+            lib.stbl_qw_shared_gate(p(ref), p(ref), p(gate), I(n), I(2560), I(0), None)
             for pre in (0, 1):
                 report(f"a16_multi gate pre={pre} vs a16 down + shared_gate {name} n={n}", a16_multi([d], xm, pre, 3, gate)[0], ref)
 
@@ -252,7 +252,7 @@ def section_embed():
         for j, r in enumerate(rows):
             lib.stbl_embed(p(ref[j]), p(table), I(r), I(2560), I(4), None)
         got = torch.full((n, 4, 2560), float("nan"), device=dev)
-        lib.stbl_qw_embed(p(got), p(table), (I * n)(*rows), I(n), None)
+        lib.stbl_qw_embed(p(got), p(table), (I * n)(*rows), I(n), I(2560), None)
         report(f"qw_embed vs stbl_embed a position n={n}", got, ref)
 
 
@@ -330,12 +330,12 @@ def section_speed():
         ins = [0]
 
         def old(_):
-            lib.stbl_qw_gdn_conv(p(out), p(ring), p(x), p(w), I(n), I(100), I(R), I(1), I(0), None)
-            lib.stbl_qw_gdn_prep(p(rec), p(qn), p(out), p(a), p(b), p(A_log), p(dt_bias), I(n), I(0), I(0), None)
+            lib.stbl_qw_gdn_conv(p(out), p(ring), p(x), p(w), I(n), I(100), I(R), I(1), I(48), I(0), None)
+            lib.stbl_qw_gdn_prep(p(rec), p(qn), p(out), p(a), p(b), p(A_log), p(dt_bias), I(n), I(48), I(0), I(0), None)
 
         def new(_):
             lib.stbl_qw_gdn_conv_prep(p(out), p(ring), p(x), p(w), I(100), I(R), I(1), p(rec), p(qn), p(a), p(b), p(A_log), p(dt_bias),
-                                      I(n), I(0), I(0), None, I(-1), I(0))
+                                      I(n), I(48), I(0), I(0), None, I(-1), I(0))
         speed_report(f"fuse gdn conv + prep n={n}", timed(old, ins), timed(new, ins))
     sets = mats([(640, 2560), (640, 2560), (2560, 640)], copies=3)
     for n in (1, 3, 5, 8):
@@ -347,9 +347,9 @@ def section_speed():
         def old(m):
             for (wq, sq), y, xx in ((m[0], sg_, x), (m[1], su_, x)):
                 lib.stbl_qw_mxfp8_a16(p(y), p(wq), p(sq), p(xx), Z(2560), I(640), I(2560), I(n), p(ws), I(0), None)
-            lib.stbl_qw_shared_act(p(mid), p(sg_), p(su_), I(n), I(0), None)
+            lib.stbl_qw_shared_act(p(mid), p(sg_), p(su_), I(n), I(640), I(0), None)
             lib.stbl_qw_mxfp8_a16(p(out), p(m[2][0]), p(m[2][1]), p(xm), Z(640), I(2560), I(640), I(n), p(ws), I(0), None)
-            lib.stbl_qw_shared_gate(p(out), p(out), p(gate), I(n), I(0), None)
+            lib.stbl_qw_shared_gate(p(out), p(out), p(gate), I(n), I(2560), I(0), None)
 
         def new(m):
             lib.stbl_qw_mxfp8_a16_multi((P * 2)(p(m[0][0]), p(m[1][0])), (P * 2)(p(m[0][1]), p(m[1][1])), (P * 2)(p(mid), P(0)),

@@ -372,6 +372,86 @@ void qw_off_rules(QwState &s) {
     s.round = &r;
 }
 
+// The BF16 checkpoint's memory fit, its sums (qw_fit; qw_config's expert-form default): the routed experts as the cache holds them in form
+// xf, the rest of what the load uploads, the caches of ctx positions, the output head's screening copy, the n-gram table, MemAvailable and
+// the core's cache headroom (see qw_fit). The F11 form's bytes are its manifest's (f11dir/f11.manifest: each layer's experts x
+// expert_bytes and its exceptions, one byte each; the draft head's layers, those whose blocks are mtp.* tensors, with STBL_DSPARK only);
+// without a readable manifest, each block's F11 bytes by its shape (core/f11_format.h) and no exceptions (form "F11, by shape").
+enum class QwXf { kBf16, kF12, kF11 };
+struct QwFitSum {
+    double avail = 0, head = 0, rest = 0, caches = 0, experts = 0, table = 0, screen = 0;
+    const char *form = "BF16";
+    double room() const { return avail - head; }
+    double need() const { return rest + caches + experts + screen; }
+};
+bool qw_f11_manifest_bytes(const std::string &dir, bool draft, double &bytes) {
+    FILE *mf = fopen((dir + "/f11.manifest").c_str(), "r");
+    if (!mf) return false;
+    char line[1024], tn[512];
+    unsigned long long experts = 0, xbytes = 0, a, b;
+    int L, p;
+    std::vector<std::pair<int, unsigned long long>> lay;  // layer, its exceptions
+    std::vector<int> mtp;                                 // layers whose block 0 is a draft-head tensor
+    while (fgets(line, sizeof line, mf)) {
+        if (sscanf(line, "experts %llu", &a) == 1) experts = a;
+        else if (sscanf(line, "expert_bytes %llu", &a) == 1) xbytes = a;
+        else if (sscanf(line, "layer %d %*s %llu %llu", &L, &a, &b) == 3) lay.push_back({L, b});
+        else if (sscanf(line, "src %d %d %511s", &L, &p, tn) == 3 && p == 0 && !strncmp(tn, "mtp.", 4)) mtp.push_back(L);
+    }
+    fclose(mf);
+    if (!experts || !xbytes || lay.empty()) return false;
+    bytes = 0;
+    for (const auto &[l, esc] : lay)
+        if (draft || std::find(mtp.begin(), mtp.end(), l) == mtp.end()) bytes += (double)experts * xbytes + (double)esc;
+    return true;
+}
+QwFitSum qw_fit_sum(const stbl_model *m, const QwState &s, QwXf xf, const std::string &f11dir, int ctx) {
+    const StDir &f = m->f;
+    const Cfg &c = m->c;
+    const QwCfg &h = s.c;
+    QwFitSum q;
+    uint64_t avail_kb = 0;
+    if (FILE *mi = fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while (fgets(line, sizeof line, mi))
+            if (sscanf(line, "MemAvailable: %lu kB", &avail_kb) == 1) break;
+        fclose(mi);
+    }
+    const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB"), *dsp = getenv("STBL_DSPARK");
+    const double gib = (double)(1LL << 30);
+    q.avail = (double)avail_kb * 1024;
+    q.head = ((hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / gib) + (rs && rs[0] ? atof(rs) : 0.0)) * gib;
+    const bool draft = dsp && dsp[0] && strcmp(dsp, "0");
+    double f11man = 0;
+    const bool man = xf == QwXf::kF11 && qw_f11_manifest_bytes(f11dir, draft, f11man);
+    q.form = xf == QwXf::kF12 ? "f12" : xf == QwXf::kF11 ? (man ? "F11" : "F11, by shape") : "BF16";
+    for (const auto &[name, t] : f.tensors) {
+        const bool mtp = name.rfind("mtp.", 0) == 0, main = name.rfind(kQwPre, 0) == 0 || name == "lm_head.weight";
+        if (!(main || (mtp && draft))) continue;
+        if (name.find("ngram_embedding.shard_") != std::string::npos) {
+            q.table += (double)t.nbytes;
+        } else if (name.find(".mlp.experts.") != std::string::npos && t.dims.size() == 3) {
+            const double rows = (double)t.dims[1], k = (double)t.dims[0], e = (double)t.dims[2];
+            q.experts += xf == QwXf::kF12 ? e * std::ceil((rows * k / 2 * 3 + rows * 16) / 4096) * 4096
+                         : xf == QwXf::kF11 ? (man ? 0.0 : e * (double)f11::expert_block_bytes((int)t.dims[1], (int)t.dims[0]))
+                                            : (double)t.nbytes;
+        } else {
+            q.rest += (double)t.nbytes;
+        }
+    }
+    if (man) q.experts = f11man;
+    const size_t kvb = s.round->kv_fp8 ? 1 : 2, ikb = s.round->idx_key ? 1 : 2;
+    const int nqsa = (int)std::count(h.qsa.begin(), h.qsa.end(), true), ngdn = c.layers - nqsa;
+    const size_t QKV = 2 * h.lk_heads * h.lhd + h.lv_heads * h.lhd;
+    q.caches = (double)(nqsa + (draft ? 1 : 0)) * ctx * (2.0 * h.kv_heads * h.hd * kvb + h.idx_dim * ikb + 4.0 * h.idx_dim / h.idx_ratio) +
+               (double)ngdn * ((double)h.lv_heads * h.lhd * h.lhd * 4 + (double)h.ring * QKV * 4);
+    // the output head's screening copy (core/head_screen.cu, made before the cache is sized): at most a byte a weight and its
+    // scales; the layer-wise prefill's borrowed slots are known only at LoadStep::kFiles, where qw_fit_check checks the slots
+    const char *hsc = getenv("STBL_HEAD_SCREEN");
+    q.screen = hsc && hsc[0] && !atoi(hsc) ? 0.0 : (double)c.vocab * c.dim + 4.0 * c.vocab;
+    return q;
+}
+
 void qw_config(stbl_model *m, const CkptMeta &g) {
     m->rs = std::make_unique<QwState>();
     QwState &s = *qw_of(m);
@@ -410,14 +490,28 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
     for (const std::string &t : g.strs("layer_types")) h.qsa.push_back(t == "full_attention");
     if ((int)h.qsa.size() < c.layers) throw std::runtime_error("qwen4_exp: short layer_types");
     h.qsa.resize(c.layers);
-    h.ngram_hd = c.dim / ((h.ngram - 1) * h.ngram_heads);
-    // the kernels' shapes (models/qwen4_exp/kq_*.h)
-    if (c.hc != 4 || c.dim != 2560 || c.inter != 640 || h.shared_inter != 640 || c.experts != 512 || c.topk != 10 || h.lk_heads != 16 ||
-        h.lv_heads != 48 || h.lhd != 128 || g.u32("linear_value_head_dim") != 128 || h.conv_kw != 4 || h.heads != 24 || h.kv_heads != 2 ||
-        h.hd != 256 || h.rot != 64 || h.idx_heads != 4 || h.idx_dim != 128 || h.idx_budget != 2048 || h.idx_ratio != 4 ||
-        h.hc_lowrank != 320 || h.ple_kw != 4 || h.ngram != 3 || h.ngram_heads != 8 || h.ngram_hd != 160 || h.ple_layers.size() != 1 ||
-        h.ple_layers[0] < 1 || h.ple_layers[0] >= c.layers)
+    // the n-gram rows and the PLE convolution as the modeling builds them: a head's row ple_embed_dim / heads_per_ngram values over
+    // the 2- and 3-grams' heads, the dilation ngram_size (the PLE projections take the hidden size: ple_embed_dim must equal it)
+    const int ple_dim = (int)g.u32("ple_embed_dim");
+    h.ngram_hd = ple_dim / ((h.ngram - 1) * h.ngram_heads);
+    h.ple_dil = h.ngram;
+    // the kernels' shapes (models/qwen4_exp/kq_*.h): the sizes the dense kernels are built for (stbl_qw_shape_ok: the hidden size,
+    // GDN and QSA heads), the router's softmax for the experts' count (ops/router_softmax.cu: 512, 256), what both models share
+    // (4 streams, the convolutions' kernels of 4, the partial RoPE of 64, the indexer, the n-gram's 2- and 3-grams of 8 heads whose
+    // rows make up the hidden size, one PLE layer after the first); the 4-bit checkpoint's own kernels (experts, MXFP8 projections,
+    // n-gram rows) Qwen3.8-Flash-Next's sizes only
+    if (c.hc != 4 || !stbl_qw_shape_ok((int)c.dim, h.lk_heads, h.lv_heads, h.lhd, h.heads, h.kv_heads, h.hd) ||
+        g.u32("linear_value_head_dim") != (uint32_t)h.lhd || (c.experts != 512 && c.experts != 256) || h.conv_kw != 4 || h.rot != 64 ||
+        h.idx_heads != 4 || h.idx_dim != 128 || h.idx_budget != 2048 || h.idx_ratio != 4 || h.ple_kw != 4 || h.ngram != 3 ||
+        h.ngram_heads != 8 || ple_dim != (int)c.dim || h.ngram_hd * (h.ngram - 1) * h.ngram_heads != ple_dim || h.ple_layers.size() != 1 || h.ple_layers[0] < 1 ||
+        h.ple_layers[0] >= c.layers)
         throw std::runtime_error("qwen4_exp: a configuration the kernels do not take");
+    if (s.kind == QwKind::kNvfp4 && (c.dim != 2560 || c.inter != 640 || h.shared_inter != 640 || c.experts != 512 || c.topk != 10 ||
+                                     h.lv_heads != 48 || h.heads != 24 || h.hc_lowrank != 320))
+        throw std::runtime_error("qwen4_exp: the 4-bit checkpoint's kernels take Qwen3.8-Flash-Next's sizes only");
+    // the draft head's RoPE: the main model's table (its own theta, text_config.mtp.rope_theta when the config gives one, must be the same)
+    if (g.kv.count("mtp.rope_theta") && g.f32("mtp.rope_theta") != h.rope_theta)
+        throw std::runtime_error("qwen4_exp: the MTP layer's rope_theta differs from the main model's (one RoPE table)");
     if (g.strs("output_gate_type") != std::vector<std::string>{"sigmoid"} || g.u32("indexer_kv_heads") != 1)
         throw std::runtime_error("qwen4_exp: unexpected attention configuration");
     h.ring = h.conv_kw - 1 + kMaxPos;
@@ -445,7 +539,9 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
     // =1 or a directory as before. STBL_F11 set (the experts' F11 form, opened at LoadStep::kWeights by core/f11_store.cu): its off
     // line. STBL_F11 and STBL_F12 both not set (the BF16 checkpoint's default): STBL_F11 is the directory beside the checkpoint (its
     // path + ".f11") when it has f11.manifest (res_io.cpp qw_res_io_f11x_auto prints its line), set for this load; else as above.
-    // STBL_F11=0: as above (the f12 directory if there, else the BF16 experts).
+    // STBL_F11=0: as above (the f12 directory if there, else the BF16 experts). The default holds whether the experts stream or all fit
+    // resident (F11 with its row reads, STBL_QW_F11_ROWRD, reads fewer bytes than the f12 blocks at every width); qw_fit counts the
+    // form the load opens.
     const char *f11 = getenv("STBL_F11");
     bool f11_on = f11 && f11[0] && strcmp(f11, "0");
     if (const char *v = getenv("STBL_F12"); s.kind == QwKind::kBf16 && !(v && v[0])) {
@@ -649,6 +745,305 @@ void qw_ple_weights(stbl_model *m, QwLayer &y, const std::string &b, QwResIo *re
     s.ng_row = y.ng[0].bytes[0] + y.ng[0].bytes[1];
 }
 
+// The BF16 checkpoint's fit, at LoadStep::kWeights before anything is uploaded (core/engine_load.cu sizes the expert cache from
+// MemAvailable after this step): room = MemAvailable less the core's cache headroom (its formula: STBL_CACHE_HEADROOM_GIB, else
+// kTurboBaseGiB + ctx kHostPerPos; plus STBL_CACHE_RESERVE_GIB); need = the checkpoint's tensors the load uploads (the main model's
+// and the output head; the draft head's with STBL_DSPARK) + the attention caches and recurrent states of ctx (config's sizes) +
+// every routed expert as the cache holds it (its F11 blocks and exceptions by the manifest with STBL_F11, its f12 blocks with STBL_F12,
+// else BF16; the draft head's group with STBL_DSPARK; qw_fit_sum).
+//  - resident: need <= room. Every expert is warmed into the cache at LoadStep::kLate2 and the drive's machinery has nothing to do:
+//    STBL_PREFETCH, STBL_LOOKAHEAD, STBL_WAVE default to 0 and STBL_EMBED_RESIDENT to 1 for this load (qw_env_default: a value set
+//    is used as is);
+//  - ng_mem: the n-gram table in device memory as well, when need + the table <= room (the experts first: they are read every
+//    token, the table 4 KB a position); STBL_QW_ENGRAM_MEM=1 / =0 forces it on / off (the drive's row reads, as before).
+// Neither holds for a checkpoint larger than memory: the load goes on as it did (experts and rows from the drive).
+void qw_fit(stbl_model *m, QwState &s) {
+    const char *f11 = getenv("STBL_F11"), *f12 = getenv("STBL_F12"), *em = getenv("STBL_QW_ENGRAM_MEM");
+    const double gib = (double)(1LL << 30);
+    if (em && em[0] && strcmp(em, "0") && strcmp(em, "1"))
+        throw std::runtime_error(std::string("qwen4_exp: STBL_QW_ENGRAM_MEM=") + em + " is not a value it takes (0 or 1; unset: by memory)");
+    // the form f11_open / f12_open will take (STBL_F11 as core/f11_store.cu reads it: "1" the directory beside the checkpoint)
+    const std::string &p0 = m->f.paths.at(0);
+    const bool on11 = f11 && f11[0] && strcmp(f11, "0"), on12 = f12 && f12[0] && strcmp(f12, "0");
+    const std::string d11 = !on11 ? "" : strcmp(f11, "1") ? std::string(f11) : p0.substr(0, p0.rfind('/')) + ".f11";
+    const QwFitSum q = qw_fit_sum(m, s, on11 ? QwXf::kF11 : on12 ? QwXf::kF12 : QwXf::kBf16, d11, m->ctx);
+    const double head = q.head / gib, rest = q.rest, caches = q.caches, experts = q.experts, table = q.table;
+    const uint64_t avail_kb = (uint64_t)(q.avail / 1024);
+    const double room = q.room(), need = q.need();
+    s.resident = need <= room;
+    const bool mem = em && em[0] ? em[0] == '1' : s.resident && need + table <= room;
+    s.ng_mem_bytes = mem ? (size_t)table : 0;
+    if (s.resident)
+        for (const auto &[k, v] : {std::pair<const char *, const char *>{"STBL_PREFETCH", "0"}, {"STBL_LOOKAHEAD", "0"}, {"STBL_WAVE", "0"},
+                                   {"STBL_EMBED_RESIDENT", "1"}})
+            qw_env_default(s, k, v);
+    // STBL_PF_DEVTMP's default (qw_config) gives the prefill buffers' slots to the cache for the experts it streams: with every expert
+    // resident there is nothing to stream, and a prefill taking the cache's last slots would evict resident experts; the default is
+    // taken back before the cache's allocation reads it (the prefill borrows the slots qw_fit_check keeps for it). Set, it stays.
+    if (auto it = std::find(s.env_set.begin(), s.env_set.end(), std::string("STBL_PF_DEVTMP")); s.resident && it != s.env_set.end()) {
+        unsetenv("STBL_PF_DEVTMP");
+        s.env_set.erase(it);
+        fprintf(stderr, "stbl: qwen4_exp: STBL_PF_DEVTMP: its default taken back (every expert resident: the prefill borrows the slots the fit "
+                        "keeps for it; =1 sets it)\n");
+    }
+    fprintf(stderr, "stbl: qwen4_exp: memory fit: %.1f GiB available less %.1f GiB headroom; the load's weights %.1f GiB, caches %.1f GiB, "
+                    "every routed expert %.1f GiB (%s), the n-gram table %.1f GiB: %s, the n-gram table %s%s\n",
+            avail_kb / (1024.0 * 1024), head, rest / gib, caches / gib, experts / gib, q.form, table / gib,
+            s.resident ? "every expert resident (prefetch, look-ahead and waves off by default)" : "experts from the drive",
+            mem ? "in device memory, hashed and gathered on the GPU" : "rows read from the drive", em && em[0] ? " (STBL_QW_ENGRAM_MEM)" : "");
+}
+
+// qw_fit's resident, checked at LoadStep::kFiles (the cache's slots are allocated, the core has not read STBL_PREFETCH /
+// STBL_LOOKAHEAD / STBL_WAVE yet): every routed expert and the slots the layer-wise prefill borrows (none where its buffers have
+// device memory of their own, STBL_DIRECT_SLOT's pf_dev, whose slots dslot_alloc took off the cache) must fit in the slots; otherwise
+// the defaults qw_fit set for those switches (and STBL_EMBED_RESIDENT) are taken back, the core's own apply, and no expert is
+// warmed at kLate2.
+size_t qw_pf_bytes(const PfState &p);  // prefill.cu: the bytes the layer-wise prefill borrows from the cache
+void qw_fit_check(stbl_model *m, QwState &s) {
+    if (!s.resident) return;
+    int64_t all = 0;
+    for (const ExpertGroup &x : m->xg)
+        if (!x.resident) all += x.experts;
+    const int64_t borrow = m->lwp && !m->pf_dev ? (int64_t)((qw_pf_bytes(*m->lwp) + m->ec.slot_bytes - 1) / m->ec.slot_bytes) : 0;
+    if ((int64_t)m->ec.slots >= all + borrow) return;
+    s.resident = false;
+    for (const char *k : {"STBL_PREFETCH", "STBL_LOOKAHEAD", "STBL_WAVE", "STBL_EMBED_RESIDENT"}) {
+        auto it = std::find(s.env_set.begin(), s.env_set.end(), std::string(k));
+        if (it == s.env_set.end()) continue;
+        unsetenv(k);
+        s.env_set.erase(it);
+    }
+    fprintf(stderr, "stbl: qwen4_exp: memory fit taken back: the cache has %d slots for %lld experts and %lld slots the layer-wise prefill "
+                    "borrows: experts from the drive (prefetch, look-ahead and waves by the core's defaults)\n",
+            m->ec.slots, (long long)all, (long long)borrow);
+}
+
+// The table load's check sum of a piece: its 8-byte words v_i, w0 the first one's index from the table's start, summed as v_i * (2 (w0 + i)
+// + 1) mod 2^64 (kernels_engram.cu stbl_qw_ng_sum computes the same on the device).
+uint64_t qw_ng_piece_sum(const uint8_t *p, size_t len, uint64_t w0) {
+    uint64_t s = 0;
+    for (size_t i = 0; i < len / 8; i++) {
+        uint64_t v;
+        memcpy(&v, p + 8 * i, 8);
+        s += v * (2 * (w0 + i) + 1);
+    }
+    return s;
+}
+
+// STBL_QW_NG_READ (default 1; 0: qw_ng_mem_load's copies from the mapping): the table's parts in pieces of 32 MiB read by pread on
+// STBL_QW_NG_THREADS threads (default 8), each thread with two pinned buffers and a stream of its own: a piece is read (O_DIRECT where the
+// shard opens with it, the page cache untouched; else buffered, its pages dropped after) while the thread's previous one is copied to its
+// place in device memory (cudaMemcpyAsync). STBL_QW_NG_CHECK (default 1; 0 off): every piece summed on the host as it is read and on the
+// device after the copies (qw_ng_piece_sum, stbl_qw_ng_sum); a piece whose two sums differ stops the load. False (device memory as it was
+// before, the caller copies by the mapping) when the buffers, streams or descriptors cannot be had; a read or copy that fails throws.
+struct QwNgRead {
+    int threads = 0, direct = 0, shards = 0;  // threads, shards opened with O_DIRECT, shards the parts are in
+    size_t pieces = 0;
+    double read_s = 0, check_s = 0;  // the reads' and copies' wall time; the check's
+    std::vector<double> part_done;   // each part's last piece in, seconds from the start
+    bool checked = false;
+};
+bool qw_ng_mem_read(stbl_model *m, QwLayer &y, size_t part, QwNgRead &o) {
+    QwState &s = *qw_of(m);
+    const StDir &f = m->f;
+    const char *tv = getenv("STBL_QW_NG_THREADS"), *cv = getenv("STBL_QW_NG_CHECK");
+    const int T = tv && tv[0] && atoi(tv) > 0 ? std::min(64, atoi(tv)) : 8;
+    const bool check = !(cv && cv[0] && !strcmp(cv, "0"));
+    const size_t P = (size_t)32 << 20, A = 4096, B = P + 2 * A;  // a piece, the O_DIRECT alignment, a buffer
+    struct Piece {
+        int k;
+        size_t at, len;
+    };
+    std::vector<Piece> pcs;
+    for (size_t k = 0; k < y.ng.size(); k++)
+        for (size_t at = 0; at < part; at += P) pcs.push_back({(int)k, at, std::min(P, part - at)});
+    std::map<int, int> dfd;  // shard -> its O_DIRECT descriptor (-1: buffered)
+    for (const RowTable &r : y.ng)
+        if (!dfd.count(r.shard[0])) dfd[r.shard[0]] = ::open(f.paths.at(r.shard[0]).c_str(), O_RDONLY | O_DIRECT);
+    std::vector<uint8_t *> buf(2 * T, nullptr);
+    std::vector<cudaStream_t> st(T, nullptr);
+    std::vector<cudaEvent_t> ev(2 * T, nullptr);
+    bool ok = true;
+    for (int i = 0; ok && i < 2 * T; i++) ok = cudaMallocHost((void **)&buf[i], B) == cudaSuccess && cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) == cudaSuccess;
+    for (int i = 0; ok && i < T; i++) ok = cudaStreamCreateWithFlags(&st[i], cudaStreamNonBlocking) == cudaSuccess;
+    auto release = [&] {
+        for (uint8_t *b : buf)
+            if (b) cudaFreeHost(b);
+        for (cudaEvent_t e : ev)
+            if (e) cudaEventDestroy(e);
+        for (cudaStream_t x : st)
+            if (x) cudaStreamDestroy(x);
+        for (auto &[sh, d] : dfd)
+            if (d >= 0) ::close(d);
+    };
+    if (!ok) {
+        cudaGetLastError();
+        release();
+        return false;
+    }
+    using clk = std::chrono::steady_clock;
+    const clk::time_point t0 = clk::now();
+    std::vector<uint64_t> hsum(pcs.size(), 0);
+    std::vector<double> done(pcs.size(), 0);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::mutex emu;
+    std::string err;
+    auto work = [&](int t) {  // a new thread's current device is device 0, the engine's (as its other threads)
+        bool used[2] = {false, false};
+        for (int c = 0; !failed.load(); c++) {
+            const size_t i = next.fetch_add(1);
+            if (i >= pcs.size()) break;
+            const Piece &p = pcs[i];
+            const RowTable &r = y.ng[p.k];
+            const int b = c & 1, d = dfd[r.shard[0]];
+            if (used[b] && cudaEventSynchronize(ev[2 * t + b]) != cudaSuccess) {
+                std::lock_guard<std::mutex> g(emu);
+                err = "a copy into device memory failed", failed = true;
+                break;
+            }
+            const uint64_t fo = r.off[0] + p.at, a0 = d >= 0 ? fo / A * A : fo, head = fo - a0;
+            const size_t want = d >= 0 ? (head + p.len + A - 1) / A * A : p.len;
+            size_t got = 0;
+            while (got < head + p.len) {
+                const ssize_t n = pread(d >= 0 ? d : r.fd[0], buf[2 * t + b] + got, want - got, (off_t)(a0 + got));
+                if (n <= 0) break;
+                got += (size_t)n;
+            }
+            if (got < head + p.len) {
+                std::lock_guard<std::mutex> g(emu);
+                err = "a read of " + f.paths.at(r.shard[0]) + " came short", failed = true;
+                break;
+            }
+            if (d < 0) posix_fadvise(r.fd[0], (off_t)fo, (off_t)p.len, POSIX_FADV_DONTNEED);
+            const size_t dst = (size_t)p.k * part + p.at;
+            if (check) hsum[i] = qw_ng_piece_sum(buf[2 * t + b] + head, p.len, dst / 8);
+            if (cudaMemcpyAsync((uint8_t *)s.ng_mem + dst, buf[2 * t + b] + head, p.len, cudaMemcpyHostToDevice, st[t]) != cudaSuccess ||
+                cudaEventRecord(ev[2 * t + b], st[t]) != cudaSuccess) {
+                std::lock_guard<std::mutex> g(emu);
+                err = "a copy into device memory could not be queued", failed = true;
+                break;
+            }
+            used[b] = true;
+            done[i] = std::chrono::duration<double>(clk::now() - t0).count();
+        }
+        if (cudaStreamSynchronize(st[t]) != cudaSuccess) {
+            std::lock_guard<std::mutex> g(emu);
+            err = "a copy into device memory failed", failed = true;
+        }
+    };
+    std::vector<std::thread> th;
+    for (int t = 0; t < T; t++) th.emplace_back(work, t);
+    for (std::thread &x : th) x.join();
+    o.read_s = std::chrono::duration<double>(clk::now() - t0).count();
+    o.threads = T, o.pieces = pcs.size();
+    for (auto &[sh, d] : dfd) o.direct += d >= 0;
+    o.shards = (int)dfd.size();
+    release();
+    if (failed) throw std::runtime_error("qwen4_exp: the n-gram table's load (STBL_QW_NG_READ): " + err);
+    o.part_done.assign(y.ng.size(), 0);
+    for (size_t i = 0; i < pcs.size(); i++) o.part_done[pcs[i].k] = std::max(o.part_done[pcs[i].k], done[i]);
+    if (check) {  // the device's sums of the same pieces
+        const clk::time_point tc = clk::now();
+        const int n = (int)pcs.size();
+        std::vector<uint64_t> off(n), len(n), dsum(n);
+        for (int i = 0; i < n; i++) off[i] = (uint64_t)pcs[i].k * part + pcs[i].at, len[i] = pcs[i].len;
+        uint64_t *dd = nullptr;
+        CK(cudaMalloc(&dd, 3 * (size_t)n * sizeof(uint64_t)));
+        CK(cudaMemcpy(dd, off.data(), n * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dd + n, len.data(), n * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        stbl_qw_ng_sum((unsigned long long *)(dd + 2 * n), s.ng_mem, dd, dd + n, n, m->st);
+        CK(cudaMemcpyAsync(dsum.data(), dd + 2 * n, n * sizeof(uint64_t), cudaMemcpyDeviceToHost, m->st));
+        CK(cudaStreamSynchronize(m->st));
+        CK(cudaFree(dd));
+        for (int i = 0; i < n; i++)
+            if (dsum[i] != hsum[i])
+                throw std::runtime_error("qwen4_exp: the n-gram table's piece " + std::to_string(i) + " (part " + std::to_string(pcs[i].k) +
+                                         ", byte " + std::to_string(pcs[i].at) + ") differs in device memory from what was read (STBL_QW_NG_CHECK)");
+        // and 64 spans of 4 KiB at spread places against the shard's mapping itself (the reads' offsets, independent of the sums)
+        std::vector<uint8_t> got(4096);
+        for (int j = 0; j < 64; j++) {
+            const Piece &p = pcs[(size_t)j * pcs.size() / 64];
+            const size_t x = p.len > got.size() ? (size_t)j * 7919 * 8 % (p.len - got.size()) / 8 * 8 : 0, n2 = std::min(got.size(), p.len);
+            const RowTable &r = y.ng[p.k];
+            CK(cudaMemcpy(got.data(), (const uint8_t *)s.ng_mem + (size_t)p.k * part + p.at + x, n2, cudaMemcpyDeviceToHost));
+            if (memcmp(got.data(), f.map[r.shard[0]] + r.off[0] + p.at + x, n2))
+                throw std::runtime_error("qwen4_exp: the n-gram table's part " + std::to_string(p.k) + " at byte " + std::to_string(p.at + x) +
+                                         " differs in device memory from the checkpoint (STBL_QW_NG_CHECK)");
+        }
+        o.check_s = std::chrono::duration<double>(clk::now() - tc).count();
+        o.checked = true;
+    }
+    return true;
+}
+
+// The n-gram table into device memory (s.ng_mem_bytes, qw_fit): qw_ng_mem_read's threads (STBL_QW_NG_READ, the default), or the parts in
+// their order, each copied from the shard's mapping in pieces of 256 MiB whose pages are dropped from the mapping and the page cache
+// right after (the table never sits in the page cache as a whole). The parts must be back to back in the table's row order (part k =
+// rows k R .. (k + 1) R - 1).
+void qw_ng_mem_load(stbl_model *m, QwLayer &y) {
+    QwState &s = *qw_of(m);
+    const StDir &f = m->f;
+    const size_t part = (size_t)s.c.ngram_part_rows * y.ng[0].bytes[0], piece = (size_t)256 << 20, pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (part * y.ng.size() != s.ng_mem_bytes) throw std::runtime_error("qwen4_exp: the n-gram parts do not add up to the table's bytes");
+    using clk = std::chrono::steady_clock;
+    auto secs = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+    const clk::time_point t0 = clk::now();
+    CK(cudaMalloc(&s.ng_mem, s.ng_mem_bytes));
+    g_uploaded += s.ng_mem_bytes;
+    double t_copy = 0, t_drop = 0;
+    std::vector<double> t_part(y.ng.size());  // each part's copies and drops (the threads: from the part before's last piece in to its own)
+    const char *rv = getenv("STBL_QW_NG_READ");
+    if (rv && rv[0] && strcmp(rv, "0") && strcmp(rv, "1"))
+        throw std::runtime_error(std::string("qwen4_exp: STBL_QW_NG_READ=") + rv + " is not a value it takes (0 or 1; unset or empty: 1)");
+    QwNgRead nr;
+    const bool asked = !(rv && !strcmp(rv, "0")), threaded = asked && qw_ng_mem_read(m, y, part, nr);
+    if (threaded) {
+        t_copy = nr.read_s;
+        for (size_t k = 0; k < y.ng.size(); k++) t_part[k] = std::max(0.0, nr.part_done[k] - (k ? nr.part_done[k - 1] : 0.0));
+    } else {
+        for (size_t k = 0; k < y.ng.size(); k++) {
+            const RowTable &r = y.ng[k];
+            const uint8_t *src = f.map[r.shard[0]] + r.off[0];
+            const clk::time_point tk = clk::now();
+            for (size_t at = 0; at < part; at += piece) {
+                const size_t len = std::min(piece, part - at);
+                const clk::time_point ta = clk::now();
+                CK(cudaMemcpy((uint8_t *)s.ng_mem + k * part + at, src + at, len, cudaMemcpyHostToDevice));
+                const clk::time_point tb = clk::now();
+                const uintptr_t a = ((uintptr_t)(src + at) + pg - 1) / pg * pg, b = ((uintptr_t)(src + at + len)) / pg * pg;
+                if (b > a) madvise((void *)a, b - a, MADV_DONTNEED);
+                posix_fadvise(r.fd[0], (off_t)(r.off[0] + at), (off_t)len, POSIX_FADV_DONTNEED);
+                t_copy += secs(ta, tb), t_drop += secs(tb, clk::now());
+            }
+            t_part[k] = secs(tk, clk::now());
+        }
+    }
+    // the parts' seconds summed in 8 bands of consecutive parts (a slowdown that grows as memory fills shows in the later bands)
+    std::string bands;
+    const size_t nb = std::max<size_t>(1, std::min<size_t>(8, t_part.size())), per = std::max<size_t>(1, (t_part.size() + nb - 1) / nb);
+    for (size_t i = 0; i < t_part.size(); i += per) {
+        double t = 0;
+        for (size_t j = i; j < std::min(t_part.size(), i + per); j++) t += t_part[j];
+        char b[32];
+        snprintf(b, sizeof b, "%s%.1f", bands.empty() ? "" : " ", t);
+        bands += b;
+    }
+    char how[256];
+    if (threaded)
+        snprintf(how, sizeof how, "STBL_QW_NG_READ: %zu pieces of 32 MiB read on %d threads, %d of %d shards O_DIRECT; STBL_QW_NG_CHECK: %s",
+                 nr.pieces, nr.threads, nr.direct, nr.shards, nr.checked ? "every piece's sums equal on the host and the device" : "off");
+    else
+        snprintf(how, sizeof how, "STBL_QW_NG_READ: %s, the mapping's copies", asked ? "no pinned buffers or streams" : "0");
+    KqNgHash &e = s.ng_hash;
+    e.ngram = s.c.ngram, e.heads = s.c.ngram_heads, e.eos = s.c.eos;
+    for (int i = 0; i < s.c.ngram; i++) e.mult[i] = y.ng_mult[i];
+    for (int i = 0; i < (s.c.ngram - 1) * s.c.ngram_heads; i++) e.vsz[i] = y.ng_vsz[i], e.off[i] = y.ng_off[i];
+    fprintf(stderr, "stbl: qwen4_exp: n-gram table in device memory: %zu parts, %.2f GiB in %.1f s (copies %.1f s, page drops %.1f s; parts in %zu bands of %zu: "
+                    "%s s); %s%s\n", y.ng.size(), s.ng_mem_bytes / (double)(1LL << 30), secs(t0, clk::now()), t_copy, t_drop, (t_part.size() + per - 1) / per, per,
+            bands.c_str(), how, nr.checked ? (" in " + std::to_string((int)(nr.check_s * 1000)) + " ms").c_str() : "");
+}
+
 void qw_weights(stbl_model *m) {
     const StDir &f = m->f;
     const Cfg &c = m->c;
@@ -705,6 +1100,7 @@ void qw_weights(stbl_model *m) {
             y.ring = dalloc((size_t)h.ring * QKV);
         }
         if (y.ple) qw_ple_weights(m, y, b, r);
+        if (y.ple && s.ng_mem_bytes) qw_ng_mem_load(m, y);
         gate_bf16(l, f, b + "mlp.gate.weight", c.experts, D);
         l.bias_h.assign(c.experts, 0.f);  // no selection bias: the host top k adds zeros (score + 0 is the score)
         y.sh_gate = qw_linear(f, b + "mlp.shared_expert.gate_proj", h.shared_inter, D, r);
@@ -877,6 +1273,7 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kConfig) {
         qw_config(m, g);
         kind = qw_of(m)->kind;
+        qw_of(m)->mtp_hnorm_def = kind == QwKind::kBf16 ? mtp_hnorm_bf16 : 1;
         x_fuse = qw_of(m)->xsw.fuse;
         x_sum_g = qw_of(m)->round->moe_sum == kQwSumGrouped;
         x_old = qw_of(m)->x_old;
@@ -894,6 +1291,7 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     const size_t QKV = 2 * h.lk_heads * h.lhd + h.lv_heads * h.lhd, V = (size_t)h.lv_heads * h.lhd;
     switch (step) {
     case LoadStep::kWeights:
+        if (s.kind == QwKind::kBf16) qw_fit(m, s);
         qw_weights(m);
         // STBL_F11 (default off; 1: the directory beside the checkpoint, its path + ".f11", written by f12conv --format f11; else that
         // directory): the experts' F11 form (core/f11_store.cu checks it and prints its line), read by stbl_f11_cols (qw_f12_gemv) bit
@@ -907,7 +1305,11 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         s.hook_st = m->st, s.hook_rs = true;  // ops/router_softmax.cu: the softmax in place of the declared sigmoid, on this stream
         stbl_router_softmax_set(m->st, c.experts, qw_route_variant(s, 1));
         break;
-    case LoadStep::kRows: {  // the n-gram rows: pinned staging [kMaxPos][16][row], the device rows, the ring
+    case LoadStep::kFiles:
+        if (s.kind == QwKind::kBf16) qw_fit_check(m, s);
+        break;
+    case LoadStep::kRows: {  // the n-gram rows: pinned staging [kMaxPos][16][row], the device rows, the ring (none with the table in memory)
+        if (s.ng_mem) break;
         const size_t per = (size_t)(h.ngram - 1) * h.ngram_heads;
         CK(cudaMallocHost(&s.ng_stage, NP * per * s.ng_row));
         s.ng_dev = dalloc((NP * per * s.ng_row + 3) / 4);
@@ -934,7 +1336,7 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         break;
     }
     case LoadStep::kScratch: {  // GDN, QSA, the shared expert, PLE
-        const int rr = stbl_qw_gdn_rec_row();
+        const int rr = stbl_qw_gdn_rec_row(h.lv_heads);
         s.qkv = dalloc(NP * QKV), s.qkvc = dalloc(NP * QKV), s.z = dalloc(NP * V);
         s.a = dalloc(NP * h.lv_heads), s.b = dalloc(NP * h.lv_heads);
         s.qn = dalloc(NP * h.lk_heads * h.lhd), s.o = dalloc(NP * V), s.go = dalloc(NP * V);
@@ -983,7 +1385,7 @@ void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     case LoadStep::kLate2: {  // the output head's BF16 logits (ops/head_bf16.cu); the 4-bit checkpoint's experts all resident
         stbl_hb_open(m->head, c.vocab, c.dim);  // after head_rows_open (core/engine_load.cu); refuses STBL_HEAD_ROWS
         s.hook_head = m->head;
-        const int miss = s.kind == QwKind::kNvfp4 ? qw_warm(m) : 0;
+        const int miss = s.kind == QwKind::kNvfp4 || s.resident ? qw_warm(m) : 0;  // every expert resident (qw_fit)
         if (miss && s.xsw.sched)  // still exact (every pair before the sum), only slower
             fprintf(stderr, "stbl: qwen4_exp: STBL_QW_X_SCHED with experts read from the drive: their reads no longer overlap the "
                             "resident experts' kernels\n");

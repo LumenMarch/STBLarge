@@ -28,12 +28,14 @@
 //   form 2: kq_qsp_soft<true> also takes the block's P V, kq_qsa_sdpa's P V step verbatim (the same pieces and 8-key groups in
 //     the same order from zero, the same skips and the closing MMA of zeros, the same warp and lane per output; P = bf16(p) of
 //     all 128 columns, +0 at keys not selected as kq_qsa_sdpa's tile; V rows of keys not selected zero), and stores it, rows
-//     0..11, to acc [jk][block][12][256] (fp32 stores and loads keep every bit). kq_qsp_fold then runs the chain per output
+//     0..kG-1, to acc [jk][block][kG][256] (fp32 stores and loads keep every bit). kq_qsp_fold then runs the chain per output
 //     element: the running sum and D as kq_qsp_chain, with the block's P V read back.
 //   form 3: form 2 with the run table (kq_qsp_score's runs) made once a position by kq_qsp_table: the same scan and the same
 //     T, first and end index and run count per run, the same err; kq_qsp_score<true> reads it instead of scanning.
 #pragma once
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 
 #include "models/qwen4_exp/kq_dense.h"
 #include "models/qwen4_exp/kq_qsa_sdpa.cuh"
@@ -48,7 +50,9 @@
 
 namespace qspar {
 
-constexpr int kQh = 24, kKvh = 2, kHd = 256, kG = kQh / kKvh, kB = qsdpa::kBlock;
+// The query heads are each kernel's template parameter kQ (KQ_QH: 24 or 16; a kv head's kG = kQ / 2 of them in the 16 MMA
+// rows, rows kG.. zero as kq_qsa_sdpa's); kQhMax sizes the scratch.
+constexpr int kQhMax = 24, kKvh = 2, kHd = 256, kB = qsdpa::kBlock;
 constexpr int kSelCap = KQ_SEL_CAP, kBlkCap = KQ_SEL_CAP;  // a row's tokens; its key blocks with a selected key (one each at most)
 constexpr int kMaxN = 8;                                   // positions a call (the engine's kMaxPos)
 constexpr int kS = kHd + 8, kX = kB + 4;                   // shared rows (as kq_qsa_sdpa's kS, kX)
@@ -57,13 +61,13 @@ constexpr int kInfo = 96;                                  // a block's row fact
 constexpr int kKR = 256, kIR = 8;                          // the chain's ring: keys, blocks
 constexpr int kDs = kHd / 32;                              // the chain's dim slices (4 warps x 8 dims)
 constexpr int kP = kB + 8;                                 // form 2's P tile row (as kq_qsa_sdpa's kP)
-constexpr int kAcc = kG * kHd;                             // form 2's P V of a block: rows 0..11 x 256 dims
+constexpr int kAccMax = kQhMax / kKvh * kHd;              // form 2's P V of a block at kQhMax: rows 0..11 x 256 dims
 constexpr int kFu = 16;                                    // kq_qsp_fold: blocks whose loads are in flight together
 
 // The key blocks of a call (the grid of kq_qsp_score / kq_qsp_soft; acc's block stride).
 inline int blocks_of(int pos0, int n) { return std::min((pos0 + n - 1) / kB + 1, kBlkCap); }
 // Floats of acc for a call of n positions.
-inline size_t acc_floats(int n, int blocks) { return (size_t)n * kKvh * blocks * kAcc; }
+inline size_t acc_floats(int n, int blocks) { return (size_t)n * kKvh * blocks * kAccMax; }
 
 // Device scratch, per (position j, kv head) jk = 2 j + kv: y [jk][kSelCap][16] (by selection index), P [jk][kSelCap][16] (BF16
 // bits), the block maxima [jk][kBlkCap][16], the row facts [jk][kBlkCap][kInfo]; the run table [j][kBlkCap][4] (T or -1, first
@@ -232,9 +236,11 @@ __global__ void __launch_bounds__(128) kq_qsp_table(Ws ws, const int *sel, const
 }
 
 // Block (run b, kv head, position j), 128 threads. kTab (form 3): the run from kq_qsp_table's table.
-template <bool kTab>
+template <bool kTab, int kQ>
 __global__ void __launch_bounds__(128) kq_qsp_score(Ws ws, const float *q, const uint16_t *kc, const int *sel, const int *nsel, int pos0) {
     pdl_wait();
+    constexpr int kQh = kQ, kG = kQ / kKvh;
+    static_assert(kQ % kKvh == 0 && kG <= 16, "a kv head's query heads in the 16 MMA rows");
     QSP_SMEM(uint16_t, qs, [kG * kS]);
     QSP_SMEM(uint16_t, kb, [4 * 8 * kS]);
     QSP_SMEM(float, xs, [16 * kX]);
@@ -325,9 +331,10 @@ __global__ void __launch_bounds__(128) kq_qsp_score(Ws ws, const float *q, const
 }
 
 // Block (run b, kv head, position j), 128 threads. kPV (forms 2, 3): also the block's P V into acc (vc, pos0 and acc only then).
-template <bool kPV>
+template <bool kPV, int kQ>
 __global__ void __launch_bounds__(128) kq_qsp_soft(Ws ws, const int *sel, const uint16_t *vc, float *acc, int pos0) {
     pdl_wait();
+    constexpr int kG = kQ / kKvh, kAcc = kG * kHd;
     QSP_SMEM(float, xs, [16 * kX]);
     QSP_SMEM(int, tok, [kB]);
     QSP_SMEM(uint16_t, ps, [kPV ? 16 * kP : 8]);       // P of all 128 columns (kq_qsa_sdpa's ps)
@@ -457,9 +464,10 @@ __global__ void __launch_bounds__(128) kq_qsp_soft(Ws ws, const int *sel, const 
 // thread: kq_qsp_chain's walk of the blocks in order with the block's P V read from acc: the running sum (s *= r when the max rose,
 // then qsdpa::block_total), D by qsdpa::out_update; the last block's scaling when it had no selected key; o as kq_qsa_sdpa.
 // The loads of kFu blocks go out together, then their kFu updates in order.
-template <int kEpi>
+template <int kEpi, int kQ>
 __global__ void __launch_bounds__(128) kq_qsp_fold(float *o, Ws ws, const float *acc, const float *gate, int pos0, int blocks) {
     pdl_wait();
+    constexpr int kQh = kQ, kG = kQ / kKvh, kAcc = kG * kHd;
     const int e = blockIdx.x * 128 + threadIdx.x, hr = e / kHd, d = e % kHd, kvh = blockIdx.y, j = blockIdx.z, jk = j * kKvh + kvh;
     const int p = lpos(ws, pos0, j), last = p / kB;
     const size_t at = ((size_t)j * kQh + kvh * kG + hr) * kHd + d;
@@ -516,10 +524,11 @@ __device__ __forceinline__ void chain_issue(int bb, int nvis, int pfb, const uin
 }
 
 // Block (dim slice blockIdx.x: dims 32 x .. 32 x + 31, kv head, position j), 128 threads: warp w the dims 32 x + 8 w .. + 7.
-template <int kEpi>
+template <int kEpi, int kQ>
 __global__ void __launch_bounds__(128) kq_qsp_chain(float *o, Ws ws, const float *gate, const uint16_t *vc, const int *sel, const int *nsel, int pos0,
                                                     int pfb) {
     pdl_wait();
+    constexpr int kQh = kQ, kG = kQ / kKvh;
     QSP_SMEM(uint16_t, rv, [kKR * 32]);
     QSP_SMEM(uint16_t, rp, [kKR * 16]);
     QSP_SMEM(float, ri, [kIR * kInfo]);
@@ -616,31 +625,41 @@ __global__ void __launch_bounds__(128) kq_qsp_chain(float *o, Ws ws, const float
     }
 }
 
-// The launches for positions pos0 .. pos0 + n - 1 (n <= kMaxN); kEpi as kq_qsa_sdpa's; form 1, 2 or 3 (above); pfb form 1's chain L2
-// prefetch distance in blocks (0: none). ws: ws_carve of ws_bytes(); acc (forms 2, 3): acc_floats(n, blocks_of(pos0, n)) floats.
-// lc / lp: a leaf (core/leaf.h; the last column, at a position of the drafts'; -1: none).
-inline void run(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc, const int *sel, const int *nsel, int pos0, int n,
-                int epi, int form, int pfb, const Ws &ws0, float *acc, cudaStream_t st, int lc = -1, int lp = 0) {
-    Ws ws = ws0;
-    ws.lc = lc, ws.lp = lp;
+// The launches for positions pos0 .. pos0 + n - 1 (n <= kMaxN) at kQ query heads; kEpi as kq_qsa_sdpa's; form 1, 2 or 3 (above); pfb
+// form 1's chain L2 prefetch distance in blocks (0: none). ws: ws_carve of ws_bytes(); acc (forms 2, 3): acc_floats(n, blocks_of(pos0, n))
+// floats.
+template <int kQ>
+inline void run_q(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc, const int *sel, const int *nsel, int pos0,
+                  int n, int epi, int form, int pfb, const Ws &ws, float *acc, cudaStream_t st) {
+    constexpr int kAcc = kQ / kKvh * kHd;
     const int blocks = blocks_of(pos0, n);
     const dim3 gb(blocks, kKvh, n);
     if (form == 3) launch(kq_qsp_table, dim3(n), 128, 0, st, ws, sel, nsel, pos0, blocks);
-    if (form == 3) launch(kq_qsp_score<true>, gb, 128, 0, st, ws, q, kc, sel, nsel, pos0);
-    else launch(kq_qsp_score<false>, gb, 128, 0, st, ws, q, kc, sel, nsel, pos0);
+    if (form == 3) launch(kq_qsp_score<true, kQ>, gb, 128, 0, st, ws, q, kc, sel, nsel, pos0);
+    else launch(kq_qsp_score<false, kQ>, gb, 128, 0, st, ws, q, kc, sel, nsel, pos0);
     if (form == 1) {
-        launch(kq_qsp_soft<false>, gb, 128, 0, st, ws, sel, vc, (float *)nullptr, pos0);
+        launch(kq_qsp_soft<false, kQ>, gb, 128, 0, st, ws, sel, vc, (float *)nullptr, pos0);
         const dim3 gc(kDs, kKvh, n);
-        if (epi == 1) launch(kq_qsp_chain<1>, gc, 128, 0, st, o, ws, gate, vc, sel, nsel, pos0, pfb);
-        else if (epi == 2) launch(kq_qsp_chain<2>, gc, 128, 0, st, o, ws, gate, vc, sel, nsel, pos0, pfb);
-        else launch(kq_qsp_chain<0>, gc, 128, 0, st, o, ws, gate, vc, sel, nsel, pos0, pfb);
+        if (epi == 1) launch(kq_qsp_chain<1, kQ>, gc, 128, 0, st, o, ws, gate, vc, sel, nsel, pos0, pfb);
+        else if (epi == 2) launch(kq_qsp_chain<2, kQ>, gc, 128, 0, st, o, ws, gate, vc, sel, nsel, pos0, pfb);
+        else launch(kq_qsp_chain<0, kQ>, gc, 128, 0, st, o, ws, gate, vc, sel, nsel, pos0, pfb);
         return;
     }
-    launch(kq_qsp_soft<true>, gb, 128, 0, st, ws, sel, vc, acc, pos0);
+    launch(kq_qsp_soft<true, kQ>, gb, 128, 0, st, ws, sel, vc, acc, pos0);
     const dim3 gf(kAcc / 128, kKvh, n);
-    if (epi == 1) launch(kq_qsp_fold<1>, gf, 128, 0, st, o, ws, (const float *)acc, gate, pos0, blocks);
-    else if (epi == 2) launch(kq_qsp_fold<2>, gf, 128, 0, st, o, ws, (const float *)acc, gate, pos0, blocks);
-    else launch(kq_qsp_fold<0>, gf, 128, 0, st, o, ws, (const float *)acc, gate, pos0, blocks);
+    if (epi == 1) launch(kq_qsp_fold<1, kQ>, gf, 128, 0, st, o, ws, (const float *)acc, gate, pos0, blocks);
+    else if (epi == 2) launch(kq_qsp_fold<2, kQ>, gf, 128, 0, st, o, ws, (const float *)acc, gate, pos0, blocks);
+    else launch(kq_qsp_fold<0, kQ>, gf, 128, 0, st, o, ws, (const float *)acc, gate, pos0, blocks);
+}
+// run_q at the query heads qh (24 or 16, KQ_QH's instances; another count throws). lc / lp: a leaf (core/leaf.h; the last column, at a
+// position of the drafts'; -1: none).
+inline void run(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc, const int *sel, const int *nsel, int pos0, int n,
+                int qh, int epi, int form, int pfb, const Ws &ws0, float *acc, cudaStream_t st, int lc = -1, int lp = 0) {
+    Ws ws = ws0;
+    ws.lc = lc, ws.lp = lp;
+    if (qh == 24) run_q<24>(o, q, gate, kc, vc, sel, nsel, pos0, n, epi, form, pfb, ws, acc, st);
+    else if (qh == 16) run_q<16>(o, q, gate, kc, vc, sel, nsel, pos0, n, epi, form, pfb, ws, acc, st);
+    else throw std::runtime_error("stbl_qw_qsa_sdpa_par: QSA query heads " + std::to_string(qh) + " has no instance");
 }
 
 // Forms 2, 3: acc (*buf, *cap floats) holds a call of n positions from pos0; grown (freed and allocated anew, 1.25 times the need)

@@ -148,11 +148,11 @@ void qw_gr_up_mix(stbl_model *m, const QwGr &r, const float *N, float *x, float 
     const QwState &s = *qw_of(m);
     const size_t L = s.c.hc_lowrank;
     if (s.upmix && r.up.kind == QwLinKind::kF11 && n <= kMaxPos &&
-        stbl_qw_f11k_upmix(b.G, r.up.w, r.up.rows, r.up.k, b.lra, L, 1, n, x, inj, N, injl, s.round->gr_mix, m->st))
+        stbl_qw_f11k_upmix(b.G, r.up.w, r.up.rows, r.up.k, b.lra, L, 1, n, x, inj, N, injl, (int)m->c.dim, s.round->gr_mix, m->st))
         return;
     qw_lin(m, r.up, b.G, b.lra, L, n, role, b.ws);
-    if (s.mix_plain) return stbl_qw_hc_mix_plain(x, inj, N, b.G, injl, n, s.round->gr_mix, m->st);
-    stbl_qw_hc_mix(x, inj, N, b.G, injl, n, s.round->gr_mix, m->st);
+    if (s.mix_plain) return stbl_qw_hc_mix_plain(x, inj, N, b.G, injl, n, (int)m->c.dim, s.round->gr_mix, m->st);
+    stbl_qw_hc_mix(x, inj, N, b.G, injl, n, (int)m->c.dim, s.round->gr_mix, m->st);
 }
 
 // A Gated Residual site's mix on the grouped norm N [n][hc dim]: the low-rank gate (down, silu(/4), up), the inject projection
@@ -164,11 +164,11 @@ void qw_gr_mix(stbl_model *m, const QwGr &r, const float *N, float *x, float *in
         const QwLinear *l[2] = {&r.down, &r.inject};
         float *y[2] = {b.lr, b.injl};
         qw_lin_group(m, l, y, 2, N, H, n, role, b.ws);
-        stbl_qw_hc_lowrank_act(b.lra, b.lr, n, s.round->gr_mix, m->st);
+        stbl_qw_hc_lowrank_act(b.lra, b.lr, n, s.c.hc_lowrank, s.round->gr_mix, m->st);
         return qw_gr_up_mix(m, r, N, x, inj, b.injl, n, role, b);
     }
     qw_lin(m, r.down, b.lr, N, H, n, role, b.ws);
-    stbl_qw_hc_lowrank_act(b.lra, b.lr, n, s.round->gr_mix, m->st);
+    stbl_qw_hc_lowrank_act(b.lra, b.lr, n, s.c.hc_lowrank, s.round->gr_mix, m->st);
     if (!inj) return qw_gr_up_mix(m, r, N, x, nullptr, nullptr, n, role, b);
     if (s.upmix || s.mix_plain) {  // the inject before the up: the mix's inputs are all in when the up's launch forms it
         qw_lin(m, r.inject, b.injl, N, H, n, role, b.ws);
@@ -176,7 +176,7 @@ void qw_gr_mix(stbl_model *m, const QwGr &r, const float *N, float *x, float *in
     }
     qw_lin(m, r.up, b.G, b.lra, s.c.hc_lowrank, n, role, b.ws);
     qw_lin(m, r.inject, b.injl, N, H, n, role, b.ws);
-    stbl_qw_hc_mix(x, inj, N, b.G, b.injl, n, s.round->gr_mix, m->st);
+    stbl_qw_hc_mix(x, inj, N, b.G, b.injl, n, (int)m->c.dim, s.round->gr_mix, m->st);
 }
 
 // The attention's projections on b.x (graph-safe: nothing depends on the position).
@@ -301,18 +301,19 @@ void qw_attn_mid(stbl_model *m, QwLayer &W, int n, int pos0, const QwBufs &b, fl
     if (!W.qsa) {
         if (s.eng.fuse && n <= h.ring - 3) {  // the convolution and the prep: one launch
             stbl_qw_gdn_conv_prep(b.qkvc, W.ring, b.qkv, W.conv_w, pos0, h.ring, !guess, rec_new, b.qn, b.a, b.b, W.A_log, W.dt_bias, n,
-                                  r.gdn_conv, s.fma_gdn(), m->st, lc, lp);
+                                  h.lv_heads, r.gdn_conv, s.fma_gdn(), m->st, lc, lp);
         } else {
             if (lc >= 0) throw std::runtime_error("qwen4_exp: a leaf runs GDN's convolution fused with its prep (STBL_QW_FUSE)");
-            stbl_qw_gdn_conv(b.qkvc, W.ring, b.qkv, W.conv_w, n, pos0, h.ring, !guess, r.gdn_conv, m->st);
-            stbl_qw_gdn_prep(rec_new, b.qn, b.qkvc, b.a, b.b, W.A_log, W.dt_bias, n, r.gdn_conv, s.fma_gdn(), m->st);
+            stbl_qw_gdn_conv(b.qkvc, W.ring, b.qkv, W.conv_w, n, pos0, h.ring, !guess, h.lv_heads, r.gdn_conv, m->st);
+            stbl_qw_gdn_prep(rec_new, b.qn, b.qkvc, b.a, b.b, W.A_log, W.dt_bias, n, h.lv_heads, r.gdn_conv, s.fma_gdn(), m->st);
         }
         const float *rec_old = s.rec[m->rec_par] + (size_t)W.gidx * s.rec_layer;
-        stbl_qw_gdn_rec(W.S, rec_old, fold, rec_new, b.qn, b.o, n, commit, !guess, s.fma_gdn(), m->st, lc, lc >= 0 ? lp - pos0 - 1 : -1);
+        stbl_qw_gdn_rec(W.S, rec_old, fold, rec_new, b.qn, b.o, n, commit, !guess, h.lv_heads, s.fma_gdn(), m->st, lc,
+                        lc >= 0 ? lp - pos0 - 1 : -1);
         return;
     }
     if (n > kMaxPos) throw std::runtime_error("qwen4_exp: QSA runs at most kMaxPos positions at a time");
-    stbl_qw_qk_post(b.q, b.gate, b.kk, b.qraw, b.kraw, W.q_norm, W.k_norm, s.cs, pos0, n, r.rope, m->st, lc, lp);
+    stbl_qw_qk_post(b.q, b.gate, b.kk, b.qraw, b.kraw, W.q_norm, W.k_norm, s.cs, pos0, n, h.heads, r.rope, m->st, lc, lp);
     stbl_qw_kv_write(W.kc, W.vc, b.kk, b.vraw, pos0, n, r.kv_fp8, r.kv_fp8, m->st);
     stbl_qw_idx_post(b.iq, W.ik, b.iqk, W.idx_qn, s.cs, pos0, n, r.idx_key, m->st, lc, lp);
     const int g0 = pos0 / h.idx_ratio, count = (pos0 + n - (lc >= 0)) / h.idx_ratio - g0;  // the groups these positions complete
@@ -321,7 +322,8 @@ void qw_attn_mid(stbl_model *m, QwLayer &W, int n, int pos0, const QwBufs &b, fl
     // splits by role (vLLM's rows of the call): forward positions as its verification (5 rows: 16), prefill passes of more than
     // 64 positions its direct entry (1), the others 16
     const int sp = !s.qsa_split ? 0 : s.role == QwRole::kPrefillQ && s.pf.n > 64 ? 1 : 16;
-    stbl_qw_qsa_attn(b.go, b.q, b.gate, W.kc, W.vc, s.sel, s.nsel, pos0, n, r.kv_fp8, r.rope, sp, s.qsa_split == 2 ? 12 : 1, s.qsa_ws, m->st, lc, lp);
+    stbl_qw_qsa_attn(b.go, b.q, b.gate, W.kc, W.vc, s.sel, s.nsel, pos0, n, h.heads, r.kv_fp8, r.rope, sp, s.qsa_split == 2 ? h.heads / h.kv_heads : 1,
+                     s.qsa_ws, m->st, lc, lp);
 }
 
 // The attention's output projection into att [n][dim].
@@ -329,7 +331,7 @@ void qw_attn_post(stbl_model *m, const QwLayer &W, int n, QwRole role, const QwB
     const QwState &s = *qw_of(m);
     const size_t V = (size_t)s.c.lv_heads * s.c.lhd, A = (size_t)s.c.heads * s.c.hd;
     if (W.qsa) return qw_lin(m, W.o, att, b.go, A, n, role, b.ws);
-    stbl_qw_gdn_out(b.go, b.o, b.z, W.gnorm, n, s.round->gdn_gate, m->st);
+    stbl_qw_gdn_out(b.go, b.o, b.z, W.gnorm, n, s.c.lv_heads, s.round->gdn_gate, m->st);
     qw_lin(m, W.out, att, b.go, V, n, role, b.ws);
 }
 
@@ -339,9 +341,9 @@ void qw_attn_post(stbl_model *m, const QwLayer &W, int n, QwRole role, const QwB
 void qw_writeback(stbl_model *m, int il, float *Xo, float *N, const float *X, const float *o, const float *inj, int n) {
     const QwState &s = *qw_of(m);
     const int L = m->c.layers;
-    if (il + 1 < L && s.layer[il + 1].ple) return stbl_qw_hc_combine(Xo, X, o, inj, n, s.round->gr_wb_ple, m->st);
+    if (il + 1 < L && s.layer[il + 1].ple) return stbl_qw_hc_combine(Xo, X, o, inj, n, (int)m->c.dim, s.round->gr_wb_ple, m->st);
     const uint16_t *w = il + 1 < L ? s.layer[il + 1].gr[0].norm : s.mixer.norm;
-    stbl_qw_hc_combine_norm(Xo, N, X, o, inj, w, n, s.round->gr_wb, s.fma_cnorm(), m->st);
+    stbl_qw_hc_combine_norm(Xo, N, X, o, inj, w, n, (int)m->c.dim, s.round->gr_wb, s.fma_cnorm(), m->st);
 }
 
 // The attention side's norm when back did not leave it: the first layer (the embeddings) and the PLE layer.
@@ -385,7 +387,7 @@ void QwRecipe::begin(stbl_model *m, const int *tokens, int n) {
     if (s.eng.embed1 && n <= kMaxPos) {  // one launch
         int rows[kMaxPos];
         for (int j = 0; j < n; j++) rows[j] = m->emb.fd[0] >= 0 ? j : tokens[j];
-        return stbl_qw_embed(m->h, m->embed, rows, n, m->st);
+        return stbl_qw_embed(m->h, m->embed, rows, n, (int)c.dim, m->st);
     }
     for (int j = 0; j < n; j++) stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
 }
@@ -410,7 +412,7 @@ void QwRecipe::front(stbl_model *m, int il, int n, int part) {
     const QwBufs b = qw_bufs(s);
     if (part == 0) {
         mark(m, T_HC);
-        if (qw_norm_in_front(W, il)) stbl_qw_hc_norm(s.N, m->h, W.gr[0].norm, n, s.round->rms, m->st);
+        if (qw_norm_in_front(W, il)) stbl_qw_hc_norm(s.N, m->h, W.gr[0].norm, n, (int)m->c.dim, s.round->rms, m->st);
         qw_gr_mix(m, W.gr[0], s.N, s.x, s.inj[0], n, QwRole::kDecode, b);
         mark(m, T_ATTN);
         qw_attn_pre(m, W, n, QwRole::kDecode, b);
@@ -420,7 +422,7 @@ void QwRecipe::front(stbl_model *m, int il, int n, int part) {
     } else {
         qw_attn_post(m, W, n, QwRole::kDecode, b, s.att);
         mark(m, T_HC);
-        stbl_qw_hc_combine_norm(m->res, s.N, m->h, s.att, s.inj[0], W.gr[1].norm, n, s.round->gr_wb, s.fma_cnorm(), m->st);
+        stbl_qw_hc_combine_norm(m->res, s.N, m->h, s.att, s.inj[0], W.gr[1].norm, n, (int)m->c.dim, s.round->gr_wb, s.fma_cnorm(), m->st);
         qw_gr_mix(m, W.gr[1], s.N, m->xn, s.inj[1], n, QwRole::kDecode, b);
     }
 }
@@ -475,10 +477,10 @@ void QwRecipe::shared_ffn(stbl_model *m, int il, const float *x, int n) {
         qw_lin(m, W.sh_gate, s.sg, x, D, n, QwRole::kDecode);
         qw_lin(m, W.sh_up, s.su, x, D, n, QwRole::kDecode);
     }
-    stbl_qw_shared_act(s.smid, s.sg, s.su, n, s.round->shared_act, m->st);
+    stbl_qw_shared_act(s.smid, s.sg, s.su, n, (int)I, s.round->shared_act, m->st);
     qw_lin(m, W.sh_down, m->moe_out, s.smid, I, n, QwRole::kDecode);
     qw_sh_gate(m, W.sh_g, s.sgate, x, D, n);
-    stbl_qw_shared_gate(m->moe_out, m->moe_out, s.sgate, n, s.round->shared_gate, m->st);
+    stbl_qw_shared_gate(m->moe_out, m->moe_out, s.sgate, n, (int)D, s.round->shared_gate, m->st);
 }
 
 // The streams after the last write-back kept for the draft head (hfin4), then the final mixer (back left its norm in N): the
@@ -498,7 +500,7 @@ const float *QwRecipe::lookahead_input(stbl_model *m, int il, const float *res, 
     QwState &s = *qw_of(m);
     if (il + 1 >= m->c.layers) return nullptr;
     const QwLayer &T = s.layer[il + 1];
-    stbl_qw_hc_norm(s.lens_N, res, T.gr[1].norm, n, s.round->rms, m->st);
+    stbl_qw_hc_norm(s.lens_N, res, T.gr[1].norm, n, (int)m->c.dim, s.round->rms, m->st);
     qw_gr_mix(m, T.gr[1], s.lens_N, s.lens_xn, nullptr, n, QwRole::kDecode, qw_bufs(s));
     return s.lens_xn;
 }
@@ -516,13 +518,13 @@ void QwRecipe::guess_front(stbl_model *m, int t, int n) {
     QwLayer &W = s.layer[t];
     QwBufs b = qw_bufs(s);
     b.N = s.sp_N, b.att = s.sp_att;
-    if (qw_norm_in_front(W, t)) stbl_qw_hc_norm(s.sp_N, m->sp_h, W.gr[0].norm, n, s.round->rms, m->st);
+    if (qw_norm_in_front(W, t)) stbl_qw_hc_norm(s.sp_N, m->sp_h, W.gr[0].norm, n, (int)m->c.dim, s.round->rms, m->st);
     qw_gr_mix(m, W.gr[0], s.sp_N, s.x, s.sp_inj, n, QwRole::kDecode, b);
     qw_attn_pre(m, W, n, QwRole::kDecode, b);
     if (W.qsa) guess_save(m, t, m->pos, n);
     qw_attn_mid(m, W, n, m->pos, b, s.rec_guess, m->rec_pend, 0, true);
     if (W.qsa) guess_restore(m);
     qw_attn_post(m, W, n, QwRole::kDecode, b, s.sp_att);
-    stbl_qw_hc_combine_norm(m->sp_h, s.sp_N, m->sp_h, s.sp_att, s.sp_inj, W.gr[1].norm, n, s.round->gr_wb, s.fma_cnorm(), m->st);
+    stbl_qw_hc_combine_norm(m->sp_h, s.sp_N, m->sp_h, s.sp_att, s.sp_inj, W.gr[1].norm, n, (int)m->c.dim, s.round->gr_wb, s.fma_cnorm(), m->st);
     qw_gr_mix(m, W.gr[1], s.sp_N, m->sp_xn, s.sp_inj, n, QwRole::kDecode, b);
 }

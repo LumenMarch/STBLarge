@@ -48,7 +48,7 @@ int stbl_qw_qsa_par_pf() {
 // (qspar::acc_fit: about 12 KB a position, kv head and key block), grown outside captures; a call inside a capture that would need
 // it grown runs form 1 (the same bits).
 void stbl_qw_qsa_sdpa_par_v(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc, const int *sel, const int *nsel,
-                            int pos0, int n, int epi, int form, int pfb, cudaStream_t st, int lc, int lp) {
+                            int pos0, int n, int qh, int epi, int form, int pfb, cudaStream_t st, int lc, int lp) {
     if (n <= 0) return;
     if (n > qspar::kMaxN) throw std::runtime_error("stbl_qw_qsa_sdpa_par: more positions than kMaxPos");
     if (epi < 0 || epi > 2 || pfb < 0 || form < 1 || form > 3) throw std::runtime_error("stbl_qw_qsa_sdpa_par: bad epi, form or prefetch distance");
@@ -68,19 +68,19 @@ void stbl_qw_qsa_sdpa_par_v(float *o, const float *q, const float *gate, const u
         if (fit == 2) throw std::runtime_error("stbl_qw_qsa_sdpa_par: P V scratch allocation failed");
         if (fit == 1) form = 1;
     }
-    qspar::run(o, q, gate, kc, vc, sel, nsel, pos0, n, epi, form, pfb, qspar::ws_carve(base), acc, st, lc, lp);
+    qspar::run(o, q, gate, kc, vc, sel, nsel, pos0, n, qh, epi, form, pfb, qspar::ws_carve(base), acc, st, lc, lp);
 }
 
 // Form 1 with the chain's L2 prefetch distance pfb.
 void stbl_qw_qsa_sdpa_par_pf(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc, const int *sel, const int *nsel,
-                             int pos0, int n, int epi, int pfb, cudaStream_t st) {
-    stbl_qw_qsa_sdpa_par_v(o, q, gate, kc, vc, sel, nsel, pos0, n, epi, 1, pfb, st);
+                             int pos0, int n, int qh, int epi, int pfb, cudaStream_t st) {
+    stbl_qw_qsa_sdpa_par_v(o, q, gate, kc, vc, sel, nsel, pos0, n, qh, epi, 1, pfb, st);
 }
 
 // The form STBL_QW_QSA_PAR names, with the prefetch distance STBL_QW_QSA_PAR_PF gives (stbl_qw_qsa_par_pf).
 void stbl_qw_qsa_sdpa_par(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc, const int *sel, const int *nsel,
-                          int pos0, int n, int epi, cudaStream_t st, int lc, int lp) {
-    stbl_qw_qsa_sdpa_par_v(o, q, gate, kc, vc, sel, nsel, pos0, n, epi, stbl_qw_qsa_par_on(), stbl_qw_qsa_par_pf(), st, lc, lp);
+                          int pos0, int n, int qh, int epi, cudaStream_t st, int lc, int lp) {
+    stbl_qw_qsa_sdpa_par_v(o, q, gate, kc, vc, sel, nsel, pos0, n, qh, epi, stbl_qw_qsa_par_on(), stbl_qw_qsa_par_pf(), st, lc, lp);
 }
 
 }  // extern "C"

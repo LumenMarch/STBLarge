@@ -1,4 +1,4 @@
-// The router's softmax scores (Qwen4Exp: 512 experts, logits that the router's linear layer outputs in BF16). A compile unit of
+// The router's softmax scores (Qwen4Exp: 512 experts; Qwen4Moe: 256; logits that the router's linear layer outputs in BF16). A compile unit of
 // its own with its state, linked after everything else (Makefile QW_LAST). The recipe declares ScoreFn::kSigmoid and calls
 // stbl_router_softmax_set(st, E, variant) at load with its model's stream (again whenever the variant it needs changes); the
 // hooks at the top of stbl_sigmoid / stbl_sigmoid_to (ops/router_sigmoid.cu) then queue this instead for the calls on that
@@ -14,9 +14,10 @@
 // S_0 (G = VPT / EPL runs: for 4, (S_0 + S_2) + (S_1 + S_3)); p_i = e_i / sum or e_i * r. The variant (kernels.h STBL_RS_*)
 // picks EPL, the sum, exp (expf; __expf; ex2.approx.f32(x * log2 e)) and the normalization (IEEE division; times the IEEE
 // reciprocal; times rcp.approx.ftz; div.full.f32):
-// - STBL_RS_TORCH: torch.softmax(logits, dim=-1, dtype=torch.float) on CUDA for 512 values (the BF16 logits converted to fp32,
-//   then aten PersistentSoftmax.cuh softmax_warp_forward: 16 values a lane at t + 32 it, std::exp, max and sum by
-//   warp_reduce, elements / sum): EPL 1, flat, expf, division (Transformers modeling_qwen4_exp.py Qwen4ExpTextTopKRouter).
+// - STBL_RS_TORCH: torch.softmax(logits, dim=-1, dtype=torch.float) on CUDA for 512 or 256 values (the BF16 logits converted to
+//   fp32, then aten PersistentSoftmax.cuh softmax_warp_forward: E / 32 values a lane at t + 32 it (WARP_ITERATIONS = E / 32 for
+//   E <= 1024; 16 at 512, 8 at 256), std::exp, max and sum by warp_reduce, elements / sum): EPL 1, flat, expf, division
+//   (Transformers modeling_qwen4_exp.py Qwen4ExpTextTopKRouter). The other variants: 512 experts only.
 // - STBL_RS_VLLM_TRITON: vLLM's router for at most 128 rows of 512 BF16 logits on compute capability 12.x
 //   (model_executor/layers/fused_moe/router/fused_topk_router.py vllm_topk_softmax -> _sorted_softmax_topk_kernel, 4 warps:
 //   tl.exp(values - tl.max(values)), exps / tl.sum(exps)): taken as Triton's default layout (4 contiguous values a thread,
@@ -106,9 +107,9 @@ extern "C" {
 
 void stbl_router_softmax_set(cudaStream_t st, int E, int variant) {
     const int lg = (variant & 15) - 1, ex = (variant >> 4) & 3;
-    if (variant && (E != 512 || lg < 0 || lg > 3 || ex > 2 || (variant & ~511)))
+    if (variant && ((E != 512 && !(E == 256 && variant == STBL_RS_TORCH)) || lg < 0 || lg > 3 || ex > 2 || (variant & ~511)))
         throw std::runtime_error("stbl_router_softmax_set: E " + std::to_string(E) + ", variant " + std::to_string(variant) +
-                                 " (512 experts; kernels.h STBL_RS_*)");
+                                 " (512 experts, or 256 with STBL_RS_TORCH; kernels.h STBL_RS_*)");
     int i = 0;
     while (i < g_rs_n && g_rs[i].st != st) i++;
     if (!variant) {
@@ -131,6 +132,10 @@ int stbl_rs_take(float *h, const float *s, int n, cudaStream_t st) {
     const int rows = n / r->E, ex = (r->variant >> 4) & 3, norm = (r->variant >> 6) & 3;
     const bool grouped = r->variant & 256;
 #define RSL(l, gr) launch(k_route_softmax<16, 1 << l, gr>, GRID(rows, 8), 256, 0, st, h, s, rows, ex, norm)
+    if (r->E == 256) {  // STBL_RS_TORCH only (stbl_router_softmax_set)
+        launch(k_route_softmax<8, 1, false>, GRID(rows, 8), 256, 0, st, h, s, rows, ex, norm);
+        return 1;
+    }
     switch ((r->variant & 15) - 1) {
         case 0: grouped ? RSL(0, true) : RSL(0, false); break;
         case 1: grouped ? RSL(1, true) : RSL(1, false); break;

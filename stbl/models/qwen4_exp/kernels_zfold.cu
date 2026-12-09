@@ -173,8 +173,8 @@ __device__ __forceinline__ float zf_inj1(float l) {
     return M == kVllm ? l : __fmul_rn(2.f, bf16r(sig_torch(bf16r(__fmul_rn(l, 0.25f)))));
 }
 
-// STBL_QW_MIX_PLAIN: kq_hc_mix's body, the same source
-template <int M>
+// STBL_QW_MIX_PLAIN: kq_hc_mix's body, the same source (kDim: the hidden size's instance, as kq_hc_mix's)
+template <int M, int kDim>
 __global__ void kq_hc_mix_p(float *x, float *inj, const float *N, const float *G, const float *injl) {
     pdl_wait();
     const int j = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
@@ -205,7 +205,7 @@ struct ZfUp {
 };
 
 // f11_dot for NC columns with rb = w (rows / 4) + 4 blockIdx.x (rows == kHc kDim), then the mix of columns 4 blockIdx.x .. + 3
-template <int M, int NC>
+template <int M, int NC, int kDim>
 __device__ __forceinline__ void zf_updot(const ZfUp &b, const uint8_t *esc, int rows, int k, int ro, float4 *tile, uint32_t *se_all) {
     __shared__ float zf_g[NC][kHc][4];  // this block's G: column c, stream s, column 4 blockIdx.x + q
     const int lane = threadIdx.x & 31, j = threadIdx.x & 7, wi = threadIdx.x / 32;
@@ -349,12 +349,12 @@ __device__ __forceinline__ void zf_updot(const ZfUp &b, const uint8_t *esc, int 
     }
 }
 
-template <int M, int NC>
+template <int M, int NC, int kDim>
 __global__ __launch_bounds__(128) void kq_f11k_upmix(const __grid_constant__ ZfUp b, const uint8_t *esc, int rows, int k, int ro) {
     extern __shared__ __align__(16) uint32_t zk_sm[];
     uint32_t *se = zk_sm;
     float4 *tile = reinterpret_cast<float4 *>(zk_sm + 4 * kZfExcW);
-    zf_updot<M, NC>(b, esc, rows, k, ro, tile, se);
+    zf_updot<M, NC, kDim>(b, esc, rows, k, ro, tile, se);
 }
 
 }  // namespace
@@ -385,17 +385,18 @@ int stbl_qw_f11w_pair(float *y0, float *y1, const void *blk0, const void *blk1, 
 }
 
 int stbl_qw_f11k_upmix(float *G, const void *blk, int rows, int k, const float *a, size_t xs, int round_out, int n, float *x, float *inj,
-                       const float *N, const float *injl, int mode, cudaStream_t st) {
-    if (n < 1 || n > 8 || rows != kHcDim || f11::is_w(k) || !f11::shape_k(rows, k) || xs % 4 || (((uintptr_t)blk | (uintptr_t)a) & 15)) return 0;
+                       const float *N, const float *injl, int dim, int mode, cudaStream_t st) {
+    if (n < 1 || n > 8 || rows != kHc * dim || f11::is_w(k) || !f11::shape_k(rows, k) || xs % 4 || (((uintptr_t)blk | (uintptr_t)a) & 15)) return 0;
     const uint8_t *bb = (const uint8_t *)blk, *esc = bb + f11::dense_bytes(rows, k) + (size_t)rows * f11::rec_bytes(k);
     if ((uintptr_t)esc & 3) return 0;
+    if (mode != kHf) kq_vllm_only(dim, "stbl_qw_f11k_upmix");
     const ZfUp b = {bb, a, xs, G, x, inj, N, injl};
     const dim3 grid(rows / 16);
     const size_t smem = 4 * kZfExcW * 4 + 2048 * (size_t)n;
-#define ZFK(c)                                                                                                 \
-    case c:                                                                                                    \
-        if (mode == kHf) launch(kq_f11k_upmix<kHf, c>, grid, 128, smem, st, b, esc, rows, k, round_out);       \
-        else launch(kq_f11k_upmix<kVllm, c>, grid, 128, smem, st, b, esc, rows, k, round_out);                 \
+#define ZFK(c)                                                                                                        \
+    case c:                                                                                                           \
+        if (mode == kHf) KQ_DIM(dim, launch(kq_f11k_upmix<kHf, c, D>, grid, 128, smem, st, b, esc, rows, k, round_out)); \
+        else launch(kq_f11k_upmix<kVllm, c, kVllmDim>, grid, 128, smem, st, b, esc, rows, k, round_out);              \
         break;
     switch (n) {
         ZFK(1) ZFK(2) ZFK(3) ZFK(4) ZFK(5) ZFK(6) ZFK(7) ZFK(8)
@@ -404,12 +405,14 @@ int stbl_qw_f11k_upmix(float *G, const void *blk, int rows, int k, const float *
     return 1;
 }
 
-void stbl_qw_hc_mix_plain(float *x, float *inj, const float *N, const float *G, const float *injl, int n, int mode, cudaStream_t st) {
+void stbl_qw_hc_mix_plain(float *x, float *inj, const float *N, const float *G, const float *injl, int n, int dim, int mode,
+                          cudaStream_t st) {
     if (n <= 0) return;
     cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(GRID(kDim, 256), n), cfg.blockDim = dim3(256), cfg.stream = st;  // no attributes: a plain stream launch
-    const cudaError_t e = mode == kHf ? cudaLaunchKernelEx(&cfg, kq_hc_mix_p<kHf>, x, inj, N, G, injl)
-                                      : cudaLaunchKernelEx(&cfg, kq_hc_mix_p<kVllm>, x, inj, N, G, injl);
+    cfg.gridDim = dim3(GRID(dim, 256), n), cfg.blockDim = dim3(256), cfg.stream = st;  // no attributes: a plain stream launch
+    cudaError_t e = cudaSuccess;
+    if (mode == kHf) KQ_DIM(dim, e = cudaLaunchKernelEx(&cfg, kq_hc_mix_p<kHf, D>, x, inj, N, G, injl));
+    else kq_vllm_only(dim, "stbl_qw_hc_mix_plain"), e = cudaLaunchKernelEx(&cfg, kq_hc_mix_p<kVllm, kVllmDim>, x, inj, N, G, injl);
     if (e != cudaSuccess) throw std::runtime_error(std::string("stbl_qw_hc_mix_plain: launch failed: ") + cudaGetErrorName(e));
 }
 

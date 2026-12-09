@@ -143,13 +143,13 @@ void qw_nvfp4_act2_none(float *mid, const float *gu, const float *w, int cnt, fl
 // STBL_QW_VLLM_XSUM=1 (the old rule): the experts sum as the vLLM build does (kQwRoundVllm.moe_sum): y_e (FC2's slices added in slice order)
 // times the pair's weight, added in rank order in BF16, then the shared expert's output.
 void qw_nvfp4_sum(float *out, const float *eo, const float *shared, const float *w, const int *ids, int n, int K, int dim, cudaStream_t st) {
-    stbl_qw_moe_sum(out, eo, nullptr, shared, w, ids, n, K, kQwRoundVllm.moe_sum, st);
+    stbl_qw_moe_sum(out, eo, nullptr, shared, w, ids, n, K, dim, kQwRoundVllm.moe_sum, st);
 }
 // the layer-wise prefill's form: PfState is complete only at STBL_PART_PREFILL (experts_nvfp4_pf.cu)
 void qw_nvfp4_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);
 void qw_w4a16_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);
 void qw_nvfp4_pf_sum(float *out, const void *eo, const float *shared, const float *w, const int *ids, int n, int K, int dim, cudaStream_t st) {
-    stbl_qw_moe_sum(out, nullptr, (const uint16_t *)eo, shared, w, ids, n, K, kQwRoundVllm.moe_sum, st);
+    stbl_qw_moe_sum(out, nullptr, (const uint16_t *)eo, shared, w, ids, n, K, dim, kQwRoundVllm.moe_sum, st);
 }
 
 // QwRound::moe_sum kQwSumGrouped (the official rule; load.cu qw_off_rules): Transformers' grouped_mm sum, the BF16 experts' own
