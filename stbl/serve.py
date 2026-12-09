@@ -23,7 +23,8 @@ by config.json's model_type; DeepSeek-V4.1: the checkpoint's own encoding/encode
 in the body, else chat_template_kwargs {"enable_thinking", "reasoning_effort"} and reasoning_effort as vLLM takes them, else --default-chat-template-kwargs, else
 none; the reasoning comes back as reasoning_content and as reasoning) and tool
 calls are parsed from its completions (DeepSeek-V4.1: the DSML format); a top-level `tools` list goes on
-the system message (an empty one is added when there is none), as bench_suite.py builds its tool prompts.
+the system message (when there is none, an empty one marked "tools_only": it carries the tools, and a chat format that
+renders a system turn apart from the tools, as GLM-5.3's, renders none for it, as its template does without a system message).
 
 Sessions: a request's "conversation_id" (or the X-Conversation-Id header; the response carries the id it used) keeps that
 conversation's engine state: the next request with that id goes on from it when its prompt's tokens start with that
@@ -1327,7 +1328,7 @@ class Engine:
             return msgs, 0
         if msgs and msgs[0].get("role") == "system":
             return [{**msgs[0], "tools": tools}] + msgs[1:], 0
-        return [{"role": "system", "content": "", "tools": tools}] + msgs, 1
+        return [{"role": "system", "content": "", "tools": tools, "tools_only": True}] + msgs, 1
 
     def chat(self, req, sid, emit, given=True, alive=None):
         """One chat turn in conversation sid. given (the request named it): it goes on from sid's session when the prompt's

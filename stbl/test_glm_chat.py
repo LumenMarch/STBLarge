@@ -139,5 +139,25 @@ if segs[1].startswith("<|observation|>") or not segs[1].startswith("<tool_respon
     print("DIFF replay segments:", [s[:40] for s in segs])
 else:
     print("ok   replay segments")
+# serve.py's prompt for a request with tools: with no system message the template renders no system turn (Engine.with_tools
+# carries the tools on a "tools_only" message), with one the client sent, even an empty one, its own turn
+sys.path.insert(0, HERE)
+from serve import Engine  # noqa: E402
+ask = {"role": "user", "content": "weather?"}
+for name, msgs in (("no system", [ask]), ("empty system", [{"role": "system", "content": ""}, ask])):
+    for mode, end in (("thinking", ""), ("chat", C.THINK_END)):
+        want = official(msgs, TOOLS) + end
+        got = chat.encode(Engine.with_tools(msgs, TOOLS)[0], mode)
+        if got != want:
+            bad += 1
+            print(f"DIFF serve's tools, {name}, {mode}:\n  want {want[-120:]!r}\n  got  {got[-120:]!r}")
+        else:
+            print(f"ok   serve's tools, {name}, {mode}")
+plain = [{**m, "tools_only": False} for m in Engine.with_tools([ask], TOOLS)[0]]  # counter-example: the carrier rendered as a system turn
+if chat.encode(plain, "thinking") == official([ask], TOOLS):
+    bad += 1
+    print("NOT CAUGHT serve's tools: the carrier rendered as a system turn gives the template's text")
+else:
+    print("caught serve's tools: the carrier rendered as a system turn adds a <|system|>")
 print("errors:", bad)
 sys.exit(1 if bad else 0)

@@ -132,6 +132,17 @@ if chat.encode(sys_tools, "chat") != official([{"role": "system", "content": ""}
                                                 "no_think", TOOLS):
     fails += 1
     print("FAIL Chat.encode tools in the system message")
+# serve.py's prompt for a request with tools (Engine.with_tools: on the system message, or on a "tools_only" one when there is
+# none): the template's text of the same messages and tools
+sys.path.insert(0, HERE)
+from serve import Engine  # noqa: E402
+ask = {"role": "user", "content": "weather?"}
+for name, msgs in (("no system", [ask]), ("empty system", [{"role": "system", "content": ""}, ask])):
+    for mode, effort in (("chat", "no_think"), ("thinking", "high")):
+        n += 1
+        if chat.encode(Engine.with_tools(msgs, TOOLS)[0], mode) != official(msgs, effort, TOOLS):
+            fails += 1
+            print(f"FAIL serve's tools, {name}, {mode}")
 print(f"encoder: {n - fails} of {n} renderings equal to chat_template.jinja")
 
 # the parser on the template's own rendering of assistant turns (the completion: what follows the generation prompt)

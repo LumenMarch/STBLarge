@@ -193,5 +193,19 @@ if not segs[1].startswith("\n<|im_start|>user\n<tool_response>") or not segs[0].
     print("DIFF replay segments:", [s[:40] for s in segs])
 else:
     print("ok   replay segments")
+# serve.py's prompt for a request with tools (Engine.with_tools: on the system message, or on a "tools_only" one when there is
+# none): the template's text of the same messages and tools
+sys.path.insert(0, HERE)
+from serve import Engine  # noqa: E402
+ask = {"role": "user", "content": "weather?"}
+for name, msgs in (("no system", [ask]), ("empty system", [{"role": "system", "content": ""}, ask])):
+    for mode, think in (("thinking", True), ("chat", False)):
+        want = official(msgs, TOOLS, think)
+        got = chat.encode(Engine.with_tools(msgs, TOOLS)[0], mode)
+        if got != want:
+            bad += 1
+            print(f"DIFF serve's tools, {name}, {mode}:\n  want {want[-120:]!r}\n  got  {got[-120:]!r}")
+        else:
+            print(f"ok   serve's tools, {name}, {mode}")
 print("errors:", bad)
 sys.exit(1 if bad else 0)

@@ -142,7 +142,7 @@ def encode(msgs, tools=None, effort=None, add_generation_prompt=True, clear_thin
             out += OBSERVATION + _tool_block(msgs, i, end)
             i = end + 1
             continue
-        elif role == "system":
+        elif role == "system" and not m.get("tools_only"):  # tools_only: serve.py's carrier of the tools, no system message
             out += SYSTEM + visible_text(m.get("content"))
         i += 1
     if add_generation_prompt:
