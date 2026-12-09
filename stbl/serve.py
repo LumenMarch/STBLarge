@@ -62,9 +62,13 @@ candidate tokens come from the GPU and the host picks among them by the same ari
 accepts a draft whose probability is at least R times the top token's (Choice), from the full logits: faster, but the output
 may then differ from the model's own (usage.lenient_tokens counts those tokens); at 1 nothing changes. Streams carry
 usage only with "stream_options": {"include_usage": true}, in a last
-chunk with no choices (OpenAI's rule). A stream starts with its first chunk (an error before then is an HTTP error); while it
-waits for the engine or its prompt is prefilled it gets a comment line (": keep-alive") every --heartbeat-s without bytes. A
-client that closes its connection ends its generation at the next verify forward (stream or not).
+chunk with no choices (OpenAI's rule). Requests wait for the engine first come, first served; one whose client leaves while it
+waits leaves the queue. A stream starts with its first chunk, or at once when it has to wait (an error before then is an HTTP
+error); while it waits for the engine or its prompt is prefilled it gets a keep-alive line (": keep-alive"; /v1/messages:
+Anthropic's ping event) every --heartbeat-s without bytes. To an HTTP/1.1 client it is chunked, so one the server never ended
+(its process killed) reads as broken. A stream ends with its last event, or with an error in its own format whose text leads
+with the status (503 on a server shutting down: the requests in progress finish, the waiting ones get it; 500 an engine fault;
+400 the request's). A client that closes its connection ends its generation at the next verify forward (stream or not).
 Logit processors, each only when its key is given (gen_opts.py): logit_bias, min_tokens, bad_words, repetition_penalty,
 frequency_penalty, presence_penalty, dry_* (DRY, greedy or sampled), and min_p, xtc_*, mirostat* with sampling; they take
 the full-logit path, each verified position processed with the output up to it. tool_choice "required" / a named function: the reply is JSON held to the tools' schemas, returned
@@ -94,7 +98,7 @@ import threading
 import time
 import uuid
 from array import array
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -647,6 +651,14 @@ class Choice:
         self.lp.append((tok, float(x[tok] - lse), [(int(i), float(x[i] - lse)) for i in top]))
 
 
+class QueueLeft(Exception):
+    """A request left the queue before its turn: its client went away (gone), or the server is closing."""
+
+    def __init__(self, gone):
+        super().__init__("the client left" if gone else "the server is closing")
+        self.gone = gone
+
+
 class PrefillStopped(Exception):
     """A prefill fed in pieces stopped between two of them (the turn's alive() said no): the engine has what was fed so far."""
 
@@ -761,13 +773,13 @@ class Engine:
         self.logits = np.empty(self.vocab, np.float32)
         self.cur = None                 # the Session whose sequence is in the engine
         self.sessions, self.prefixes = self.store.items, self.store.prefixes
-        self.lock = threading.Lock()
-        self.waiting = 0                # requests waiting for the engine (the cache warm-up yields to them)
+        self.adm = threading.Condition()  # exclusive(): the requests' queue (their numbers, first come first served)
+        self.queue, self.next_no, self.running, self.closing = deque(), 0, False, False
         self.last_sid = None            # the session the current request uses (dropped when the request fails)
         self.last_choice = None         # the current request's Choice (its logprobs, read while streaming)
         self.mets, self.req_t0 = metrics_hist.Metrics(), None  # /metrics' histograms; the current request's arrival time
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
-                         "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0,
+                         "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0, "not_saved": 0,
                          "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
         self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
         self.load_prefixes()
@@ -915,14 +927,52 @@ class Engine:
         self.lib.stbl_stats(self.m, ctypes.byref(h), ctypes.byref(mi))
         return h.value, mi.value
 
+    @property
+    def waiting(self):
+        """Requests waiting for the engine (the cache warm-up yields to them)."""
+        return len(self.queue)
+
+    WAIT_POLL_S = 1.0  # a waiting request asks alive() this often
+
     @contextmanager
-    def exclusive(self, request=True):
-        """The engine for one request (request False: one step of the cache warm-up, which yields to waiting requests):
-        whoever holds it has the engine, cur, the logits buffer and the session store to itself; the rest wait here."""
-        self.waiting += request
-        with self.lock:
-            self.waiting -= request
+    def exclusive(self, request=True, alive=None, waits=None):
+        """The engine for one request, first come first served: whoever holds it has the engine, cur, the logits buffer and the
+        session store to itself; the rest wait here. While a request waits, alive() is asked every WAIT_POLL_S: a client gone
+        leaves the queue (QueueLeft(True)); once the server is closing, the waiting ones leave it (QueueLeft(False)). waits():
+        called once when the request has to wait. request False (a step of the cache warm-up, which yields to waiting requests
+        itself; the exit): as soon as the engine is free."""
+        with self.adm:
+            if request:
+                no = self.next_no
+                self.next_no += 1
+                self.queue.append(no)
+            must = self.running or (request and self.queue[0] != no)
+        try:
+            if must and waits is not None:
+                waits()
+            with self.adm:
+                while self.running or (request and self.queue[0] != no):
+                    if request and self.closing:
+                        raise QueueLeft(False)
+                    self.adm.wait(self.WAIT_POLL_S)
+                    if request and alive is not None and not alive():
+                        raise QueueLeft(True)
+                if request and self.closing:
+                    raise QueueLeft(False)
+                if request:
+                    self.queue.popleft()
+                self.running = True
+        except QueueLeft:
+            with self.adm:
+                self.queue.remove(no)
+                self.adm.notify_all()
+            raise
+        try:
             yield
+        finally:
+            with self.adm:
+                self.running = False
+                self.adm.notify_all()
 
     def shared(self):
         """What /tokenize and /v1/stbl/stats hold (serve_conc.py: no slot)."""
@@ -2192,6 +2242,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, "/v1/completions takes n 1, and logprobs only when not streamed (/v1/chat/completions takes both)")
         stream = bool(req.get("stream")) and path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses")
         self.wlock, self.dead, self.headers_sent, self.last_write = threading.Lock(), False, False, time.time()
+        if path == "/v1/messages":
+            self.ka = b'event: ping\ndata: {"type": "ping"}\n\n'
         stop = threading.Event()
         if stream:
             threading.Thread(target=self.beat, args=(stop,), daemon=True).start()
@@ -2199,58 +2251,80 @@ class Handler(BaseHTTPRequestHandler):
             self.post(req, path, sid, given, stream)
         finally:
             stop.set()
+            self.end_stream()
 
     def post(self, req, path, sid, given, stream):
         eng, t_arr = self.eng, time.time()
         if eng.busy():
-            return self.fail(503, f"The server is busy: {eng.max_queue} requests are waiting (--max-queue). Try again later.")
-        with eng.exclusive():
-            if not self.alive():
+            return self.error_out(path, 503, f"The server is busy: {eng.max_queue} requests are waiting (--max-queue). Try again later.")
+        try:  # a stream that has to wait starts at once (status, headers, a keep-alive line)
+            with eng.exclusive(alive=self.alive, waits=(lambda: self.write(self.ka)) if stream else None):
+                self.engine_turn(eng, req, path, sid, given, stream, t_arr)
+        except QueueLeft as e:
+            if e.gone:
                 return log(f"{sid}: the client left before its turn")
-            eng.counters["requests"] += 1
-            eng.last_sid = sid
-            eng.mets.observe("request_queue_time_seconds", time.time() - t_arr)
-            eng.req_t0 = t_arr
-            try:
-                if path == "/v1/stbl/drop":
-                    eng.hold(sid)
-                    return self.reply(200, {"dropped": eng.drop(sid)})
-                if path == "/v1/stbl/turn":
-                    sess = eng.session(sid, bool(req.get("new")))
-                    eng.switch_to(sess)
-                    out, st = eng.turn(sess, [int(x) for x in req["ids"]], int(req.get("max_tokens") or 512))
-                    log(f"{sid} turn {sess.turns}: {json.dumps(st)}")
-                    return self.reply(200, {"conversation_id": sid, "ids": out, "stats": st})
-                if path == "/v1/completions":
-                    return self.completion(req, sid, stream)
-                if path == "/v1/messages":
-                    return self.messages(req, sid, stream, bool(given))
-                if path == "/v1/responses":
-                    return responses_api.handle(self, sys.modules[__name__], req, sid, stream, bool(given))
-                return self.chat(req, sid, stream, bool(given))
-            except Exception as e:  # noqa: BLE001
-                eng.drop(sid)  # its engine state may be half way: start it over next time
-                eng.drop(eng.last_sid)
-                log(f"{sid} error: {e!r}")
-                code = 400 if isinstance(e, (ValueError, NotImplementedError)) else 500  # NotImplementedError: images
-                with self.wlock:  # an HTTP error unless the stream has started (then an error in it)
-                    started = self.headers_sent
-                    if not started:
-                        try:
-                            self.fail(code, str(e))
-                        except OSError:
-                            pass
-                        self.dead = True  # the heartbeat writes nothing after the reply
-                if started:
-                    if path == "/v1/messages":
-                        self.event("error", anthropic_error(code, str(e)))
-                    elif path == "/v1/responses":
-                        responses_api.stream_error(self, code, str(e))
-                    else:
-                        self.write(f"data: {json.dumps(error(code, str(e)))}\n\n".encode())
-            finally:
-                eng.req_t0 = None
-                eng.mets.observe("e2e_request_latency_seconds", time.time() - t_arr)
+            self.error_out(path, 503, "The server is shutting down (overloaded): send the request again once it is back.")
+
+    def engine_turn(self, eng, req, path, sid, given, stream, t_arr):
+        """The request, holding the engine. A stream ends inside: its last bytes are out before the engine is let go (an exit
+        waits for the engine, not for the stream's thread)."""
+        if not self.alive():
+            return log(f"{sid}: the client left before its turn")
+        eng.counters["requests"] += 1
+        eng.last_sid = sid
+        eng.mets.observe("request_queue_time_seconds", time.time() - t_arr)
+        eng.req_t0 = t_arr
+        try:
+            if path == "/v1/stbl/drop":
+                eng.hold(sid)
+                return self.reply(200, {"dropped": eng.drop(sid)})
+            if path == "/v1/stbl/turn":
+                sess = eng.session(sid, bool(req.get("new")))
+                eng.switch_to(sess)
+                out, st = eng.turn(sess, [int(x) for x in req["ids"]], int(req.get("max_tokens") or 512))
+                log(f"{sid} turn {sess.turns}: {json.dumps(st)}")
+                return self.reply(200, {"conversation_id": sid, "ids": out, "stats": st})
+            if path == "/v1/completions":
+                self.completion(req, sid, stream)
+            elif path == "/v1/messages":
+                self.messages(req, sid, stream, bool(given))
+            elif path == "/v1/responses":
+                responses_api.handle(self, sys.modules[__name__], req, sid, stream, bool(given))
+            else:
+                self.chat(req, sid, stream, bool(given))
+            self.end_stream()
+        except Exception as e:  # noqa: BLE001
+            eng.drop(sid)  # its engine state may be half way: start it over next time
+            eng.drop(eng.last_sid)
+            log(f"{sid} error: {e!r}")
+            self.error_out(path, 400 if isinstance(e, (ValueError, NotImplementedError)) else 500, str(e))  # NotImplementedError: images
+        finally:
+            eng.req_t0 = None
+            eng.mets.observe("e2e_request_latency_seconds", time.time() - t_arr)
+
+    def error_out(self, path, code, msg):
+        """An error: an HTTP error while the stream has not started; after, the error event of the endpoint's stream format, its
+        text led by the status code (as a client words an HTTP error: 503 for what a retry may get past, 500 for the engine's
+        faults, 400 for the request's, the context's length in vLLM's words), then the stream's end. A stream never ends
+        without its last event (finish_reason, [DONE], message_stop, response.completed) or this error."""
+        with self.wlock:
+            started = self.headers_sent
+            if not started:
+                try:
+                    self.fail(code, msg)
+                except OSError:
+                    pass
+                self.dead = True  # the heartbeat writes nothing after the reply
+        if not started:
+            return
+        msg = f"{code} {msg}"
+        if path == "/v1/messages":
+            self.event("error", anthropic_error(code, msg))
+        elif path == "/v1/responses":
+            responses_api.stream_error(self, code, msg)
+        else:
+            self.write(f"data: {json.dumps(error(code, msg))}\n\n".encode())
+        self.end_stream()
 
     def slots(self, sid, req):
         """POST /slots/{id}?action=save | restore | erase, as llama.cpp server's (its slot is a conversation id here):
@@ -2337,8 +2411,11 @@ class Handler(BaseHTTPRequestHandler):
 
     # A stream's bytes go through write(), from the request's thread or its heartbeat (beat): the stream (status 200) starts with
     # the first of them, so an error found before then (a bad request, a full context) is still an HTTP error.
-    headers_sent, dead, last_write, wlock = False, False, 0.0, None
+    # A stream to an HTTP/1.1 client is chunked (Transfer-Encoding), so that one the server could not end (its process killed)
+    # reads as broken, not as a whole stream cut short; end_stream() writes the last chunk.
+    headers_sent, dead, last_write, wlock, chunked = False, False, 0.0, None, False
     heartbeat_s = 15.0  # --heartbeat-s
+    ka = b": keep-alive\n\n"  # the keep-alive line of the endpoint's stream format (do_POST)
 
     def write(self, data):
         """Writes stream bytes, starting the stream first; False once the client is gone."""
@@ -2347,13 +2424,19 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             try:
                 if not self.headers_sent:
+                    self.chunked = self.request_version != "HTTP/1.0"
+                    if self.chunked:
+                        self.protocol_version = "HTTP/1.1"
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
+                    if self.chunked:
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.send_header("Connection", "close")
                     self.end_headers()
                     self.headers_sent = True
                 if data:
-                    self.wfile.write(data)
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if self.chunked else data)
                 self.wfile.flush()
                 self.last_write = time.time()
                 return True
@@ -2361,11 +2444,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.dead = True
                 return False
 
+    def end_stream(self):
+        """The stream's end (a chunked one's last chunk); nothing is written after it."""
+        with self.wlock:
+            if self.headers_sent and not self.dead and self.chunked:
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            self.dead = True
+
     def beat(self, stop):
-        """While the request waits for the engine or its prompt is prefilled, a comment line (": keep-alive", which SSE
-        clients skip) after every heartbeat_s without bytes: clients and proxies that give up on a silent stream keep it."""
-        while not stop.wait(1.0):
-            if time.time() - self.last_write >= self.heartbeat_s and not self.write(b": keep-alive\n\n"):
+        """While the request waits for the engine or its prompt is prefilled, a keep-alive line (ka: a comment line, which SSE
+        clients skip; Anthropic's ping event) after every heartbeat_s without bytes: clients and proxies that give up on a
+        silent stream keep it. Its clock is the stream's own (the last bytes written), not the request's read deadline."""
+        while not stop.wait(min(1.0, self.heartbeat_s)):
+            if time.time() - self.last_write >= self.heartbeat_s and not self.write(self.ka):
                 return
 
     def alive(self):
@@ -2614,6 +2709,12 @@ class Handler(BaseHTTPRequestHandler):
         self.event("message_stop", {"type": "message_stop"})
 
 
+def listen_queue(httpd):
+    """The listen queue at the system's most (socketserver's is 5): many clients at once wait in serve's own queue (first
+    come, first served; --max-queue's 503), not refused by the system."""
+    httpd.socket.listen(socket.SOMAXCONN)
+
+
 def main(prepare=None):
     """prepare (stblarge serve's): called in the loading thread, after the port opens, before the engine loads; it returns the
     checkpoint directory (found, fetched and converted meanwhile: every endpoint answers 503 until the engine is loaded)."""
@@ -2724,12 +2825,15 @@ def main(prepare=None):
         sys.exit(f"stblarge serve: cannot listen on {a.host}:{a.port}: " + (
             "the port is in use (by another server, perhaps another stblarge serve); pick another with --port N"
             if e.errno == errno.EADDRINUSE else (e.strerror or str(e))))
+    listen_queue(httpd)
     httpd.daemon_threads = True
     stop = threading.Event()
 
     def on_signal(signum, frame):
         if not stop.is_set():
             stop.set()
+            if Handler.eng is not None:  # the request in progress finishes; the waiting ones get a 503 (closing)
+                Handler.eng.closing = True
             threading.Thread(target=httpd.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)

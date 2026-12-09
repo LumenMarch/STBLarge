@@ -668,9 +668,10 @@ def conc_engine(srv):
             return bool(self.max_queue) and len(self.queue) >= self.max_queue
 
         @contextmanager
-        def exclusive(self, request=True):
-            """request: admitted when a slot is free (first come, first served), the request's lane for its thread meanwhile.
-            Not a request (the cache warm-up, the exit): when no request runs or waits; admissions held meanwhile."""
+        def exclusive(self, request=True, alive=None, waits=None):
+            """request: admitted when a slot is free (first come, first served), the request's lane for its thread meanwhile;
+            alive / waits / closing as srv.Engine.exclusive's. Not a request (the cache warm-up, the exit): when no request runs or
+            waits; admissions held meanwhile."""
             if not request:
                 with self.adm:
                     while self.active or self.queue or self.held:
@@ -688,11 +689,27 @@ def conc_engine(srv):
                 no = self.next_no
                 self.next_no += 1
                 self.queue.append(no)
-                while self.held or self.queue[0] != no or self.active >= self.nslots:
-                    self.adm.wait()
-                self.queue.popleft()
-                self.active += 1
-                self.adm.notify_all()
+                must = self.held or self.queue[0] != no or self.active >= self.nslots
+            try:
+                if must and waits is not None:
+                    waits()
+                with self.adm:
+                    while self.held or self.queue[0] != no or self.active >= self.nslots:
+                        if self.closing:
+                            raise srv.QueueLeft(False)
+                        self.adm.wait(self.WAIT_POLL_S)
+                        if alive is not None and not alive():
+                            raise srv.QueueLeft(True)
+                    if self.closing:
+                        raise srv.QueueLeft(False)
+                    self.queue.popleft()
+                    self.active += 1
+                    self.adm.notify_all()
+            except srv.QueueLeft:
+                with self.adm:
+                    self.queue.remove(no)
+                    self.adm.notify_all()
+                raise
             lane = Lane(no, t0)
             lane.queue_s = time.time() - t0
             self.tl.lane = lane

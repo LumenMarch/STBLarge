@@ -610,10 +610,12 @@ def handle(h, S, req, sid, stream, given):
 
 
 def stream_error(h, code, msg):
-    """An error after the stream started: the error event, then response.failed."""
+    """An error after the stream started: the error event, then response.failed (of a response with no output when the stream
+    started before it: a keep-alive line while the request waited or its prompt was prefilled)."""
     ev = getattr(h, "resp_events", None)
     if ev is None:
-        return
+        ev = h.resp_events = Events(h, {"id": "resp_" + uuid.uuid4().hex[:24], "object": "response", "created_at": int(time.time()),
+                                        "status": "in_progress", "error": None, "output": []}, None)
     ev.send("error", code=str(code), message=msg, param=None)
     ev.resp.update(status="failed", error={"code": "server_error" if code >= 500 else "invalid_request_error", "message": msg})
     ev.send("response.failed", response=ev.resp)

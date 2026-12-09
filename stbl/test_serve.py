@@ -4730,6 +4730,299 @@ def check_mid_system(ckpt):
         h.close()
 
 
+def raw_req(url, path, body, close_after=None, http10=False, first_by=None):
+    """POSTs on a plain socket: (seconds to the first reply byte or None, the raw reply). close_after: leave that many seconds
+    after sending; first_by: stop reading once that many seconds have passed with a byte read."""
+    host, port = url.split("//")[1].split(":")
+    data = json.dumps(body).encode()
+    s = socket.create_connection((host, int(port)), timeout=60)
+    t0, t1, raw = time.time(), None, b""
+    s.sendall(f"POST {path} HTTP/1.{0 if http10 else 1}\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n"
+              f"Connection: close\r\n\r\n".encode() + data)
+    if close_after is not None:
+        time.sleep(close_after)
+        s.close()
+        return None, b""
+    while True:
+        if first_by is not None:
+            s.settimeout(max(0.01, t0 + first_by - time.time()))
+        try:
+            b = s.recv(65536)
+        except socket.timeout:
+            break
+        if not b:
+            break
+        t1 = t1 or time.time() - t0
+        raw += b
+        if first_by is not None and time.time() - t0 >= first_by:
+            break
+    s.close()
+    return t1, raw
+
+
+def busy_engine(eng, h, n=400, delay=0.02):
+    """A request of n tokens that holds the engine, a verify forward taking delay seconds (in a thread, started)."""
+    eng.fake.step_delay = delay
+    t = threading.Thread(target=lambda: h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "long"}], "max_tokens": n,
+                                                                         "x": "busy"}))
+    script(eng, "x" * (n + 10))
+    t.start()
+    time.sleep(0.3)
+    return t
+
+
+def check_queue(ckpt):
+    import serve
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    try:
+        def order(n=6):
+            got, ts_ = [], []
+            t = busy_engine(eng, h, 150)
+            for i in range(n):
+                th = threading.Thread(target=lambda i=i: (h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": f"q{i}"}],
+                                                                                          "max_tokens": 2}), got.append(i)))
+                th.start()
+                ts_.append(th)
+                time.sleep(0.05)
+            t.join()
+            for th in ts_:
+                th.join()
+            script(eng, None)
+            eng.fake.step_delay = 0.0
+            return got
+        got = order()
+        say("queue.first_come_first_served", got == sorted(got), f"answered in the order {got} (sent 0, 1, 2, ...)")
+        real = serve.Engine.exclusive
+
+        @contextlib.contextmanager
+        def last_first(self, request=True, alive=None, waits=None):  # a queue served from its end
+            with self.adm:
+                no = self.next_no
+                self.next_no += 1
+                if request:
+                    self.queue.append(no)
+                while self.running or (request and self.queue[-1] != no):
+                    self.adm.wait(0.05)
+                if request:
+                    self.queue.remove(no)
+                self.running = True
+            try:
+                yield
+            finally:
+                with self.adm:
+                    self.running = False
+                    self.adm.notify_all()
+        serve.Engine.exclusive = last_first
+        try:
+            got2 = order()
+        finally:
+            serve.Engine.exclusive = real
+        caught("queue.not_in_order", got2 != sorted(got2), f"answered in the order {got2}")
+
+        def left():
+            t = busy_engine(eng, h, 100, 0.1)
+            raw_req(h.url, "/v1/chat/completions", {"messages": [{"role": "user", "content": "gone"}], "max_tokens": 2}, close_after=0.3)
+            waited = []
+            for _ in range(25):
+                waited.append(eng.waiting)
+                time.sleep(0.1)
+            t.join()
+            script(eng, None)
+            eng.fake.step_delay = 0.0
+            return waited
+        w = left()
+        say("queue.gone_leaves", w[0] == 1 and 0 in w and w.index(0) <= 15, f"requests waiting every 0.1 s after the client left: {w}")
+        keep = serve.Handler.alive
+        serve.Handler.alive = lambda self: True
+        try:
+            w2 = left()
+        finally:
+            serve.Handler.alive = keep
+        caught("queue.gone_stays", 0 not in w2, f"{w2}")
+    finally:
+        h.close()
+
+    # the listen queue: 64 clients at once on a server that has not taken any yet are each taken, none refused
+    def connects(backlog):
+        import errno
+        import socketserver
+        d = tempfile.mkdtemp(prefix="stbl-q-", dir="/tmp")
+        path = os.path.join(d, "s")
+        srv = socketserver.UnixStreamServer(path, socketserver.BaseRequestHandler)
+        if backlog:
+            serve.listen_queue(srv)
+        refused, socks = 0, []
+        for _ in range(64):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.setblocking(False)
+            try:
+                c.connect(path)
+            except BlockingIOError as e:  # Linux: a full queue of a Unix socket is EAGAIN (macOS: ECONNREFUSED)
+                refused += e.errno == errno.EAGAIN
+            except OSError:
+                refused += 1
+            socks.append(c)
+        for c in socks:
+            c.close()
+        srv.server_close()
+        os.unlink(path)
+        os.rmdir(d)
+        return refused
+    r = connects(True)
+    say("queue.listen_backlog", r == 0, f"{r} of 64 refused with serve's listen queue")
+    caught("queue.listen_default", connects(False) > 0, "socketserver's queue of 5 refuses some of 64")
+
+
+# ---- streams: start at once when they wait; every way a stream ends is its last event or an error in it (never cut short)
+def sse_data(raw):
+    """The stream's data lines (the chunks' framing taken off) and whether it closed with its last chunk."""
+    head, _, body = raw.partition(b"\r\n\r\n")
+    if b"transfer-encoding: chunked" not in head.lower():
+        return body.decode(errors="replace"), None
+    out, rest, whole = b"", body, False
+    while rest:
+        size, _, rest = rest.partition(b"\r\n")
+        try:
+            n = int(size, 16)
+        except ValueError:
+            break
+        if n == 0:
+            whole = True
+            break
+        out, rest = out + rest[:n], rest[n + 2:]
+    return out.decode(errors="replace"), whole
+
+
+def check_stream_end(ckpt):
+    import http.client
+    import serve
+    eng = make_engine(ckpt, ctx=4096)
+    h = Http(eng)
+    keep_hb = serve.Handler.heartbeat_s
+    serve.Handler.heartbeat_s = 1000.0
+    u = [{"role": "user", "content": "hello"}]
+    ends = {"/v1/chat/completions": ("[DONE]", 'data: {"error"'), "/v1/messages": ("event: message_stop", "event: error"),
+            "/v1/responses": ("response.completed", "response.failed")}
+    body = {"/v1/chat/completions": {"messages": u, "max_tokens": 20}, "/v1/messages": {"messages": u, "max_tokens": 20},
+            "/v1/responses": {"input": "hello", "max_output_tokens": 20}}
+    try:
+        # a stream that waits starts at once (headers, a keep-alive line: Anthropic's ping event)
+        def queued(path, extra=None, first_by=0.8):
+            t = busy_engine(eng, h, 100, 0.05)
+            t1, raw = raw_req(h.url, path, {**body[path], **(extra or {}), "stream": True}, first_by=first_by)
+            t.join()
+            script(eng, None)
+            eng.fake.step_delay = 0.0
+            return t1, raw.decode(errors="replace")
+        r = {p: queued(p) for p in ends}
+        ok = {p: t1 is not None and t1 < 0.5 and raw.startswith("HTTP/1.1 200") and ("event: ping" if p == "/v1/messages" else ": keep-alive") in raw
+              for p, (t1, raw) in r.items()}
+        say("stream.queued_starts_at_once", all(ok.values()), f"{ok}; first byte after {[round(x[0] or -1, 2) for x in r.values()]} s")
+        keep = serve.Engine.exclusive
+        serve.Engine.exclusive = lambda self, request=True, alive=None, waits=None: keep(self, request, alive, None)
+        try:
+            t1, _ = queued("/v1/chat/completions")
+        finally:
+            serve.Engine.exclusive = keep
+        caught("stream.queued_silent", t1 is None, f"first byte after {t1} s")
+
+        # the context's length in vLLM's words (pi reads /maximum context length is \d+ tokens/), as an HTTP 400 and in a stream
+        rx = __import__("re").compile(r"maximum context length is \d+ tokens", __import__("re").I)
+        long_ = {"/v1/chat/completions": {"messages": [{"role": "user", "content": "y" * 5000}], "max_tokens": 4},
+                 "/v1/messages": {"messages": [{"role": "user", "content": "y" * 5000}], "max_tokens": 4},
+                 "/v1/responses": {"input": "y" * 5000, "max_output_tokens": 4}}
+        plain = {p: h.post(p, b) for p, b in long_.items()}
+        inst = {p: sse_data(queued(p, b, None)[1].encode())[0] for p, b in long_.items()}
+        ok = {p: c == 400 and bool(rx.search(json.dumps(r))) for p, (c, r) in plain.items()}
+        ok.update({p + " stream": bool(rx.search(t)) and "400 " in t and ends[p][0] not in t for p, t in inst.items()})
+        say("stream.context_length_words", all(ok.values()), f"{ok}")
+
+        # an engine fault after the first bytes: the error event, its text led by 500, the stream's last chunk; no normal end
+        def fault(path, how="engine"):
+            calls, real = [0], eng.lib.stbl_step_n
+
+            def step(*a):
+                calls[0] += 1
+                return eng.fake._fail("injected fault") if calls[0] == 3 else real(*a)
+            eng.lib.stbl_step_n = step
+            try:
+                _, raw = raw_req(h.url, path, {**body[path], "stream": True})
+            finally:
+                eng.lib.stbl_step_n = real
+            return sse_data(raw)
+        r = {p: fault(p) for p in ends}
+        ok = {p: whole is True and ends[p][1] in t and "500 stbl: injected fault" in t and ends[p][0] not in t
+              and '"finish_reason": "stop"' not in t and '"finish_reason": "length"' not in t for p, (t, whole) in r.items()}
+        say("stream.fault_is_an_error", all(ok.values()), f"{ok}")
+        real_out = serve.Handler.error_out
+        serve.Handler.error_out = lambda self, path, code, msg: None
+        try:
+            t, whole = fault("/v1/chat/completions")
+        finally:
+            serve.Handler.error_out = real_out
+        caught("stream.fault_silent", '{"error"' not in t, "the stream ends with no error in it")
+
+        # the server closing (SIGTERM): the request in progress ends whole; the waiting ones get 503 (overloaded), in their stream
+        res = {}
+        t = busy_engine(eng, h, 100)
+        ths = [threading.Thread(target=lambda: res.__setitem__("s", raw_req(h.url, "/v1/chat/completions", {**body["/v1/chat/completions"], "stream": True}))),
+               threading.Thread(target=lambda: res.__setitem__("p", h.post("/v1/chat/completions", body["/v1/chat/completions"])))]
+        for th in ths:
+            th.start()
+        time.sleep(0.3)
+        eng.closing = True
+        for th in ths:
+            th.join(10)
+        t.join()
+        eng.closing = False
+        script(eng, None)
+        eng.fake.step_delay = 0.0
+        st_, whole = sse_data(res["s"][1])
+        c, rp = res["p"]
+        say("stream.closing_503", "503 The server is shutting down (overloaded)" in st_ and whole and "[DONE]" not in st_ and c == 503
+            and "overloaded" in rp["error"]["message"], f"stream: {st_[-160:]!r}; plain {c}")
+
+        # killed half way (the process gone): an HTTP/1.1 client reads a broken stream, not a whole one cut short
+        def killed(http10):
+            real = serve.Handler.chat_choice
+
+            def cut(self, *a, **k):
+                self.write(b"data: {}\n\n")
+                self.connection.shutdown(socket.SHUT_RDWR)
+                raise SystemExit
+            serve.Handler.chat_choice = cut
+            try:
+                conn = http.client.HTTPConnection(h.url.split("//")[1])
+                if http10:
+                    conn._http_vsn, conn._http_vsn_str = 10, "HTTP/1.0"
+                conn.request("POST", "/v1/chat/completions", json.dumps({**body["/v1/chat/completions"], "stream": True}))
+                try:
+                    conn.getresponse().read()
+                    return "read whole"
+                except http.client.IncompleteRead:
+                    return "broken"
+            finally:
+                serve.Handler.chat_choice = real
+        k11 = run(lambda: killed(False))
+        say("stream.killed_reads_broken", k11 == "broken", f"HTTP/1.1: {k11}")
+        caught("stream.killed_unchunked", run(lambda: killed(True)) == "read whole", "HTTP/1.0 (no chunks): a cut stream reads as whole")
+
+        # max_completion_tokens: chat (and completions) take it; Anthropic and Responses name their own field
+        c1, r1 = h.post("/v1/chat/completions", {"messages": u, "max_completion_tokens": 5})
+        c2, r2 = h.post("/v1/completions", {"prompt": "hello", "max_completion_tokens": 5})
+        c3, r3 = h.post("/v1/messages", {"messages": u, "max_tokens": 5, "max_completion_tokens": 5})
+        c4, r4 = h.post("/v1/responses", {"input": "hello", "max_completion_tokens": 5})
+        ok = (c1 == 200 and r1["usage"]["completion_tokens"] <= 5 and c2 == 200 and r2["usage"]["completion_tokens"] <= 5
+              and c3 == 400 and "max_tokens" in r3["error"]["message"] and c4 == 400 and "max_output_tokens" in r4["error"]["message"])
+        say("stream.max_completion_tokens", ok, f"chat {c1} {r1.get('usage', {}).get('completion_tokens')}, completions {c2}, "
+            f"messages {c3} {str(r3)[:90]}, responses {c4} {str(r4)[:90]}")
+    finally:
+        serve.Handler.heartbeat_s = keep_hb
+        script(eng, None)
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -4748,7 +5041,8 @@ def main():
               "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
               "resume_seq": check_resume_seq,
               "resume_models": check_resume_models, "session_files": check_session_files,
-              "mid_system": check_mid_system}
+              "mid_system": check_mid_system,
+              "queue": check_queue, "stream_end": check_stream_end}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
