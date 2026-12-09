@@ -213,8 +213,9 @@ void qw_attn_pre(stbl_model *m, const QwLayer &W, int n, QwRole role, const QwBu
 // Residual's down and inject in the core's GEMV and in the streamed kernel by turns (A B B A ..., kQwGrRounds of each after one
 // untimed run of each). Each GEMV runs after the kernels a forward runs before it: what a kernel leaves behind changes the next
 // one's time (a span of one kind of launch back to back slows the core's GEMV as no forward does). The pick is gr_pick.h's: the
-// streamed kernel where the core's median exceeds its median by more than the larger of the two arms' interquartile ranges, else the
-// core's GEMV. One line a width (each arm's median and range, the pick) and one with the time it took.
+// streamed kernel where the core's median exceeds its median by more than the timing's noise (the larger of the two kernels' first-half
+// to second-half median differences), else the core's GEMV. Two lines a width (each arm's median and range, the pick; the noise and
+// the rounds) and one with the time it took.
 // On the BF16 checkpoint each layer runs as block_front / block_back do but without the core's MoE (moe_front: the router, the
 // look-ahead, the prefetches; moe: the routed experts and their sum): the shared expert (or the dense FFN) and the write-back stay, so
 // each Gated Residual site keeps the kernels right before and after it (the write-back before the attention side's, the output
@@ -271,6 +272,11 @@ void qw_gr_tune(stbl_model *m, QwState &s) {
         if (p.streamed) s.gr_new |= 1u << n, on += (on.empty() ? "" : " ") + std::to_string(n);
         fprintf(stderr, "stbl: STBL_QW_GR_SEL: n %d: a forward's %d layers %.3f ms (IQR %.3f) with the core's GEMV, %.3f ms (IQR %.3f) "
                         "streamed: %s\n", n, m->c.layers, p.med[0], p.iqr[0], p.med[1], p.iqr[1], p.streamed ? "streamed" : "the core's GEMV");
+        std::string r[2];
+        for (int a = 0; a < 2; a++)
+            for (float x : t[a]) r[a] += (r[a].empty() ? "" : " ") + std::to_string(x).substr(0, 6);
+        fprintf(stderr, "stbl: STBL_QW_GR_SEL: n %d: noise %.3f ms (each kernel's first and second half of its rounds, the larger median "
+                        "difference); rounds in order, the core's GEMV %s, streamed %s\n", n, p.noise, r[0].c_str(), r[1].c_str());
     }
     s.gr_force = -1;
     s.xrun = QwXRun();
