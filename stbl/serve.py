@@ -736,6 +736,8 @@ class Engine:
         self.chunk_streams_only = getattr(a, "prefill_chunk_streams_only", False)  # serve: only a stream's prefill in pieces
         self.pf_rate, self.pf_alive, self.pf_stream = None, None, False  # tokens / s measured on the pieces; the turn's alive() and stream
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
+        self.mid_system = getattr(a, "mid_system", "inline")                         # place_system()
+        self.mid_keeps = keeps_mid_system(self.E)
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
         t0 = time.time()
@@ -1315,6 +1317,10 @@ class Engine:
         except SHAPE_ERRORS as e:
             raise ValueError(f"the chat template cannot render these messages ({type(e).__name__}: {e})") from None
 
+    def placed(self, msgs):
+        """msgs with their system messages placed for this model's template (place_system, --mid-system)."""
+        return place_system(msgs, self.mid_system, self.mid_keeps)
+
     @staticmethod
     def with_tools(msgs, tools):
         if not tools:
@@ -1328,8 +1334,8 @@ class Engine:
         tokens start with its tokens or a checkpoint's; not given: from the kept session whose tokens (or a checkpoint's) the
         prompt starts with (the longest), if any. Otherwise a new sequence, from a prefix snapshot when one fits.
         st["conversation_id"]: the session used."""
-        msgs, tools = req["messages"], req.get("tools") or None
-        check_calls(msgs)
+        check_calls(req["messages"])
+        msgs, tools = self.placed(req["messages"]), req.get("tools") or None
         think = self.think_of(req)
         cap = self.cap_of(req)
         sampler = self.sampler_of(req, int(req.get("_choice") or 0))
@@ -1550,6 +1556,87 @@ def anthropic_error(code, msg):
     return {"type": "error", "error": {"type": ANTHROPIC_ERROR_TYPES.get(code, "api_error"), "message": msg}}
 
 
+REMINDER = ("<system-reminder>\n", "\n</system-reminder>")  # a later system message as a user message (place_system)
+
+
+def system_text(m):
+    """A system message's text: its content string, or its text parts joined (as the chat templates join them); a part of
+    another type (an image, Anthropic's tool_addition) is a ValueError."""
+    c = m.get("content")
+    if c is None or isinstance(c, str):
+        return c or ""
+    if not isinstance(c, list):
+        raise ValueError("a system message's content must be a string or a list of text parts")
+    bad = [p.get("type") if isinstance(p, dict) else type(p).__name__ for p in c if not (isinstance(p, dict) and p.get("type") == "text")]
+    if bad:
+        raise ValueError(f"a system message's content: {bad[0]} parts are not taken (text only)")
+    return "".join(p.get("text") or "" for p in c)
+
+
+def keeps_mid_system(fmt):
+    """Whether the model's chat template renders a system message that follows a user message where it stands (no error,
+    its text after the user's)."""
+    u, s = "probe: the user's text", "probe: the system's text"
+    try:
+        t = fmt.encode([{"role": "user", "content": u}, {"role": "system", "content": s}], "chat")
+    except Exception:  # noqa: BLE001  (the template refuses it)
+        return False
+    return u in t and s in t and t.index(u) < t.index(s)
+
+
+def place_system(msgs, mode, keeps):
+    """Chat messages with their system messages placed for the chat template (--mid-system). The leading system messages
+    (before any other) are the system prompt; a later one is a mid-conversation system message (Anthropic's role "system" in
+    messages; a chat or Responses system / developer message after the conversation has started).
+      inline  keeps (the template renders a later system message where it stands): the messages as sent, each later system
+              message's content as its text. Else the leading ones as one system message (their texts joined by a blank
+              line, as /v1/responses joins them), and each later one a user message in its place:
+              <system-reminder>\\nTEXT\\n</system-reminder> (one with no text: none). One between an assistant's tool calls and
+              their results (the tool messages after it) goes after the last of those results.
+      merge   every system message's text in the leading one, in order, joined by a blank line.
+      reject  a later system message is a ValueError (the template's own answer to it, whatever the model).
+    The result is a function of the messages alone, and placing it again leaves it as it is; a history resent with more
+    messages after it keeps its earlier messages' text (but a system message right after tool calls whose results the
+    request does not have yet: it moves after them once they come)."""
+    k = next((i for i, m in enumerate(msgs) if m.get("role") != "system"), len(msgs))
+    later = any(m.get("role") == "system" for m in msgs[k:])
+    if mode == "reject":
+        if later:
+            raise ValueError("a system message after the conversation's first message: this server takes system messages at the "
+                             "beginning only (--mid-system reject)")
+        return msgs
+    if mode == "merge":
+        if not later and k <= 1:
+            return msgs
+        texts = [system_text(m) for m in msgs if m.get("role") == "system"]
+        return [{"role": "system", "content": "\n\n".join(t for t in texts if t)}] + [m for m in msgs if m.get("role") != "system"]
+    if keeps:
+        if not later:
+            return msgs
+        return msgs[:k] + [{**m, "content": system_text(m)} if m.get("role") == "system" else m for m in msgs[k:]]
+    if not later and k <= 1:
+        return msgs
+    out = [{"role": "system", "content": "\n\n".join(t for t in map(system_text, msgs[:k]) if t)}] if k > 1 else list(msgs[:k])
+    lead, held = len(out), []
+
+    def after(i):  # the role of the first message after i that is not a system message
+        return next((x.get("role") for x in msgs[i + 1:] if x.get("role") != "system"), None)
+    for i in range(k, len(msgs)):
+        m = msgs[i]
+        if m.get("role") == "system":
+            t = system_text(m)
+            prev = out[-1] if len(out) > lead else None
+            gap = after(i) == "tool" and prev is not None and (prev.get("role") == "tool" or prev.get("role") == "assistant"
+                                                                and bool(prev.get("tool_calls")))
+            if t.strip():
+                (held if gap else out).append({"role": "user", "content": REMINDER[0] + t + REMINDER[1]})
+            continue
+        out.append(m)
+        if held and m.get("role") == "tool" and after(i) != "tool":
+            out, held = out + held, []
+    return out + held
+
+
 def tool_results(blocks, calls):
     """A user message's content blocks after an assistant message with tool_use blocks (calls: their ids in order): its
     tool_result blocks as chat's tool messages, in the order of the calls (each one's tool_use_id pairs it), then its other
@@ -1600,8 +1687,13 @@ def anthropic_messages(req):
     def text(c):
         return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
     msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
-    for m in req["messages"]:
+    for i, m in enumerate(req["messages"]):
         c = m.get("content")
+        if m.get("role") == "system":  # a mid-conversation system message (placed by place_system)
+            if m.get("clear_at") not in (None, "next_user_message"):
+                raise ValueError(f"clear_at {json.dumps(m.get('clear_at'))}: \"next_user_message\" is the one taken")
+            if not c or m.get("clear_at") and any(x.get("role") == "user" for x in req["messages"][i + 1:]):
+                continue  # renders nothing: no content (an effort-only message), or turn-scoped and a later user message is there
         if m.get("role") != "assistant" or isinstance(c, str):
             calls = [x["id"] for x in (msgs[-1].get("tool_calls") or [])] if msgs and msgs[-1].get("role") == "assistant" else []
             if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
@@ -2180,7 +2272,7 @@ class Handler(BaseHTTPRequestHandler):
         msgs, tools = from_anthropic(req)
         _, think = anthropic_request(e, req)
         anthropic_format(req)
-        return self.reply(200, {"input_tokens": len(e.tok.encode(e.enc(e.with_tools(msgs, tools)[0], think)))})
+        return self.reply(200, {"input_tokens": len(e.tok.encode(e.enc(e.with_tools(e.placed(msgs), tools)[0], think)))})
 
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
@@ -2195,7 +2287,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/messages/count_tokens":
             return self.count_tokens(req)
         if isinstance(req.get("messages"), list):
-            ids = tok.encode(e.enc(e.with_tools(req["messages"], req.get("tools") or None)[0], e.think_of(req)))
+            ids = tok.encode(e.enc(e.with_tools(e.placed(req["messages"]), req.get("tools") or None)[0], e.think_of(req)))
         else:
             text = req.get("content", req.get("prompt"))
             if not isinstance(text, str):
@@ -2545,6 +2637,12 @@ def main(prepare=None):
                     "directory name); responses carry the request's, else the first")
     ap.add_argument("--responses-store", type=int, default=256, metavar="N",
                     help="/v1/responses: keep the last N responses in memory for previous_response_id and GET /v1/responses/{id} (least recently used dropped; a request with \"store\": false is not kept; 0: none)")
+    ap.add_argument("--mid-system", choices=["inline", "merge", "reject"], default="inline",
+                    help="a system message after the conversation has started (Anthropic's role \"system\" in messages, a later chat "
+                         "or Responses system / developer message): inline (the default) leaves it where it stands, as a system turn "
+                         "when the model's chat template renders one there, else as a user message <system-reminder>...</system-reminder> "
+                         "(after the results when it falls between tool calls and their results); merge puts its text in the leading "
+                         "system message; reject answers 400")
     ap.add_argument("--responses-strict-tools", action="store_true",
                     help="/v1/responses: a tool the API's own servers run (web_search, file_search, mcp, ...) is a 400 instead of "
                          "skipped (logged, not echoed in the response's tools)")
