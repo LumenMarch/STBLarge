@@ -177,6 +177,10 @@ void qw_gr_switches(QwState &s) {
     s.gr_bf16 = gset ? qw_b_switch(s, "STBL_QW_GR_BF16") : s.kind == QwKind::kBf16;
     if (s.kind != QwKind::kBf16) return;  // the 4-bit checkpoint's STBL_QW_GR_SEL: qw_x_switches
     s.gr_sel = qw_b_switch(s, "STBL_QW_GR_SEL");
+    if (s.gr_sel && !s.gr_bf16 && std::find(s.env_set.begin(), s.env_set.end(), std::string("STBL_QW_GR_SEL")) != s.env_set.end()) {
+        s.gr_sel = 0;  // the recipe's default (qw_config) where STBL_QW_GR_BF16=0 is set
+        fprintf(stderr, "stbl: qwen4_exp: STBL_QW_GR_SEL: the recipe's default left off (STBL_QW_GR_BF16=0 is set)\n");
+    }
     if (s.gr_sel && !s.gr_bf16)
         throw std::runtime_error("qwen4_exp: STBL_QW_GR_SEL picks between kernels of the BF16 down and inject: it needs STBL_QW_GR_BF16=1");
     if (s.kind == QwKind::kBf16 && !gset)
@@ -452,7 +456,7 @@ QwFitSum qw_fit_sum(const stbl_model *m, const QwState &s, QwXf xf, const std::s
     return q;
 }
 
-void qw_config(stbl_model *m, const CkptMeta &g) {
+void qw_config(stbl_model *m, const CkptMeta &g, const char *type, const std::vector<const char *> &on) {
     m->rs = std::make_unique<QwState>();
     QwState &s = *qw_of(m);
     m->c.rc = &s.c;
@@ -551,6 +555,14 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
         if (f11_on) fprintf(stderr, "stbl: STBL_F12: off (STBL_F11=%s is %s)\n", f11, dflt ? "the default" : "set");
         else if (qw_res_io_f12_auto(&m->f, dir, sizeof dir)) qw_env_default(s, "STBL_F12", dir);
     }
+    // The recipe's own defaults on the BF16 checkpoint (QwRecipe::bf16_on, its factory's): each switch 1 where the environment says
+    // nothing, for this load (qw_env_default), one line each; =0 off
+    if (s.kind == QwKind::kBf16)
+        for (const char *k : on)
+            if (!getenv(k)) {
+                qw_env_default(s, k, "1");
+                fprintf(stderr, "stbl: qwen4_exp: %s: the %s recipe's default 1 on the BF16 checkpoint, not set (=0 off)\n", k, type);
+            }
     qw_x_switches(s);
     qw_gr_switches(s);
     qw_fold_switches(s);
@@ -1271,7 +1283,7 @@ void qw_gr_tune(stbl_model *m, QwState &s);  // layer.cu (STBL_QW_GR_SEL)
 
 void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kConfig) {
-        qw_config(m, g);
+        qw_config(m, g, type, bf16_on);
         kind = qw_of(m)->kind;
         qw_of(m)->mtp_hnorm_def = kind == QwKind::kBf16 ? mtp_hnorm_bf16 : 1;
         x_fuse = qw_of(m)->xsw.fuse;

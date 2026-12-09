@@ -13,7 +13,7 @@
 
 class QwRecipe final : public Recipe {
    public:
-    explicit QwRecipe(const char *t, int hnorm = 1) : type(t), mtp_hnorm_bf16(hnorm) {}
+    explicit QwRecipe(const char *t, int hnorm = 1, std::vector<const char *> on = {}) : type(t), mtp_hnorm_bf16(hnorm), bf16_on(std::move(on)) {}
     const char *name() const override { return type; }  // the registry's model_type (core/derived_store.cu checks copies against it)
     // the quantization records (quantization_config, top level of config.json) next to text_config's records
     void meta(CkptMeta &g, const std::string &dir) const override;
@@ -57,6 +57,7 @@ class QwRecipe final : public Recipe {
     bool tree_sum = false;         // RouterSpec::sum_rule kRankTree: the BF16 checkpoint unless STBL_QW_SUM_SEQ=1 (likewise)
     const char *type;              // qwen4_exp (Qwen3.8-Flash-Next) or qwen4_moe (Qwen4-35B-A3B: the same classes at other sizes)
     int mtp_hnorm_bf16;            // STBL_QW_MTP_HNORM where unset on the BF16 checkpoint (QwState::mtp_hnorm_def; the factory's)
+    std::vector<const char *> bf16_on;  // switches "1" where unset on the BF16 checkpoint (load.cu qw_config; the factory's)
 };
 
 void QwRecipe::meta(CkptMeta &g, const std::string &dir) const {
@@ -132,5 +133,9 @@ std::unique_ptr<Drafter> qw_mtp_make(stbl_model *m, const CkptMeta &g, uint64_t 
 
 std::unique_ptr<Recipe> qwen4_exp_recipe() { return std::make_unique<QwRecipe>("qwen4_exp"); }
 // Qwen4-35B-A3B: the draft head's pre_fc_norm_hidden as one group by default (STBL_QW_MTP_HNORM 0; the draft head only decides what is
-// guessed, the outputs are the same either way)
-std::unique_ptr<Recipe> qwen4_moe_recipe() { return std::make_unique<QwRecipe>("qwen4_moe", 0); }  // models/qwen4_moe/model.cuh
+// guessed, the outputs are the same either way); on by default, each where its own condition holds (the outputs are the same): the
+// Gated Residual's kernel picked by n at the load (STBL_QW_GR_SEL), the attention's F11 projections of one input in one launch
+// (STBL_QW_F11_MERGE) and the shared expert's gate and up in one (STBL_QW_SHGU), where the forms take them (qw_fold_report's lines)
+std::unique_ptr<Recipe> qwen4_moe_recipe() {  // models/qwen4_moe/model.cuh
+    return std::make_unique<QwRecipe>("qwen4_moe", 0, std::vector<const char *>{"STBL_QW_GR_SEL", "STBL_QW_F11_MERGE", "STBL_QW_SHGU"});
+}
