@@ -462,6 +462,10 @@ def make_copies(ckpt, todo, model, revision, sub, quiet):
             if rc == 0 and st == "done":
                 if quiet:
                     out(f"{s['name']} made: {disk_bytes(d) / 1e9:.1f} GB in {d}")
+                for o in s.get("older", []):
+                    if os.path.isdir(ckpt + o["copy"]):
+                        out(f"{ckpt}{o['copy']} ({o['name']}, {disk_bytes(ckpt + o['copy']) / 1e9:.1f} GB) is no longer read (the engine "
+                            f"reads {d}): it can be deleted")
                 continue
             if quiet:
                 try:
@@ -709,6 +713,7 @@ def list_models(argv):
         todo = [s["name"] for s, st, _ in state if st in ("to do", "stale") and not _elsewhere(s)]
         made = [s for s, st, _ in state if st == "done"]
         spare = [s for s, st, _ in state if st == "not needed" and os.path.isdir(d + s["copy"])]
+        spare += [o for s, st, _ in state if st == "done" for o in s.get("older", []) if os.path.isdir(d + o["copy"])]
         ready = (f"no: download not whole ({len(miss)} files missing; stblarge run {repo or d} resumes it)" if miss
                  else f"yes, after its copies are made ({', '.join(todo)}; stblarge run makes them)" if todo else "yes")
         copies = ", ".join(f"{s['name']} {disk_bytes(d + s['copy']) / 1e9:.1f} GB" for s in made) or ("none needed" if not steps else "none made")
@@ -739,7 +744,8 @@ def list_models(argv):
 #            checkpoint), stblarge run / serve do not look for this copy and stblarge convert says the engine will not read it
 #   until    an intermediate copy, needed only until the step of that name is done (then it can be deleted)
 #   older    the copies an earlier version made in this one's place ({name, copy, done}): while this copy is not made, the engine
-#            reads such a copy where it is made and fits
+#            reads such a copy where it is made and fits; once this copy is made, they are no longer read (the conversion and
+#            stblarge list say they can be deleted)
 # A copy with a manifest counts as made only when it fits: its format line, the checkpoint's shard sizes its manifest names, and
 # the sizes of the files it lists (stat only). One that does not is stale: convert names it and stops, and does not delete it.
 # A model.json (or variant) "revision" pins the Hugging Face revision the engine was checked with: a download takes it.

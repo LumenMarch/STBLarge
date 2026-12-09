@@ -649,6 +649,14 @@ def check_fetch(ckpt, root):
     rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001")
     say("H.older_copy_not_fitting_not_named", rc == 0 and "It runs from the checkpoint's own weights instead" in err, f"rc {rc}")
     open(old, "w").write(fits)
+    # once the copy is made, the older one is said to be deletable: by the conversion and by stblarge list (not before)
+    rc, o, err = w.run(["list"], STBL_OFFICIAL=mine)
+    before = "can be deleted" in o
+    rc, o, err = w.run(["run", mine, *P])
+    gone = re.search(r"\S*FakeConv\.old \(old, [0-9.]+ GB\) is no longer read \(the engine reads \S*FakeConv\.fin\): it can be deleted", err)
+    rc2, o2, _ = w.run(["list"], STBL_OFFICIAL=mine)
+    say("H.older_copy_deletable_once_made", rc == 0 and gone is not None and rc2 == 0 and re.search(r"can be deleted: .*FakeConv\.old \(", o2) is not None
+        and not before, f"rc {rc}; before the copy, list says deletable {before}; the conversion's line {gone is not None}; list rc {rc2}")
 
     # G: serve: the port answers 503 while the model is fetched and converted, then the model answers
     w = World(root, ckpt, "g", shard_kb=384)
