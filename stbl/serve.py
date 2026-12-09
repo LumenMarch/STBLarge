@@ -2709,6 +2709,13 @@ class Handler(BaseHTTPRequestHandler):
         self.event("message_stop", {"type": "message_stop"})
 
 
+def stop_serving(httpd):
+    """(SIGTERM, SIGINT) No new request taken: the accept loop ends and the listening socket closes, so a client that connects
+    now is refused at once (and retries) rather than left in the listen queue while the request in progress finishes."""
+    httpd.shutdown()
+    httpd.server_close()
+
+
 def listen_queue(httpd):
     """The listen queue at the system's most (socketserver's is 5): many clients at once wait in serve's own queue (first
     come, first served; --max-queue's 503), not refused by the system."""
@@ -2834,7 +2841,7 @@ def main(prepare=None):
             stop.set()
             if Handler.eng is not None:  # the request in progress finishes; the waiting ones get a 503 (closing)
                 Handler.eng.closing = True
-            threading.Thread(target=httpd.shutdown, daemon=True).start()
+            threading.Thread(target=stop_serving, args=(httpd,), daemon=True).start()
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 

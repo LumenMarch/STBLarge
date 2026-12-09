@@ -5008,6 +5008,29 @@ def check_stream_end(ckpt):
         say("stream.killed_reads_broken", k11 == "broken", f"HTTP/1.1: {k11}")
         caught("stream.killed_unchunked", run(lambda: killed(True)) == "read whole", "HTTP/1.0 (no chunks): a cut stream reads as whole")
 
+        # SIGTERM: the listening socket closes once the accept loop ends (stop_serving), so a new client is refused at once,
+        # not left in the listen queue while the request in progress finishes
+        def stopped(fn):
+            e2 = make_engine(ckpt, ctx=4096)
+            h2 = Http(e2)
+            t = busy_engine(e2, h2, 60, 0.05)
+            threading.Thread(target=fn, args=(h2.httpd,), daemon=True).start()
+            time.sleep(1.0)
+            host, port = h2.url.split("//")[1].split(":")
+            try:
+                socket.create_connection((host, int(port)), timeout=2).close()
+                new = "taken"
+            except OSError as x:
+                new = type(x).__name__
+            t.join()
+            script(e2, None)
+            h2.close()
+            serve.Handler.eng = eng
+            return new
+        new = stopped(serve.stop_serving)
+        say("stream.sigterm_refuses_new", new == "ConnectionRefusedError", f"a new client after the signal: {new}")
+        caught("stream.sigterm_listen_open", stopped(lambda httpd: httpd.shutdown()) == "taken", "the accept loop ended, the socket left open")
+
         # max_completion_tokens: chat (and completions) take it; Anthropic and Responses name their own field
         c1, r1 = h.post("/v1/chat/completions", {"messages": u, "max_completion_tokens": 5})
         c2, r2 = h.post("/v1/completions", {"prompt": "hello", "max_completion_tokens": 5})
