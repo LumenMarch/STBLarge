@@ -98,6 +98,9 @@ class Tools:
     def __init__(self, chat):
         self.C = C = chat.S  # chat.py's special strings
         self.stops = [C.TOOLCALL_BEGIN]  # where streamed text turns into tool calls
+        # the white space the chat template writes around an answer's parts (<think>\n R \n</think>\n\n C \n\n<tool_call>): before
+        # the end of the thinking, after it, before the first tool call; taken off the parts, the rest of their white space kept
+        self.edges = ("\n", "\n\n", "\n\n")
 
     def _split(self, text):
         """(reasoning, text after it) of a completion, without its end token."""
@@ -109,19 +112,24 @@ class Tools:
         reasoning = ""
         if C.THINK_END in text:
             reasoning, _, text = text.partition(C.THINK_END)
-            reasoning = reasoning.removeprefix(C.THINK_BEGIN)
+            if reasoning.startswith(C.THINK_BEGIN):  # the template writes <think>\n
+                reasoning = reasoning[len(C.THINK_BEGIN):].removeprefix("\n")
         return reasoning, text
 
     def parse(self, text, thinking_mode, tools=None):
         """{"role", "content", "reasoning_content", "tool_calls"} of a completion (the text after the prompt, ending with one of
         the end tokens when the model ended it); tools: the request's, to type the arguments."""
         C = self.C
+        closed = C.THINK_END in text
         reasoning, text = self._split(text)
+        if closed:
+            reasoning, text = reasoning.removesuffix(self.edges[0]), text.removeprefix(self.edges[1])
         calls = []
         if C.TOOLCALL_BEGIN in text:
             text, _, block = text.partition(C.TOOLCALL_BEGIN)
+            text = text.removesuffix(self.edges[2])
             calls = parse_calls(C, C.TOOLCALL_BEGIN + block, tools)
-        return {"role": "assistant", "content": text.strip(), "reasoning_content": reasoning.strip(), "tool_calls": calls}
+        return {"role": "assistant", "content": text, "reasoning_content": reasoning, "tool_calls": calls}
 
     def stream_calls(self, text, tools=None):
         """The calls of a growing completion so far (split_calls, partial), for streaming them as they complete."""

@@ -382,7 +382,7 @@ class Events:
 
     def __init__(self, h, resp, tm):
         self.h, self.resp, self.seq, self.items, self.open, self.tm = h, resp, 0, [], None, tm  # open: the item being streamed
-        self.ws, self.cbuf = "", ""  # the open item's trailing whitespace, held back; a custom call's arguments so far
+        self.cbuf = ""  # a custom call's arguments so far
 
     def send(self, typ, **fields):
         self.h.event(typ, {"type": typ, "sequence_number": self.seq, **fields})
@@ -420,17 +420,13 @@ class Events:
         return it
 
     def delta(self, kind, text, logprobs=None):
-        """Text of the open reasoning / message item (a new one when the open item is another), without the whitespace that
-        starts and ends it (as the parsed message has its texts): leading whitespace dropped, trailing held until more text."""
-        it = self.open if self.open is not None and self.open["type"] == kind else None
-        text = self.ws + text if it is not None else text.lstrip()
-        body = text.rstrip()
-        if not body:
-            self.ws = text if it is not None else ""
+        """Text of the open reasoning / message item (a new one when the open item is another), as the parsed message has it
+        (the stream's Streamer takes off the chat template's white space, Format.edges)."""
+        if not text:
             return
+        it = self.open if self.open is not None and self.open["type"] == kind else None
         if it is None:
             it = self.item(kind)
-        self.ws, text = text[len(body):], body
         oi = len(self.items) - 1
         if kind == "reasoning":
             it["content"][0]["text"] += text
@@ -449,7 +445,7 @@ class Events:
         self.send("response.function_call_arguments.delta", item_id=it["id"], output_index=len(self.items) - 1, delta=piece)
 
     def close(self, status="completed"):
-        it, self.open, self.ws = self.open, None, ""
+        it, self.open = self.open, None
         if it is None:
             return
         oi = self.items.index(it)
@@ -535,7 +531,7 @@ def handle(h, S, req, sid, stream, given):
     if stream:
         ev = h.resp_events = Events(h, resp, tm)
         stopper = S.Stopper.of(chat, eng.tok)
-        sm = S.Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else ())
+        sm = S.Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else (), edges=True)
         lp_sent = [0]
 
         def emit(out):

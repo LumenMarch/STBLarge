@@ -110,6 +110,9 @@ class Format:
         self.tools = _module(self.model_type, "tools").Tools(self.chat)
         self.eos_token, self.thinking_end = self.chat.eos_token, self.chat.thinking_end_token
         self.tool_stops = self.tools.stops
+        # the white space the chat template writes before the end of thinking, after it and before the first tool call (tools.py's
+        # edges; none without): the parsed message's texts are without it, and so are the streamed ones (serve.Streamer)
+        self.edges = getattr(self.tools, "edges", ("", "", ""))
 
     def encode(self, msgs, thinking_mode="chat"):
         return self.chat.encode(msgs, thinking_mode)

@@ -166,7 +166,7 @@ assert chat.encode([{"role": "user", "content": "Hi"}], "thinking").endswith("<|
 # the parser on the template's rendering of an assistant turn with tool calls
 turn = official([{"role": "user", "content": "go"}, {"role": "assistant", "content": "calling", "reasoning_content": "r",
                                                      "tool_calls": CALLS}], TOOLS, add_generation_prompt=False)
-text = turn.split("<|im_start|>assistant\n", 1)[1].removeprefix("<think>").removesuffix("\n")
+text = turn.split("<|im_start|>assistant\n", 1)[1].removeprefix("<think>\n").removesuffix("\n")  # a completion: after the generation prompt (<think>\n)
 r = T.Tools(chat).parse(text, "thinking")
 want_calls = [{"type": "function", "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}} for c in CALLS]
 if r["tool_calls"] != want_calls or r["content"] != "calling" or r["reasoning_content"] != "r":

@@ -1166,14 +1166,14 @@ def check_stop(ckpt):
             return say("stop.string", False, f"code {c} {r}")
         ch = r["choices"][0]
         ids = r["stbl"]["ids"]
-        say("stop.string", ch["message"]["content"] == "alpha beta" and ch["finish_reason"] == "stop" and ch["stop_reason"] == "END"
+        say("stop.string", ch["message"]["content"] == "alpha beta " and ch["finish_reason"] == "stop" and ch["stop_reason"] == "END"
             and FakeTok().decode(ids) == "alpha beta END", f"content {ch['message']['content']!r}, finish {ch['finish_reason']}, "
             f"stop_reason {ch['stop_reason']!r}, the tokens kept {FakeTok().decode(ids)!r} (the engine stops with the D)")
         script(eng, text)
         c, objs, raw = h.stream({"messages": [{"role": "user", "content": "say it, streamed"}], "stop": "END", "max_tokens": 100})
         content = "".join(o["choices"][0]["delta"].get("content", "") for o in objs if isinstance(o, dict) and o.get("choices"))
         fin = [o["choices"][0] for o in objs if isinstance(o, dict) and o.get("choices") and o["choices"][0].get("finish_reason")]
-        say("stop.stream_never_shows", content == "alpha beta" and "EN" not in raw.replace('"END"', "") and fin[0]["finish_reason"] == "stop",
+        say("stop.stream_never_shows", content == "alpha beta " and "EN" not in raw.replace('"END"', "") and fin[0]["finish_reason"] == "stop",
             f"streamed {content!r}, finish {fin[0]['finish_reason']}, stop_reason {fin[0].get('stop_reason')!r}")
         script(eng, "one! two")
         c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "ids"}], "stop_token_ids": [BASE + ord("!")], "max_tokens": 50})
@@ -1872,8 +1872,8 @@ def check_think_cut(ckpt):
         return c1, c2, r1["choices"][0]["message"], joined
 
     c1, c2, msg, st = both({"messages": m, "max_tokens": 12, **TK}, thought + "\n</think>\n\nThe answer.")
-    say("think_cut.split_as_stream", c1 == c2 == 200 and msg["content"] == "" == st["content"] and msg["reasoning_content"] == thought[:12].strip()
-        and st["reasoning_content"].strip() == msg["reasoning_content"],
+    say("think_cut.split_as_stream", c1 == c2 == 200 and msg["content"] == "" == st["content"] and msg["reasoning_content"] == thought[:12]
+        and st["reasoning_content"] == msg["reasoning_content"],
         f"max_tokens 12 inside the thinking: non-stream reasoning {msg['reasoning_content']!r}, content {msg['content']!r}; "
         f"stream reasoning {st['reasoning_content']!r}, content {st['content']!r}")
     c1, c2, msg, st = both({"messages": m, "max_tokens": 300, **TK}, thought + "\n</think>\n\nThe answer.")
@@ -4597,50 +4597,109 @@ def check_mid_system(ckpt):
     got = serve.place_system(msgs, "inline", False)
     say("mid_system.before_image", got == [ms_u("a"), {"role": "assistant", "content": "x"}, ms_r("note"), msgs[3]], f"{got!r:.200}")
 
-    # the answer's white space: streamed, the content and the reasoning are the message's (Engine.parse: without the white
-    # space that starts and ends them, as /v1/responses streams them); chat and Anthropic, without and with thinking
+    # the answer's white space: what each API gives, streamed or not, is the model's text less the white space the chat template
+    # writes around its parts (Qwen3.8: "\n" before </think>, "\n\n" after it and before the first tool call, as vLLM's parsers
+    # take off); chat, Anthropic and Responses alike. A continued answer (continue_final_message, Anthropic's prefill) keeps the
+    # space it starts with, code its indent; an answer sent back with its white space goes on from the session
     e = make_engine(ckpt)
     h = Http(e)
+    think_c, think_a, think_r = {"chat_template_kwargs": {"enable_thinking": True}}, {"thinking": {"type": "enabled"}}, \
+        {"chat_template_kwargs": {"enable_thinking": True}}
+    cases = (("spaced", [ms_u("q spaced")], "  two spaces first, a newline last\n", None, ("", "  two spaces first, a newline last\n")),
+             ("thinking", [ms_u("q thinking")], "plan it\n</think>\n\n The answer.\n", "think", ("plan it", " The answer.\n")),
+             ("indent", [ms_u("q indent")], "    return x\n", None, ("", "    return x\n")),
+             ("continued", [ms_u("q continued"), {"role": "assistant", "content": "The answer is"}], " 42, plainly.\n", "continue",
+              ("", " 42, plainly.\n")),
+             ("before_call", [ms_u("q call")], "Let me look.\n\n" + call_text("get_weather", [("city", "Irvine")]), "tools",
+              ("", "Let me look.")))
+
+    def body(path, m, kind):
+        b = {"messages": m, "max_tokens": 80} if path != "/v1/responses" else {"input": m, "max_output_tokens": 80, "store": False}
+        if kind == "think":
+            b.update(think_a if path == "/v1/messages" else think_c if path == "/v1/chat/completions" else think_r)
+        elif kind == "continue" and path == "/v1/chat/completions":
+            b["continue_final_message"] = True
+        elif kind == "tools":
+            b["tools"] = {"/v1/messages": ATOOLS, "/v1/chat/completions": TOOLS, "/v1/responses": RTOOLS}[path]
+        return b
+
+    def texts(path, b, stream):
+        """(status, (reasoning, answer text)) of one request."""
+        c, r = h.post(path, {**b, "stream": True} if stream else b, raw=stream)
+        if c != 200:
+            return c, str(r)[:120]
+        if stream:
+            evs = sse_events(r)
+            if path == "/v1/chat/completions":
+                ds = [d["choices"][0]["delta"] for _, d in evs if isinstance(d, dict) and d.get("choices")]
+                return c, tuple("".join(d.get(k) or "" for d in ds) for k in ("reasoning_content", "content"))
+            if path == "/v1/messages":
+                ds = [d["delta"] for n, d in evs if n == "content_block_delta"]
+                return c, tuple("".join(d.get(k, "") for d in ds) for k in ("thinking", "text"))
+            return c, tuple("".join(d["delta"] for n, d in evs if n == f"response.{k}.delta") for k in ("reasoning_text", "output_text"))
+        if path == "/v1/chat/completions":
+            m = r["choices"][0]["message"]
+            return c, (m.get("reasoning_content") or "", m.get("content") or "")
+        if path == "/v1/messages":
+            return c, tuple("".join(x.get(k, "") for x in r["content"] if x["type"] == t) for t, k in (("thinking", "thinking"), ("text", "text")))
+        return c, tuple("".join(it["content"][0]["text"] for it in r["output"] if it["type"] == t) for t in ("reasoning", "message"))
+
+    def every(names=None):
+        """{(case, path, stream): (status, texts)} of the cases (Responses takes no prefill: not the continued case)."""
+        got = {}
+        for name, m, scr, kind, _ in cases:
+            if names and name not in names:
+                continue
+            for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path == "/v1/responses" and kind == "continue":
+                    continue
+                for stream in (False, True):
+                    script(e, scr)
+                    got[(name, path, stream)] = texts(path, body(path, m, kind), stream)
+                    script(e, None)
+        return got
     rows, bad = [], []
     try:
-        for name, scr, extra in ((" spaced", "  two spaces first, a newline last\n", {}),
-                                 ("thinking", "plan it\n</think>\n\n The answer.\n", {"thinking_mode": "thinking"})):
-            m = [ms_u(f"q {name}")]
-            script(e, scr)
-            c1, r1 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 80, **extra})
-            script(e, scr)
-            c2, evs, _ = h.stream({"messages": m, "max_tokens": 80, **extra})
-            sc = "".join((x["choices"][0]["delta"].get("content") or "") for x in evs if isinstance(x, dict) and x.get("choices"))
-            sr = "".join((x["choices"][0]["delta"].get("reasoning_content") or "") for x in evs if isinstance(x, dict) and x.get("choices"))
-            msg = r1["choices"][0]["message"]
-            ab = {"messages": m, "max_tokens": 80, **({"thinking": {"type": "enabled"}} if extra else {})}
-            script(e, scr)
-            c3, r3 = h.post("/v1/messages", ab)
-            script(e, scr)
-            c4, raw = h.post("/v1/messages", {**ab, "stream": True}, raw=True)
-            script(e, None)
-            at = "".join(b["text"] for b in r3.get("content", []) if b["type"] == "text")
-            ast = "".join(d["delta"].get("text", "") for n, d in sse_events(raw) if n == "content_block_delta")
-            ok = c1 == c2 == c3 == c4 == 200 and msg["content"] == sc and (msg.get("reasoning_content") or "") == sr and at == ast \
-                and sc == sc.strip() and sc and sr == sr.strip()
-            rows.append(f"{name.strip()}: chat {msg['content']!r} = stream {sc!r}, anthropic {at == ast}")
-            bad += [] if ok else [name]
-        say("mid_system.whitespace", not bad, "; ".join(rows))
+        want = {name: w for name, _, _, _, w in cases}
+        for (name, path, stream), (c, t) in every().items():
+            ok = c == 200 and t == want[name]
+            bad += [] if ok else [f"{name} {path}{' stream' if stream else ''}: {c} {t!r}"]
+        rows.append(f"{len(cases)} cases x 3 APIs x streamed or not: {'all' if not bad else 'not all'} the model's text less the template's")
+        # sent back as it came (its white space too), the answer's conversation goes on from its session
+        script(e, cases[0][2])
+        _, r1 = h.post("/v1/chat/completions", {"messages": cases[0][1], "max_tokens": 80})
+        back = cases[0][1] + [{"role": "assistant", "content": r1["choices"][0]["message"]["content"]}, ms_u("and then?")]
+        script(e, "Then nothing.")
+        c2, r2 = h.post("/v1/chat/completions", {"messages": back, "max_tokens": 80})
+        script(e, None)
+        how = (r2.get("stbl") or {}).get("how", "")
+        rows.append(f"sent back {back[1]['content']!r}: next turn {c2} {how!r}")
+        bad += [] if c2 == 200 and how.startswith("resumed") else [f"sent back: {c2} {how!r}"]
+        say("mid_system.whitespace", not bad, "; ".join(rows + bad[:4]))
+
         keep = serve.Streamer.__init__
 
-        def untrimmed(self, *a, **k):  # counter-example: the stream's text as decoded (the code before)
-            keep(self, *a, **{**k, "trim": False})
-        serve.Streamer.__init__ = untrimmed
+        def raw(self, *a, **k):  # counter-example: the stream's text as decoded
+            keep(self, *a, **{**k, "edges": False})
+        serve.Streamer.__init__ = raw
         try:
-            script(e, "  two spaces first\n")
-            _, r1 = h.post("/v1/chat/completions", {"messages": [ms_u("q")], "max_tokens": 80})
-            script(e, "  two spaces first\n")
-            _, evs, _ = h.stream({"messages": [ms_u("q")], "max_tokens": 80})
-            script(e, None)
-            sc = "".join((x["choices"][0]["delta"].get("content") or "") for x in evs if isinstance(x, dict) and x.get("choices"))
-            caught("mid_system.whitespace_untrimmed", r1["choices"][0]["message"]["content"] != sc, f"{r1['choices'][0]['message']['content']!r} vs {sc!r}")
+            got = every(["thinking"])
         finally:
             serve.Streamer.__init__ = keep
+        caught("mid_system.whitespace_stream_raw", any(t != want["thinking"] for (_, _, s), (_, t) in got.items() if s),
+               f"{ {k[1]: t for k, (_, t) in got.items() if k[2]} }")
+        keep_parse = serve.Engine.parse
+
+        def stripped(self, *a, **k):  # counter-example: every text without the white space that starts and ends it
+            msg = keep_parse(self, *a, **k)
+            return {**msg, "content": (msg.get("content") or "").strip(), "reasoning_content": (msg.get("reasoning_content") or "").strip()}
+        serve.Engine.parse = stripped
+        try:
+            got = every(["continued"])
+        finally:
+            serve.Engine.parse = keep_parse
+        caught("mid_system.whitespace_stripped", any(t != want["continued"] for (_, _, s), (_, t) in got.items() if not s),
+               f"{ {k[1]: t for k, (_, t) in got.items() if not k[2]} }")
     finally:
         script(e, None)
         h.close()

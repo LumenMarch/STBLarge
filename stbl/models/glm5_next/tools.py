@@ -53,4 +53,5 @@ class Tools:
         if C.TOOLCALL_BEGIN in text:
             text, _, block = text.partition(C.TOOLCALL_BEGIN)
             calls = parse_calls(C, C.TOOLCALL_BEGIN + block)
-        return {"role": "assistant", "content": text.strip(), "reasoning_content": reasoning.strip(), "tool_calls": calls}
+        return {"role": "assistant", "content": text, "reasoning_content": reasoning, "tool_calls": calls}  # the template writes
+        # no white space of its own around them (<think>R</think>C<tool_call>): their white space is the model's

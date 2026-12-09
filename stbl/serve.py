@@ -1457,10 +1457,10 @@ class Engine:
         if self.E.thinks(think) and self.E.thinking_end not in text:  # the thinking never closed (cut by max_tokens or a
             # stop): all of it is reasoning, as the stream (Streamer.deltas) and vLLM's reasoning parsers give it
             body = text[:-len(eos)] if text.endswith(eos) else text
-            msg = {"role": "assistant", "content": "", "reasoning_content": body.strip(), "tool_calls": []}
-        if not calls and msg.get("tool_calls"):
+            msg = {"role": "assistant", "content": "", "reasoning_content": body, "tool_calls": []}
+        if not calls and msg.get("tool_calls"):  # the text after the thinking (and the template's white space after it)
             body, end = text[:-len(eos)] if text.endswith(eos) else text, self.E.thinking_end
-            msg["content"], msg["tool_calls"] = (body.partition(end)[2] if end in body else body).strip(), []
+            msg["content"], msg["tool_calls"] = body.partition(end)[2].removeprefix(self.E.edges[1]) if end in body else body, []
         for i, c in enumerate(msg.get("tool_calls") or []):
             c["id"], c["index"] = f"call_{uuid.uuid4().hex[:24]}", i
             if not isinstance(c["function"].get("arguments"), str):
@@ -1994,10 +1994,15 @@ class Streamer:
     """Content (and reasoning) deltas of a growing completion, holding back what may still turn into the tool calls block
     (DeepSeek-V4.1: DSML), a special token or an unfinished character."""
 
-    def __init__(self, eng, think, tools=None, calls=True, stops=(), stop_ids=()):
+    def __init__(self, eng, think, tools=None, calls=True, stops=(), stop_ids=(), edges=False):
         self.eng, self.think, self.sent, self.first = eng, think, {"reasoning_content": 0, "content": 0}, True
         E = eng.E
+        # edges: the reasoning and the answer without the white space the chat template writes around them (Format.edges), as
+        # the parsed message has them (Engine.parse); what may still be that white space waits; the rest of their white space is sent
+        self.edges = E.edges if edges else ("", "", "")
         self.stops = [*(E.tool_stops if calls else []), E.eos_token, *stops]  # stops: the request's stop strings
+        if calls and self.edges[2]:
+            self.stops = [self.edges[2] + s for s in E.tool_stops] + self.stops
         self.stop_ids = frozenset(stop_ids)  # the request's stop tokens: the last token, not shown
         self.tools, self.calls, self.ids, self.args = tools, calls, [], []  # tool calls: their ids, the arguments sent
 
@@ -2035,8 +2040,10 @@ class Streamer:
 
     @staticmethod
     def hold(text, stops):
-        cut = min([text.find(s) for s in stops if s in text] or [len(text)])
-        text = text[:cut]
+        """text up to its first stop (all of it final); without one, less what may be the start of a stop or of a character."""
+        cut = [text.find(s) for s in stops if s in text]
+        if cut:
+            return text[:min(cut)]
         for s in stops:
             for n in range(min(len(s) - 1, len(text)), 0, -1):
                 if text.endswith(s[:n]):
@@ -2050,9 +2057,11 @@ class Streamer:
         text = self.eng.tok.decode([eos if t in ends else t for t in out if t not in self.stop_ids])
         parts = {"content": text}
         if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
-            end = self.eng.E.thinking_end
+            end, (before, after, _) = self.eng.E.thinking_end, self.edges
             r, sep, c = text.partition(end)
-            parts = {"reasoning_content": self.hold(r, [end]) if not sep else r, "content": c if sep else ""}
+            if sep:
+                c = "" if len(c) < len(after) and after.startswith(c) else c.removeprefix(after)
+            parts = {"reasoning_content": self.hold(r, [before + end]) if not sep else r.removesuffix(before), "content": c if sep else ""}
         res = []
         for k, v in parts.items():
             v = self.hold(v, self.stops)
@@ -2414,7 +2423,7 @@ class Handler(BaseHTTPRequestHandler):
             return {**base, "choices": [{"index": i, "delta": delta, "finish_reason": finish, **more}]}
         if stream:
             stopper = Stopper.of(req, eng.tok)
-            sm = Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else ())
+            sm = Streamer(eng, think, tools, calls, stopper.strings if stopper else (), stopper.ids if stopper else (), edges=True)
 
             def emit(out):
                 if sm.first:  # the session is known once the prompt is in: the conversation the request went on with
@@ -2535,7 +2544,7 @@ class Handler(BaseHTTPRequestHandler):
                 cur[0] = None
         if stream:
             stopper = Stopper.of(creq, eng.tok)
-            sm = Streamer(eng, think, tools, calls_on, stopper.strings if stopper else ())
+            sm = Streamer(eng, think, tools, calls_on, stopper.strings if stopper else (), edges=True)
 
             def emit(out):
                 if sm.first:
