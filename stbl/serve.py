@@ -739,6 +739,7 @@ class Engine:
         self.accept_ratio = getattr(a, "draft_accept_ratio", 1.0)                    # ratio_of() when the request does not say
         self.mid_system = getattr(a, "mid_system", "inline")                         # place_system()
         self.mid_keeps = keeps_mid_system(self.E)
+        self.dev_keeps, dev_how = keeps_developer(self.E)                            # placed()
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
         t0 = time.time()
@@ -776,6 +777,7 @@ class Engine:
         if self.mark_on:
             self.mark_s = [float(lib.stbl_state_size(self.m)), None]
         log(f"loaded in {self.load_s:.0f}s, ctx {a.ctx}, lib md5 {self.lib_md5[:8]}, {len(self.prefixes)} prefix snapshots from disk")
+        log(f"developer messages {dev_how}")
 
     # ---- engine calls
     def check(self, r):
@@ -1319,7 +1321,11 @@ class Engine:
             raise ValueError(f"the chat template cannot render these messages ({type(e).__name__}: {e})") from None
 
     def placed(self, msgs):
-        """msgs with their system messages placed for this model's template (place_system, --mid-system)."""
+        """msgs with their system messages placed for this model's template (place_system, --mid-system). A developer message
+        (OpenAI's newer name for a system message) goes to a template that renders that role as it is (keeps_developer), and is
+        a system message for one that refuses or drops it."""
+        if not self.dev_keeps:
+            msgs = [{**m, "role": "system"} if m.get("role") == "developer" else m for m in msgs]
         return place_system(msgs, self.mid_system, self.mid_keeps)
 
     @staticmethod
@@ -1585,10 +1591,25 @@ def keeps_mid_system(fmt):
     return u in t and s in t and t.index(u) < t.index(s)
 
 
+def keeps_developer(fmt):
+    """(keeps, how): whether the model's chat template renders a message of role developer, first and after a user message:
+    without an error and with its text in the prompt (a turn of its own). A template that refuses the role (an error) or
+    drops the message (its text not in the prompt) gets it as a system message (Engine.placed); how says which, for the log."""
+    d, u = {"role": "developer", "content": "probe: the developer's text"}, {"role": "user", "content": "probe: the user's text"}
+    try:
+        shown = [d["content"] in fmt.encode(m, "chat") for m in ([d, u], [u, d, u])]
+    except Exception as e:  # noqa: BLE001  (the template refuses it)
+        return False, f"as system messages: the chat template refuses the role ({type(e).__name__}: {str(e)[:80]})"
+    if not all(shown):
+        return False, "as system messages: the chat template drops their text"
+    return True, "as sent: the chat template renders the role"
+
+
 def place_system(msgs, mode, keeps):
     """Chat messages with their system messages placed for the chat template (--mid-system). The leading system messages
     (before any other) are the system prompt; a later one is a mid-conversation system message (Anthropic's role "system" in
-    messages; a chat or Responses system / developer message after the conversation has started).
+    messages; a chat or Responses system message after the conversation has started, a developer message where it is one:
+    Engine.placed).
       inline  keeps (the template renders a later system message where it stands): the messages as sent, each later system
               message's content as its text. Else the leading ones as one system message (their texts joined by a blank
               line, as /v1/responses joins them), and each later one a user message in its place:
@@ -2640,7 +2661,8 @@ def main(prepare=None):
                     help="/v1/responses: keep the last N responses in memory for previous_response_id and GET /v1/responses/{id} (least recently used dropped; a request with \"store\": false is not kept; 0: none)")
     ap.add_argument("--mid-system", choices=["inline", "merge", "reject"], default="inline",
                     help="a system message after the conversation has started (Anthropic's role \"system\" in messages, a later chat "
-                         "or Responses system / developer message): inline (the default) leaves it where it stands, as a system turn "
+                         "or Responses system message, a later developer message where the model's chat template refuses or drops "
+                         "that role): inline (the default) leaves it where it stands, as a system turn "
                          "when the model's chat template renders one there, else as a user message <system-reminder>...</system-reminder> "
                          "(after the results when it falls between tool calls and their results); merge puts its text in the leading "
                          "system message; reject answers 400")

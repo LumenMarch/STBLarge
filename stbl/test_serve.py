@@ -2593,14 +2593,14 @@ def check_responses(ckpt):
         # counter-examples
         keep = responses_api.to_messages
 
-        def unmerged(items):  # every function_call its own assistant message
+        def unmerged(items, dev="system"):  # every function_call its own assistant message
             msgs = []
             for it in items:
                 if it.get("type") == "function_call":
                     msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": it["call_id"], "type": "function",
                                                                                    "function": {"name": it["name"], "arguments": it["arguments"]}}]})
                 else:
-                    msgs += keep([it])
+                    msgs += keep([it], dev)
             return msgs
         responses_api.to_messages = unmerged
         try:
@@ -2610,8 +2610,8 @@ def check_responses(ckpt):
             responses_api.to_messages = keep
         keep = responses_api.to_chat
 
-        def carried(req, store, tm):  # the previous response's instructions carried over
-            ch, conv = keep(req, store, tm)
+        def carried(req, store, tm, dev="system"):  # the previous response's instructions carried over
+            ch, conv = keep(req, store, tm, dev)
             if req.get("previous_response_id"):
                 ch["messages"] = [{"role": "system", "content": "Be brief."}] + ch["messages"]
             return ch, conv
@@ -4186,13 +4186,16 @@ def special_tokens(specials, eos_ids):
 # ---- the other models' chat formats (stand-in checkpoints; DeepSeek: the stand-in encoding of check_thinks, not the real one):
 # a named conversation of five turns (a whole answer that ends with the model's own end token, one cut by a stop string, one by
 # max_tokens, one in its reasoning, then a whole one) holds at each answer's start the tokens of a new request of the same messages
+HY_SPECIALS = ["<｜hy_start:opensource｜>", "<｜hy_end:opensource｜>", "<｜hy_middle:opensource｜>", "<think:opensource>", "</think:opensource>",
+               "<tool_calls:opensource>", "</tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>",
+               "<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>",
+               "<tool_response:opensource>", "</tool_response:opensource>", "<｜reasoning_mode:opensource｜>"]
+
+
 def check_resume_models(ckpt):
     import serve
     root = tempfile.mkdtemp(prefix="stbl-test-resume-models-")
-    hy = ["<｜hy_start:opensource｜>", "<｜hy_end:opensource｜>", "<｜hy_middle:opensource｜>", "<think:opensource>", "</think:opensource>",
-          "<tool_calls:opensource>", "</tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>",
-          "<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>",
-          "<tool_response:opensource>", "</tool_response:opensource>", "<｜reasoning_mode:opensource｜>"]
+    hy = HY_SPECIALS
     glm = ["<|system|>", "<|endoftext|>", "<|user|>", "<|assistant|>", "<|observation|>", "[gMASK]", "<sop>", "<think>", "</think>",
            "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>", "<tool_response>", "</tool_response>"]
     ds = ["<system>", "<eos>", "<user>", "<assistant>", "<think>", "</think>", "|DSML|"]
@@ -4334,6 +4337,22 @@ MS_CASES = {  # name: (messages, the legal messages they are placed as on a temp
 }
 
 
+DS_ROLES = DS_ENCODING.replace("    return \"\".join(f\"<{m['role']}>", "    for m in msgs:  # the official render_message's answer to another role\n"
+                               "        if m['role'] not in ('system', 'user', 'assistant', 'tool'):\n"
+                               "            raise NotImplementedError('Unknown role')\n    return \"\".join(f\"<{m['role']}>", 1)
+
+
+def standin_ckpt(root, t, encoding):
+    """A stand-in checkpoint of model_type t under root: its config.json and encoding as its encoding/encoding.py (DeepSeek-V4.1's
+    chat.py imports it as "encoding": another check's stand-in imported before is dropped so that this one is read)."""
+    d = os.path.join(root, t)
+    os.makedirs(os.path.join(d, "encoding"), exist_ok=True)
+    json.dump({"model_type": t}, open(os.path.join(d, "config.json"), "w"))
+    open(os.path.join(d, "encoding", "encoding.py"), "w").write(encoding)
+    sys.modules.pop("encoding", None)
+    return d
+
+
 def ms_merged(msgs):
     import serve
     t = "\n\n".join(x for x in (serve.system_text(m) for m in msgs if m["role"] == "system") if x)
@@ -4418,6 +4437,89 @@ def check_mid_system(ckpt):
         caught("mid_system.endpoints_as_sent", 200 not in codes, f"codes {codes}")
     finally:
         serve.place_system = keep
+
+    # chat completions' developer messages, on a template that refuses the role (Qwen's), are system messages, the leading one
+    # and a later one: the tokens prefilled and counted are those of the same messages with role system
+    dev = [{"role": "developer", "content": top}, ms_u(q), {"role": "developer", "content": note}]
+
+    def dev_run(as_sent=False):
+        e = held_engine(ckpt)
+        e.dev_keeps = e.dev_keeps or as_sent
+        h = Http(e)
+        try:
+            out = []
+            for msgs in (dev, [ms_s(top), ms_u(q), ms_s(note)]):
+                n0 = len(e.held)
+                c, r = h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": 8})
+                out.append((c, e.held[-1] if len(e.held) > n0 else None, str(r)[:100]))
+            tc, tk = h.post("/tokenize", {"messages": dev})
+        finally:
+            h.close()
+        return out, tc, tk.get("count")
+    (d, s), tc, tn = dev_run()
+    say("mid_system.developer", not make_engine(ckpt).dev_keeps and d[0] == s[0] == 200 and d[1] is not None and d[1] == s[1]
+        and tc == 200 and tn == len(s[1]),
+        f"developer {d[0]}, system {s[0]}, prefilled the same {d[1] == s[1]}, /tokenize {tc} {tn}; {d[2] if d[0] != 200 else ''}")
+    (d2, _), _, _ = dev_run(as_sent=True)  # counter-example: developer messages left to a template that refuses them
+    caught("mid_system.developer_as_sent", d2[0] != 200, f"developer {d2[0]}: {d2[2]}")
+
+    # each model's template decides, by a trial rendering at load (keeps_developer): one that refuses the role (Qwen3.8's error,
+    # DeepSeek-V4.1's NotImplementedError: DS_ROLES) or drops its text (GLM-5.3-Flash's has no branch for it) gets developer
+    # messages as system messages (placed by --mid-system); one that renders it (Hy4-flash: a developer turn) gets them as sent
+    root = tempfile.mkdtemp(prefix="stbl-test-developer-")
+    want = {"qwen4_exp": (False, "refuses"), "glm5_next": (False, "drops"), "hy_v4_flash": (True, "renders"), "deepseek_v41": (False, "refuses")}
+    msgs = [{"role": "developer", "content": "the developer's note"}, ms_u(q), {"role": "developer", "content": "the developer's later note"}]
+    texts = [m["content"] for m in msgs if m["role"] == "developer"]
+    rows, bad, missed = [], [], []
+    for t, (keeps, how) in want.items():
+        f = make_engine(ckpt if t == "qwen4_exp" else standin_ckpt(root, t, DS_ROLES))
+        got = run(lambda: f.enc(f.placed(msgs), "chat"))
+        ref = run(lambda: f.enc(msgs if keeps else f.placed([{**m, "role": "system"} if m["role"] == "developer" else m for m in msgs]), "chat"))
+        said = serve.keeps_developer(f.E)[1]
+        ok = f.dev_keeps == keeps and how in said and got == ref and all(x in got for x in texts) \
+            and (not keeps or "developer<｜hy_middle:opensource｜>the developer" in got)
+        rows.append(f"{t} {'ok' if ok else 'BAD'} ({said[:40]})")
+        bad += [] if ok else [f"{t}: keeps {f.dev_keeps}, {got[:160]!r}"]
+        f.dev_keeps = not keeps  # counter-example: the other way (an error, the text dropped, or a system turn for a developer turn)
+        other = run(lambda: f.enc(f.placed(msgs), "chat"))
+        missed += [] if other != got else [t]
+    say("mid_system.developer_models", not bad, ", ".join(rows) + ("; " + "; ".join(bad) if bad else ""))
+    caught("mid_system.developer_models_other_way", not missed, f"templates that render the same the other way: {missed}")
+    # Responses' developer items follow the same rule (instructions stay the leading system message)
+    import responses_api
+    store, tm = responses_api.Store(4), responses_api.ToolMap(None, False)
+    body = {"instructions": top, "input": [ms_u(q), {"role": "developer", "content": note}]}
+    kept, as_sys = (responses_api.to_chat(body, store, tm, d)[0]["messages"] for d in ("developer", "system"))
+    say("mid_system.developer_responses", kept == [ms_s(top), ms_u(q), {"role": "developer", "content": note}]
+        and as_sys == [ms_s(top), ms_u(q), ms_s(note)], f"{kept!r:.160}")
+    with special_tokens(HY_SPECIALS, (1,)):
+        e = held_engine(standin_ckpt(root, "hy_v4_flash", DS_ROLES))
+        h = Http(e)
+        try:
+            c, r = h.post("/v1/responses", {**body, "max_output_tokens": 8, "store": False})
+        finally:
+            h.close()
+        ref = e.tok.encode(e.enc([ms_s(top), ms_u(q), {"role": "developer", "content": note}], e.think_of({})))
+        say("mid_system.developer_responses_hy4", c == 200 and e.held and e.held[-1] == ref, f"{c}, prefilled the developer turn {bool(e.held) and e.held[-1] == ref}")
+
+    # every role's text reaches the prompt, as placed, on each model: a message a template drops without a word fails here
+    conv = [ms_s("mark-system-first"), ms_u("mark-user-first"),
+            {"role": "assistant", "content": "mark-assistant", "tool_calls": [MS_CALLS["tool_calls"][0]]},
+            {"role": "tool", "tool_call_id": "c1", "content": "mark-tool"}, {"role": "developer", "content": "mark-developer"},
+            ms_u("mark-user-later"), ms_s("mark-system-later")]
+    marks = [m["content"] for m in conv]
+    rows, bad, missed = [], [], []
+    for t in want:
+        f = make_engine(ckpt if t == "qwen4_exp" else standin_ckpt(root, t, DS_ROLES))
+        got = run(lambda: f.enc(f.placed(conv), "chat"))
+        lost = [x for x in marks if x not in got]
+        rows.append(f"{t} {'ok' if not lost else 'lost ' + ','.join(lost)}")
+        bad += [t] if lost else []
+        if t == "glm5_next":  # counter-example: a developer message given to the template that drops it
+            f.dev_keeps = True
+            missed += [] if "mark-developer" not in run(lambda: f.enc(f.placed(conv), "chat")) else [t]
+    say("mid_system.no_role_dropped", not bad, "; ".join(rows))
+    caught("mid_system.no_role_dropped_developer_as_sent", not missed, f"the dropped text still found: {missed}")
 
     # a Claude Code conversation resent each turn (no conversation id) with its system message where it stands: every turn
     # goes on from the turn before (the cache holds), and holds a new request's tokens; merge moves the text to the top, so a

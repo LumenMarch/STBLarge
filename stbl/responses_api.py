@@ -141,9 +141,10 @@ def _parts(content, where):
     return out
 
 
-def to_messages(items):
+def to_messages(items, dev="system"):
     """Chat messages of Responses input items. A reasoning item opens an assistant turn; an assistant message and the
-    function_call items after it (with nothing but reasoning between) are one assistant message with tool_calls."""
+    function_call items after it (with nothing but reasoning between) are one assistant message with tool_calls. A developer
+    message takes the role dev: "developer" where the model's chat template renders it (serve.keeps_developer), else "system"."""
     if isinstance(items, str):
         return [{"role": "user", "content": items}]
     if not isinstance(items, list):
@@ -172,7 +173,7 @@ def to_messages(items):
                 text = c if isinstance(c, str) else "".join(p.get("text", "") for p in c)
                 a["content"] = (a["content"] + "\n\n" + text) if a["content"] else text
             else:
-                msgs.append({"role": "system" if role == "developer" else role, "content": c})
+                msgs.append({"role": dev if role == "developer" else role, "content": c})
         elif t == "reasoning":
             src = it.get("content") or it.get("summary") or []
             r = "".join(p.get("text", "") for p in src if isinstance(p, dict))
@@ -204,7 +205,8 @@ def to_messages(items):
 
 
 def lead_system(msgs):
-    """The leading system / developer messages (instructions first) as one system message: the chat templates take one, first."""
+    """The leading system messages (instructions first; developer messages where they are system messages: to_messages) as one
+    system message: the chat templates take one, first."""
     k = 0
     while k < len(msgs) and msgs[k]["role"] == "system":
         k += 1
@@ -313,9 +315,9 @@ def format_of(text):
     raise ValueError(f"text.format {json.dumps(f)} is not supported (text, json_object, json_schema are)")
 
 
-def to_chat(req, store, tm):
+def to_chat(req, store, tm, dev="system"):
     """(chat request, the conversation before its instructions: previous response's and this input's messages); tm: the
-    request's ToolMap."""
+    request's ToolMap; dev: a developer message's role (to_messages)."""
     for k in NOT_TAKEN:
         if req.get(k):
             raise ValueError(f"{k} is not supported")
@@ -326,7 +328,7 @@ def to_chat(req, store, tm):
         if got is None:
             raise ValueError(f"Previous response with id '{req['previous_response_id']}' not found.")
         prev = got[1]
-    conv = prev + to_messages(req.get("input") if req.get("input") is not None else [])
+    conv = prev + to_messages(req.get("input") if req.get("input") is not None else [], dev)
     if not conv:
         raise ValueError("input is required")
     instr = req.get("instructions")
@@ -519,7 +521,7 @@ def handle(h, S, req, sid, stream, given):
     eng = h.eng
     tm = ToolMap(req.get("tools"), h.strict_tools)
     try:
-        chat, conv = to_chat(req, h.resp_store, tm)
+        chat, conv = to_chat(req, h.resp_store, tm, "developer" if eng.dev_keeps else "system")
     except S.SHAPE_ERRORS as e:
         raise ValueError(f"input: not a Responses request ({type(e).__name__}: {e})") from None
     if tm.skipped:
