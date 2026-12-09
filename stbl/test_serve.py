@@ -4064,14 +4064,25 @@ def check_resume_seq(ckpt):
 
     def show(res):
         return "; ".join(f"{j} after ({ended}): {how}, held {'=' if h else '!='}, answer {'=' if a else '!='}" for j, how, ended, h, a in res)
+
+    def resumes(res):  # a turn after one that fed the engine goes on from the conversation (its tokens or a checkpoint)
+        return all(how.startswith("resumed") for j, how, ended, _, _ in res if j != "cleared" and ended != "prefill stopped, 0 tokens fed")
     for name, turns in cases.items():
         for given in (True, False):
             for system in (False, True):
                 res = run_case(turns, given, system)
                 say(f"resume_seq.{name}.{'named' if given else 'unnamed'}{'.system' if system else ''}",
-                    all(h and a for _, _, _, h, a in res), show(res))
-    # the endpoints: chat completions and Responses with a conversation id, the first answer cut by its token limit
-    for ep in ("chat", "responses"):
+                    all(h and a for _, _, _, h, a in res) and resumes(res), show(res))
+    # counter-example: a named conversation that always starts over (its output is still a new request's; it is not resumed)
+    real = serve.Sessions.by_tokens
+    serve.Sessions.by_tokens = lambda self, ids, among=None: (None, False) if among is not None else real(self, ids)
+    try:
+        missed = [name for name, turns in cases.items() if resumes(run_case(turns, True, False)) and name != "prefill_stop_before_any"]
+    finally:
+        serve.Sessions.by_tokens = real
+    caught("resume_seq.named_always_fresh", not missed, f"named cases still resumed: {missed}")  # (that case has no turn to resume)
+    # the endpoints: chat completions, Responses and Anthropic messages with a conversation id, the first answer cut by its limit
+    for ep in ("chat", "responses", "messages"):
         e = engine(0)
         h = Http(e)
         try:
@@ -4080,17 +4091,23 @@ def check_resume_seq(ckpt):
             if ep == "chat":
                 c, r = h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": 5, "conversation_id": "ep"})
                 back = {"role": "assistant", "content": r["choices"][0]["message"]["content"]}
-            else:
+            elif ep == "responses":
                 c, r = h.post("/v1/responses", {"input": msgs, "max_output_tokens": 5}, headers={"X-Conversation-Id": "ep"})
                 back = {"role": "assistant", "content": "".join(p["text"] for it in r["output"] if it["type"] == "message" for p in it["content"])}
+            else:
+                c, r = h.post("/v1/messages", {"model": "m", "messages": msgs, "max_tokens": 5}, headers={"X-Conversation-Id": "ep"})
+                back = {"role": "assistant", "content": "".join(b.get("text", "") for b in r["content"] if b["type"] == "text")}
             script(e, None)
             msgs = msgs + [back, {"role": "user", "content": "say more"}]
             n0 = len(e.held)
             if ep == "chat":
                 c2, r2 = h.post("/v1/chat/completions", {"messages": msgs, "max_tokens": 12, "conversation_id": "ep", "stbl_ids": True})
                 how, out = r2["stbl"]["how"], r2["stbl"]["ids"]
-            else:
+            elif ep == "responses":
                 c2, r2 = h.post("/v1/responses", {"input": msgs, "max_output_tokens": 12}, headers={"X-Conversation-Id": "ep"})
+                how, out = (r2.get("stbl") or {}).get("how"), None
+            else:
+                c2, r2 = h.post("/v1/messages", {"model": "m", "messages": msgs, "max_tokens": 12}, headers={"X-Conversation-Id": "ep"})
                 how, out = (r2.get("stbl") or {}).get("how"), None
             held = e.held[-1] if len(e.held) > n0 else None
         finally:
@@ -4102,8 +4119,20 @@ def check_resume_seq(ckpt):
     # counter-example: a named conversation fed the text the template puts after its rendered history, with the model's own
     # tokens before it (the end token closing the turn, no newline after it, a cut turn not re-read): every named case fails
     real = serve.Engine.chat
+    serve.Engine.chat = text_after_history(real)
+    try:
+        missed = [name for name, turns in cases.items() if all(h and a for _, _, _, h, a in run_case(turns, True, False))]
+    finally:
+        serve.Engine.chat = real
+    caught("resume_seq.text_after_history", not missed, f"named cases that still pass: {missed}")
 
-    def text_after_history(self, req, sid, emit, given=True, alive=None):
+
+def text_after_history(real):
+    """Engine.chat (real) with a named conversation going on as it did before: the text after the history the template renders
+    up to its last answer, fed after the model's own tokens (a counter-example)."""
+    import serve
+
+    def chat(self, req, sid, emit, given=True, alive=None):
         old, msgs, tools, think = self.store.get(sid) if given else None, req["messages"], req.get("tools") or None, self.think_of(req)
         k = len(old.msgs) if old and old.msgs is not None else -1
         if (k > 0 and old.think == think and old.tools == tools and old.pending and len(msgs) > k + 1 and msgs[:k] == old.msgs
@@ -4119,12 +4148,155 @@ def check_resume_seq(ckpt):
                 st["how"], st["conversation_id"] = "resumed", sess.sid
                 return out, st
         return real(self, req, sid, emit, given, alive)
-    serve.Engine.chat = text_after_history
+    return chat
+
+
+def held_engine(ckpt, **kw):
+    """make_engine with e.held: the sequence after each prefill call (the last one: what the engine holds when an answer starts)."""
+    e = make_engine(ckpt, **kw)
+    e.fake.leaf_every = 2
+    e.held, real = [], e.lib.stbl_prefill
+    e.lib.stbl_prefill = lambda m, arr, n, lg: (real(m, arr, n, lg), e.held.append(list(e.fake.seq)))[0]
+    return e
+
+
+def held_turn(e, req, sid, given=True):
+    """(out, st, the tokens held when the answer started, the assistant message a client sends back)"""
+    n0 = len(e.held)
+    out, st = e.chat(req, sid, None, given)
+    think = e.think_of(req)
+    msg = e.parse(out, think, req.get("tools"), True, st["stop_reason"])
+    back = {"role": "assistant", "content": msg.get("content") or "", **({"reasoning_content": msg["reasoning_content"]}
+                                                                       if msg.get("reasoning_content") else {})}
+    return out, st, (e.held[-1] if len(e.held) > n0 else None), back
+
+
+@contextlib.contextmanager
+def special_tokens(specials, eos_ids):
+    """The stand-in tokenizer with another chat format's special strings (index 1: the end token serve closes a cut turn with)."""
+    keep, keep_eos = list(SPECIAL), FakeTok.eos_ids
+    SPECIAL[:] = specials
+    FakeTok.eos_ids = frozenset(eos_ids)
     try:
-        missed = [name for name, turns in cases.items() if all(h and a for _, _, _, h, a in run_case(turns, True, False))]
+        yield
     finally:
-        serve.Engine.chat = real
-    caught("resume_seq.text_after_history", not missed, f"named cases that still pass: {missed}")
+        SPECIAL[:], FakeTok.eos_ids = keep, keep_eos
+
+
+# ---- the other models' chat formats (stand-in checkpoints; DeepSeek: the stand-in encoding of check_thinks, not the real one):
+# a named conversation of five turns (a whole answer that ends with the model's own end token, one cut by a stop string, one by
+# max_tokens, one in its reasoning, then a whole one) holds at each answer's start the tokens of a new request of the same messages
+def check_resume_models(ckpt):
+    import serve
+    root = tempfile.mkdtemp(prefix="stbl-test-resume-models-")
+    hy = ["<｜hy_start:opensource｜>", "<｜hy_end:opensource｜>", "<｜hy_middle:opensource｜>", "<think:opensource>", "</think:opensource>",
+          "<tool_calls:opensource>", "</tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>",
+          "<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>",
+          "<tool_response:opensource>", "</tool_response:opensource>", "<｜reasoning_mode:opensource｜>"]
+    glm = ["<|system|>", "<|endoftext|>", "<|user|>", "<|assistant|>", "<|observation|>", "[gMASK]", "<sop>", "<think>", "</think>",
+           "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>", "<tool_response>", "</tool_response>"]
+    ds = ["<system>", "<eos>", "<user>", "<assistant>", "<think>", "</think>", "|DSML|"]
+    models = [("qwen4_exp", ckpt, list(SPECIAL), (1, 2), EOS), ("hy_v4_flash", None, hy, (1,), 1),
+              ("glm5_next", None, glm, (1, 2, 4), 2), ("deepseek_v41", None, ds, (1,), 1)]
+    rows, bad, missed = [], [], []
+    for t, d, specials, eos_ids, end in models:
+        if d is None:
+            d = os.path.join(root, t)
+            os.makedirs(os.path.join(d, "encoding"))
+            json.dump({"model_type": t}, open(os.path.join(d, "config.json"), "w"))
+            open(os.path.join(d, "encoding", "encoding.py"), "w").write(DS_ENCODING)
+        with special_tokens(specials, eos_ids):
+            for old in (False, True):  # old: the counter-example (text_after_history)
+                real = serve.Engine.chat
+                if old:
+                    serve.Engine.chat = text_after_history(real)
+                try:
+                    e = held_engine(d, ctx=16384)
+                    tok = FakeTok()
+                    reasoning = "plan the count" + e.E.thinking_end + "Done."
+                    turns = [("hello there", {}, tok.encode("Fine, thanks.") + [end]),
+                             ("count", {"stop": ["two"]}, tok.encode("one two three") + [end]), ("count to ten", {"max_tokens": 4}, None),
+                             ("how many rows?", {"thinking_mode": "thinking", "max_tokens": 5}, tok.encode(reasoning)),
+                             ("and the keeper?", {"thinking_mode": "thinking"}, None)]
+                    msgs, res = [], []
+                    for j, (text, extra, scr) in enumerate(turns):
+                        msgs = msgs + [{"role": "user", "content": text}]
+                        req = {"messages": msgs, "max_tokens": 30, **extra}
+                        e.model.script = scr
+                        out, st, held, back = held_turn(e, req, "conv")
+                        e.model.script = None
+                        if j:
+                            f = held_engine(d, ctx=16384)
+                            f.model.script = scr
+                            fo, _, fheld, _ = held_turn(f, req, "new")
+                            res.append((j, st["how"], held == fheld and out == fo))
+                        msgs = msgs + [back]
+                finally:
+                    serve.Engine.chat = real
+                if not old:
+                    rows.append(f"{t}: " + ", ".join(f"{j} {how} {'=' if ok else '!='}" for j, how, ok in res))
+                    bad += [t for _, _, ok in res if not ok][:1]
+                elif all(ok for _, _, ok in res) and t != "deepseek_v41":  # the stand-in encoding renders no history the old path cut
+                    missed.append(t)
+    say("resume_models.named_five_turns", not bad, "; ".join(rows))
+    caught("resume_models.text_after_history", not missed, f"models whose turns all still match: {missed}")
+
+
+# ---- a saved conversation (/slots, the terminal's /save) restored whole, or not at all when its state file is cut or the
+# record is of another version or build: then the next request under that id starts over, as a new request of the same messages
+def check_session_files(ckpt):
+    import serve
+    e = held_engine(ckpt)
+    h = Http(e)
+    d = tempfile.mkdtemp(prefix="stbl-test-session-files-")
+    keep_dir = serve.Handler.slot_dir
+    serve.Handler.slot_dir = d
+    m1 = [{"role": "user", "content": "first question"}]
+    rows, bad = [], []
+
+    def spoil(name, how):
+        p = os.path.join(d, name)
+        st, js = open(p + ".state", "rb").read(), json.load(open(p + ".json"))
+        if how == "cut":
+            open(p + ".state", "wb").write(st[:-8])
+        elif how == "format":
+            js["format"] = "stblarge-chat 0"
+        elif how == "build":
+            js["lib_md5"] = "0" * 32
+        if how in ("format", "build"):
+            json.dump(js, open(p + ".json", "w"))
+
+    def case(how):
+        c, r1 = h.post("/v1/chat/completions", {"messages": m1, "max_tokens": 20, "conversation_id": "src"})
+        m2 = m1 + [r1["choices"][0]["message"], {"role": "user", "content": "second question"}]
+        h.post("/slots/src?action=save", {"filename": how})
+        spoil(how, how)
+        cr, rr = h.post(f"/slots/dst-{how}?action=restore", {"filename": how})
+        n0 = len(e.held)
+        c2, r2 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 20, "conversation_id": f"dst-{how}", "stbl_ids": True})
+        held = e.held[-1] if len(e.held) > n0 else None
+        h.post("/slots/src?action=erase", {})
+        f = held_engine(ckpt)
+        fo, _, fheld, _ = held_turn(f, {"messages": m2, "max_tokens": 20}, "new")
+        return cr, (rr.get("error") or {}).get("message", ""), r2["stbl"]["how"], held == fheld and r2["stbl"]["ids"] == fo
+    try:
+        for how, want in (("whole", 200), ("cut", 400), ("format", 400), ("build", 400)):
+            cr, why, how2, same = case(how)
+            ok = cr == want and same and (how2 == "resumed") == (how == "whole")
+            rows.append(f"{how}: restore {cr}, then {how2!r}, equal {same}")
+            if not ok:
+                bad.append(f"{how}: {why[:80]}")
+        say("session_files.restored_or_start_over", not bad, "; ".join(rows) + ("; bad: " + "; ".join(bad) if bad else ""))
+        real = serve.Engine.chat
+        serve.Engine.chat = text_after_history(real)  # counter-example: the restored conversation goes on as before
+        try:
+            cr, _, how2, same = case("whole")
+        finally:
+            serve.Engine.chat = real
+        caught("session_files.text_after_history", cr == 200 and not same, f"restore {cr}, then {how2!r}, equal to a new request {same}")
+    finally:
+        serve.Handler.slot_dir = keep_dir
+        h.close()
 
 
 def main():
@@ -4143,7 +4315,8 @@ def main():
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
               "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
-              "resume_seq": check_resume_seq}
+              "resume_seq": check_resume_seq,
+              "resume_models": check_resume_models, "session_files": check_session_files}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

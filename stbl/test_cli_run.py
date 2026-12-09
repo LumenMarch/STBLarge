@@ -1186,12 +1186,86 @@ def check_pins():
     caught("pins: a model.json without its revision", model_pins(bad) != MODEL_PINS, "deepseek_v41 unpinned")
 
 
+def check_resume(ckpt, root):
+    """The chat's turns (chat_cli.Chat on test_serve's stand-in engine, in this process): when each answer starts the engine holds
+    the tokens of a new request of the chat's messages, after Ctrl+C in a prefill and in an answer, a new system message, thinking
+    on and off, /clear, /save and /load; an answer nothing stopped is the new request's answer."""
+    import contextlib
+    import io
+    X = Expect(ckpt)
+    ts = X.ts
+    import chat_cli
+    import serve
+
+    class Key:  # Ctrl+C before the n-th call of alive()
+        def __init__(self, n):
+            self.n, self.t, self.key = n, None, None
+
+        def alive(self):
+            self.n -= 1
+            if self.n < 0 and self.t is None:
+                self.t = self.key = time.monotonic()
+            return self.t is None
+    long = " ".join(f"row {i}: the keeper logs the tide." for i in range(60))
+    steps = [("hello", None), (long, 2), ("go on", 3), ("/set system You are terse.", None), ("and now?", None), ("/set think on", None),
+             ("think about it", 4), ("more", None), ("/set nothink", None), ("plain again", None), ("/save t1", None), ("/clear", None),
+             ("after clear", None), ("/load t1", None), ("after load", None)]
+
+    def run():
+        with contextlib.redirect_stderr(io.StringIO()):
+            eng = ts.make_engine(ckpt, ctx=16384)
+        eng.fake.leaf_every, eng.chunk_s = 2, 1e-9  # the prefill in pieces of PF_PROBE tokens, Ctrl+C checked between them
+        eng.held, real = [], eng.lib.stbl_prefill
+        eng.lib.stbl_prefill = lambda m, arr, n, lg: (real(m, arr, n, lg), eng.held.append(list(eng.fake.seq)))[0]
+        reqs, sts, real_chat = [], [], eng.chat
+
+        def seen(req, *a):
+            reqs.append(json.loads(json.dumps(req)))
+            r = real_chat(req, *a)
+            sts.append(r[1])
+            return r
+        eng.chat = seen
+        a = argparse.Namespace(system=None, format=None, verbose=False, hidethinking=False, max_tokens=40, state_dir=os.path.join(root, "resume-state"))
+        c = chat_cli.Chat(serve, eng, ckpt, a, "chat")
+        res = []
+        for text, n in steps:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                if text.startswith("/"):
+                    c.command(text)
+                    continue
+                n0, k0 = len(eng.held), len(reqs)
+                c.answer(text, Key(n) if n is not None else Key(10 ** 9))
+                held, req, st = (eng.held[-1] if len(eng.held) > n0 else None), reqs[k0], sts[k0]
+                f = ts.make_engine(ckpt, ctx=16384)
+                f.fake.leaf_every = 2
+                fh, freal = [], f.lib.stbl_prefill
+                f.lib.stbl_prefill = lambda m, arr, n_, lg: (freal(m, arr, n_, lg), fh.append(list(f.fake.seq)))[0]
+                fo, _ = f.chat(req, "new", None, True)
+            ans = c.msgs[-1]
+            stopped_in_prefill = ("prefill_stopped" in st and held is not None and len(held) < len(fh[-1])
+                                  and fh[-1][:len(held)] == held)  # only a turn its prefill stopped holds a part
+            same = held == fh[-1] or stopped_in_prefill
+            if n is None:
+                same = same and ans.get("content", "") == (f.parse(fo, req["thinking_mode"]).get("content") or "")
+            res.append((text[:12], same))
+        return res
+    res = run()
+    say("resume.chat_turns_hold_a_new_request", all(ok for _, ok in res), ", ".join(f"{t!r} {'=' if ok else '!='}" for t, ok in res))
+    real = serve.Engine.chat
+    serve.Engine.chat = ts.text_after_history(real)  # counter-example: a named conversation fed as before
+    try:
+        res = run()
+    finally:
+        serve.Engine.chat = real
+    caught("resume.text_after_history", not all(ok for _, ok in res), ", ".join(f"{t!r} {'=' if ok else '!='}" for t, ok in res))
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--child":
         return child(sys.argv[2], sys.argv[3:])
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt")
-    ap.add_argument("--only", default="pins,fetch,chat,pipe,memlock,trace")
+    ap.add_argument("--only", default="pins,fetch,chat,pipe,memlock,trace,resume")
     ap.add_argument("--base", help="the tree whose cli.py -p is compared with (trace)")
     a = ap.parse_args()
     ckpt = os.path.join(tempfile.mkdtemp(prefix="stbl-cli-run-"), "Qwen-test")
@@ -1213,6 +1287,8 @@ def main():
         check_memlock(ckpt, root)
     if "trace" in only and a.base:
         check_trace(ckpt, root, a.base)
+    if "resume" in only:
+        check_resume(ckpt, root)
     print(f"test_cli_run: {RESULTS['fail']} failed, {RESULTS['uncaught']} counter-examples not caught")
     sys.exit(1 if RESULTS["fail"] or RESULTS["uncaught"] else 0)
 
