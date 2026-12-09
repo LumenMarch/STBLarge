@@ -702,6 +702,7 @@ class Stopper:
 class Engine:
     def __init__(self, a):
         self.E, self.tok = model_registry.Format(CKPT), Tok(CKPT)  # the model's chat format
+        self.ids_lock = threading.Lock()  # native(): the model's own id encoder, one call at a time
         self.ckpt_path = CKPT  # the model a saved session (session_files.py) belongs to
         self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
         os.environ.setdefault("STBL_DSPARK", "1")
@@ -1088,16 +1089,21 @@ class Engine:
         before pos0, else the start, and from each other; the latest boundary alone while the gap is not known): the cuts in the
         tokens fed where turn() saves message checkpoints.
         A boundary is the end of the history of M's first j messages, taken where its tokens begin the prompt's (positions
-        estimated from its length in characters first, the chosen ones encoded and checked)."""
+        estimated from its length in characters first, the chosen ones encoded and checked; on a model that makes its own ids,
+        the history's ids from its encoder, none without its history_ids)."""
         G = self.mark_gap()
         end = pos0 + ckpt_at if ckpt_at else len(full)
         if G == 0 or end <= pos0 + 1:
             return ()
-        cands, prev, n = [], None, 0
+        cands, prev, n, nat = [], None, 0, self.E.native_ids
         for j in range(1, len(M)):
             try:
-                h = self.E.history(M[:j], think)
+                h = self.native(self.E.history_ids, M[:j], think) if nat else self.E.history(M[:j], think)
             except (ValueError, NotImplementedError):  # no user message yet, ...
+                continue
+            if nat:
+                if h and full[:len(h)] == h and pos0 < len(h) < end:
+                    cands.append((len(h), h))
                 continue
             if not h or not text.startswith(h):
                 continue
@@ -1112,7 +1118,7 @@ class Engine:
         for est, h in cands:
             if G is not None and est - last < G:
                 continue
-            hb = self.tok.encode(h)
+            hb = h if nat else self.tok.encode(h)
             if pos0 < len(hb) < end and full[:len(hb)] == hb:
                 cuts.append(len(hb) - pos0)
                 last = len(hb)
@@ -1329,12 +1335,14 @@ class Engine:
         leading system message and the tools stay), the fewest that bring the prompt to (1 - shift_ratio) of the context and
         leave room for max_tokens; (msgs, None) when even the last turn alone does not fit (the usual 400 follows). The
         shorter conversation is then prefilled as any request (from the system prefix snapshot): the engine's state cannot
-        drop tokens from its middle (the linear-attention layers' recurrent state sums them all up, the rest hold positions)."""
+        drop tokens from its middle (the linear-attention layers' recurrent state sums them all up, the rest hold positions).
+        A candidate's tokens: its rendering tokenized, or on a model that makes its own ids, its encoder's ids."""
         head = 1 if msgs and msgs[0].get("role") == "system" else 0
         target, n = self.max_len() * (1 - self.shift_ratio), self.max_len()
         for j in [i for i in range(head, len(msgs)) if msgs[i].get("role") == "user"][1:]:
             m2 = msgs[:head] + msgs[j:]
-            k = len(self.tok.encode(self.enc(self.with_tools(m2, tools)[0], think)))
+            M2 = self.with_tools(m2, tools)[0]
+            k = len(self.native(self.E.encode_ids, M2, think) if self.E.native_ids else self.tok.encode(self.enc(M2, think)))
             if k <= target and (cap is None or k + cap <= n):
                 return m2, {"dropped_messages": j - head, "dropped_tokens": n0 - k}
         return msgs, None
@@ -1369,6 +1377,29 @@ class Engine:
             return self.E.encode(msgs, think)
         except SHAPE_ERRORS as e:
             raise ValueError(f"the chat template cannot render these messages ({type(e).__name__}: {e})") from None
+
+    def native(self, fn, *a):
+        """A call into the model's own id encoder (Format.encode_ids / history_ids / prefix_ids where its chat.py makes the
+        ids), one at a time: its tokenizer is its own, not behind the engine's tokenizer lock (--parallel)."""
+        with self.ids_lock:
+            return fn(*a)
+
+    def msgs_ids(self, M, think, text):
+        """The ids of the prompt for messages M (text: its rendering): the model's own encoder's where it makes them, else
+        text tokenized."""
+        return self.native(self.E.encode_ids, M, think) if self.E.native_ids else self.tok.encode(text)
+
+    def native_prompt(self, M, think, cont):
+        """The ids of the prompt for messages M from the model's own encoder; cont (continue_final_message): up to its last
+        end-of-turn token, as the text is cut."""
+        ids = self.native(self.E.encode_ids, M, think)
+        if cont:
+            e = self.tok.encode(self.E.eos_token, add_special_tokens=False)
+            i = max((j for j in range(len(ids) - len(e) + 1) if ids[j:j + len(e)] == e), default=-1)
+            if i < 0:
+                raise ValueError("continue_final_message: the last message must be the assistant's")
+            ids = ids[:i]
+        return ids
 
     def placed(self, msgs):
         """msgs with their system messages placed for this model's template (place_system, --mid-system). A developer message
@@ -1425,12 +1456,14 @@ class Engine:
         M, off = self.with_tools(msgs, tools)
         old = self.store.get(sid) if given else None
         ids, how, text = None, None, self.enc(M, think)
-        if req.get("continue_final_message"):  # vLLM's: the last (assistant) message is the start of the reply, continued
+        cont, nat = bool(req.get("continue_final_message")), self.E.native_ids
+        if cont:  # vLLM's: the last (assistant) message is the start of the reply, continued
             i = text.rfind(self.E.eos_token)
             if not msgs or msgs[-1].get("role") != "assistant" or i < 0:
                 raise ValueError("continue_final_message: the last message must be the assistant's")
             text = text[:i]
-        full = self.tok.encode(text)
+        # the model's own encoder's ids (its segments tokenized one by one) where it makes them, not the text's
+        full = self.native_prompt(M, think, cont) if nat else self.tok.encode(text)
         shift = None
         on = self.shift_on if req.get("context_shift") is None else bool(req["context_shift"])
         if on and len(full) + (cap or 0) > self.max_len():
@@ -1438,7 +1471,7 @@ class Engine:
             if shift:
                 M, off = self.with_tools(msgs, tools)
                 text = self.enc(M, think)
-                full = self.tok.encode(text)
+                full = self.native_prompt(M, think, cont) if nat else self.tok.encode(text)
                 log(f"{sid}: context shift: dropped the first {shift['dropped_messages']} messages after the system prompt "
                     f"({shift['dropped_tokens']} tokens), {len(full)} left")
         self.limit(len(full), cap)  # before any session is touched (the turn checks the exact length again)
@@ -1453,12 +1486,19 @@ class Engine:
                 self.mark_n[1] += isinstance(at, tuple)
             else:
                 sess = self.session(sid, True)
-                pt = self.E.prefix(M, think)
-                ids, pre = self.start(sess, full, self.tok.encode(pt) if pt else None)
+                if nat:  # the model's own prefix ids (none without its prefix_ids: no prefix snapshot, not from the text)
+                    pids = self.native(self.E.prefix_ids, M, think)
+                else:
+                    pt = self.E.prefix(M, think)
+                    pids = self.tok.encode(pt) if pt else None
+                ids, pre = self.start(sess, full, pids)
                 how = "fresh" + (f", prefix {pre}" if pre else "")
-            h = self.E.history(M, think) if self.prompt_ckpt else None
-            if h and text.startswith(h):  # the checkpoint goes where the history ends (the generation prompt is not kept)
-                hb = self.tok.encode(h)
+            if nat:  # the model's own history ids (none without its history_ids: no checkpoint, not from the text)
+                hb = self.native(self.E.history_ids, M, think) if self.prompt_ckpt and not cont else None
+            else:
+                h = self.E.history(M, think) if self.prompt_ckpt else None
+                hb = self.tok.encode(h) if h and text.startswith(h) else None
+            if hb:  # the checkpoint goes where the history ends (the generation prompt is not kept)
                 pos0 = len(sess.hist) - len(sess.pending)
                 if pos0 < len(hb) < len(full) and full[:len(hb)] == hb:
                     ckpt_at = self.ckpt_at(len(hb), pos0)
@@ -2385,7 +2425,8 @@ class Handler(BaseHTTPRequestHandler):
         msgs, tools = from_anthropic(req)
         _, think = anthropic_request(e, req)
         anthropic_format(req)
-        return self.reply(200, {"input_tokens": len(e.tok.encode(e.enc(e.with_tools(e.placed(msgs), tools)[0], think)))})
+        M = e.with_tools(e.placed(msgs), tools)[0]
+        return self.reply(200, {"input_tokens": len(e.msgs_ids(M, think, e.enc(M, think)))})
 
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
@@ -2400,7 +2441,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/messages/count_tokens":
             return self.count_tokens(req)
         if isinstance(req.get("messages"), list):
-            ids = tok.encode(e.enc(e.with_tools(e.placed(req["messages"]), req.get("tools") or None)[0], e.think_of(req)))
+            M, think = e.with_tools(e.placed(req["messages"]), req.get("tools") or None)[0], e.think_of(req)
+            ids = e.msgs_ids(M, think, e.enc(M, think))
         else:
             text = req.get("content", req.get("prompt"))
             if not isinstance(text, str):

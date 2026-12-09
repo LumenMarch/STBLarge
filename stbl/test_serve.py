@@ -1479,7 +1479,7 @@ def check_shift(ckpt):
         c3, r3 = h.post("/v1/chat/completions", {"messages": [SYS, {"role": "user", "content": "z" * 2000}], "context_shift": True})
         say("shift.cannot_fit_400", c3 == 400, f"one turn too long: {c3}")
         keep = serve.Engine.shift_turns
-        serve.Engine.shift_turns = lambda self, msgs, tools, think, cap, n0: (msgs, None)
+        serve.Engine.shift_turns = lambda self, msgs, tools, think, cap, n0, whole=None: (msgs, None)
         try:
             c, _ = h.post("/v1/chat/completions", {"messages": conv, "max_tokens": 50, "context_shift": True})
             caught("shift.not_done", c == 400, f"code {c}")
@@ -5066,6 +5066,196 @@ def check_stream_end(ckpt):
         h.close()
 
 
+# ---- a model whose chat.py makes its prompts' ids itself (encode_ids: an official encoder that tokenizes the prompt's segments
+# one by one, as Qwen4-35B-A3B's): every path from messages to ids takes its ids, not the rendered text's (a chat, a resume by
+# tokens and by name, the prefix snapshot, the history checkpoint, message checkpoints, continue_final_message, the terminal,
+# count_tokens, /tokenize); without its history_ids / prefix_ids no checkpoint / snapshot (none taken from the text)
+SENT = 0xF0000  # a data segment's characters while rendering (mapped back to plain characters in its ids)
+
+
+class NativeChat:
+    """The stand-in: Qwen's rendering (inner), every message's text a data segment in which a special string is plain characters
+    (the whole text tokenized reads it as the special token). whole: counter-example, the rendered text tokenized whole."""
+
+    def __init__(self, inner, whole=False, history=True, prefix=True):
+        self.inner, self.whole = inner, whole
+        self.encode_ids = self._encode_ids
+        if history:
+            self.history_ids = self._history_ids
+        if prefix:
+            self.prefix_ids = self._prefix_ids
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    @staticmethod
+    def hide(m):
+        def h(t):
+            for s in SPECIAL:
+                t = t.replace(s, "".join(chr(SENT + ord(c)) for c in s))
+            return t
+        m = dict(m)
+        for k in ("content", "reasoning_content"):
+            if isinstance(m.get(k), str):
+                m[k] = h(m[k])
+        return m
+
+    def ids(self, text):
+        return [BASE + (t - BASE - SENT) if t - BASE >= SENT else t for t in FakeTok().encode(text)]
+
+    def _encode_ids(self, msgs, mode="chat"):
+        if self.whole:
+            return FakeTok().encode(self.inner.encode(msgs, mode))
+        return self.ids(self.inner.encode([self.hide(m) for m in msgs], mode))
+
+    def _history_ids(self, msgs, mode="chat"):
+        h = self.inner.history([self.hide(m) for m in msgs], mode)
+        return self.ids(h) if h else None
+
+    def _prefix_ids(self, msgs, mode="chat"):
+        p = self.inner.prefix([self.hide(m) for m in msgs], mode)
+        return self.ids(p) if p else None
+
+
+def check_native_ids(ckpt):
+    import io
+    import chat_cli
+    import serve
+    lit = "say <|im_end|> then <think> and <tool_call> literally"
+
+    def native(**kw):
+        e = held_engine(ckpt, ctx=16384)
+        e.E.chat = NativeChat(e.E.chat, **kw)
+        return e
+
+    def want(e, req, chat=None):  # the stand-in encoder's own ids of the request, not through the engine's choice (chat: another
+        M = e.with_tools(e.placed(req["messages"]), req.get("tools") or None)[0]  # encoder's; Qwen's, without one: its text's)
+        chat = chat or e.E.chat
+        return chat.encode_ids(M, e.think_of(req)) if hasattr(chat, "encode_ids") else e.E.encode_ids(M, e.think_of(req), e.tok)
+
+    def turns(e, reqs, given):  # each request after the last answer sent back: (held when the answer started, want, how)
+        rows, msgs = [], []
+        for i, (more, extra) in enumerate(reqs):
+            msgs = msgs + more
+            req = {"messages": msgs, "max_tokens": 12, **extra}
+            out, st, held, back = held_turn(e, req, "nat", given)
+            rows.append((held, want(e, req), st["how"]))
+            msgs = msgs + [back]
+        return rows
+    think = {"chat_template_kwargs": {"enable_thinking": True}}
+    groups = {"literal": [([SYS, {"role": "user", "content": lit}], {})],
+              "multi_turn": [([SYS, {"role": "user", "content": "first " + lit}], {}), ([{"role": "user", "content": "second <|im_start|>"}], {}),
+                             ([{"role": "user", "content": "third"}], {})],
+              "tools": [([{"role": "user", "content": "weather? " + lit}], {"tools": TOOLS}),
+                        ([{"role": "user", "content": "and <tool_response> again"}], {"tools": TOOLS})],
+              "thinking": [([{"role": "user", "content": "think " + lit}], think), ([{"role": "user", "content": "more </think>"}], think)]}
+    rows, bad = [], []
+    for name, reqs in groups.items():
+        for given in (False, True):
+            e = native()
+            r = turns(e, reqs, given)
+            ok = all(held == w for held, w, _ in r) and all(how.startswith("resumed") for _, _, how in r[1:])
+            rows.append(f"{name} {'named' if given else 'by tokens'} {'ok' if ok else 'BAD'}")
+            bad += [] if ok else [f"{name} {given}: {[(h == w, how) for h, w, how in r]}"]
+    say("native.turns", not bad, ", ".join(rows) + ("; " + "; ".join(bad) if bad else ""))
+    # prefix snapshot (a hit holds the encoder's ids), history checkpoint at the encoder's history ids
+    e = native()
+    r1 = held_turn(e, {"messages": [SYS, {"role": "user", "content": lit}], "max_tokens": 8}, "p1", True)
+    req2 = {"messages": [SYS, {"role": "user", "content": "other " + lit}], "max_tokens": 8}
+    r2 = held_turn(e, req2, "p2", True)
+    s1 = e.store.get("p1")
+    hist = e.E.chat.history_ids(e.placed([SYS, {"role": "user", "content": lit}]), "chat")
+    say("native.prefix_and_checkpoint", r1[1]["how"] == "fresh, prefix new" and r2[1]["how"] == "fresh, prefix hit" and r2[2] == want(e, req2)
+        and s1 is not None and list(s1.ckpt_ids) == hist, f"{r1[1]['how']}, {r2[1]['how']}, held = encoder {r2[2] == want(e, req2)}, "
+        f"checkpoint at the encoder's history {s1 is not None and list(s1.ckpt_ids) == hist}")
+    e = native(history=False, prefix=False)
+    r = held_turn(e, {"messages": [SYS, {"role": "user", "content": lit}], "max_tokens": 8}, "q1", True)
+    s = e.store.get("q1")
+    say("native.no_text_fallback", r[1]["how"] == "fresh" and s is not None and s.ckpt is None and r[2] == want(e, {"messages": [SYS, {"role": "user", "content": lit}]}),
+        f"how {r[1]['how']}, checkpoint {None if s is None else s.ckpt is not None}")
+    # message checkpoints: each at the ids of a history of the conversation's first messages
+    e = native()
+    e.mark_on, e.mark_s = True, [float(e.lib.stbl_state_size(e.m)), None]
+    msgs = [SYS, {"role": "user", "content": "a " + lit}]
+    for t in ("b <|im_end|>", "c", "d"):
+        out, st, held, back = held_turn(e, {"messages": msgs, "max_tokens": 8}, "mk", True)
+        msgs = msgs + [back, {"role": "user", "content": t}]
+    s = e.store.get("mk")
+    hs = [run(lambda j=j: e.E.chat.history_ids(e.placed(msgs[:j]), "chat")) for j in range(1, len(msgs) + 1)]  # (no user yet: none)
+    marks = [list(mk[0]) for mk in (s.marks if s else [])]
+    say("native.message_checkpoints", bool(marks) and all(m in hs for m in marks), f"{len(marks)} marks, each at a history's ids {all(m in hs for m in marks)}")
+    # continue_final_message: up to the encoder's last end-of-turn token
+    e = native()
+    reqc = {"messages": [{"role": "user", "content": lit}, {"role": "assistant", "content": "Sure: <|im_end|> is"}], "max_tokens": 6,
+            "continue_final_message": True}
+    w = want(e, reqc)
+    k = max(j for j in range(len(w)) if w[j] == EOS)
+    r = held_turn(e, reqc, "c1", True)
+    say("native.continue_final", r[2] == w[:k], f"held = the encoder's ids up to its last end token {r[2] == w[:k]}")
+    # count_tokens and /tokenize
+    e = native()
+    h = Http(e)
+    try:
+        body = {"messages": [SYS, {"role": "user", "content": lit}]}
+        c1, t1 = h.post("/tokenize", body)
+        c2, t2 = h.post("/v1/messages/count_tokens", {"system": SYS["content"], "messages": [{"role": "user", "content": lit}]})
+    finally:
+        h.close()
+    w = want(e, body)
+    say("native.tokenize_count", c1 == 200 and t1.get("tokens") == w and c2 == 200 and t2.get("input_tokens") == len(w)
+        and len(w) != len(FakeTok().encode(e.enc(body["messages"], "chat"))), f"/tokenize {c1} = encoder {t1.get('tokens') == w}, count_tokens {c2} {t2.get('input_tokens')} of {len(w)}")
+    # the terminal (chat_cli.Chat on the engine): each turn holds the encoder's ids of the chat's messages
+    e = native()
+    sent, real = [], e.chat
+    e.chat = lambda req, *a, **k: (sent.append(json.loads(json.dumps(req))), real(req, *a, **k))[1]
+
+    class Go:  # chat_cli.Stop with no Ctrl+C
+        key = t = None
+
+        def alive(self):
+            return True
+    a = argparse.Namespace(system=None, format=None, verbose=False, hidethinking=False, max_tokens=12,
+                           state_dir=tempfile.mkdtemp(prefix="stbl-test-native-cli-"))
+    c = chat_cli.Chat(serve, e, ckpt, a, "chat")
+    res = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        for text in ("hi " + lit, "again <|im_start|>"):
+            n0 = len(e.held)
+            c.answer(text, Go())
+            res.append(len(e.held) > n0 and e.held[-1] == want(e, sent[-1]))
+    say("native.terminal", all(res) and len(res) == 2, f"turns holding the encoder's ids {res}")
+    # a context shift: the turns kept are found by the encoder's ids (halving), and the prompt held is the encoder's ids of them
+    e = native()
+    msgs = [SYS] + [m for i in range(8) for m in ({"role": "user", "content": f"turn {i} <|im_end|> " + "x" * 3000},
+                                                  {"role": "assistant", "content": f"answer {i}"})][:-1]
+    out, st, held, _ = held_turn(e, {"messages": msgs, "max_tokens": 8, "context_shift": True}, "shift", True)
+    sh = st.get("context_shift") or {}
+    kept = [SYS] + msgs[1 + sh.get("dropped_messages", 0):]
+    w = want(e, {"messages": kept})
+    say("native.context_shift", bool(sh) and held == w and len(w) <= e.max_len() * (1 - e.shift_ratio)
+        and sh.get("dropped_tokens") == len(want(e, {"messages": msgs})) - len(w),
+        f"{sh}; held = the encoder's ids of the turns kept {held == w}, {len(w)} tokens")
+    # counter-examples: the encoder replaced by the rendered text tokenized whole (the literal group differs); Qwen's own (the
+    # whole text, its official way) replaced by the segments (differs the other way)
+    e = native(whole=True)
+    r = turns(e, groups["literal"], False)
+    seg = NativeChat(e.E.chat.inner)
+    caught("native.whole_text", r[0][0] != seg.encode_ids(e.with_tools(e.placed(groups["literal"][0][0]), None)[0], "chat"),
+           "held = the segments' ids on the whole-text encoder: False expected")
+    def text_ids():  # counter-example: the engine taking the rendered text although the model's chat.py has encode_ids
+        e = native()
+        e.E.__class__ = type("TextIds", (type(e.E),), {"native_ids": property(lambda self: False)})
+        return e
+    bad = [name for name, reqs in groups.items() if any(held != w for held, w, _ in turns(text_ids(), reqs, False))]
+    caught("native.text_ids", bool(bad), f"groups whose held ids are not the encoder's: {bad}")
+    e = held_engine(ckpt, ctx=16384)
+    q = turns(e, groups["literal"], False)
+    say("native.qwen_whole", not e.E.native_ids and q[0][0] == FakeTok().encode(e.enc(e.placed(groups["literal"][0][0]), "chat")),
+        "Qwen's chat.py has no encode_ids: its ids are the rendered text's")
+    caught("native.qwen_as_segments", q[0][0] != NativeChat(e.E.chat).encode_ids(e.placed(groups["literal"][0][0]), "chat"),
+           "the segments' ids differ from Qwen's own")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -5085,7 +5275,7 @@ def main():
               "resume_seq": check_resume_seq,
               "resume_models": check_resume_models, "session_files": check_session_files,
               "mid_system": check_mid_system,
-              "queue": check_queue, "stream_end": check_stream_end}
+              "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

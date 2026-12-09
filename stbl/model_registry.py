@@ -117,6 +117,37 @@ class Format:
     def encode(self, msgs, thinking_mode="chat"):
         return self.chat.encode(msgs, thinking_mode)
 
+    @property
+    def native_ids(self):
+        """Whether the model's chat.py makes a prompt's token ids itself (encode_ids: its official encoder tokenizes the
+        prompt's segments one by one, which is not the rendered text tokenized)."""
+        return hasattr(self.chat, "encode_ids")
+
+    def encode_ids(self, msgs, thinking_mode="chat", tok=None, **kw):
+        """The prompt's token ids: chat.py's encode_ids when the model has one, else the rendered text tokenized by tok (kw:
+        tok.encode's)."""
+        if self.native_ids:
+            return list(self.chat.encode_ids(msgs, thinking_mode))
+        return tok.encode(self.encode(msgs, thinking_mode), **kw)
+
+    def history_ids(self, msgs, thinking_mode="chat", tok=None):
+        """The ids of history() (no generation prompt): chat.py's history_ids on a model that makes its own ids (None without
+        one: not taken from the text), else history()'s text tokenized by tok; None without a history."""
+        if self.native_ids:
+            h = self.chat.history_ids(msgs, thinking_mode) if hasattr(self.chat, "history_ids") else None
+            return list(h) if h else None
+        h = self.history(msgs, thinking_mode)
+        return tok.encode(h) if h else None
+
+    def prefix_ids(self, msgs, thinking_mode="chat", tok=None):
+        """The ids of prefix(): chat.py's prefix_ids on a model that makes its own ids (None without one: no prefix snapshots
+        for it), else prefix()'s text tokenized by tok; None without a prefix."""
+        if self.native_ids:
+            p = self.chat.prefix_ids(msgs, thinking_mode) if hasattr(self.chat, "prefix_ids") else None
+            return list(p) if p else None
+        p = self.prefix(msgs, thinking_mode)
+        return tok.encode(p) if p else None
+
     def thinks(self, thinking_mode):
         """Whether a turn in the engine's thinking_mode thinks (its output starts with the reasoning, up to thinking_end):
         chat.py's thinks() when the model has one (its own names for the levels), else "thinking" or "thinking:<effort>"."""
