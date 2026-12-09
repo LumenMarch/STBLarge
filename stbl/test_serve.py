@@ -1173,7 +1173,7 @@ def check_stop(ckpt):
         c, objs, raw = h.stream({"messages": [{"role": "user", "content": "say it, streamed"}], "stop": "END", "max_tokens": 100})
         content = "".join(o["choices"][0]["delta"].get("content", "") for o in objs if isinstance(o, dict) and o.get("choices"))
         fin = [o["choices"][0] for o in objs if isinstance(o, dict) and o.get("choices") and o["choices"][0].get("finish_reason")]
-        say("stop.stream_never_shows", content == "alpha beta " and "EN" not in raw.replace('"END"', "") and fin[0]["finish_reason"] == "stop",
+        say("stop.stream_never_shows", content == "alpha beta" and "EN" not in raw.replace('"END"', "") and fin[0]["finish_reason"] == "stop",
             f"streamed {content!r}, finish {fin[0]['finish_reason']}, stop_reason {fin[0].get('stop_reason')!r}")
         script(eng, "one! two")
         c, r = h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "ids"}], "stop_token_ids": [BASE + ord("!")], "max_tokens": 50})
@@ -4299,6 +4299,251 @@ def check_session_files(ckpt):
         h.close()
 
 
+# ---- system messages after the conversation has started (--mid-system): inline (where they stand; a user message
+# <system-reminder>...</system-reminder> when the template refuses a system turn there), merge, reject; the same on /v1/messages
+# (Claude Code's shape), /v1/chat/completions and /v1/responses and their token counts; a resent history's cache; the other
+# models' templates; the answer's white space the same streamed or not
+def ms_u(t):
+    return {"role": "user", "content": t}
+
+
+def ms_s(t):
+    return {"role": "system", "content": t}
+
+
+def ms_r(t):
+    return ms_u("<system-reminder>\n" + t + "\n</system-reminder>")
+
+
+MS_CALLS = {"role": "assistant", "content": "", "tool_calls": [
+    {"id": f"c{i}", "type": "function", "function": {"name": "get_weather", "arguments": json.dumps({"city": c})}} for i, c in ((1, "a"), (2, "b"))]}
+MS_T1, MS_T2 = ({"role": "tool", "tool_call_id": f"c{i}", "content": f"sunny {i}"} for i in (1, 2))
+MS_CASES = {  # name: (messages, the legal messages they are placed as on a template that refuses a later system turn)
+    "between_users": ([SYS, ms_u("a"), ms_s("note"), ms_u("b")], [SYS, ms_u("a"), ms_r("note"), ms_u("b")]),
+    "after_assistant": ([ms_u("a"), {"role": "assistant", "content": "x"}, ms_s("note"), ms_u("b")],
+                        [ms_u("a"), {"role": "assistant", "content": "x"}, ms_r("note"), ms_u("b")]),
+    "after_calls": ([ms_u("a"), MS_CALLS, ms_s("note"), MS_T1, MS_T2], [ms_u("a"), MS_CALLS, MS_T1, MS_T2, ms_r("note")]),
+    "among_results": ([ms_u("a"), MS_CALLS, MS_T1, ms_s("note"), MS_T2], [ms_u("a"), MS_CALLS, MS_T1, MS_T2, ms_r("note")]),
+    "after_results": ([ms_u("a"), MS_CALLS, MS_T1, MS_T2, ms_s("note"), ms_u("b")], [ms_u("a"), MS_CALLS, MS_T1, MS_T2, ms_r("note"), ms_u("b")]),
+    "two_in_a_row": ([ms_u("a"), ms_s("one"), ms_s("two")], [ms_u("a"), ms_r("one"), ms_r("two")]),
+    "last": ([SYS, ms_u("a"), ms_s("note")], [SYS, ms_u("a"), ms_r("note")]),
+    "leading_two": ([ms_s("p1"), ms_s("p2"), ms_u("a")], [ms_s("p1\n\np2"), ms_u("a")]),
+    "empty": ([ms_u("a"), ms_s(""), ms_u("b")], [ms_u("a"), ms_u("b")]),
+    "text_parts": ([ms_u("a"), {"role": "system", "content": [{"type": "text", "text": "no", "cache_control": {"type": "ephemeral"}},
+                                                              {"type": "text", "text": "te"}]}], [ms_u("a"), ms_r("note")]),
+}
+
+
+def ms_merged(msgs):
+    import serve
+    t = "\n\n".join(x for x in (serve.system_text(m) for m in msgs if m["role"] == "system") if x)
+    return [ms_s(t)] + [m for m in msgs if m["role"] != "system"]
+
+
+def check_mid_system(ckpt):
+    import serve
+    e = make_engine(ckpt)
+    # placement on this template (Qwen's refuses a later system turn), each case: the legal messages above, the same text as
+    # theirs, placed again unchanged; merge: one leading system message; reject: a 400 for a later one
+    rows, bad = [], []
+    for name, (msgs, want) in MS_CASES.items():
+        got = run(lambda: serve.place_system(msgs, "inline", e.mid_keeps))
+        txt, ref = run(lambda: e.enc(got, "chat")), run(lambda: e.enc(want, "chat"))
+        again = run(lambda: serve.place_system(got, "inline", e.mid_keeps))
+        mg = run(lambda: e.enc(serve.place_system(msgs, "merge", e.mid_keeps), "chat"))
+        rj = run(lambda: serve.place_system(msgs, "reject", e.mid_keeps))
+        later = name != "leading_two"
+        ok = got == want and txt == ref and not txt.startswith(("ValueError", "NotImplementedError")) and again == got \
+            and mg == e.enc(ms_merged(msgs), "chat") and (isinstance(rj, str) and "--mid-system reject" in rj) == later
+        rows.append(f"{name} {'ok' if ok else 'BAD'}")
+        if not ok:
+            bad.append(f"{name}: {got!r:.200} {str(rj)[:60]}")
+    say("mid_system.placed", not e.mid_keeps and not bad, f"template keeps a later system turn: {e.mid_keeps}; " + ", ".join(rows)
+        + ("; " + "; ".join(bad) if bad else ""))
+    r = run(lambda: serve.place_system([ms_u("a"), {"role": "system", "content": [{"type": "tool_addition", "tool": {}}]}], "inline", False))
+    say("mid_system.text_only", isinstance(r, str) and "tool_addition" in r, r[:90] if isinstance(r, str) else r)
+    # counter-example: the messages as sent (the code before): the template refuses every case with a later system message
+    passed = [n for n, (msgs, _) in MS_CASES.items() if n != "leading_two" and not str(run(lambda: e.enc(msgs, "chat"))).startswith("ValueError")]
+    caught("mid_system.as_sent", passed in ([], ["empty"]), f"cases the template still renders: {passed}")
+
+    # the three endpoints: Claude Code's request shape on /v1/messages, the same conversation on chat and Responses; inline gives
+    # the placed messages' tokens, merge the merged ones', reject a 400; count_tokens and /tokenize count what is prefilled
+    top, note = "You are a coding agent.", "Context: the working directory is /work; today is 2026-12-09."
+    q = "Read the image file code.png and tell me the code."
+    bodies = {"/v1/messages": {"system": [{"type": "text", "text": top}], "messages": [
+                  {"role": "user", "content": [{"type": "text", "text": q}]},
+                  {"role": "system", "content": [{"type": "text", "text": note, "cache_control": {"type": "ephemeral"}}]}],
+                  "tools": ATOOLS, "max_tokens": 8},
+              "/v1/chat/completions": {"messages": [ms_s(top), ms_u(q), ms_s(note)], "tools": TOOLS, "max_tokens": 8},
+              "/v1/responses": {"instructions": top, "input": [ms_u(q), {"role": "developer", "content": note}], "tools": RTOOLS,
+                                "max_output_tokens": 8, "store": False}}
+    sent = [ms_s(top), ms_u(q), ms_s(note)]
+    want = {"inline": serve.place_system(sent, "inline", False), "merge": ms_merged(sent)}
+    rows, bad = [], []
+    for mode in ("inline", "merge", "reject"):
+        e = held_engine(ckpt)
+        e.mid_system = mode
+        h = Http(e)
+        try:
+            for path, body in bodies.items():
+                n0 = len(e.held)
+                c, r = h.post(path, body)
+                held = e.held[-1] if len(e.held) > n0 else None
+                if mode == "reject":
+                    msg = (r.get("error") or {}).get("message", "")
+                    ok = c == 400 and "--mid-system reject" in msg
+                else:
+                    ref = e.tok.encode(e.enc(e.with_tools(want[mode], TOOLS)[0], e.think_of({})))
+                    ok = c == 200 and held == ref
+                    if path == "/v1/messages":
+                        cc, ct = h.post("/v1/messages/count_tokens", {k: v for k, v in body.items() if k != "max_tokens"})
+                        ok = ok and cc == 200 and ct.get("input_tokens") == len(ref)
+                    if path == "/v1/chat/completions":
+                        tc, tk = h.post("/tokenize", {k: v for k, v in body.items() if k != "max_tokens"})
+                        ok = ok and tc == 200 and tk.get("count") == len(ref)
+                rows.append(f"{mode} {path} {c}{'' if ok else ' BAD'}")
+                bad += [] if ok else [f"{mode} {path}: {str(r)[:120]}"]
+        finally:
+            h.close()
+    say("mid_system.endpoints", not bad, ", ".join(rows) + ("; " + "; ".join(bad) if bad else ""))
+    keep = serve.place_system
+    serve.place_system = lambda msgs, mode, keeps: msgs  # counter-example: as sent (the code before)
+    try:
+        e = make_engine(ckpt)
+        h = Http(e)
+        try:
+            codes = [h.post(p, b)[0] for p, b in bodies.items()]
+        finally:
+            h.close()
+        caught("mid_system.endpoints_as_sent", 200 not in codes, f"codes {codes}")
+    finally:
+        serve.place_system = keep
+
+    # a Claude Code conversation resent each turn (no conversation id) with its system message where it stands: every turn
+    # goes on from the turn before (the cache holds), and holds a new request's tokens; merge moves the text to the top, so a
+    # new system message changes the prompt's start and the conversation is prefilled again
+    def converse(mode):
+        e = held_engine(ckpt, ctx=16384)
+        e.mid_system = mode
+        h = Http(e)
+        msgs = [{"role": "user", "content": [{"type": "text", "text": q}]}, {"role": "system", "content": note}]
+        res, sent, last = [], [], None
+        try:
+            for j, (scr, after) in enumerate(((call_text("get_weather", [("city", "Irvine")]), None),
+                                              ("It is sunny.", "result"), ("Done.", "thanks"))):
+                if after == "result":
+                    msgs = msgs + [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": last and last["id"], "content": "sunny"}]}]
+                elif after == "thanks":
+                    msgs = msgs + [ms_u("thanks"), ms_s(f"Reminder {j}: keep it short.")]
+                body = {"system": top, "messages": msgs, "tools": ATOOLS, "max_tokens": 60}
+                script(e, scr)
+                n0 = len(e.held)
+                c, r = h.post("/v1/messages", body)
+                script(e, None)
+                sent.append((body, scr, e.held[-1] if len(e.held) > n0 else None))
+                res.append([c, r.get("stbl", {}).get("how"), r.get("usage", {}).get("cache_read_input_tokens", 0)])
+                uses = [b for b in r.get("content", []) if b["type"] == "tool_use"]
+                last = uses[0] if uses else None
+                msgs = msgs + [{"role": "assistant", "content": r.get("content", [])}]
+        finally:
+            h.close()
+        for row, (body, scr, held) in zip(res, sent):  # each turn: the tokens of a new request of its messages
+            f = held_engine(ckpt, ctx=16384)
+            f.mid_system = mode
+            hf = Http(f)
+            try:
+                script(f, scr)
+                hf.post("/v1/messages", body)
+                script(f, None)
+            finally:
+                hf.close()
+            row.append(held is not None and held == f.held[-1])
+        return res
+    res = converse("inline")
+    say("mid_system.cache", all(c == 200 and same for c, _, _, same in res) and all(how.startswith("resumed") and n > 0 for _, how, n, _ in res[1:]),
+        "; ".join(f"turn {j + 1}: {c} {how}, cache reads {n}, = new request {same}" for j, (c, how, n, same) in enumerate(res)))
+    res = converse("merge")
+    caught("mid_system.merge_moves_the_start", not (res[2][1] or "").startswith("resumed") or res[2][2] < res[1][2],
+           "; ".join(f"turn {j + 1}: {how}, cache reads {n}" for j, (_, how, n, _) in enumerate(res)))
+
+    # the other models' templates (stand-in checkpoints: GLM-5.3-Flash and Hy4-flash with their chat.py, DeepSeek-V4.1 with the
+    # stand-in encoding): each renders a later system turn where it stands, so inline gives the messages as sent
+    root = tempfile.mkdtemp(prefix="stbl-test-mid-system-")
+    rows, bad, missed = [], [], []
+    for t in ("glm5_next", "hy_v4_flash", "deepseek_v41"):
+        d = os.path.join(root, t)
+        os.makedirs(os.path.join(d, "encoding"))
+        json.dump({"model_type": t}, open(os.path.join(d, "config.json"), "w"))
+        open(os.path.join(d, "encoding", "encoding.py"), "w").write(DS_ENCODING)
+        f = make_engine(d)
+        for name in ("between_users", "after_calls", "last") if t != "deepseek_v41" else ("between_users", "last"):
+            msgs = MS_CASES[name][0]
+            got = f.enc(f.placed(msgs), "chat")
+            ok = f.mid_keeps and got == f.enc(msgs, "chat") and "note" in got
+            rows.append(f"{t} {name} {'ok' if ok else 'BAD'}")
+            bad += [] if ok else [f"{t} {name}: {got[:120]!r}"]
+            f.mid_keeps = False  # counter-example: the template's own system turn replaced by a user message
+            missed += [f"{t} {name}"] if f.enc(f.placed(msgs), "chat") == got else []
+            f.mid_keeps = True
+    say("mid_system.models_keep", not bad, ", ".join(rows) + ("; " + "; ".join(bad) if bad else ""))
+    caught("mid_system.models_as_user", not missed, f"cases where a user message renders as the system turn: {missed}")
+
+    # a later system message before a user message with an image: placed before it, the image message as it was (the image's
+    # own rendering is the tree that takes images': its tests run there)
+    img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+    msgs = [ms_u("a"), {"role": "assistant", "content": "x"}, ms_s("note"), {"role": "user", "content": [{"type": "text", "text": "this"}, img]}]
+    got = serve.place_system(msgs, "inline", False)
+    say("mid_system.before_image", got == [ms_u("a"), {"role": "assistant", "content": "x"}, ms_r("note"), msgs[3]], f"{got!r:.200}")
+
+    # the answer's white space: streamed, the content and the reasoning are the message's (Engine.parse: without the white
+    # space that starts and ends them, as /v1/responses streams them); chat and Anthropic, without and with thinking
+    e = make_engine(ckpt)
+    h = Http(e)
+    rows, bad = [], []
+    try:
+        for name, scr, extra in ((" spaced", "  two spaces first, a newline last\n", {}),
+                                 ("thinking", "plan it\n</think>\n\n The answer.\n", {"thinking_mode": "thinking"})):
+            m = [ms_u(f"q {name}")]
+            script(e, scr)
+            c1, r1 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 80, **extra})
+            script(e, scr)
+            c2, evs, _ = h.stream({"messages": m, "max_tokens": 80, **extra})
+            sc = "".join((x["choices"][0]["delta"].get("content") or "") for x in evs if isinstance(x, dict) and x.get("choices"))
+            sr = "".join((x["choices"][0]["delta"].get("reasoning_content") or "") for x in evs if isinstance(x, dict) and x.get("choices"))
+            msg = r1["choices"][0]["message"]
+            ab = {"messages": m, "max_tokens": 80, **({"thinking": {"type": "enabled"}} if extra else {})}
+            script(e, scr)
+            c3, r3 = h.post("/v1/messages", ab)
+            script(e, scr)
+            c4, raw = h.post("/v1/messages", {**ab, "stream": True}, raw=True)
+            script(e, None)
+            at = "".join(b["text"] for b in r3.get("content", []) if b["type"] == "text")
+            ast = "".join(d["delta"].get("text", "") for n, d in sse_events(raw) if n == "content_block_delta")
+            ok = c1 == c2 == c3 == c4 == 200 and msg["content"] == sc and (msg.get("reasoning_content") or "") == sr and at == ast \
+                and sc == sc.strip() and sc and sr == sr.strip()
+            rows.append(f"{name.strip()}: chat {msg['content']!r} = stream {sc!r}, anthropic {at == ast}")
+            bad += [] if ok else [name]
+        say("mid_system.whitespace", not bad, "; ".join(rows))
+        keep = serve.Streamer.__init__
+
+        def untrimmed(self, *a, **k):  # counter-example: the stream's text as decoded (the code before)
+            keep(self, *a, **{**k, "trim": False})
+        serve.Streamer.__init__ = untrimmed
+        try:
+            script(e, "  two spaces first\n")
+            _, r1 = h.post("/v1/chat/completions", {"messages": [ms_u("q")], "max_tokens": 80})
+            script(e, "  two spaces first\n")
+            _, evs, _ = h.stream({"messages": [ms_u("q")], "max_tokens": 80})
+            script(e, None)
+            sc = "".join((x["choices"][0]["delta"].get("content") or "") for x in evs if isinstance(x, dict) and x.get("choices"))
+            caught("mid_system.whitespace_untrimmed", r1["choices"][0]["message"]["content"] != sc, f"{r1['choices'][0]['message']['content']!r} vs {sc!r}")
+        finally:
+            serve.Streamer.__init__ = keep
+    finally:
+        script(e, None)
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -4316,7 +4561,8 @@ def main():
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
               "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token,
               "resume_seq": check_resume_seq,
-              "resume_models": check_resume_models, "session_files": check_session_files}
+              "resume_models": check_resume_models, "session_files": check_session_files,
+              "mid_system": check_mid_system}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
