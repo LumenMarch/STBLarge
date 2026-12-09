@@ -166,6 +166,24 @@ int qw_res_io_f12_auto(const StDir *f, char *out, int n) {
     return 1;
 }
 
+int qw_res_io_f11x_auto(const StDir *f, char *out, int n) {
+    const std::string &p0 = f->paths.at(0);
+    const std::string dir = p0.substr(0, p0.rfind('/')) + ".f11";
+    if (access((dir + "/f11.manifest").c_str(), F_OK) != 0) return 0;  // not there: STBL_F12's default and its lines as without it
+    const char *x = getenv("STBL_ENT");  // one derived expert store a load (core/derived_store.cu): STBL_ENT set, this one gives way
+    if (x && x[0] && strcmp(x, "0")) {
+        fprintf(stderr, "stbl: STBL_F11: off (STBL_ENT=%s is set and %s does not run with it; =1 or a directory with it stops with that error)\n", x, dir.c_str());
+        return 0;
+    }
+    if ((int)dir.size() >= n) {
+        fprintf(stderr, "stbl: STBL_F11: off (the path %s is too long)\n", dir.c_str());
+        return 0;
+    }
+    fprintf(stderr, "stbl: STBL_F11: the BF16 checkpoint's default, not set (%s/f11.manifest is there; =0 off)\n", dir.c_str());
+    snprintf(out, n, "%s", dir.c_str());
+    return 1;
+}
+
 int qw_res_io_find(QwResIo *r, const StDir *f, const char *name, int rows, int k, QwResMat *out, char *err, int n) {
     const std::string tn = std::string(name) + ".weight";
     const StTensor *t = f->tensor(tn);

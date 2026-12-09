@@ -238,9 +238,13 @@ void qw_pf_xbatch_switch(const QwState &s) {
 }
 
 // STBL_QW_F11_ROWRD (kernels_zzf11rd.cu, the same outputs; QwState::f11rd), read once at load by qw_b_switch (0 or 1, the BF16
-// checkpoint's only); it acts where experts_bf16.cu takes F11 blocks (STBL_F11).
-void qw_f11rd_switch(QwState &s) {
-    s.f11rd = qw_b_switch(s, "STBL_QW_F11_ROWRD");
+// checkpoint's only); it acts where experts_bf16.cu takes F11 blocks (STBL_F11). Unset or empty with STBL_F11 on (f11_on, as
+// qw_config left it): 1, the BF16 checkpoint's default; "0" off.
+void qw_f11rd_switch(QwState &s, bool f11_on) {
+    const char *v = getenv("STBL_QW_F11_ROWRD");
+    const bool dflt = !(v && v[0]) && s.kind == QwKind::kBf16 && f11_on;
+    s.f11rd = dflt ? 1 : qw_b_switch(s, "STBL_QW_F11_ROWRD");
+    if (dflt) fprintf(stderr, "stbl: qwen4_exp: STBL_QW_F11_ROWRD: the BF16 checkpoint's default 1 with STBL_F11 on, not set (=0 off)\n");
     if (s.f11rd)
         fprintf(stderr, "stbl: qwen4_exp: STBL_QW_F11_ROWRD: 1 (the routed experts' F11 launches read a segment's code bytes once, a row's "
                         "eight threads together)\n");
@@ -438,13 +442,17 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
     // STBL_F12 not set on the BF16 checkpoint: the experts' f12 directory beside the checkpoint (its path + ".f12") when it has
     // f12.manifest, set for this load (qw_env_default: gdec_decide and f12_open read it before LoadStep::kLookahead restores it; f12_open
     // checks the manifest against this checkpoint and prints its line); else its off line (res_io.cpp qw_res_io_f12_auto). =0 off;
-    // =1 or a directory as before. STBL_F11 set (the experts' F11 form, opened at LoadStep::kWeights by core/f11_store.cu): no default, its
-    // off line.
+    // =1 or a directory as before. STBL_F11 set (the experts' F11 form, opened at LoadStep::kWeights by core/f11_store.cu): its off
+    // line. STBL_F11 and STBL_F12 both not set (the BF16 checkpoint's default): STBL_F11 is the directory beside the checkpoint (its
+    // path + ".f11") when it has f11.manifest (res_io.cpp qw_res_io_f11x_auto prints its line), set for this load; else as above.
+    // STBL_F11=0: as above (the f12 directory if there, else the BF16 experts).
     const char *f11 = getenv("STBL_F11");
-    const bool f11_on = f11 && f11[0] && strcmp(f11, "0");
+    bool f11_on = f11 && f11[0] && strcmp(f11, "0");
     if (const char *v = getenv("STBL_F12"); s.kind == QwKind::kBf16 && !(v && v[0])) {
         char dir[4096];
-        if (f11_on) fprintf(stderr, "stbl: STBL_F12: off (STBL_F11=%s is set)\n", f11);
+        const bool dflt = !(f11 && f11[0]) && qw_res_io_f11x_auto(&m->f, dir, sizeof dir);
+        if (dflt) qw_env_default(s, "STBL_F11", dir), f11 = getenv("STBL_F11"), f11_on = true;
+        if (f11_on) fprintf(stderr, "stbl: STBL_F12: off (STBL_F11=%s is %s)\n", f11, dflt ? "the default" : "set");
         else if (qw_res_io_f12_auto(&m->f, dir, sizeof dir)) qw_env_default(s, "STBL_F12", dir);
     }
     qw_x_switches(s);
@@ -452,7 +460,7 @@ void qw_config(stbl_model *m, const CkptMeta &g) {
     qw_fold_switches(s);
     qw_qsa_par_switch(s);
     qw_pf_xbatch_switch(s);
-    qw_f11rd_switch(s);
+    qw_f11rd_switch(s, f11_on);
     qw_xin_early_switch(s);
     qw_f11m_switches(s);
 }

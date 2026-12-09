@@ -30,6 +30,10 @@ const char *qw_res_io_auto(const StDir *f);
 // STBL_F12 not set (the BF16 checkpoint's default, at LoadStep::kConfig): 1 and dir (n bytes) = the directory beside the checkpoint f
 // (its path + ".f12") when it has f12.manifest and STBL_ENT is not set; else 0, its off line printed (naming STBL_ENT when that is why).
 int qw_res_io_f12_auto(const StDir *f, char *dir, int n);
+// STBL_F11 and STBL_F12 both not set (the BF16 checkpoint's default, at LoadStep::kConfig): 1 and dir (n bytes) = the directory
+// beside the checkpoint f (its path + ".f11") when it has f11.manifest and STBL_ENT is not set, its line printed; 0 when it has none
+// (nothing printed), or with its off line (STBL_ENT set, the path too long).
+int qw_res_io_f11x_auto(const StDir *f, char *dir, int n);
 // The tensor name + ".weight" of f the load takes (rows x k): 1 = in the manifest (x filled), 0 = on a skip line (the load takes it
 // BF16), -1 = neither or not the very tensor (BF16 of that shape, its shard and offset).
 // f11: the STBL_F11_RES directory (".f11res"; F11 blocks, core/f11_format.h) in place of STBL_F12_RES's wv12 one.

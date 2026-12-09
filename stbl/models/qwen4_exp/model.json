@@ -17,8 +17,8 @@
                         "mtp.layers.{L}.mlp.experts.gate_up_proj",
                         "mtp.layers.{L}.mlp.experts.down_proj"],
      "convert": [
-       {"name": "f12", "copy": ".f12", "done": "f12.manifest", "format": "stbl-f12 2", "switch": "STBL_F12", "make": ["f12conv"], "gb": 186.6, "need_gb": 286.6,
-        "run": ["{python}", "{stbl}/cli.py", "f12-convert", "{ckpt}"]},
+       {"name": "f11", "copy": ".f11", "done": "f11.manifest", "format": "stbl-f11 1", "switch": "STBL_F11", "make": ["f12conv"], "gb": 175.6, "need_gb": 275.6,
+        "run": ["{python}", "{stbl}/cli.py", "f11-convert", "{ckpt}"]},
        {"name": "f12res", "copy": ".f12res", "done": "res.manifest", "format": "stbl-f12res 2", "switch": "STBL_F12_RES", "make": ["f12resconv"],
         "gb": 4.9, "need_gb": 105.2,
         "run": ["{stbl}/f12resconv", "--model-type", "qwen4_exp", "{ckpt}", "{ckpt}.f12res",

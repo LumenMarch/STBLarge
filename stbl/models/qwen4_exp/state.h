@@ -252,8 +252,8 @@ struct QwState : RecipeState {
     // expert's gate and up in one launch (layer.cu shared_ffn), upmix the Gated Residual's up with its mix (layer.cu qw_gr_up_mix),
     // mix_plain the mix as a plain launch
     int shgu = 0, upmix = 0, mix_plain = 0;
-    // STBL_QW_F11_ROWRD (load.cu qw_f11rd_switch; kernels_zzf11rd.cu; the same outputs), 0 / 1: the routed experts' F11 launches
-    // read a segment's code bytes once
+    // STBL_QW_F11_ROWRD (load.cu qw_f11rd_switch; kernels_zzf11rd.cu; the same outputs), 0 / 1 (unset with STBL_F11 on: 1): the routed
+    // experts' F11 launches read a segment's code bytes once
     int f11rd = 0;
     // STBL_QW_XIN_EARLY (the BF16 checkpoint; load.cu qw_xin_early_switch): 1 shared_ffn queues the routed experts' input copy (the
     // layer's ExpertOp::in_quant into m->moe_xq) ahead of the shared expert and expert_input_ready tells the core it is there. The

@@ -7,6 +7,7 @@
   stblarge convert [MODEL] [--revision REV]
   stblarge ent-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
   stblarge f12-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
+  stblarge f11-convert [MODEL] [--out DIR] [--threads N] [--min-free-gb G]
   stblarge entx-convert [MODEL] [--src DIR] [--out DIR] [--threads N] [--min-free-gb G]
 
 MODEL is a local checkpoint directory or a Hugging Face repo id; without it, STBL_OFFICIAL or the default model's directory
@@ -533,6 +534,7 @@ def serve(argv):
 
 CONVERTERS = {  # the derived expert stores (core/derived_store.cu): converter, directory suffix, switch, what it holds
     "f12": ("f12conv", ".f12", "STBL_F12", "The f12 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp)"),
+    "f11": ("f12conv", ".f11", "STBL_F11", "The F11 form of a checkpoint's BF16 routed experts (stbl/f12conv.cpp --format f11)"),
     "ent": ("entconv", ".ent", "STBL_ENT", "The entropy-coded form of a checkpoint's FP8 routed experts (stbl/entconv.cpp)"),
 }
 
@@ -559,8 +561,8 @@ def convert(kind, argv):
     import subprocess
     tag = subprocess.run(["git", "-C", HERE, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
     out = a.out or os.path.abspath(path).rstrip("/") + ext
-    os.execv(exe, [exe, "--threads", str(a.threads), "--min-free-gb", str(a.min_free_gb), "--tag", tag or "unknown", "--model-type", t,
-                   path, out, *pats])
+    os.execv(exe, [exe, *(["--format", "f11"] if kind == "f11" else []), "--threads", str(a.threads), "--min-free-gb", str(a.min_free_gb),
+                   "--tag", tag or "unknown", "--model-type", t, path, out, *pats])
 
 
 def entx_convert(argv):
@@ -787,9 +789,10 @@ def _stale(step, ckpt):
             if size(os.path.join(ckpt, name)) != int(n):
                 return f"made from another {name} than this checkpoint's (its size)"
         kind, total, want = lines[0].split()[0], kv.get("total", []), {}
-        if kind == "stbl-f12":
+        if kind in ("stbl-f12", "stbl-f11"):  # an exception 2 bytes in f12's list, 1 in F11's
             e, xb = int(kv["experts"][0]), int(kv["expert_bytes"][0])
-            want = {**{f: e * xb for f in layers}, "exc.bin": 2 * int(total[2]), "index.bin": len(layers) * e * int(kv["blocks"][0]) * 16}
+            want = {**{f: e * xb for f in layers}, "exc.bin": (2 if kind == "stbl-f12" else 1) * int(total[2]),
+                    "index.bin": len(layers) * e * int(kv["blocks"][0]) * 16}
         elif kind in ("stbl-ent", "stbl-entx"):
             e, st = int(kv["experts"][0]), int(kv["expert_stride"][0])
             want = {**{f: e * st for f in layers}, "index.bin": len(layers) * e * int(kv["pieces"][0]) * 16,
@@ -949,6 +952,7 @@ def setup(cmd):
 
 def main():
     cmds = {"serve": serve, "run": chat, "list": list_models, "convert": convert_model, "f12-convert": lambda a: convert("f12", a),
+            "f11-convert": lambda a: convert("f11", a),
             "ent-convert": lambda a: convert("ent", a), "entx-convert": entx_convert}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         if len(sys.argv) > 1 and sys.argv[1] not in ("-h", "--help"):
