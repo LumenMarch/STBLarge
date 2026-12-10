@@ -234,9 +234,14 @@ __global__ void ik_gate(float *u, const float *o, const float *g, size_t n) {
 }
 
 // Block attention residual, a block of 32 threads a position t: logits [nq][m] into shared memory, a warp's softmax per query,
-// then the output, a thread a value. tree (not null): both sums by their trees {W, tile, comb} x 2, the arms unused.
+// then the output, a thread a value. use_tree: both sums by their trees {W, tile, comb} x 2 (a kernel argument), the arms unused.
+struct IkBarTree {
+    int v[6];
+};
+
 __global__ void ik_bar(float *out, const float *S, const float *Q, int T, int m, int nq, int H, float scaling, int qk_arm, int pv_arm,
-                       const int *tree) {
+                       int use_tree, IkBarTree tr) {
+    const int *tree = use_tree ? tr.v : nullptr;
     pdl_wait();
     extern __shared__ float ik_sm[];
     const int t = blockIdx.x, lane = threadIdx.x;
@@ -323,8 +328,8 @@ void stbl_ik_bar(float *out, const float *S, const float *Q, int T, int m, int n
     if (T <= 0) return;
     if (m < 1 || m > kMaxSoftmax || nq < 1) throw std::runtime_error("stbl_ik_bar: " + std::to_string(m) + " states, " + std::to_string(nq) + " queries");
     ik_arm(qk_arm, "stbl_ik_bar"), ik_arm(pv_arm, "stbl_ik_bar");
-    launch(ik_bar, T, 32, 2 * (size_t)nq * m * sizeof(float), st, out, S, Q, T, m, nq, H, (float)pow((double)H, -0.5), qk_arm, pv_arm,
-           (const int *)nullptr);
+    launch(ik_bar, T, 32, 2 * (size_t)nq * m * sizeof(float), st, out, S, Q, T, m, nq, H, (float)pow((double)H, -0.5), qk_arm, pv_arm, 0,
+           IkBarTree{});
 }
 
 void stbl_ik_bar_tree(float *out, const float *S, const float *Q, int T, int m, int nq, int H, const int *tree, cudaStream_t st) {
@@ -333,10 +338,9 @@ void stbl_ik_bar_tree(float *out, const float *S, const float *Q, int T, int m, 
     for (int i = 0; i < 6; i += 3)
         if (tree[i] < 1 || tree[i] > 32 || tree[i + 1] < 1 || tree[i + 2] < 0 || tree[i + 2] > 1 || (tree[i + 2] == 1 && (tree[i] & (tree[i] - 1))))
             throw std::runtime_error("stbl_ik_bar_tree: tree " + std::to_string(tree[i]) + " / " + std::to_string(tree[i + 1]) + " / " + std::to_string(tree[i + 2]));
-    static int *dev = nullptr;  // the six ints on the device, written in stream order before the kernel reads them
-    if (!dev && cudaMalloc(&dev, 6 * sizeof(int)) != cudaSuccess) throw std::runtime_error("stbl_ik_bar_tree: cudaMalloc");
-    if (cudaMemcpyAsync(dev, tree, 6 * sizeof(int), cudaMemcpyHostToDevice, st) != cudaSuccess) throw std::runtime_error("stbl_ik_bar_tree: copy");
-    launch(ik_bar, T, 32, 2 * (size_t)nq * m * sizeof(float), st, out, S, Q, T, m, nq, H, (float)pow((double)H, -0.5), 0, 0, (const int *)dev);
+    IkBarTree tr;
+    for (int i = 0; i < 6; i++) tr.v[i] = tree[i];
+    launch(ik_bar, T, 32, 2 * (size_t)nq * m * sizeof(float), st, out, S, Q, T, m, nq, H, (float)pow((double)H, -0.5), 0, 0, 1, tr);
 }
 
 }  // extern "C"
