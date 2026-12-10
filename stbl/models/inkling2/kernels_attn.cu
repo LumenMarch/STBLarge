@@ -12,7 +12,7 @@
 
 namespace {
 
-constexpr int kMaxSoftmax = 1024;      // torch's persistent (one warp a row) softmax covers rows up to this many fp32 values
+constexpr int kMaxSoftmax = 2048;      // torch's persistent (one warp a row) softmax covers rows up to this many values (dispatch_softmax_forward)
 constexpr int kMaxIt = kMaxSoftmax / 32;
 constexpr float kMinBf16 = -0x1.fep127f;  // torch.finfo(bfloat16).min, the additive mask's value
 
