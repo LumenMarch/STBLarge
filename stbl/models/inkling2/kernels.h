@@ -53,7 +53,8 @@ void stbl_ik_relbias(float *bias, const float *rs, const float *proj, int Sq, in
 // s = bf16(bf16(bf16(q k) D^-0.5) + bias), masked keys (kpos > qpos, or qpos - kpos >= window when window > 0) bf16(s + the
 // BF16 minimum); p = bf16(softmax over the Sk scores and the sink, torch's one-warp order) into p [heads][Sq][Sk];
 // o [Sq][heads][D] = bf16(p v). The two matmuls' sums by arm: 0 fp32 fma in index order, 1 the tensor cores' BF16 MMA
-// (m16n8k16, fp32 from 0, in chunks of 16 from index 0), 2 exact then one rounding. Sk + 1 <= 1024.
+// (m16n8k16, fp32 from 0, in chunks of 16 from index 0), 2 exact then one rounding; qk_arm -1: p already holds the
+// probabilities (only o is computed). Sk + 1 <= 1024.
 void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const float *vc, const float *bias, const float *sink, int Sq, int Sk,
                   int heads, int kv_heads, int D, int qpos0, int kpos0, int ring, int window, int qk_arm, int pv_arm, cudaStream_t st);
 // The output gate: u = bf16(o sigmoid(g)), sigmoid = 1 / (1 + exp(-g)).

@@ -227,12 +227,14 @@ void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const flo
                                  ", " + std::to_string(Sk) + " keys (torch's one-warp softmax order is written for up to " +
                                  std::to_string(kMaxSoftmax - 1) + ")");
     const float scaling = (float)pow((double)D, -0.5);  // head_dim ** -0.5 in Python, as fp32
-    if (ik_arm(qk_arm, "stbl_ik_attn") == 1)
-        launch(ik_qk_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((Sk + 7) / 8), (unsigned)heads), 32, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D,
-               kpos0, ring);
-    else
-        launch(ik_qk, (unsigned)GRID((size_t)heads * Sq * Sk, 256), 256, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D, kpos0, ring, qk_arm);
-    launch(ik_attn_softmax, (unsigned)GRID((size_t)heads * Sq, 4), 128, 0, st, p, bias, sink, Sq, Sk, heads, qpos0, kpos0, window, scaling);
+    if (qk_arm >= 0) {
+        if (ik_arm(qk_arm, "stbl_ik_attn") == 1)
+            launch(ik_qk_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((Sk + 7) / 8), (unsigned)heads), 32, 0, st, p, q, kc, Sq, Sk, heads, kv_heads,
+                   D, kpos0, ring);
+        else
+            launch(ik_qk, (unsigned)GRID((size_t)heads * Sq * Sk, 256), 256, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D, kpos0, ring, qk_arm);
+        launch(ik_attn_softmax, (unsigned)GRID((size_t)heads * Sq, 4), 128, 0, st, p, bias, sink, Sq, Sk, heads, qpos0, kpos0, window, scaling);
+    }
     if (ik_arm(pv_arm, "stbl_ik_attn") == 1)
         launch(ik_pv_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((D + 7) / 8), (unsigned)heads), 32, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D,
                kpos0, ring);
