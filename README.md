@@ -23,9 +23,13 @@
   </picture>
 </p>
 
+<p align="center">If you find STBLarge useful, a star helps more people find it.</p>
+
 ## Beyond the Single DGX Spark
 
 Due to limited funding, I have so far developed and tested the engine on only one NVIDIA DGX Spark. If you have other machines, I would be glad to work with you to bring this method to them.
+
+Before you open a pull request, please read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Use it
 

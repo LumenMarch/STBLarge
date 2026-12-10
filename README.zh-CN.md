@@ -23,9 +23,13 @@
   </picture>
 </p>
 
+<p align="center">如果 STBLarge 对你有用，点个 star 能让更多人看到它。</p>
+
 ## 单台 DGX Spark 之外
 
 由于经费有限，引擎目前只在一台 NVIDIA DGX Spark 上开发和测试过。我很乐意和有其他机器的人合作，把这套方法用到别的机器上。
+
+提 PR 前，请先读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 用法
 
