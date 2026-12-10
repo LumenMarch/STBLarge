@@ -3863,6 +3863,71 @@ def check_more_samplers(ckpt):
         gen_opts.LogitProc.breaker = keep
 
 
+def check_shapes(ckpt):
+    """A request body is read as UTF-8 (a leading byte order mark ignored): other encodings and broken sequences are a 400 that
+    says so; a value a template or a converter cannot read (a tool call's id, type or name not a string; a message of the
+    wrong type) is a 400 with its reason, not a server error."""
+    import http.client
+    import serve
+    eng = make_engine(ckpt)
+    h = Http(eng)
+
+    def send(body):
+        c = http.client.HTTPConnection(*h.httpd.server_address[:2], timeout=60)
+        try:
+            c.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+            r = c.getresponse()
+            return r.status, r.read().decode(errors="replace")
+        finally:
+            c.close()
+
+    def encodings():
+        r = {"messages": [{"role": "user", "content": "hi ∀"}], "max_tokens": 4}
+        t = json.dumps(r, ensure_ascii=False)
+        bodies = {"utf-16-le": t.encode("utf-16-le"), "utf-16": t.encode("utf-16"), "utf-32": t.encode("utf-32"),
+                  "bad utf-8": t.encode()[:-10] + b"\xff\xfe" + t.encode()[-10:], "lone surrogate": t.replace("∀", "\ud800").encode("utf-8", "surrogatepass"),
+                  "utf-8 bom": b"\xef\xbb\xbf" + t.encode(), "utf-8": json.dumps({**r, "messages": [{"role": "user", "content": "你好 \U0001F600"}]},
+                                                                                       ensure_ascii=False).encode(),
+                  "escaped pair": json.dumps({**r, "messages": [{"role": "user", "content": "\U0001F600"}]}).encode()}
+        return {k: (lambda cr: (cr[0], "not UTF-8" in cr[1]))(send(b)) for k, b in bodies.items()}
+    bad = ("utf-16-le", "utf-16", "utf-32", "bad utf-8", "lone surrogate")
+    try:
+        enc = encodings()
+        say("shapes.utf8_only", all(enc[k][0] == 400 for k in bad) and all(enc[k][1] for k in ("utf-16", "utf-32", "bad utf-8", "lone surrogate"))
+            and all(enc[k][0] == 200 for k in ("utf-8 bom", "utf-8", "escaped pair")), f"(code, said not UTF-8): {enc}")
+        keep = serve.parse_body
+        serve.parse_body = lambda b: json.loads(b or b"{}")  # counter-example: json.loads guesses the encoding of the bytes
+        try:
+            enc2 = encodings()
+        finally:
+            serve.parse_body = keep
+        caught("shapes.encoding_guessed", any(enc2[k][0] == 200 for k in bad), f"{enc2}")
+        bad_v = {"id": [{"": {}}] * 3, "type": 1, "name": {"a": 1}}
+        r = {k: run(lambda: chat(eng, {"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "", "tool_calls": [
+            {"id": bad_v["id"] if k == "id" else "c1", "type": bad_v["type"] if k == "type" else "function",
+             "function": {"name": bad_v["name"] if k == "function.name" else "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "r"}], "max_tokens": 2})) for k in ("id", "type", "function.name")}
+        say("shapes.call_types", all(isinstance(v, str) and v.startswith("ValueError") and f"tool_calls[0].{k}: expected a string" in v
+                                     for k, v in r.items()), f"{ {k: str(v)[:70] for k, v in r.items()} }")
+        odd = {"/v1/chat/completions": {"messages": [{"role": "user", "content": [{"type": "text", "text": 5}]}], "max_tokens": 2},
+               "/v1/messages": {"messages": [{"role": "user", "content": [5]}], "max_tokens": 2},
+               "/v1/responses": {"input": [{"type": "message", "role": "user", "content": 5}], "max_output_tokens": 2},
+               "/v1/messages/count_tokens": {"messages": [{"role": "user", "content": [5]}]},
+               "/v1/chat/completions ": {"messages": [{"role": "user", "content": "q"}], "max_tokens": 2, "temperature": 10 ** 400}}
+        got = {p: h.post(p.strip(), b) for p, b in odd.items()}
+        say("shapes.odd_values_400", all(c == 400 for c, _ in got.values()), f"{ {p: (c, str(b)[:80]) for p, (c, b) in got.items()} }")
+        keep = serve.SHAPE_ERRORS
+        serve.SHAPE_ERRORS = ()  # counter-example: such values reach the server's own error path
+        try:
+            got2 = {p: run(lambda: h.post(p.strip(), b)) for p, b in odd.items()}
+        finally:
+            serve.SHAPE_ERRORS = keep
+        caught("shapes.odd_values_unread", any(not isinstance(g, tuple) or g[0] != 400 for g in got2.values()),
+               f"{ {p: (g[0] if isinstance(g, tuple) else str(g)[:60]) for p, g in got2.items()} }")
+    finally:
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
@@ -3878,7 +3943,7 @@ def main():
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
-              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools}
+              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

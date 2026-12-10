@@ -113,6 +113,27 @@ import run  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
 GiB = 1 << 30
+SHAPE_ERRORS = (TypeError, AttributeError, KeyError, IndexError, OverflowError)  # a request value its reader does not take
+
+
+def parse_body(body):
+    """A request body's JSON, read as UTF-8 (RFC 8259), a leading byte order mark ignored: not an encoding json.loads would
+    guess from the bytes. UnicodeDecodeError: not UTF-8; ValueError: not JSON."""
+    return json.loads(body.decode("utf-8-sig") if body else "{}")
+
+
+def check_calls(msgs):
+    """A ValueError (400) for an assistant tool call whose id, type or function name is not a string (OpenAI's types)."""
+    for i, m in enumerate(msgs):
+        calls = m.get("tool_calls") if isinstance(m, dict) else None
+        for j, t in enumerate(calls if isinstance(calls, list) else []):
+            t = t if isinstance(t, dict) else {}
+            f = t.get("function") if isinstance(t.get("function"), dict) else {}
+            for k, v in (("id", t.get("id")), ("type", t.get("type")), ("function.name", f.get("name"))):
+                if v is not None and not isinstance(v, str):
+                    raise ValueError(f"messages[{i}].tool_calls[{j}].{k}: expected a string, got {type(v).__name__}")
+
+
 MODEL = os.path.basename(CKPT.rstrip("/"))
 NAMES = None  # --served-model-name's names (a request may give any as "model"; /v1/models lists each); None: MODEL alone
 
@@ -230,7 +251,7 @@ class Sampler:
         """The request's sampler, or None for greedy (no temperature, or one below EPS). ValueError on a bad value."""
         T, k, p, seed = req.get("temperature"), req.get("top_k"), req.get("top_p"), req.get("seed")
         for name, v in (("temperature", T), ("top_p", p)):
-            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v)):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not -1e300 < v < 1e300):  # (NaN, infinities, ints past a float)
                 raise ValueError(f"{name} must be a number, got {v!r}")
         if T is not None and T < 0:
             raise ValueError(f"temperature must be non-negative, got {T}.")
@@ -1290,7 +1311,10 @@ class Engine:
         return float(v) if v < 1 else None
 
     def enc(self, msgs, think):
-        return self.E.encode(msgs, think)
+        try:
+            return self.E.encode(msgs, think)
+        except SHAPE_ERRORS as e:
+            raise ValueError(f"the chat template cannot render these messages ({type(e).__name__}: {e})") from None
 
     @staticmethod
     def with_tools(msgs, tools):
@@ -1305,6 +1329,7 @@ class Engine:
         messages repeat it and its answer; not given: from the kept session whose tokens the prompt starts with (the longest),
         if any. Otherwise a new sequence, from a prefix snapshot when one fits. st["conversation_id"]: the session used."""
         msgs, tools = req["messages"], req.get("tools") or None
+        check_calls(msgs)
         think = self.think_of(req)
         cap = self.cap_of(req)
         sampler = self.sampler_of(req, int(req.get("_choice") or 0))
@@ -1569,6 +1594,14 @@ def tool_results(blocks, calls):
 
 
 def from_anthropic(req):
+    """anthropic_messages(req); a value of a type it does not take: a ValueError (400)."""
+    try:
+        return anthropic_messages(req)
+    except SHAPE_ERRORS as e:
+        raise ValueError(f"not an Anthropic Messages request ({type(e).__name__}: {e})") from None
+
+
+def anthropic_messages(req):
     """An Anthropic Messages request as the chat path takes it: (OpenAI-style messages, tools or None). User content blocks
     go to the encoding as they are (text), but for tool_result blocks, which become chat's tool messages (tool_results);
     assistant text / thinking / tool_use blocks become content, reasoning_content and tool_calls."""
@@ -2006,7 +2039,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            req = parse_body(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        except UnicodeDecodeError as e:
+            return self.fail(400, f"the request body is not UTF-8, the encoding JSON is exchanged in (RFC 8259): {e.reason} at byte {e.start}")
         except ValueError:
             return self.fail(400, "bad JSON")
         if not self.gate():
@@ -2140,7 +2175,7 @@ class Handler(BaseHTTPRequestHandler):
         generation endpoints give it, not a closed connection."""
         try:
             return fn(*a)
-        except (ValueError, NotImplementedError) as e:
+        except (ValueError, NotImplementedError, *SHAPE_ERRORS) as e:
             return self.fail(400, str(e))
 
     def count_tokens(self, req):

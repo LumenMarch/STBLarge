@@ -518,7 +518,10 @@ def handle(h, S, req, sid, stream, given):
     """POST /v1/responses on Handler h (serve module S), inside the engine's exclusive section."""
     eng = h.eng
     tm = ToolMap(req.get("tools"), h.strict_tools)
-    chat, conv = to_chat(req, h.resp_store, tm)
+    try:
+        chat, conv = to_chat(req, h.resp_store, tm)
+    except S.SHAPE_ERRORS as e:
+        raise ValueError(f"input: not a Responses request ({type(e).__name__}: {e})") from None
     if tm.skipped:
         S.log(f"{sid} response: tools skipped (run by the API's own servers, not here): {', '.join(map(str, tm.skipped))}")
     rid, created = "resp_" + uuid.uuid4().hex[:24], int(time.time())
