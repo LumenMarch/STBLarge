@@ -69,6 +69,10 @@ void stbl_ik_bar(float *out, const float *S, const float *Q, int T, int m, int n
 // stbl_ik_bar with both sums in the order of summation trees (tree_dot.cuh): tree = {W, tile, comb} of the logits (over H),
 // then of the output (over m).
 void stbl_ik_bar_tree(float *out, const float *S, const float *Q, int T, int m, int nq, int H, const int *tree, cudaStream_t st);
+// y [n][rows] = x [n][k] W^T (W BF16 when wbf16, else FP32), each output's sum in the order of the summation tree (W, tile, comb)
+// (tree_dot.cuh); round_out: rounded to BF16 (kernels_proj.cu).
+void stbl_ik_proj_tree(float *y, const void *w, int wbf16, const float *x, int rows, int k, int n, int W, int tile, int comb, int round_out,
+                       cudaStream_t st);
 
 // The routed experts (kernels_moe.cu, kernels_mma.cu). NVFP4 rows: codes two e2m1 a byte (the lower index in the low nibble),
 // an E4M3 scale byte per 16; MXFP8 rows: an E4M3 byte a value, a UE8M0 byte per 32.
