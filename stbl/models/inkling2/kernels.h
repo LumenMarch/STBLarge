@@ -74,6 +74,11 @@ void stbl_ik_bar_tree(float *out, const float *S, const float *Q, int T, int m, 
 // (tree_dot.cuh); round_out: rounded to BF16 (kernels_proj.cu).
 void stbl_ik_proj_tree(float *y, const void *w, int wbf16, const float *x, int rows, int k, int n, int W, int tile, int comb, int round_out,
                        cudaStream_t st);
+// stbl_ik_proj_tree with BF16 weights and the tree (16, k, 1); k a multiple of 8, w 16-byte aligned.
+void stbl_ik_proj16(float *y, const void *w, const float *x, int rows, int k, int n, int round_out, cudaStream_t st);
+// stbl_ik_bar_tree with the trees of a one-position forward (T rows, each as its own position; kernels_layer.cu): the logits
+// (16, 256, 0) for several queries, (32, H, 1) for one; the output (1, ceil(m / s), 0), s = 4 for several queries, 2 for one.
+void stbl_ik_bar_pos(float *out, const float *S, const float *Q, int T, int m, int nq, int H, cudaStream_t st);
 
 // The routed experts (kernels_moe.cu, kernels_mma.cu). NVFP4 rows: codes two e2m1 a byte (the lower index in the low nibble),
 // an E4M3 scale byte per 16; MXFP8 rows: an E4M3 byte a value, a UE8M0 byte per 32.
@@ -129,6 +134,8 @@ typedef struct IkDims {
     float eps, qk_thr, rel_thr, log_alpha;
     int log_floor;
     int qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip;
+    int proj;     // 1: the k, v and relative-bias projections by stbl_ik_proj16; 0: all by the shared GEMV
+    int bar_pos;  // 1: the block residual by stbl_ik_bar_pos; 0: by stbl_ik_bar with bar_qk / bar_pv
 } IkDims;
 // A layer's state across positions: keys / values [row][kvh hd] (position p at row p % kv_ring, kv_ring 0: row p); the four
 // convolutions' inputs (k, v, after attention, after the MLP) at row p % conv_rows.
@@ -140,8 +147,8 @@ typedef struct IkLayerS {
 } IkLayerS;
 // Scratch floats a forward's steps take (heads / kvh / hd / dr the widest layer's, sk_cap the most keys a query sees).
 size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap);
-// "name=v,..." (names: qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip, exp; v 0..2, exp 0..3) into arms[10] in that
-// order, the rest left as they are. Returns 0, or -1 for an unknown name or value (arms then partly set).
+// "name=v,..." (names: qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip, exp, proj, bar_pos; v 0..2, exp 0..3,
+// proj and bar_pos 0..1) into arms[12] in that order, the rest left as they are. Returns 0, or -1 for an unknown name or value (arms then partly set).
 int stbl_ik_arms_parse(const char *s, int *arms);
 // The layer's front half for positions pos .. pos + n - 1: from the stream h [n][dim] (BF16 values) and the block states
 // blk [b][maxpos][dim] (b < nb; a first layer stores h as block nb) to the attention residual res [n][dim] (fp32) and the FFN

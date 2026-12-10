@@ -5,9 +5,10 @@
 
 // The order arms of the kernels whose official order is the GPU library's (models/inkling2/kernels.h; the S3 kernel checks pick
 // them): attention scores and weighted sum, the block residual's two products, the static convolution's multiply-add, the
-// dynamic convolution's sum, the relative bias table, the L2 clip's multiply-add and reciprocal, the routed experts' products.
+// dynamic convolution's sum, the relative bias table, the L2 clip's multiply-add and reciprocal, the routed experts' products,
+// the k / v / relative-bias projections' order, the block residual's one-position trees.
 struct IkArms {
-    int qk = 1, pv = 1, bar_qk = 2, bar_pv = 0, sconv_fma = 1, dconv_pair = 0, relbias = 1, l2_fma = 1, l2_recip = 1, exp = 3;
+    int qk = 1, pv = 1, bar_qk = 2, bar_pv = 0, sconv_fma = 1, dconv_pair = 0, relbias = 1, l2_fma = 1, l2_recip = 1, exp = 3, proj = 1, bar_pos = 1;
 };
 
 struct IkCfg {

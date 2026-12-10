@@ -52,9 +52,11 @@ size_t carve(Scr *s, float *base, const IkDims *d, int heads, int kvh, int hd, i
     return off;
 }
 
-// y [n][rows] = x [n][k] W^T, BF16 weights (stbl_gemv_bf16_n: each column as a one-column call), rounded to BF16.
-void gemv(float *y, const void *w, const float *x, int rows, int k, int n, cudaStream_t st) {
-    stbl_gemv_bf16_n(y, w, x, (size_t)k, rows, k, 1, 0, n, st);
+// y [n][rows] = x [n][k] W^T, BF16 weights, each column as a one-column call, rounded to BF16: the order (16, k, 1) when w16
+// (stbl_ik_proj16), else the shared GEMV's (32, k, 1) (stbl_gemv_bf16_n).
+void gemv(float *y, const void *w, const float *x, int rows, int k, int n, cudaStream_t st, int w16 = 0) {
+    if (w16) stbl_ik_proj16(y, w, x, rows, k, n, 1, st);
+    else stbl_gemv_bf16_n(y, w, x, (size_t)k, rows, k, 1, 0, n, st);
 }
 
 // The block attention residual of one position: states[0 .. m) (each [dim], fp32 or BF16 values) normalized without weight
@@ -64,7 +66,8 @@ void bar1(const IkDims *d, Scr &s, const float *const *states, int m, const floa
     if (m > d->mmax) throw std::runtime_error("inkling2: " + std::to_string(m) + " block states, over " + std::to_string(d->mmax));
     for (int i = 0; i < m; i++) copy(s.stage + i * D, states[i], D * 4, st);
     stbl_ik_rms(s.snorm, s.stage, nullptr, m, d->dim, d->eps, 0, 0, 0, st);
-    stbl_ik_bar(out, s.snorm, Q, 1, m, nq, d->dim, d->bar_qk, d->bar_pv, st);
+    if (d->bar_pos) stbl_ik_bar_pos(out, s.snorm, Q, 1, m, nq, d->dim, st);
+    else stbl_ik_bar(out, s.snorm, Q, 1, m, nq, d->dim, d->bar_qk, d->bar_pv, st);
 }
 
 // A causal convolution of positions pos .. pos + n - 1 over C channels, x [n][C]: the K - 1 inputs before pos from the ring
@@ -88,19 +91,29 @@ void conv(const IkDims *d, Scr &s, float *ring, int rows, int C, const float *x,
 extern "C" {
 
 int stbl_ik_arms_parse(const char *s, int *arms) {
-    static const char *const names[] = {"qk", "pv", "bar_qk", "bar_pv", "sconv_fma", "dconv_pair", "relbias", "l2_fma", "l2_recip", "exp"};
+    static const char *const names[] = {"qk", "pv", "bar_qk", "bar_pv", "sconv_fma", "dconv_pair", "relbias", "l2_fma", "l2_recip", "exp",
+                                        "proj", "bar_pos"};
     while (s && *s) {
         const char *eq = strchr(s, '='), *end = strchr(s, ',');
         if (!end) end = s + strlen(s);
         if (!eq || eq > end) return -1;
         int k = -1;
-        for (int i = 0; i < 10; i++)
+        for (int i = 0; i < 12; i++)
             if ((size_t)(eq - s) == strlen(names[i]) && !strncmp(s, names[i], eq - s)) k = i;
-        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > (k == 9 ? '3' : '2')) return -1;
+        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > (k == 9 ? '3' : k >= 10 ? '1' : '2')) return -1;
         arms[k] = eq[1] - '0';
         s = *end ? end + 1 : end;
     }
     return 0;
+}
+
+// The official block residual's two matmuls in the GPU library's order for one position: the logits over H (several queries:
+// (16, 256, 0); one query: (32, H, 1), its order for a whole prompt), the output over the m states in runs of ceil(m / s), each
+// run summed by fma from 0, the runs added in order.
+void stbl_ik_bar_pos(float *out, const float *S, const float *Q, int T, int m, int nq, int H, cudaStream_t st) {
+    const int s = nq > 1 ? 4 : 2;
+    const int tree[6] = {nq > 1 ? 16 : 32, nq > 1 ? 256 : H, nq > 1 ? 0 : 1, 1, (m + s - 1) / s, 0};
+    stbl_ik_bar_tree(out, S, Q, T, m, nq, H, tree, st);
 }
 
 size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap) {
@@ -138,9 +151,9 @@ void stbl_ik_front(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float
     }
     // projections (each column as a one-column call)
     gemv(s.qraw, w->wq, xq, QH, D, n, st);
-    gemv(s.rraw, w->wr, xq, H * w->dr, D, n, st);
-    gemv(s.ks, w->wk, xk, KV, D, n, st);
-    gemv(s.vs, w->wv, xv, KV, D, n, st);
+    gemv(s.rraw, w->wr, xq, H * w->dr, D, n, st, d->proj);
+    gemv(s.ks, w->wk, xk, KV, D, n, st, d->proj);
+    gemv(s.vs, w->wv, xv, KV, D, n, st, d->proj);
     gemv(s.sink, w->ws, xq, H, D, n, st);
     for (int j = 0; j < n; j++) {  // the clips a position at a time (the rows a decode step reduces at once)
         float *qj = s.q + (size_t)j * QH, *rj = s.rs + (size_t)j * H * w->dr;
