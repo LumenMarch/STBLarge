@@ -180,6 +180,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (m->f12 && m->nur_n) throw std::runtime_error("STBL_F12 with STBL_NURSERY is not supported");
     double head_gib = -1;  // the headroom the cache was sized with (STBL_MEMGUARD's growth keeps it)
     const bool fixed_slots = slots > 0;
+    stbl_upload_stage_free();  // the uploads' stage (the resident weights', the draft head's), before the memory left is measured
     if (slots <= 0) {
         // MemAvailable less the headroom; on GB10 cudaMemGetInfo counts only MemFree, which leaves out the page cache Linux can
         // give back
@@ -582,6 +583,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         CK(cudaEventCreate(&m->sp_t1));
         CK(cudaDeviceSynchronize());
     }
+    stbl_upload_stage_free();
     m->resident = (double)(g_uploaded - uploaded0);
     print_bound(m, moe_layers);
     m->rule0[0] = m->dc_b, m->rule0[1] = m->dc_hm, m->rule0[2] = m->dc_m, m->rule0[3] = m->rt_tok, m->rule0[4] = m->rt_sec;  // stbl_reset's

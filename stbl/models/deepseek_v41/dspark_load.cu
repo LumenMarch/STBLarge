@@ -66,8 +66,9 @@ std::unique_ptr<Drafter> load_dspark(stbl_model *m, const CkptMeta &g, uint64_t 
             for (int x = 0; x < dc.experts; x++) {
                 const ExpSrc &src = l.xs.src[p][x];
                 uint8_t *dst = ds_of(m)->ds_exp + ((size_t)s * dc.experts + x) * slot;  // as read
-                CK(cudaMemcpy(dst + g.at, f.map[src.shard] + src.w, g.bytes, cudaMemcpyHostToDevice));
-                CK(cudaMemcpy(dst + g.scale_at, f.map[src.shard] + src.s, g.bytes / g.sdiv, cudaMemcpyHostToDevice));
+                const std::string what = b + "expert " + std::to_string(x) + " segment " + std::to_string(p);
+                stbl_upload_range(dst + g.at, f, src.shard, src.w, g.bytes, what.c_str());
+                stbl_upload_range(dst + g.scale_at, f, src.shard, src.s, g.bytes / g.sdiv, (what + " scales").c_str());
             }
         }
         CK(cudaDeviceSynchronize());

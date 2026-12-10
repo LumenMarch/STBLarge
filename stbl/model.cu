@@ -241,6 +241,7 @@
 #include "stbl.h"
 #include "core/leaf.h"  // the draft head's runner-up as a leaf of the verify forward: core/leaf.cu
 #include "core/sample.h"  // sampling's candidates on the GPU: core/sample.cu
+#include "core/upload_stage.h"  // the resident weights' copies into device memory: core/upload_stage.cpp
 #include "core/parts.h"  // the models' parts of this compile unit (build/models.gen.cuh)
 #define STBL_MODEL_PART STBL_PART_GLOBAL
 #include "build/models.gen.cuh"

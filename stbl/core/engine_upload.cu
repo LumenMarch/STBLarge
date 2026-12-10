@@ -16,7 +16,7 @@ void *upload(const StDir &f, const StTensor &t) {
     void *d;
     CK(cudaMalloc(&d, t.nbytes));
     g_up_list.emplace_back(d, t.nbytes);
-    CK(cudaMemcpy(d, f.data(t), t.nbytes, cudaMemcpyHostToDevice));
+    stbl_upload_tensor(d, f, t);  // through a pinned stage, or from the mapping (STBL_UPLOAD_STAGE=0): core/upload_stage.h
     return d;
 }
 

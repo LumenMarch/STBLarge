@@ -10,6 +10,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
     } catch (const std::exception &e) {
         derived_writeback(false);
         if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
+        stbl_upload_stage_free();  // a load that stopped before its own free
         delete m;
         return nullptr;
     }
