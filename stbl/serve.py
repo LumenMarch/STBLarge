@@ -1043,7 +1043,8 @@ class Engine:
         self.switch_to(sess)
         if not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
             return ids, None
-        key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()).hexdigest()[:32]
+        key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()  # a state belongs to its build and
+                             + os.path.abspath(self.ckpt_path).encode()).hexdigest()[:32]  # checkpoint (one of a model's several)
         sess.hist = array("i", prefix)
         if key in self.prefixes:
             self.prefixes.move_to_end(key)

@@ -5256,6 +5256,36 @@ def check_native_ids(ckpt):
            "the segments' ids differ from Qwen's own")
 
 
+def check_prefix_disk(ckpt):
+    """A prefix snapshot kept in the state directory (saved at exit, read at start) serves the same checkpoint again, and not
+    another checkpoint of the same model (the same chat format and state layout: two NVFP4 checkpoints of Qwen3.8-Flash-Next)."""
+    state = tempfile.mkdtemp(prefix="stbl-test-prefix-disk-")
+    other = os.path.join(tempfile.mkdtemp(prefix="stbl-test-prefix-other-"), "other-checkpoint")
+    os.symlink(os.path.abspath(ckpt), other)  # the same files at another path: another checkpoint directory
+    req = {"messages": [SYS, {"role": "user", "content": "hi"}], "max_tokens": 4}
+
+    def second(path, as_path=None):
+        e = make_engine(path)
+        e.state_dir = state
+        if as_path:
+            e.ckpt_path = as_path
+        e.prefixes.clear()
+        e.load_prefixes()
+        r = run(lambda: chat(e, dict(req)))
+        return r[1]["how"] if isinstance(r, tuple) else r
+    first = make_engine(ckpt)
+    first.state_dir = state
+    r = run(lambda: chat(first, dict(req)))
+    first.save_prefixes()
+    saved = sorted(os.listdir(os.path.join(state, "prefixes", first.lib_md5[:12])))
+    same, another = second(ckpt), second(other)
+    say("prefix_disk.same_checkpoint", isinstance(r, tuple) and r[1]["how"] == "fresh, prefix new" and len(saved) == 1
+        and same == "fresh, prefix hit", f"saved {saved}; again: {same!r}")
+    say("prefix_disk.other_checkpoint", another == "fresh, prefix new", f"another checkpoint directory: {another!r}")
+    caught("prefix_disk.other_as_same", second(other, as_path=first.ckpt_path) == "fresh, prefix hit",
+           "the other directory's engine told it is the first checkpoint: the snapshot is taken")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -5275,7 +5305,8 @@ def main():
               "resume_seq": check_resume_seq,
               "resume_models": check_resume_models, "session_files": check_session_files,
               "mid_system": check_mid_system,
-              "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids}
+              "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
+              "prefix_disk": check_prefix_disk}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
