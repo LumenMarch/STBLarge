@@ -74,8 +74,8 @@ SUITE = [
     {"name": "lbw-en-98", "cat": "long-out", "src": ["lbw", 98], "tokens": 8192},
     {"name": "lbw-zh-95", "cat": "long-out", "src": ["lbw", 95], "tokens": 8192},
 ]
-CATS = {"orig": "原 5 提示词", "tool": "工具调用（BFCL v4）", "agent": "多轮智能体（τ-bench 轨迹回放）",
-        "long-in": "长输入（LongBench v2）", "long-out": "长输出（LongBench-Write）"}
+CATS = {"orig": "Original 5 prompts", "tool": "Tool calls (BFCL v4)", "agent": "Multi-turn agents (τ-bench trajectory replay)",
+        "long-in": "Long input (LongBench v2)", "long-out": "Long output (LongBench-Write)"}
 
 
 def get(url, path):
@@ -549,7 +549,7 @@ def out_dir(out):
 
 def summary(out):
     rows = [json.load(open(f"{out}/{s['name']}.json")) for s in SUITE if os.path.exists(f"{out}/{s['name']}.json")]
-    lines = ["| 样本 | 类别 | 轮数 | 预填 token | 预填 s | 预填 tok/s | 生成 token | decode tok/s | token/轮次 | 缺失/token |",
+    lines = ["| Sample | Category | Turns | Prefill tokens | Prefill s | Prefill tok/s | Generated tokens | Decode tok/s | Tokens/pass | Misses/token |",
              "|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         lines.append(f"| {r['name']} | {r['cat']} | {len(r['turns'])} | {r['prefill_tokens']} | {r['prefill_s']} | "
@@ -558,9 +558,9 @@ def summary(out):
     for c, label in CATS.items():
         v = [r["decode_tok_s"] for r in rows if r["cat"] == c]
         if v:
-            lines.append(f"{label}：{len(v)} 个样本，平均 {sum(v) / len(v):.2f} tok/s")
+            lines.append(f"{label}: {len(v)} samples, mean {sum(v) / len(v):.2f} tok/s")
     v = [r["decode_tok_s"] for r in rows]
-    lines.append(f"合并平均（{len(v)}/{len(SUITE)} 个样本，每样本一票）：{sum(v) / max(len(v), 1):.2f} tok/s")
+    lines.append(f"Combined mean ({len(v)}/{len(SUITE)} samples, one vote each): {sum(v) / max(len(v), 1):.2f} tok/s")
     return "\n".join(lines)
 
 
@@ -571,7 +571,7 @@ def main():
     ap.add_argument("args", nargs="*")
     ap.add_argument("--bench", default=BENCH)
     ap.add_argument("--lib", default=os.path.join(APP, "stbl", "libstbl.so"))
-    ap.add_argument("--tokens", type=int, default=0, help="run：每轮生成上限（默认按套件定义）")
+    ap.add_argument("--tokens", type=int, default=0, help="run: the most tokens generated a turn (default: the suite's own)")
     ap.add_argument("--model", default=CKPT, help="官方检查点目录")
     a = ap.parse_args()
     CKPT = os.path.expanduser(a.model)
