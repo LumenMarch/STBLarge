@@ -173,7 +173,8 @@ cli.main()
 def stblarge(args, env=None, stub=None, timeout=120, interrupt_after=None):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STBL_", "STUB_HF"))}
     e.update({"HF_HUB_CACHE": os.path.join(TMP, "hub-empty"), "HF_HUB_DISABLE_TELEMETRY": "1", "PYTHONDONTWRITEBYTECODE": "1",
-              "STUB_LIB": "1", **(env or {})})
+              "STUB_LIB": "1", "HOME": os.path.join(TMP, "home-default"),  # (an empty home unless the case gives one: not the
+              **(env or {})})                                              # machine's ~/models, its cache or its disk's free space)
     if stub:
         e["PYTHONPATH"] = os.path.join(TMP, "stub")
         e["STUB_HF"] = stub

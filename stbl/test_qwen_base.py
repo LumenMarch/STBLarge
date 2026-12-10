@@ -28,6 +28,10 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# an empty home: resolve() looks in ~/models and the Hugging Face cache, which on a machine with the models hold real copies
+os.environ["HOME"] = tempfile.mkdtemp(prefix="stbl-qb-home-")
+for k in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "XDG_CACHE_HOME"):
+    os.environ.pop(k, None)
 import model_registry as R  # noqa: E402
 import cli  # noqa: E402
 

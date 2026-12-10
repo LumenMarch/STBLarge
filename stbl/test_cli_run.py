@@ -60,7 +60,7 @@ class Tracer:
     """Every library call after it returns: its name, integer arguments, token arrays in and out ("addr" for a buffer)."""
 
     def __init__(self, lib, log):
-        self._lib, self._log = lib, log
+        self._lib, self._log, self._made = lib, log, {}
 
     @staticmethod
     def enc(x):
@@ -77,12 +77,19 @@ class Tracer:
         return "f" if isinstance(x, float) else type(x).__name__
 
     def __getattr__(self, name):
+        """One wrapper a function (the engine sets its argtypes on it): an argument its argtypes take as a pointer is "addr",
+        whatever its value (an address differs from run to run, and on Linux is often below 2^31)."""
+        if name in self._made:
+            return self._made[name]
         f = getattr(self._lib, name)
 
         def call(*a):
             r = f(*a)
-            self._log.append([name] + [self.enc(x) for x in a] + ["->", self.enc(r)])
+            at = getattr(call, "argtypes", None) or ()
+            self._log.append([name] + ["addr" if i < len(at) and at[i] is ctypes.c_void_p and isinstance(x, int) else self.enc(x)
+                                       for i, x in enumerate(a)] + ["->", self.enc(r)])
             return r
+        self._made[name] = call
         return call
 
 
@@ -190,6 +197,9 @@ def child(tree, argv):
         chat_cli.Stop.watch = lambda self: None
     elif broken == "quiet":  # the engine's descriptor 2 left on the terminal
         chat_cli.Quiet.start = lambda self: False
+    elif broken == "extra_call":  # one library call more (the position asked as a prompt is rendered)
+        real_enc = serve.Engine.enc
+        serve.Engine.enc = lambda self, msgs, think: (self.lib.stbl_pos(self.m), real_enc(self, msgs, think))[1]
     elif broken == "load":  # /load keeps the messages, not the engine state
         real_load = chat_cli.Chat.load
         chat_cli.Chat.load = lambda self, name: (real_load(self, name), self.eng.drop(self.sid))[0]
@@ -426,6 +436,7 @@ class World:
             rx, delay = interrupt
             os.set_blocking(p.stderr.fileno(), False)
             p.stdin.close()
+            p.stdin = None  # (communicate() flushes a stdin it still has: Python before 3.13 raises on a closed one)
             err, t0 = b"", time.monotonic()
             while time.monotonic() - t0 < timeout and not re.search(rx.encode(), err) and p.poll() is None:
                 select.select([p.stderr], [], [], 0.05)
@@ -1130,6 +1141,22 @@ def check_trace(ckpt, root, base):
         same_out = b[1] == n[1] or c == "thinking"  # thinking: the labels around the reasoning changed, the tokens did not
         say(f"trace.{c}", b[0] == 0 and n[0] == 0 and same_calls and same_out,
             f"{len(n[2] or [])} library calls, equal {same_calls}; stdout equal {b[1] == n[1]}")
+    tr = os.path.join(root, "trace-new-extra.json")  # counter-example: one library call more is a difference
+    r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", os.path.dirname(HERE), "run", ckpt, *cases["thinking"], "-n", "60"],
+                       capture_output=True, env={**env, "FAKE_TRACE": tr, "FAKE_BROKEN": "extra_call"}, timeout=120, stdin=subprocess.DEVNULL)
+    extra = json.load(open(tr)) if os.path.isfile(tr) else None
+    caught("trace.extra_call", extra is not None and extra != res["base", "thinking"][2], f"{len(extra or [])} calls")
+
+    class Lib:  # a pointer argument's value is not compared: two addresses, one record
+        def f(self, *a):
+            return 0
+    log = []
+    t = Tracer(Lib(), log)
+    t.f.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    t.f(626909984, 88)
+    t.f(52084192, 88)
+    say("trace.addresses_not_kept", log[0] == log[1] == ["f", "addr", 88, "->", 0], f"{log}")
+    caught("trace.addresses_kept", [Tracer.enc(626909984)] != [Tracer.enc(52084192)], "the value alone kept below 2^31")
     j = res["new", "json"]
     caught("trace.json_differs", j[2] is not None and j[2] != res["base", "plain"][2],
            f"{len(j[2] or [])} calls, {sum(1 for x in j[2] or [] if x[0] == 'stbl_step_n' and x[4] == 'addr')} forwards with full logits")

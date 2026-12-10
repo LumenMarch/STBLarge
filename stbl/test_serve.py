@@ -928,8 +928,11 @@ def check_stream_io(ckpt):
         eng.fake.step_delay = 0.02
         script(eng, "x" * 400)
         t = threading.Thread(target=lambda: h.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "long"}], "max_tokens": 300}))
+        r0 = eng.fake.rounds
         t.start()
-        time.sleep(0.2)
+        t0 = time.monotonic()
+        while eng.fake.rounds == r0 and time.monotonic() - t0 < 10:  # the long one has the engine (decoding), however fast the machine
+            time.sleep(0.01)
         _, raw = raw_post(h.url, {"messages": m, "max_tokens": 3, "stream": True})
         t.join()
         body = raw.decode(errors="replace").split("\r\n\r\n", 1)[-1]
