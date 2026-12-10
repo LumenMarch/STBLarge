@@ -56,7 +56,7 @@ stblarge run tencent/Hy4-flash
 stblarge run zai-org/GLM-5.3-Flash
 ```
 
-**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**（下载 360 GB，转换只做一次；盘上一共要有约 657 GB 空闲）
+**[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)**（下载 360 GB，转换只做一次；盘上一共要有约 646 GB 空闲）
 
 ```bash
 stblarge run Qwen/Qwen3.8-Flash-Next
@@ -68,10 +68,22 @@ stblarge run Qwen/Qwen3.8-Flash-Next
 stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 ```
 
+[去审查版](https://huggingface.co/huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated)（下载 106 GB）：
+
+```bash
+stblarge run huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated
+```
+
+**[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**（下载 114 GB，转换只做一次；盘上一共要有约 264 GB 空闲）
+
+```bash
+stblarge run Qwen/Qwen4-35B-A3B
+```
+
 `stblarge run` 开始前会先检查盘上的空闲空间。`stblarge list` 列出本机已有的模型，以及那份中间副本的路径。对需要转换的模型，`stblarge convert 模型` 只下载和转换，不进入对话。
 
 <details>
-<summary>全部参数与服务</summary>
+<summary>启动参数</summary>
 
 ### `stblarge run`
 
@@ -98,20 +110,25 @@ stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 - `/set temperature|top_k|top_p|seed 值`: 采样设置。
 - `/set think [on|off|力度]`、`/set nothink`: 思考模式。
 - `/set system 文字`: 系统提示词（多行用 `"""`）。
-- `/set accept R`: `draft_accept_ratio`（见下文）。
+- `/set accept R`: `draft_accept_ratio`（见 [docs/server.zh-CN.md](docs/server.zh-CN.md)）。
 - `/set format json`、`/set noformat`: 用 JSON 回答，或自由回答。
 - `/set verbose`、`/set quiet`: 每次回答后打印速度，或不打印。
 - `/set hidethinking`、`/set showthinking`: 隐藏或显示推理过程。
-- `/set contextshift on|off`: `context_shift`（见下文）。
+- `/set contextshift on|off`: `context_shift`（见 [docs/server.zh-CN.md](docs/server.zh-CN.md)）。
 - `/set history`、`/set nohistory`: 输入过的行记入输入历史，或不记。
 - `/show info|parameters|system|context`: 显示模型信息、当前设置、系统提示词，或对话用了多少上下文。
-- `/save 名字`、`/load 名字`: 保存或读回对话，连同引擎状态，文件与 `/slots`（见下文）是同一种。别的引擎构建存的文件只读回对话，下一句会把整段对话重新预填。
+- `/save 名字`、`/load 名字`: 保存或读回对话，连同引擎状态，文件与 `/slots`（见 [docs/server.zh-CN.md](docs/server.zh-CN.md)）是同一种。别的引擎构建存的文件只读回对话，下一句会把整段对话重新预填。
 - `/clear`: 清空对话。`/bye`、`/quit`、`/exit`: 退出。
 - 以 `"""` 开头写多行消息。Ctrl+C 停下当前这个回答；在提示符处连按两次 Ctrl+C 退出，Ctrl+D 也退出。
 
 ### `stblarge list`
 
 `stblarge list` 列出本机的模型：各在哪里、多大、转换后的副本，以及能不能运行。
+
+</details>
+
+<details>
+<summary>服务参数</summary>
 
 ### `stblarge serve`
 
@@ -127,7 +144,7 @@ stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 - `--headroom GIB`: 定专家缓存大小时留出的空闲内存，替代引擎自己的留白（`--reserve` 在它之上再加）。
 - `--served-model-name NAME`: `/v1/models` 和响应里显示的模型名。
 - `--cache-max-gib GIB`: 专家缓存的上限。
-- `--session-budget-gib GIB`: 保存会话用的内存（默认 2）。
+- `--session-budget-gib GIB`: 其他对话的存档可用的内存（默认 2）。
 - `--max-prefixes N`, `--prefix-min N`: 保留多少个系统提示词前缀（默认 8），以及值得保留的最短长度，单位 token（默认 64）。
 - `--no-warm`: 启动时不读回上次运行的专家缓存。
 - `--default-chat-template-kwargs JSON`: 请求没写思考设置时用的默认值（默认不思考）。
@@ -136,76 +153,32 @@ stblarge run local-inference-lab/Qwen3.8-Flash-Next-NVFP4
 - `--context-shift-ratio F`: 开了 context shift 时，丢掉早先的轮次，直到提示词最多占上下文的 1 − F（默认 0.25）。
 - `--repetition-stop PERIOD,SPAN`: 生成的最后 SPAN 个 token 在重复一段不超过 PERIOD 个 token 的内容时就停止，此时 `finish_reason` 为 `length`（默认 64,1024；0 表示关闭）。
 - `--heartbeat-s S`: 流式输出等待期间，每 S 秒发一行注释（默认 15）。
+- `--mid-system inline|merge|reject`: 对话中途的 system 消息留在原处（聊天模板放不下时改成原处的 user 消息，包在 `<system-reminder>` 标签里）、并进开头的 system 消息，或返回 400（默认 inline）。
 - `--prefill-chunk-s S`: 流式请求的长提示词按约 S 秒一块分块预填，客户端断开时在下一块就停下。输出不变，但预填会略慢。不带 `stream` 的请求一次喂完（默认 0，不分块）。
 - `--no-prompt-checkpoint`: 不在每段提示词的历史末尾保存对话状态（默认保存）。
-- `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。
+- `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。Qwen4-35B-A3B 上不生效。
 - `--responses-store N`: 在内存里保留 `/v1/responses` 最近的 N 个回答，供 `previous_response_id` 与 `GET /v1/responses/{id}` 使用。最久没用的先丢，重启后全部丢失（默认 256；0 表示不留）。
-- `--responses-strict-tools`: 在 `/v1/responses` 上，由 OpenAI 服务器执行的工具返回 400，而不是跳过（默认关）。
+- `--responses-strict-tools`: 在 `/v1/responses` 上，托管工具返回 400，而不是跳过（默认关）。
 - `--slot-save-path DIR`: `/slots` 存盘与读回文件用的目录（默认不设，此时存盘与读回返回 501）。
 - `--no-download`、`--no-convert`: 同 `stblarge run`。
 - `--revision REV`、`--state-dir DIR`: 同上。
 
-#### 各接口
+各接口与请求参数：[docs/server.zh-CN.md](docs/server.zh-CN.md)。
 
-- `/v1/completions` 不接受输出约束。带约束的请求（JSON 的 `response_format`、`structured_outputs`、`guided_choice`、正则或文法）返回 400，报错里说明改把提示词发到 `/v1/chat/completions`。
-- `/v1/responses` 是 OpenAI 的 Responses 接口。输入可以是字符串或消息、工具调用、工具结果、思考项；输出是 reasoning、message、function_call 项，流式事件照 OpenAI 的格式。`previous_response_id` 接着一个存下的回答继续；`GET`、`DELETE /v1/responses/{id}` 读取或删除一个；`"store": false` 的回答不存。工具可以是 `function`、`custom`（以 `custom_tool_call` 返回）或 `namespace`（其中的函数以 `<namespace>__<name>` 交给模型）。由 OpenAI 服务器执行的工具，如 `web_search`、`file_search`、`mcp`，会被跳过并记日志。`background`、`conversation`、`prompt`、`tool_choice` 里的 `allowed_tools`、`input_file` 返回 400。JSON 格式可以写在 `text.format` 里（`json_object` 或 `json_schema`），`structured_outputs` 与 `guided_choice` 在这里同样可用。
-- `/v1/messages`（Anthropic 的 Messages 接口）接受 `thinking`（`{"type": "enabled", "budget_tokens": N}` 思考满 N 个 token 就收尾作答；`adaptive` 开思考；`disabled` 关思考）、`tool_choice`（`auto`、`any`、`tool` 或 `none`）与 `disable_parallel_tool_use`、`stop_sequences`（此时 `stop_reason` 为 `stop_sequence`）、`temperature`、`top_p`、`top_k`。不检查 Anthropic 自己的限值，如 `budget_tokens` 至少 1024、`temperature` 最多 1。流式输出时，`message_start` 里的 usage 给出真实的输入 token 数。
-- `/v1/responses` 与 `/v1/messages` 也接受 `/v1/chat/completions` 的这些参数，名字与校验都相同：`seed`、`top_k`、`min_p`、`stop_token_ids`、三种惩罚、`logit_bias`、`min_tokens`、`bad_words`、DRY、XTC、mirostat、`draft_accept_ratio`、`context_shift`，以及用于输出约束的 `structured_outputs` 和 `guided_choice`。`/v1/responses` 另接受 `stop`、`chat_template_kwargs`、`thinking_budget`；在 `/v1/messages` 上，这些由 `stop_sequences` 与 `thinking` 来表达。
-- `POST /slots/{会话 id}?action=save|restore|erase` 把一个会话的引擎状态存进文件、从文件读回，或丢掉，做法同 llama.cpp 的服务器。存盘与读回要带 `{"filename": 名字}`，并要开 `--slot-save-path`；丢掉不需要。名字只能用字母、数字、`.`、`_`、`-`，最多 64 个字符，不以 `.` 开头。文件只能在同一个引擎构建、同一个模型上读回；别的构建存的文件（包括上一版发布的）返回 400。文件不存在或读不了时返回 404 或 400 并说明原因，会话保持原样。带 `--parallel` 时，这个请求要等到有空槽、且这个会话上正在跑的请求做完。
-- `/metrics` 以 Prometheus 文本格式输出。新增直方图，前缀为 `stblarge:`：首个 token 的等待时间、排队时间、端到端时间、每轮的预填与解码时间和速度、每轮的提示与生成 token 数、每次验证确认的 token 数。另有投机解码的计数：草稿数、草稿 token 数、接受的 token 数，以及各草稿位置的接受数与接受率。原有的行保留前缀 `stblarge_`；带 `--parallel` 时多一行 `stblarge_requests_running`。
+</details>
 
-#### 请求里可带的参数
+<details>
+<summary>Docker</summary>
 
-OpenAI 接口或 vLLM 里有的参数，名字与含义与它们相同。`thinking_mode`、`thinking_budget`、`draft_accept_ratio`、`context_shift`、`conversation_id` 是本引擎自己的。
+要在 Docker 里起服务：模型目录 `M` 已在本机时（每个参数的作用见 [docs/docker.md](docs/docker.md)）：
 
-有些请求生成得较慢，输出不变。GLM-5.3-Flash 上采样较慢；`top_k` 大于 128，或 `top_p` 小于 1 而不带 `top_k` 时，采样也较慢。要 `logprobs`、输出约束、强制调用工具、`min_p`、惩罚类参数、DRY、XTC、mirostat、`logit_bias`、`min_tokens` 或 `bad_words` 时，生成也会变慢。
-
-**采样。** `top_k`、`top_p`、`min_p`、`seed`、XTC、mirostat 只在采样时起作用；其余情况下只检查取值，不起作用。`repetition_penalty`、`frequency_penalty`、`presence_penalty`、`logit_bias`、`min_tokens`、`bad_words`、DRY 在贪心解码时也起作用。DRY、XTC、mirostat 只在给了各自的参数时起作用。
-
-| 参数 | 作用 | 不带时 |
-|---|---|---|
-| `temperature` | 大于 0：按这个温度采样。0：贪心。 | 贪心，或 `--override-generation-config` 的值 |
-| `top_k` | 只在概率最高的 K 个 token 里采样；-1 或 0 表示不限。 | 不限 |
-| `top_p` | 在概率最高的 token 里采样，累计概率到 P 为止，取值 (0, 1]。 | 1 |
-| `min_p` | 去掉概率低于「最高者 × `min_p`」的 token；取值 [0, 1]。 | 0 |
-| `seed` | 同一个 seed 得到同样的输出。 | 每次新取一个，响应里的 `stbl.seed` 给出用的是哪个 |
-| `n` | 回答的个数，依次生成。 | 1 |
-| `repetition_penalty` | 提示词或输出里出现过的 token：正的 logit 除以 r，负的乘以 r。 | 1 |
-| `frequency_penalty`、`presence_penalty` | 减去 f ×（该 token 在输出里出现的次数）+ p ×（出现过为 1）。 | 0 |
-| `logit_bias` | `{token id: 值}`，把值加到该 token 的 logit 上。 | 无 |
-| `min_tokens` | 生成满 N 个 token 之前不会结束。 | 0 |
-| `bad_words` | 不生成这些词。 | 无 |
-| `dry_multiplier`、`dry_base`、`dry_allowed_length`、`dry_penalty_last_n`、`dry_sequence_breakers` | DRY：会把「与前文重复的一段」再延长的 token 在 n ≥ a 时被罚 m × b^(n − a)，其中 m 是 `dry_multiplier`，b 是 `dry_base`（须大于 1），n 是这一段的长度，a 是 `dry_allowed_length`。`dry_penalty_last_n` 是只看最后多少个 token（-1：整个上下文）；重复的一段不跨过 `dry_sequence_breakers` 里的字符串。 | 关（`dry_multiplier` 为 0）；1.75、2、-1、`["\n", ":", "\"", "*"]` |
-| `xtc_probability`、`xtc_threshold` | XTC：以概率 p 去掉概率不低于阈值的 token，只留其中最不可能的那个。与小于 1 的 `draft_accept_ratio` 同用时返回 400。 | 关（`xtc_probability` 为 0）；0.1 |
-| `mirostat`、`mirostat_tau`、`mirostat_eta` | Mirostat 1 或 2：截断候选，让意外度保持在目标 τ 附近，按速率 η 调整。与 `top_k`、小于 1 的 `top_p`、`min_p`、`xtc_probability`、小于 1 的 `draft_accept_ratio` 或输出约束同用时返回 400。 | 关（`mirostat` 为 0）；5.0、0.1 |
-
-**输出与工具。** 一个请求最多带一种输出约束：`response_format`、强制调用的 `tool_choice`，或 `structured_outputs` 的一种（或对应的 `guided_*` 写法）。两种同用时返回 400。
-
-| 参数 | 作用 | 不带时 |
-|---|---|---|
-| `max_tokens` | 最多生成多少 token。 | 上下文剩下的长度（`/v1/models` 里的 `max_model_len` 是 `--ctx` 减 8） |
-| `stop`、`stop_token_ids` | 遇到其中任何一个就停；停止字符串可以跨 token。`finish_reason` 为 `stop`，`stop_reason` 给出命中的那个。 | 无 |
-| `logprobs`、`top_logprobs` | 每个输出 token 的对数概率，取模型在温度之前的原值；`top_logprobs` 最多 20。`/v1/completions` 也接受 `logprobs`。 | 无 |
-| `response_format` | `json_object` 或 `json_schema`：内容限定在 schema 允许的 JSON 里。schema 用了不支持的关键字时返回 400；支持哪些见 `stbl/json_constraint.py`。思考模式下从思考结束处开始约束。 | 不约束 |
-| `structured_outputs.json`、`guided_json`、`json_schema` | 内容限定在这个 schema 允许的 JSON 里；空 schema 表示任意对象。 | 无 |
-| `structured_outputs.json_object` | `true`：内容是一个 JSON 对象。 | 无 |
-| `structured_outputs.choice`、`guided_choice` | 回答限定为给出的几个字符串之一。 | 无 |
-| `structured_outputs.regex`、`guided_regex` | 整个回答匹配这个正则表达式（Rust 风格；`.` 也匹配换行；首尾的 `^`、`$` 会被去掉）。反向引用、前后断言、`\b`、`(?i)` 这类行内修饰等不支持的写法返回 400，并点名是哪一处。 | 无 |
-| `structured_outputs.grammar`、`guided_grammar`、`grammar` | 回答遵循一份 GBNF 文法，或 vLLM 默认后端那种 EBNF 文法，从 `root` 开始。直接左递归可以用。Lark 文法、lookahead、间接左递归等不支持的写法返回 400，并点名是哪一处。 | 无 |
-| `tool_choice` | `auto`、`none`、`required` 或指定一个函数。后两种按工具的 schema 把回答限定为 JSON，作为 `tool_calls` 返回。 | `auto` |
-| `parallel_tool_calls` | `false`：强制调用工具时只出一个调用。 | — |
-| 工具调用的参数 | 类型按工具的 schema 定；流式输出时分段送出。 | — |
-| `continue_final_message` | 把最后一条 assistant 消息当作回答的开头，接着往下写。 | 关 |
-
-**思考与引擎选项。**
-
-| 参数 | 作用 | 不带时 |
-|---|---|---|
-| `chat_template_kwargs.enable_thinking`、`reasoning_effort`、`thinking_mode` | 思考开关与力度，按各模型聊天模板接受的写法。`reasoning_effort` 写在请求顶层也认。 | 不思考，或 `--default-chat-template-kwargs` 的值 |
-| `thinking_budget` | 思考满 N 个 token 就收尾，接着生成回答。 | 不限，或 `--thinking-budget` 的值 |
-| `draft_accept_ratio` | 小于 1 时，草稿 token（引擎猜的、由模型核对的 token）的概率不低于最高者的 R 倍也会被接受。这时输出可能与模型自己的不同；`usage.lenient_tokens` 给出这样接受的 token 数。贪心解码下实测更快；`temperature` 大于 0 时没有量过，可能更慢。等于 1 时输出不变。 | 1，或 `--draft-accept-ratio` 的值 |
-| `context_shift` | `true`：对话放不下时丢掉最早的几轮（系统提示词和工具保留），而不是返回 400。此时的回答针对的是缩短后的对话。 | 关，或 `--context-shift` |
-| `conversation_id`（或请求头 `X-Conversation-Id`） | 接着这个对话的引擎状态继续。不带时，引擎从与提示词开头相符的最长已存会话接着做。 | — |
+```bash
+docker build -t stblarge . && mkdir -p ~/.cache/stblarge
+docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)" \
+  --ulimit memlock=-1 --security-opt seccomp=docker/seccomp-io_uring.json \
+  -p 127.0.0.1:8008:8008 -v "$M:$M:ro" -v ~/.cache/stblarge:/home/stbl/.cache/stblarge \
+  stblarge serve "$M" --host 0.0.0.0 --port 8008 --no-download --no-convert
+```
 
 </details>
 
