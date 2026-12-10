@@ -787,6 +787,9 @@ class Engine:
         # --message-checkpoints: saved states at message boundaries (mark_cuts); a state's bytes are s0 + s1 * positions, s0
         # measured here (the engine is empty after load_prefixes), s1 from each state saved at a mark
         self.mark_on, self.mark_s, self.mark_n = bool(getattr(a, "message_checkpoints", False)), None, [0, 0]  # mark_n: saved, used
+        if self.mark_on and self.E.native_ids:  # each boundary's ids would encode the messages before it again: T^2
+            self.mark_on = False
+            log("--message-checkpoints: off for a model whose chat format makes the ids itself")
         if self.mark_on:
             self.mark_s = [float(lib.stbl_state_size(self.m)), None]
         log(f"loaded in {self.load_s:.0f}s, ctx {a.ctx}, lib md5 {self.lib_md5[:8]}, {len(self.prefixes)} prefix snapshots from disk")
@@ -1380,7 +1383,7 @@ class Engine:
 
     def native(self, fn, *a):
         """A call into the model's own id encoder (Format.encode_ids / history_ids / prefix_ids where its chat.py makes the
-        ids), one at a time: its tokenizer is its own, not behind the engine's tokenizer lock (--parallel)."""
+        ids), one at a time, under the tokenizer's lock (--parallel: LockedTok's), so one text is tokenized at a time."""
         with self.ids_lock:
             return fn(*a)
 
@@ -1494,7 +1497,10 @@ class Engine:
                 ids, pre = self.start(sess, full, pids)
                 how = "fresh" + (f", prefix {pre}" if pre else "")
             if nat:  # the model's own history ids (none without its history_ids: no checkpoint, not from the text)
-                hb = self.native(self.E.history_ids, M, think) if self.prompt_ckpt and not cont else None
+                try:
+                    hb = self.native(self.E.history_ids, M, think) if self.prompt_ckpt and not cont else None
+                except (ValueError, NotImplementedError):  # (as mark_cuts: no checkpoint then)
+                    hb = None
             else:
                 h = self.E.history(M, think) if self.prompt_ckpt else None
                 hb = self.tok.encode(h) if h and text.startswith(h) else None

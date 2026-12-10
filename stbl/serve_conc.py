@@ -611,6 +611,7 @@ def conc_engine(srv):
                 if getattr(self, name) is not None:
                     setattr(self, name, getattr(self._proxy, fn))
             self.tok = LockedTok(self.tok)
+            self.ids_lock = self.tok._lk  # the model's own id encoder (native()) under the same lock: one text tokenized at a time
             mlk = threading.Lock()  # the histograms are observed from every request's thread
             for name in ("observe", "verify"):
                 setattr(self.mets, name, (lambda f: lambda *x: self._locked(mlk, f, x))(getattr(self.mets, name)))
