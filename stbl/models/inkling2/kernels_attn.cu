@@ -1,0 +1,254 @@
+// Inkling 2: the attention core (eager_attention_forward of the official modeling_inkling2.py with its per-token sink, relative
+// bias and masks), the output gate, and the block attention residual. Each step follows the official forward with its rounding
+// points; the sums whose order is the GPU library's (the matmuls) take an arm. Sizes come from the arguments. A compile unit;
+// the entry points are declared in models/inkling2/kernels.h.
+#include "models/inkling2/kernels.h"
+#include "ops/common.cuh"
+
+#include <math.h>
+
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+constexpr int kMaxSoftmax = 1024;      // torch's persistent (one warp a row) softmax covers rows up to this many fp32 values
+constexpr int kMaxIt = kMaxSoftmax / 32;
+constexpr float kMinBf16 = -0x1.fep127f;  // torch.finfo(bfloat16).min, the additive mask's value
+
+// One mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 onto c (fragment layout as in kernels_dense.cu's ik_mma16816).
+__device__ __forceinline__ void ik_mma_a(float *c, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ unsigned ik_pk(float lo, float hi) { return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u); }
+
+// A 16 x 8 tile of A B (A(r, k), B(k, n) BF16 values, k < K, zero past the edges) on the tensor cores: fp32 from 0, k in chunks
+// of 16 in order. Lane g = lane / 4, t = lane % 4 gets rows g, g + 8 and columns 2t, 2t + 1 in c[0..3] (c0 / c1 row g).
+template <class FA, class FB>
+__device__ void ik_tile16x8(float *c, FA A, FB B, int K) {
+    const int lane = threadIdx.x & 31, g = lane / 4, t = lane % 4;
+    c[0] = c[1] = c[2] = c[3] = 0.f;
+    for (int k0 = 0; k0 < K; k0 += 16)
+        ik_mma_a(c, ik_pk(A(g, k0 + 2 * t), A(g, k0 + 2 * t + 1)), ik_pk(A(g + 8, k0 + 2 * t), A(g + 8, k0 + 2 * t + 1)),
+                 ik_pk(A(g, k0 + 2 * t + 8), A(g, k0 + 2 * t + 9)), ik_pk(A(g + 8, k0 + 2 * t + 8), A(g + 8, k0 + 2 * t + 9)),
+                 ik_pk(B(k0 + 2 * t, g), B(k0 + 2 * t + 1, g)), ik_pk(B(k0 + 2 * t + 8, g), B(k0 + 2 * t + 9, g)));
+}
+
+// The sum of a(i) b(i), i < n: arm 0 fp32 fma from 0 in order, 2 exact (fp64; products of BF16 / fp32 values) then one rounding.
+template <class F>
+__device__ float ik_dot(F ab, int n, int arm) {
+    if (arm == 2) {
+        double s = 0.;
+        for (int i = 0; i < n; i++) {
+            float a, b;
+            ab(i, a, b);
+            s += (double)a * (double)b;
+        }
+        return (float)s;
+    }
+    float acc = 0.f;
+    for (int i = 0; i < n; i++) {
+        float a, b;
+        ab(i, a, b);
+        acc = fmaf(a, b, acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ int ik_slot(int kpos0, int j, int ring) { return ring ? (kpos0 + j) % ring : j; }
+
+// s1 = bf16(q k) into p [heads][Sq][Sk]; arms 0 / 2 a thread an element.
+__global__ void ik_qk(float *p, const float *q, const float *kc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring, int arm) {
+    pdl_wait();
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (size_t)heads * Sq * Sk) return;
+    const int j = (int)(i % Sk), r = (int)(i / Sk % Sq), h = (int)(i / ((size_t)Sk * Sq));
+    const float *qr = q + ((size_t)r * heads + h) * D, *kr = kc + ((size_t)ik_slot(kpos0, j, ring) * kvh + h / (heads / kvh)) * D;
+    p[i] = bf16r(ik_dot([&](int d, float &a, float &b) { a = qr[d], b = kr[d]; }, D, arm));
+}
+
+// Arm 1: a warp a 16 (query rows) x 8 (keys) tile of one head.
+__global__ void ik_qk_mma(float *p, const float *q, const float *kc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring) {
+    pdl_wait();
+    const int h = blockIdx.z, r0 = blockIdx.x * 16, c0 = blockIdx.y * 8, kh = h / (heads / kvh);
+    const int lane = threadIdx.x, g = lane / 4, t = lane % 4;
+    float c[4];
+    ik_tile16x8(
+        c, [&](int r, int d) { return r0 + r < Sq ? q[((size_t)(r0 + r) * heads + h) * D + d] : 0.f; },
+        [&](int d, int n) { return c0 + n < Sk ? kc[((size_t)ik_slot(kpos0, c0 + n, ring) * kvh + kh) * D + d] : 0.f; }, D);
+    for (int e = 0; e < 4; e++) {
+        const int r = r0 + g + 8 * (e >> 1), j = c0 + 2 * t + (e & 1);
+        if (r < Sq && j < Sk) p[((size_t)h * Sq + r) * Sk + j] = bf16r(c[e]);
+    }
+}
+
+// torch's softmax of one row of n values (PersistentSoftmax.cuh softmax_warp_forward, a warp a row): W = min(next power of two
+// of n, 32) lanes, lane l holds values l + W it; its max and the sum of exp(z - max) from 0 in it order; both across the lanes by
+// xor offsets W / 2, ..., 1; out = e / sum. z(j) the value j, put(j, v) stores the probability j.
+template <class FZ, class FP>
+__device__ void ik_softmax_row(FZ z, FP put, int n) {
+    int np2 = 1;
+    while (np2 < n) np2 *= 2;
+    const int W = np2 < 32 ? np2 : 32, IT = np2 / W, lane = threadIdx.x & 31;
+    float v[kMaxIt];
+    for (int it = 0; it < IT; it++) {
+        const int j = lane + it * W;
+        v[it] = lane < W && j < n ? z(j) : -INFINITY;
+    }
+    float mx = v[0];
+    for (int it = 0; it < IT; it++) mx = mx > v[it] ? mx : v[it];
+    for (int off = W / 2; off > 0; off /= 2) {
+        const float b = __shfl_xor_sync(0xffffffffu, mx, off);
+        mx = mx < b ? b : mx;
+    }
+    float s = 0.f;
+    for (int it = 0; it < IT; it++) {
+        v[it] = expf(__fsub_rn(v[it], mx));
+        s = __fadd_rn(s, v[it]);
+    }
+    for (int off = W / 2; off > 0; off /= 2) s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, off));
+    for (int it = 0; it < IT; it++) {
+        const int j = lane + it * W;
+        if (lane < W && j < n) put(j, __fdiv_rn(v[it], s));
+    }
+}
+
+// A warp a row (h, r) of p: s2 = bf16(s1 scaling), s3 = bf16(s2 + bias), masked keys bf16(s3 + min), the sink last; p = bf16(softmax).
+__global__ void ik_attn_softmax(float *p, const float *bias, const float *sink, int Sq, int Sk, int heads, int qpos0, int kpos0, int window,
+                                float scaling) {
+    pdl_wait();
+    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= heads * Sq) return;  // whole warps leave together
+    const int h = row / Sq, r = row % Sq, qpos = qpos0 + r;
+    float *pr = p + (size_t)row * Sk;
+    const float *br = bias + (size_t)row * Sk;
+    ik_softmax_row(
+        [&](int j) {
+            if (j == Sk) return sink[(size_t)r * heads + h];
+            const float s3 = bf16r(__fadd_rn(bf16r(__fmul_rn(pr[j], scaling)), br[j]));
+            const int dist = qpos - (kpos0 + j);
+            return dist < 0 || (window > 0 && dist >= window) ? bf16r(__fadd_rn(s3, kMinBf16)) : s3;
+        },
+        [&](int j, float v) {
+            if (j < Sk) pr[j] = bf16r(v);
+        },
+        Sk + 1);
+}
+
+// o [Sq][heads][D] = bf16(p v); arms 0 / 2 a thread an element.
+__global__ void ik_pv(float *o, const float *p, const float *vc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring, int arm) {
+    pdl_wait();
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (size_t)Sq * heads * D) return;
+    const int d = (int)(i % D), h = (int)(i / D % heads), r = (int)(i / ((size_t)D * heads)), kh = h / (heads / kvh);
+    const float *pr = p + ((size_t)h * Sq + r) * Sk;
+    o[i] = bf16r(ik_dot([&](int j, float &a, float &b) { a = pr[j], b = vc[((size_t)ik_slot(kpos0, j, ring) * kvh + kh) * D + d]; }, Sk, arm));
+}
+
+// Arm 1: a warp a 16 (query rows) x 8 (dims) tile of one head, the keys in chunks of 16 from key 0.
+__global__ void ik_pv_mma(float *o, const float *p, const float *vc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring) {
+    pdl_wait();
+    const int h = blockIdx.z, r0 = blockIdx.x * 16, c0 = blockIdx.y * 8, kh = h / (heads / kvh);
+    const int lane = threadIdx.x, g = lane / 4, t = lane % 4;
+    float c[4];
+    ik_tile16x8(
+        c, [&](int r, int j) { return r0 + r < Sq && j < Sk ? p[((size_t)h * Sq + r0 + r) * Sk + j] : 0.f; },
+        [&](int j, int n) { return j < Sk && c0 + n < D ? vc[((size_t)ik_slot(kpos0, j, ring) * kvh + kh) * D + c0 + n] : 0.f; }, Sk);
+    for (int e = 0; e < 4; e++) {
+        const int r = r0 + g + 8 * (e >> 1), d = c0 + 2 * t + (e & 1);
+        if (r < Sq && d < D) o[((size_t)r * heads + h) * D + d] = bf16r(c[e]);
+    }
+}
+
+__global__ void ik_gate(float *u, const float *o, const float *g, size_t n) {
+    pdl_wait();
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) u[i] = bf16r(__fmul_rn(o[i], __fdiv_rn(1.f, __fadd_rn(1.f, expf(-g[i])))));
+}
+
+// Block attention residual, a block of 32 threads a position t: logits [nq][m] into shared memory, a warp's softmax per query,
+// then the output, a thread a value.
+__global__ void ik_bar(float *out, const float *S, const float *Q, int T, int m, int nq, int H, float scaling, int qk_arm, int pv_arm) {
+    pdl_wait();
+    extern __shared__ float ik_sm[];
+    const int t = blockIdx.x, lane = threadIdx.x;
+    const float *St = S + (size_t)t * m * H;
+    for (int e = 0; e < nq * m; e++) {  // the warp together: arm 2 needs all lanes
+        const float *qi = Q + (size_t)(e / m) * H, *sj = St + (size_t)(e % m) * H;
+        float v;
+        if (qk_arm == 2) {
+            float a = 0.f;
+            for (int h = lane; h < H; h += 32) a = fmaf(qi[h], sj[h], a);
+            for (int off = 16; off > 0; off /= 2) a = __fadd_rn(a, __shfl_xor_sync(0xffffffffu, a, off));
+            v = a;
+        } else {
+            v = ik_dot([&](int h, float &a, float &b) { a = qi[h], b = sj[h]; }, H, qk_arm ? 2 : 0);
+        }
+        if (lane == 0) ik_sm[e] = __fmul_rn(v, scaling);
+        __syncwarp();
+    }
+    __syncwarp();
+    for (int i = 0; i < nq; i++) {
+        ik_softmax_row([&](int j) { return ik_sm[i * m + j]; }, [&](int j, float v) { ik_sm[nq * m + i * m + j] = v; }, m);
+        __syncwarp();
+    }
+    for (int i = 0; i < nq; i++) {
+        const float *P = ik_sm + nq * m + i * m;
+        for (int h = lane; h < H; h += 32) {
+            float v;
+            if (pv_arm == 2) {
+                v = 0.f;
+                for (int j = 0; j < m; j++) v = __fadd_rn(v, __fmul_rn(P[j], St[(size_t)j * H + h]));
+            } else {
+                v = ik_dot([&](int j, float &a, float &b) { a = P[j], b = St[(size_t)j * H + h]; }, m, pv_arm ? 2 : 0);
+            }
+            out[((size_t)i * T + t) * H + h] = v;
+        }
+    }
+}
+
+int ik_arm(int arm, const char *who) {
+    if (arm < 0 || arm > 2) throw std::runtime_error(std::string(who) + ": arm " + std::to_string(arm));
+    return arm;
+}
+
+}  // namespace
+
+extern "C" {
+
+void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const float *vc, const float *bias, const float *sink, int Sq, int Sk,
+                  int heads, int kv_heads, int D, int qpos0, int kpos0, int ring, int window, int qk_arm, int pv_arm, cudaStream_t st) {
+    if (Sq <= 0 || Sk <= 0) return;
+    if (kv_heads <= 0 || heads % kv_heads || D % 16 || Sk + 1 > kMaxSoftmax)
+        throw std::runtime_error("stbl_ik_attn: " + std::to_string(heads) + " heads over " + std::to_string(kv_heads) + " of " + std::to_string(D) +
+                                 ", " + std::to_string(Sk) + " keys (torch's one-warp softmax order is written for up to " +
+                                 std::to_string(kMaxSoftmax - 1) + ")");
+    const float scaling = (float)pow((double)D, -0.5);  // head_dim ** -0.5 in Python, as fp32
+    if (ik_arm(qk_arm, "stbl_ik_attn") == 1)
+        launch(ik_qk_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((Sk + 7) / 8), (unsigned)heads), 32, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D,
+               kpos0, ring);
+    else
+        launch(ik_qk, (unsigned)GRID((size_t)heads * Sq * Sk, 256), 256, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D, kpos0, ring, qk_arm);
+    launch(ik_attn_softmax, (unsigned)GRID((size_t)heads * Sq, 4), 128, 0, st, p, bias, sink, Sq, Sk, heads, qpos0, kpos0, window, scaling);
+    if (ik_arm(pv_arm, "stbl_ik_attn") == 1)
+        launch(ik_pv_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((D + 7) / 8), (unsigned)heads), 32, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D,
+               kpos0, ring);
+    else
+        launch(ik_pv, (unsigned)GRID((size_t)Sq * heads * D, 256), 256, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D, kpos0, ring, pv_arm);
+}
+
+void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream_t st) {
+    if (n) launch(ik_gate, (unsigned)GRID(n, 256), 256, 0, st, u, o, g, n);
+}
+
+void stbl_ik_bar(float *out, const float *S, const float *Q, int T, int m, int nq, int H, int qk_arm, int pv_arm, cudaStream_t st) {
+    if (T <= 0) return;
+    if (m < 1 || m > kMaxSoftmax || nq < 1) throw std::runtime_error("stbl_ik_bar: " + std::to_string(m) + " states, " + std::to_string(nq) + " queries");
+    ik_arm(qk_arm, "stbl_ik_bar"), ik_arm(pv_arm, "stbl_ik_bar");
+    launch(ik_bar, T, 32, 2 * (size_t)nq * m * sizeof(float), st, out, S, Q, T, m, nq, H, (float)pow((double)H, -0.5), qk_arm, pv_arm);
+}
+
+}  // extern "C"

@@ -48,6 +48,22 @@ void stbl_ik_softcap(float *out, const float *x, size_t n, float cap, cudaStream
 void stbl_ik_relbias(float *bias, const float *rs, const float *proj, int Sq, int Sk, int heads, int d_rel, int extent, int qpos0,
                      int kpos0, int mode, cudaStream_t st);
 
+// Attention (kernels_attn.cu) of Sq query positions from qpos0 over Sk keys from kpos0: q [Sq][heads][D]; key / value rows
+// kc / vc [slot][kv_heads][D], slot (kpos0 + j) % ring (ring 0: j); bias [heads][Sq][Sk] (stbl_ik_relbias); sink [Sq][heads].
+// s = bf16(bf16(bf16(q k) D^-0.5) + bias), masked keys (kpos > qpos, or qpos - kpos >= window when window > 0) bf16(s + the
+// BF16 minimum); p = bf16(softmax over the Sk scores and the sink, torch's one-warp order) into p [heads][Sq][Sk];
+// o [Sq][heads][D] = bf16(p v). The two matmuls' sums by arm: 0 fp32 fma in index order, 1 the tensor cores' BF16 MMA
+// (m16n8k16, fp32 from 0, in chunks of 16 from index 0), 2 exact then one rounding. Sk + 1 <= 1024.
+void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const float *vc, const float *bias, const float *sink, int Sq, int Sk,
+                  int heads, int kv_heads, int D, int qpos0, int kpos0, int ring, int window, int qk_arm, int pv_arm, cudaStream_t st);
+// The output gate: u = bf16(o sigmoid(g)), sigmoid = 1 / (1 + exp(-g)).
+void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream_t st);
+// Block attention residual on its normalized states S [T][m][H] (stbl_ik_rms without weight over the T m rows, fp32) and
+// queries Q [nq][H]: out [nq][T][H] = softmax(fp32(Q S^T) fp32(H^-0.5)) S, fp32, the softmax as stbl_ik_attn's. Sums by arm:
+// the logits 0 fma in order, 1 exact, 2 32 lanes strided then a halving tree; the output 0 fma in order, 1 exact, 2 multiply
+// then add in order.
+void stbl_ik_bar(float *out, const float *S, const float *Q, int T, int m, int nq, int H, int qk_arm, int pv_arm, cudaStream_t st);
+
 // The routed experts (kernels_moe.cu, kernels_mma.cu). NVFP4 rows: codes two e2m1 a byte (the lower index in the low nibble),
 // an E4M3 scale byte per 16; MXFP8 rows: an E4M3 byte a value, a UE8M0 byte per 32.
 // 4/6 activation quantization of n rows of k (fouroversix, RoundStyle.nearest, ScaleRule.mae; per row a = max |x|): codes
