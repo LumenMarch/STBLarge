@@ -13,9 +13,10 @@ XSUM_LAST = ops/prefill_xsum.cu
 # Qwen4Exp's compile units (the router softmax and the BF16 output head behind ops hooks, the recipe's kernels and host-only units):
 # linked last of all, so that the code before keeps its place in the library
 QW_LAST = $(wildcard ops/router_softmax.cu ops/head_bf16.cu models/qwen4_exp/kernels_*.cu models/qwen4_exp/*.cpp)
-# those of them with arch-specific instructions (block-scaled FP4 / FP8 MMA, e2m1 conversion): compiled one by one for $(ARCH) with
-# the a suffix (sm_121 -> sm_121a) into objects that take their place on the link line; every other unit keeps FLAGS as it is
-QW_ARCH = $(ARCH:%a=%)a
+# those of them with arch-specific instructions (block-scaled FP4 / FP8 MMA, e2m1 conversion): compiled one by one for the arch of
+# FLAGS' -arch= (else ARCH) with the a suffix (sm_121 -> sm_121a) into objects that take their place on the link line; every other
+# unit keeps FLAGS as it is
+QW_ARCH = $(patsubst %a,%,$(or $(patsubst -arch=%,%,$(lastword $(filter -arch=%,$(FLAGS)))),$(ARCH)))a
 QW_ARCHA_SRCS = $(wildcard models/qwen4_exp/kernels_nvfp4.cu models/qwen4_exp/kernels_mxfp8.cu models/qwen4_exp/kernels_w4a16.cu \
                            models/qwen4_exp/kernels_xpipe.cu models/qwen4_exp/kernels_mxpipe.cu models/qwen4_exp/kernels_w4pipe.cu \
                            models/qwen4_exp/kernels_shpipe.cu)
@@ -86,7 +87,7 @@ clean:
 	rm -f libstbl.so ent_decode.o kc10_gpu.o kc10_engine.o
 
 $(QW_ARCHA_OBJS): %.o: %.cu $(KERNEL_HDRS) kernels.h $(wildcard models/qwen4_exp/*.h models/qwen4_exp/*.cuh)
-	$(NVCC) $(subst -arch=$(ARCH),-arch=$(QW_ARCH),$(FLAGS)) -c $< -o $@
+	$(NVCC) $(patsubst -arch=%,-arch=$(QW_ARCH),$(FLAGS)) -c $< -o $@
 
 # Keep kc10 launch stubs and their guards out of the baseline device objects.
 kc10_gpu.o: kc10_gpu.cu core/kc10_layout.h core/kc11_meta.h core/kc10_api.h kernels.h ops/common.cuh
