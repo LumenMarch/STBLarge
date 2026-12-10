@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+docs/*.pdf
+**/__pycache__
+**/*.o
+stbl/*.so
+stbl/build
+stbl/entconv
+stbl/entxconv
+stbl/f12conv
+stbl/f12resconv

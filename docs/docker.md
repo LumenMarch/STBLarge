@@ -1,0 +1,63 @@
+# Docker
+
+STBLarge in a container on an NVIDIA DGX Spark (arm64, CUDA 13). The host needs Docker and the NVIDIA Container Toolkit (DGX OS ships the toolkit). Run the commands below in the repository's directory.
+
+## Build
+
+```sh
+docker build -t stblarge .
+```
+
+Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the converters and the Python package; the image you run is `nvidia/cuda:13.0.3-base-ubuntu24.04` with Python and the built tree. The CUDA runtime is linked into `libstbl.so`; the driver comes from the host.
+
+## Run the server
+
+For a model directory already on the host:
+
+```sh
+M=/path/to/DeepSeek-V4.1-Flash-1017
+mkdir -p ~/.cache/stblarge
+docker run --rm --gpus all --init --hostname stblarge \
+  --user "$(id -u):$(id -g)" --ulimit memlock=-1 \
+  --security-opt seccomp=docker/seccomp-io_uring.json \
+  -p 127.0.0.1:8008:8008 \
+  -v "$M:$M:ro" \
+  -v ~/.cache/stblarge:/home/stbl/.cache/stblarge \
+  stblarge serve "$M" --host 0.0.0.0 --port 8008 --no-download --no-convert
+```
+
+The server answers on `http://127.0.0.1:8008`.
+
+## Why each flag
+
+| Flag | Why |
+|---|---|
+| `--gpus all` | The GPU, through the NVIDIA Container Toolkit. |
+| `--security-opt seccomp=docker/seccomp-io_uring.json` | The engine reads weights through io_uring, which Docker's default seccomp profile blocks. This file is Docker's default profile plus the three io_uring system calls. Without it the load stops with `io_uring_setup failed: Operation not permitted (errno 1)`. |
+| `--ulimit memlock=-1` | io_uring registers its read buffers as locked memory. Docker's default limit is 8 MiB, too small for them: the engine then says so and reads without registered buffers. |
+| `-v "$M:$M:ro"` | The weights, read-only, at the same path as on the host. If the model's files are symbolic links (a Hugging Face cache), also mount the directories they point into, at the same paths. If your files are readable only through a group, add `--group-add GID`. |
+| `-v ~/.cache/stblarge:…` | The read-speed calibration (`calib.json`), the expert list the server warms its cache from, and saved prompt prefixes. Without it all three start over each time. |
+| `--hostname stblarge` | The calibration is kept per host name, and Docker gives each container a new one. Without this flag, each start measures again (about 1 s) and adds an entry. |
+| `--user "$(id -u):$(id -g)"` | Files written to the mounts belong to you. |
+| `--init` | `docker stop` ends the server in about 2 s. |
+| `--host 0.0.0.0`, `-p 127.0.0.1:8008:8008` | The server listens on 127.0.0.1 by default, which is the container's own. Publish to 127.0.0.1 on the host; open it wider only with `--api-key`. |
+
+Not needed: `--privileged`, `--ipc=host`, `--shm-size`, extra capabilities.
+
+## Memory
+
+- A container memory limit (`--memory`) does not limit the engine. On DGX Spark the expert cache is GPU memory, which Docker does not count against the limit: with `--memory 48g` the engine still made a 103.5 GiB expert cache and ran normally.
+- The engine sizes its expert cache from the machine's available memory, as on the host. To leave memory to other programs, use `--reserve GIB`, or `--cache-max-gib GIB` (serve).
+
+## Measured
+
+On one DGX Spark (Docker 29.6.2, NVIDIA Container Toolkit 1.20.2), December 10, 2026. Two prompts per model, 512 tokens each, the mean of two runs on each side:
+
+| Model | Host (tokens/s) | Container (tokens/s) |
+|---|---|---|
+| DeepSeek-V4.1-Flash-1017 | 28.30, 19.20 | 28.30, 19.19 |
+| Qwen3.8-Flash-Next, NVFP4 weights | 78.50, 45.51 | 78.29, 45.57 |
+
+The container gave the same tokens as the host, and its decode speed was within 0.3% of the host's.
+
+Not tested yet: downloading or converting a model inside the container, and `stblarge run`.
