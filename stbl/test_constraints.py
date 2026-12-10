@@ -721,7 +721,7 @@ def greedy_replay(eng, out, fields):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
+    ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
     ap.add_argument("--tokenizer")
     ap.add_argument("--only", help="comma-separated check groups (default: all)")
     a = ap.parse_args()

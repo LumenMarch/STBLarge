@@ -1327,7 +1327,7 @@ def check_features(ckpt, mutants=True):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("ckpt", nargs="?", default=os.environ.get("STBL_QWEN", os.path.expanduser("~/models/Qwen3.8-Flash-Next-NVFP4")))
+    ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
     ap.add_argument("--only", default="")
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt

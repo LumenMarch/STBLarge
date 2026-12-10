@@ -3,8 +3,9 @@
 directory (it logs every request and byte), the copies a stand-in converter of a test model (fakeconv: two steps, an
 intermediate one), each command a real `stblarge` process (this file's --child mode puts the stand-ins in and runs cli.py).
 
-usage: test_cli_run.py CKPT_DIR [--only pins,fetch,chat,pipe,trace] [--base TREE]
-  CKPT_DIR: config.json (model_type qwen4_exp) and the checkpoint's chat_template.jinja.
+usage: test_cli_run.py [CKPT_DIR] [--only pins,fetch,chat,pipe,trace] [--base TREE]
+  CKPT_DIR: config.json (model_type qwen4_exp) and the checkpoint's chat_template.jinja (default STBL_QWEN or
+            testdata/Qwen3.8-Flash-Next).
   pins   every model.json pins the Hugging Face revision the engine was checked with
   fetch  where a model is found, fetched and converted (A-F), the free space (H), serve while it prepares (G)
   chat   the chat in a pseudo-terminal: line editing, history, several lines, Ctrl+C, the / commands, /save and /load
@@ -1264,7 +1265,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--child":
         return child(sys.argv[2], sys.argv[3:])
     ap = argparse.ArgumentParser()
-    ap.add_argument("ckpt")
+    ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
     ap.add_argument("--only", default="pins,fetch,chat,pipe,memlock,trace,resume")
     ap.add_argument("--base", help="the tree whose cli.py -p is compared with (trace)")
     a = ap.parse_args()

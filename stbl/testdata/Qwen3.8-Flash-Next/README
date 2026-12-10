@@ -1,0 +1,4 @@
+config.json and chat_template.jinja are from the Hugging Face repository Qwen/Qwen3.8-Flash-Next at revision
+812d96e10a0dd82b69d749e68693698cf6c36daa, unchanged. They are distributed under that repository's license, LICENSE here
+(Qwen Community License 1.0), and only the tests read them: the model's configuration and chat template.
+The rest of this repository is under AGPL-3.0.

@@ -4,7 +4,7 @@ loopcontrols, its tojson filter and raise_exception), on conversations covering 
 tool-call parser (tools.py) on the template's own rendering of assistant turns, and the multi-turn replay's segments.
 
 No GPU, no weights. Needs jinja2 (test only; the engine does not).
-usage: test_qwen_chat.py [CHECKPOINT_DIR or chat_template.jinja]   (default: STBL_QWEN or ~/models/Qwen3.8-Flash-Next-NVFP4)
+usage: test_qwen_chat.py [CHECKPOINT_DIR or chat_template.jinja]   (default: STBL_QWEN or testdata/Qwen3.8-Flash-Next)
 """
 import importlib.util
 import json
@@ -22,7 +22,7 @@ def load(name):
 
 
 C, T = load("chat"), load("tools")
-arg = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4"))
+arg = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next")))
 path = arg if arg.endswith(".jinja") else os.path.join(arg, "chat_template.jinja")
 
 import jinja2  # noqa: E402

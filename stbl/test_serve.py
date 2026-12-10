@@ -4,7 +4,7 @@ way the engine does (prefill, step_n with a leaf column, rollback_path, state sa
 function of the whole sequence: a position's logits are drawn from a hash of every token before it, so any token fed out of
 place changes what follows. The tokenizer is one id per character (the special tokens one id each).
 
-usage: test_serve.py [CHECKPOINT_DIR]   (config.json and chat_template.jinja; default STBL_QWEN or ~/models/Qwen3.8-Flash-Next-NVFP4)
+usage: test_serve.py [CHECKPOINT_DIR]   (config.json and chat_template.jinja; default STBL_QWEN or testdata/Qwen3.8-Flash-Next)
 Each check prints PASS / FAIL; a counter-example (the old code or a broken variant) must make its check fail ("caught").
 Exit status 0 only when every check passes and every counter-example is caught.
 """
@@ -4301,7 +4301,7 @@ def check_session_files(ckpt):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", "~/models/Qwen3.8-Flash-Next-NVFP4")))
+    ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
     ap.add_argument("--only", help="comma-separated check groups (default: all)")
     a = ap.parse_args()
     os.environ["STBL_OFFICIAL"] = a.ckpt
