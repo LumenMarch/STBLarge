@@ -137,6 +137,16 @@ def variants_part(root):
         check(f"{label}: by_repo of both", R.by_repo(nv["repo"])[1]["dir"] == nv["dir"] and R.by_repo(bv["repo"])[1]["dir"] == bv["dir"])
         _, _, err = quiet(cli.resolve, nv["repo"])
         check(f"{label}: resolve names the variant's download size", f"({nv['download']} the first time" in err, err.strip()[:120])
+        for x in [x for x in mj["variants"] if x.get("quant_method") == "modelopt"][1:]:  # another checkpoint of the same format
+            cfg = {"model_type": "qwen4_exp", "quantization_config": {"quant_method": "modelopt"}}
+            own = ckpt_dir(root, os.path.join(label + "-own", os.path.basename(os.path.expanduser(x["dir"]))), cfg)
+            snap = ckpt_dir(root, os.path.join(label + "-snap", x["revision"]), cfg)
+            got = (R.entry("qwen4_exp", own)["repo"], R.entry("qwen4_exp", snap)["repo"], R.entry("qwen4_exp", dq)["repo"])
+            check(f"{label}: {x['repo']} by its directory and by its snapshot; another directory: the first", got == (x["repo"], x["repo"], nv["repo"]), str(got))
+            e = R.by_repo(x["repo"])[1]
+            check(f"{label}: by_repo of {x['repo']}", (e["dir"], e["revision"], e["convert"]) == (x["dir"], x["revision"], []), str(e)[:160])
+            _, _, err = quiet(cli.resolve, x["repo"])
+            check(f"{label}: resolve names {x['repo']}'s download size", f"({x['download']} the first time" in err, err.strip()[:120])
         if mj is QWEN_STANDIN:
             _, _, err = quiet(cli.warn_copies, dq, None, None)
             check("stand-in: no copies to make for the NVFP4 checkpoint", err == "", err[:120])

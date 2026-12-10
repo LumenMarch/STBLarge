@@ -1198,6 +1198,7 @@ MODEL_PINS = {  # each checkpoint's revision on Hugging Face that the engine was
     "tencent/Hy4-flash": "09aa8050d4ad90247ce3885f0dcd9ee347133f8d",
     "zai-org/GLM-5.3-Flash": "2e28dddabe14c6e4a89807fba567e656bb434517",
     "local-inference-lab/Qwen3.8-Flash-Next-NVFP4": "7c4f1bc1a2d6847e0cbc01ac6b823f00251de8dd",
+    "huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated": "93a1b466ce773185f21a49d1649b7933ce0fc910",
     "Qwen/Qwen3.8-Flash-Next": "812d96e10a0dd82b69d749e68693698cf6c36daa",
     "Qwen/Qwen4-35B-A3B": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
 }

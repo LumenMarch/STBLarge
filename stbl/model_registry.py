@@ -67,7 +67,9 @@ def quant_method(ckpt):
 def entry(t, ckpt=None, repo=None):
     """model_type t's model.json. One with "variants" (one model_type, several checkpoints: each variant its own "dir", "repo",
     "download", "convert", ...) gives the variant that fits over the rest of its keys: by repo (a Hugging Face repo id) when
-    given, else by the checkpoint's quantization_config.quant_method (a variant's "quant_method"; none: no quantization_config)."""
+    given, else by the checkpoint's quantization_config.quant_method (a variant's "quant_method"; none: no quantization_config).
+    Of several variants with that quant_method, the one whose "dir" or "revision" is the checkpoint directory's name (its own
+    directory, or its snapshot in the Hugging Face cache), else the first."""
     v = MODELS[t]
     if "variants" not in v:
         return v
@@ -78,6 +80,8 @@ def entry(t, ckpt=None, repo=None):
         q = quant_method(ckpt)
         hit = [x for x in v["variants"] if x.get("quant_method") == q]
         what = f"{ckpt}/config.json quantization_config.quant_method {q!r}"
+        name = os.path.basename(os.path.abspath(ckpt))
+        hit = [x for x in hit if name in (os.path.basename(os.path.expanduser(x.get("dir", ""))), x.get("revision"))] or hit
     if not hit:
         have = ", ".join(f"{x.get('repo')} (quant_method {x.get('quant_method')!r})" for x in v["variants"])
         raise SystemExit(f"{t}: no variant for {what}; its model.json has {have}")
