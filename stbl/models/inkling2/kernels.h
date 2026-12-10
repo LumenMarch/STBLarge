@@ -66,6 +66,9 @@ void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream
 // the logits 0 fma in order, 1 exact, 2 32 lanes strided then a halving tree; the output 0 fma in order, 1 exact, 2 multiply
 // then add in order.
 void stbl_ik_bar(float *out, const float *S, const float *Q, int T, int m, int nq, int H, int qk_arm, int pv_arm, cudaStream_t st);
+// stbl_ik_bar with both sums in the order of summation trees (tree_dot.cuh): tree = {W, tile, comb} of the logits (over H),
+// then of the output (over m).
+void stbl_ik_bar_tree(float *out, const float *S, const float *Q, int T, int m, int nq, int H, const int *tree, cudaStream_t st);
 
 // The routed experts (kernels_moe.cu, kernels_mma.cu). NVFP4 rows: codes two e2m1 a byte (the lower index in the low nibble),
 // an E4M3 scale byte per 16; MXFP8 rows: an E4M3 byte a value, a UE8M0 byte per 32.
@@ -90,6 +93,9 @@ void stbl_ik_nvfp4_mm_p(float *y, const uint8_t *wq, const uint8_t *ws, const fl
                         int rows, int k, int n, int arm, cudaStream_t st);
 void stbl_ik_mx8_mm(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_t *xq, const uint8_t *xs, int rows, int k, int n, int arm,
                     cudaStream_t st);
+// stbl_ik_mx8_mm with each output's sum in the order of the summation tree (W, tile, comb) (tree_dot.cuh).
+void stbl_ik_mx8_mm_tree(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_t *xq, const uint8_t *xs, int rows, int k, int n, int W,
+                         int tile, int comb, cudaStream_t st);
 // A checkpoint tensor's bytes through the engine's reader (mapped, read-only): the whole tensor (index < 0) or its index-th slice
 // along the outermost dimension. dims (up to 8, outermost first) and ndim describe the whole tensor. 0, or -1 (the directory
 // does not open), -2 (no such tensor), -3 (index out of range).
@@ -129,7 +135,7 @@ typedef struct IkLayerS {
 } IkLayerS;
 // Scratch floats a forward's steps take (heads / kvh / hd / dr the widest layer's, sk_cap the most keys a query sees).
 size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap);
-// "name=v,..." (names: qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip, exp; v 0..2) into arms[10] in that
+// "name=v,..." (names: qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip, exp; v 0..2, exp 0..3) into arms[10] in that
 // order, the rest left as they are. Returns 0, or -1 for an unknown name or value (arms then partly set).
 int stbl_ik_arms_parse(const char *s, int *arms);
 // The layer's front half for positions pos .. pos + n - 1: from the stream h [n][dim] (BF16 values) and the block states

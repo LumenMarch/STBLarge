@@ -5,12 +5,14 @@
 //          scale_vec::1X e4m3 x e4m3 ue8m0), the K blocks chained in the accumulator from 0
 //   arm 1  the same MMA, each K block from 0, the blocks' sums added in fp32 in K order
 //   arm 2  fp32 fma on the CUDA cores, k ascending from 0
+//   arm 3  the official FP32 GEMM's order for one row (MXFP8; NVFP4 takes arm 1, its sums being exact)
 // A warp computes 8 weight rows (the MMA's N) for 8 tokens (A rows 0..7; rows 8..15 zero). Every lane of a quad holds its token's
 // and its weight row's scale bytes, so the scale lane the MMA reads within the quad does not matter. Fragments (PTX ISA, mma
 // m16n8k64 .e2m1 / m16n8k32 .e4m3): lane = 4 g + t; A a0 row g, k 8t.. (FP4) / 4t.. (FP8), a2 the second half of K; B b0
 // column g, the same k, b1 the second half; C c0, c1 row g, columns 2t, 2t + 1. The block-scaled MMA needs sm_120a / sm_121a (or
 // the sm_12xf family): a build without it refuses arms 0 and 1 at the entry.
 #include "models/inkling2/kernels.h"
+#include "models/inkling2/tree_dot.cuh"
 #include "ops/common.cuh"
 
 #if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
@@ -103,10 +105,12 @@ __device__ __forceinline__ float ik_e4m3_v(uint32_t b) {
 
 __device__ __forceinline__ float ik_e8m0_v(uint32_t b) { return b ? __uint_as_float(b << 23) : 0x1p-127f; }
 
-// Arm 2: a thread an output, value = code x block scale (exact), fma from 0 with k ascending.
+// Arms 2 and 3: a thread an output, value = code x block scale (exact), summed in the order of the tree (W, tile, comb)
+// (tree_dot.cuh): arm 2 (1, k, 0), fma from 0 with k ascending; arm 3 (16, k, 1), the order of the official FP32 GEMM (cuBLAS,
+// x @ w.t()) for one row, as a summation-tree probe of it reads it; a caller may give any tree.
 template <bool kFp4>
 __global__ void ik_mm_fma(float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const float *ap, const uint8_t *xq, const uint8_t *xs,
-                          const float *xa, int rows, int k, int n) {
+                          const float *xa, int rows, int k, int n, int W, int tile, int comb) {
     pdl_wait();
     if (ap) alpha = *ap;
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -114,18 +118,17 @@ __global__ void ik_mm_fma(float *y, const uint8_t *wq, const uint8_t *ws, float 
     const int tok = i / rows, r = i % rows;
     constexpr int SB = kFp4 ? 16 : 32;
     const int rb = kFp4 ? k / 2 : k, sr = k / SB;
-    float acc = 0.f;
-    for (int j = 0; j < k; j++) {
-        float xv, wv;
-        if constexpr (kFp4) {
-            xv = __fmul_rn(ik_e2m1_val((xq[(size_t)tok * rb + j / 2] >> (4 * (j & 1))) & 15), ik_e4m3_v(xs[(size_t)tok * sr + j / SB]));
-            wv = __fmul_rn(ik_e2m1_val((wq[(size_t)r * rb + j / 2] >> (4 * (j & 1))) & 15), ik_e4m3_v(ws[(size_t)r * sr + j / SB]));
-        } else {
-            xv = __fmul_rn(ik_e4m3_v(xq[(size_t)tok * rb + j]), ik_e8m0_v(xs[(size_t)tok * sr + j / SB]));
-            wv = __fmul_rn(ik_e4m3_v(wq[(size_t)r * rb + j]), ik_e8m0_v(ws[(size_t)r * sr + j / SB]));
-        }
-        acc = __fmaf_rn(xv, wv, acc);
-    }
+    float acc = ik_tree_dot(
+        [&](int j, float &xv, float &wv) {
+            if constexpr (kFp4) {
+                xv = __fmul_rn(ik_e2m1_val((xq[(size_t)tok * rb + j / 2] >> (4 * (j & 1))) & 15), ik_e4m3_v(xs[(size_t)tok * sr + j / SB]));
+                wv = __fmul_rn(ik_e2m1_val((wq[(size_t)r * rb + j / 2] >> (4 * (j & 1))) & 15), ik_e4m3_v(ws[(size_t)r * sr + j / SB]));
+            } else {
+                xv = __fmul_rn(ik_e4m3_v(xq[(size_t)tok * rb + j]), ik_e8m0_v(xs[(size_t)tok * sr + j / SB]));
+                wv = __fmul_rn(ik_e4m3_v(wq[(size_t)r * rb + j]), ik_e8m0_v(ws[(size_t)r * sr + j / SB]));
+            }
+        },
+        k, W, tile, comb);
     if constexpr (kFp4) acc = __fmul_rn(__fmul_rn(__fdiv_rn(xa[tok], 1536.f), alpha), acc);
     y[i] = bf16r(acc);
 }
@@ -138,14 +141,23 @@ int mma_hw() {
     return v;
 }
 
+// tree (W, tile, comb) for arm 4 only. NVFP4's products and sums are exact in fp32 (any order gives the same bits), so its
+// arm 3 is arm 1, the MMA.
 template <bool kFp4>
 void mm(const char *what, float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const float *ap, const uint8_t *xq, const uint8_t *xs,
-        const float *xa, int rows, int k, int n, int arm, cudaStream_t st) {
-    if (rows <= 0 || rows % 8 || k <= 0 || k % (kFp4 ? 64 : 32) || n < 0 || arm < 0 || arm > 2)
+        const float *xa, int rows, int k, int n, int arm, cudaStream_t st, const int *tree = nullptr) {
+    if (rows <= 0 || rows % 8 || k <= 0 || k % (kFp4 ? 64 : 32) || n < 0 || arm < 0 || arm > (tree ? 4 : 3))
         throw std::runtime_error(std::string(what) + ": " + std::to_string(rows) + " x " + std::to_string(k) + " arm " + std::to_string(arm));
+    if (kFp4 && arm == 3) arm = 1;
+    if (arm == 4 && (tree[0] < 1 || tree[0] > 32 || tree[1] < 1 || (tree[2] == 1 && (tree[0] & (tree[0] - 1))) || tree[2] < 0 || tree[2] > 1))
+        throw std::runtime_error(std::string(what) + ": tree " + std::to_string(tree[0]) + " / " + std::to_string(tree[1]) + " / " + std::to_string(tree[2]));
     if (arm < 2 && mma_hw() != 1) throw std::runtime_error(std::string(what) + ": built without the block-scaled MMA (needs sm_120a / sm_121a)");
-    if (arm == 2) launch(ik_mm_fma<kFp4>, dim3(GRID(n * rows, 256)), 256, 0, st, y, wq, ws, alpha, ap, xq, xs, xa, rows, k, n);
-    else launch(ik_mm<kFp4>, dim3(GRID(rows, 64), GRID(n, 8)), 256, 0, st, y, wq, ws, alpha, ap, xq, xs, xa, rows, k, n, arm);
+    if (arm >= 2) {
+        const int W = arm == 2 ? 1 : arm == 3 ? 16 : tree[0], tile = arm == 4 ? tree[1] : k, comb = arm == 2 ? 0 : arm == 3 ? 1 : tree[2];
+        launch(ik_mm_fma<kFp4>, dim3(GRID(n * rows, 256)), 256, 0, st, y, wq, ws, alpha, ap, xq, xs, xa, rows, k, n, W, tile, comb);
+    } else {
+        launch(ik_mm<kFp4>, dim3(GRID(rows, 64), GRID(n, 8)), 256, 0, st, y, wq, ws, alpha, ap, xq, xs, xa, rows, k, n, arm);
+    }
 }
 
 }  // namespace
@@ -165,6 +177,12 @@ void stbl_ik_nvfp4_mm_p(float *y, const uint8_t *wq, const uint8_t *ws, const fl
 void stbl_ik_mx8_mm(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_t *xq, const uint8_t *xs, int rows, int k, int n, int arm,
                     cudaStream_t st) {
     mm<false>("stbl_ik_mx8_mm", y, wq, ws, 1.f, nullptr, xq, xs, nullptr, rows, k, n, arm, st);
+}
+
+void stbl_ik_mx8_mm_tree(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_t *xq, const uint8_t *xs, int rows, int k, int n, int W,
+                         int tile, int comb, cudaStream_t st) {
+    const int tree[3] = {W, tile, comb};
+    mm<false>("stbl_ik_mx8_mm_tree", y, wq, ws, 1.f, nullptr, xq, xs, nullptr, rows, k, n, 4, st, tree);
 }
 
 }  // extern "C"
