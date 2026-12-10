@@ -1368,6 +1368,7 @@ MODEL_PINS = {  # each checkpoint's revision on Hugging Face that the engine was
     "huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated": "93a1b466ce773185f21a49d1649b7933ce0fc910",
     "Qwen/Qwen3.8-Flash-Next": "812d96e10a0dd82b69d749e68693698cf6c36daa",
     "Qwen/Qwen4-35B-A3B": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "thinkingmachines/Inkling-2-Small": "885d78bfca61a7e9a498e33cfa7ad35850533b8c",
 }
 
 

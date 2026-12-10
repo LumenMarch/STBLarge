@@ -1,0 +1,8 @@
+{
+  "architecture": "Inkling2ForConditionalGeneration",
+  "files": ["chat_template.jinja"],
+  "dir": "~/models/Inkling-2-Small",
+  "repo": "thinkingmachines/Inkling-2-Small",
+  "revision": "885d78bfca61a7e9a498e33cfa7ad35850533b8c",
+  "download": "about 394 GB"
+}
