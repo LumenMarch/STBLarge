@@ -3863,6 +3863,47 @@ def check_more_samplers(ckpt):
         gen_opts.LogitProc.breaker = keep
 
 
+def check_end_token(ckpt):
+    """The model answering with an end token that is not the chat format's own (Qwen's <|endoftext|>, then <|im_end|>): no
+    reply carries it as text, streamed or not (chat, Anthropic, an Anthropic assistant prefill)."""
+    import inspect
+    import serve
+
+    def texts():
+        eng = make_engine(ckpt)
+        end, out = SPECIAL.index("<|endoftext|>"), {}
+        h = Http(eng)
+        try:
+            for name, path, msgs in (("messages", "/v1/messages", [{"role": "user", "content": "hi"}]),
+                                     ("prefill", "/v1/messages", [{"role": "user", "content": "Finish: it is"}, {"role": "assistant", "content": "It is"}]),
+                                     ("chat", "/v1/chat/completions", [{"role": "user", "content": "hi"}])):
+                for stream in (False, True):
+                    eng.model.script = [end, EOS]
+                    c, r = h.post(path, {"max_tokens": 16, "messages": msgs, "stream": stream}, raw=stream)
+                    if stream:
+                        ev = [json.loads(x[6:]) for x in r.split("\n") if x.startswith("data: ") and x != "data: [DONE]"]
+                        t = "".join((e.get("delta") or {}).get("text", "") for e in ev) + "".join(
+                            (ch.get("delta") or {}).get("content") or "" for e in ev for ch in e.get("choices", []))
+                    else:
+                        t = "".join(b.get("text", "") for b in r.get("content", [])) if path == "/v1/messages" else r["choices"][0]["message"].get("content") or ""
+                    out[f"{name} {'streamed' if stream else 'whole'}"] = (c, t)
+        finally:
+            h.close()
+        return out
+    r = texts()
+    say("end_token.not_text", all(c == 200 and t == "" for c, t in r.values()), f"{r}")
+    real = serve.Streamer.deltas
+    src = inspect.getsource(real).replace("[eos if t in ends else t for t in out", "[t for t in out")
+    ns = {}
+    exec(compile("\n".join(ln[4:] for ln in src.splitlines()), serve.__file__, "exec"), serve.__dict__, ns)
+    serve.Streamer.deltas = ns["deltas"]  # counter-example: only the request's stop ids left out of the streamed text
+    try:
+        r2 = texts()
+    finally:
+        serve.Streamer.deltas = real
+    caught("end_token.streamed_as_text", any("<|endoftext|>" in t for _, t in r2.values()), f"{r2}")
+
+
 def check_shapes(ckpt):
     """A request body is read as UTF-8 (a leading byte order mark ignored): other encodings and broken sequences are a 400 that
     says so; a value a template or a converter cannot read (a tool call's id, type or name not a string; a message of the
@@ -3943,7 +3984,7 @@ def main():
               "responses": check_responses, "anthropic": check_anthropic, "marks": check_marks, "metrics": check_metrics, "slots": check_slots,
               "samplers": check_more_samplers, "pfchunk": check_pfchunk, "cmpl_struct": check_cmpl_struct,
               "endpoint_keys": check_endpoint_keys, "anthropic_effort": check_anthropic_effort,
-              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes}
+              "thinks": check_thinks, "anthropic_tools": check_anthropic_tools, "shapes": check_shapes, "end_token": check_end_token}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

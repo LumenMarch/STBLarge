@@ -1938,7 +1938,10 @@ class Streamer:
         return text.rstrip("�")
 
     def deltas(self, out):
-        text = self.eng.tok.decode([t for t in out if t not in self.stop_ids] if self.stop_ids else out)
+        # any end token reads as the chat format's own (a stop string: the text before it final, it never sent), as in the reply
+        # not streamed
+        ends, eos = set(self.eng.eos_ids), self.eng.eos
+        text = self.eng.tok.decode([eos if t in ends else t for t in out if t not in self.stop_ids])
         parts = {"content": text}
         if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
             end = self.eng.E.thinking_end
