@@ -12,7 +12,9 @@ extern "C" {
 
 // RMSNorm over rows of dim: out = round?(w * (x * rsqrt(mean(x^2) + eps))), w null = no weight; mean = sum * fp32(1 / dim).
 // lanes 0: the sum of squares in torch's order for a reduction of `rows` rows (ATen Reduce.cuh: its launch shape from rows and
-// dim, loads of 4 from 128 values on, halving trees) -- call with the rows the official forward reduces at once. lanes > 0: a
+// dim, loads of 4 from 128 values on, halving trees) -- call with the rows the official forward reduces at once. lanes -1: the
+// same for rows whose values are strided in the official tensor (no vector loads: thread t takes t, t + W, ... into 4
+// accumulators; e.g. a multi-position forward's values after the sliding layers' static convolution). lanes > 0: a
 // block reduction `lanes` wide (a power of two), loads of 4 consecutive values (vec 1, dim a multiple of 4) or 4 loads `lanes`
 // apart (vec 0), the warp's partials as a tree of adjacent pairs.
 void stbl_ik_rms(float *out, const float *x, const float *w, int rows, int dim, float eps, int lanes, int vec, int round_bf16,

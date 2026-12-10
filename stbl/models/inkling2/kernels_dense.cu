@@ -66,9 +66,10 @@ __device__ float ik_block_sum(float v, int W, int H, int desc, float *sm) {
     return sm[0];
 }
 
-// torch's launch shape (ATen/native/cuda/Reduce.cuh, setReduceConfig) for a reduction of `rows` contiguous fp32 rows of n values
-// along the row: block width W, H rows of threads splitting one row's values (else 1), vectorized loads of 4 (vec). Reductions
-// that torch would split across blocks are not covered.
+// torch's launch shape (ATen/native/cuda/Reduce.cuh, setReduceConfig) for a reduction of `rows` fp32 rows of n values along the
+// row: block width W, H rows of threads splitting one row's values (else 1), vectorized loads of 4 (vec). The row's values are
+// contiguous in torch's tensor, or strided (still the fastest-striding reduced dimension, but not unit stride: no vector loads).
+// Reductions that torch would split across blocks are not covered.
 struct IkRed {
     int W, H, vec;
 };
@@ -79,9 +80,9 @@ int ik_pow2_below(long long n) {
     return p;
 }
 
-IkRed ik_torch_red(int rows, int n, const char *who) {
+IkRed ik_torch_red(int rows, int n, int strided, const char *who) {
     constexpr int kMaxThreads = 512, kWarp = 32, kVec = 4;
-    const int vec = n >= 128;
+    const int vec = !strided && n >= 128;
     if (vec && n % kVec) throw std::runtime_error(std::string(who) + ": torch's vectorized order needs rows of a multiple of 4, not " + std::to_string(n));
     const long long d0 = vec ? n / kVec : n;
     const int d0p = d0 < kMaxThreads ? ik_pow2_below(d0) : kMaxThreads, d1p = rows < kMaxThreads ? ik_pow2_below(rows) : kMaxThreads;
@@ -339,17 +340,17 @@ void stbl_ik_rms(float *out, const float *x, const float *w, int rows, int dim, 
                  cudaStream_t st) {
     if (rows <= 0) return;
     IkRed c{lanes, 1, vec};
-    if (lanes == 0) c = ik_torch_red(rows, dim, "stbl_ik_rms");
+    if (lanes <= 0) c = ik_torch_red(rows, dim, lanes < 0, "stbl_ik_rms");
     const int b = ik_width(c.W * c.H, "stbl_ik_rms");
     if (c.vec && dim % kAcc) throw std::runtime_error("stbl_ik_rms: vectorized loads need dim a multiple of 4, not " + std::to_string(dim));
-    launch(ik_rms, rows, b, b * sizeof(float), st, out, x, w, dim, 1.f / (float)dim, eps, c.W, c.H, c.vec, int(lanes == 0), round_bf16);
+    launch(ik_rms, rows, b, b * sizeof(float), st, out, x, w, dim, 1.f / (float)dim, eps, c.W, c.H, c.vec, int(lanes <= 0), round_bf16);
 }
 
 void stbl_ik_l2clip(float *out, const float *x, const float *scale, int rows, int heads, int dim, float thr, int lanes, int fma,
                     int recip, int round_bf16, cudaStream_t st) {
     if (rows <= 0) return;
     IkRed c{lanes, 1, 0};
-    if (lanes == 0) c = ik_torch_red(rows, dim, "stbl_ik_l2clip");
+    if (lanes == 0) c = ik_torch_red(rows, dim, 0, "stbl_ik_l2clip");
     const int b = ik_width(c.W * c.H, "stbl_ik_l2clip");
     if (heads <= 0) throw std::runtime_error("stbl_ik_l2clip: " + std::to_string(heads) + " heads");
     launch(ik_l2clip, rows, b, b * sizeof(float), st, out, x, scale, heads, dim, thr, c.W, c.H, c.vec, int(lanes == 0), fma, recip,
