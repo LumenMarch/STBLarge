@@ -8,6 +8,7 @@
 #include "models/inkling2/kernels.h"
 #include "ops/common.cuh"
 
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -85,6 +86,22 @@ void conv(const IkDims *d, Scr &s, float *ring, int rows, int C, const float *x,
 }  // namespace
 
 extern "C" {
+
+int stbl_ik_arms_parse(const char *s, int *arms) {
+    static const char *const names[] = {"qk", "pv", "bar_qk", "bar_pv", "sconv_fma", "dconv_pair", "relbias", "l2_fma", "l2_recip", "exp"};
+    while (s && *s) {
+        const char *eq = strchr(s, '='), *end = strchr(s, ',');
+        if (!end) end = s + strlen(s);
+        if (!eq || eq > end) return -1;
+        int k = -1;
+        for (int i = 0; i < 10; i++)
+            if ((size_t)(eq - s) == strlen(names[i]) && !strncmp(s, names[i], eq - s)) k = i;
+        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > '2') return -1;
+        arms[k] = eq[1] - '0';
+        s = *end ? end + 1 : end;
+    }
+    return 0;
+}
 
 size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap) {
     Scr s;

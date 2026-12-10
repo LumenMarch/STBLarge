@@ -127,6 +127,9 @@ typedef struct IkLayerS {
 } IkLayerS;
 // Scratch floats a forward's steps take (heads / kvh / hd / dr the widest layer's, sk_cap the most keys a query sees).
 size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap);
+// "name=v,..." (names: qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip, exp; v 0..2) into arms[10] in that
+// order, the rest left as they are. Returns 0, or -1 for an unknown name or value (arms then partly set).
+int stbl_ik_arms_parse(const char *s, int *arms);
 // The layer's front half for positions pos .. pos + n - 1: from the stream h [n][dim] (BF16 values) and the block states
 // blk [b][maxpos][dim] (b < nb; a first layer stores h as block nb) to the attention residual res [n][dim] (fp32) and the FFN
 // input xn [n][dim] (BF16 values); writes the layer's keys, values and three convolutions' inputs.

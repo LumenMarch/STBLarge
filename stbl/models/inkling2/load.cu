@@ -48,7 +48,13 @@ void ik_config(stbl_model *m, const CkptMeta &g) {
     d.rel_thr = g.f32("rel_l2_clip_threshold");
     d.log_alpha = g.f32("log_scaling_alpha");
     d.log_floor = g.u32("log_scaling_n_floor");
-    const IkArms a;
+    IkArms a;  // STBL_IK_ARMS ("name=v,..."): another arm for an on-machine check against the official, else these
+    int v[10] = {a.qk, a.pv, a.bar_qk, a.bar_pv, a.sconv_fma, a.dconv_pair, a.relbias, a.l2_fma, a.l2_recip, a.exp};
+    if (const char *e = getenv("STBL_IK_ARMS")) {
+        if (stbl_ik_arms_parse(e, v)) throw std::runtime_error(std::string("STBL_IK_ARMS: cannot read \"") + e + "\"");
+        fprintf(stderr, "stbl: inkling2 arms from STBL_IK_ARMS: %s\n", e);
+    }
+    a = IkArms{v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]};
     d.qk = a.qk, d.pv = a.pv, d.bar_qk = a.bar_qk, d.bar_pv = a.bar_pv, d.sconv_fma = a.sconv_fma, d.dconv_pair = a.dconv_pair;
     d.relbias = a.relbias, d.l2_fma = a.l2_fma, d.l2_recip = a.l2_recip;
     if (d.K < 2 || d.window < 1) throw std::runtime_error("inkling2: convolution or window size");
