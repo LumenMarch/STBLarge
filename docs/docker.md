@@ -26,7 +26,11 @@ docker run --rm --gpus all --init --hostname stblarge \
   stblarge serve "$M" --host 0.0.0.0 --port 8008 --no-download --no-convert
 ```
 
-The server answers on `http://127.0.0.1:8008`.
+The server answers on `http://127.0.0.1:8008`. The same with Docker Compose:
+
+```sh
+STBL_MODEL="$M" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose up
+```
 
 ## Why each flag
 
