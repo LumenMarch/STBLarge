@@ -7,7 +7,7 @@
 // them): attention scores and weighted sum, the block residual's two products, the static convolution's multiply-add, the
 // dynamic convolution's sum, the relative bias table, the L2 clip's multiply-add and reciprocal, the routed experts' products.
 struct IkArms {
-    int qk = 1, pv = 1, bar_qk = 0, bar_pv = 0, sconv_fma = 1, dconv_pair = 0, relbias = 1, l2_fma = 1, l2_recip = 1, exp = 0;
+    int qk = 1, pv = 1, bar_qk = 0, bar_pv = 0, sconv_fma = 1, dconv_pair = 0, relbias = 1, l2_fma = 1, l2_recip = 1, exp = 1;
 };
 
 struct IkCfg {
