@@ -4,6 +4,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +47,32 @@ void stbl_ik_softcap(float *out, const float *x, size_t n, float cap, cudaStream
 // of 16; d_rel a multiple of 16); 2 exact, one rounding to fp32.
 void stbl_ik_relbias(float *bias, const float *rs, const float *proj, int Sq, int Sk, int heads, int d_rel, int extent, int qpos0,
                      int kpos0, int mode, cudaStream_t st);
+
+// The routed experts (kernels_moe.cu, kernels_mma.cu). NVFP4 rows: codes two e2m1 a byte (the lower index in the low nibble),
+// an E4M3 scale byte per 16; MXFP8 rows: an E4M3 byte a value, a UE8M0 byte per 32.
+// 4/6 activation quantization of n rows of k (fouroversix, RoundStyle.nearest, ScaleRule.mae; per row a = max |x|): codes
+// [n][k / 2], scales [n][k / 16], amax [n]; bad (may be null) counts values the rule puts past 6 (no e2m1 code: written as 6).
+void stbl_ik_q46(uint8_t *codes, uint8_t *scales, float *amax, int *bad, const float *x, int n, int k, cudaStream_t st);
+// MXFP8 activations of n rows of k: codes [n][k], exponent bytes [n][k / 32].
+void stbl_ik_mxq(uint8_t *codes, uint8_t *scales, const float *x, int n, int k, cudaStream_t st);
+// Softcapped SwiGLU: gu [n][2 inter] in the checkpoint's row order (gate j, up j adjacent) -> h [n][inter]
+// = bf16(cap(g, cap_gate) sigmoid(g) cap(u, cap_up)), cap(x, c) = tanh(x fp32(1 / c)) c, sigmoid = 1 / (1 + exp(-g)).
+void stbl_ik_swiglu(float *h, const float *gu, int n, int inter, float cap_gate, float cap_up, cudaStream_t st);
+// Weighted sum of the k expert rows: out[t] = bf16(sum_j fp32(rows[t][j] w[t][j])); order 0: torch's sum over a dimension that
+// is not the innermost (4 accumulators: acc_a over slots a, a + 4, ...; then ((acc0 + acc1) + acc2) + acc3), 1: slot order,
+// 2: halving tree (k a power of two).
+void stbl_ik_combine(float *out, const float *rows, const float *w, int n, int k, int width, int order, cudaStream_t st);
+// y [n][rows] (BF16 values) = the n activation rows times the weight rows [rows][k]: NVFP4 bf16(fp32(fp32(xa / 1536) alpha) acc),
+// MXFP8 bf16(acc); acc = the fp32 sum of the exact products, its order by arm (kernels_mma.cu).
+void stbl_ik_nvfp4_mm(float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const uint8_t *xq, const uint8_t *xs, const float *xa,
+                      int rows, int k, int n, int arm, cudaStream_t st);
+void stbl_ik_mx8_mm(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_t *xq, const uint8_t *xs, int rows, int k, int n, int arm,
+                    cudaStream_t st);
+// A checkpoint tensor's bytes through the engine's reader (mapped, read-only): the whole tensor (index < 0) or its index-th slice
+// along the outermost dimension. dims (up to 8, outermost first) and ndim describe the whole tensor. 0, or -1 (the directory
+// does not open), -2 (no such tensor), -3 (index out of range).
+int stbl_ik_ckpt_slice(const char *dir, const char *name, long index, const void **data, unsigned long long *nbytes,
+                       unsigned long long *dims, int *ndim);
 
 #ifdef __cplusplus
 }
