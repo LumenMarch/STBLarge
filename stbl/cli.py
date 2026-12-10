@@ -627,7 +627,7 @@ def chat(argv):
                     "weights, more slowly)")
     ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
-    a = ap.parse_args(argv)
+    a = ap.parse_intermixed_args(argv)  # (the prompt's words may follow options: some 3.12 releases' parse_args refuse that)
     think = chat_cli.think_mode(level) if level is not None else "thinking" if a.thinking else "chat"
     if think is None:
         ap.error(f"--think={level}: on, off or an effort the model's chat format takes (e.g. low)")
