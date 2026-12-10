@@ -757,7 +757,10 @@ def queue_and_errors(ckpt):
     srv = Server(eng)
     try:
         u = lambda t: [{"role": "user", "content": t}]  # noqa: E731
-        reqs = [(f"q{i}", "/v1/chat/completions", {"messages": u(f"q{i}"), "max_tokens": 120, "stbl_ids": True}, i == 3, None) for i in range(4)]
+        # each answer runs its 120 tokens (min_tokens: no early end token), and the fourth is sent once two run and one waits
+        # (the engine's own counts, not the clock: a short answer could end before it arrives on a fast machine)
+        reqs = [(f"q{i}", "/v1/chat/completions", {"messages": u(f"q{i}"), "max_tokens": 120, "min_tokens": 120, "stbl_ids": True}, i == 3, None)
+                for i in range(4)]
         raws = {}
 
         def go(r):
@@ -767,6 +770,10 @@ def queue_and_errors(ckpt):
         with ThreadPoolExecutor(4) as ex:
             fs = []
             for r in reqs:
+                if r[0] == "q3":
+                    t_end = time.monotonic() + 30
+                    while not (eng.active == 2 and len(eng.queue) == 1) and time.monotonic() < t_end:
+                        time.sleep(0.01)
                 fs.append(ex.submit(go, r))
                 time.sleep(0.05)
             codes = [f.result(timeout=TIMEOUT) for f in fs]
