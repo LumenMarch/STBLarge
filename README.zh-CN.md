@@ -23,7 +23,7 @@
   </picture>
 </p>
 
-<p align="center">如果 STBLarge 对你有用，点个 star 能让更多人看到它。</p>
+<p align="center">如果 STBLarge 对你有用，点个 star 能让更多人看到它。⭐️</p>
 
 ## 单台 DGX Spark 之外
 

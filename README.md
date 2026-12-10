@@ -23,7 +23,7 @@
   </picture>
 </p>
 
-<p align="center">If you find STBLarge useful, a star helps more people find it.</p>
+<p align="center">If you find STBLarge useful, a star helps more people find it. ⭐️</p>
 
 ## Beyond the Single DGX Spark
 
