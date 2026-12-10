@@ -83,6 +83,9 @@ void stbl_ik_combine(float *out, const float *rows, const float *w, int n, int k
 // MXFP8 bf16(acc); acc = the fp32 sum of the exact products, its order by arm (kernels_mma.cu).
 void stbl_ik_nvfp4_mm(float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const uint8_t *xq, const uint8_t *xs, const float *xa,
                       int rows, int k, int n, int arm, cudaStream_t st);
+// stbl_ik_nvfp4_mm with alpha read from device memory (an expert's own, beside its weights in a cache slot).
+void stbl_ik_nvfp4_mm_p(float *y, const uint8_t *wq, const uint8_t *ws, const float *alpha, const uint8_t *xq, const uint8_t *xs, const float *xa,
+                        int rows, int k, int n, int arm, cudaStream_t st);
 void stbl_ik_mx8_mm(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_t *xq, const uint8_t *xs, int rows, int k, int n, int arm,
                     cudaStream_t st);
 // A checkpoint tensor's bytes through the engine's reader (mapped, read-only): the whole tensor (index < 0) or its index-th slice
@@ -90,6 +93,60 @@ void stbl_ik_mx8_mm(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_
 // does not open), -2 (no such tensor), -3 (index out of range).
 int stbl_ik_ckpt_slice(const char *dir, const char *name, long index, const void **data, unsigned long long *nbytes,
                        unsigned long long *dims, int *ndim);
+
+// ---- A layer's steps (kernels_layer.cu): the official forward's order per layer, each position computed as a one-position
+// forward would (its own key range, its own rows in every reduction), so n positions at once give a decode step's values.
+// One layer's dense weights (device): BF16 matrices as stored [rows][k], the rest fp32.
+typedef struct IkLayerW {
+    int full, first;                 // full attention (else the sliding window); a block's first layer (its input becomes a block state)
+    int heads, kvh, hd, dr, ext, nq; // nq: the attention input's queries (0: the layer's input itself, layer 0)
+    const void *wq, *wk, *wv, *wr, *ws, *wg, *wo;  // q [heads hd], k / v [kvh hd], rel [heads dr], sink [heads], gate [heads hd], o [dim]
+    const float *q_scale, *r_scale, *proj;         // [heads][hd], [heads][dr], [dr][ext]
+    const float *in_norm[3];         // q, k, v inputs' norms (the sliding layers' one norm three times)
+    const float *k_conv, *v_conv;    // sliding: static taps [kvh hd][K]
+    const float *k_sw, *v_sw;        // full: static_w [K][kvh hd]
+    const void *k_wp, *v_wp;         // full: weight_proj BF16 [kvh K][dim]
+    const float *attn_sconv, *mlp_sconv;  // [dim][K]
+    const float *attn_q, *mlp_q;     // [nq][dim], [1][dim]
+    const float *mlp_norm;
+} IkLayerW;
+// The model's sizes, constants and the order arms of the kernels (kernels_*.cu).
+typedef struct IkDims {
+    int dim, K, window, maxpos, mmax;  // conv taps, sliding window, positions a forward, block states + 2
+    float eps, qk_thr, rel_thr, log_alpha;
+    int log_floor;
+    int qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip;
+} IkDims;
+// A layer's state across positions: keys / values [row][kvh hd] (position p at row p % kv_ring, kv_ring 0: row p); the four
+// convolutions' inputs (k, v, after attention, after the MLP) at row p % conv_rows.
+typedef struct IkLayerS {
+    float *kc, *vc;
+    int kv_ring;
+    float *conv[4];
+    int conv_rows;
+} IkLayerS;
+// Scratch floats a forward's steps take (heads / kvh / hd / dr the widest layer's, sk_cap the most keys a query sees).
+size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap);
+// The layer's front half for positions pos .. pos + n - 1: from the stream h [n][dim] (BF16 values) and the block states
+// blk [b][maxpos][dim] (b < nb; a first layer stores h as block nb) to the attention residual res [n][dim] (fp32) and the FFN
+// input xn [n][dim] (BF16 values); writes the layer's keys, values and three convolutions' inputs.
+void stbl_ik_front(const IkLayerW *w, const IkDims *d, const IkLayerS *s, float *scr, int sk_cap, const float *h, float *blk, int nb,
+                   float *res, float *xn, int n, int pos, cudaStream_t st);
+// The back half: the MoE output sub [n][dim] through the post-MLP convolution, h_out = bf16(res + it).
+void stbl_ik_back(const IkLayerW *w, const IkDims *d, const IkLayerS *s, float *scr, const float *sub, const float *res, float *h_out, int n,
+                  int pos, cudaStream_t st);
+// The output head's input: the block attention residual of blk (nb states) and h with the output query oq, then the norm.
+void stbl_ik_final(const float *oq, const float *norm, const IkDims *d, float *scr, const float *h, const float *blk, int nb, float *xn, int n,
+                   cudaStream_t st);
+// The embedding's norm: h [n][dim] = bf16(RMSNorm(x; w)) a row at a time.
+void stbl_ik_embed_norm(float *h, const float *x, const float *w, const IkDims *d, int n, cudaStream_t st);
+// The routed experts' rows: NVFP4 (fp4 1: codes k / 2 | scales k / 16 | the row's amax, fp32) or MXFP8 (codes k | scales k / 32).
+size_t stbl_ik_xrow_bytes(int k, int fp4);
+// n rows of k values (x_stride floats apart) quantized into rows dst_stride bytes apart (4/6 or MXFP8); scr (n k floats) is
+// used when dst overlaps x (in place).
+void stbl_ik_xquant(uint8_t *dst, size_t dst_stride, const float *x, size_t x_stride, int n, int k, int fp4, float *scr, cudaStream_t st);
+// One column: y [rows] = an expert matrix (codes | scales [| alpha] as a cache slot holds them) times the quantized row x.
+void stbl_ik_xmm(float *y, const uint8_t *w, int rows, int k, const uint8_t *x, int fp4, int arm, cudaStream_t st);
 
 #ifdef __cplusplus
 }

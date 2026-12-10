@@ -1,0 +1,235 @@
+// Inkling 2: a layer's steps in the official forward's order (modeling_inkling2.py Inkling2{Sliding,Full}DecoderLayer.forward, the
+// block attention residual of Inkling2Model.forward), on the kernels of kernels_dense / attn / moe / mma.cu and the shared BF16
+// GEMV. Each position is computed as a one-position forward computes it: its own key range (the cache a decode step sees: the
+// whole past in a full-attention layer, the last `window` positions in a sliding one), its own rows in every reduction whose
+// order follows torch's for the rows reduced at once (stbl_ik_rms, stbl_ik_l2clip), its own softmax row; so a forward of n
+// positions gives the values of n one-position forwards. Also the routed experts' row quantization and products in the cache
+// slot's layout. A compile unit; the entry points are declared in models/inkling2/kernels.h.
+#include "models/inkling2/kernels.h"
+#include "ops/common.cuh"
+
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+void ck(cudaError_t e, const char *what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2: ") + what + " failed (" + std::to_string((int)e) + ")");
+}
+
+__global__ void ik_add(float *out, const float *a, const float *b, size_t n, int round) {
+    pdl_wait();
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) out[i] = round ? bf16r(__fadd_rn(a[i], b[i])) : __fadd_rn(a[i], b[i]);
+}
+
+void add(float *out, const float *a, const float *b, size_t n, int round, cudaStream_t st) {
+    if (n) launch(ik_add, (unsigned)GRID(n, 256), 256, 0, st, out, a, b, n, round);
+}
+
+void copy(void *dst, const void *src, size_t bytes, cudaStream_t st) {
+    if (bytes && dst != src) ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st), "a copy");
+}
+
+// One forward's scratch, carved from the caller's floats.
+struct Scr {
+    float *stage, *snorm, *bout, *xin, *qraw, *q, *rraw, *rs, *ks, *vs, *kc, *vc, *wd, *bias, *p, *sink, *o, *g, *u, *a, *a2, *cst;
+};
+
+size_t carve(Scr *s, float *base, const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap) {
+    const size_t N = d->maxpos, D = d->dim, KV = (size_t)kvh * hd, QH = (size_t)heads * hd, C = D > KV ? D : KV;
+    const size_t sz[] = {d->mmax * D, d->mmax * D, 4 * D, 3 * N * D, N * QH, N * QH, N * heads * dr, N * heads * dr, N * KV, N * KV,
+                         N * KV, N * KV, N * kvh * d->K, (size_t)heads * sk_cap, (size_t)heads * sk_cap, N * heads, N * QH, N * QH, N * QH,
+                         N * D, N * D, (size_t)d->K * C};
+    float **at[] = {&s->stage, &s->snorm, &s->bout, &s->xin, &s->qraw, &s->q, &s->rraw, &s->rs, &s->ks, &s->vs, &s->kc, &s->vc, &s->wd,
+                    &s->bias, &s->p, &s->sink, &s->o, &s->g, &s->u, &s->a, &s->a2, &s->cst};
+    size_t off = 0;
+    for (size_t i = 0; i < sizeof sz / sizeof sz[0]; i++) {
+        if (base) *at[i] = base + off;
+        off += (sz[i] + 63) / 64 * 64;
+    }
+    return off;
+}
+
+// y [n][rows] = x [n][k] W^T, BF16 weights (stbl_gemv_bf16_n: each column as a one-column call), rounded to BF16.
+void gemv(float *y, const void *w, const float *x, int rows, int k, int n, cudaStream_t st) {
+    stbl_gemv_bf16_n(y, w, x, (size_t)k, rows, k, 1, 0, n, st);
+}
+
+// The block attention residual of one position: states[0 .. m) (each [dim], fp32 or BF16 values) normalized without weight
+// (fp32), then nq queries Q [nq][dim] -> out [nq][dim] (fp32).
+void bar1(const IkDims *d, Scr &s, const float *const *states, int m, const float *Q, int nq, float *out, cudaStream_t st) {
+    const size_t D = d->dim;
+    if (m > d->mmax) throw std::runtime_error("inkling2: " + std::to_string(m) + " block states, over " + std::to_string(d->mmax));
+    for (int i = 0; i < m; i++) copy(s.stage + i * D, states[i], D * 4, st);
+    stbl_ik_rms(s.snorm, s.stage, nullptr, m, d->dim, d->eps, 0, 0, 0, st);
+    stbl_ik_bar(out, s.snorm, Q, 1, m, nq, d->dim, d->bar_qk, d->bar_pv, st);
+}
+
+// A causal convolution of positions pos .. pos + n - 1 over C channels, x [n][C]: the K - 1 inputs before pos from the ring
+// (rows before position 0 are zero) into a linear state, the kernel, then x into the ring. Static taps (wd null) [C][K]; dynamic:
+// wd [n][heads K] and static_w [K][C].
+void conv(const IkDims *d, Scr &s, float *ring, int rows, int C, const float *x, float *out, int n, int pos, const float *taps,
+          const float *wd, const float *sw, int heads, cudaStream_t st) {
+    const int K = d->K;
+    for (int i = 0; i < K - 1; i++) {
+        const long p = (long)pos - (K - 1) + i;
+        if (p < 0) ck(cudaMemsetAsync(s.cst + (size_t)i * C, 0, (size_t)C * 4, st), "a memset");
+        else copy(s.cst + (size_t)i * C, ring + (size_t)(p % rows) * C, (size_t)C * 4, st);
+    }
+    if (wd) stbl_ik_dconv(out, s.cst, x, wd, sw, n, C, heads, K, d->dconv_pair, st);
+    else stbl_ik_sconv(out, s.cst, x, taps, n, C, K, d->sconv_fma, st);
+    for (int j = 0; j < n; j++) copy(ring + (size_t)((pos + j) % rows) * C, x + (size_t)j * C, (size_t)C * 4, st);
+}
+
+}  // namespace
+
+extern "C" {
+
+size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap) {
+    Scr s;
+    return carve(&s, nullptr, d, heads, kvh, hd, dr, sk_cap);
+}
+
+void stbl_ik_front(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float *scr, int sk_cap, const float *h, float *blk, int nb,
+                   float *res, float *xn, int n, int pos, cudaStream_t st) {
+    if (n <= 0) return;
+    if (n > d->maxpos) throw std::runtime_error("inkling2: " + std::to_string(n) + " positions in a forward");
+    Scr s;
+    carve(&s, scr, d, w->heads, w->kvh, w->hd, w->dr, sk_cap);
+    const int D = d->dim, H = w->heads, KVH = w->kvh, HD = w->hd, KV = KVH * HD, QH = H * HD;
+    const size_t BS = (size_t)d->maxpos * D;  // a block state's stride
+    if (w->first)
+        for (int j = 0; j < n; j++) copy(blk + nb * BS + (size_t)j * D, h + (size_t)j * D, (size_t)D * 4, st);
+    const int nbs = nb + (w->first ? 1 : 0);  // the block states this layer's residuals read
+    const float *states[64];
+    if (nbs + 1 > 64) throw std::runtime_error("inkling2: too many block states");
+    // the attention's inputs: q, k, v normed (BF16 values) into xin [3][n][dim]
+    float *xq = s.xin, *xk = s.xin + (size_t)d->maxpos * D, *xv = s.xin + 2 * (size_t)d->maxpos * D;
+    for (int j = 0; j < n; j++) {
+        const float *hj = h + (size_t)j * D;
+        const float *ins[3] = {hj, hj, hj};
+        if (w->nq) {
+            int m = 0;
+            for (int b = 0; b < nbs; b++) states[m++] = blk + b * BS + (size_t)j * D;
+            if (!w->first) states[m++] = hj;
+            bar1(d, s, states, m, w->attn_q, w->nq, s.bout, st);
+            for (int i = 0; i < 3; i++) ins[i] = s.bout + (size_t)(i < w->nq ? i : w->nq - 1) * D;
+        }
+        float *dst[3] = {xq + (size_t)j * D, xk + (size_t)j * D, xv + (size_t)j * D};
+        for (int i = 0; i < 3; i++) stbl_ik_rms(dst[i], ins[i], w->in_norm[i], 1, D, d->eps, 0, 0, 1, st);
+    }
+    // projections (each column as a one-column call)
+    gemv(s.qraw, w->wq, xq, QH, D, n, st);
+    gemv(s.rraw, w->wr, xq, H * w->dr, D, n, st);
+    gemv(s.ks, w->wk, xk, KV, D, n, st);
+    gemv(s.vs, w->wv, xv, KV, D, n, st);
+    gemv(s.sink, w->ws, xq, H, D, n, st);
+    for (int j = 0; j < n; j++) {  // the clips a position at a time (the rows a decode step reduces at once)
+        float *qj = s.q + (size_t)j * QH, *rj = s.rs + (size_t)j * H * w->dr;
+        stbl_ik_l2clip(qj, s.qraw + (size_t)j * QH, w->q_scale, H, H, HD, d->qk_thr, 0, d->l2_fma, d->l2_recip, 1, st);
+        stbl_ik_l2clip(rj, s.rraw + (size_t)j * H * w->dr, w->r_scale, H, H, w->dr, d->rel_thr, 0, d->l2_fma, d->l2_recip, 1, st);
+        if (w->full) {  // elementwise, in place
+            stbl_ik_logscale(qj, qj, QH, QH, pos + j, d->log_alpha, d->log_floor, st);
+            stbl_ik_logscale(rj, rj, H * w->dr, H * w->dr, pos + j, d->log_alpha, d->log_floor, st);
+        }
+    }
+    // short convolutions of k and v (dynamic in full-attention layers), then their clip / norm
+    if (w->full) {
+        gemv(s.wd, w->k_wp, xk, KVH * d->K, D, n, st);
+        conv(d, s, ls->conv[0], ls->conv_rows, KV, s.ks, s.kc, n, pos, nullptr, s.wd, w->k_sw, KVH, st);
+        gemv(s.wd, w->v_wp, xv, KVH * d->K, D, n, st);
+        conv(d, s, ls->conv[1], ls->conv_rows, KV, s.vs, s.vc, n, pos, nullptr, s.wd, w->v_sw, KVH, st);
+    } else {
+        conv(d, s, ls->conv[0], ls->conv_rows, KV, s.ks, s.kc, n, pos, w->k_conv, nullptr, nullptr, 0, st);
+        conv(d, s, ls->conv[1], ls->conv_rows, KV, s.vs, s.vc, n, pos, w->v_conv, nullptr, nullptr, 0, st);
+    }
+    for (int j = 0; j < n; j++) {  // into ks / vs (the convolutions' inputs are in their rings now)
+        float *kj = s.ks + (size_t)j * KV, *vj = s.vs + (size_t)j * KV;
+        stbl_ik_l2clip(kj, s.kc + (size_t)j * KV, nullptr, KVH, KVH, HD, d->qk_thr, 0, d->l2_fma, d->l2_recip, 1, st);
+        stbl_ik_rms(vj, s.vc + (size_t)j * KV, nullptr, KVH, HD, d->eps, 0, 0, 1, st);
+        const size_t row = ls->kv_ring ? (size_t)((pos + j) % ls->kv_ring) : (size_t)(pos + j);
+        copy(ls->kc + row * KV, kj, (size_t)KV * 4, st);
+        copy(ls->vc + row * KV, vj, (size_t)KV * 4, st);
+    }
+    // attention, a query at a time over the keys a decode step at its position sees
+    for (int j = 0; j < n; j++) {
+        const int qp = pos + j, kp0 = w->full ? 0 : (qp - (d->window - 1) > 0 ? qp - (d->window - 1) : 0), sk = qp - kp0 + 1;
+        if (sk > sk_cap) throw std::runtime_error("inkling2: position " + std::to_string(qp) + " sees " + std::to_string(sk) + " keys, over " + std::to_string(sk_cap));
+        stbl_ik_relbias(s.bias, s.rs + (size_t)j * H * w->dr, w->proj, 1, sk, H, w->dr, w->ext, qp, kp0, d->relbias, st);
+        stbl_ik_attn(s.o + (size_t)j * QH, s.p, s.q + (size_t)j * QH, ls->kc, ls->vc, s.bias, s.sink + (size_t)j * H, 1, sk, H, KVH, HD, qp, kp0,
+                     ls->kv_ring, w->full ? 0 : d->window, d->qk, d->pv, st);
+    }
+    // the output gate, o_proj, the post-attention convolution, the residual
+    gemv(s.g, w->wg, xq, QH, D, n, st);
+    stbl_ik_gate(s.u, s.o, s.g, (size_t)n * QH, st);
+    gemv(s.a, w->wo, s.u, D, QH, n, st);
+    conv(d, s, ls->conv[2], ls->conv_rows, D, s.a, s.a2, n, pos, w->attn_sconv, nullptr, nullptr, 0, st);
+    if (w->first) copy(res, s.a2, (size_t)n * D * 4, st);  // the residual restarts at a block's first layer
+    else add(res, h, s.a2, (size_t)n * D, 0, st);
+    // the MLP's input: the block attention residual of the block states and res, its norm (rounded to BF16)
+    for (int j = 0; j < n; j++) {
+        int m = 0;
+        for (int b = 0; b < nbs; b++) states[m++] = blk + b * BS + (size_t)j * D;
+        states[m++] = res + (size_t)j * D;
+        bar1(d, s, states, m, w->mlp_q, 1, s.bout, st);
+        stbl_ik_rms(xn + (size_t)j * D, s.bout, w->mlp_norm, 1, D, d->eps, 0, 0, 1, st);
+    }
+}
+
+void stbl_ik_back(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float *scr, const float *sub, const float *res, float *h_out, int n,
+                  int pos, cudaStream_t st) {
+    if (n <= 0) return;
+    Scr s;
+    carve(&s, scr, d, w->heads, w->kvh, w->hd, w->dr, 0);
+    conv(d, s, ls->conv[3], ls->conv_rows, d->dim, sub, s.a2, n, pos, w->mlp_sconv, nullptr, nullptr, 0, st);
+    add(h_out, res, s.a2, (size_t)n * d->dim, 1, st);
+}
+
+void stbl_ik_final(const float *oq, const float *norm, const IkDims *d, float *scr, const float *h, const float *blk, int nb, float *xn, int n,
+                   cudaStream_t st) {
+    Scr s;
+    carve(&s, scr, d, 1, 1, 1, 1, 0);
+    const size_t D = d->dim, BS = (size_t)d->maxpos * D;
+    const float *states[64];
+    if (nb + 1 > 64) throw std::runtime_error("inkling2: too many block states");
+    for (int j = 0; j < n; j++) {
+        int m = 0;
+        for (int b = 0; b < nb; b++) states[m++] = blk + b * BS + j * D;
+        states[m++] = h + j * D;
+        bar1(d, s, states, m, oq, 1, s.bout, st);
+        stbl_ik_rms(xn + j * D, s.bout, norm, 1, d->dim, d->eps, 0, 0, 1, st);
+    }
+}
+
+void stbl_ik_embed_norm(float *h, const float *x, const float *w, const IkDims *d, int n, cudaStream_t st) {
+    for (int j = 0; j < n; j++) stbl_ik_rms(h + (size_t)j * d->dim, x + (size_t)j * d->dim, w, 1, d->dim, d->eps, 0, 0, 1, st);
+}
+
+size_t stbl_ik_xrow_bytes(int k, int fp4) { return fp4 ? (size_t)k / 2 + k / 16 + 4 : (size_t)k + k / 32; }
+
+void stbl_ik_xquant(uint8_t *dst, size_t dst_stride, const float *x, size_t x_stride, int n, int k, int fp4, float *scr, cudaStream_t st) {
+    if (n <= 0) return;
+    const uint8_t *xb = (const uint8_t *)x, *xe = xb + ((size_t)(n - 1) * x_stride + k) * 4;
+    if (dst < xe && xb < dst + (size_t)(n - 1) * dst_stride + stbl_ik_xrow_bytes(k, fp4)) {  // in place: from a copy
+        for (int r = 0; r < n; r++) copy(scr + (size_t)r * k, x + (size_t)r * x_stride, (size_t)k * 4, st);
+        x = scr, x_stride = k;
+    }
+    for (int r = 0; r < n; r++) {  // a row at a time (the row is the unit of both rules)
+        uint8_t *o = dst + (size_t)r * dst_stride;
+        const float *xr = x + (size_t)r * x_stride;
+        if (fp4) stbl_ik_q46(o, o + k / 2, (float *)(o + k / 2 + k / 16), nullptr, xr, 1, k, st);
+        else stbl_ik_mxq(o, o + k, xr, 1, k, st);
+    }
+}
+
+void stbl_ik_xmm(float *y, const uint8_t *w, int rows, int k, const uint8_t *x, int fp4, int arm, cudaStream_t st) {
+    if (fp4) {
+        const size_t c = (size_t)rows * k / 2, s = (size_t)rows * k / 16;
+        stbl_ik_nvfp4_mm_p(y, w, w + c, (const float *)(w + c + s), x, x + k / 2, (const float *)(x + k / 2 + k / 16), rows, k, 1, arm, st);
+    } else {
+        stbl_ik_mx8_mm(y, w, w + (size_t)rows * k, x, x + k, rows, k, 1, arm, st);
+    }
+}
+
+}  // extern "C"

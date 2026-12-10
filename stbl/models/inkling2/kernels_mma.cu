@@ -47,11 +47,13 @@ __device__ __forceinline__ void ik_mma_fp8(float *c, uint32_t a0, uint32_t a2, u
 }
 
 // y[tok][row] for 8 tokens x 8 rows a warp. kFp4: codes two a byte (k / 2 bytes a row), an E4M3 scale per 16, the epilogue
-// bf16(fp32(fp32(xa / 1536) * alpha) * acc); else E4M3 codes (k bytes a row), a UE8M0 scale per 32, bf16(acc).
+// bf16(fp32(fp32(xa / 1536) * alpha) * acc) (alpha from *ap when ap is given); else E4M3 codes (k bytes a row), a UE8M0 scale per
+// 32, bf16(acc).
 template <bool kFp4>
-__global__ void __launch_bounds__(256) ik_mm(float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const uint8_t *xq,
+__global__ void __launch_bounds__(256) ik_mm(float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const float *ap, const uint8_t *xq,
                                              const uint8_t *xs, const float *xa, int rows, int k, int n, int part) {
     pdl_wait();
+    if (ap) alpha = *ap;
     constexpr int KB = kFp4 ? 64 : 32, SB = kFp4 ? 16 : 32;  // k a MMA, k a scale byte
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int n0 = (blockIdx.x * 8 + warp) * 8, tok = blockIdx.y * 8 + g;
@@ -103,9 +105,10 @@ __device__ __forceinline__ float ik_e8m0_v(uint32_t b) { return b ? __uint_as_fl
 
 // Arm 2: a thread an output, value = code x block scale (exact), fma from 0 with k ascending.
 template <bool kFp4>
-__global__ void ik_mm_fma(float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const uint8_t *xq, const uint8_t *xs,
+__global__ void ik_mm_fma(float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const float *ap, const uint8_t *xq, const uint8_t *xs,
                           const float *xa, int rows, int k, int n) {
     pdl_wait();
+    if (ap) alpha = *ap;
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n * rows) return;
     const int tok = i / rows, r = i % rows;
@@ -136,13 +139,13 @@ int mma_hw() {
 }
 
 template <bool kFp4>
-void mm(const char *what, float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const uint8_t *xq, const uint8_t *xs,
+void mm(const char *what, float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const float *ap, const uint8_t *xq, const uint8_t *xs,
         const float *xa, int rows, int k, int n, int arm, cudaStream_t st) {
     if (rows <= 0 || rows % 8 || k <= 0 || k % (kFp4 ? 64 : 32) || n < 0 || arm < 0 || arm > 2)
         throw std::runtime_error(std::string(what) + ": " + std::to_string(rows) + " x " + std::to_string(k) + " arm " + std::to_string(arm));
     if (arm < 2 && mma_hw() != 1) throw std::runtime_error(std::string(what) + ": built without the block-scaled MMA (needs sm_120a / sm_121a)");
-    if (arm == 2) launch(ik_mm_fma<kFp4>, dim3(GRID(n * rows, 256)), 256, 0, st, y, wq, ws, alpha, xq, xs, xa, rows, k, n);
-    else launch(ik_mm<kFp4>, dim3(GRID(rows, 64), GRID(n, 8)), 256, 0, st, y, wq, ws, alpha, xq, xs, xa, rows, k, n, arm);
+    if (arm == 2) launch(ik_mm_fma<kFp4>, dim3(GRID(n * rows, 256)), 256, 0, st, y, wq, ws, alpha, ap, xq, xs, xa, rows, k, n);
+    else launch(ik_mm<kFp4>, dim3(GRID(rows, 64), GRID(n, 8)), 256, 0, st, y, wq, ws, alpha, ap, xq, xs, xa, rows, k, n, arm);
 }
 
 }  // namespace
@@ -151,12 +154,17 @@ extern "C" {
 
 void stbl_ik_nvfp4_mm(float *y, const uint8_t *wq, const uint8_t *ws, float alpha, const uint8_t *xq, const uint8_t *xs, const float *xa,
                       int rows, int k, int n, int arm, cudaStream_t st) {
-    mm<true>("stbl_ik_nvfp4_mm", y, wq, ws, alpha, xq, xs, xa, rows, k, n, arm, st);
+    mm<true>("stbl_ik_nvfp4_mm", y, wq, ws, alpha, nullptr, xq, xs, xa, rows, k, n, arm, st);
+}
+
+void stbl_ik_nvfp4_mm_p(float *y, const uint8_t *wq, const uint8_t *ws, const float *alpha, const uint8_t *xq, const uint8_t *xs, const float *xa,
+                        int rows, int k, int n, int arm, cudaStream_t st) {
+    mm<true>("stbl_ik_nvfp4_mm_p", y, wq, ws, 0.f, alpha, xq, xs, xa, rows, k, n, arm, st);
 }
 
 void stbl_ik_mx8_mm(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_t *xq, const uint8_t *xs, int rows, int k, int n, int arm,
                     cudaStream_t st) {
-    mm<false>("stbl_ik_mx8_mm", y, wq, ws, 1.f, xq, xs, nullptr, rows, k, n, arm, st);
+    mm<false>("stbl_ik_mx8_mm", y, wq, ws, 1.f, nullptr, xq, xs, nullptr, rows, k, n, arm, st);
 }
 
 }  // extern "C"
