@@ -293,6 +293,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--prompt", required=True)
     ap.add_argument("--system", default="")
+    ap.add_argument("--image", action="append", default=[], help="local image file path(s) for vision prefill (DeepSeek-V4.1)")
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--experts", type=int, default=0)  # 0: sized from free memory
@@ -314,8 +315,34 @@ def main():
 
     fmt = model_registry.Format(CKPT)
     tok = Tok(CKPT)
-    messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
-    ids = fmt.encode_ids(messages, "chat", tok)
+    vl_prepped = []
+    if a.image:
+        import base64
+        import vision_vl
+        vcfg = vision_vl.VisionConfig.from_ckpt(CKPT)
+        if vcfg is None:
+            sys.exit(f"stbl: --image is not supported for checkpoint {CKPT} (no vision_config)")
+        parts = []
+        for img_path in a.image:
+            with open(img_path, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            parts.append({"type": "image_url", "image_url": {"url": f"data:application/octet-stream;base64,{b64}"}})
+        parts.append({"type": "text", "text": a.prompt})
+        messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": parts}]
+        prompt_text, media = fmt.chat.E.encode_messages(messages, thinking_mode="chat", return_multi_modal_data=True)
+        base_ids = tok.encode(prompt_text)
+        images_rec = (media or {}).get("images") or []
+        ids, img_iter = [], iter(images_rec)
+        for t_id in base_ids:
+            if t_id != vcfg.image_token_id:
+                ids.append(t_id)
+                continue
+            prep = vision_vl.prepare_image(next(img_iter), vcfg)
+            vl_prepped.append((len(ids), prep))
+            ids.extend([vcfg.image_token_id] * int(prep.types.size))
+    else:
+        messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
+        ids = fmt.encode_ids(messages, "chat", tok)
 
     lib = ctypes.CDLL(os.path.join(HERE, "libstbl.so"))
     lib.stbl_open.restype = ctypes.c_void_p
@@ -362,7 +389,34 @@ def main():
 
     logits = np.empty(vocab, np.float32)
     t0 = time.time()
-    if os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0"):
+    if vl_prepped:
+        lib.stbl_has_vision.argtypes, lib.stbl_has_vision.restype = [ctypes.c_void_p], ctypes.c_int
+        lib.stbl_dim.argtypes, lib.stbl_dim.restype = [ctypes.c_void_p], ctypes.c_int
+        lib.stbl_vision_encode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        lib.stbl_vision_encode.restype = ctypes.c_int
+        lib.stbl_prefill_vl.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        lib.stbl_prefill_vl.restype = ctypes.c_int
+        if not lib.stbl_has_vision(m):
+            sys.exit("stbl: vision is not available in this build or checkpoint")
+        dim = lib.stbl_dim(m)
+        pos_list, emb_list = [], []
+        for st_pos, prep in vl_prepped:
+            n_span = int(prep.types.size)
+            emb = np.empty((n_span, dim), dtype=np.uint16)
+            if lib.stbl_vision_encode(m, prep.patches.ctypes.data, int(prep.n_vit_h), int(prep.n_vit_w),
+                                      prep.types.ctypes.data, n_span, emb.ctypes.data) < 0:
+                sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+            pos_list.append(np.arange(st_pos, st_pos + n_span, dtype=np.int32))
+            emb_list.append(emb)
+        pos_arr = np.ascontiguousarray(np.concatenate(pos_list), dtype=np.int32)
+        emb_arr = np.ascontiguousarray(np.concatenate(emb_list, axis=0), dtype=np.uint16)
+        nxt = lib.stbl_prefill_vl(m, (ctypes.c_int * len(ids))(*ids), len(ids), emb_arr.ctypes.data,
+                                  pos_arr.ctypes.data, int(pos_arr.size), ctypes.c_void_p(logits.ctypes.data))
+        if nxt < 0:
+            sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
+    elif os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0"):
         lib.stbl_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
         nxt = lib.stbl_prefill(m, (ctypes.c_int * len(ids))(*ids), len(ids), ctypes.c_void_p(logits.ctypes.data))
         if nxt < 0:

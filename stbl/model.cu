@@ -250,6 +250,8 @@
 struct PfState;  // core/prefill.h
 struct PfAlloc;
 
+#include "models/deepseek_v41/vision_cuda.h"
+
 #define CU(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) throw std::runtime_error(std::string(#x) + ": driver error " + std::to_string(e_)); } while (0)
 
 namespace {
@@ -533,4 +535,5 @@ namespace {
 #include "core/conc_rows.h"  // a batched forward's rows of one sequence (core/conc_rows.cu, a compile unit of its own)
 extern "C" {
 #include "core/conc_api.cu"
+#include "core/vision_api.cu"
 }  // extern "C"

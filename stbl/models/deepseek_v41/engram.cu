@@ -3,13 +3,23 @@
 
 // ---- Engram ----------------------------------------------------------------------------------------
 
+// Sentinel stored in DsState::history for vision token positions (matches official inference/engram.py DEAD):
+// no n-gram may include or cross a vision position; lookback truncates to eng_pad at the first kEngDead.
+constexpr int64_t kEngDead = -1;
+
 // Table rows of engram layer li for history position p.
 std::vector<int64_t> engram_rows(const stbl_model *m, int li, int p) {
     const int per_layer = (ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads;
     std::vector<int64_t> rows(per_layer);
     uint64_t rolling = 0;
+    bool blocked = false;
     for (int shift = 0; shift < ds_of(m)->eng_ngram; shift++) {
-        const int64_t tok = p < shift ? ds_of(m)->eng_pad : ds_of(m)->history[p - shift];
+        int64_t tok = ds_of(m)->eng_pad;
+        if (!blocked && p >= shift) {
+            const int64_t v = ds_of(m)->history[p - shift];
+            if (v == kEngDead) blocked = true;
+            else tok = v;
+        }
         const uint64_t prod = (uint64_t)tok * ds_of(m)->mult[(size_t)li * ds_of(m)->eng_ngram + shift];
         rolling = shift == 0 ? prod : rolling ^ prod;
         if (shift == 0) continue;

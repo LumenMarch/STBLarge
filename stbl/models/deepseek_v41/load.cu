@@ -85,6 +85,9 @@ void DsRecipe::meta(CkptMeta &g, const std::string &dir) const {
     if (mult.size() != layers.size() * ngram) throw std::runtime_error(path + ": wrong number of multipliers");
     for (uint64_t x : mult)
         if (x % 2 == 0 || x >= 2 * bound) throw std::runtime_error(path + ": multiplier out of range");
+    // Optional vision_config & image_token_id from config.json (no-op on text-only checkpoints)
+    g.add_json(dir + "/config.json", "vision_config", "vision.");
+    g.add_json(dir + "/config.json", "image_token_id", "vision.image_token_id");
 }
 
 // config.json (CkptMeta's records): the core's fields of Cfg and DsCfg.
@@ -121,6 +124,24 @@ void ds_config(stbl_model *m, const CkptMeta &g) {
     for (uint64_t v : g.uints("kv_source_layer_ids")) ds_of(c)->kv_source.push_back((int)v);
     for (uint64_t v : g.uints("index_source_layer_ids")) ds_of(c)->index_source.push_back((int)v);
     if (c.hc != 4) throw std::runtime_error("hc_mult must be 4");
+    // Vision config (enabled when checkpoint has vision_config and STBL_VISION != 0)
+    const char *ve = getenv("STBL_VISION");
+    const bool vis_allowed = !ve || !ve[0] || strcmp(ve, "0") != 0;
+    if (vis_allowed && g.kv.count("vision.num_hidden_layers")) {
+        DsVisionCfg &vc = ds_of(m)->vis_cfg;
+        vc.enabled = true;
+        vc.n_layers = (int)g.u32("vision.num_hidden_layers");
+        vc.dim = (int)g.u32("vision.hidden_size");
+        vc.n_heads = (int)g.u32("vision.num_attention_heads");
+        vc.inter_dim = (int)g.u32("vision.intermediate_size");
+        vc.patch_size = (int)g.u32("vision.patch_size");
+        vc.rope_theta = g.f32("vision.rope_theta");
+        vc.downsample_ratio = (int)g.u32("vision.downsample_ratio");
+        if (g.kv.count("vision.max_image_tokens")) vc.max_image_tokens = (int)g.u32("vision.max_image_tokens");
+        if (g.kv.count("vision.min_pixels")) vc.min_pixels = (int)g.u32("vision.min_pixels");
+        if (g.kv.count("vision.image_token_id")) vc.image_token_id = (int)g.u32("vision.image_token_id");
+        vc.out_dim = c.dim;
+    }
 }
 
 // The rope tables, the Engram layout, the token embedding, the output head and norm, then every layer's weights (mHC,
@@ -193,6 +214,7 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
         gate_bf16(l, f, b + "ffn.gate.weight", c.experts, c.dim);
         l.gate_b = upload_f32(f, b + "ffn.gate.bias");
         l.bias_h = host_f32(f, b + "ffn.gate.bias");
+        if (f.tensor(b + "ffn.gate.bias_vl")) l.bias_vl_h = host_f32(f, b + "ffn.gate.bias_vl");
         l.sh_w1 = load_linear(f, b + "ffn.shared_experts.w1");
         l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
         l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
@@ -329,6 +351,13 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
                 ds_of(m)->ib_bs = dalloc(NP * ds_of(m)->ib_ldk);
                 CK(cudaMalloc(&ds_of(m)->ib_nb, NP * sizeof(int)));
                 CK(cudaMalloc(&ds_of(m)->ib_cpicks, NP * ds_of(c)->cand_blocks * sizeof(int)));
+            }
+        }
+        // Eagerly load vision weights when STBL_VISION=1; otherwise lazy-loaded on first stbl_vision_encode
+        if (ds_of(m)->vis_cfg.enabled) {
+            const char *ve = getenv("STBL_VISION");
+            if (ve && strcmp(ve, "1") == 0) {
+                ds_of(m)->vision = ds_vision_create(m->f, ds_of(m)->vis_cfg, m->st);
             }
         }
         break;

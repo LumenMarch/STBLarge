@@ -19,8 +19,10 @@ __global__ void k_pf_compress_pool(float *out, const float *kv, const float *sco
 }
 
 // k_engram_gate for position blockIdx.y (h + y * hc * dim, kv + y * (hc + 1) * dim).
+// When skip_mask != nullptr and skip_mask[blockIdx.y] != 0 (vision token), leaves h untouched.
 __global__ void k_pf_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,
-                                 float inv_sqrt_dim) {
+                                 float inv_sqrt_dim, const uint8_t *skip_mask) {
+    if (skip_mask && skip_mask[blockIdx.y]) return;
     const int j = blockIdx.x;
     h += (size_t)blockIdx.y * hc * dim, kv += (size_t)blockIdx.y * (hc + 1) * dim;
     float *hj = h + (size_t)j * dim;
@@ -468,7 +470,11 @@ void stbl_pf_compress_pool(float *out, const float *kv, const float *score, int 
 }
 void stbl_pf_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps, int n,
                          cudaStream_t st) {
-    k_pf_engram_gate<<<dim3(hc, n), 256, 0, st>>>(h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)));
+    k_pf_engram_gate<<<dim3(hc, n), 256, 0, st>>>(h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)), nullptr);
+}
+void stbl_pf_engram_gate_masked(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,
+                                int n, const uint8_t *skip_mask, cudaStream_t st) {
+    k_pf_engram_gate<<<dim3(hc, n), 256, 0, st>>>(h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)), skip_mask);
 }
 void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                          int heads, int nq, cudaStream_t st) {

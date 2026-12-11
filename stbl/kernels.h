@@ -205,6 +205,9 @@ void stbl_pf_compress_pool(float *out, const float *kv, const float *score, int 
 // stbl_engram_gate for n positions.
 void stbl_pf_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps, int n,
                          cudaStream_t st);
+// stbl_pf_engram_gate skipping positions where skip_mask[y] != 0 (vision tokens; skip_mask may be NULL).
+void stbl_pf_engram_gate_masked(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,
+                                int n, const uint8_t *skip_mask, cudaStream_t st);
 // stbl_index_score for nq queries (d = 128): query y has n[y] (device) keys, scores at score + y * lds.
 void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                          int heads, int nq, cudaStream_t st);

@@ -30,6 +30,7 @@ struct RowBatch {
     bool direct = false;  // O_DIRECT through a bounce buffer where the table has the descriptors (row_part_read)
     uint64_t align = 512;
     int threads = 64;
+    const uint8_t *skip = nullptr;  // optional [n] mask: non-zero positions skip SSD row reads (vision tokens)
 };
 
 // A ring read of whole O_DIRECT blocks, and where its bytes go once it has completed.

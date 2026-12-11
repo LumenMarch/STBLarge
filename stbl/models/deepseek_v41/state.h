@@ -149,4 +149,6 @@ struct DsState : RecipeState {
     int *sp_picks = nullptr;
     std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
     DsPf pf;  // the layer-wise prefill's buffers of the dense part
+    DsVisionCfg vis_cfg;          // vision_config from config.json (enabled when present and STBL_VISION != 0)
+    DsVision *vision = nullptr;   // lazily created on first stbl_vision_encode (or eager if STBL_VISION=1)
 };

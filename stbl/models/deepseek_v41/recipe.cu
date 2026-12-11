@@ -50,6 +50,10 @@ class DsRecipe final : public Recipe {
     }
     void close(stbl_model *m) override {
         if (m->rs && ds_of(m)->eng_ring.ur) ::close(ds_of(m)->eng_ring.ur->fd);  // STBL_ENGRAM_URING's ring
+        if (m->rs && ds_of(m)->vision) {
+            ds_vision_free(ds_of(m)->vision);
+            ds_of(m)->vision = nullptr;
+        }
     }
     int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out,
                    float *pre_out, int stage) override;

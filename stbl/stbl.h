@@ -195,6 +195,22 @@ int stbl_conc_logit_at(stbl_conc *c, int seq, int count, const int *rows, const 
 int stbl_conc_sample_gpu(stbl_conc *c, int seq, int n, const int64_t *pos, uint64_t seed, uint64_t choice, double T, int top_k, int *cnt,
                          int *tok, float *y, double *u, int *info);
 
+// Vision (DeepSeek-V4.1 ViT + Aligner, pure CUDA/cuBLAS; lazily loaded on first encode unless STBL_VISION=0 or 1).
+// Returns 1 when this checkpoint has vision weights and vision is enabled, else 0.
+int stbl_has_vision(const stbl_model *m);
+// Model hidden dimension (dim, e.g. 5120 for DeepSeek-V4.1).
+int stbl_dim(const stbl_model *m);
+// Encode one image's patches_f32 [n_vit_h * n_vit_w, 3 * patch_size^2] through ViT + Aligner and assemble the full
+// image span [n_span, dim] BF16 (host uint16_t) using types[0..n_span-1] (0=START, 1=IMAGE, 2=NEWLINE, 3=END).
+// Returns 0, or -1 on error (see stbl_error).
+int stbl_vision_encode(stbl_model *m, const float *patches_f32, int n_vit_h, int n_vit_w,
+                       const int *types, int n_span, uint16_t *out_bf16);
+// Prefill n positions with n_img image positions overridden: img_pos[0..n_img-1] (strictly ascending indices in 0..n-1)
+// take BF16 embeddings img_embeds[k * dim .. (k+1) * dim - 1], use bias_vl for MoE routing, and mask Engram (DEAD history
+// + skipped gate). When n_img == 0, behaves identically to stbl_prefill. Returns the greedy token after the last position, or -1.
+int stbl_prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embeds,
+                    const int *img_pos, int n_img, float *logits);
+
 #ifdef __cplusplus
 }
 #endif

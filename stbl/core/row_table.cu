@@ -111,6 +111,11 @@ std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) 
                 const int g = t / b.n, j = t % b.n;
                 const RowTable &tb = *b.tab[g];
                 const size_t stride = (size_t)tb.bytes[0] + tb.bytes[1];
+                if (b.skip && b.skip[j]) {
+                    memset(b.stage + ((size_t)g * b.ncap + j) * b.rows * stride, 0, (size_t)b.rows * stride);
+                    done[t].store(1);
+                    continue;
+                }
                 const std::vector<int64_t> rows = b.rows_of(b.ctx, g, b.first + j);
                 bool good = true;
                 for (int r = 0; r < b.rows; r++) {
