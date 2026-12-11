@@ -201,6 +201,9 @@ int stbl_conc_sample_gpu(stbl_conc *c, int seq, int n, const int64_t *pos, uint6
 // STBL_VISION: unset / auto (default): lazy-load on first stbl_dsv_encode (0 GPU memory for text-only; after the first
 // image the vision tower keeps ~926 MiB of GPU memory, plus ~200 MiB transiently while each image is encoded);
 // 1: load eagerly at stbl_open; 0: disable vision.
+// The lazy load comes after stbl_open has sized the expert cache, so leave room for it: STBL_CACHE_RESERVE_GIB=2.5
+// (run.py --image sets it unless it is already set). Without it, about 1.1 GB of the engine's host memory was
+// swapped out on a 128 GB DGX Spark; with it, about 0.13 GB, as with text only; generation speed was the same.
 // Returns 1 when this DeepSeek-V4.1 checkpoint has a valid vision config, bias_vl in every layer, vision is not disabled,
 // and the library was built with <cublas_v2.h>; else 0.
 int stbl_dsv_has_vision(const stbl_model *m);

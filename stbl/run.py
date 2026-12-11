@@ -324,6 +324,7 @@ def main():
         vcfg = vision_pre.VisionConfig.from_ckpt(CKPT)
         if vcfg is None:
             sys.exit(f"stbl: --image is not supported for checkpoint {CKPT} (no vision_config)")
+        os.environ.setdefault("STBL_CACHE_RESERVE_GIB", "2.5")  # the vision tower loads at the first image, after the expert cache is sized
         parts = []
         for img_path in a.image:
             with open(img_path, "rb") as fh:
