@@ -22,8 +22,8 @@ QW_ARCHA_SRCS = $(wildcard models/qwen4_exp/kernels_nvfp4.cu models/qwen4_exp/ke
                            models/qwen4_exp/kernels_shpipe.cu models/qwen4_exp/kernels_vision.cu)
 QW_ARCHA_OBJS = $(QW_ARCHA_SRCS:.cu=.o)
 # the Qwen vision tower's units: linked after everything else (core/leaf.cu, core/sample.cu, core/conc_rows.cu, core/upload_stage.cpp
-# and DeepSeek-V4.1's VISION_LAST included), so that the code before keeps its place
-QW_VISION_LAST = models/qwen4_exp/vision_tower.cpp models/qwen4_exp/vision_mm.cpp models/qwen4_exp/kernels_vision.o
+# and DeepSeek-V4.1's VISION_LAST included), so that the code before keeps its place; the tiled attention's (STBL_QV_ATTN) last of them
+QW_VISION_LAST = models/qwen4_exp/vision_tower.cpp models/qwen4_exp/vision_mm.cpp models/qwen4_exp/kernels_vision.o models/qwen4_exp/kernels_vattn.cu
 QW_LINK = $(filter-out $(QW_ARCHA_SRCS) $(QW_VISION_LAST),$(QW_LAST)) $(filter-out $(QW_VISION_LAST),$(QW_ARCHA_OBJS))
 KERNEL_SRCS = $(filter-out $(KERNEL_LAST) $(XSUM_LAST) $(QW_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
 KERNEL_HDRS = $(wildcard ops/*.cuh)

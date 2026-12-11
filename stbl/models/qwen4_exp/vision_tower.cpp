@@ -157,14 +157,15 @@ extern "C" QvTower *stbl_qv_open(const char *dir, char *err, int errlen) {
         s.ln_fma = env_int("STBL_QV_LN_FMA", d.ln_fma), s.ln_threads = env_int("STBL_QV_LN_THREADS", d.ln_threads);
         s.ln_swap = env_int("STBL_QV_LN_SWAP", d.ln_swap), s.gelu_fma = env_int("STBL_QV_GELU_FMA", d.gelu_fma);
         s.pos_sum = env_int("STBL_QV_POS_SUM", d.pos_sum), s.rope_host = env_int("STBL_QV_ROPE_HOST", d.rope_host);
-        s.attn_pbf = env_int("STBL_QV_ATTN_PBF", d.attn_pbf);
+        s.attn_pbf = env_int("STBL_QV_ATTN_PBF", d.attn_pbf), s.attn = env_int("STBL_QV_ATTN", d.attn);
+        if (s.attn < 0 || s.attn > 2) throw std::runtime_error("vision tower: STBL_QV_ATTN 0, 1 or 2");
         if (s.ln_threads != 128 && s.ln_threads != 256 && s.ln_threads != 512) throw std::runtime_error("vision tower: STBL_QV_LN_THREADS 128, 256 or 512");
         qv_ck(cudaStreamCreateWithFlags(&o->st, cudaStreamNonBlocking), "stream");
         fprintf(stderr,
                 "stbl: vision tower: %d blocks of %d (%d heads), patch %d x %d x %d, merge %d -> %d, theta %g%s; ln_fma %d ln_threads %d ln_swap %d "
-                "gelu_fma %d pos_sum %d rope_host %d attn_pbf %d\n",
+                "gelu_fma %d pos_sum %d rope_host %d attn_pbf %d attn %d\n",
                 c.depth, c.dim, c.heads, c.tpatch, c.patch, c.patch, c.merge, c.out, c.theta, has_theta ? "" : " (the config class's default)",
-                s.ln_fma, s.ln_threads, s.ln_swap, s.gelu_fma, s.pos_sum, s.rope_host, s.attn_pbf);
+                s.ln_fma, s.ln_threads, s.ln_swap, s.gelu_fma, s.pos_sum, s.rope_host, s.attn_pbf, s.attn);
     } catch (const std::exception &x) {
         put_err(err, errlen, x.what());
         for (void *p : o->dev) cudaFree(p);
@@ -259,7 +260,8 @@ extern "C" int stbl_qv_encode(QvTower *t, const uint16_t *patches, const int *gr
             stbl_qv_layernorm(XN, H, b.n1w, b.n1b, N, c.dim, t->sw.ln_fma, t->sw.ln_threads, t->sw.ln_swap, st);
             stbl_qv_linear(QKV, &b.qkv, XN, nullptr, N, 1, xq, st);
             stbl_qv_rope(QKV, dcos, dsin, N, c.heads, c.hd, st);
-            stbl_qv_attention(A, QKV, dcu, (int)cu.size() - 1, N, c.heads, c.hd, t->sw.attn_pbf, st);
+            if (t->sw.attn) stbl_qv_attention_tiled(A, QKV, dcu, (int)cu.size() - 1, N, c.heads, c.hd, t->sw.attn_pbf, t->sw.attn, st);
+            else stbl_qv_attention(A, QKV, dcu, (int)cu.size() - 1, N, c.heads, c.hd, t->sw.attn_pbf, st);
             stbl_qv_linear(H, &b.proj, A, H, N, 2, xq, st);
             stbl_qv_layernorm(XN, H, b.n2w, b.n2b, N, c.dim, t->sw.ln_fma, t->sw.ln_threads, t->sw.ln_swap, st);
             stbl_qv_linear(F1, &b.fc1, XN, nullptr, N, 1, xq, st);
