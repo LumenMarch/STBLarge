@@ -1,24 +1,30 @@
 """Pure-NumPy + Pillow vision preprocessor for DeepSeek-V4.1 (zero PyTorch).
 
 Matches official inference/image_processor.py grid planning, padding, normalization,
-patch layout, and token type sequence, while hardening image loading against local
-file reads and SSRF on network-exposed servers.
+patch layout, and token type sequence, while hardening image loading:
+  - Never reads arbitrary local file paths from URL fields.
+  - Restricts Pillow decoding to PNG, JPEG, WebP, and GIF (blocking EPS/Ghostscript
+    and other external decoders) and checks image header dimensions before decoding
+    without mutating global ``PIL.Image.MAX_IMAGE_PIXELS``.
+  - Remote HTTP(S) image URLs are disabled by default (enable with
+    ``STBL_VISION_ALLOW_REMOTE_URL=1``). When enabled, every hop resolves DNS once,
+    rejects non-public IPs (including RFC 6598 ``100.64.0.0/10`` and IPv4-mapped
+    IPv6), connects directly to the validated IP (preserving Host and TLS SNI /
+    certificate verification), and re-validates every redirect target.
 """
 
-from __future__ import annotations
-
 import base64
-from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
 import math
 import os
 import socket
+import ssl
 import urllib.parse
-import urllib.request
 
 import numpy as np
 
@@ -27,8 +33,11 @@ IMAGE = 1
 IMAGE_NEW_LINE = 2
 IMAGE_END = 3
 
+ALLOWED_IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")
 MAX_IMAGE_BYTES = 32 * 1024 * 1024  # 32 MiB decoded limit
-MAX_IMAGE_PIXELS = 40_000_000       # prevent decompression bombs
+MAX_IMAGE_PIXELS = 40_000_000       # prevent decompression bombs (checked from header before decode)
+MAX_REDIRECTS = 5
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 @dataclass(frozen=True)
@@ -72,18 +81,6 @@ class PreparedImage:
     n_llm_h: int
     n_llm_w: int
     types: np.ndarray     # int32 [n_span], C-contiguous
-
-
-@dataclass(frozen=True)
-class ImageSpan:
-    start: int            # start token offset in the full prompt token sequence
-    length: int           # number of tokens (= types.size)
-    sha256: str           # content hash of raw image bytes
-    embeds: np.ndarray | None = None  # uint16 [length, out_dim] BF16 (lazily populated before prefill)
-
-    @property
-    def key(self) -> tuple[int, int, str]:
-        return (self.start, self.length, self.sha256)
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
@@ -144,30 +141,116 @@ def image_token_types(n_llm_h: int, n_llm_w: int) -> np.ndarray:
     return np.asarray(types, dtype=np.int32)
 
 
+def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only for globally routable unicast IPs (blocks RFC 6598 100.64.0.0/10,
+    RFC 1918, loopback, link-local, multicast, reserved, unspecified, and IPv4-mapped IPv6)."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
+        return False
+    return (
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
+
+
+def _resolve_public_ip(hostname: str, port: int) -> str:
+    """Resolve hostname once, verify every returned IP is strictly public, and return one IP literal."""
+    if not hostname:
+        raise ValueError("Image URL missing hostname")
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise ValueError(f"Cannot resolve image host {hostname!r}: {e}") from None
+    if not infos:
+        raise ValueError(f"No DNS addresses for image host {hostname!r}")
+    chosen_ip: str | None = None
+    for _, _, _, _, sockaddr in infos:
+        addr = sockaddr[0].split("%", 1)[0]
+        ip = ipaddress.ip_address(addr)
+        if not _is_public_ip(ip):
+            raise ValueError(f"Refusing remote image URL resolving to non-public IP {ip}")
+        if chosen_ip is None:
+            chosen_ip = addr
+    assert chosen_ip is not None
+    return chosen_ip
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP/HTTPS connection pinned to an already-validated IP (no second DNS lookup)."""
+
+    def __init__(self, target_host: str, target_port: int, resolved_ip: str, use_tls: bool, timeout: float = 15.0):
+        super().__init__(target_host, target_port, timeout=timeout)
+        self._resolved_ip = resolved_ip
+        self._use_tls = use_tls
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._resolved_ip, self.port), self.timeout)
+        if self._use_tls:
+            ctx = ssl.create_default_context()
+            try:
+                self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+            except Exception:
+                raw_sock.close()
+                raise
+        else:
+            self.sock = raw_sock
+
+
 def _fetch_remote_image(url: str) -> bytes:
     if os.environ.get("STBL_VISION_ALLOW_REMOTE_URL", "0") != "1":
         raise ValueError(
             "Remote image URLs are disabled by default for security; send a base64 data: URL "
             "(or set STBL_VISION_ALLOW_REMOTE_URL=1 on trusted hosts)."
         )
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"Unsupported image URL scheme: {parsed.scheme!r}")
-    # Block SSRF to loopback / private / link-local / multicast addresses
-    try:
-        infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except OSError as e:
-        raise ValueError(f"Cannot resolve image host {parsed.hostname!r}: {e}") from None
-    for _, _, _, _, sockaddr in infos:
-        ip = ipaddress.ip_address(sockaddr[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            raise ValueError(f"Refusing remote image URL resolving to non-public IP {ip}")
-    req = urllib.request.Request(url, headers={"User-Agent": "STBLarge/vision"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = resp.read(MAX_IMAGE_BYTES + 1)
-    if len(data) > MAX_IMAGE_BYTES:
-        raise ValueError(f"Remote image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit")
-    return data
+    cur_url = url
+    for _ in range(MAX_REDIRECTS + 1):
+        parsed = urllib.parse.urlparse(cur_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Unsupported image URL scheme: {parsed.scheme!r}")
+        hostname = parsed.hostname
+        use_tls = parsed.scheme == "https"
+        default_port = 443 if use_tls else 80
+        port = parsed.port or default_port
+        resolved_ip = _resolve_public_ip(hostname, port)
+
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        if ":" in hostname and not hostname.startswith("["):
+            host_hdr = f"[{hostname}]" if port == default_port else f"[{hostname}]:{port}"
+        else:
+            host_hdr = hostname if port == default_port else f"{hostname}:{port}"
+
+        conn = _PinnedHTTPConnection(hostname, port, resolved_ip, use_tls=use_tls, timeout=15.0)
+        try:
+            conn.request(
+                "GET",
+                path,
+                headers={"Host": host_hdr, "User-Agent": "STBLarge/vision", "Accept-Encoding": "identity"},
+            )
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
+                resp.read(1024)
+                if not loc:
+                    raise ValueError(f"Redirect ({resp.status}) missing Location header")
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                continue
+            if resp.status != 200:
+                raise ValueError(f"Remote image fetch failed with HTTP {resp.status}")
+            data = resp.read(MAX_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMAGE_BYTES:
+                raise ValueError(f"Remote image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit")
+            return data
+        finally:
+            conn.close()
+    raise ValueError(f"Too many redirects while fetching remote image (>{MAX_REDIRECTS})")
 
 
 def load_image_bytes(record: dict) -> bytes:
@@ -215,20 +298,30 @@ def load_image_bytes(record: dict) -> bytes:
 
 
 def prepare_image(record: dict, cfg: VisionConfig) -> PreparedImage:
-    """Decode, resize/pad, normalize, and patchify one image into FP32 ViT patches."""
+    """Decode, validate format and header size before pixel decode, pad/resize, normalize, and patchify."""
     try:
         from PIL import Image, ImageOps
     except ImportError as e:
-        raise RuntimeError("Pillow is required for vision inputs (pip install pillow)") from e
+        raise RuntimeError("Pillow is required for vision inputs (pip install -e '.[vision]')") from e
 
     raw = load_image_bytes(record)
     digest = hashlib.sha256(raw).hexdigest()
-    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
-        with Image.open(io.BytesIO(raw)) as src:
+        with Image.open(io.BytesIO(raw), formats=ALLOWED_IMAGE_FORMATS) as src:
+            w, h = src.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Invalid image dimensions: {w}x{h}")
+            if w * h > MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"Image dimensions {w}x{h} ({w * h} pixels) exceed limit {MAX_IMAGE_PIXELS}"
+                )
             image = src.convert("RGB")
+    except ValueError:
+        raise
     except Exception as e:
-        raise ValueError(f"Failed to decode image: {e}") from None
+        raise ValueError(
+            f"Failed to decode image (allowed formats: {', '.join(ALLOWED_IMAGE_FORMATS)}): {e}"
+        ) from None
 
     p = cfg.patch_size
     n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(image.width, image.height, cfg)
@@ -253,37 +346,3 @@ def prepare_image(record: dict, cfg: VisionConfig) -> PreparedImage:
         n_llm_w=n_llm_w,
         types=types,
     )
-
-
-class EmbedCache:
-    """Small LRU cache mapping image sha256 -> (n_span, embeds_u16) so repeated images avoid re-running ViT."""
-
-    def __init__(self, max_items: int = 8):
-        self.max_items = max(0, max_items)
-        self._items: OrderedDict[str, np.ndarray] = OrderedDict()
-
-    def get(self, sha256: str) -> np.ndarray | None:
-        arr = self._items.get(sha256)
-        if arr is not None:
-            self._items.move_to_end(sha256)
-        return arr
-
-    def put(self, sha256: str, embeds: np.ndarray) -> None:
-        if self.max_items <= 0:
-            return
-        self._items[sha256] = embeds
-        self._items.move_to_end(sha256)
-        while len(self._items) > self.max_items:
-            self._items.popitem(last=False)
-
-
-def spans_match_prefix(spans_a: tuple[tuple[int, int, str], ...],
-                       spans_b: tuple[tuple[int, int, str], ...],
-                       prefix_len: int) -> bool:
-    """Return True iff every image span overlapping [0, prefix_len) is identical in both sequences."""
-    a = tuple(s for s in spans_a if s[0] < prefix_len)
-    b = tuple(s for s in spans_b if s[0] < prefix_len)
-    if a != b:
-        return False
-    # Never match inside the middle of an image span
-    return all(s[0] + s[1] <= prefix_len for s in a)

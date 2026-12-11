@@ -318,8 +318,10 @@ def main():
     vl_prepped = []
     if a.image:
         import base64
-        import vision_vl
-        vcfg = vision_vl.VisionConfig.from_ckpt(CKPT)
+        if fmt.model_type != "deepseek_v41":
+            sys.exit(f"stbl: --image is only supported for deepseek_v41 checkpoints (got {fmt.model_type})")
+        vision_pre = model_registry._module("deepseek_v41", "vision_pre")
+        vcfg = vision_pre.VisionConfig.from_ckpt(CKPT)
         if vcfg is None:
             sys.exit(f"stbl: --image is not supported for checkpoint {CKPT} (no vision_config)")
         parts = []
@@ -337,7 +339,7 @@ def main():
             if t_id != vcfg.image_token_id:
                 ids.append(t_id)
                 continue
-            prep = vision_vl.prepare_image(next(img_iter), vcfg)
+            prep = vision_pre.prepare_image(next(img_iter), vcfg)
             vl_prepped.append((len(ids), prep))
             ids.extend([vcfg.image_token_id] * int(prep.types.size))
     else:
@@ -390,30 +392,30 @@ def main():
     logits = np.empty(vocab, np.float32)
     t0 = time.time()
     if vl_prepped:
-        lib.stbl_has_vision.argtypes, lib.stbl_has_vision.restype = [ctypes.c_void_p], ctypes.c_int
+        lib.stbl_dsv_has_vision.argtypes, lib.stbl_dsv_has_vision.restype = [ctypes.c_void_p], ctypes.c_int
         lib.stbl_dim.argtypes, lib.stbl_dim.restype = [ctypes.c_void_p], ctypes.c_int
-        lib.stbl_vision_encode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-                                           ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-        lib.stbl_vision_encode.restype = ctypes.c_int
-        lib.stbl_prefill_vl.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        lib.stbl_dsv_encode.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                         ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-        lib.stbl_prefill_vl.restype = ctypes.c_int
-        if not lib.stbl_has_vision(m):
+        lib.stbl_dsv_encode.restype = ctypes.c_int
+        lib.stbl_dsv_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                         ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        lib.stbl_dsv_prefill.restype = ctypes.c_int
+        if not lib.stbl_dsv_has_vision(m):
             sys.exit("stbl: vision is not available in this build or checkpoint")
         dim = lib.stbl_dim(m)
         pos_list, emb_list = [], []
         for st_pos, prep in vl_prepped:
             n_span = int(prep.types.size)
             emb = np.empty((n_span, dim), dtype=np.uint16)
-            if lib.stbl_vision_encode(m, prep.patches.ctypes.data, int(prep.n_vit_h), int(prep.n_vit_w),
-                                      prep.types.ctypes.data, n_span, emb.ctypes.data) < 0:
+            if lib.stbl_dsv_encode(m, prep.patches.ctypes.data, int(prep.n_vit_h), int(prep.n_vit_w),
+                                   prep.types.ctypes.data, n_span, emb.ctypes.data) < 0:
                 sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
             pos_list.append(np.arange(st_pos, st_pos + n_span, dtype=np.int32))
             emb_list.append(emb)
         pos_arr = np.ascontiguousarray(np.concatenate(pos_list), dtype=np.int32)
         emb_arr = np.ascontiguousarray(np.concatenate(emb_list, axis=0), dtype=np.uint16)
-        nxt = lib.stbl_prefill_vl(m, (ctypes.c_int * len(ids))(*ids), len(ids), emb_arr.ctypes.data,
-                                  pos_arr.ctypes.data, int(pos_arr.size), ctypes.c_void_p(logits.ctypes.data))
+        nxt = lib.stbl_dsv_prefill(m, (ctypes.c_int * len(ids))(*ids), len(ids), emb_arr.ctypes.data,
+                                   pos_arr.ctypes.data, int(pos_arr.size), ctypes.c_void_p(logits.ctypes.data))
         if nxt < 0:
             sys.exit(f"stbl: {lib.stbl_error(m).decode()}")
     elif os.environ.get("STBL_PREFILL_LAYERWISE", "1") not in ("", "0"):

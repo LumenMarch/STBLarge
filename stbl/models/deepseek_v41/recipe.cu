@@ -36,6 +36,10 @@ class DsRecipe final : public Recipe {
     void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override;
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override { return load_dspark(m, g, slot); }
     void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) override;
+    const std::vector<float> *pf_bias_vl(const stbl_model *m, int il) const override {
+        const auto &b = ds_of(m->L[il])->bias_vl_h;
+        return b.empty() ? nullptr : &b;
+    }
     const float *pf_rows(stbl_model *m, PfState &p, int il, const StateEntry &s) override;
     void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override;
     void pf_layer_end(stbl_model *m, PfState &p, int il) override;

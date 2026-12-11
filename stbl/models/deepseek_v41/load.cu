@@ -124,23 +124,58 @@ void ds_config(stbl_model *m, const CkptMeta &g) {
     for (uint64_t v : g.uints("kv_source_layer_ids")) ds_of(c)->kv_source.push_back((int)v);
     for (uint64_t v : g.uints("index_source_layer_ids")) ds_of(c)->index_source.push_back((int)v);
     if (c.hc != 4) throw std::runtime_error("hc_mult must be 4");
-    // Vision config (enabled when checkpoint has vision_config and STBL_VISION != 0)
+    // Vision config (enabled when checkpoint has vision_config and STBL_VISION != 0).
+    // Any missing or invalid vision_config field disables vision with a one-line reason and loads text as usual.
     const char *ve = getenv("STBL_VISION");
     const bool vis_allowed = !ve || !ve[0] || strcmp(ve, "0") != 0;
-    if (vis_allowed && g.kv.count("vision.num_hidden_layers")) {
-        DsVisionCfg &vc = ds_of(m)->vis_cfg;
-        vc.enabled = true;
-        vc.n_layers = (int)g.u32("vision.num_hidden_layers");
-        vc.dim = (int)g.u32("vision.hidden_size");
-        vc.n_heads = (int)g.u32("vision.num_attention_heads");
-        vc.inter_dim = (int)g.u32("vision.intermediate_size");
-        vc.patch_size = (int)g.u32("vision.patch_size");
-        vc.rope_theta = g.f32("vision.rope_theta");
-        vc.downsample_ratio = (int)g.u32("vision.downsample_ratio");
-        if (g.kv.count("vision.max_image_tokens")) vc.max_image_tokens = (int)g.u32("vision.max_image_tokens");
-        if (g.kv.count("vision.min_pixels")) vc.min_pixels = (int)g.u32("vision.min_pixels");
-        if (g.kv.count("vision.image_token_id")) vc.image_token_id = (int)g.u32("vision.image_token_id");
-        vc.out_dim = c.dim;
+    bool has_vis_cfg = false;
+    for (const auto &kv : g.kv) {
+        if (kv.first.rfind("vision.", 0) == 0 && kv.first != "vision.image_token_id") {
+            has_vis_cfg = true;
+            break;
+        }
+    }
+    if (vis_allowed && has_vis_cfg) {
+        DsVisionCfg vc{};
+        std::string reason;
+        const char *req_keys[] = {
+            "vision.num_hidden_layers", "vision.hidden_size", "vision.num_attention_heads",
+            "vision.intermediate_size", "vision.patch_size", "vision.rope_theta", "vision.downsample_ratio",
+        };
+        for (const char *k : req_keys) {
+            if (!g.kv.count(k)) {
+                reason = std::string("vision_config missing ") + (k + 7);
+                break;
+            }
+        }
+        if (reason.empty()) {
+            try {
+                vc.n_layers = (int)g.u32("vision.num_hidden_layers");
+                vc.dim = (int)g.u32("vision.hidden_size");
+                vc.n_heads = (int)g.u32("vision.num_attention_heads");
+                vc.inter_dim = (int)g.u32("vision.intermediate_size");
+                vc.patch_size = (int)g.u32("vision.patch_size");
+                vc.rope_theta = g.f32("vision.rope_theta");
+                vc.downsample_ratio = (int)g.u32("vision.downsample_ratio");
+                if (g.kv.count("vision.max_image_tokens")) vc.max_image_tokens = (int)g.u32("vision.max_image_tokens");
+                if (g.kv.count("vision.min_pixels")) vc.min_pixels = (int)g.u32("vision.min_pixels");
+                if (g.kv.count("vision.image_token_id")) vc.image_token_id = (int)g.u32("vision.image_token_id");
+                vc.out_dim = c.dim;
+                if (vc.n_layers <= 0 || vc.dim <= 0 || vc.n_heads <= 0 || vc.inter_dim <= 0 ||
+                    vc.patch_size <= 0 || vc.downsample_ratio <= 0 || vc.dim % vc.n_heads != 0 ||
+                    (vc.dim / vc.n_heads) % 4 != 0)
+                    reason = "invalid vision_config dimensions";
+            } catch (const std::exception &e) {
+                reason = std::string("bad vision_config value: ") + e.what();
+            }
+        }
+        if (reason.empty()) {
+            vc.enabled = true;
+            ds_of(m)->vis_cfg = vc;
+        } else {
+            ds_of(m)->vis_cfg.enabled = false;
+            fprintf(stderr, "stbl: deepseek_v41 vision disabled: %s\n", reason.c_str());
+        }
     }
 }
 
@@ -214,7 +249,24 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
         gate_bf16(l, f, b + "ffn.gate.weight", c.experts, c.dim);
         l.gate_b = upload_f32(f, b + "ffn.gate.bias");
         l.bias_h = host_f32(f, b + "ffn.gate.bias");
-        if (f.tensor(b + "ffn.gate.bias_vl")) l.bias_vl_h = host_f32(f, b + "ffn.gate.bias_vl");
+        if (ds_of(m)->vis_cfg.enabled) {
+            const std::string bvl_name = b + "ffn.gate.bias_vl";
+            if (!f.tensor(bvl_name)) {
+                ds_of(m)->vis_cfg.enabled = false;
+                for (int k = 0; k < il; k++) ds_of(m->L[k])->bias_vl_h.clear();
+                fprintf(stderr, "stbl: deepseek_v41 vision disabled: layer %d missing ffn.gate.bias_vl\n", il);
+            } else {
+                std::vector<float> bvl = host_f32(f, bvl_name);
+                if ((int)bvl.size() != c.experts) {
+                    ds_of(m)->vis_cfg.enabled = false;
+                    for (int k = 0; k < il; k++) ds_of(m->L[k])->bias_vl_h.clear();
+                    fprintf(stderr, "stbl: deepseek_v41 vision disabled: layer %d ffn.gate.bias_vl size %zu != %d\n",
+                            il, bvl.size(), c.experts);
+                } else {
+                    ds_of(l)->bias_vl_h = std::move(bvl);
+                }
+            }
+        }
         l.sh_w1 = load_linear(f, b + "ffn.shared_experts.w1");
         l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
         l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
@@ -353,7 +405,7 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
                 CK(cudaMalloc(&ds_of(m)->ib_cpicks, NP * ds_of(c)->cand_blocks * sizeof(int)));
             }
         }
-        // Eagerly load vision weights when STBL_VISION=1; otherwise lazy-loaded on first stbl_vision_encode
+        // Eagerly load vision weights when STBL_VISION=1; otherwise lazy-loaded on first stbl_dsv_encode
         if (ds_of(m)->vis_cfg.enabled) {
             const char *ve = getenv("STBL_VISION");
             if (ve && strcmp(ve, "1") == 0) {

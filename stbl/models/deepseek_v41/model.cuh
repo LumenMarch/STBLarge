@@ -1,6 +1,8 @@
 // DeepSeek-V4.1-Flash's entry header (core/parts.h): its files at the parts of the engine's compile unit, in the order they
 // had among the core's before the parts existed.
-#if STBL_MODEL_PART == STBL_PART_TYPES
+#if STBL_MODEL_PART == STBL_PART_GLOBAL
+#include "vision_cuda.h"
+#elif STBL_MODEL_PART == STBL_PART_TYPES
 #include "state.h"
 #elif STBL_MODEL_PART == STBL_PART_ACCESS
 #include "access.h"
@@ -27,4 +29,6 @@
 #elif STBL_MODEL_PART == STBL_PART_PREFILL
 #include "prefill_index.cu"
 #include "prefill_dense.cu"
+#elif STBL_MODEL_PART == STBL_PART_API
+#include "vision_api.cu"
 #endif

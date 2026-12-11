@@ -105,6 +105,7 @@ python3 stbl/test_constraints.py
 python3 stbl/test_serve.py
 python3 stbl/test_serve_conc.py
 python3 stbl/test_cli_run.py
+python3 stbl/test_vision.py
 ```
 
 Each must exit with status 0. A fix comes with a test that fails without the fix and passes with it. A new feature comes with tests for it.

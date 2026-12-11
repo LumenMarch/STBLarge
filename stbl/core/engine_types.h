@@ -32,8 +32,7 @@ enum class LayerKind : uint8_t { kMoE, kDense };
 struct Layer {
     float *gate_w, *gate_b;
     void *gate16 = nullptr;  // the router in BF16 (its checkpoint dtype); gate_w stays null
-    std::vector<float> bias_h;     // gate_b on the host
-    std::vector<float> bias_vl_h;  // optional vision-token routing bias on the host (empty if model has none)
+    std::vector<float> bias_h;  // gate_b on the host
     Linear sh_w1, sh_w2, sh_w3;
     ExpertLayout xs;  // the routed experts' segment table (core/expert_store.h)
     const ExpertOp *xop = nullptr;  // the routed experts' arithmetic (core/expert_store.h), from the recipe

@@ -136,6 +136,8 @@ class Recipe {
     virtual void pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {}  // as layer_input
     virtual void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) = 0;
     virtual void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) = 0;
+    // Optional alternate host-side MoE routing bias for layer il at masked prefill positions (e.g. DeepSeek-V4.1 bias_vl).
+    virtual const std::vector<float> *pf_bias_vl(const stbl_model *m, int il) const { return nullptr; }
     // The pass's rows of layer il's state entry s (kRing / kSlot): row j = position m->pos + j, or nullptr (not written by the
     // pass); the core writes the last positions' rows into the entry after the layer (pf_write_state).
     virtual const float *pf_rows(stbl_model *m, PfState &p, int il, const StateEntry &s) { return nullptr; }

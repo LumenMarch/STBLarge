@@ -210,21 +210,21 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             keep_prev.swap(keep_cur);
             std::fill(keep_cur.begin(), keep_cur.end(), 0);
             // STBL_PF_PAR: every position's top k first, on several threads (the same lists)
-            auto bias_at = [&](const Layer &Ly, int j) -> const std::vector<float> & {
-                return (!p.vl_mask.empty() && p.vl_mask[j] && !Ly.bias_vl_h.empty()) ? Ly.bias_vl_h : Ly.bias_h;
-            };
+            const std::vector<float> *bvl = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, il);
             std::vector<int> tops;
             if (p.par > 1 && n >= 256) {
                 tops.resize((size_t)n * K);
                 pf_par(p.par, n, [&](int j) {
-                    const std::vector<int> o = route_topk(c.router, p.scores_h + (size_t)j * E, bias_at(L, j), E, K);
+                    const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
+                    const std::vector<int> o = route_topk(c.router, p.scores_h + (size_t)j * E, bh, E, K);
                     std::copy(o.begin(), o.end(), tops.begin() + (size_t)j * K);
                 });
             }
             for (int j = 0; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
+                const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
                 const std::vector<int> order = p.par > 1 && n >= 256 ? std::vector<int>(tops.begin() + (size_t)j * K, tops.begin() + (size_t)(j + 1) * K)
-                                                         : route_topk(c.router, sc, bias_at(L, j), E, K);
+                                                         : route_topk(c.router, sc, bh, E, K);
                 if (j >= n - p.keep)
                     for (int e : order) keep_cur[e] = 1;
                 const float sum = route_sum(c.router, sc, order.data(), K);
@@ -437,15 +437,20 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // uncached expert of the next two layers, while the pool has room
             if (il + 1 < c.layers && p.ahead > 0 && n >= p.ahead) {
                 std::vector<int> cnt(E, 0);
+                const std::vector<float> *bvl_nx = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, il + 1);
+                const std::vector<float> &nx_bh0 = m->L[il + 1].bias_h;
                 if (p.par > 1 && n >= 256) {
                     std::vector<std::atomic<int>> ac(E);
                     pf_par(p.par, n, [&](int j) {
-                        for (int e : top_k(p.scores2_h + (size_t)j * E, bias_at(m->L[il + 1], j), E, K)) ac[e].fetch_add(1, std::memory_order_relaxed);
+                        const std::vector<float> &bh = (bvl_nx && p.vl_mask[j]) ? *bvl_nx : nx_bh0;
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, K)) ac[e].fetch_add(1, std::memory_order_relaxed);
                     });
                     for (int e = 0; e < E; e++) cnt[e] = ac[e].load();
                 } else {
-                    for (int j = 0; j < n; j++)
-                        for (int e : top_k(p.scores2_h + (size_t)j * E, bias_at(m->L[il + 1], j), E, K)) cnt[e]++;
+                    for (int j = 0; j < n; j++) {
+                        const std::vector<float> &bh = (bvl_nx && p.vl_mask[j]) ? *bvl_nx : nx_bh0;
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, K)) cnt[e]++;
+                    }
                 }
                 std::vector<int> o(E);
                 std::iota(o.begin(), o.end(), 0);

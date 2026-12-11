@@ -1,5 +1,5 @@
 // Pure-CUDA DeepSeek-V4.1 ViT + Aligner + image delimiter encoder (zero PyTorch).
-// Compiled as a standalone CUDA unit linked last into libstbl.so (-lcublas).
+// Compiled as a standalone CUDA unit linked last into libstbl.so; cuBLAS is opened lazily via dlopen (nothing linked).
 #pragma once
 #include <cuda_runtime.h>
 #include <stdint.h>
