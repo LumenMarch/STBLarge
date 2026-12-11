@@ -30,6 +30,7 @@ services:
       HF_HUB_OFFLINE: "1"
       STBL_MODEL: ${STBL_MODEL:?set STBL_MODEL to an absolute host path}
       STBL_CTX: ${STBL_CTX:-262144}
+      STBL_MAX_OUTPUT_TOKENS: ${STBL_MAX_OUTPUT_TOKENS:-32768}
       STBL_SESSION_BUDGET_GIB: ${STBL_SESSION_BUDGET_GIB:-8}
       STBL_MAX_PREFIXES: ${STBL_MAX_PREFIXES:-8}
       STBL_PREFIX_MIN: ${STBL_PREFIX_MIN:-64}
@@ -52,6 +53,7 @@ services:
           --no-download \
           --no-convert \
           --ctx "$$STBL_CTX" \
+          --reported-max-output-tokens "$$STBL_MAX_OUTPUT_TOKENS" \
           --session-budget-gib "$$STBL_SESSION_BUDGET_GIB" \
           --max-prefixes "$$STBL_MAX_PREFIXES" \
           --prefix-min "$$STBL_PREFIX_MIN" \

@@ -53,6 +53,7 @@ load_env() {
   export STBL_SERVED_MODEL_NAME="${STBL_SERVED_MODEL_NAME:-}"
 
   export STBL_CTX="${STBL_CTX:-262144}"
+  export STBL_MAX_OUTPUT_TOKENS="${STBL_MAX_OUTPUT_TOKENS:-32768}"
   export STBL_SESSION_BUDGET_GIB="${STBL_SESSION_BUDGET_GIB:-8}"
   export STBL_MAX_PREFIXES="${STBL_MAX_PREFIXES:-8}"
   export STBL_PREFIX_MIN="${STBL_PREFIX_MIN:-64}"
@@ -167,6 +168,7 @@ validate_common() {
   is_uint "$STBL_GID"  || die "STBL_GID must be a non-negative integer (got: $STBL_GID)"
   is_uint "$STBL_PORT" && (( STBL_PORT >= 1 && STBL_PORT <= 65535 )) || die "STBL_PORT must be 1..65535 (got: $STBL_PORT)"
   is_uint "$STBL_CTX" && (( STBL_CTX >= 1024 )) || die "STBL_CTX must be >= 1024 (got: $STBL_CTX)"
+  is_uint "$STBL_MAX_OUTPUT_TOKENS" && (( STBL_MAX_OUTPUT_TOKENS >= 1 )) || die "STBL_MAX_OUTPUT_TOKENS must be >= 1 (got: $STBL_MAX_OUTPUT_TOKENS)"
   is_float "$STBL_SESSION_BUDGET_GIB" || die "STBL_SESSION_BUDGET_GIB must be a number (got: $STBL_SESSION_BUDGET_GIB)"
   is_uint "$STBL_MAX_PREFIXES" || die "STBL_MAX_PREFIXES must be a non-negative integer (got: $STBL_MAX_PREFIXES)"
   is_uint "$STBL_PREFIX_MIN" || die "STBL_PREFIX_MIN must be a non-negative integer (got: $STBL_PREFIX_MIN)"
