@@ -41,6 +41,10 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
   no vision    a checkpoint without its vision part: an image request is a 400 naming what it lacks
   tools        tool results with images in every form the endpoints take, against the template and one another; a bad picture
                in a tool message refused with the user message's words; the next request resumed; large requests
+  backends     STBL_IMAGE_BACKEND: pil runs the real vision_pre (Pillow and NumPy) end to end: its BF16 pixel values = Pillow's
+               bicubic resize, (x / 255 - 0.5) / 0.5 and the patch order worked out here pixel by pixel; torchvision (the default)
+               the same way when torch and torchvision import; a backend's libraries missing -> a 400 naming them; another value
+               -> a 400 naming the variable; a source prepared on one backend is decoded again on the other
 Exit status 0 only when every check passes and every counter-example is caught. Work files go to a new temporary directory.
 """
 import argparse
@@ -1044,8 +1048,133 @@ def main():
     say("tools+images: a streamed request with six images (include_usage, store false): 200 and a usage chunk", cs == 200 and usage, f"{cs}")
     say(f"tools+images: eight JPEGs of {len(b64(bigj)) / 1e6:.2f} MB of base64 in one request ({size8 / 2**20:.1f} MiB of the 64 MiB): 200",
         c8 == 200, f"{c8}; {dt8:.1f} s on the stand-in decoder; {json.dumps(b8)[:100] if c8 != 200 else ''}")
+    backends(make_, chat, img)
     print(f"test_vision_serve: {RES['fail']} failed, {RES['uncaught']} counter-examples not caught")
     sys.exit(1 if RES["fail"] or RES["uncaught"] else 0)
+
+
+def pil_expected(data, cfg):
+    """the pil backend's BF16 bits worked out here: Pillow's decode and BICUBIC resize, each value (x / 255 - 0.5) / 0.5, and
+    each patch's row put together pixel by pixel ((merged row, merged col, row in it, col in it) patches; C, T, P, P values)"""
+    from PIL import Image
+    im = Image.open(io.BytesIO(data)).convert("RGB")
+    nh, nw = VMOD.VP.smart_resize(im.height, im.width, cfg.patch * cfg.merge, cfg.min_px, cfg.max_px)
+    px = np.asarray(im.resize((nw, nh), Image.Resampling.BICUBIC), dtype=np.uint8)
+    v = ((px.astype(np.float64) * (1 / 255)).astype(np.float32) - np.float32(0.5)) / np.float32(0.5)
+    P, M, T = cfg.patch, cfg.merge, cfg.tpatch
+    gh, gw = nh // P, nw // P
+    rows = []
+    for br in range(gh // M):
+        for bc in range(gw // M):
+            for mr in range(M):
+                for mc in range(M):
+                    r, c = br * M + mr, bc * M + mc
+                    blk = v[r * P:(r + 1) * P, c * P:(c + 1) * P, :].transpose(2, 0, 1)  # C, P, P
+                    rows.append(np.stack([blk] * T, axis=1).reshape(-1))
+    return VMOD.VP.bf16_bits(np.stack(rows), np), (1, gh, gw)
+
+
+def blocked(names):
+    """sys.modules entries set to None (an import of them raises ImportError) and vision_pre's libraries forgotten; a restore function"""
+    saved = {k: sys.modules.get(k) for k in names}
+    for k in names:
+        sys.modules[k] = None
+    VMOD.VP._LIBS = None
+
+    def back():
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+        VMOD.VP._LIBS = None
+    return back
+
+
+def backends(make_, chat, img):
+    """STBL_IMAGE_BACKEND (the backends section of the docstring)"""
+    VP = VMOD.VP
+    env0 = os.environ.get("STBL_IMAGE_BACKEND")
+    stand = VP.load, VP.patches, VP.libs
+    pic = png(90, 40, 21)
+    q = [{"role": "user", "content": [img(pic), {"type": "text", "text": "describe"}]}]
+
+    def use(b):
+        if b is None:
+            os.environ.pop("STBL_IMAGE_BACKEND", None)
+        else:
+            os.environ["STBL_IMAGE_BACKEND"] = b
+        VP._LIBS = None
+
+    try:
+        VP.load, VP.patches, VP.libs = REAL["load"], REAL["patches"], REAL["libs"]
+        use("pil")
+        e = make_()
+        o, st = chat(e, q)
+        got = e.vis.prepare([url(pic)])[0]
+        want, wgrid = pil_expected(pic, e.vis.cfg)
+        say("backends: pil (the real vision_pre, Pillow and NumPy) through a request: one image, the BF16 pixel values worked out here",
+            st["images"] == 1 and got.grid == wgrid and got.patches.shape == want.shape and np.array_equal(got.patches, want) and not e.fake.bad,
+            f"grid {got.grid} / {wgrid}; {got.patches.shape}; differing {int(np.sum(got.patches != want)) if got.patches.shape == want.shape else '-'}")
+        real_pv = VP.pixel_values_pil
+
+        def swapped(img_, cfg):  # counter-example: the two merge axes swapped in the patch order
+            x, g = real_pv(img_, cfg)
+            M = cfg.merge
+            n = x.shape[0] // (M * M)
+            return x.reshape(n, M, M, -1).transpose(0, 2, 1, 3).reshape(x.shape), g
+        VP.pixel_values_pil = swapped
+        try:
+            e2 = make_()
+            chat(e2, q)
+            bad = e2.vis.prepare([url(pic)])[0].patches
+        finally:
+            VP.pixel_values_pil = real_pv
+        caught("backends counter-example: the merge axes swapped in the pil patch order", not np.array_equal(bad, want))
+        try:
+            import torch  # noqa: F401
+            import torchvision  # noqa: F401
+            have_tv = True
+        except ImportError:
+            have_tv = False
+        if have_tv:
+            use(None)
+            e = make_()
+            o_tv, st_tv = chat(e, q)
+            g_tv = e.vis.prepare([url(pic)])[0]
+            say("backends: torchvision (the default; torch and torchvision import here) through a request: one image, the grid the pil one's",
+                st_tv["images"] == 1 and g_tv.grid == wgrid and g_tv.patches.dtype == np.uint16 and not e.fake.bad, f"{g_tv.grid}")
+        else:
+            print("note backends: torch / torchvision do not import here: the torchvision backend is not run (its pixels are checked on the machine)",
+                  flush=True)
+        for b, names, want_t in ((None, ("torch", "torchvision", "torchvision.io", "torchvision.transforms.v2"), "images need torch and torchvision"),
+                                 ("pil", ("PIL", "PIL.Image", "PIL.ImageOps"), "images need Pillow")):
+            back = blocked(names)
+            try:
+                use(b)
+                r = run(lambda: chat(make_(), q))
+                t = run(lambda: chat(make_(), [{"role": "user", "content": "plain text"}]))
+            finally:
+                back()
+            say(f"backends: {b or 'torchvision (the default)'} without its libraries: a 400 naming them; text answers",
+                isinstance(r, ValueError) and str(r).startswith(want_t) and isinstance(t, tuple), f"{r!r}"[:160])
+        use("cuda")
+        r = run(lambda: chat(make_(), q))
+        say("backends: another STBL_IMAGE_BACKEND value: a 400 naming the variable", isinstance(r, ValueError) and "STBL_IMAGE_BACKEND" in str(r), repr(r)[:160])
+        # a source prepared on one backend is decoded again on the other (stand-ins counting the loads)
+        VP.load, VP.patches, VP.libs = stand
+        loads = []
+        VP.load = lambda s, m=None: loads.append(VP.backend()) or stand[0](s, m)
+        e = make_()
+        use("pil")
+        chat(e, q)
+        use("torchvision")
+        e.vis.prepare([url(pic)])
+        e.vis.prepare([url(pic)])
+        say("backends: a source prepared on pil is decoded again on torchvision (then kept)", loads == ["pil", "torchvision"], loads)
+    finally:
+        VP.load, VP.patches, VP.libs = stand
+        use(env0)
 
 
 if __name__ == "__main__":

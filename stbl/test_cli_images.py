@@ -21,7 +21,8 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
              model.json entry does not set images_checked: the path goes as text, one line says why; serve's 400 with the same
              reason; --image refused with the models that take images; images_checked must be JSON true; a preprocessor_config.json
              that does not read leaves text working
-  libs       torch missing: serve's words and a pip command; nothing sent
+  libs       torch missing (the default backend): serve's words and a pip command; nothing sent. STBL_IMAGE_BACKEND=pil: the real
+             vision_pre (Pillow and NumPy) sends the picture; Pillow missing there: serve's words and its pip command
   stress     200 turns with an image each in one conversation, and 200 with /clear every 10: open files and Python memory
   terminal   real stblarge processes on a pseudo-terminal: a file dropped (escaped path) at the start of a line, two (one
              quoted), -p with a path, --image, --image on a model without images (exit 2), -p with an over-size image, a .png
@@ -843,6 +844,34 @@ finally:
 say("libs: torch missing: serve's words and a pip command, nothing sent", not ok_t and "images need torch and torchvision" in err_t
     and "-m pip install torch torchvision" in err_t and c.msgs == [] and isinstance(g, ValueError) and "images need" in str(g), err_t.strip())
 caught("libs counter-example: no pip command", "pip install" not in err_t2, err_t2.strip()[-80:])
+os.environ["STBL_IMAGE_BACKEND"] = "pil"
+VP._LIBS = None
+try:
+    with patched(VP, "load", V.REAL["load"]), patched(VP, "libs", V.REAL["libs"]), patched(VP, "patches", V.REAL["patches"]):
+        e = engine()
+        c = new_chat(e)
+        ok_p, _, err_p = send(c, f"{P['a.png']} what")
+        sent_p = c.msgs[:1]
+        saved = {k: sys.modules.get(k) for k in ("PIL", "PIL.Image", "PIL.ImageOps")}
+        for k in saved:
+            sys.modules[k] = None
+        VP._LIBS = None
+        try:
+            c2 = new_chat(engine())
+            ok_n, _, err_n = send(c2, f"{P['a.png']} what")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+finally:
+    os.environ.pop("STBL_IMAGE_BACKEND", None)
+    VP._LIBS = None
+say("libs: STBL_IMAGE_BACKEND=pil (the real vision_pre, Pillow and NumPy): the picture sent and answered", ok_p and len(sent_p) == 1
+    and isinstance(sent_p[0].get("content"), list) and e.fake.encodes == 1, err_p.strip()[-120:])
+say("libs: pil without Pillow: serve's words and its pip command, nothing sent", not ok_n and "images need Pillow" in err_n
+    and "-m pip install pillow" in err_n and c2.msgs == [], err_n.strip())
 
 
 # ---------------------------------------------------------------- stress: 200 turns
