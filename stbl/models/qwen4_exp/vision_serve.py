@@ -3,8 +3,9 @@ functions), the placeholder runs of the token ids, the vision tower's features (
 opened on the first image) and the sequence's image set in the engine (stbl_qv_mm_*: 3-D positions, features).
 
 An image is known by its key: sha256 of its BF16 pixel values and its grid (two requests with the same picture share it; two
-pictures of one size do not). A span is one image in a sequence: (slot, n, key, grid), slot its first placeholder's position,
-n = t h w / merge^2 placeholders, grid (t, h, w) in patches.
+pictures of one size do not; the two image backends' pixels of one picture, when they differ, have two keys). A span is one image
+in a sequence: (slot, n, key, grid), slot its first placeholder's position, n = t h w / merge^2 placeholders, grid (t, h, w) in
+patches.
 
 The order of the images is the chat template's (models/qwen4_exp/chat.py render_content: the messages in order, the parts of a
 content list in order; a system message takes none). Image parts: {"type": "image_url", "image_url": {"url": ...}} (or the url
@@ -115,10 +116,11 @@ class Images:
 
     def prepare(self, srcs, keep_bytes=1 << 30):
         """sources -> Images (decoded, resized and patched as the official processor does; ValueError: a 400); a source seen before
-        (the same string) is not decoded again: the latest sources' Images are kept within keep_bytes of pixel values"""
+        (the same string, on the same image backend) is not decoded again: the latest sources' Images are kept within keep_bytes
+        of pixel values"""
         out = []
         for s in srcs:
-            sk = hashlib.sha256(s.encode()).hexdigest()
+            sk = hashlib.sha256((VP.backend() + "\n" + s).encode()).hexdigest()
             img = self.prepared.get(sk)
             if img is None:
                 p, grid = VP.patches(VP.load(s, self.cfg.max_px), self.cfg)

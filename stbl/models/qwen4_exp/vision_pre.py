@@ -1,6 +1,10 @@
 """Qwen4Exp's image preprocessing and image-token layout for the serve's image requests. The preprocessing calls the very library
-functions the official processor calls (Transformers 5.26.0.dev0 Qwen2VLImageProcessor, the torchvision backend: the default
-with torchvision installed), with its arguments, so the pixels are the official ones by construction:
+functions the official processor calls (Transformers 5.26.0.dev0), with its arguments, so the pixels are the official ones by
+construction. The official processor has two backends; STBL_IMAGE_BACKEND picks one (backend()):
+  torchvision  (the default) Qwen2VLImageProcessor, the official default with torchvision installed: the steps below
+  pil          Qwen2VLImageProcessorPil, the official one without torchvision: Pillow and NumPy (load_pil, pixel_values_pil)
+The checks before decoding (raw_of, check) are the same for both. The two backends resize with different code, so their pixels
+may differ: each is compared with the official processor on the same backend.
   load         a data URL / base64 string -> torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True), uint8 [3][H][W]
                (image_utils.py load_image_as_tensor 520-575; torchcodec is not used: the official environment has none);
                refused (ValueError, a 400): what the decoder rejects, and what it returns as something other than one uint8
@@ -16,11 +20,13 @@ with torchvision installed), with its arguments, so the pixels are the official 
                pixel_values.type(BF16); returned as BF16 bits
   tokens       <|image_pad|> expanded to t h w / m^2 ids (processing_qwen3_vl.py replace_image_token), mm_token_type_ids 1 there
   rope_index   the 3-axis positions of the language model and the delta after the last image (modeling_qwen4_exp.py get_rope_index)
-torch and torchvision are needed only here and only for images: they are imported on the first image request (a text-only serve never
-imports them), and only CPU tensors are made, so no CUDA context is created (decode_image and resize run their CPU ops for CPU
-inputs: torchvision io/image.py 416-470, transforms/v2/functional/_geometry.py 285-362)."""
+The image libraries (torch and torchvision, or Pillow) are needed only here and only for images: they are imported on the first
+image request (a text-only serve never imports them), and only CPU tensors are made, so no CUDA context is created (decode_image
+and resize run their CPU ops for CPU inputs: torchvision io/image.py 416-470, transforms/v2/functional/_geometry.py 285-362)."""
 import base64
+import io
 import math
+import os
 
 
 class Config:
@@ -36,13 +42,32 @@ class Config:
 
 
 _LIBS = None
+BACKENDS = ("torchvision", "pil")  # the official processor's backend names
+
+
+def backend():
+    """the image backend: STBL_IMAGE_BACKEND, torchvision (the default) or pil (ValueError for another value)"""
+    b = os.environ.get("STBL_IMAGE_BACKEND") or "torchvision"
+    if b not in BACKENDS:
+        raise ValueError(f"images: STBL_IMAGE_BACKEND={b!r} is not one of {', '.join(BACKENDS)}")
+    return b
 
 
 def libs():
-    """torch, torchvision's decode_image / ImageReadMode / functional (imported on the first image; ValueError naming what is missing)"""
+    """the backend's libraries, imported on the first image (ValueError naming what is missing): torchvision -> torch,
+    torchvision's decode_image / ImageReadMode / functional; pil -> PIL.Image, PIL.ImageOps, numpy"""
     global _LIBS
-    if _LIBS is None:
+    b = backend()
+    if _LIBS is None or _LIBS[0] != b:
         missing = []
+        if b == "pil":
+            try:
+                import numpy as np
+                from PIL import Image, ImageOps
+            except ImportError:
+                raise ValueError("images need Pillow (the serve runs text-only without it)") from None
+            _LIBS = (b, (Image, ImageOps, np))
+            return _LIBS[1]
         try:
             import torch
         except ImportError:
@@ -53,10 +78,10 @@ def libs():
         except ImportError:
             missing.append("torchvision")
         if missing:
-            raise ValueError("images need " + " and ".join(missing) + " (CPU builds are enough; the serve runs text-only without them)")
+            raise ValueError("images need " + " and ".join(missing) + " (the serve runs text-only without them)")
         torch.set_num_threads(2)  # the CPU ops of a resize hold the engine's lock: not every core (each output value on its own: the same values)
-        _LIBS = (torch, decode_image, ImageReadMode, tvF)
-    return _LIBS
+        _LIBS = (b, (torch, decode_image, ImageReadMode, tvF))
+    return _LIBS[1]
 
 
 MAX_B64 = 32 << 20  # characters of one image's base64
@@ -255,8 +280,11 @@ def raw_of(src, max_px=None):
 
 
 def load(src, max_px=None):
-    """a data URL or bare base64 string -> uint8 [3][H][W] as load_image_as_tensor decodes it, after raw_of's checks"""
+    """a data URL or bare base64 string -> uint8 [3][H][W] as the backend's official loader decodes it, after raw_of's checks:
+    torchvision load_image_as_tensor (a torch tensor), pil load_pil (a numpy array)"""
     raw = raw_of(src, max_px)
+    if backend() == "pil":
+        return load_pil(raw)
     if raw[:3] == b"GIF":
         raw = _gif_tables(raw)
     torch, decode_image, ImageReadMode, _ = libs()
@@ -267,6 +295,51 @@ def load(src, max_px=None):
     if img.dtype != torch.uint8 or img.dim() != 3 or img.shape[0] != 3:
         raise ValueError(f"image: decodes to {img.dtype} {tuple(img.shape)} (16-bit or animated images are not taken)")
     return img
+
+
+def load_pil(raw):
+    """bytes -> uint8 [3][H][W] as the pil backend has them: image_utils.py load_image 474-516 (PIL.Image.open,
+    ImageOps.exif_transpose, convert("RGB")), then PilBackend.process_image's convert_to_rgb (image_processing_backends.py
+    462-505, image_transforms.py convert_to_rgb 759-790: an image still with alpha bands or a transparency entry is composited
+    onto white) and its move of the channels first"""
+    Image, ImageOps, np = libs()
+    try:
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
+        if "A" in im.getbands() or im.info.get("transparency") is not None:
+            im = im.convert("RGBA")
+            im = Image.alpha_composite(Image.new("RGBA", im.size, (255, 255, 255, 255)), im).convert("RGB")
+        else:
+            im = im.convert("RGB")
+        return np.moveaxis(np.array(im), -1, 0)
+    except Exception as e:
+        raise ValueError(f"image: cannot decode ({type(e).__name__}: {str(e)[:120]})") from e
+
+
+def pixel_values_pil(img, cfg):
+    """uint8 [3][H][W] -> (pixel_values fp32 [n][C T P P] as the pil backend gives them, (t, h, w) in patches):
+    Qwen2VLImageProcessorPil._preprocess (image_processing_pil_qwen2_vl.py 209-258): resize = smart_resize, then
+    image_transforms.py resize 316-386 (to_pil_image, PIL resize((w, h), BICUBIC, reducing_gap=None), back to channels first);
+    rescale 92-129 (float64 x rescale_factor, then float32); normalize 387-447 ((x - mean) / std in float32); patchify 164-199"""
+    Image, _, np = libs()
+    P, M, T = cfg.patch, cfg.merge, cfg.tpatch
+    h, w = img.shape[-2:]
+    nh, nw = smart_resize(h, w, P * M, cfg.min_px, cfg.max_px)
+    x = np.array(Image.fromarray(np.ascontiguousarray(np.moveaxis(img, 0, -1))).resize((nw, nh), resample=Image.Resampling.BICUBIC,
+                                                                                       reducing_gap=None))
+    x = (np.moveaxis(x, -1, 0).astype(np.float64) * cfg.rescale).astype(np.float32)
+    mean, std = np.array(cfg.mean, dtype=np.float32), np.array(cfg.std, dtype=np.float32)
+    x = ((x.T - mean) / std).T
+    C, H, W = x.shape
+    gh, gw = H // P, W // P
+    x = np.transpose(np.asarray(x, dtype=np.float32).reshape(C, gh // M, M, P, gw // M, M, P), (1, 4, 2, 5, 0, 3, 6))
+    x = np.broadcast_to(x[:, :, :, :, :, None, :, :], (*x.shape[:5], T, *x.shape[5:]))
+    return x.reshape(gh * gw, C * T * P * P), (1, gh, gw)
+
+
+def bf16_bits(x, np):
+    """fp32 -> BF16 bits (numpy uint16), rounded to nearest, ties to even, as torch's .to(bfloat16) rounds a finite value"""
+    b = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).astype(np.uint16)
 
 
 def smart_resize(height, width, factor, min_px, max_px):
@@ -305,6 +378,9 @@ def pixel_values(img, cfg):
 
 def patches(img, cfg):
     """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16)"""
+    if backend() == "pil":
+        pv, grid = pixel_values_pil(img, cfg)
+        return bf16_bits(pv, libs()[2]), grid
     torch = libs()[0]
     pv, grid = pixel_values(img, cfg)
     return pv.to(torch.bfloat16).view(torch.int16).numpy().view("uint16"), grid

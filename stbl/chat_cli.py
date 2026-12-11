@@ -197,8 +197,12 @@ def candidates(text):
 
 
 def pip_hint(e):
-    """A ValueError's words; for missing image libraries, the command that installs them."""
-    return str(e) + (f"; to install them: {sys.executable} -m pip install torch torchvision" if str(e).startswith("images need") else "")
+    """A ValueError's words; for missing image libraries ("images need torch and torchvision (...)"), the command that installs them."""
+    s = str(e)
+    if not s.startswith("images need "):
+        return s
+    names = s[len("images need "):].partition(" (")[0].split(" and ")
+    return s + f"; to install them: {sys.executable} -m pip install " + " ".join(n.lower() for n in names)
 
 
 class Pictures:
