@@ -202,7 +202,7 @@ class TestVisionPre(unittest.TestCase):
         try:
             from PIL import Image
         except ImportError:
-            self.skipTest("Pillow not installed (optional [vision] extra)")
+            self.skipTest("Pillow not installed (optional [ds-images] extra)")
 
         # Allowed formats: PNG, JPEG, WEBP, GIF
         img = Image.new("RGB", (64, 48), (12, 34, 56))
@@ -236,7 +236,7 @@ class TestVisionPre(unittest.TestCase):
         try:
             from PIL import Image
         except ImportError:
-            self.skipTest("Pillow not installed (optional [vision] extra)")
+            self.skipTest("Pillow not installed (optional [ds-images] extra)")
         img = Image.new("RGB", (800, 533), (255, 0, 128))
         buf = io.BytesIO()
         img.save(buf, format="PNG")

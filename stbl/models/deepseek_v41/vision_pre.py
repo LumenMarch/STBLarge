@@ -302,7 +302,7 @@ def prepare_image(record: dict, cfg: VisionConfig) -> PreparedImage:
     try:
         from PIL import Image, ImageOps
     except ImportError as e:
-        raise RuntimeError("Pillow is required for vision inputs (pip install -e '.[vision]')") from e
+        raise RuntimeError("Pillow is required for vision inputs (pip install -e '.[ds-images]')") from e
 
     raw = load_image_bytes(record)
     digest = hashlib.sha256(raw).hexdigest()
