@@ -39,6 +39,9 @@ int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *im
     try {
         if (n_img > 0 && !dsv_is_model(m))
             throw std::runtime_error("deepseek_v41 vision: model is not deepseek_v41");
+        if (n_img > 0 && !ds_of(m)->vis_cfg.enabled)
+            throw std::runtime_error("deepseek_v41 vision: off (STBL_VISION=0, or no valid vision config or bias_vl in the checkpoint); "
+                                     "image positions are not taken");
         if (m->mg) mg_poll(m);
         ev_long_set(m, false);
         const int r = prefill_vl(m, tokens, n, img_embeds, img_pos, n_img, logits);

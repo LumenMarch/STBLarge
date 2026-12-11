@@ -211,7 +211,9 @@ int stbl_dsv_encode(stbl_model *m, const float *patches_f32, int n_vit_h, int n_
                     const int *types, int n_span, uint16_t *out_bf16);
 // Prefill n positions with n_img DeepSeek-V4.1 image positions overridden: img_pos[0..n_img-1] (strictly ascending indices
 // in 0..n-1) take BF16 embeddings img_embeds[k * dim .. (k+1) * dim - 1], use bias_vl for MoE routing, and mask Engram
-// (DEAD history + skipped gate). When n_img == 0, behaves identically to stbl_prefill. Returns the greedy token, or -1.
+// (DEAD history + skipped gate). When n_img == 0, behaves identically to stbl_prefill. With n_img > 0 while vision is off
+// (stbl_dsv_has_vision's conditions other than the build: STBL_VISION=0, no valid vision config, a layer without bias_vl),
+// returns -1 and prefills nothing. Returns the greedy token, or -1 (see stbl_error).
 int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *img_embeds,
                      const int *img_pos, int n_img, float *logits);
 
