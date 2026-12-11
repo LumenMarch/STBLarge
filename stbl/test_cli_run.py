@@ -104,6 +104,7 @@ def child(tree, argv):
     sys.path.insert(0, os.path.join(tree, "stbl"))
     import serve  # noqa: F401  (TREE's, before test_serve puts its own directory first)
     import cli
+    import chat_cli  # noqa: F401  (TREE's too)
     spec = importlib.util.spec_from_file_location("test_serve", os.path.join(HERE, "test_serve.py"))
     ts = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ts)

@@ -631,6 +631,8 @@ def chat(argv):
     ap.add_argument("--verbose", action="store_true", help="after each answer: time to the first token, prefill and generation "
                     "speeds, tokens per verify forward")
     ap.add_argument("--format", choices=["json"], help="answer in JSON")
+    ap.add_argument("--image", action="append", metavar="PATH", help="an image sent with the first message (again for more); on a "
+                    "model that takes images, image files named in a message go with it too")
     ap.add_argument("--log", action="store_true", help="show the engine's own lines here (on a terminal they go to run.log beside "
                     "the history file by default)")
     ap.add_argument("--prefill-chunk-s", type=float, default=3.0, metavar="S",
@@ -661,6 +663,20 @@ def chat(argv):
             model_registry.Format(srv.CKPT).encode([{"role": "user", "content": "x"}], think)
         except ValueError as e:
             ap.error(f"--think={level}: {e}")
+    pics = chat_cli.Pictures(srv.CKPT)
+    if a.image:  # before the load
+        try:
+            a.image = pics.given(a.image)
+        except ValueError as e:
+            ap.error(f"--image: {chat_cli.pip_hint(e)}")
+    if prompt is not None:  # one prompt: its images checked and decoded before the load too
+        try:
+            a.content = pics.message(prompt, a.image or [])
+            if isinstance(a.content, list):
+                pics.decode(a.content[len(a.image or []):], pics.paths)
+        except ValueError as e:
+            say(chat_cli.pip_hint(e))
+            sys.exit(1)
     srv.MODEL = repo or os.path.basename(srv.CKPT.rstrip("/"))  # a repo's snapshot directory is named by its revision
     run.apply_reserve(a.reserve, a.mode, a.ctx)
     if prompt is None:  # the chat keeps its session between turns (2 GiB of host memory set aside); one prompt (-p) has no next turn

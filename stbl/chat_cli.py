@@ -11,9 +11,13 @@ commands: /set (sampling, thinking, system prompt, draft_accept_ratio, verbose, 
 (the conversation and its engine state on disk, under the state directory's chats/, resumed with only the new turn prefilled).
 On a terminal what the engine writes to stderr (the library's own lines, serve's log) goes to run.log beside the history file, not
 between the words of an answer (--log shows it here); an error that ends the run shows its text, then the log's path and last lines.
+Images (a model that takes them, model_registry.images_refused): a file dropped into the terminal, or its path typed, goes with the
+message (Pictures); --image PATH sends one with the first message.
 """
 
+import base64
 import faulthandler
+import json
 import os
 import re
 import signal
@@ -21,7 +25,9 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 
+import model_registry
 import session_files
 
 GREY, BOLD, RESET = "\033[90m", "\033[1m", "\033[0m"
@@ -72,8 +78,244 @@ HELP_KEYS = """Available keyboard shortcuts:
   Ctrl + l            Clear the screen
   Ctrl + c            Stop the answer; at the prompt: drop the line (again right after: exit)
   Ctrl + d            Exit (/bye)"""
+HELP_IMAGES = "Image files named in a message (dropped into the terminal) go with it."
 SAMPLING = ("temperature", "top_k", "top_p", "seed")
 NAME_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+COMMANDS = ("/set", "/show", "/load", "/save", "/clear", "/bye", "/exit", "/quit", "/?", "/help")
+
+
+# ---- images named in a message
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+WIDE = "，。；：！？、）】」』》〉”’"  # full-width punctuation and closing quotes: the sentence's, and it may go on right after them
+TRAIL = ".,;:!?)]}\"'" + WIDE  # after a path: the sentence's, not the path's
+LEAD = "([{（【「『《〈“‘"  # before a path: the sentence's
+IFS = " \t\n"  # the shell's word separators (other Unicode spaces, such as the U+202F of macOS screenshot names, are in words)
+JOIN = 8  # a path with spaces not escaped: at most this many more words
+
+
+def words(text):
+    """text's words as a shell reads a path dropped into a terminal: [(start, end, value)]. A backslash takes the next character as
+    it is (an escaped space stays in the word); a word that starts with a quote is read as quoted strings ('...' as is, "..." with
+    backslash escapes) up to whitespace outside them, value None when a quote is not closed; a quote inside another word is text."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] in IFS:
+            i += 1
+            continue
+        s, v, quoted = i, [], text[i] in "'\""
+        while i < n and text[i] not in IFS:
+            c = text[i]
+            if c == "\\" and i + 1 < n:
+                v.append(text[i + 1])
+                i += 2
+            elif quoted and c in "'\"":
+                j = i + 1
+                while j < n and text[j] != c:
+                    j += 2 if c == '"' and text[j] == "\\" else 1
+                if j >= n:
+                    v = None
+                    while i < n and text[i] not in IFS:
+                        i += 1
+                    break
+                body = text[i + 1:j]
+                v.append(re.sub(r"\\(.)", r"\1", body, flags=re.S) if c == '"' else body)
+                i = j + 1
+            else:
+                v.append(c)
+                i += 1
+        out.append((s, i, None if v is None else "".join(v)))
+    return out
+
+
+def path_of(v):
+    """The file a word names: an absolute path, one from ./ or ../, ~/ or ~user/, or a file:// URL; None for any other word,
+    and for one these cannot read (a file:// URL that does not parse, a ~user with a NUL): it stays text."""
+    try:
+        if v.startswith("file://"):
+            u = urllib.parse.urlsplit(v)
+            return urllib.parse.unquote(u.path, errors="surrogateescape") if u.netloc in ("", "localhost") and u.path else None
+        if v.startswith(("/", "./", "../")) or (v.startswith("~") and "/" in v):
+            return os.path.expanduser(v)
+    except ValueError:
+        return None
+    return None
+
+
+def isfile(p):
+    try:
+        return bool(p) and os.path.isfile(p)
+    except (OSError, ValueError):
+        return False
+
+
+def cuts(v, typed):
+    """the shorter lengths of v that may end a path with an image extension, longest first: v without the punctuation at its
+    end, and v up to the first full-width punctuation after an image extension (the sentence goes on after it). typed: the
+    text v was read from, ending where v ends (a part cut off must be typed as it is, no escapes in it)."""
+    low, t, out = v.lower(), len(v.rstrip(TRAIL)), []
+    if t < len(v) and low.endswith(IMAGE_EXT, 0, t) and typed.endswith(v[t:]):
+        out.append(t)
+    k = next((k for k, c in enumerate(v) if c in WIDE and low.endswith(IMAGE_EXT, 0, k)), len(v))
+    if k < t and typed.endswith(v[k:]):
+        out.append(k)
+    return out
+
+
+def candidates(text):
+    """[(start, end, path)] in order: the spans of text that name a file with an image extension (one word; the sentence's
+    punctuation before and after it left out; a path with spaces not escaped: the fewest words that name an existing file)."""
+    ws, out, k = words(text), [], 0
+    while k < len(ws):
+        s, e, v = ws[k]
+        k += 1
+        if not v:
+            continue
+        lead = len(v) - len(v.lstrip(LEAD + WIDE))
+        if lead and text[s:s + lead] == v[:lead]:
+            s, v = s + lead, v[lead:]
+        p = path_of(v)
+        if p is None:
+            continue
+        ends = ([len(v)] if p.lower().endswith(IMAGE_EXT) else []) + cuts(v, text[s:e])
+        if ends:
+            n = next((n for n in ends if isfile(path_of(v[:n]))), ends[0])
+            if path_of(v[:n]):
+                out.append((s, e - (len(v) - n), path_of(v[:n])))
+                if n < len(v) and v[n] in WIDE:  # the sentence goes on in the word: another path may follow (a、b)
+                    ws.insert(k, (e - (len(v) - n), e, v[n:]))
+                continue
+        for j in range(k, min(k + JOIN, len(ws))):  # spaces not escaped: the plain words after it, up to the first file
+            if any(w[2] != text[w[0]:w[1]] for w in ws[k - 1:j + 1]):
+                break
+            raw = text[s:ws[j][1]]
+            hit = next((n for n in [len(raw)] * raw.lower().endswith(IMAGE_EXT) + cuts(raw, raw) if isfile(path_of(raw[:n]))), None)
+            if hit:
+                out.append((s, s + hit, path_of(raw[:hit])))
+                k = j + 1
+                break
+    return out
+
+
+def pip_hint(e):
+    """A ValueError's words; for missing image libraries, the command that installs them."""
+    return str(e) + (f"; to install them: {sys.executable} -m pip install torch torchvision" if str(e).startswith("images need") else "")
+
+
+class Pictures:
+    """The images of a message (ollama run's file paths in the prompt). On a model that takes images (model_registry.images_refused
+    None) each named file with an image extension whose header is a PNG's, JPEG's, GIF's or WebP's goes with the message as a data
+    URL image part, the parts before the text and the paths taken out of it; it is refused with serve's words for an image serve
+    would refuse before decoding it (its size, its pixels). Everything else stays text; on a model that takes none the text goes
+    as typed."""
+
+    def __init__(self, ckpt):
+        self.why = model_registry.images_refused(ckpt)
+        if self.why is None:
+            try:
+                self.VP = model_registry.vision_module(ckpt).VP
+                cfg = json.load(open(os.path.join(ckpt, "config.json")))
+                self.cfg = self.VP.Config(json.load(open(os.path.join(ckpt, "preprocessor_config.json"))), cfg["image_token_id"])
+            except (OSError, KeyError, TypeError, ValueError) as e:  # text still goes
+                self.why = f"its image processor's settings do not read ({type(e).__name__}: {e})"
+
+    def probe(self, p):
+        """None: no such file (nothing said); (False, why): one that is not an image to send; (True, None): an image."""
+        if not os.path.exists(p):
+            return None
+        if not os.path.isfile(p):
+            return False, "not a file"
+        if self.why is not None:
+            return True, None
+        try:
+            if os.path.getsize(p) > self.VP.MAX_B64 // 4 * 3:  # take refuses it by its size, unread
+                return True, None
+            with open(p, "rb") as f:
+                self.VP.header_size(f.read())
+        except OSError as e:
+            return False, e.strerror or type(e).__name__
+        except ValueError as e:
+            return False, str(e)
+        return True, None
+
+    def take(self, p):
+        """(image part, the line that says it) of image file p; ValueError in serve's words, its path first."""
+        VP, c = self.VP, self.cfg
+        try:
+            VP.check_b64(4 * ((os.path.getsize(p) + 2) // 3))  # before it is read
+            with open(p, "rb") as f:
+                raw = f.read()
+            VP.check_b64(4 * ((len(raw) + 2) // 3))
+            w, h = VP.check(raw, c.max_px)
+            rh, rw = VP.smart_resize(h, w, c.patch * c.merge, c.min_px, c.max_px)
+        except OSError as e:
+            raise ValueError(f"'{p}': {e.strerror or type(e).__name__}") from None
+        except ValueError as e:
+            raise ValueError(f"'{p}': {e}") from None
+        n = VP.image_tokens((1, rh // c.patch, rw // c.patch), c)
+        kind = "png" if raw[:4] == b"\x89PNG" else "gif" if raw[:3] == b"GIF" else "webp" if raw[:4] == b"RIFF" else "jpeg"
+        part = {"type": "image_url", "image_url": {"url": f"data:image/{kind};base64," + base64.b64encode(raw).decode()}}
+        return part, f"Added image '{p}' ({w} x {h} pixels, resized to {rw} x {rh}: {n} image tokens)"
+
+    def given(self, paths):
+        """--image PATH ...: their image parts (said as they are added); ValueError when one cannot be sent."""
+        if self.why is not None:
+            have = model_registry.image_models()
+            raise ValueError(f"{self.why}. Models that take images: {', '.join(have) if have else 'none'}")
+        self.VP.libs()
+        parts = []
+        for p in paths:
+            r = self.probe(p)
+            if r is None or not r[0]:
+                raise ValueError(f"'{p}': " + ("no such file" if r is None else r[1]))
+            part, line = self.take(p)
+            say(line)
+            parts.append(part)
+        self.decode(parts, paths)
+        return parts
+
+    def decode(self, parts, paths):
+        """Each image part decoded as serve decodes it, before the model is loaded (--image, one prompt); ValueError (serve's
+        words, the path first; the missing libraries' without one)."""
+        self.VP.libs()
+        for part, p in zip(parts, paths):
+            try:
+                self.VP.load(part["image_url"]["url"], self.cfg.max_px)
+            except ValueError as e:
+                raise ValueError(f"'{p}': {e}") from None
+
+    def first_is_file(self, text):
+        """Whether the message starts with an existing file's path (a file dropped into the terminal, not a / command)."""
+        c = candidates(text)
+        return bool(c) and c[0][0] == len(text) - len(text.lstrip(IFS)) and os.path.exists(c[0][2])
+
+    def message(self, text, extra=()):
+        """The content of a typed message: the text as it is when it names no image to send (or the model takes none), else
+        [extra's parts, the named images' parts in order, the text without their paths]. Says what it adds; ValueError (serve's
+        words, the path first) for a named file with an image extension that is not an image it can send. self.paths: the
+        paths of the images it added, in order."""
+        parts, cut, self.paths = list(extra), [], []
+        for s, e, p in candidates(text):
+            r = self.probe(p)
+            if r is None:
+                continue
+            if self.why is not None:
+                if r[0]:
+                    say(f"{self.why}; '{p}' goes to the model as text")
+            elif not r[0]:
+                raise ValueError(f"'{p}': {r[1]}")
+            else:
+                part, line = self.take(p)
+                say(line)
+                parts.append(part)
+                self.paths.append(p)
+                cut.append((s, e))
+        if not parts:
+            return text
+        for s, e in reversed(cut):
+            left, right = text[:s].rstrip(" \t"), text[e:].lstrip(" \t")
+            text = left + (" " if left and right and left[-1] != "\n" and right[0] != "\n" else "") + right
+        text = text.strip()
+        return parts + ([{"type": "text", "text": text}] if text else [])
 
 
 def history_path():
@@ -234,6 +476,8 @@ class Chat:
         self.pos = 0  # tokens of the conversation in the engine after the last turn (st["pos"])
         self.armed = False  # the last key at the prompt (or the one that stopped the last answer) was Ctrl+C
         self.rl = None
+        self.pics = Pictures(ckpt)
+        self.extra = list(getattr(a, "image", None) or [])  # --image's parts: with the first message sent
 
     # ---- one turn
     def request(self, cap):
@@ -249,10 +493,17 @@ class Chat:
             r["context_shift"] = True
         return r
 
-    def answer(self, text, stop=None):
-        """One turn: the answer streamed on stdout; False when it could not run (the reason said on stderr)."""
+    def answer(self, text, stop=None, content=None):
+        """One turn: the answer streamed on stdout; False when it could not run (the reason said on stderr). content: the
+        message's content made already (Pictures.message), else made here from text."""
         eng, think = self.eng, self.s["think"]
-        self.msgs.append({"role": "user", "content": text})
+        if content is None:
+            try:
+                content = self.pics.message(text, self.extra)
+            except ValueError as e:  # a named file that is not an image it can send: nothing is sent
+                say(str(e))
+                return False
+        self.msgs.append({"role": "user", "content": content})
         cap, pr = self.a.max_tokens, None
         t0 = time.monotonic()
         while True:
@@ -260,13 +511,13 @@ class Chat:
             try:
                 out, st = eng.chat(self.request(cap), self.sid, pr.emit, True, stop.alive if stop else None)
                 break
-            except ValueError as e:  # the request (checked before the engine is touched): a full context, a bad value
+            except ValueError as e:  # the request (checked before the engine is touched): a full context, a bad value, an image
                 if cap is not None and str(e).startswith("'max_tokens'"):
                     cap = None  # what the context leaves (less than -n)
                     continue
                 self.msgs.pop()
                 full = str(e).startswith("This model's maximum context length")
-                say(f"{e}" + (" /clear starts a new conversation; /set contextshift on drops its earliest turns instead." if full and stop else ""))
+                say(pip_hint(e) + (" /clear starts a new conversation; /set contextshift on drops its earliest turns instead." if full and stop else ""))
                 return False
             except RuntimeError as e:  # the engine's error: this conversation's state is dropped, its messages are kept
                 self.msgs.pop()
@@ -274,6 +525,7 @@ class Chat:
                 self.new_sid()
                 say(f"{e}" + (" (the conversation is fed again with the next message)" if stop else ""))
                 return False
+        self.extra = []
         pr.emit(out + ([] if out[-1] in eng.eos_ids else [eng.eos]))  # what was held back, now final
         msg = eng.parse(out, think)
         print(flush=True)
@@ -380,7 +632,8 @@ class Chat:
                 text = self.read()
                 if text is None:
                     return
-                if text.startswith("/") and not text.startswith("/set system \n"):
+                if text.startswith("/") and not text.startswith("/set system \n") and (text.split(None, 1)[0] in COMMANDS
+                                                                                       or not self.pics.first_is_file(text)):
                     if self.command(text.strip()) == "bye":
                         return
                     continue
@@ -396,7 +649,7 @@ class Chat:
         if cmd in ("/bye", "/exit", "/quit"):
             return "bye"
         if cmd in ("/?", "/help"):
-            print({"set": HELP_SET, "show": HELP_SHOW, "shortcuts": HELP_KEYS}.get(rest, HELP))
+            print({"set": HELP_SET, "show": HELP_SHOW, "shortcuts": HELP_KEYS}.get(rest, HELP + ("\n" + HELP_IMAGES if self.pics.why is None else "")))
         elif cmd == "/set":
             self.set(rest)
         elif cmd == "/show":
@@ -550,7 +803,7 @@ def prompt_of(a):
 def run(srv, eng, ckpt, a, think, prompt):
     c = Chat(srv, eng, ckpt, a, think)
     if prompt is not None:
-        ok = c.answer(prompt)
+        ok = c.answer(prompt, content=getattr(a, "content", None))
         eng.lib.stbl_close(eng.m)
         if not ok:
             sys.exit(1)
