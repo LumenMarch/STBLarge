@@ -142,8 +142,9 @@ void qw_conc_load(stbl_model *m, void *seq) { qw_conc_swap(m, *(QwSeq *)seq, fal
 
 // The forward's start (QwRecipe::begin per sequence): each slot's history and last tokens; the n-gram rows of every column from its own
 // sequence's history, staged in its columns and read in one batch (qw_ng_read's indices: column x rows a position); the embeddings of
-// every column (column-wise).
+// every column (column-wise). Refused while the model's image set holds an image: it is one sequence's (vision_mm.cpp), not a slot's.
 void qw_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch &b) {
+    if (stbl_qv_mm_count(m) > 0) throw std::runtime_error("qwen4_exp: batched forwards do not take images (the image set is one sequence's)");
     QwState &s = *qw_of(m);
     const QwConc &cc = *(const QwConc *)ctx;
     s.xrun = QwXRun();

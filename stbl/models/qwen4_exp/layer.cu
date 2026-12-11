@@ -295,6 +295,12 @@ void qw_gr_tune(stbl_model *m, QwState &s) {
 // the output), or QSA's q / k post-processing, cache writes, the indexer's keys, pools and selection and the attention, at most
 // kMaxPos positions (the selection buffer's). A leaf (core/leaf.h; a forward's, QwState::lf_col): lc its column (the last), lp its
 // position; its rows go where its column's would (past the drafts'), the pools are the drafts' columns' only.
+// The RoPE table for the sequence's rows lo .. hi - 1, indexed by position slot as cs is: cs itself (QwState::mm null: a sequence
+// that never had an image), else vision_mm.cpp's (the 3-D rows of image tokens and of text after them).
+inline const float *qw_cs(const QwState &s, int lo, int hi, cudaStream_t st) {
+    return s.mm ? stbl_qv_mm_cs(s.mm, s.cs, lo, hi, s.c.rot, st) : s.cs;
+}
+
 void qw_attn_mid(stbl_model *m, QwLayer &W, int n, int pos0, const QwBufs &b, float *rec_new, int fold, int commit, bool guess, int lc = -1,
                  int lp = 0) {
     const QwState &s = *qw_of(m);
@@ -315,11 +321,13 @@ void qw_attn_mid(stbl_model *m, QwLayer &W, int n, int pos0, const QwBufs &b, fl
         return;
     }
     if (n > kMaxPos) throw std::runtime_error("qwen4_exp: QSA runs at most kMaxPos positions at a time");
-    stbl_qw_qk_post(b.q, b.gate, b.kk, b.qraw, b.kraw, W.q_norm, W.k_norm, s.cs, pos0, n, h.heads, r.rope, m->st, lc, lp);
-    stbl_qw_kv_write(W.kc, W.vc, b.kk, b.vraw, pos0, n, r.kv_fp8, r.kv_fp8, m->st);
-    stbl_qw_idx_post(b.iq, W.ik, b.iqk, W.idx_qn, s.cs, pos0, n, r.idx_key, m->st, lc, lp);
     const int g0 = pos0 / h.idx_ratio, count = (pos0 + n - (lc >= 0)) / h.idx_ratio - g0;  // the groups these positions complete
-    if (count > 0) stbl_qw_idx_pool(W.gk + (size_t)g0 * h.idx_dim, W.ik, W.idx_kn, s.cs, g0, count, r.idx_key, m->st);
+    // the rows read: the positions, a leaf's, the completed groups' first positions (a pool's key: its group start's position)
+    const float *cs = qw_cs(s, g0 * h.idx_ratio, std::max(pos0 + n, lc >= 0 ? lp + 1 : 0), m->st);
+    stbl_qw_qk_post(b.q, b.gate, b.kk, b.qraw, b.kraw, W.q_norm, W.k_norm, cs, pos0, n, h.heads, r.rope, m->st, lc, lp);
+    stbl_qw_kv_write(W.kc, W.vc, b.kk, b.vraw, pos0, n, r.kv_fp8, r.kv_fp8, m->st);
+    stbl_qw_idx_post(b.iq, W.ik, b.iqk, W.idx_qn, cs, pos0, n, r.idx_key, m->st, lc, lp);
+    if (count > 0) stbl_qw_idx_pool(W.gk + (size_t)g0 * h.idx_dim, W.ik, W.idx_kn, cs, g0, count, r.idx_key, m->st);
     stbl_qw_idx_select(s.sel, s.nsel, s.score, s.gcap, b.iq, W.gk, pos0, n, kQwSelCap, (s.qsa_split ? 1 : 0) | (s.qsa_idx ? 2 : 0), m->st, lc, lp);
     // splits by role (vLLM's rows of the call): forward positions as its verification (5 rows: 16), prefill passes of more than
     // 64 positions its direct entry (1), the others 16
@@ -375,6 +383,7 @@ void qw_ple(stbl_model *m, const QwLayer &W, float *X, int n, int pos0, const ui
 void QwRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const Cfg &c = m->c;
     QwState &s = *qw_of(m);
+    s.mm = stbl_qv_mm_find(m);
     if (m->pos == 0) qw_zero_states(m);
     s.xrun = QwXRun();  // STBL_QW_X_SCHED: nothing held from a forward that threw
     s.lf_col = -1, s.lf_dep = 0;
@@ -389,9 +398,11 @@ void QwRecipe::begin(stbl_model *m, const int *tokens, int n) {
     if (s.eng.embed1 && n <= kMaxPos) {  // one launch
         int rows[kMaxPos];
         for (int j = 0; j < n; j++) rows[j] = m->emb.fd[0] >= 0 ? j : tokens[j];
-        return stbl_qw_embed(m->h, m->embed, rows, n, (int)c.dim, m->st);
+        stbl_qw_embed(m->h, m->embed, rows, n, (int)c.dim, m->st);
+    } else {
+        for (int j = 0; j < n; j++) stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
     }
-    for (int j = 0; j < n; j++) stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
+    if (s.mm) stbl_qv_mm_embed(s.mm, m->h, m->pos, n, c.dim, c.hc, m->st);  // image tokens: their features
 }
 
 // The PLE layer: the n-gram update of the streams (after the previous layer's write-back, before this layer's norm).

@@ -273,4 +273,7 @@ struct QwState : RecipeState {
     KqNgHash ng_hash = {};
     // STBL_QW_MTP_HNORM where unset (mtp.cu QwMtp::alloc): the recipe's on the BF16 checkpoint (QwRecipe::mtp_hnorm_bf16), 1 on the 4-bit one
     int mtp_hnorm_def = 1;
+    // the sequence's images (vision.h stbl_qv_mm_*; null: none ever registered for this model), looked up at each forward's start
+    // (begin, pf_begin): their 3-D RoPE rows (qw_cs) and the features in place of their placeholders' embeddings
+    QvMm *mm = nullptr;  // (last: the members before it keep their offsets)
 };

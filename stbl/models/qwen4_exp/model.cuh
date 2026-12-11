@@ -6,6 +6,7 @@
 #include "kq_bf16.h"
 #include "ngram_hash.h"
 #include "res_io.h"  // STBL_F12_RES's reading and checks (res_io.cpp, its own compile unit)
+#include "vision.h"  // the sequence's images: their RoPE rows and features (vision_mm.cpp, kernels_vision.cu: units of their own)
 #elif STBL_MODEL_PART == STBL_PART_TYPES
 #include "qw_api.h"
 #include "qround.h"

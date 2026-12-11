@@ -304,13 +304,14 @@ void QwMtp::layer(stbl_model *m, int n, int p0, Run r, const float *e_in, const 
     if (query) qw_lin(m, q, qraw, x, D, n, dec);
     qw_lin(m, k, kraw, x, D, n, dec);
     qw_lin(m, v, vraw, x, D, n, dec);
-    stbl_qw_qk_post(qq, gate, kk, query ? qraw : qz, kraw, q_norm, k_norm, s.cs, p0, n, h.heads, R.rope, m->st);
+    const float *cs = qw_cs(s, p0 / h.idx_ratio * h.idx_ratio, p0 + n, m->st);  // the sequence's RoPE rows (layer.cu)
+    stbl_qw_qk_post(qq, gate, kk, query ? qraw : qz, kraw, q_norm, k_norm, cs, p0, n, h.heads, R.rope, m->st);
     stbl_qw_kv_write(kc, vc, kk, vraw, p0, n, R.kv_fp8, R.kv_fp8, m->st);
     if (r != Run::kDraft) {  // true tokens only: the indexer's raw keys and the groups these positions complete
         qw_lin(m, idx_qk, iqk, x, D, n, dec);
-        stbl_qw_idx_post(iq, ik, iqk, idx_qn, s.cs, p0, n, R.idx_key, m->st);
+        stbl_qw_idx_post(iq, ik, iqk, idx_qn, cs, p0, n, R.idx_key, m->st);
         const int g0 = p0 / h.idx_ratio, count = (p0 + n) / h.idx_ratio - g0;
-        if (count > 0) stbl_qw_idx_pool(gk + (size_t)g0 * h.idx_dim, ik, idx_kn, s.cs, g0, count, R.idx_key, m->st);
+        if (count > 0) stbl_qw_idx_pool(gk + (size_t)g0 * h.idx_dim, ik, idx_kn, cs, g0, count, R.idx_key, m->st);
     }
     if (r == Run::kCaches) return;
     if (r == Run::kCommit)
@@ -892,7 +893,8 @@ void qw_leaf_adopt(void *mv, int pos0, int dep, int col, int tok) {
         for (QwLayer &W : s.layer)
             if (W.qsa) {
                 const int g = pl / h.idx_ratio;
-                stbl_qw_idx_pool(W.gk + (size_t)g * h.idx_dim, W.ik, W.idx_kn, s.cs, g, 1, s.round->idx_key, m->st);
+                stbl_qw_idx_pool(W.gk + (size_t)g * h.idx_dim, W.ik, W.idx_kn, qw_cs(s, g * h.idx_ratio, g * h.idx_ratio + 1, m->st), g, 1,
+                                 s.round->idx_key, m->st);
             }
     s.hist[pl] = tok, s.tokens[dep] = tok;
     QwMtp *d = static_cast<QwMtp *>(m->drafter.get());

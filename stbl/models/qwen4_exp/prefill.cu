@@ -46,6 +46,7 @@ void QwRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     QwPf &f = s.pf;
     const int S = p.sub;
     const size_t H = (size_t)c.hc * c.dim;
+    s.mm = stbl_qv_mm_find(m);
     f.n = n;
     f.tokens.assign(tokens, tokens + n);
     s.role = s.round->pf_role && n > kMaxPos ? QwRole::kPrefillQ : QwRole::kDecode;
@@ -67,6 +68,7 @@ void QwRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
         } else {
             stbl_pf_embed(f.X + j0 * H, m->embed, p.tok_dev + j0, c.dim, c.hc, sn, m->st);
         }
+        if (s.mm) stbl_qv_mm_embed(s.mm, f.X + j0 * H, m->pos + j0, sn, c.dim, c.hc, m->st);  // image tokens: their features
     }
 }
 
