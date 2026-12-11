@@ -8,8 +8,6 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS build
 # sm_121: DGX Spark (GB10). No GPU is visible during docker build, so it is set here.
 ARG ARCH=sm_121
 ARG MAX_JOBS=8
-ARG DEPS_HASH=unknown
-ARG GIT_SHA=unknown
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends g++ make python3 python3-venv
 WORKDIR /opt/stblarge
@@ -34,6 +32,8 @@ COPY stbl/*.py ./stbl/
 COPY stbl/meta ./stbl/meta
 COPY pyproject.toml README.md ./
 RUN /opt/venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation -e .
+ARG DEPS_HASH=unknown
+ARG GIT_SHA=unknown
 RUN printf 'git_sha=%s\ncuda_version=%s\narch=%s\ndeps_hash=%s\n' \
       "${GIT_SHA}" "${CUDA_VERSION}" "${ARCH}" "${DEPS_HASH}" > /opt/stblarge/BUILD-INFO \
     && nvcc --version >> /opt/stblarge/BUILD-INFO
@@ -44,12 +44,6 @@ ARG CUDA_VERSION=13.0.3
 ARG ARCH=sm_121
 ARG HOST_UID=1000
 ARG HOST_GID=1000
-ARG DEPS_HASH=unknown
-ARG GIT_SHA=unknown
-LABEL stblarge.cuda_version="${CUDA_VERSION}" \
-      stblarge.cuda_arch="${ARCH}" \
-      stblarge.deps_hash="${DEPS_HASH}" \
-      stblarge.git_sha="${GIT_SHA}"
 # make: stblarge checks the converters are built before it converts (they are, so it compiles nothing).
 # git: the converters record the source version (none in the image: "unknown").
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -60,6 +54,12 @@ COPY --from=build /opt/venv /opt/venv
 RUN mkdir -p /home/stbl/.cache/stblarge/slots /home/stbl/.local/state/stblarge /home/stbl/models \
     && chown -R "${HOST_UID}:${HOST_GID}" /home/stbl \
     && chmod -R 1777 /home/stbl
+ARG DEPS_HASH=unknown
+ARG GIT_SHA=unknown
+LABEL stblarge.cuda_version="${CUDA_VERSION}" \
+      stblarge.cuda_arch="${ARCH}" \
+      stblarge.deps_hash="${DEPS_HASH}" \
+      stblarge.git_sha="${GIT_SHA}"
 ENV HOME=/home/stbl \
     PATH=/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
