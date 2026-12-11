@@ -1,4 +1,4 @@
-// Qwen4Exp's vision attention by query blocks and key tiles (STBL_QV_ATTN, vision.h; the default 0 runs kernels_vision.cu's
+// Qwen4Exp's vision attention by query blocks and key tiles (STBL_QV_ATTN, vision.h; 1 by default, 0 runs kernels_vision.cu's
 // kv_attention). Non-causal within each segment (cu_seqlens): o [n][heads hd] from qkv [n][3][heads][hd], whose values are BF16
 // (the linear layer's and the RoPE's outputs are rounded to BF16), so their BF16 forms are exact.
 //   1  kva_rows    kv_attention's arithmetic, unchanged: one warp a (query, head), lane l holding dims l, l + 32, l + 64; the keys of
