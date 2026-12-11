@@ -89,7 +89,7 @@ print_plan() {
   cache_dir       : $STBL_CACHE_DIR -> /home/stbl/.cache/stblarge
   slot_save_path  : ${STBL_SLOT_SAVE_PATH:-<disabled>}
   listen          : ${STBL_BIND}:${STBL_PORT} (auth=$( [[ -n "$STBL_API_KEY" ]] && echo bearer-key || echo none ))
-  ctx / cache     : --ctx $STBL_CTX --session-budget-gib $STBL_SESSION_BUDGET_GIB --max-prefixes $STBL_MAX_PREFIXES --prefix-min $STBL_PREFIX_MIN --prefill-chunk-s $STBL_PREFILL_CHUNK_S
+  ctx / cache     : --ctx $STBL_CTX --reported-max-output-tokens $STBL_MAX_OUTPUT_TOKENS --session-budget-gib $STBL_SESSION_BUDGET_GIB --max-prefixes $STBL_MAX_PREFIXES --prefix-min $STBL_PREFIX_MIN --prefill-chunk-s $STBL_PREFILL_CHUNK_S
   extra flags     : reserve=${STBL_RESERVE_GIB:-<auto>} cache_max=${STBL_CACHE_MAX_GIB:-<auto>} parallel=$STBL_PARALLEL msg_ckpt=$STBL_MESSAGE_CHECKPOINTS ctx_shift=$STBL_CONTEXT_SHIFT
   UMA available   : ${avail_gib} GiB (parked ${parked_gib} GiB; min required ${MEM_NEED_GIB} GiB, check=${MEM_CHECK})
 EOF

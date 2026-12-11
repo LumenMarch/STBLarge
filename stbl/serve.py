@@ -2182,6 +2182,7 @@ class Handler(BaseHTTPRequestHandler):
     resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
+    reported_max_output_tokens = 32768  # --reported-max-output-tokens: safe per-reply cap advertised in /v1/models
 
     def log_message(self, fmt, *args):
         pass
@@ -2210,6 +2211,57 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def model_card(self, mid):
+        """Model discovery entry for /v1/models: preserves vLLM max_model_len and adds flat aliases read by gateways
+        (Magpie, OpenRouter, Catwalk, Cline, Cherry Studio)."""
+        window = self.eng.max_len()
+        cap_cfg = self.reported_max_output_tokens or 32768
+        max_out = min(cap_cfg, max(1, window // 2))
+        fmt = getattr(self.eng, "E", None)
+        mtype = getattr(fmt, "model_type", None)
+        efforts = list(TEMPLATE_EFFORTS.get(mtype, ((), ""))[0])
+        has_thinking = bool(getattr(fmt, "thinking_end", None))
+        default_thinking = bool(fmt.thinks(self.eng.think_of({}))) if (fmt and has_thinking) else False
+        params = [
+            "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "min_p",
+            "seed", "stop", "tools", "tool_choice", "response_format", "structured_outputs",
+            "logprobs", "top_logprobs", "frequency_penalty", "presence_penalty", "repetition_penalty",
+        ]
+        if has_thinking:
+            params.append("reasoning")
+            if efforts:
+                params.append("reasoning_effort")
+        card = {
+            "id": mid,
+            "object": "model",
+            "created": int(self.eng.t_start),
+            "owned_by": "stblarge",
+            "max_model_len": window,
+            "context_length": window,
+            "context_window": window,
+            "max_output_tokens": max_out,
+            "top_provider": {
+                "context_length": window,
+                "max_completion_tokens": max_out,
+                "is_moderated": False,
+            },
+            "modalities": {"input": ["text"], "output": ["text"]},
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+            "tool_call": True,
+            "supported_parameters": params,
+        }
+        if has_thinking:
+            card["supported_features"] = ["reasoning"]
+            card["reasoning"] = {
+                "default_enabled": default_thinking,
+                **({"supported_efforts": efforts} if efforts else {}),
+            }
+            if efforts:
+                card["reasoning_levels"] = efforts
+                card["supported_reasoning_levels"] = [{"effort": e} for e in efforts]
+        return card
+
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/health":
@@ -2217,8 +2269,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.gate():
             return
         if path == "/v1/models":
-            return self.reply(200, {"object": "list", "data": [{"id": x, "object": "model", "created": int(self.eng.t_start),
-                                                                    "owned_by": "stblarge", "max_model_len": self.eng.max_len()} for x in names()]})
+            return self.reply(200, {"object": "list", "data": [self.model_card(x) for x in names()]})
         if path == "/metrics":
             return self.reply(200, self.metrics(), "text/plain; version=0.0.4")
         if path == "/v1/stbl/stats":
@@ -2856,7 +2907,11 @@ def main(prepare=None):
                          "(draft_accept_ratio 1: a lower ratio's output follows the drafts by its definition)")
     ap.add_argument("--max-queue", type=int, default=0, metavar="N",
                     help="with --parallel: a request that finds N others waiting gets a 503 (default 0: no bound, they wait)")
+    ap.add_argument("--reported-max-output-tokens", type=int, default=32768, metavar="N",
+                    help="safe per-reply max_output_tokens advertised in /v1/models (clamped to <= max_model_len // 2; default 32768)")
     a = ap.parse_args()
+    if a.reported_max_output_tokens < 1:
+        ap.error("--reported-max-output-tokens N: N >= 1")
     if not 1 <= a.parallel <= 64 or a.max_queue < 0:
         ap.error("--parallel N: 1 <= N <= 64 (the engine's most sequence slots); --max-queue N: N >= 0")
     if a.max_queue and a.parallel == 1:
@@ -2876,6 +2931,7 @@ def main(prepare=None):
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
+    Handler.reported_max_output_tokens = a.reported_max_output_tokens
     run.check_lib(a.lib)  # before the port opens and anything is fetched
     run.raise_memlock()  # before any thread (stblarge serve: done already)
     try:  # before the load: a port in use costs no memory
