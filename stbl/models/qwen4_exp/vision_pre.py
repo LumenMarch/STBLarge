@@ -3,8 +3,9 @@ functions the official processor calls (Transformers 5.26.0.dev0), with its argu
 construction. The official processor has two backends; STBL_IMAGE_BACKEND picks one (backend()):
   torchvision  (the default) Qwen2VLImageProcessor, the official default with torchvision installed: the steps below
   pil          Qwen2VLImageProcessorPil, the official one without torchvision: Pillow and NumPy (load_pil, pixel_values_pil)
-The checks before decoding (raw_of, check) are the same for both. The two backends resize with different code, so their pixels
-may differ: each is compared with the official processor on the same backend.
+The checks before decoding (raw_of, check) are the same for both. Each backend gives the official processor's pixel values on
+that backend, bit for bit. The two backends' values differ from each other: the bicubic resize (torch's int16 weights, Pillow's
+22-bit ones) and transparent colors (the Pillow backend composites them on white).
   load         a data URL / base64 string -> torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True), uint8 [3][H][W]
                (image_utils.py load_image_as_tensor 520-575; torchcodec is not used: the official environment has none);
                refused (ValueError, a 400): what the decoder rejects, and what it returns as something other than one uint8
