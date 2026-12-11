@@ -64,4 +64,6 @@ On one DGX Spark (Docker 29.6.2, NVIDIA Container Toolkit 1.20.2), December 10, 
 
 The container gave the same tokens as the host, and its decode speed was within 0.3% of the host's.
 
-Not tested yet: downloading or converting a model inside the container, and `stblarge run`.
+## A repo id instead of a directory
+
+To give a repo id, also mount the Hugging Face cache (`-v ~/.cache/huggingface:/home/stbl/.cache/huggingface`) and leave out `--no-download --no-convert`. A model already in the cache needs no network, and the cache can be mounted read-only. To download a model, or to make the copies a model needs, mount the cache writable on a drive with room. The copies are written beside the checkpoint, inside the cache. A stopped download goes on from where it stopped.
