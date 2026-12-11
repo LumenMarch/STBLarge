@@ -15,11 +15,15 @@ The engine is worth using only if its output and its measured speed can be trust
 **Any machine, any model**
 
 - **No machine-specific numbers.** No numbers that fit only one machine are written into the code. Sizes and switches come from the checkpoint, its config, or what the engine measures on the machine when it loads. Nothing needs root. Support for other machines is welcome. See [Changes for other hardware](#changes-for-other-hardware) below.
-- **No model-specific numbers in shared code.** A new model goes in its own directory under `stbl/models/`. Layer counts, expert counts, and sizes come from the model's config.
+- **Model-specific code stays with its model.** A new model goes in its own directory under `stbl/models/`. New code and C functions that serve only one model go there too, with names that say which model they serve, not in shared directories such as `stbl/core/`. Layer counts, expert counts, and sizes come from the model's config.
+- **Existing kernels stay as they are.** A change that adds a model or an optional feature leaves the existing kernels unchanged. If it needs different behavior, it adds a new kernel.
+- **Model fields stay in the model's state.** A field that only one model needs goes in that model's own state, such as `DsState`, not in a shared struct.
+
+Before we merge a pull request that adds a model or an optional feature, we compare the built library with that of `main`, function by function. The decoding path and the existing kernels must come out unchanged, so that every other model keeps its output and its speed.
 
 **Compatibility, safety, and options**
 
-- **No renames.** Keep the existing options, environment variables, and log lines as they are. Add new ones beside them.
+- **No renames.** Keep the existing options, environment variables, C entry points, and log lines as they are. Add new ones beside them.
 - **Nothing on the network by default.** This rule is for safety. Apart from downloading weights, a feature that listens beyond this machine or connects to another machine is off by default. Its documentation says whether it authenticates clients.
 - **New dependencies.** We try to keep the runtime lightweight, so please open an issue to discuss before adding a new dependency.
 - **Options with a cost.** An optional feature may relax one of these rules, such as a faster approximation that changes the output. It must be off by default. Its documentation says what it costs, as `draft_accept_ratio` does in [docs/server.md](docs/server.md).
