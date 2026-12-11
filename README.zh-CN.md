@@ -202,10 +202,11 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 ## 进行中
 
-- 看图，先从 Qwen3.8-Flash-Next 开始
-- Inkling 2 Small，官方权重，单台 Spark
-- DeepSeek-V4.1 看图，社区贡献
-- 两台 Spark 协同，社区贡献
+- Qwen3.8-Flash-Next 的图片输入，以及服务接口收图片
+- DeepSeek-V4.1-Flash-1017 的图片输入，社区贡献（[#11](https://github.com/joyzhang14-14/STBLarge/pull/11)）
+- Inkling 2 Small，官方权重，单台 DGX Spark
+- 两台 DGX Spark 经 RDMA 协同，社区贡献（[#5](https://github.com/joyzhang14-14/STBLarge/pull/5)）
+- Kimi K3.1 Pro，四台 DGX Spark，社区在做
 
 ## 许可证
 

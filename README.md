@@ -202,10 +202,11 @@ The weights are repacked, not quantized. The converted files decode to the exact
 
 ## In Progress
 
-- Image input, starting with Qwen3.8-Flash-Next
-- Inkling 2 Small with its official weights, on a single Spark
-- Image input for DeepSeek-V4.1, by the community
-- Two Sparks working together, by the community
+- Image input for Qwen3.8-Flash-Next and the server API
+- Image input for DeepSeek-V4.1-Flash-1017, by the community ([#11](https://github.com/joyzhang14-14/STBLarge/pull/11))
+- Inkling 2 Small with its official weights, on a single DGX Spark
+- Two DGX Sparks working together over RDMA, by the community ([#5](https://github.com/joyzhang14-14/STBLarge/pull/5))
+- Kimi K3.1 Pro on four DGX Sparks, by the community
 
 ## License
 
