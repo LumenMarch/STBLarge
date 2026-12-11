@@ -180,23 +180,24 @@ __global__ void k_vis_f32_to_bf16(__nv_bfloat16 *dst, const float *src, size_t n
     if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
 }
 
-// Add BF16 bias [cols] to BF16 matrix [rows, cols] in-place.
-__global__ void k_vis_add_bias_bf16(__nv_bfloat16 *x, const __nv_bfloat16 *bias, int rows, int cols) {
+// x[i] = bf16(y[i] + bias[c]) with y the FP32 GEMM output: bias added in FP32, rounded once (as nn.Linear).
+__global__ void k_vis_add_bias_bf16(__nv_bfloat16 *x, const float *y, const __nv_bfloat16 *bias, int rows, int cols) {
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t)rows * cols;
     if (idx >= total) return;
     const int c = (int)(idx % cols);
-    x[idx] = __float2bfloat16_rn(__bfloat162float(x[idx]) + __bfloat162float(bias[c]));
+    x[idx] = __float2bfloat16_rn(y[idx] + __bfloat162float(bias[c]));
 }
 
-// x[i] = bf16(x[i] + bf16(y[i] + bias[c]))  (matches x = x + wo(o) where Linear adds bias in bf16)
-__global__ void k_vis_add_bias_res_bf16(__nv_bfloat16 *x, const __nv_bfloat16 *y, const __nv_bfloat16 *bias,
+// x[i] = bf16(x[i] + bf16(y[i] + bias[c])) with y the FP32 GEMM output
+// (matches x = x + wo(o): Linear adds bias in FP32 and rounds once, then the residual add rounds)
+__global__ void k_vis_add_bias_res_bf16(__nv_bfloat16 *x, const float *y, const __nv_bfloat16 *bias,
                                         int rows, int cols) {
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t)rows * cols;
     if (idx >= total) return;
     const int c = (int)(idx % cols);
-    const float yb = vis_bf16r(__bfloat162float(y[idx]) + __bfloat162float(bias[c]));
+    const float yb = vis_bf16r(y[idx] + __bfloat162float(bias[c]));
     x[idx] = __float2bfloat16_rn(__bfloat162float(x[idx]) + yb);
 }
 
@@ -237,13 +238,14 @@ __global__ void k_vis_rmsnorm_bf16(__nv_bfloat16 *out, const __nv_bfloat16 *x, c
     }
 }
 
-// Split QKV [N, 3 * H * D] (+ bias [3 * H * D]) into contiguous Q, K, V [H, N, D],
+// Split QKV [N, 3 * H * D] (FP32 GEMM output; + bias [3 * H * D], rounded once to BF16 as nn.Linear)
+// into contiguous Q, K, V [H, N, D],
 // applying 2D RoPE to Q and K matching official inference/vision.py:get_vision_cos_sin & apply_rotary.
 // rope_dim = D / 2 (e.g. 32), half = rope_dim / 2 (e.g. 16).
 // freqs[k] = h_idx * inv_freq[k] for k < half; w_idx * inv_freq[k - half] for half <= k < rope_dim.
 // Grid: (N, H), Block: D/2 threads (e.g. 32).
 __global__ void k_vis_qkv_rope_split(__nv_bfloat16 *Q, __nv_bfloat16 *K, __nv_bfloat16 *V,
-                                     const __nv_bfloat16 *qkv, const __nv_bfloat16 *bias,
+                                     const float *qkv, const __nv_bfloat16 *bias,
                                      const float *inv_freq, int n_h, int n_w, int H, int D) {
     const int tok = blockIdx.x;
     const int h = blockIdx.y;
@@ -260,15 +262,15 @@ __global__ void k_vis_qkv_rope_split(__nv_bfloat16 *Q, __nv_bfloat16 *K, __nv_bf
     float sin_a, cos_a;
     sincosf(angle, &sin_a, &cos_a);
 
-    const __nv_bfloat16 *row = qkv + (size_t)tok * (3 * hd);
+    const float *row = qkv + (size_t)tok * (3 * hd);
     const size_t dst_base = ((size_t)h * N + tok) * D;
 
     // Q (slice 0)
     {
         const int c0 = h * D + k;
         const int c1 = c0 + rope_dim;
-        const float x0 = vis_bf16r(__bfloat162float(row[c0]) + __bfloat162float(bias[c0]));
-        const float x1 = vis_bf16r(__bfloat162float(row[c1]) + __bfloat162float(bias[c1]));
+        const float x0 = vis_bf16r(row[c0] + __bfloat162float(bias[c0]));
+        const float x1 = vis_bf16r(row[c1] + __bfloat162float(bias[c1]));
         Q[dst_base + k]            = __float2bfloat16_rn(x0 * cos_a - x1 * sin_a);
         Q[dst_base + k + rope_dim] = __float2bfloat16_rn(x1 * cos_a + x0 * sin_a);
     }
@@ -276,8 +278,8 @@ __global__ void k_vis_qkv_rope_split(__nv_bfloat16 *Q, __nv_bfloat16 *K, __nv_bf
     {
         const int c0 = hd + h * D + k;
         const int c1 = c0 + rope_dim;
-        const float x0 = vis_bf16r(__bfloat162float(row[c0]) + __bfloat162float(bias[c0]));
-        const float x1 = vis_bf16r(__bfloat162float(row[c1]) + __bfloat162float(bias[c1]));
+        const float x0 = vis_bf16r(row[c0] + __bfloat162float(bias[c0]));
+        const float x1 = vis_bf16r(row[c1] + __bfloat162float(bias[c1]));
         K[dst_base + k]            = __float2bfloat16_rn(x0 * cos_a - x1 * sin_a);
         K[dst_base + k + rope_dim] = __float2bfloat16_rn(x1 * cos_a + x0 * sin_a);
     }
@@ -285,8 +287,8 @@ __global__ void k_vis_qkv_rope_split(__nv_bfloat16 *Q, __nv_bfloat16 *K, __nv_bf
     {
         const int c0 = 2 * hd + h * D + k;
         const int c1 = c0 + rope_dim;
-        V[dst_base + k]            = __float2bfloat16_rn(__bfloat162float(row[c0]) + __bfloat162float(bias[c0]));
-        V[dst_base + k + rope_dim] = __float2bfloat16_rn(__bfloat162float(row[c1]) + __bfloat162float(bias[c1]));
+        V[dst_base + k]            = __float2bfloat16_rn(row[c0] + __bfloat162float(bias[c0]));
+        V[dst_base + k + rope_dim] = __float2bfloat16_rn(row[c1] + __bfloat162float(bias[c1]));
     }
 }
 
@@ -386,13 +388,13 @@ __global__ void k_vis_unfold_bf16(__nv_bfloat16 *dst, const __nv_bfloat16 *src,
     }
 }
 
-// Add bias [cols] and apply exact erf GELU in-place on [rows, cols] BF16.
-__global__ void k_vis_bias_gelu_bf16(__nv_bfloat16 *x, const __nv_bfloat16 *bias, int rows, int cols) {
+// x = bf16(gelu(bf16(y + bias[c]))) with y the FP32 GEMM output [rows, cols]; exact erf GELU.
+__global__ void k_vis_bias_gelu_bf16(__nv_bfloat16 *x, const float *y, const __nv_bfloat16 *bias, int rows, int cols) {
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t)rows * cols;
     if (idx >= total) return;
     const int c = (int)(idx % cols);
-    const float v = vis_bf16r(__bfloat162float(x[idx]) + __bfloat162float(bias[c]));
+    const float v = vis_bf16r(y[idx] + __bfloat162float(bias[c]));
     const float g = 0.5f * v * (1.0f + erff(v * 0.7071067811865475244f));
     x[idx] = __float2bfloat16_rn(g);
 }
@@ -428,6 +430,21 @@ void vis_gemm_nt(cublasHandle_t blas, const __nv_bfloat16 *A, const __nv_bfloat1
                                A, CUDA_R_16BF, K,
                                &beta,
                                C, CUDA_R_16BF, N,
+                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "GemmEx");
+}
+
+// Row-major C [M, N] = A [M, K] @ B [N, K]^T (A, B BF16; C FP32; FP32 accumulate).
+void vis_gemm_nt_f32(cublasHandle_t blas, const __nv_bfloat16 *A, const __nv_bfloat16 *B, float *C,
+                     int M, int N, int K) {
+    const float alpha = 1.0f, beta = 0.0f;
+    ck_blas(vis_blas().gemm_ex(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                               N, M, K,
+                               &alpha,
+                               B, CUDA_R_16BF, K,
+                               A, CUDA_R_16BF, K,
+                               &beta,
+                               C, CUDA_R_32F, N,
                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
             "GemmEx");
 }
@@ -609,7 +626,7 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
     DevBuf d_patches((size_t)N * patch_in * 2);
     DevBuf d_x((size_t)N * D * 2);
     DevBuf d_xn((size_t)N * D * 2);
-    DevBuf d_qkv((size_t)N * 3 * D * 2);
+    DevBuf d_qkv((size_t)N * 3 * D * sizeof(float));  // FP32 output of the biased GEMMs (patch embed, wqkv, wo)
     DevBuf d_Q((size_t)H * N * head_dim * 2);
     DevBuf d_K((size_t)H * N * head_dim * 2);
     DevBuf d_V((size_t)H * N * head_dim * 2);
@@ -627,8 +644,8 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
                             cudaMemcpyHostToDevice, st), "upload patches");
     k_vis_f32_to_bf16<<<grid1d((size_t)N * patch_in), 256, 0, st>>>(
         d_patches.bf16(), d_patches_f32.f32(), (size_t)N * patch_in);
-    vis_gemm_nt(v->blas, d_patches.bf16(), v->patch_w.bf16(), d_x.bf16(), N, D, patch_in);
-    k_vis_add_bias_bf16<<<grid1d((size_t)N * D), 256, 0, st>>>(d_x.bf16(), v->patch_b.bf16(), N, D);
+    vis_gemm_nt_f32(v->blas, d_patches.bf16(), v->patch_w.bf16(), d_qkv.f32(), N, D, patch_in);
+    k_vis_add_bias_bf16<<<grid1d((size_t)N * D), 256, 0, st>>>(d_x.bf16(), d_qkv.f32(), v->patch_b.bf16(), N, D);
     ck_cuda(cudaStreamSynchronize(st), "patch embed sync");
     d_patches_f32.reset();
     d_patches.reset();
@@ -643,9 +660,9 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
 
         // Attention sub-block
         k_vis_rmsnorm_bf16<<<N, 256, 0, st>>>(d_xn.bf16(), d_x.bf16(), b.norm1.f32(), N, D, 1e-6f);
-        vis_gemm_nt(v->blas, d_xn.bf16(), b.wqkv_w.bf16(), d_qkv.bf16(), N, 3 * D, D);
+        vis_gemm_nt_f32(v->blas, d_xn.bf16(), b.wqkv_w.bf16(), d_qkv.f32(), N, 3 * D, D);
         k_vis_qkv_rope_split<<<dim3(N, H), head_dim / 2, 0, st>>>(
-            d_Q.bf16(), d_K.bf16(), d_V.bf16(), d_qkv.bf16(), b.wqkv_b.bf16(),
+            d_Q.bf16(), d_K.bf16(), d_V.bf16(), d_qkv.f32(), b.wqkv_b.bf16(),
             v->inv_freq.f32(), n_vit_h, n_vit_w, H, head_dim);
 
         // Chunked bidirectional SDPA with FP32 scores + BF16 Tensor Core GEMMs
@@ -680,8 +697,8 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
         }
 
         k_vis_hnd_to_nhd<<<grid1d((size_t)N * D), 256, 0, st>>>(d_xn.bf16(), d_O.bf16(), H, N, head_dim);
-        vis_gemm_nt(v->blas, d_xn.bf16(), b.wo_w.bf16(), d_tmp.bf16(), N, D, D);
-        k_vis_add_bias_res_bf16<<<grid1d((size_t)N * D), 256, 0, st>>>(d_x.bf16(), d_tmp.bf16(), b.wo_b.bf16(), N, D);
+        vis_gemm_nt_f32(v->blas, d_xn.bf16(), b.wo_w.bf16(), d_qkv.f32(), N, D, D);
+        k_vis_add_bias_res_bf16<<<grid1d((size_t)N * D), 256, 0, st>>>(d_x.bf16(), d_qkv.f32(), b.wo_b.bf16(), N, D);
 
         // MLP sub-block (SwiGLU, no bias)
         k_vis_rmsnorm_bf16<<<N, 256, 0, st>>>(d_xn.bf16(), d_x.bf16(), b.norm2.f32(), N, D, 1e-6f);
@@ -705,13 +722,14 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
     k_vis_unfold_bf16<<<grid1d((size_t)n_out * align_in), 256, 0, st>>>(
         d_unfold.bf16(), d_xn.bf16(), n_vit_h, n_vit_w, D, r, gh, gw);
 
+    DevBuf d_af((size_t)n_out * O * sizeof(float));  // FP32 output of aligner w1 / w2
     DevBuf d_a1((size_t)n_out * O * 2);
-    vis_gemm_nt(v->blas, d_unfold.bf16(), v->align_w1.bf16(), d_a1.bf16(), n_out, O, align_in);
-    k_vis_bias_gelu_bf16<<<grid1d((size_t)n_out * O), 256, 0, st>>>(d_a1.bf16(), v->align_b1.bf16(), n_out, O);
+    vis_gemm_nt_f32(v->blas, d_unfold.bf16(), v->align_w1.bf16(), d_af.f32(), n_out, O, align_in);
+    k_vis_bias_gelu_bf16<<<grid1d((size_t)n_out * O), 256, 0, st>>>(d_a1.bf16(), d_af.f32(), v->align_b1.bf16(), n_out, O);
 
     DevBuf d_aligned((size_t)n_out * O * 2);
-    vis_gemm_nt(v->blas, d_a1.bf16(), v->align_w2.bf16(), d_aligned.bf16(), n_out, O, O);
-    k_vis_add_bias_bf16<<<grid1d((size_t)n_out * O), 256, 0, st>>>(d_aligned.bf16(), v->align_b2.bf16(), n_out, O);
+    vis_gemm_nt_f32(v->blas, d_a1.bf16(), v->align_w2.bf16(), d_af.f32(), n_out, O, O);
+    k_vis_add_bias_bf16<<<grid1d((size_t)n_out * O), 256, 0, st>>>(d_aligned.bf16(), d_af.f32(), v->align_b2.bf16(), n_out, O);
 
     // 5. Assemble full image span [n_span, O] BF16 with delimiter embeddings
     DevBuf d_types((size_t)n_span * sizeof(int));
