@@ -842,12 +842,12 @@ uint64_t qw_ng_piece_sum(const uint8_t *p, size_t len, uint64_t w0) {
     return s;
 }
 
-// STBL_QW_NG_READ (default 1; 0: qw_ng_mem_load's copies from the mapping): the table's parts in pieces of 32 MiB read by pread on
+// STBL_QW_NG_READ (default 1; 0: qw_ng_mem_load's copies piece by piece): the table's parts in pieces of 32 MiB read by pread on
 // STBL_QW_NG_THREADS threads (default 8), each thread with two pinned buffers and a stream of its own: a piece is read (O_DIRECT where the
 // shard opens with it, the page cache untouched; else buffered, its pages dropped after) while the thread's previous one is copied to its
 // place in device memory (cudaMemcpyAsync). STBL_QW_NG_CHECK (default 1; 0 off): every piece summed on the host as it is read and on the
 // device after the copies (qw_ng_piece_sum, stbl_qw_ng_sum); a piece whose two sums differ stops the load. False (device memory as it was
-// before, the caller copies by the mapping) when the buffers, streams or descriptors cannot be had; a read or copy that fails throws.
+// before, the caller copies piece by piece) when the buffers, streams or descriptors cannot be had; a read or copy that fails throws.
 struct QwNgRead {
     int threads = 0, direct = 0, shards = 0;  // threads, shards opened with O_DIRECT, shards the parts are in
     size_t pieces = 0;
@@ -990,9 +990,9 @@ bool qw_ng_mem_read(stbl_model *m, QwLayer &y, size_t part, QwNgRead &o) {
 }
 
 // The n-gram table into device memory (s.ng_mem_bytes, qw_fit): qw_ng_mem_read's threads (STBL_QW_NG_READ, the default), or the parts in
-// their order, each copied from the shard's mapping in pieces of 256 MiB whose pages are dropped from the mapping and the page cache
-// right after (the table never sits in the page cache as a whole). The parts must be back to back in the table's row order (part k =
-// rows k R .. (k + 1) R - 1).
+// their order, each copied in pieces of 256 MiB (stbl_upload_range: through the uploads' stage, or from the shard's mapping with
+// STBL_UPLOAD_STAGE=0) whose pages are dropped from the mapping and the page cache right after (the table never sits in the page cache
+// as a whole). The parts must be back to back in the table's row order (part k = rows k R .. (k + 1) R - 1).
 void qw_ng_mem_load(stbl_model *m, QwLayer &y) {
     QwState &s = *qw_of(m);
     const StDir &f = m->f;
@@ -1017,11 +1017,12 @@ void qw_ng_mem_load(stbl_model *m, QwLayer &y) {
         for (size_t k = 0; k < y.ng.size(); k++) {
             const RowTable &r = y.ng[k];
             const uint8_t *src = f.map[r.shard[0]] + r.off[0];
+            const std::string what = "n-gram part " + std::to_string(k);
             const clk::time_point tk = clk::now();
             for (size_t at = 0; at < part; at += piece) {
                 const size_t len = std::min(piece, part - at);
                 const clk::time_point ta = clk::now();
-                CK(cudaMemcpy((uint8_t *)s.ng_mem + k * part + at, src + at, len, cudaMemcpyHostToDevice));
+                stbl_upload_range((uint8_t *)s.ng_mem + k * part + at, f, r.shard[0], r.off[0] + at, len, what.c_str());
                 const clk::time_point tb = clk::now();
                 const uintptr_t a = ((uintptr_t)(src + at) + pg - 1) / pg * pg, b = ((uintptr_t)(src + at + len)) / pg * pg;
                 if (b > a) madvise((void *)a, b - a, MADV_DONTNEED);
@@ -1046,7 +1047,7 @@ void qw_ng_mem_load(stbl_model *m, QwLayer &y) {
         snprintf(how, sizeof how, "STBL_QW_NG_READ: %zu pieces of 32 MiB read on %d threads, %d of %d shards O_DIRECT; STBL_QW_NG_CHECK: %s",
                  nr.pieces, nr.threads, nr.direct, nr.shards, nr.checked ? "every piece's sums equal on the host and the device" : "off");
     else
-        snprintf(how, sizeof how, "STBL_QW_NG_READ: %s, the mapping's copies", asked ? "no pinned buffers or streams" : "0");
+        snprintf(how, sizeof how, "STBL_QW_NG_READ: %s, the parts copied piece by piece", asked ? "no pinned buffers or streams" : "0");
     KqNgHash &e = s.ng_hash;
     e.ngram = s.c.ngram, e.heads = s.c.ngram_heads, e.eos = s.c.eos;
     for (int i = 0; i < s.c.ngram; i++) e.mult[i] = y.ng_mult[i];
