@@ -1894,8 +1894,12 @@ ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.e
 # has, else its highest: Qwen3.8-Flash-Next high, xhigh, max -> xhigh (its default), GLM-5.3-Flash medium -> high, xhigh -> max,
 # Hunyuan low, medium -> high, xhigh -> max. A model not here (DeepSeek-V4.1) has no levels: the effort changes nothing there.
 # Whether the turn then thinks is the model's chat.py's to say (Format.thinks), as for every thinking_mode.
-TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
-                    "hy_v4_flash": (("high", "max"), "thinking:{}")}
+TEMPLATE_EFFORTS = {
+    "deepseek_v41": (("low", "high", "max"), "thinking:{}"),
+    "qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"),
+    "glm5_next": (("low", "high", "max"), "thinking:{}"),
+    "hy_v4_flash": (("high", "max"), "thinking:{}"),
+}
 
 
 def template_effort(model_type, effort):
@@ -2006,6 +2010,8 @@ def think_mode(req, default_kwargs):
         raise ValueError(f"reasoning_effort must be a string, got {effort!r}")
     if et is False or (et is None and effort is None):
         return "chat"
+    if effort is not None and effort.lower() == "none":
+        return "thinking" if et is True else "chat"
     return "thinking" + (f":{effort}" if effort else "")
 
 
@@ -2252,14 +2258,15 @@ class Handler(BaseHTTPRequestHandler):
             "supported_parameters": params,
         }
         if has_thinking:
+            all_efforts = ["none", *efforts] if efforts else []
             card["supported_features"] = ["reasoning"]
             card["reasoning"] = {
                 "default_enabled": default_thinking,
-                **({"supported_efforts": efforts} if efforts else {}),
+                **({"supported_efforts": all_efforts} if all_efforts else {}),
             }
-            if efforts:
-                card["reasoning_levels"] = efforts
-                card["supported_reasoning_levels"] = [{"effort": e} for e in efforts]
+            if all_efforts:
+                card["reasoning_levels"] = all_efforts
+                card["supported_reasoning_levels"] = [{"effort": e} for e in all_efforts]
         return card
 
     def do_GET(self):
