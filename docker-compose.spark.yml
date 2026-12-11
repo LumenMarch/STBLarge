@@ -1,0 +1,136 @@
+# Hardened STBLarge deployment for DGX Spark (GB10, 256K context + prompt/KV caching).
+# Managed via ./start.sh and ./stop.sh (reads ./.env; copy .env.example to .env).
+name: stblarge-spark
+
+services:
+  stblarge:
+    image: ${STBL_IMAGE:-stblarge:spark}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CUDA_VERSION: ${CUDA_VERSION:-13.0.3}
+        ARCH: ${ARCH:-sm_121}
+        MAX_JOBS: ${MAX_JOBS:-8}
+        HOST_UID: ${STBL_UID:-1000}
+        HOST_GID: ${STBL_GID:-1000}
+        DEPS_HASH: ${DEPS_HASH:-unknown}
+        GIT_SHA: ${GIT_SHA:-unknown}
+    container_name: ${STBL_CONTAINER:-stblarge}
+    labels:
+      stblarge.recipe: stblarge-spark
+    user: "${STBL_UID:-1000}:${STBL_GID:-1000}"
+    init: true
+    stop_grace_period: ${STOP_GRACE_PERIOD:-60s}
+    restart: "${STBL_RESTART:-no}"
+    hostname: ${STBL_HOSTNAME:-stblarge}
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+      HF_HUB_OFFLINE: "1"
+      STBL_MODEL: ${STBL_MODEL:?set STBL_MODEL to an absolute host path}
+      STBL_CTX: ${STBL_CTX:-262144}
+      STBL_SESSION_BUDGET_GIB: ${STBL_SESSION_BUDGET_GIB:-8}
+      STBL_MAX_PREFIXES: ${STBL_MAX_PREFIXES:-8}
+      STBL_PREFIX_MIN: ${STBL_PREFIX_MIN:-64}
+      STBL_PREFILL_CHUNK_S: ${STBL_PREFILL_CHUNK_S:-3}
+      STBL_SLOT_SAVE_PATH: ${STBL_SLOT_SAVE_PATH:-/home/stbl/.cache/stblarge/slots}
+      STBL_RESERVE_GIB: ${STBL_RESERVE_GIB:-}
+      STBL_CACHE_MAX_GIB: ${STBL_CACHE_MAX_GIB:-}
+      STBL_SERVED_MODEL_NAME: ${STBL_SERVED_MODEL_NAME:-}
+      STBL_PARALLEL: ${STBL_PARALLEL:-1}
+      STBL_MESSAGE_CHECKPOINTS: ${STBL_MESSAGE_CHECKPOINTS:-0}
+      STBL_CONTEXT_SHIFT: ${STBL_CONTEXT_SHIFT:-0}
+      STBL_EXTRA_ARGS: ${STBL_EXTRA_ARGS:-}
+      STBL_API_KEY:
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        set -- "$$STBL_MODEL" \
+          --host 0.0.0.0 \
+          --port 8008 \
+          --no-download \
+          --no-convert \
+          --ctx "$$STBL_CTX" \
+          --session-budget-gib "$$STBL_SESSION_BUDGET_GIB" \
+          --max-prefixes "$$STBL_MAX_PREFIXES" \
+          --prefix-min "$$STBL_PREFIX_MIN" \
+          --prefill-chunk-s "$$STBL_PREFILL_CHUNK_S" \
+          --state-dir /home/stbl/.cache/stblarge
+        if [ -n "$${STBL_SLOT_SAVE_PATH:-}" ]; then
+          set -- "$$@" --slot-save-path "$$STBL_SLOT_SAVE_PATH"
+        fi
+        if [ -n "$${STBL_RESERVE_GIB:-}" ]; then
+          set -- "$$@" --reserve "$$STBL_RESERVE_GIB"
+        fi
+        if [ -n "$${STBL_CACHE_MAX_GIB:-}" ]; then
+          set -- "$$@" --cache-max-gib "$$STBL_CACHE_MAX_GIB"
+        fi
+        if [ -n "$${STBL_API_KEY:-}" ]; then
+          set -- "$$@" --api-key "$$STBL_API_KEY"
+        fi
+        if [ -n "$${STBL_SERVED_MODEL_NAME:-}" ]; then
+          set -- "$$@" --served-model-name
+          for _n in $$STBL_SERVED_MODEL_NAME; do
+            set -- "$$@" "$$_n"
+          done
+        fi
+        if [ "$${STBL_PARALLEL:-1}" -gt 1 ] 2>/dev/null; then
+          set -- "$$@" --parallel "$$STBL_PARALLEL"
+        fi
+        if [ "$${STBL_MESSAGE_CHECKPOINTS:-0}" = "1" ]; then
+          set -- "$$@" --message-checkpoints
+        fi
+        if [ "$${STBL_CONTEXT_SHIFT:-0}" = "1" ]; then
+          set -- "$$@" --context-shift
+        fi
+        if [ -n "$${STBL_EXTRA_ARGS:-}" ]; then
+          # shellcheck disable=SC2086
+          set -- "$$@" $$STBL_EXTRA_ARGS
+        fi
+        exec stblarge serve "$$@"
+    ports:
+      - "${STBL_BIND:-127.0.0.1}:${STBL_PORT:-8008}:8008"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    security_opt:
+      - seccomp=./docker/seccomp-io_uring.json
+    volumes:
+      - type: bind
+        source: ${STBL_MODEL:?set STBL_MODEL to an absolute host path}
+        target: ${STBL_MODEL:?set STBL_MODEL to an absolute host path}
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${STBL_CACHE_DIR:?set STBL_CACHE_DIR to an existing host directory}
+        target: /home/stbl/.cache/stblarge
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD
+        - /opt/venv/bin/python
+        - -c
+        - >-
+          import json, sys, urllib.request;
+          d = json.load(urllib.request.urlopen('http://127.0.0.1:8008/health', timeout=5));
+          sys.exit(0 if d.get('status') == 'ok' else 1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15m
+      start_interval: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
