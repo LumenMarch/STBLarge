@@ -9,8 +9,10 @@ checkpoint's (Qwen/Qwen3.8-Flash-Next @ 812d96e). The second is the first with a
 apply_chat_template's return_assistant_tokens_mask reads; they render their body unchanged, so both templates give the same text
 and share one encoder.
 
-Differences from the template, on input the engine does not take: images and videos raise (text only); a tool call's
-`arguments` given as a JSON string is parsed first (the template needs a mapping).
+Images: an image part renders as the template renders it ("<|vision_start|><|image_pad|><|vision_end|>"; serve.py expands the
+pad and puts the image in, vision_serve.py); one in a system message raises as the template does. Differences from the template,
+on input the engine does not take: videos raise; a tool call's `arguments` given as a JSON string is parsed first (the template
+needs a mapping).
 
 thinking_mode: "chat" is the template's enable_thinking=false (no reasoning instructions; the generation prompt ends with an empty
 thinking block "<think>\\n\\n</think>\\n\\n"); "thinking" keeps enable_thinking (default effort xhigh); "thinking:low",
@@ -52,8 +54,12 @@ def tojson(x):
     return json.dumps(x, ensure_ascii=False)
 
 
-def render_content(content):
-    """The template's render_content for text: a string as is, text items joined, None as empty."""
+VISION_IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
+
+
+def render_content(content, system=False):
+    """The template's render_content: a string as is, items joined (an image part as VISION_IMAGE; in a system message's content,
+    system=True, an image raises as the template does), None as empty. add_vision_id is never set: no "Picture k: "."""
     if isinstance(content, str):
         return content
     if content is None:
@@ -63,8 +69,13 @@ def render_content(content):
         for item in content:
             if not isinstance(item, dict):
                 raise ValueError("Unexpected item type in content.")
-            if "image" in item or "image_url" in item or item.get("type") == "image" or "video" in item or item.get("type") == "video":
-                raise NotImplementedError("images and videos: the engine runs Qwen3.8-Flash-Next text only")
+            if "image" in item or "image_url" in item or item.get("type") == "image":
+                if system:
+                    raise ValueError("System message cannot contain images.")
+                out.append(VISION_IMAGE)
+                continue
+            if "video" in item or item.get("type") == "video":
+                raise NotImplementedError("videos: the engine takes text and images")
             if "text" not in item:
                 raise ValueError("Unexpected item type in content.")
             out.append(item["text"])
@@ -97,12 +108,12 @@ def encode_7c4f1bc(msgs, tools=None, enable_thinking=True, effort=None, add_gene
             out.append("\n" + tojson(t))
         out.append("\n</tools>" + TOOLS_TEXT)
         if first_sys:
-            c = render_content(msgs[0].get("content")).strip()
+            c = render_content(msgs[0].get("content"), True).strip()
             if c:
                 out.append("\n\n" + c)
         out.append(IM_END + "\n")
     elif first_sys:
-        c = render_content(msgs[0].get("content")).strip()
+        c = render_content(msgs[0].get("content"), True).strip()
         if c:
             out.append(IM_START + "system\n" + (instr + "\n\n" if instr else "") + c + IM_END + "\n")
         elif instr:
