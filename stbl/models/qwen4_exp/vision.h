@@ -40,8 +40,8 @@ struct QvBlock {
 // STBL_QV_LN_THREADS (128 / 256 / 512), STBL_QV_LN_SWAP (0: the own side first), STBL_QV_GELU_FMA (0: unfused), STBL_QV_POS_SUM
 // (1: two pairs), STBL_QV_ROPE_HOST (1: the host's double cos / sin), STBL_QV_ATTN_PBF (1: the unnormalized softmax weights rounded
 // to BF16 before they multiply V, as the fused attention kernels do; 0: fp32), STBL_QV_ATTN (the attention kernel: 0 kernels_vision.cu's
-// kv_attention; 1 and 2 kernels_vattn.cu's: 1 the same arithmetic by query blocks and key tiles, its output bit for bit 0's; 2 the BF16
-// tensor-core form, with STBL_QV_ATTN_PBF=0 the kernel of 1).
+// kv_attention; 1 to 4 kernels_vattn.cu's: 1 the same arithmetic by query blocks and key tiles, its output bit for bit 0's; 2 the BF16
+// tensor-core form; 3 and 4 the same in FlashAttention-2's order and forms; 2 to 4 with STBL_QV_ATTN_PBF=0 the kernel of 1).
 struct QvSwitch {
     int ln_fma = 1, ln_threads = 128, ln_swap = 1, gelu_fma = 1, pos_sum = 0, rope_host = 0, attn_pbf = 1, attn = 0;
 };
@@ -87,7 +87,7 @@ void stbl_qv_gelu(float *x, size_t count, int erf_form, int fma, cudaStream_t st
 void stbl_qv_rope(float *qkv, const float *cosv, const float *sinv, int n, int heads, int hd, cudaStream_t st);
 // Non-causal attention within each image's segment (cu [segs + 1], positions): o [n][heads hd] from qkv [n][3][heads][hd].
 void stbl_qv_attention(float *o, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int pbf, cudaStream_t st);
-// The same by query blocks and key tiles (kernels_vattn.cu): mode 1 or 2 (QvSwitch attn).
+// The same by query blocks and key tiles (kernels_vattn.cu): mode 1 to 4 (QvSwitch attn).
 void stbl_qv_attention_tiled(float *o, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int pbf, int mode,
                              cudaStream_t st);
 

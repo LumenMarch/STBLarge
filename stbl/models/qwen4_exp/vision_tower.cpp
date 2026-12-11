@@ -158,7 +158,7 @@ extern "C" QvTower *stbl_qv_open(const char *dir, char *err, int errlen) {
         s.ln_swap = env_int("STBL_QV_LN_SWAP", d.ln_swap), s.gelu_fma = env_int("STBL_QV_GELU_FMA", d.gelu_fma);
         s.pos_sum = env_int("STBL_QV_POS_SUM", d.pos_sum), s.rope_host = env_int("STBL_QV_ROPE_HOST", d.rope_host);
         s.attn_pbf = env_int("STBL_QV_ATTN_PBF", d.attn_pbf), s.attn = env_int("STBL_QV_ATTN", d.attn);
-        if (s.attn < 0 || s.attn > 2) throw std::runtime_error("vision tower: STBL_QV_ATTN 0, 1 or 2");
+        if (s.attn < 0 || s.attn > 4) throw std::runtime_error("vision tower: STBL_QV_ATTN 0 to 4");
         if (s.ln_threads != 128 && s.ln_threads != 256 && s.ln_threads != 512) throw std::runtime_error("vision tower: STBL_QV_LN_THREADS 128, 256 or 512");
         qv_ck(cudaStreamCreateWithFlags(&o->st, cudaStreamNonBlocking), "stream");
         fprintf(stderr,

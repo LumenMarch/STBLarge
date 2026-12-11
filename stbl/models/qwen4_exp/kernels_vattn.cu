@@ -18,6 +18,16 @@
 //                    acc     fp32(acc x cf), then the MMA chain over the tile's keys in chunks of 16 in order: A = bf16(p) (round to
 //                            nearest even), B = V
 //                  o = bf16(acc / l). The order of the sum inside one MMA instruction is the hardware's.
+//   3, 4           kva_mma in FlashAttention-2's order and forms (its forward kernel's softmax.h with UNFUSE_FMA, as PyTorch builds
+//                  it; with PBF 0 the call runs kva_rows, as 2): the key tiles from the segment's last to its first; per tile and
+//                  query row
+//                    S       as 2, unscaled; mt = fmaxf over the tile's keys of S (the same lanes and shuffles); mn = fmaxf(m, mt)
+//                    cf      tiles after the first: exp2f(fp32(m - mn) x sl2), sl2 = fp32(scale x log2 e)
+//                    p       exp2f(fp32(S x sl2) - ms), ms = fp32(mn x sl2) (+0 when mn is -inf); +0 past the segment's end
+//                    l       each lane its own sum, never shuffled until the end: the first tile p0 + p1 + ... (its 16 values in
+//                            order), later tiles fma(l, cf, p0) + p1 + ... (3) or fp32(l x cf) + p0 + ... (4)
+//                    acc     tiles after the first fp32(acc x cf), then the MMA chain over P as 2
+//                  l = (l + its lane xor 2) + its lane xor 1; o = bf16(acc x inv), inv = 1 / l (1 when l is 0 or NaN).
 // Blocks: the segments' query blocks one after another in segment order (kva_seg); a block's queries and keys all belong to one
 // segment. Sizes: a warp's 16 query rows are the MMA's M; the key tile is 4 MMA K chunks of 16; both kernels' shared memory stays
 // under the default 48 KiB for every head dim the tower takes (hd <= 96, hd % 4 == 0: vision_tower.cpp). The row strides of the BF16
@@ -118,9 +128,10 @@ __global__ void __launch_bounds__(32 * kRowsWarps) kva_rows(float *o, const floa
 }
 
 // kC: head-dim chunks of 16 (hd <= 16 kC). Lane (gr, t) = (lane / 4, lane % 4): query rows gr and gr + 8 of its warp's 16; the MMA
-// fragments as kernels_vision.cu kv_gemm reads them.
-template <int kC>
-__global__ void __launch_bounds__(32 * kMmaWarps) kva_mma(float *o, const float *qkv, const int *cu, int segs, int heads, int hd, float scale) {
+// fragments as kernels_vision.cu kv_gemm reads them. kForm: 0 the form of 2, 1 and 2 those of 3 and 4.
+template <int kC, int kForm>
+__global__ void __launch_bounds__(32 * kMmaWarps) kva_mma(float *o, const float *qkv, const int *cu, int segs, int heads, int hd, float scale,
+                                                         float sl2) {
     pdl_wait();
     int j0, j1, q0;
     if (!kva_seg(cu, segs, kMmaQ, j0, j1, q0)) return;
@@ -145,8 +156,9 @@ __global__ void __launch_bounds__(32 * kMmaWarps) kva_mma(float *o, const float 
 #pragma unroll
     for (int u = 0; u < 2 * kC; u++) acc[u][0] = acc[u][1] = acc[u][2] = acc[u][3] = 0.f;
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-    for (int t0 = j0; t0 < j1; t0 += kMmaKeys) {
-        const int nk = min(kMmaKeys, j1 - t0);
+    const int tiles = (j1 - j0 + kMmaKeys - 1) / kMmaKeys;
+    for (int it = 0; it < tiles; it++) {
+        const int t0 = j0 + kMmaKeys * (kForm ? tiles - 1 - it : it), nk = min(kMmaKeys, j1 - t0);
         __syncthreads();  // the tile before is read
         for (int x = threadIdx.x; x < kMmaKeys * (kD / 2); x += 32 * kMmaWarps) {
             const int j = x / (kD / 2), d = 2 * (x % (kD / 2));
@@ -176,36 +188,56 @@ __global__ void __launch_bounds__(32 * kMmaWarps) kva_mma(float *o, const float 
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 const bool in = 8 * nt + 2 * t + (e & 1) < nk;
-                s[nt][e] = in ? __fmul_rn(s[nt][e], scale) : -INFINITY;
+                s[nt][e] = in ? (kForm ? s[nt][e] : __fmul_rn(s[nt][e], scale)) : -INFINITY;
                 if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[nt][e]);
             }
-        float mn[2], cf[2], ts[2] = {0.f, 0.f};
+        float mn[2], cf[2], ms[2], ts[2] = {0.f, 0.f};
 #pragma unroll
         for (int r = 0; r < 2; r++) {
             mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
             mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
             mn[r] = fmaxf(m[r], mt[r]);
-            cf[r] = m[r] == -INFINITY ? 0.f : expf(__fsub_rn(m[r], mn[r]));
+            if (kForm) {
+                cf[r] = it ? exp2f(__fmul_rn(__fsub_rn(m[r], mn[r]), sl2)) : 0.f;
+                ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
+            } else {
+                cf[r] = m[r] == -INFINITY ? 0.f : expf(__fsub_rn(m[r], mn[r]));
+            }
             m[r] = mn[r];
         }
 #pragma unroll
         for (int nt = 0; nt < kMmaKeys / 8; nt++)
 #pragma unroll
             for (int e = 0; e < 4; e++) {
-                const float p = 8 * nt + 2 * t + (e & 1) < nk ? expf(__fsub_rn(s[nt][e], mn[e >> 1])) : 0.f;
-                s[nt][e] = p;
-                ts[e >> 1] = __fadd_rn(ts[e >> 1], p);
+                const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                const int r = e >> 1;
+                if (kForm) {
+                    const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[nt][e], sl2), ms[r])) : 0.f;
+                    s[nt][e] = p;
+                    if (nt == 0 && (e & 1) == 0)  // the lane's first value of the row: the tile's l starts here
+                        l[r] = !it ? p : kForm == 1 ? __fmaf_rn(l[r], cf[r], p) : __fadd_rn(__fmul_rn(l[r], cf[r]), p);
+                    else
+                        l[r] = __fadd_rn(l[r], p);
+                } else {
+                    const float p = in ? expf(__fsub_rn(s[nt][e], mn[r])) : 0.f;
+                    s[nt][e] = p;
+                    ts[r] = __fadd_rn(ts[r], p);
+                }
             }
+        if (!kForm) {
 #pragma unroll
-        for (int r = 0; r < 2; r++) {
-            ts[r] = __fadd_rn(ts[r], __shfl_xor_sync(0xffffffffu, ts[r], 1));
-            ts[r] = __fadd_rn(ts[r], __shfl_xor_sync(0xffffffffu, ts[r], 2));
-            l[r] = __fadd_rn(__fmul_rn(l[r], cf[r]), ts[r]);
+            for (int r = 0; r < 2; r++) {
+                ts[r] = __fadd_rn(ts[r], __shfl_xor_sync(0xffffffffu, ts[r], 1));
+                ts[r] = __fadd_rn(ts[r], __shfl_xor_sync(0xffffffffu, ts[r], 2));
+                l[r] = __fadd_rn(__fmul_rn(l[r], cf[r]), ts[r]);
+            }
         }
+        if (!kForm || it) {
 #pragma unroll
-        for (int u = 0; u < 2 * kC; u++)
+            for (int u = 0; u < 2 * kC; u++)
 #pragma unroll
-            for (int e = 0; e < 4; e++) acc[u][e] = __fmul_rn(acc[u][e], cf[e >> 1]);
+                for (int e = 0; e < 4; e++) acc[u][e] = __fmul_rn(acc[u][e], cf[e >> 1]);
+        }
 #pragma unroll
         for (int kc = 0; kc < kMmaKeys / 16; kc++) {
             const uint32_t a0 = kva_pack(bf16r(s[2 * kc][0]), bf16r(s[2 * kc][1])), a1 = kva_pack(bf16r(s[2 * kc][2]), bf16r(s[2 * kc][3]));
@@ -218,24 +250,39 @@ __global__ void __launch_bounds__(32 * kMmaWarps) kva_mma(float *o, const float 
             }
         }
     }
+    float inv[2];
+    if (kForm) {
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 2));
+            l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 1));
+            inv[r] = l[r] == 0.f || l[r] != l[r] ? 1.f : __fdiv_rn(1.f, l[r]);
+        }
+    }
 #pragma unroll
     for (int u = 0; u < 2 * kC; u++) {
         const int d = 8 * u + 2 * t;
         if (d >= hd) break;
         if (l0) {
             float *y = o + (size_t)r0 * heads * hd + (size_t)h * hd + d;
-            y[0] = bf16r(__fdiv_rn(acc[u][0], l[0])), y[1] = bf16r(__fdiv_rn(acc[u][1], l[0]));
+            if (kForm) y[0] = bf16r(__fmul_rn(acc[u][0], inv[0])), y[1] = bf16r(__fmul_rn(acc[u][1], inv[0]));
+            else y[0] = bf16r(__fdiv_rn(acc[u][0], l[0])), y[1] = bf16r(__fdiv_rn(acc[u][1], l[0]));
         }
         if (l1) {
             float *y = o + (size_t)r1 * heads * hd + (size_t)h * hd + d;
-            y[0] = bf16r(__fdiv_rn(acc[u][2], l[1])), y[1] = bf16r(__fdiv_rn(acc[u][3], l[1]));
+            if (kForm) y[0] = bf16r(__fmul_rn(acc[u][2], inv[1])), y[1] = bf16r(__fmul_rn(acc[u][3], inv[1]));
+            else y[0] = bf16r(__fdiv_rn(acc[u][2], l[1])), y[1] = bf16r(__fdiv_rn(acc[u][3], l[1]));
         }
     }
 }
 
 template <int kC>
-void kva_mma_launch(float *o, const float *qkv, const int *cu, int segs, int n, int heads, int hd, float scale, cudaStream_t st) {
-    launch(kva_mma<kC>, dim3((unsigned)(GRID(n, kMmaQ) + segs), (unsigned)heads), 32 * kMmaWarps, 0, st, o, qkv, cu, segs, heads, hd, scale);
+void kva_mma_launch(float *o, const float *qkv, const int *cu, int segs, int n, int heads, int hd, float scale, int mode, cudaStream_t st) {
+    const dim3 grid((unsigned)(GRID(n, kMmaQ) + segs), (unsigned)heads);
+    const float sl2 = (float)((double)scale * 1.4426950408889634074);  // FlashAttention's scale_softmax_log2: softmax_scale * M_LOG2E
+    if (mode == 2) launch(kva_mma<kC, 0>, grid, 32 * kMmaWarps, 0, st, o, qkv, cu, segs, heads, hd, scale, sl2);
+    else if (mode == 3) launch(kva_mma<kC, 1>, grid, 32 * kMmaWarps, 0, st, o, qkv, cu, segs, heads, hd, scale, sl2);
+    else launch(kva_mma<kC, 2>, grid, 32 * kMmaWarps, 0, st, o, qkv, cu, segs, heads, hd, scale, sl2);
 }
 
 }  // namespace
@@ -243,16 +290,16 @@ void kva_mma_launch(float *o, const float *qkv, const int *cu, int segs, int n, 
 extern "C" void stbl_qv_attention_tiled(float *o, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int pbf, int mode,
                                         cudaStream_t st) {
     if (hd > kRowsMaxHd || hd <= 0 || hd % 4) throw std::runtime_error("stbl_qv_attention_tiled: head dim " + std::to_string(hd));
-    if (mode != 1 && mode != 2) throw std::runtime_error("stbl_qv_attention_tiled: mode " + std::to_string(mode) + " (1 or 2)");
+    if (mode < 1 || mode > 4) throw std::runtime_error("stbl_qv_attention_tiled: mode " + std::to_string(mode) + " (1 to 4)");
     const float scale = (float)(1.0 / sqrt((double)hd));  // kv_attention's
-    if (mode == 2 && pbf) {
+    if (mode >= 2 && pbf) {
         switch ((hd + 15) / 16) {
-            case 1: kva_mma_launch<1>(o, qkv, cu, segs, n, heads, hd, scale, st); break;
-            case 2: kva_mma_launch<2>(o, qkv, cu, segs, n, heads, hd, scale, st); break;
-            case 3: kva_mma_launch<3>(o, qkv, cu, segs, n, heads, hd, scale, st); break;
-            case 4: kva_mma_launch<4>(o, qkv, cu, segs, n, heads, hd, scale, st); break;
-            case 5: kva_mma_launch<5>(o, qkv, cu, segs, n, heads, hd, scale, st); break;
-            default: kva_mma_launch<6>(o, qkv, cu, segs, n, heads, hd, scale, st); break;
+            case 1: kva_mma_launch<1>(o, qkv, cu, segs, n, heads, hd, scale, mode, st); break;
+            case 2: kva_mma_launch<2>(o, qkv, cu, segs, n, heads, hd, scale, mode, st); break;
+            case 3: kva_mma_launch<3>(o, qkv, cu, segs, n, heads, hd, scale, mode, st); break;
+            case 4: kva_mma_launch<4>(o, qkv, cu, segs, n, heads, hd, scale, mode, st); break;
+            case 5: kva_mma_launch<5>(o, qkv, cu, segs, n, heads, hd, scale, mode, st); break;
+            default: kva_mma_launch<6>(o, qkv, cu, segs, n, heads, hd, scale, mode, st); break;
         }
         return;
     }
