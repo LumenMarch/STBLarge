@@ -13,7 +13,10 @@ too): a conversation that does not fit drops its earliest turns (usage.context_s
 the system prefix; its output then answers the shorter conversation. stop (strings, also across tokens) and stop_token_ids end it
 with the token that completes one: the text ends before the string (a stream never shows it), finish_reason "stop",
 stop_reason the string or the id. n choices run one after the other; logprobs / top_logprobs (<= 20) give the model's own
-log probabilities (before temperature); a "model" that is not one of --served-model-name's is a 404; images are a 400.
+log probabilities (before temperature); a "model" that is not one of --served-model-name's is a 404. Images (image parts as
+data URLs or base64) on a model whose directory has a vision_serve.py (models/qwen4_exp), one request at a time; a 400 that says
+why on any other model, on a checkpoint its model.json does not mark images_checked, with --parallel N above 1, and for an
+http(s) URL.
 response_format json_schema / json_object: the content is kept in the JSON the schema allows (json_constraint.py, which lists
 the keywords taken; others are a 400), token by token from the full logits, drafts verified as usual; in thinking mode from the
 end of the reasoning on. The same for vLLM's structured_outputs {choice, regex, grammar, json, json_object} (and its older
@@ -49,7 +52,7 @@ on start it reads them back into free cache slots between requests.
 POST /v1/completions: a raw text prompt (no chat encoding), a new sequence each request, stream or not.
 POST /v1/responses (OpenAI Responses API; GET / DELETE /v1/responses/{id}): on the chat path (responses_api.py lists what it
 takes); previous_response_id reads the conversation of a response kept in memory (--responses-store).
-POST /v1/messages (Anthropic Messages API: system, messages with text / tool_use / tool_result blocks, tools, thinking,
+POST /v1/messages (Anthropic Messages API: system, messages with text / image / tool_use / tool_result blocks, tools, thinking,
 tool_choice, stop_sequences, temperature / top_p / top_k, output_config format (or output_format) json_schema and effort (as
 the template's level: TEMPLATE_EFFORTS), stream; serve's own keys as on /v1/responses: seed, min_p, penalties, DRY / XTC /
 mirostat, structured outputs, ...; chat's response_format and reasoning_effort) and /v1/messages/count_tokens go through the
@@ -127,6 +130,17 @@ def parse_body(body):
     return json.loads(body.decode("utf-8-sig") if body else "{}")
 
 
+MEDIA_TYPES = ("image", "image_url", "input_image", "video", "video_url", "audio", "audio_url", "input_audio")
+
+
+def media_parts(msgs):
+    """The types of the image, video and audio parts in the messages' content lists (a part of such a type, or one with an image /
+    image_url key as the chat templates test), in order."""
+    return [p.get("type") or ("image" if "image" in p else "image_url") for m in msgs if isinstance(m, dict)
+            and isinstance(m.get("content"), (list, tuple)) for p in m["content"]
+            if isinstance(p, dict) and (p.get("type") in MEDIA_TYPES or "image" in p or "image_url" in p)]
+
+
 def check_calls(msgs):
     """A ValueError (400) for an assistant tool call whose id, type or function name is not a string (OpenAI's types)."""
     for i, m in enumerate(msgs):
@@ -157,12 +171,15 @@ class Session:
     turn: the last generated one, and the end token after a cut turn); state, its saved engine state while another session has
     the engine (None while it has it, or before it starts); msgs / tools / think: the request it last answered; ckpt: the saved
     state at the end of its last prompt's history (before the generation prompt), of the tokens ckpt_ids (None: none); marks
-    (--message-checkpoints): saved states at earlier message boundaries, [(tokens, state)] shortest first."""
+    (--message-checkpoints): saved states at earlier message boundaries, [(tokens, state, imgs)] shortest first. imgs /
+    ckpt_imgs (and a mark's imgs): the images among hist / ckpt_ids (a mark's tokens), spans (slot, n, key, grid) in slot order
+    (vision_serve.py)."""
 
     def __init__(self, sid):
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
         self.pending, self.state, self.turns, self.hist = [], None, 0, array("i")
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
+        self.imgs, self.ckpt_imgs = [], []
 
 
 class Sessions:
@@ -186,28 +203,31 @@ class Sessions:
     def pop(self, sid):
         return self.items.pop(sid, None)
 
-    def by_tokens(self, ids, among=None):
+    def by_tokens(self, ids, among=None, imgs=()):
         """(session, at_checkpoint) for the longest prefix of ids (a prompt that repeats a conversation so far, as clients
         that resend the whole history send it) among the sessions' tokens (at_checkpoint False), their checkpoints' (True) and
-        their message checkpoints' (the mark: (tokens, state)); (None, False) for none. among: only these sessions."""
+        their message checkpoints' (the mark: (tokens, state, imgs)); (None, False) for none. among: only these sessions. imgs:
+        the prompt's image spans; a prefix matches only with the same images in it (one picture's placeholders are the same ids
+        as another's of its size)."""
         ids, best, n_best, at = array("i", ids), None, -1, False
+        same = lambda have, n: have == [x for x in imgs if x[0] < n]  # noqa: E731
         for s in self.items.values() if among is None else among:
             n = len(s.hist)
-            if s.pending and n_best < n <= len(ids) and ids[:n] == s.hist:
+            if s.pending and n_best < n <= len(ids) and ids[:n] == s.hist and same(s.imgs, n):
                 best, n_best, at = s, n, False
             n = len(s.ckpt_ids)
-            if s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids:
+            if s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids and same(s.ckpt_imgs, n):
                 best, n_best, at = s, n, True
             for mk in s.marks:
                 n = len(mk[0])
-                if n_best < n < len(ids) and ids[:n] == mk[0]:
+                if n_best < n < len(ids) and ids[:n] == mk[0] and same(mk[2], n):
                     best, n_best, at = s, n, mk
         return best, at
 
     def stored_bytes(self):
         return (sum(s.state.nbytes for s in self.items.values() if s.state is not None)
                 + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values())
-                + sum(b.nbytes for s in self.items.values() for _, b in s.marks))
+                + sum(mk[1].nbytes for s in self.items.values() for mk in s.marks))
 
     def trim(self, keep):
         """Drops the least recently used snapshots past max_prefixes; then, past the budget: message checkpoints (all of the least
@@ -784,6 +804,7 @@ class Engine:
                          "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0, "not_saved": 0,
                          "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
         self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
+        self.vis = None  # the model's images (models/<model_type>/vision_serve.py Images), made by the first image request
         self.load_prefixes()
         # --message-checkpoints: saved states at message boundaries (mark_cuts); a state's bytes are s0 + s1 * positions, s0
         # measured here (the engine is empty after load_prefixes), s1 from each state saved at a mark
@@ -1013,17 +1034,23 @@ class Engine:
         if self.cur is not None and self.cur is not sess and self.sessions.get(self.cur.sid) is self.cur:
             self.cur.state = self.save_state()
         self.cur = None
-        if isinstance(at_checkpoint, tuple):  # a message checkpoint (tokens, state)
+        if isinstance(at_checkpoint, tuple):  # a message checkpoint (tokens, state, imgs)
             self.load_state(at_checkpoint[1])
             sess.state, sess.hist, sess.pending = None, array("i", at_checkpoint[0]), []
+            sess.imgs = list(at_checkpoint[2])
         elif at_checkpoint:
             self.load_state(sess.ckpt)
             sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []
+            sess.imgs = list(sess.ckpt_imgs)
         elif sess.state is not None:
             self.load_state(sess.state)
             sess.state = None
         else:
             self.lib.stbl_reset(self.m)
+        if sess.imgs and self.vis is None:  # a conversation restored from its files (session_files.py) before any image request
+            self.vis = model_registry.vision_module(CKPT).Images(CKPT, self.lib, self.m)
+        if self.vis is not None:
+            self.vis.sync(sess.imgs)  # the engine's image set follows its sequence (a saved state holds none)
         self.cur = sess
         self.trim()
 
@@ -1085,19 +1112,19 @@ class Engine:
             lo, hi = (lo, mid) if cost(mid) <= room else (mid + 1, hi)
         return lo
 
-    def mark_cuts(self, sess, M, think, text, full, pos0, ckpt_at):
+    def mark_cuts(self, sess, M, think, text, full, pos0, ckpt_at, imgs=()):
         """The message boundaries of prompt M (encoded text, tokens full) past the tokens the engine has (pos0) and before its
         history end (pos0 + ckpt_at, else the prompt's end), at least mark_gap() tokens apart (from sess's last message checkpoint
         before pos0, else the start, and from each other; the latest boundary alone while the gap is not known): the cuts in the
         tokens fed where turn() saves message checkpoints.
         A boundary is the end of the history of M's first j messages, taken where its tokens begin the prompt's (positions
-        estimated from its length in characters first, the chosen ones encoded and checked; on a model that makes its own ids,
-        the history's ids from its encoder, none without its history_ids)."""
+        estimated from its length in characters first, the chosen ones encoded, their images (imgs: the prompt's) expanded, and
+        checked; on a model that makes its own ids, the history's ids from its encoder, none without its history_ids)."""
         G = self.mark_gap()
         end = pos0 + ckpt_at if ckpt_at else len(full)
         if G == 0 or end <= pos0 + 1:
             return ()
-        cands, prev, n, nat = [], None, 0, self.E.native_ids
+        cands, prev, n, k, nat = [], None, 0, 0, self.E.native_ids  # k: the images before the boundary
         for j in range(1, len(M)):
             try:
                 h = self.native(self.E.history_ids, M[:j], think) if nat else self.E.history(M[:j], think)
@@ -1109,8 +1136,13 @@ class Engine:
                 continue
             if not h or not text.startswith(h):
                 continue
-            n = n + len(self.tok.encode(h[len(prev):], add_special_tokens=False)) if prev is not None and h.startswith(prev) \
-                else len(self.tok.encode(h))  # its position, from the boundary before (the chosen ones are checked whole)
+            piece = self.tok.encode(h[len(prev):], add_special_tokens=False) if prev is not None and h.startswith(prev) else None
+            if piece is None:
+                piece, n, k = self.tok.encode(h), 0, 0
+            n += len(piece)  # its position, from the boundary before (the chosen ones are checked whole)
+            if imgs:  # an image's placeholders, not its one pad
+                kn = self.npad(piece)
+                n, k = n + sum(self.vis.tokens(i) - 1 for i in list(imgs)[k:k + kn]), k + kn
             prev = h
             if pos0 < n < end:
                 cands.append((n, h))
@@ -1120,7 +1152,11 @@ class Engine:
         for est, h in cands:
             if G is not None and est - last < G:
                 continue
-            hb = h if nat else self.tok.encode(h)
+            if nat:
+                hb = h
+            else:
+                hb = self.tok.encode(h)
+                hb = self.expand(hb, list(imgs)[:self.npad(hb)])
             if pos0 < len(hb) < end and full[:len(hb)] == hb:
                 cuts.append(len(hb) - pos0)
                 last = len(hb)
@@ -1132,7 +1168,8 @@ class Engine:
         return n_history - pos0
 
     # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
-    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False):
+    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False,
+             spans=(), imgs=()):
         """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused.
         marks (--message-checkpoints): cuts in the tokens fed (message boundaries) where the state is saved as one of sess's
         message checkpoints, the prefill going on from there (as with ckpt_at).
@@ -1144,7 +1181,9 @@ class Engine:
         stream: this request streams (with chunk_streams_only, the server's rule, only then a long prefill goes in pieces); it
         is the turn's own, never left from an earlier request.
         stopper: a Stopper; the turn ends with the token that completes a stop string or is a stop id (the engine keeps
-        nothing past it)."""
+        nothing past it).
+        spans, imgs: the images among ids (vision_serve.py spans, their Images): their features go into the engine's set first,
+        with those of sess's images that a stopped prefill left not wholly fed (imgs holds them too: the request sends them again)."""
         feed = sess.pending + ids
         light = self.light(ch)
         step_ch = self.step_light if light else self.step_gpu if self.on_gpu(ch) else self.step_pick
@@ -1156,6 +1195,10 @@ class Engine:
             if ch.proc is not None:
                 ch.proc.prompt = list(sess.hist[:pos0]) + feed
         t0 = time.time()
+        all_imgs = sess.imgs + list(spans)
+        todo = [x for x in all_imgs if x[0] + x[1] > pos0]  # the images not wholly in the engine yet
+        if todo:
+            self.vis.feed(todo, imgs)
         ck_s = 0.0
         self.pf_alive, self.pf_stream = alive, stream  # a long prefill goes in pieces, alive() asked between them
         try:
@@ -1164,12 +1207,13 @@ class Engine:
                 for c in sorted({c for c in marks if 0 < c < len(feed)} | ({ckpt_at} if 0 < ckpt_at < len(feed) else set())):
                     self.prefill(feed[prev:c])
                     prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
+                    imgs_c = [x for x in all_imgs if x[0] + x[1] <= len(ids_c)]
                     if c == ckpt_at:
-                        sess.ckpt, sess.ckpt_ids = None, ids_c
+                        sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs = None, ids_c, imgs_c
                         sess.ckpt = self.save_state()
                     else:
                         buf = self.save_state()
-                        sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf)], key=lambda mk: len(mk[0]))
+                        sess.marks = sorted([mk for mk in sess.marks if mk[0] != ids_c] + [(ids_c, buf, imgs_c)], key=lambda mk: len(mk[0]))
                         first, self.mark_s[1] = self.mark_s[1] is None, (buf.nbytes - self.mark_s[0]) / max(len(ids_c), 1)
                         if first and self.mark_gap() == 0:
                             log(f"message checkpoints: none more are saved: --session-budget-gib {self.budget / GiB:g} leaves no room for "
@@ -1183,6 +1227,7 @@ class Engine:
                 self.prefill(feed[:ckpt_at])
                 t1 = time.time()
                 sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
+                sess.ckpt_imgs = [x for x in all_imgs if x[0] + x[1] <= len(sess.ckpt_ids)]
                 sess.ckpt = self.save_state()
                 self.trim()
                 ck_s = time.time() - t1
@@ -1190,6 +1235,9 @@ class Engine:
             else:
                 out = [prefill(feed)]
         except PrefillStopped:
+            sess.imgs = all_imgs  # those not wholly fed: their features again with the next turn (todo)
+            if todo:
+                self.vis.done(self.pos())
             return self.prefill_stopped(sess, feed, ids, pos0, fed_before, time.time() - t0, ck_s)
         finally:
             self.pf_alive, self.pf_stream = None, False
@@ -1200,6 +1248,9 @@ class Engine:
         sess.pending = []  # fed; if the decode fails the session is dropped by the caller
         if ch is not None:
             ch.out = out  # grows with the turn (out += ... below)
+        sess.imgs = all_imgs
+        if todo:
+            self.vis.done(self.pos())  # their features are in the caches now
         h0, m0 = self.misses()
         passes, cost, draft_avg = 0, VerifyCost(), 0.022
         self.turn_prompt = (pos0 + len(feed), pos0 - fed_before)  # (prompt tokens, cached), for a stream's first event
@@ -1277,7 +1328,7 @@ class Engine:
               "decode_tok_s": round((len(out) - 1) / dec_s, 3) if dec_s > 0 else None, "passes": passes,
               "misses_per_token": round((m1 - m0) / max(len(out) - 1, 1), 2), "eos": out[-1] in self.eos_ids, "stopped": stopped,
               "stop_reason": stopper.hit if stopped == "stop" else None,
-              "pos": self.pos() + len(sess.pending)}
+              "pos": self.pos() + len(sess.pending), **({"images": len(spans)} if spans else {})}
         if ch is not None and ch.gpu[0]:
             st["sample_gpu"] = dict(zip(("rounds", "full_head_rounds", "rows_valued", "candidates"), ch.gpu))
         if ch is not None and ch.r:
@@ -1345,6 +1396,7 @@ class Engine:
             m2 = msgs[:head] + msgs[j:]
             M2 = self.with_tools(m2, tools)[0]
             k = len(self.native(self.E.encode_ids, M2, think) if self.E.native_ids else self.tok.encode(self.enc(M2, think)))
+            k += sum(self.vis.tokens(i) - 1 for i in self.images_of(M2))  # an image takes its placeholders, not the one pad
             if k <= target and (cap is None or k + cap <= n):
                 return m2, {"dropped_messages": j - head, "dropped_tokens": n0 - k}
         return msgs, None
@@ -1416,6 +1468,30 @@ class Engine:
         except SHAPE_ERRORS as e:
             raise ValueError(f"messages: a value the chat format cannot read ({type(e).__name__}: {e})") from None
 
+    # ---- images (the model's vision_serve.py)
+    def images_of(self, msgs):
+        """the prompt's images in the chat template's order (prepared: decoded, resized, patched); [] for none. On a model without
+        vision_serve.py any image, video or audio part is a ValueError (media_parts)."""
+        mod = model_registry.vision_module(CKPT) if any(isinstance(m.get("content"), (list, tuple)) for m in msgs) else None
+        if mod is None and media_parts(msgs):
+            raise ValueError(f"{media_parts(msgs)[0]} parts: {model_registry.images_refused(CKPT)}")
+        srcs = mod.sources(msgs) if mod is not None else []
+        if not srcs:
+            return []
+        if self.vis is None:
+            why = model_registry.images_refused(CKPT)
+            if why:
+                raise ValueError(f"images: {why}")
+            self.vis = mod.Images(CKPT, self.lib, self.m)
+        return self.vis.prepare(srcs)
+
+    def expand(self, ids, imgs):
+        return self.vis.expand(ids, imgs) if imgs else ids
+
+    def npad(self, ids):
+        """image placeholders in ids (one an image before expansion)"""
+        return 0 if self.vis is None else sum(1 for i in ids if i == self.vis.cfg.image_token_id)
+
     @staticmethod
     def with_tools(msgs, tools):
         if not tools:
@@ -1457,6 +1533,7 @@ class Engine:
                                  else None)
         M, off = self.with_tools(msgs, tools)
         old = self.store.get(sid) if given else None
+        imgs = self.images_of(M)  # before the template renders them: a model without images refuses them all alike
         ids, how, text = None, None, self.enc(M, think)
         cont, nat = bool(req.get("continue_final_message")), self.E.native_ids
         if cont:  # vLLM's: the last (assistant) message is the start of the reply, continued
@@ -1465,7 +1542,7 @@ class Engine:
                 raise ValueError("continue_final_message: the last message must be the assistant's")
             text = text[:i]
         # the model's own encoder's ids (its segments tokenized one by one) where it makes them, not the text's
-        full = self.native_prompt(M, think, cont) if nat else self.tok.encode(text)
+        full = self.native_prompt(M, think, cont) if nat else self.expand(self.tok.encode(text), imgs)
         shift = None
         on = self.shift_on if req.get("context_shift") is None else bool(req["context_shift"])
         if on and len(full) + (cap or 0) > self.max_len():
@@ -1473,13 +1550,16 @@ class Engine:
             if shift:
                 M, off = self.with_tools(msgs, tools)
                 text = self.enc(M, think)
-                full = self.native_prompt(M, think, cont) if nat else self.tok.encode(text)
+                imgs = self.images_of(M)
+                full = self.native_prompt(M, think, cont) if nat else self.expand(self.tok.encode(text), imgs)
                 log(f"{sid}: context shift: dropped the first {shift['dropped_messages']} messages after the system prompt "
                     f"({shift['dropped_tokens']} tokens), {len(full)} left")
+        spans = self.vis.spans(full, imgs) if imgs else []
         self.limit(len(full), cap)  # before any session is touched (the turn checks the exact length again)
         ckpt_at, marks = 0, ()
         if ids is None:  # a named conversation: only its own session's tokens and checkpoints are looked at
-            hit, at = (self.store.by_tokens(full, among=[old]) if old else (None, False)) if given else self.store.by_tokens(full)
+            kw = {"imgs": spans} if spans else {}
+            hit, at = (self.store.by_tokens(full, among=[old], **kw) if old else (None, False)) if given else self.store.by_tokens(full, **kw)
             if hit is not None:
                 sess = self.store.put(hit)
                 self.switch_to(sess, at)
@@ -1503,18 +1583,23 @@ class Engine:
             else:
                 h = self.E.history(M, think) if self.prompt_ckpt else None
                 hb = self.tok.encode(h) if h and text.startswith(h) else None
+                if hb:
+                    hb = self.expand(hb, imgs[:self.npad(hb)])
             if hb:  # the checkpoint goes where the history ends (the generation prompt is not kept)
                 pos0 = len(sess.hist) - len(sess.pending)
                 if pos0 < len(hb) < len(full) and full[:len(hb)] == hb:
                     ckpt_at = self.ckpt_at(len(hb), pos0)
             if self.mark_on:
-                marks = self.mark_cuts(sess, M, think, text, full, len(sess.hist) - len(sess.pending), ckpt_at)
+                marks = self.mark_cuts(sess, M, think, text, full, len(sess.hist) - len(sess.pending), ckpt_at, imgs)
         self.last_sid = sess.sid
         self.counters["resumed" if how.startswith("resumed") else "fresh"] += 1
         B = gen_opts.think_budget_of(req, self.think_budget) if self.E.thinks(think) else None
         budget = (max(B, 1), self.think_end_id()) if B is not None else None
+        new = [x for x in spans if x[0] >= len(sess.hist)]  # the images this turn feeds
+        if [x[2] for x in sess.imgs + new] != [x[2] for x in spans]:  # the images the sequence holds and the prompt's
+            raise RuntimeError(f"{sess.sid}: the sequence's images do not match the prompt's")
         out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
-                            marks, bool(req.get("stream")))
+                            marks, bool(req.get("stream")), new, imgs)
         if st["stopped"] == "think_budget":
             out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
@@ -1763,11 +1848,13 @@ def place_system(msgs, mode, keeps):
     return out + held
 
 
-def tool_results(blocks, calls):
+def tool_results(blocks, calls, images=False):
     """A user message's content blocks after an assistant message with tool_use blocks (calls: their ids in order): its
     tool_result blocks as chat's tool messages, in the order of the calls (each one's tool_use_id pairs it), then its other
     blocks (text) as a user message. A result's content is a string or text blocks (joined by newlines); "is_error": true
-    puts "Error: " before it. As Anthropic's API has it, the results come first and every call has one."""
+    puts "Error: " before it. As Anthropic's API has it, the results come first and every call has one.
+    images (the model takes images): image blocks too; such a result is a list of parts, each image in its place and the text
+    blocks between two images joined by newlines, which the chat template renders as it renders a tool message's list."""
     first = next((i for i, b in enumerate(blocks) if not (isinstance(b, dict) and b.get("type") == "tool_result")), len(blocks))
     res, rest = blocks[:first], blocks[first:]
     if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in rest):
@@ -1786,11 +1873,20 @@ def tool_results(blocks, calls):
         elif not isinstance(c, str):
             if not isinstance(c, list) or not all(isinstance(x, dict) for x in c):
                 raise ValueError("tool_result content: a string or a list of content blocks")
-            other = [x.get("type") for x in c if x.get("type") != "text"]
+            other = [x.get("type") for x in c if x.get("type") not in (("text", "image") if images else ("text",))]
             if other:
-                raise ValueError(f"tool_result content: {other[0]} blocks are not taken (text only); send the result as text")
-            c = "\n".join(x.get("text", "") for x in c)
-        by[cid] = ("Error: " + c) if b.get("is_error") else c
+                raise ValueError(f"tool_result content: {other[0]} blocks are not taken (text only); send the result as text" if not images
+                                 else f"tool_result content: {other[0]} blocks are not taken (text and image are)")
+            parts = []
+            for x in c:
+                if x.get("type") == "text" and parts and parts[-1]["type"] == "text":
+                    parts[-1] = {"type": "text", "text": parts[-1]["text"] + "\n" + x.get("text", "")}
+                else:
+                    parts.append({"type": "text", "text": x.get("text", "")} if x.get("type") == "text" else x)
+            c = "".join(p["text"] for p in parts) if all(p["type"] == "text" for p in parts) else parts
+        if b.get("is_error"):
+            c = "Error: " + c if isinstance(c, str) else [{"type": "text", "text": "Error: "}] + c
+        by[cid] = c
     missing = [cid for cid in calls if cid not in by]
     if missing:
         raise ValueError(f"tool_use {', '.join(missing)}: no tool_result for it in the next user message")
@@ -1798,20 +1894,23 @@ def tool_results(blocks, calls):
     return out + ([{"role": "user", "content": rest}] if rest else [])
 
 
-def from_anthropic(req):
-    """anthropic_messages(req); a value of a type it does not take: a ValueError (400)."""
+def from_anthropic(req, images=False):
+    """anthropic_messages(req, images); a value of a type it does not take: a ValueError (400)."""
     try:
-        return anthropic_messages(req)
+        return anthropic_messages(req, images)
     except SHAPE_ERRORS as e:
         raise ValueError(f"not an Anthropic Messages request ({type(e).__name__}: {e})") from None
 
 
-def anthropic_messages(req):
+def anthropic_messages(req, images=False):
     """An Anthropic Messages request as the chat path takes it: (OpenAI-style messages, tools or None). User content blocks
-    go to the encoding as they are (text), but for tool_result blocks, which become chat's tool messages (tool_results);
-    assistant text / thinking / tool_use blocks become content, reasoning_content and tool_calls."""
+    go to the encoding as they are (text, image), but for tool_result blocks, which become chat's tool messages (tool_results;
+    images: the model takes image blocks in them); assistant text / thinking / tool_use blocks become content, reasoning_content
+    and tool_calls."""
     def text(c):
         return c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [] if b.get("type") == "text")
+    if isinstance(req.get("system"), list) and any(isinstance(b, dict) and b.get("type") == "image" for b in req["system"]):
+        raise ValueError("System message cannot contain images.")  # the chat template's own refusal (render_content)
     msgs = [{"role": "system", "content": text(req["system"])}] if req.get("system") else []
     for i, m in enumerate(req["messages"]):
         c = m.get("content")
@@ -1825,7 +1924,7 @@ def anthropic_messages(req):
             if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
                 if m.get("role") != "user":
                     raise ValueError("tool_result blocks go in a user message")
-                msgs.extend(tool_results(c, calls))
+                msgs.extend(tool_results(c, calls, images))
             else:
                 msgs.append({"role": m.get("role"), "content": c})
             continue
@@ -2426,18 +2525,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def count_tokens(self, req):
         """/v1/messages/count_tokens: the prompt /v1/messages renders for the same request (anthropic_request's thinking and
-        refusals, anthropic_format's), counted."""
+        refusals, anthropic_format's), counted (an image: its placeholders)."""
         e = self.eng
-        msgs, tools = from_anthropic(req)
+        msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
         _, think = anthropic_request(e, req)
         anthropic_format(req)
         M = e.with_tools(e.placed(msgs), tools)[0]
-        return self.reply(200, {"input_tokens": len(e.msgs_ids(M, think, e.enc(M, think)))})
+        imgs = e.images_of(M)
+        return self.reply(200, {"input_tokens": len(e.expand(e.msgs_ids(M, think, e.enc(M, think)), imgs))})
 
     def tokenize(self, req, path):
         """/tokenize: llama.cpp's {"content", "add_special" (default false)} or vLLM's {"prompt", "add_special_tokens"
-        (default true)} or {"messages", "tools"} (encoded as the chat path does); /detokenize: {"tokens"};
-        /v1/messages/count_tokens: an Anthropic request -> {"input_tokens"}."""
+        (default true)} or {"messages", "tools"} (encoded as the chat path does, an image as its placeholders); /detokenize:
+        {"tokens"}; /v1/messages/count_tokens: an Anthropic request -> {"input_tokens"}."""
         e, tok = self.eng, self.eng.tok
         if path == "/detokenize":
             if not isinstance(req.get("tokens"), list):
@@ -2448,7 +2548,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.count_tokens(req)
         if isinstance(req.get("messages"), list):
             M, think = e.with_tools(e.placed(req["messages"]), req.get("tools") or None)[0], e.think_of(req)
-            ids = e.msgs_ids(M, think, e.enc(M, think))
+            imgs = e.images_of(M)
+            ids = e.expand(e.msgs_ids(M, think, e.enc(M, think)), imgs)
         else:
             text = req.get("content", req.get("prompt"))
             if not isinstance(text, str):
@@ -2678,7 +2779,7 @@ class Handler(BaseHTTPRequestHandler):
         eng = self.eng
         opts, think = anthropic_request(eng, req)  # the MAPPED keys are read there and here, CHAT_KEYS passed on below
         rf = anthropic_format(req)
-        msgs, tools = from_anthropic(req)
+        msgs, tools = from_anthropic(req, model_registry.vision_module(CKPT) is not None)
         limit = req.get("max_tokens") if req.get("max_tokens") is not None else req.get("max_completion_tokens")  # (chat's name too)
         creq = {"messages": msgs, "tools": tools, "max_tokens": limit, "thinking_mode": think,
                 "draft_accept_ratio": req.get("draft_accept_ratio"), "stream": stream, **opts,
@@ -2933,6 +3034,8 @@ def main(prepare=None):
         n = eng.save_manifest()
         eng.save_prefixes()
         log(f"exit: cache manifest {n} experts, {len(eng.prefixes)} prefix snapshots in {a.state_dir}")
+        if eng.vis is not None:
+            eng.vis.drop()
         eng.lib.stbl_close(eng.m)
         os._exit(0)  # still holding the lock: no waiting request reaches the closed engine
 

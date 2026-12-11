@@ -37,6 +37,8 @@ def save(eng, sess, base, record):
         os.replace(base + ".state.part", base + ".state")
         data["session"] = {"msgs": sess.msgs, "tools": sess.tools, "think": sess.think, "pending": list(sess.pending),
                            "hist": list(sess.hist), "state_bytes": int(buf.nbytes)}
+        if getattr(sess, "imgs", None):  # the images among its tokens (their positions: the state holds none)
+            data["session"]["imgs"] = [[s, n, key, list(grid)] for s, n, key, grid in sess.imgs]
         n, nbytes = len(sess.hist), int(buf.nbytes)
     with open(base + ".json.part", "w") as f:
         json.dump(data, f, ensure_ascii=False)
@@ -68,4 +70,5 @@ def load(eng, base, Session, sid):
     sess = eng.store.put(Session(sid))
     sess.msgs, sess.tools, sess.think = ses["msgs"], ses["tools"], ses["think"]
     sess.pending, sess.hist, sess.state, sess.turns = list(ses["pending"]), array("i", ses["hist"]), buf, 1
+    sess.imgs = [(int(s), int(n), str(key), tuple(int(v) for v in grid)) for s, n, key, grid in ses.get("imgs", [])]
     return data, sess, None

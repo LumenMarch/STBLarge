@@ -2,7 +2,8 @@
 architectures[0]) names the model, as it names the engine's recipe (stbl/core/registry.cu). Its directory
 stbl/models/<model_type>/ holds model.json (its architectures[0], default checkpoint directory, Hugging Face repo and
 download size; "default": true for the model without --model / a MODEL argument; "files": the checkpoint's files besides the
-weights that its chat.py reads, checked before a load (missing_files); one model_type with several checkpoints
+weights that its chat.py reads, checked before a load (missing_files); "images_checked": true where images are taken
+(images_refused); one model_type with several checkpoints
 lists their own keys in "variants": entry()), chat.py (Chat: the chat encoding) and
 tools.py (Tools: a completion's reasoning, content and tool calls); Format(ckpt) puts the two together for run.py,
 serve.py and scripts/bench_suite.py. The models are the directories that have a model.json, found when this module loads."""
@@ -102,6 +103,41 @@ def _module(t, name):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+_VISION = {}
+
+
+def vision_module(ckpt):
+    """models/<model_type>/vision_serve.py of the checkpoint's model (its images in serve.py), or None when it has none"""
+    t = model_type(ckpt)
+    if t not in _VISION:
+        _VISION[t] = _module(t, "vision_serve") if os.path.exists(os.path.join(HERE, "models", t, "vision_serve.py")) else None
+    return _VISION[t]
+
+
+def images_refused(ckpt):
+    """None when the engine takes images on ckpt; else why not: a model without vision_serve.py, a checkpoint without its
+    vision part (vision_serve.missing), or one whose model.json (variant) does not set "images_checked" (the mark that the image
+    path was checked against the official implementation on that checkpoint)."""
+    mod = vision_module(ckpt)
+    if mod is None:
+        return "this model takes text only"
+    why = mod.missing(ckpt)
+    if why:
+        return f"this checkpoint has no vision part ({why} missing): it takes text only"
+    try:
+        checked = entry(model_type(ckpt), ckpt).get("images_checked")
+    except SystemExit:  # no variant for its quantization
+        checked = False
+    if checked is not True:  # JSON true only ("false", 1: not a mark)
+        return "this checkpoint takes text only (images are taken on the checkpoints whose model.json entry sets images_checked)"
+    return None
+
+
+def image_models():
+    """The Hugging Face repos whose model.json (or variant) sets images_checked."""
+    return [x["repo"] for v in MODELS.values() for x in v.get("variants", [v]) if x.get("images_checked") is True and x.get("repo")]
 
 
 class Format:

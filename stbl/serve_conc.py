@@ -516,7 +516,8 @@ def conc_engine(srv):
             with self.eng.slk:
                 return super().stored_bytes()
 
-        def by_tokens(self, ids, among=None):
+        def by_tokens(self, ids, among=None, imgs=()):
+            """(imgs: none here, ConcEngine.images_of refuses them)"""
             with self.eng.slk:
                 ids, best, n_best, at = array("i", ids), None, -1, False
                 for s in self.items.values() if among is None else among:
@@ -797,6 +798,9 @@ def conc_engine(srv):
             live.slot = None
 
         def switch_to(self, sess, at_checkpoint=False):
+            if sess.imgs:  # restored from files a server without --parallel saved (images_of refuses any other way in)
+                raise ValueError(f"conversation {sess.sid} holds images, which are not taken with --parallel {self.nslots}: restore it "
+                                 "on a server with --parallel 1")
             lane = self.lane()
             with self.scv:
                 while getattr(sess, "lane", None) not in (None, lane):
@@ -883,6 +887,17 @@ def conc_engine(srv):
                 self.trim()
             return ids[len(prefix):], "new"
 
+        def images_of(self, msgs):
+            """A request with images is a 400 here, before anything is decoded or a slot is touched: the engine keeps the image
+            positions of one sequence (vision_mm.cpp, one set a model), not one set a slot."""
+            mod = model_registry.vision_module(srv.CKPT) if any(isinstance(m.get("content"), (list, tuple)) for m in msgs) else None
+            if mod is None and srv.media_parts(msgs):
+                raise ValueError(f"{srv.media_parts(msgs)[0]} parts: {model_registry.images_refused(srv.CKPT)}")
+            if mod is not None and mod.sources(msgs):
+                raise ValueError(f"images are not taken with --parallel {self.nslots}: the engine keeps the image positions of one "
+                                 "sequence, not one for each slot; serve with --parallel 1 to send images")
+            return []
+
         def chat(self, req, sid, emit, given=True, alive=None):
             """A named conversation is this request's before serve.py reads it (another request on it, or one that found its
             session by its tokens, is waited for); while it is, no other request finds it by its tokens."""
@@ -900,7 +915,7 @@ def conc_engine(srv):
             return super().chat(req, sid, emit, given, alive)
 
         def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(),
-                 stream=False):
+                 stream=False, spans=(), imgs=()):
             lane = self.lane()
             # a round that reads the forward afterwards (GPU sampling, the lenient knob's screened rows) is batched when the library reads a
             # member's own columns (Sched.rows)
@@ -913,7 +928,7 @@ def conc_engine(srv):
                     first[0] = time.time()
                 if emit:
                     emit(out)
-            out, st = super().turn(sess, ids, cap, em, fed_before, ckpt_at, ch, alive, stopper, budget, marks, stream)
+            out, st = super().turn(sess, ids, cap, em, fed_before, ckpt_at, ch, alive, stopper, budget, marks, stream, spans, imgs)
             lane.stopped = st.get("stopped")
             d ={k: (lane.st[k] - s0[k]) for k in ("single_rounds", "single_tokens", "batch_rounds", "batch_tokens")}
             d["batch_sizes"] = {r: c - s0["batch_sizes"].get(r, 0) for r, c in lane.st["batch_sizes"].items() if c - s0["batch_sizes"].get(r, 0)}
