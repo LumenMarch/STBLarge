@@ -6,27 +6,30 @@ The engine is worth using only if its output and its measured speed can be trust
 
 **The output and the speed**
 
-- **Same output.** This rule is for quality. The engine makes a model faster without lowering the quality of what it writes, and the way to be sure of that is that the output does not change. For a supported model, a change does not alter the tokens that `main` produces with the default settings. The output is not token-identical to that of the official implementation. A new model is compared with its official implementation as Section 5.6 of the [technical report](docs/STBLarge-technical-report.pdf) describes.
+- **Same output.** This rule is for quality. The engine makes a model faster without lowering the quality of what it writes, and the way to be sure of that is that the output does not change. For a supported model, a change does not alter the tokens that `main` produces with the default settings. The output is not token-identical to that of the official implementation. A new model is compared with its official implementation, and with how much the official implementation differs from itself, as Section 5.6 of the [technical report](docs/STBLarge-technical-report.pdf) describes.
+- **Fixes that change the output.** A fix that brings a model's output closer to its official implementation is the one change that can alter the tokens of `main`, and it can change an existing kernel. Please open an issue first, and paste the comparison with the official implementation before and after the fix.
 - **Same weights.** The weights that compute the output keep the exact bits of the released weights. They can be repacked, but not quantized or tuned.
 - **Not slower.** No supported model gets slower by more than the short check below can detect.
-- **Same measurement.** The speed check stays as it is. That covers the 13 samples, their lengths, the cold start, what is timed, and how the average is taken. If you think it should change, please open an issue.
+- **Same measurement.** The speed check stays as it is. That covers the 13 samples, their lengths, the cold start, what is timed, and how the average is taken. To propose a change to it, please open an issue.
 - **No tuning on the 13 samples.** Do not use them to choose or tune a number in the code. Use the prompts in `scripts/prompts_train.json` for that.
 
 **Any machine, any model**
 
-- **No machine-specific numbers.** No numbers that fit only one machine are written into the code. Sizes and switches come from the checkpoint, its config, or what the engine measures on the machine when it loads. Nothing needs root. Support for other machines is welcome. See [Changes for other hardware](#changes-for-other-hardware) below.
+- **No machine-specific numbers.** A constant tuned on one machine is scaled by what the engine measures when it loads, or its comment says which machine it was tuned on. Sizes and switches come from the checkpoint, its config, or what the engine measures on the machine when it loads. Nothing needs root. Support for other machines is welcome. See [Changes for other hardware](#changes-for-other-hardware) below.
 - **Model-specific code stays with its model.** A new model goes in its own directory under `stbl/models/`. New code and C functions that serve only one model go there too, with names that say which model they serve, not in shared directories such as `stbl/core/`. Layer counts, expert counts, and sizes come from the model's config.
 - **Existing kernels stay as they are.** A change that adds a model or an optional feature leaves the existing kernels unchanged. If it needs different behavior, it adds a new kernel.
 - **Model fields stay in the model's state.** A field that only one model needs goes in that model's own state, such as `DsState`, not in a shared struct.
 
-Before we merge a pull request that adds a model or an optional feature, we compare the built library with that of `main`, function by function. The decoding path and the existing kernels must come out unchanged, so that every other model keeps its output and its speed.
+New kernels go in a new `kernels_*.cu` file in the model's directory, and new host-only state in a new `.cpp` file there. `stbl/Makefile` compiles each of these as a unit of its own, so that the existing kernels compile as before. Before we merge a pull request that adds a model or an optional feature, we compare the built library with that of `main`, function by function. The decoding path and the existing kernels must come out unchanged, so that every other model keeps its output and its speed.
 
 **Compatibility, safety, and options**
 
 - **No renames.** Keep the existing options, environment variables, C entry points, and log lines as they are. Add new ones beside them.
 - **Nothing on the network by default.** This rule is for safety. Apart from downloading weights, a feature that listens beyond this machine or connects to another machine is off by default. Its documentation says whether it authenticates clients.
-- **New dependencies.** We try to keep the runtime lightweight, so please open an issue to discuss before adding a new dependency.
-- **Options with a cost.** An optional feature may relax one of these rules, such as a faster approximation that changes the output. It must be off by default. Its documentation says what it costs, as `draft_accept_ratio` does in [docs/server.md](docs/server.md).
+- **New dependencies.** We keep the runtime lightweight, so please open an issue to discuss before adding a new dependency.
+- **Options with a cost.** An optional feature can relax one of these rules, such as a faster approximation that changes the output. It must be off by default. Its documentation says what it costs.
+- **Clear errors.** When something a feature needs is missing, such as a library, a package, a weight, or a config key, the message names what is missing. A feature that is asked for stops with that message, and a feature that is on by default turns itself off with a one-line reason. It does not fall back to other weights or another computation.
+- **Input from a request.** A feature that takes images or files in a request checks each one before decoding it. The format must be one that the feature lists, and the size must be within its limit. Anything else gets a clear error.
 
 ## Before you open a pull request
 
@@ -50,6 +53,8 @@ python3 scripts/compare.py main.npz branch.npz
 The last line must start with `same`.
 
 For DeepSeek-V4.1-Flash-1017, you can also compare with the official implementation. Run `STBL_OFFICIAL=MODEL python3 ref/run_ref.py ref.pt` with the same `--prompt` and `--tokens`, then `python3 scripts/compare.py ref.pt branch.npz`. This comparison is not expected to print `same`. It prints the first token that differs and how close the logits are before it.
+
+For a new model, or a new kind of input such as images, compare your branch with the official implementation, and also compare the official implementation with itself with only the order or the chunking of its computation changed, as Appendix A of the [technical report](docs/STBLarge-technical-report.pdf) does. Paste both comparisons. Where the engine's difference exceeds the official implementation's own, say at which token and why.
 
 ### 2. The speed, short check
 
@@ -89,11 +94,11 @@ On your branch, write to `out-branch` instead. Paste both tables. On one DGX Spa
 for f in out-main/*.ids.json; do cmp "$f" "out-branch/${f##*/}"; done
 ```
 
-In your pull request, please also note which models you tested, along with your machine, its kernel (`uname -r`), its GPU driver (`nvidia-smi`), and its page size (`getconf PAGESIZE`). This helps a lot when reading the speed numbers.
+In your pull request, please also note the commit and the full commands of each side, which models you tested, along with your machine, its kernel (`uname -r`), its GPU driver (`nvidia-smi`), and its page size (`getconf PAGESIZE`). This helps a lot when reading the speed numbers.
 
 ## Changes for other hardware
 
-We'd love to see STBLarge run on more hardware! We cannot test every machine ourselves before each release. So for a change that only other hardware can test, such as several machines or another GPU, its documentation says who tested it and on which machines. The README credits you with your numbers. Attach the raw data from both sides: each sample's `NAME.ids.json` and `NAME.json` from the output directories. If `main` does not run on that hardware yet, attach the data from your branch alone.
+We'd love to see STBLarge run on more hardware! We cannot test every machine ourselves before each release. For a change that only other hardware can test, such as several machines or another GPU, attach the raw data from both sides, which is each sample's `NAME.ids.json` and `NAME.json` from the output directories. If `main` does not run on that hardware yet, attach the data from your branch alone.
 
 ## Tests
 
@@ -111,13 +116,15 @@ python3 stbl/test_serve_conc.py
 python3 stbl/test_cli_run.py
 ```
 
-Each must exit with status 0. A fix comes with a test that fails without the fix and passes with it. A new feature comes with tests for it.
+Each must exit with status 0. A fix in code that the tests reach comes with a test that fails without the fix and passes with it. For a fix on the GPU path, which the tests do not reach, checks 1 and 2 show that the output and the speed stay as they were. A new feature comes with tests for it.
 
 ## Commits and pull requests
 
 - Commit messages are in English, as `type(scope): subject`, with `type` one of feat, fix, docs, style, refactor, perf, test, build, revert, or chore. Describe the final change, not the trial-and-error history.
-- One pull request does one thing. For a stacked series, say the order.
+- One pull request does one thing. A fix goes in its own pull request, apart from a feature, and each change goes in the pull request that it belongs to. For a stacked series, say the order.
 - The author name and email of each commit become public. You can use your GitHub noreply address.
+- Code, comments, and commit messages contain no local paths, host names, or personal details. Comments describe the code and where its constants come from, not the history of what was tried.
+- A new option is described in the matching file under `docs/`, or in a new file there, with the models and machines it was tested on and what it costs. We update `README.md` ourselves, including the credit for your work.
 - By contributing, you agree that your contributions are licensed under the [GNU Affero General Public License v3.0](LICENSE), the license of this project.
 
 If you run into trouble with any of these steps, feel free to open a draft pull request or ask in an issue. We are happy to help.
