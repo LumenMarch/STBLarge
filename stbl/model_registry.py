@@ -157,7 +157,8 @@ class Format:
         chat.py's thinks() when the model has one (its own names for the levels), else "thinking" or "thinking:<effort>"."""
         if hasattr(self.chat, "thinks"):
             return self.chat.thinks(thinking_mode)
-        return (thinking_mode or "chat").partition(":")[0] == "thinking"
+        mode, _, eff = (thinking_mode or "chat").partition(":")
+        return mode == "thinking" and eff.strip().lower() != "none"
 
     def history(self, msgs, thinking_mode="chat"):
         """The prompt for msgs without its generation prompt (chat.py's history()); None when the model's chat.py has none."""
@@ -172,6 +173,8 @@ class Format:
 
     def parse(self, text, thinking_mode, tools=None):
         """tools (the request's): passed on to a tools.py parse that takes them (to type the arguments by their schema)."""
+        if self.model_type == "deepseek_v41":
+            thinking_mode = "thinking" if self.thinks(thinking_mode) else "chat"
         if tools is not None and "tools" in inspect.signature(self.tools.parse).parameters:
             return self.tools.parse(text, thinking_mode, tools=tools)
         return self.tools.parse(text, thinking_mode)
