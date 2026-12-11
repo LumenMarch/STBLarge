@@ -3,6 +3,7 @@
 // Follows PR #4's optional-library pattern: checks <cublas_v2.h> via __has_include (-DSTBL_NO_CUBLAS treats it as absent),
 // opens libcublas on first vision use via dlopen without linking -lcublas, and compiles cleanly out with a clear error when absent.
 #include "models/deepseek_v41/vision_cuda.h"
+#include "models/deepseek_v41/vision_attn.h"
 #include "safetensors.h"
 
 #include <dlfcn.h>
@@ -80,15 +81,10 @@ struct VisBlas {
     using GemmExFn = cublasStatus_t (*)(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const void *,
                                         const void *, cudaDataType, int, const void *, cudaDataType, int, const void *,
                                         void *, cudaDataType, int, cublasComputeType_t, cublasGemmAlgo_t);
-    using GemmBatchedFn = cublasStatus_t (*)(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int, const void *,
-                                             const void *, cudaDataType, int, long long int, const void *, cudaDataType, int,
-                                             long long int, const void *, void *, cudaDataType, int, long long int, int,
-                                             cublasComputeType_t, cublasGemmAlgo_t);
     CreateFn create = nullptr;
     DestroyFn destroy = nullptr;
     SetStreamFn set_stream = nullptr;
     GemmExFn gemm_ex = nullptr;
-    GemmBatchedFn gemm_batched = nullptr;
 };
 
 const VisBlas &vis_blas() {
@@ -102,7 +98,6 @@ const VisBlas &vis_blas() {
         out.destroy = vis_sym<VisBlas::DestroyFn>(lib, "cublasDestroy_v2");
         out.set_stream = vis_sym<VisBlas::SetStreamFn>(lib, "cublasSetStream_v2");
         out.gemm_ex = vis_sym<VisBlas::GemmExFn>(lib, "cublasGemmEx");
-        out.gemm_batched = vis_sym<VisBlas::GemmBatchedFn>(lib, "cublasGemmStridedBatchedEx");
         return out;
     }();
     return b;
@@ -166,11 +161,6 @@ __device__ __forceinline__ float vis_bf16r(float x) {
 
 __device__ __forceinline__ float vis_warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
-
-__device__ __forceinline__ float vis_warp_max(float v) {
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
 }
 
@@ -289,47 +279,6 @@ __global__ void k_vis_qkv_rope_split(__nv_bfloat16 *Q, __nv_bfloat16 *K, __nv_bf
         const int c1 = c0 + rope_dim;
         V[dst_base + k]            = __float2bfloat16_rn(row[c0] + __bfloat162float(bias[c0]));
         V[dst_base + k + rope_dim] = __float2bfloat16_rn(row[c1] + __bfloat162float(bias[c1]));
-    }
-}
-
-// Row-wise softmax: S [rows, cols] FP32 -> P [rows, cols] BF16. 1 block per row, 256 threads.
-__global__ void k_vis_softmax_f32_to_bf16(__nv_bfloat16 *P, const float *S, int rows, int cols) {
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    const float *sr = S + (size_t)r * cols;
-    __nv_bfloat16 *pr = P + (size_t)r * cols;
-
-    float mx = -INFINITY;
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) mx = fmaxf(mx, sr[c]);
-    mx = vis_warp_max(mx);
-    __shared__ float sm[8];
-    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = mx;
-    __syncthreads();
-    __shared__ float row_max;
-    if (threadIdx.x == 0) {
-        float m = -INFINITY;
-        for (int i = 0; i < (int)(blockDim.x >> 5); i++) m = fmaxf(m, sm[i]);
-        row_max = m;
-    }
-    __syncthreads();
-    const float m = row_max;
-
-    float sum = 0.0f;
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) sum += expf(sr[c] - m);
-    sum = vis_warp_sum(sum);
-    if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = sum;
-    __syncthreads();
-    __shared__ float inv_sum;
-    if (threadIdx.x == 0) {
-        float s = 0.0f;
-        for (int i = 0; i < (int)(blockDim.x >> 5); i++) s += sm[i];
-        inv_sum = 1.0f / s;
-    }
-    __syncthreads();
-    const float inv = inv_sum;
-
-    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-        pr[c] = __float2bfloat16_rn(expf(sr[c] - m) * inv);
     }
 }
 
@@ -635,10 +584,6 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
     DevBuf d_gu((size_t)N * 2 * I * 2);
     DevBuf d_mid((size_t)N * I * 2);
 
-    const int BQ = std::min(128, N);
-    DevBuf d_S((size_t)H * BQ * N * sizeof(float));
-    DevBuf d_P((size_t)H * BQ * N * 2);
-
     // 1. Upload patches_f32 -> BF16 -> PatchEmbed
     ck_cuda(cudaMemcpyAsync(d_patches_f32.ptr, patches_f32, (size_t)N * patch_in * sizeof(float),
                             cudaMemcpyHostToDevice, st), "upload patches");
@@ -651,10 +596,6 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
     d_patches.reset();
 
     // 2. ViT blocks
-    const float attn_scale = 1.0f / sqrtf((float)head_dim);
-    const float one = 1.0f, zero = 0.0f;
-    const long long stride_qkv = (long long)N * head_dim;
-
     for (int l = 0; l < c.n_layers; l++) {
         const VisBlock &b = v->blocks[l];
 
@@ -665,36 +606,8 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
             d_Q.bf16(), d_K.bf16(), d_V.bf16(), d_qkv.f32(), b.wqkv_b.bf16(),
             v->inv_freq.f32(), n_vit_h, n_vit_w, H, head_dim);
 
-        // Chunked bidirectional SDPA with FP32 scores + BF16 Tensor Core GEMMs
-        for (int q0 = 0; q0 < N; q0 += BQ) {
-            const int bq = std::min(BQ, N - q0);
-            const long long stride_sp = (long long)bq * N;
-            // S [H, bq, N] (FP32) = (1/sqrt(D)) * Q[:, q0:q0+bq, :] @ K^T
-            ck_blas(vis_blas().gemm_batched(
-                        v->blas, CUBLAS_OP_T, CUBLAS_OP_N,
-                        N, bq, head_dim,
-                        &attn_scale,
-                        d_K.bf16(), CUDA_R_16BF, head_dim, stride_qkv,
-                        d_Q.bf16() + (size_t)q0 * head_dim, CUDA_R_16BF, head_dim, stride_qkv,
-                        &zero,
-                        d_S.f32(), CUDA_R_32F, N, stride_sp,
-                        H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                    "SDPA QK^T");
-
-            k_vis_softmax_f32_to_bf16<<<H * bq, 256, 0, st>>>(d_P.bf16(), d_S.f32(), H * bq, N);
-
-            // O[:, q0:q0+bq, :] (BF16) = P [H, bq, N] @ V [H, N, D]
-            ck_blas(vis_blas().gemm_batched(
-                        v->blas, CUBLAS_OP_N, CUBLAS_OP_N,
-                        head_dim, bq, N,
-                        &one,
-                        d_V.bf16(), CUDA_R_16BF, head_dim, stride_qkv,
-                        d_P.bf16(), CUDA_R_16BF, N, stride_sp,
-                        &zero,
-                        d_O.bf16() + (size_t)q0 * head_dim, CUDA_R_16BF, head_dim, stride_qkv,
-                        H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                    "SDPA PV");
-        }
+        // Bidirectional attention in FlashAttention-2's order (vision_attn.cu), as the official default F.scaled_dot_product_attention
+        ds_vis_attention((const uint16_t *)d_Q.ptr, (const uint16_t *)d_K.ptr, (const uint16_t *)d_V.ptr, (uint16_t *)d_O.ptr, H, N, head_dim, st);
 
         k_vis_hnd_to_nhd<<<grid1d((size_t)N * D), 256, 0, st>>>(d_xn.bf16(), d_O.bf16(), H, N, head_dim);
         vis_gemm_nt_f32(v->blas, d_xn.bf16(), b.wo_w.bf16(), d_qkv.f32(), N, D, D);
@@ -710,7 +623,7 @@ void ds_vision_encode_span(DsVision *v, const float *patches_f32, int n_vit_h, i
 
     // Free ViT scratch before Aligner buffers to keep peak memory minimal
     ck_cuda(cudaStreamSynchronize(st), "vit blocks sync");
-    d_S.reset(); d_P.reset(); d_Q.reset(); d_K.reset(); d_V.reset(); d_O.reset();
+    d_Q.reset(); d_K.reset(); d_V.reset(); d_O.reset();
     d_qkv.reset(); d_gu.reset(); d_mid.reset(); d_tmp.reset();
 
     // 3. Final ViT RMSNorm
