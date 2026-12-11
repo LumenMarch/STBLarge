@@ -31,6 +31,16 @@ Due to limited funding, I have so far developed and tested the engine on only on
 
 Before you open a pull request, please read [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Philosophy
+
+The quality of the model output is always the first priority. We speed models up through GPU engineering, I/O scheduling, and runtime design, instead of quantizing them and trading quality for speed. (Quantized checkpoints are welcome too, but the official weights always come first.)
+
+Quality is measured by math, not benchmarks: the weights that compute each token keep the exact bits of the released weights, and the output is compared with the official implementation position by position.
+
+Everything is built from scratch, from first principles, staying as faithful to the official computation and output as floating-point math allows.
+
+With our [core techniques](docs/STBLarge-technical-report.pdf) and ongoing research, we believe limited RAM shouldn't force a trade-off—everyone should be able to run large models fast at their full quality!
+
 ## Use it
 
 It needs an NVIDIA DGX Spark (CUDA 13) and Python 3.12 or later.
@@ -189,6 +199,13 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 ## Why convert?
 
 The weights are repacked, not quantized. The converted files decode to the exact bits of the released weights. Because they are packed smaller, less is read from the SSD and more experts fit in memory. The output is the same as with the original files.
+
+## In Progress
+
+- Image input, starting with Qwen3.8-Flash-Next
+- Inkling 2 Small with its official weights, on a single Spark
+- Image input for DeepSeek-V4.1, by the community
+- Two Sparks working together, by the community
 
 ## License
 
