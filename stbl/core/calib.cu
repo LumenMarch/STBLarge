@@ -135,7 +135,9 @@ bool disk_sectors(dev_t dev, uint64_t &rd, uint64_t &wr) {
 }
 
 // D and t0 (core/calib.h) from random reads of the main layers' expert segments in the checkpoint's shards (ckpt_seg, ckpt_src:
-// load()'s copy of the tables before a derived store rewrites them) through the O_DIRECT descriptors, the way the engine reads
+// load()'s copy of the tables before a derived store rewrites them; with STBL_F11, which the recipe opens at its LoadStep::kWeights,
+// they point at its files, whose read descriptors follow the shards' in m->rfd) through the O_DIRECT descriptors, each piece
+// inside its file (fstat), the way the engine reads
 // experts (2 MiB pieces, io_uring depth STBL_URING_DEPTH, default 16, O_DIRECT). D is a capability: anything
 // else on the drive only lowers it, so D is the mean of the two best of 5 passes of 1 GiB each after one pass not counted,
 // with up to 5 more passes while the passes differ by more than 10%. The drive's own counters (/proc/diskstats) tell
@@ -148,6 +150,9 @@ void calib_disk(stbl_model *m, Calib &cal, const std::vector<uint64_t> &ckpt_seg
     constexpr uint64_t kPieceBytes = 2ull << 20, kSmall = 4096;
     std::mt19937_64 rng(0x5eed);
     std::vector<std::pair<int, uint64_t>> where;  // (shard, aligned offset) of random pieces
+    std::vector<uint64_t> fsz(m->rfd.size(), 0);  // each read descriptor's file size: a piece stays inside its file
+    for (size_t i = 0; i < fsz.size(); i++)
+        if (struct stat fs; fstat(m->rfd[i], &fs) == 0) fsz[i] = (uint64_t)fs.st_size;
     auto pick = [&](uint64_t len) {
         for (;;) {
             const int il = (int)(rng() % m->c.layers);
@@ -158,7 +163,7 @@ void calib_disk(stbl_model *m, Calib &cal, const std::vector<uint64_t> &ckpt_seg
             const uint64_t x = ckpt_src[((size_t)il * kExpSegs + p) * m->c.experts + e], bytes = sl[1 + p];
             const int shard = (int)(x >> 48);
             const uint64_t off = ((x & ((1ull << 48) - 1)) + (bytes > len ? rng() % (bytes - len) : 0)) / 4096 * 4096;
-            if (off + len <= m->f.size[shard]) return std::make_pair(shard, off);
+            if (shard < (int)fsz.size() && off + len <= fsz[shard]) return std::make_pair(shard, off);
         }
     };
     uint8_t *buf = (uint8_t *)aligned_alloc(4096, kDepth * kPieceBytes);
