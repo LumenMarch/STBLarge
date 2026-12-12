@@ -876,9 +876,9 @@ def queue_and_errors(ckpt):
             return str(e)
         return "no exit"
     lib = FakeConcLib(ts.Model())
-    lib.conc_ok, lib.conc_err = False, b"qwen4_exp: batched forwards need every routed expert resident; this load reads experts from the drive (the memory fit)"
+    lib.conc_ok, lib.conc_err = False, b"qwen4_exp: batched forwards do not go with the look-ahead lens (STBL_LENS)"
     r = exit_of(lib)
-    say("conc.refused_model", "every routed expert resident" in r and "--parallel 2" in r, r[:160])
+    say("conc.refused_model", "unset STBL_LENS" in r and "--parallel 2" in r, r[:160])
     r = exit_of(ts.FakeLib(ts.Model()))  # a library before sequence slots
     say("conc.old_library", "no stbl_conc_open" in r and "build the engine again" in r, r[:160])
     lib = FakeConcLib(ts.Model())  # each refusal of the engine with its way out

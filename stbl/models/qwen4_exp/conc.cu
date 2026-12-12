@@ -3,8 +3,10 @@
 // draft head reads, the token history; the draft head's caches and carry) and the steps of a batched verify forward that depend on the
 // sequence: the n-gram rows and the PLE update, GDN and QSA (front part 1) per sequence, each the call the single-sequence forward makes
 // with that sequence's state, its first position and its columns' rows. The front halves' graph segments (parts 0 and 2) read no position
-// (layer.cu), so they run once over every column. Taken on a load with every expert resident: the 4-bit checkpoint, and a BF16 one whose
-// fit holds every routed expert (Qwen4-35B-A3B's; qw_fit), its n-gram rows staged as BF16 or gathered from the table in device memory.
+// (layer.cu), so they run once over every column. Taken on the 4-bit checkpoint (every expert resident) and on the BF16 one, its n-gram
+// rows staged as BF16 or gathered from the table in device memory; with its experts read from the drive (Qwen3.8-Flash-Next's, whose fit
+// holds them not) a batched forward reads the union of its columns' experts as a forward of that many positions of one sequence does
+// (core moe: each expert once, its columns' arithmetic unchanged), and makes no stall-time guess (core/conc.cu).
 // Not a compile unit: stbl/model.cu includes it last, inside the anonymous namespace (core/parts.h STBL_PART_CONC).
 
 struct QwSeqLayer {
@@ -37,11 +39,10 @@ QwMtp *qw_conc_mtp(stbl_model *m) { return m->drafter ? static_cast<QwMtp *>(m->
 
 const char *qw_conc_refuse(stbl_model *m) {
     const QwState &s = *qw_of(m);
-    if (s.kind != QwKind::kNvfp4 && !s.resident)
-        return "qwen4_exp: batched forwards need every routed expert resident; this load reads experts from the drive (the memory fit)";
-    // (the BF16 checkpoint's stall-time guess is on by default: a batched forward makes none, core/conc.cu; nothing misses here anyway)
+    // (the BF16 checkpoint's stall-time guess is on by default: a batched forward makes none, core/conc.cu)
     if (s.kind == QwKind::kNvfp4 && m->recipe->guesses()) return "qwen4_exp: batched forwards do not go with the stall-time guess (STBL_SPEC_PF)";
     if (s.lens) return "qwen4_exp: batched forwards do not go with the look-ahead lens (STBL_LENS)";
+    if (s.kind != QwKind::kNvfp4) return nullptr;  // the BF16 checkpoint: experts resident or from the drive alike
     size_t want = 0;
     for (const ExpertGroup &g : m->xg)
         if (!g.resident) want += (size_t)g.experts;
