@@ -3,6 +3,7 @@ restore (llama.cpp server's slot save / restore). A save is two files beside eac
 session's tokens) and <name>.state (the engine state, stbl_state_save's bytes). A state is read back only by the same engine build
 (lib md5) and model; otherwise the record alone is read (the conversation is then prefilled again)."""
 
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,140 @@ import numpy as np
 
 FORMAT = "stblarge-chat 1"
 NAME_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # no path separator, no leading dot
+SHA_RX = re.compile(r"[0-9a-f]{64}")
+# engine switches that do not change what a saved state holds: where the engine's files go and how much memory the expert cache
+# leaves (serve sets them itself); every other STBL_* variable is part of a state's fingerprint
+NOT_STATE = ("STBL_STATE_DIR", "STBL_CACHE_RESERVE_GIB", "STBL_CACHE_HEADROOM_GIB", "STBL_CACHE_MAX_GIB", "STBL_OFFICIAL")
+
+
+def content_id(ckpt, name):
+    """A checkpoint file's identity without reading it (as core/content_id.h): the sha256 its Hugging Face blob link or the note
+    of `hf download --local-dir` names (that note only while the file is not newer than it), else its size and modification time."""
+    path = os.path.join(ckpt, name)
+    try:
+        b = os.path.basename(os.readlink(path))
+        if SHA_RX.fullmatch(b):
+            return b
+    except OSError:
+        pass
+    try:
+        lines = open(os.path.join(ckpt, ".cache", "huggingface", "download", name + ".metadata")).read().splitlines()
+        if len(lines) >= 3 and SHA_RX.fullmatch(lines[1].strip()) and os.stat(path).st_mtime - 1 <= float(lines[2]):
+            return lines[1].strip()
+    except (OSError, ValueError):
+        pass
+    try:
+        st = os.stat(path)
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return "missing"
+
+
+def fingerprint(ckpt, env):
+    """(hex, detail): what a saved state depends on besides the engine build and the tokens: the checkpoint's weights and config
+    (each .safetensors / .json file's content_id) and the engine switches set (env's STBL_* but NOT_STATE)."""
+    files = sorted(f for f in os.listdir(ckpt) if f.endswith((".safetensors", ".json")))
+    detail = {"weights": {f: content_id(ckpt, f) for f in files},
+              "switches": {k: v for k, v in sorted(env.items()) if k.startswith("STBL_") and k not in NOT_STATE}}
+    return hashlib.sha256(json.dumps(detail, sort_keys=True).encode()).hexdigest(), detail
+
+
+def prune_prefixes(root, model, fp, lib_md5):
+    """Removes the prefix snapshot directories under root (its owner.json written by save_prefixes) of this model and fingerprint
+    saved by another engine build: their states this build cannot load. Only *.bin, *.part and owner.json files are removed, then
+    the directory once empty; a directory without owner.json (the layout before it) or of another model or fingerprint is kept.
+    Returns the directories removed."""
+    out = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for d in names:
+        dd = os.path.join(root, d)
+        try:
+            own = json.load(open(os.path.join(dd, "owner.json")))
+        except (OSError, ValueError):
+            continue
+        if own.get("model") != model or own.get("fp") != fp or own.get("lib_md5") == lib_md5:
+            continue
+        for f in os.listdir(dd):
+            if f.endswith((".bin", ".part")) or f == "owner.json":
+                os.remove(os.path.join(dd, f))
+        try:
+            os.rmdir(dd)
+        except OSError:
+            pass
+        out.append(d)
+    return out
+
+
+class Spill:
+    """Sessions past the memory budget on disk instead of dropped (serve --session-disk-gib): a session's state is written to
+    <dir>/<n>.state and read back (then removed) when the conversation goes on; at most `budget` bytes on disk, the least recently
+    used session past it dropped as before. dir is this process's own (<state dir>/sessions/<pid>); at start the directories of
+    processes no longer running are emptied (their *.state files) and removed."""
+
+    def __init__(self, root, budget):
+        self.dir, self.budget, self.used, self.n = os.path.join(root, str(os.getpid())), budget, 0, 0
+        self.counts = {"spilled": 0, "spill_loads": 0, "spill_lost": 0}
+        for d in os.listdir(root) if os.path.isdir(root) else []:
+            if d.isdigit() and (int(d) == os.getpid() or not alive(int(d))):
+                for f in os.listdir(os.path.join(root, d)):
+                    if f.endswith((".state", ".part")):
+                        os.remove(os.path.join(root, d, f))
+                try:
+                    os.rmdir(os.path.join(root, d))
+                except OSError:
+                    pass
+        os.makedirs(self.dir, exist_ok=True)
+
+    def put(self, sess):
+        """sess.state to disk (sess.disk = (path, bytes)); False when it cannot be written (then dropped as before)."""
+        self.n += 1
+        path = os.path.join(self.dir, f"{self.n}.state")
+        try:
+            sess.state.tofile(path + ".part")
+            os.replace(path + ".part", path)
+        except OSError:
+            return False
+        sess.disk = (path, int(sess.state.nbytes))
+        self.used += sess.disk[1]
+        self.counts["spilled"] += 1
+        return True
+
+    def take(self, sess):
+        """sess's state read back (its file removed), or None when it is gone or of another size."""
+        path, nbytes = sess.disk
+        try:
+            buf = np.fromfile(path, np.uint8)
+        except OSError:
+            buf = None
+        self.forget(sess)  # (removes the file)
+        if buf is None or buf.nbytes != nbytes:
+            self.counts["spill_lost"] += 1
+            return None
+        self.counts["spill_loads"] += 1
+        return buf
+
+    def forget(self, sess):
+        """sess's file no longer counted (and removed when it is still there)."""
+        if getattr(sess, "disk", None):
+            path, nbytes = sess.disk
+            sess.disk, self.used = None, self.used - nbytes
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def path_of(d, name):
@@ -29,7 +164,8 @@ def save(eng, sess, base, record):
     """Writes the record (a dict: what the caller keeps, e.g. its messages and settings) and, when sess has an engine state (it is
     the engine's or saved in memory), that state and the session's tokens. Returns (tokens saved, state bytes written)."""
     os.makedirs(os.path.dirname(base), exist_ok=True)
-    data = {"format": FORMAT, "model": os.path.abspath(eng.ckpt_path), "lib_md5": eng.lib_md5, "ctx": eng.ctx, "time": time.time(), **record}
+    data = {"format": FORMAT, "model": os.path.abspath(eng.ckpt_path), "lib_md5": eng.lib_md5, "fp": getattr(eng, "fp", None), "ctx": eng.ctx,
+            "time": time.time(), **record}
     n, nbytes = 0, 0
     if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None):
         buf = eng.save_state() if eng.cur is sess else sess.state
@@ -61,6 +197,8 @@ def load(eng, base, Session, sid):
         return data, None, "no engine state saved"
     if data["lib_md5"] != eng.lib_md5:
         return data, None, "saved by another engine build"
+    if data.get("fp") != getattr(eng, "fp", None):
+        return data, None, "saved with other weights or engine switches"
     buf = np.fromfile(base + ".state", np.uint8) if os.path.isfile(base + ".state") else None
     if buf is None or buf.nbytes != ses["state_bytes"]:
         return data, None, "its state file is missing or of another size"

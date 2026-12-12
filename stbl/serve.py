@@ -39,9 +39,12 @@ the state where its prompt's history ends (before the generation prompt), so a r
 other than the model's tokens (without its reasoning, tool calls written anew, a cut answer stripped) goes on from there:
 only that answer as the template renders it and the new messages are fed. Any other request starts over. Idle sessions are
 saved to host memory (stbl_state_save) and the least recently used are dropped when their states and checkpoints pass
---session-budget-gib. Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
+--session-budget-gib (with --session-disk-gib G: their states go to disk in --state-dir instead, up to G GiB, and are read back
+when the conversation goes on). Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
 saved state of exactly that prefix (made the first time it is seen, kept across restarts in --state-dir), so only the rest is
-prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output.
+prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output. A saved
+state belongs to its engine build, its checkpoint's weights and config, and the engine switches (STBL_* variables) it was made
+with; the snapshots another build of the same model and switches saved are removed at start (--keep-old-prefixes: kept).
 
 --reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
 (--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
@@ -191,13 +194,14 @@ class Session:
     state at the end of its last prompt's history (before the generation prompt), of the tokens ckpt_ids (None: none); marks
     (--message-checkpoints): saved states at earlier message boundaries, [(tokens, state, imgs)] shortest first. imgs /
     ckpt_imgs (and a mark's imgs): the images among hist / ckpt_ids (a mark's tokens), spans (slot, n, key, grid) in slot order
-    (vision_serve.py)."""
+    (vision_serve.py). disk: (path, bytes) of its state on disk (--session-disk-gib; state None then), else None."""
 
     def __init__(self, sid):
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
         self.pending, self.state, self.turns, self.hist = [], None, 0, array("i")
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
         self.imgs, self.ckpt_imgs = [], []
+        self.disk = None
 
 
 class Sessions:
@@ -205,21 +209,28 @@ class Sessions:
     `budget` bytes of saved states (and at most max_prefixes snapshots). Plain data: it does no locking and calls no engine
     function; the Engine uses it inside Engine.exclusive()."""
 
-    def __init__(self, budget, max_prefixes):
+    def __init__(self, budget, max_prefixes, spill=None):
         self.items = OrderedDict()     # id -> Session
         self.prefixes = OrderedDict()  # key -> saved state of a system prompt prefix
         self.budget, self.max_prefixes = budget, max_prefixes
+        self.spill = spill             # session_files.Spill (--session-disk-gib), or None: past the budget a session is dropped
 
     def get(self, sid):
         return self.items.get(sid)
 
     def put(self, sess):
+        old = self.items.get(sess.sid)
+        if self.spill and old is not None and old is not sess:
+            self.spill.forget(old)
         self.items[sess.sid] = sess
         self.items.move_to_end(sess.sid)
         return sess
 
     def pop(self, sid):
-        return self.items.pop(sid, None)
+        s = self.items.pop(sid, None)
+        if self.spill and s is not None:
+            self.spill.forget(s)
+        return s
 
     def by_tokens(self, ids, among=None, imgs=()):
         """(session, at_checkpoint) for the longest prefix of ids (a prompt that repeats a conversation so far, as clients
@@ -262,9 +273,21 @@ class Sessions:
             if keep is not None and keep.marks:
                 keep.marks.pop(0)
                 continue
-            old = next((s for s in self.items.values() if s is not keep), None)
+            if self.spill:  # the least recently used session holding memory goes to disk, the one past the disk budget is dropped
+                old = next((s for s in self.items.values() if s is not keep and (s.state is not None or s.ckpt is not None)), None)
+                if old is not None and old.state is not None and self.spill.put(old):
+                    old.state, old.ckpt, old.ckpt_ids, old.ckpt_imgs = None, None, array("i"), []
+                    while self.spill.used > self.spill.budget:
+                        far = next((s for s in self.items.values() if s.disk and s is not keep), None)
+                        if far is None:
+                            break
+                        self.pop(far.sid)
+                        dropped += 1
+                    continue
+            else:
+                old = next((s for s in self.items.values() if s is not keep), None)
             if old is not None:
-                del self.items[old.sid]
+                self.pop(old.sid)
                 dropped += 1
             elif self.prefixes:
                 self.prefixes.popitem(last=False)
@@ -777,7 +800,8 @@ class Engine:
             self.sgpu = None
         self.ctx, self.state_dir = a.ctx, a.state_dir
         self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
-        self.store = Sessions(self.budget, a.max_prefixes)
+        disk = int(getattr(a, "session_disk_gib", 0) * GiB)
+        self.store = Sessions(self.budget, a.max_prefixes, session_files.Spill(os.path.join(a.state_dir, "sessions"), disk) if disk > 0 else None)
         self.prompt_ckpt = not getattr(a, "no_prompt_checkpoint", False)
         self.default_kwargs = getattr(a, "default_chat_template_kwargs", None) or {}  # thinking when the request does not say
         self.default_gen = getattr(a, "override_generation_config", None) or {}      # sampling when the request does not say
@@ -795,6 +819,8 @@ class Engine:
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
         os.environ.update(image_load_env(CKPT, getattr(a, "parallel", 1)))  # read at the load (a model's image settings)
+        self.fp, self.fp_detail = session_files.fingerprint(CKPT, os.environ)  # the weights and the switches the engine opens with
+        self.keep_old_prefixes = bool(getattr(a, "keep_old_prefixes", False))
         t0 = time.time()
         self.m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
         if not self.m:
@@ -1064,6 +1090,16 @@ class Engine:
         elif sess.state is not None:
             self.load_state(sess.state)
             sess.state = None
+        elif sess.disk:  # --session-disk-gib: its state from disk; gone (or refused): the conversation is fed whole again
+            buf = self.store.spill.take(sess)
+            try:
+                if buf is None:
+                    raise RuntimeError("its state file is gone")
+                self.load_state(buf)
+            except RuntimeError as e:
+                log(f"{sess.sid}: state from disk not used ({e}): fed again")
+                self.lib.stbl_reset(self.m)
+                sess.hist, sess.pending = array("i"), []
         else:
             self.lib.stbl_reset(self.m)
         if sess.imgs and self.vis is None:  # a conversation restored from its files (session_files.py) before any image request
@@ -1088,8 +1124,9 @@ class Engine:
         self.switch_to(sess)
         if not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
             return ids, None
-        key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()  # a state belongs to its build and
-                             + os.path.abspath(self.ckpt_path).encode()).hexdigest()[:32]  # checkpoint (one of a model's several)
+        key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()  # a state belongs to its build,
+                             + os.path.abspath(self.ckpt_path).encode()  # checkpoint (one of a model's several),
+                             + self.fp.encode()).hexdigest()[:32]  # its weights and the engine switches
         sess.hist = array("i", prefix)
         if key in self.prefixes:
             self.prefixes.move_to_end(key)
@@ -1685,9 +1722,17 @@ class Engine:
         write_json(self.manifest_path(), {"model": MODEL, "time": time.time(), "keys": list(keys[:n])})
         return n
 
+    def prefix_dir(self):
+        """The prefix snapshots' directory: one per engine build, checkpoint directory and fingerprint (session_files.fingerprint)."""
+        tag = hashlib.sha256((os.path.abspath(self.ckpt_path) + "\n" + self.fp).encode()).hexdigest()[:12]
+        return os.path.join(self.state_dir, "prefixes", f"{self.lib_md5[:12]}-{tag}")
+
     def save_prefixes(self):
-        d = os.path.join(self.state_dir, "prefixes", self.lib_md5[:12])  # a state belongs to its engine build
+        d = self.prefix_dir()
         os.makedirs(d, exist_ok=True)
+        own = os.path.join(d, "owner.json")  # what session_files.prune_prefixes reads
+        if not os.path.exists(own):
+            write_json(own, {"model": os.path.abspath(self.ckpt_path), "lib_md5": self.lib_md5, "fp": self.fp, **self.fp_detail})
         for key, buf in self.prefixes.items():
             p = os.path.join(d, f"{key}.bin")
             if not os.path.exists(p):
@@ -1695,7 +1740,11 @@ class Engine:
                 os.replace(p + ".part", p)
 
     def load_prefixes(self):
-        d = os.path.join(self.state_dir, "prefixes", self.lib_md5[:12])
+        if not self.keep_old_prefixes:
+            gone = session_files.prune_prefixes(os.path.join(self.state_dir, "prefixes"), os.path.abspath(self.ckpt_path), self.fp, self.lib_md5)
+            if gone:
+                log(f"prefix snapshots of other engine builds of this model removed: {', '.join(gone)}")
+        d = self.prefix_dir()
         if not os.path.isdir(d):
             return
         for f in sorted(os.listdir(d), key=lambda f: os.path.getmtime(os.path.join(d, f))):
@@ -1739,6 +1788,7 @@ class Engine:
                 "free_cache_slots": self.lib.stbl_cache_free_slots(self.m), "rss_gib": round(rss() / GiB, 2),
                 **({"message_checkpoints": sum(len(s.marks) for s in self.sessions.values()), "message_checkpoint_gap": self.mark_gap(),
                     "message_checkpoints_saved": self.mark_n[0], "message_checkpoints_used": self.mark_n[1]} if self.mark_on else {}),
+                **({"spill_mib": round(self.store.spill.used / 2**20, 1), **self.store.spill.counts} if self.store.spill else {}),
                 **{k: round(v, 3) if isinstance(v, float) else v for k, v in self.counters.items()}}
 
 
@@ -2920,6 +2970,10 @@ def main(prepare=None):
                     help="GiB of memory left free when sizing the expert cache, in place of the engine's own headroom (--reserve adds to it)")
     ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")
     ap.add_argument("--session-budget-gib", type=float, default=2.0, help="host memory for saved sessions and prefix snapshots")
+    ap.add_argument("--session-disk-gib", type=float, default=0.0,
+                    help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 0: dropped)")
+    ap.add_argument("--keep-old-prefixes", action="store_true",
+                    help="keep the prefix snapshots other engine builds of this model saved (default: removed at start)")
     ap.add_argument("--max-prefixes", type=int, default=8)
     ap.add_argument("--prefix-min", type=int, default=64, help="shortest system prompt prefix (tokens) worth a snapshot")
     ap.add_argument("--default-chat-template-kwargs", type=defaults_arg(TEMPLATE_KEYS), metavar="JSON",
@@ -2989,6 +3043,8 @@ def main(prepare=None):
     a = ap.parse_args()
     if not 1 <= a.parallel <= 64 or a.max_queue < 0:
         ap.error("--parallel N: 1 <= N <= 64 (the engine's most sequence slots); --max-queue N: N >= 0")
+    if a.session_disk_gib and a.parallel > 1:
+        ap.error("--session-disk-gib is for one sequence at a time (no --parallel N)")
     if a.max_queue and a.parallel == 1:
         ap.error("--max-queue bounds the requests waiting for a slot of --parallel N (N > 1); add --parallel N, or leave --max-queue "
                  "out (one at a time, the others wait without bound)")

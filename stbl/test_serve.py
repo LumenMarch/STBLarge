@@ -5513,13 +5513,138 @@ def check_prefix_disk(ckpt):
     first.state_dir = state
     r = run(lambda: chat(first, dict(req)))
     first.save_prefixes()
-    saved = sorted(os.listdir(os.path.join(state, "prefixes", first.lib_md5[:12])))
+    saved = sorted(f for f in os.listdir(first.prefix_dir()) if f.endswith(".bin"))
     same, another = second(ckpt), second(other)
     say("prefix_disk.same_checkpoint", isinstance(r, tuple) and r[1]["how"] == "fresh, prefix new" and len(saved) == 1
         and same == "fresh, prefix hit", f"saved {saved}; again: {same!r}")
     say("prefix_disk.other_checkpoint", another == "fresh, prefix new", f"another checkpoint directory: {another!r}")
     caught("prefix_disk.other_as_same", second(other, as_path=first.ckpt_path) == "fresh, prefix hit",
            "the other directory's engine told it is the first checkpoint: the snapshot is taken")
+
+
+def check_prefix_fp(ckpt):
+    """A prefix snapshot belongs to the checkpoint's weights and the engine switches it was made with (session_files.fingerprint):
+    another STBL_* switch, or a checkpoint file changed in place, makes a new one; the same again finds it."""
+    import shutil
+    state = tempfile.mkdtemp(prefix="stbl-test-prefix-fp-")
+    copy = os.path.join(tempfile.mkdtemp(prefix="stbl-test-prefix-fp-ckpt-"), "ckpt")
+    shutil.copytree(ckpt, copy)
+    req = {"messages": [SYS, {"role": "user", "content": "hi"}], "max_tokens": 4}
+
+    def once(path, env=None, fp=None):
+        old = {k: os.environ.get(k) for k in (env or {})}
+        os.environ.update(env or {})
+        try:
+            e = make_engine(path)
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+        e.state_dir = state
+        if fp:
+            e.fp = fp
+        e.prefixes.clear()
+        e.load_prefixes()
+        r = run(lambda: chat(e, dict(req)))
+        e.save_prefixes()
+        return (r[1]["how"] if isinstance(r, tuple) else r), e
+    h1, e1 = once(copy)
+    h2, e2 = once(copy)
+    h3, e3 = once(copy, {"STBL_TEST_SWITCH": "1"})
+    h4, _ = once(copy, {"STBL_STATE_DIR": state})  # a variable that does not change a state: the same snapshot
+    st = os.stat(os.path.join(copy, "config.json"))
+    os.utime(os.path.join(copy, "config.json"), ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))  # the config written again
+    h5, e5 = once(copy)
+    own = json.load(open(os.path.join(e1.prefix_dir(), "owner.json")))
+    say("prefix_fp.same_again", h1 == "fresh, prefix new" and h2 == "fresh, prefix hit" and h4 == "fresh, prefix hit", f"{h1!r}, {h2!r}, {h4!r}")
+    say("prefix_fp.switch", h3 == "fresh, prefix new" and e3.prefix_dir() != e1.prefix_dir(), f"another STBL_* switch: {h3!r}")
+    say("prefix_fp.weights", h5 == "fresh, prefix new" and e5.fp != e1.fp, f"config.json rewritten: {h5!r}")
+    say("prefix_fp.owner", own.get("model") == os.path.abspath(copy) and own.get("fp") == e1.fp and "config.json" in own.get("weights", {}),
+        f"owner.json keys {sorted(own)}")
+    h6, _ = once(copy, {"STBL_TEST_SWITCH": "1"}, fp=e5.fp)
+    caught("prefix_fp.switch_as_same", h6 == "fresh, prefix hit", "the switch left out of the fingerprint: the other switch's snapshot is taken")
+
+
+def check_prune(ckpt):
+    """At start the prefix snapshots another engine build of this model and fingerprint saved are removed; another model's, another
+    fingerprint's, the layout before owner.json, and everything with --keep-old-prefixes, are kept."""
+    import session_files
+    state = tempfile.mkdtemp(prefix="stbl-test-prune-")
+    other = os.path.join(tempfile.mkdtemp(prefix="stbl-test-prune-other-"), "other-checkpoint")
+    os.symlink(os.path.abspath(ckpt), other)
+    req = {"messages": [SYS, {"role": "user", "content": "hi"}], "max_tokens": 4}
+
+    def saved(path, lib=None, fp=None):
+        e = make_engine(path)
+        e.state_dir = state
+        if lib:
+            e.lib_md5 = lib
+        if fp:
+            e.fp = fp
+        run(lambda: chat(e, dict(req)))
+        e.save_prefixes()
+        return e, os.path.basename(e.prefix_dir())
+    cur, d_cur = saved(ckpt)
+    _, d_old = saved(ckpt, lib="1" * 32)
+    _, d_other = saved(other, lib="1" * 32)
+    _, d_fp = saved(ckpt, lib="1" * 32, fp="2" * 64)
+    legacy = os.path.join(state, "prefixes", "3" * 12)
+    os.makedirs(legacy)
+    open(os.path.join(legacy, "x.bin"), "wb").write(b"x")
+    root = os.path.join(state, "prefixes")
+    keep = make_engine(ckpt)
+    keep.state_dir, keep.keep_old_prefixes = state, True
+    keep.load_prefixes()
+    kept_all = sorted(os.listdir(root))
+    new = make_engine(ckpt)
+    new.state_dir = state
+    new.prefixes.clear()
+    new.load_prefixes()
+    left = sorted(os.listdir(root))
+    say("prune.keep_flag", d_old in kept_all and len(kept_all) == 5, f"--keep-old-prefixes: {kept_all}")
+    say("prune.old_build", d_old not in left and sorted([d_cur, d_other, d_fp, "3" * 12]) == left and len(new.prefixes) == 1,
+        f"left {left}, {len(new.prefixes)} snapshot read")
+    own = os.path.join(root, d_other, "owner.json")
+    j = json.load(open(own))
+    j["model"] = os.path.abspath(ckpt)
+    json.dump(j, open(own, "w"))
+    gone = session_files.prune_prefixes(root, os.path.abspath(ckpt), cur.fp, cur.lib_md5)
+    caught("prune.owner_decides", gone == [d_other], f"a directory whose owner.json names this model: removed {gone}")
+
+
+def check_spill(ckpt):
+    """--session-disk-gib: a session past the memory budget goes to disk and the conversation goes on from it as if it had stayed
+    (the same ids as a server with room for both); past the disk budget, or with its file gone, it is fed again, the output the same."""
+    import session_files
+    m1 = [SYS, {"role": "user", "content": "first conversation, first question about the weather"}]
+    o1 = [SYS, {"role": "user", "content": "second conversation, a different question entirely"}]
+
+    def go(budget_gib, disk=None, lose=False):
+        e = make_engine(ckpt, budget_gib=budget_gib)
+        if disk is not None:
+            e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-spill-"), "sessions"), disk)
+        r1 = e.chat({"messages": m1, "max_tokens": 24}, "c1", None)
+        m2 = m1 + [{"role": "assistant", "content": e.tok.decode(r1[0])}, {"role": "user", "content": "and the second question"}]
+        e.chat({"messages": o1, "max_tokens": 24}, "c2", None)
+        s = e.store.get("c1")
+        spilled = bool(s and s.disk)
+        if lose and spilled:
+            os.remove(s.disk[0])
+        r2 = e.chat({"messages": m2, "max_tokens": 24}, "c1", None)
+        return r2[0], r2[1]["how"], spilled, e
+    want, how_ref, _, _ = go(0.5)
+    tiny = 1500 / 2**30  # room for one conversation's state
+    got, how, spilled, e = go(tiny, disk=1 << 20)
+    files = sorted(os.listdir(e.store.spill.dir))  # c1's read back and removed; c2's written when c1 took the room
+    say("spill.resumed", spilled and how == "resumed" and got == want and e.store.spill.counts["spill_loads"] == 1 and len(files) == 1
+        and e.store.get("c2").disk is not None and e.store.spill.used == e.store.get("c2").disk[1],
+        f"spilled {spilled}, then {how!r} (with room: {how_ref!r}), ids equal {got == want}, counts {e.store.spill.counts}, files {files}")
+    got2, how2, sp2, e2 = go(tiny, disk=16)
+    say("spill.past_disk_budget", sp2 is False and how2 != "resumed" and got2 == want and e2.store.spill.used == 0,
+        f"disk budget 16 B: {how2!r}, ids equal {got2 == want}, on disk {e2.store.spill.used} B")
+    got3, how3, sp3, e3 = go(tiny, disk=1 << 20, lose=True)
+    say("spill.file_gone", sp3 and got3 == want and e3.store.spill.counts["spill_lost"] == 1, f"{how3!r}, ids equal {got3 == want}, {e3.store.spill.counts}")
+    got4, how4, _, _ = go(tiny)
+    caught("spill.without", how4 != "resumed", f"without --session-disk-gib the conversation was dropped: {how4!r}")
 
 
 def main():
@@ -5542,7 +5667,7 @@ def main():
               "resume_models": check_resume_models, "session_files": check_session_files,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
-              "prefix_disk": check_prefix_disk}
+              "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):
