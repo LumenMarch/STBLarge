@@ -4185,6 +4185,48 @@ def special_tokens(specials, eos_ids):
         SPECIAL[:], FakeTok.eos_ids = keep, keep_eos
 
 
+def serve_checks(t, specials, eos_ids, end):
+    """[(what, ok, detail)] of serve on a stand-in checkpoint of model_type t (its real chat.py; specials and eos_ids as
+    special_tokens takes them, end: the id the scripted answers end with), each request's held tokens and output compared with
+    a new engine's (no snapshots): a thinking client that sends each answer back without its reasoning goes on from the
+    history checkpoint; a second conversation with the same system message starts at its prefix snapshot; with
+    --message-checkpoints, a history changed in its middle goes on from the message checkpoint before the change.
+    (test_glm_chat.py and test_hy4_chat.py run it.)"""
+    d = os.path.join(tempfile.mkdtemp(prefix="stbl-test-serve-checks-"), t)
+    os.makedirs(d)
+    json.dump({"model_type": t}, open(os.path.join(d, "config.json"), "w"))
+    res = []
+    with special_tokens(specials, eos_ids):
+        tok = FakeTok()
+
+        def both(e, req, sid, scr):  # (how, e's held and output equal to a new engine's)
+            e.model.script = scr
+            out, st, held, back = held_turn(e, req, sid, False)
+            f = held_engine(d, ctx=16384, prefix_min=10 ** 6)
+            f.model.script = scr
+            fo, _, fheld, _ = held_turn(f, req, "new", False)
+            return st["how"], held == fheld and out == fo, back
+        e, msgs, rows = held_engine(d, ctx=16384), [SYS], []
+        for j in range(3):
+            msgs = msgs + [{"role": "user", "content": f"question {j}"}]
+            how, same, back = both(e, {"messages": msgs, "max_tokens": 30, "thinking_mode": "thinking"}, f"h{j}",
+                                   tok.encode(f"plan {j}" + e.E.thinking_end + f"Done {j}.") + [end])
+            rows.append((how, same))
+            msgs = msgs + [{"role": "assistant", "content": back["content"]}]
+        res.append(("history_checkpoint", all(s for _, s in rows) and [h for h, _ in rows[1:]] == ["resumed at checkpoint"] * 2,
+                    f"answers sent back without their reasoning: {rows}"))
+        e, long_sys = held_engine(d, ctx=16384), {"role": "system", "content": "You are the assistant of the serve tests. " * 3}
+        rows = [both(e, {"messages": [long_sys, {"role": "user", "content": q}], "max_tokens": 8}, q, None)[:2] for q in ("one", "two")]
+        res.append(("prefix_snapshot", rows[0] == ("fresh, prefix new", True) and rows[1] == ("fresh, prefix hit", True), f"{rows}"))
+        e = mark_engine(d)
+        msgs = converse(e, 5)
+        alt = msgs[:5] + [{"role": "user", "content": "a different third question"}] + msgs[6:] + [{"role": "user", "content": "and now?"}]
+        o, st = e.chat({"messages": alt, "max_tokens": 20}, "cv-alt", None, given=False)
+        res.append(("message_checkpoint", st["how"] == "resumed at message checkpoint" and o == fresh_ids(d, {"messages": alt, "max_tokens": 20}),
+                    f"the third user message changed: {st['how']!r}, {sum(len(s.marks) for s in e.sessions.values())} message checkpoints"))
+    return res
+
+
 # ---- the other models' chat formats (stand-in checkpoints; DeepSeek: the stand-in encoding of check_thinks, not the real one):
 # a named conversation of five turns (a whole answer that ends with the model's own end token, one cut by a stop string, one by
 # max_tokens, one in its reasoning, then a whole one) holds at each answer's start the tokens of a new request of the same messages

@@ -174,6 +174,20 @@ class Chat:
         gen = not msgs or msgs[-1].get("role") != "assistant"
         return encode(msgs, tools=tools or None, effort=effort, add_generation_prompt=gen) + (THINK_END if gen and empty else "")
 
+    def history(self, msgs, thinking_mode="chat"):
+        """The prompt for msgs without its generation prompt (<|assistant|><think>, and in chat mode the empty thinking block's
+        </think>): the text every later prompt of the conversation starts with."""
+        tools = msgs[0].get("tools") if msgs and msgs[0].get("role") == "system" else None
+        return encode(msgs, tools=tools or None, effort=effort_of(thinking_mode)[0], add_generation_prompt=False)
+
+    def prefix(self, msgs, thinking_mode="chat"):
+        """For serve.py's prefix snapshot: the prompt's start that later conversations with the same leading system message
+        (and tools) share, the template's header (reasoning effort, tools) and that message, up to the next message's role
+        token; None without a leading system message."""
+        if not msgs or msgs[0].get("role") != "system":
+            return None
+        return self.history(msgs[:1], thinking_mode)
+
     def segment(self, prev, full):
         """The multi-turn replay's new segment after a history `prev` (ending with an assistant turn) in `full`: GLM ends a
         turn with the next role's token (<|user|>, <|observation|>), which the model generated as its end-of-turn token

@@ -189,6 +189,61 @@ if plain != {"role": "assistant", "content": "Just text.", "reasoning_content": 
     print(f"FAIL parse plain: {plain}")
 print(f"parser: {3 - pfails} of 3 completions parsed back")
 
+# serve.py's history checkpoint and prefix snapshot: history() is the template's text without the generation prompt, the start
+# of the prompt and of every later prompt of the conversation; prefix() is the leading system turn every conversation with the
+# same system message (and tools) starts with; none without a leading system message
+nfails = 0
+
+
+def check(ok, what):
+    global nfails
+    nfails += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {what}")
+
+
+MODES = (("chat", "no_think"), ("thinking", "high"), ("thinking:max", "max"))
+hist_cases = [(n, m, t) for n, m, t, kw in CASES if not kw and m[-1]["role"] != "assistant"] + list(ROLE_CASES)
+for name, msgs, tls in hist_cases:
+    placed = Engine.with_tools(Engine.placed(eng, msgs), tls)[0]
+    for mode, effort in MODES:
+        h, full = chat.history(placed, mode), chat.encode(placed, mode)
+        check(h == official(msgs, effort, tls, add_generation_prompt=False) and full.startswith(h) and len(full) > len(h),
+              f"history {name}, {mode}: the template without the generation prompt")
+answer = {"role": "assistant", "content": "It is sunny.", "reasoning_content": "look it up"}
+conv = [{"role": "system", "content": "sys"}, {"role": "user", "content": "weather?"}]
+for name, more in (("answer with reasoning", [answer, {"role": "user", "content": "and tomorrow?"}]),
+                   ("answer sent back without its reasoning", [{"role": "assistant", "content": "It is sunny."}, {"role": "user", "content": "ok"}]),
+                   ("tool call and result", [{"role": "assistant", "content": "", "tool_calls": [CALLS[0]]},
+                                             {"role": "tool", "tool_call_id": "c1", "content": "R1"}])):
+    for tls in (None, TOOLS):
+        for mode, _ in MODES:
+            M1, M2 = Engine.with_tools(conv, tls)[0], Engine.with_tools(conv + more, tls)[0]
+            check(chat.encode(M2, mode).startswith(chat.history(M1, mode)), f"history {name}, tools {bool(tls)}, {mode}: the next prompt starts with it")
+prefixes = {}
+for name, msgs, tls in (("system", [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "Hi"}], None),
+                        ("system, tools", [{"role": "system", "content": "Use tools."}, {"role": "user", "content": "weather?"}], TOOLS),
+                        ("tools only", [{"role": "user", "content": "weather?"}], TOOLS),
+                        ("system, later turns", [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "a"}, answer,
+                                                 {"role": "system", "content": "Note."}, {"role": "user", "content": "b"}], None)):
+    for mode, effort in MODES:
+        M = Engine.with_tools(msgs, tls)[0]
+        p, full = chat.prefix(M, mode), chat.encode(M, mode)
+        prefixes[(name, mode)] = p
+        check(p is not None and p.endswith(C.END) and p.count(C.END) == 1 and full.startswith(p) and full[len(p):].startswith(C.START),
+              f"prefix {name}, {mode}: the leading system turn, the start of the prompt")
+check(prefixes[("system", "chat")] == prefixes[("system, later turns", "chat")] != prefixes[("system", "thinking")]
+      and chat.prefix([{"role": "user", "content": "Hi"}], "chat") is None,
+      "prefix: the same system message the same prefix, another effort another; none without one")
+caught = not chat.encode(conv[:1], "chat") == prefixes[("system", "chat")]  # counter-example: the system message encoded alone
+print(f"{'caught' if caught else 'NOT CAUGHT'} prefix: the system message's own encoding ends with the generation prompt")
+nfails += not caught
+
+# serve.py on test_serve's stand-in library (one id per character, the special strings one id each) with this chat.py: each
+# request held the tokens a new engine prefills for it (serve_checks)
+import test_serve  # noqa: E402
+for what, ok, detail in test_serve.serve_checks("hy_v4_flash", test_serve.HY_SPECIALS, (1,), 1):
+    check(ok, f"serve {what}: {detail}")
+
 # the engine's tokenization (model_registry.tokenizer: the tokenizers package on tokenizer.json) of the text vs
 # apply_chat_template's ids (transformers 5, e.g. the hy4-ref venv; needs the tokenizer files)
 tfails = 0
@@ -216,6 +271,18 @@ if os.path.exists(os.path.join(ckpt, "tokenizer.json")):
                 tfails += 1
                 print(f"FAIL tokenizer serve's {name}: apply_chat_template {list(ids)[:8]}... vs serve's {list(mine)[:8]}...")
         print(f"tokenizer: {7 + len(ROLE_CASES) - tfails} of {7 + len(ROLE_CASES)} prompts tokenize as apply_chat_template does")
+        # the history's and the prefix's ids: apply_chat_template's without the generation prompt, and the start of the prompt's ids
+        for name, msgs, tls in hist_cases:
+            placed = Engine.with_tools(Engine.placed(eng, msgs), tls)[0]
+            for mode, effort in MODES:
+                want = list(tok.apply_chat_template(msgs, tools=tls, add_generation_prompt=False, reasoning_effort=effort, tokenize=True,
+                                                    return_dict=True)["input_ids"])
+                h, full = list(mine_tok.encode(chat.history(placed, mode))), list(mine_tok.encode(chat.encode(placed, mode)))
+                p = chat.prefix(placed, mode)
+                p = list(mine_tok.encode(p)) if p else []
+                check(h == want and full[:len(h)] == h and full[:len(p)] == p,
+                      f"ids of history {name}, {mode} = apply_chat_template's ({len(want)}); history and prefix ({len(p)}) start the prompt's")
 else:
     print(f"tokenizer: no {ckpt}/tokenizer.json, skipped")
-sys.exit(1 if fails or pfails or tfails else 0)
+print(f"history, prefix, arguments: {nfails} failed")
+sys.exit(1 if fails or pfails or tfails or nfails else 0)

@@ -242,3 +242,16 @@ class Chat:
         """The prompt text for msgs (tools, as serve.py attaches them, in the leading system message's "tools")."""
         tools = msgs[0].get("tools") if msgs and msgs[0].get("role") == "system" else None
         return encode(msgs, effort_of(thinking_mode), tools=tools or None)
+
+    def history(self, msgs, thinking_mode="chat"):
+        """The prompt for msgs without its generation prompt: the text every later prompt of the conversation starts with."""
+        tools = msgs[0].get("tools") if msgs and msgs[0].get("role") == "system" else None
+        return encode(msgs, effort_of(thinking_mode), tools=tools or None, add_generation_prompt=False)
+
+    def prefix(self, msgs, thinking_mode="chat"):
+        """For serve.py's prefix snapshot: the prompt's leading system turn (the system message, the tools and the reasoning
+        mode, through its <｜hy_end｜>), which later conversations with the same system message (and tools) share; None without
+        a leading system message."""
+        if not msgs or msgs[0].get("role") != "system":
+            return None
+        return self.history(msgs[:1], thinking_mode)

@@ -187,6 +187,67 @@ if chat.encode(Engine.placed(as_sys, ROLE_CASES[0][1]), "thinking") == official(
     print("NOT CAUGHT serve's developer: as a system message it gives the template's text")
 else:
     print("caught serve's developer: as a system message it adds a system turn")
+# serve.py's history checkpoint and prefix snapshot: history() is the template's text without the generation prompt, the start
+# of the prompt and of every later prompt of the conversation; prefix() is the start every conversation with the same leading
+# system message (and tools) shares, cut where a role token begins; none without a leading system message
+ROLE_TOKENS = (C.USER, C.SYSTEM, C.ASSISTANT, C.OBSERVATION)
+
+
+def off_args(msgs):  # tool call arguments as the template takes them (a mapping)
+    return [dict(m, tool_calls=[dict(tc, function=dict(tc["function"], arguments=json.loads(tc["function"]["arguments"])))
+                                if isinstance(tc.get("function", {}).get("arguments"), str) else tc for tc in m["tool_calls"]])
+            if m.get("tool_calls") else m for m in msgs]
+
+
+hist_cases = [(n, m, t, e) for n, m, t, e in CASES if m[-1]["role"] != "assistant"] + [(n, m, t, None) for n, m, t in ROLE_CASES]
+for name, msgs, tools, effort in hist_cases:
+    placed = Engine.with_tools(Engine.placed(eng, msgs), tools)[0]
+    for mode in ("chat", "thinking") if effort is None else (f"thinking:{effort}",):
+        want, h, full = official(off_args(msgs), tools, effort, add_generation_prompt=False), chat.history(placed, mode), chat.encode(placed, mode)
+        ok = h == want and full.startswith(h) and len(full) > len(h)
+        bad += not ok
+        print(f"{'ok  ' if ok else 'DIFF'} history {name}, {mode}: {'= the template without the generation prompt' if ok else repr(h[-80:])}")
+answer = {"role": "assistant", "content": "It is sunny.", "reasoning_content": "look it up"}
+called = {"role": "assistant", "content": "", "tool_calls": [CALLS[0]]}
+conv = [{"role": "system", "content": "sys"}, {"role": "user", "content": "weather?"}]
+for name, more in (("answer with reasoning", [answer, {"role": "user", "content": "and tomorrow?"}]),
+                   ("answer sent back without its reasoning", [{"role": "assistant", "content": "It is sunny."}, {"role": "user", "content": "ok"}]),
+                   ("tool call and result", [called, {"role": "tool", "tool_call_id": "c1", "content": "R1"}])):
+    for mode in ("chat", "thinking"):
+        M1, M2 = Engine.with_tools(conv, TOOLS)[0], Engine.with_tools(conv + more, TOOLS)[0]
+        ok = chat.encode(M2, mode).startswith(chat.history(M1, mode))
+        bad += not ok
+        print(f"{'ok  ' if ok else 'DIFF'} history {name}, {mode}: the next prompt starts with it")
+prefixes = {}
+for name, msgs, tools in (("system", [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "Hi"}], None),
+                          ("system, tools", [{"role": "system", "content": "Use tools."}, {"role": "user", "content": "weather?"}], TOOLS),
+                          ("tools only", [{"role": "user", "content": "weather?"}], TOOLS),
+                          ("system, later turns", [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "a"}, answer,
+                                                   {"role": "system", "content": "Note."}, {"role": "user", "content": "b"}], None)):
+    for mode in ("chat", "thinking:low"):
+        M = Engine.with_tools(msgs, tools)[0]
+        p, full = chat.prefix(M, mode), chat.encode(M, mode)
+        ok = p is not None and full.startswith(p) and full[len(p):].startswith(ROLE_TOKENS) and p == chat.prefix(M[:1], mode)
+        prefixes[(name, mode)] = p
+        bad += not ok
+        print(f"{'ok  ' if ok else 'DIFF'} prefix {name}, {mode}: {'starts the prompt, a role token after it' if ok else repr(p)}")
+same = prefixes[("system", "chat")] == prefixes[("system, later turns", "chat")] != prefixes[("system", "thinking:low")]
+none = chat.prefix([{"role": "user", "content": "Hi"}], "chat") is None
+bad += not (same and none)
+print(f"{'ok  ' if same and none else 'DIFF'} prefix: the same system message the same prefix, another effort another; none without one")
+if not chat.encode(conv[:1], "chat") != prefixes[("system", "chat")]:  # counter-example: the system message encoded alone (its generation prompt)
+    bad += 1
+    print("NOT CAUGHT prefix: the system message's own encoding")
+else:
+    print("caught prefix: the system message's own encoding ends with the generation prompt, not the start of the prompt")
+# serve.py on test_serve's stand-in library (one id per character, the special strings one id each) with this chat.py: each
+# request held the tokens a new engine prefills for it (serve_checks)
+import test_serve  # noqa: E402
+GLM_SPECIALS = ["<|system|>", "<|endoftext|>", "<|user|>", "<|assistant|>", "<|observation|>", "[gMASK]", "<sop>", "<think>", "</think>",
+                "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>", "<tool_response>", "</tool_response>"]
+for what, ok, detail in test_serve.serve_checks("glm5_next", GLM_SPECIALS, (1, 2, 4), 2):
+    bad += not ok
+    print(f"{'ok  ' if ok else 'DIFF'} serve {what}: {detail}")
 if os.path.exists(os.path.join(os.path.dirname(path), "tokenizer.json")):
     from transformers import AutoTokenizer  # noqa: E402
     from run import Tok  # noqa: E402  (what run.py, serve.py and scripts/bench_suite.py tokenize with)
@@ -196,6 +257,18 @@ if os.path.exists(os.path.join(os.path.dirname(path), "tokenizer.json")):
         got = mine.encode(chat.encode(Engine.with_tools(Engine.placed(eng, msgs), tools)[0], "thinking"))
         bad += list(got) != want
         print(f"{'ok  ' if list(got) == want else 'DIFF'} serve's {name}: ids {'=' if list(got) == want else '!='} apply_chat_template's ({len(want)})")
+    # the history's and the prefix's ids: apply_chat_template's without the generation prompt, and the start of the prompt's ids
+    for name, msgs, tools, effort in hist_cases:
+        placed = Engine.with_tools(Engine.placed(eng, msgs), tools)[0]
+        kw = {} if effort is None else {"reasoning_effort": effort}
+        mode = "thinking" if effort is None else f"thinking:{effort}"
+        want = list(tok.apply_chat_template(off_args(msgs), tools=tools, add_generation_prompt=False, tokenize=True, return_dict=True, **kw)["input_ids"])
+        h, full = mine.encode(chat.history(placed, mode)), mine.encode(chat.encode(placed, mode))
+        p = chat.prefix(placed, mode)
+        p = mine.encode(p) if p else []
+        ok = list(h) == want and list(full[:len(h)]) == list(h) and list(full[:len(p)]) == list(p)
+        bad += not ok
+        print(f"{'ok  ' if ok else 'DIFF'} ids of history {name} = apply_chat_template's ({len(want)}), history and prefix ({len(p)}) start the prompt's")
 else:
     print("serve's ids: no tokenizer.json beside the template, skipped")
 print("errors:", bad)
