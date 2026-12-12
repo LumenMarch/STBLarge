@@ -14,7 +14,7 @@ the system prefix; its output then answers the shorter conversation. stop (strin
 with the token that completes one: the text ends before the string (a stream never shows it), finish_reason "stop",
 stop_reason the string or the id. n choices run one after the other; logprobs / top_logprobs (<= 20) give the model's own
 log probabilities (before temperature); a "model" that is not one of --served-model-name's is a 404. Images (image parts as
-data URLs or base64) on a model whose directory has a vision_serve.py (models/qwen4_exp), one request at a time; a 400 that says
+data URLs or base64) on a model whose directory has a vision_serve.py (models/qwen4_exp, models/qwen4_moe), one request at a time; a 400 that says
 why on any other model, on a checkpoint its model.json does not mark images_checked, with --parallel N above 1, and for an
 http(s) URL.
 response_format json_schema / json_object: the content is kept in the JSON the schema allows (json_constraint.py, which lists
@@ -1131,6 +1131,7 @@ class Engine:
             except (ValueError, NotImplementedError):  # no user message yet, ...
                 continue
             if nat:
+                h = self.expand(h, list(imgs)[:self.npad(h)]) if h and imgs else h
                 if h and full[:len(h)] == h and pos0 < len(h) < end:
                     cands.append((len(h), h))
                 continue
@@ -1542,7 +1543,7 @@ class Engine:
                 raise ValueError("continue_final_message: the last message must be the assistant's")
             text = text[:i]
         # the model's own encoder's ids (its segments tokenized one by one) where it makes them, not the text's
-        full = self.native_prompt(M, think, cont) if nat else self.expand(self.tok.encode(text), imgs)
+        full = self.expand(self.native_prompt(M, think, cont) if nat else self.tok.encode(text), imgs)
         shift = None
         on = self.shift_on if req.get("context_shift") is None else bool(req["context_shift"])
         if on and len(full) + (cap or 0) > self.max_len():
@@ -1551,7 +1552,7 @@ class Engine:
                 M, off = self.with_tools(msgs, tools)
                 text = self.enc(M, think)
                 imgs = self.images_of(M)
-                full = self.native_prompt(M, think, cont) if nat else self.expand(self.tok.encode(text), imgs)
+                full = self.expand(self.native_prompt(M, think, cont) if nat else self.tok.encode(text), imgs)
                 log(f"{sid}: context shift: dropped the first {shift['dropped_messages']} messages after the system prompt "
                     f"({shift['dropped_tokens']} tokens), {len(full)} left")
         spans = self.vis.spans(full, imgs) if imgs else []
@@ -1583,8 +1584,8 @@ class Engine:
             else:
                 h = self.E.history(M, think) if self.prompt_ckpt else None
                 hb = self.tok.encode(h) if h and text.startswith(h) else None
-                if hb:
-                    hb = self.expand(hb, imgs[:self.npad(hb)])
+            if hb:
+                hb = self.expand(hb, imgs[:self.npad(hb)])
             if hb:  # the checkpoint goes where the history ends (the generation prompt is not kept)
                 pos0 = len(sess.hist) - len(sess.pending)
                 if pos0 < len(hb) < len(full) and full[:len(hb)] == hb:
