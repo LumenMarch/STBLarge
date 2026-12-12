@@ -39,7 +39,8 @@ int stbl_logit_at(stbl_model *m, int count, const int *rows, const int *tokens, 
 // of them at tok / y / u [j * cap ...], each with its exact logit (the full head's, bit for bit) and its uniform u; on a screened
 // forward without the full head unless a row has more than cap candidates (core/sample.cu). info [4]: {0 from the screen, 1 from
 // the full logits, 2 the full head computed for it; entries; rows valued exactly; the most in a row}. n = 0: cap when the model
-// can, else -2. Returns 0, -1 on error, -2 when it cannot (the head is not on the device).
+// can, else -2. Returns 0, -1 on error, -2 when it cannot (no output head). A head read from the drive (STBL_HEAD_ROWS): the
+// candidates' rows read from there.
 int stbl_sample_gpu(stbl_model *m, int n, const int64_t *pos, uint64_t seed, uint64_t choice, double T, int top_k, int *cnt,
                     int *tok, float *y, double *u, int *info);
 // After a stbl_step_n of n positions, before anything else runs: its full output head on the device, into out [n][vocab] when

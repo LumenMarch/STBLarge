@@ -14,8 +14,10 @@
 // scores) and the screen's certificate |y - z| <= cb |x| (ops/head_screen.cu), the BF16 rounding of a head that rounds (Qwen4Exp's,
 // ops/head_bf16.cu) applied to both ends (it is monotone); then the candidates' exact y from stbl_head_screen_fin's rows (bit for
 // bit the full head's). When a position has more than cap candidates, the full head is computed for the forward and the
-// candidates found again from it. Ties of the per-warp maxima and the bounds only add candidates: never one less.
+// candidates found again from it. Ties of the per-warp maxima and the bounds only add candidates: never one less. A head whose rows
+// are on the drive (STBL_HEAD_ROWS, core/head_rows.cpp): the candidates' rows read from there, the same kernels on them.
 #include "core/sample.h"
+#include "core/head_rows.h"
 #include "ops/common.cuh"
 
 #include <math.h>
@@ -256,7 +258,8 @@ bool sg_pass(SgState &s, const StblSgpu &q, SgK a) {
     launch(k_sg_lo, dim3(kSgParts, q.n), kSgThreads, 0, st, a, s.wmax, s.bad);
     launch(k_sg_tau, q.n, kSgThreads, 0, st, s.tau, (const float *)s.wmax, a.topk ? a.topk : 1);
     launch(k_sg_select, dim3(kSgParts, q.n), kSgThreads, 0, st, a, (const float *)s.tau, s.cand, s.cnt, s.bad);
-    if (!a.full) stbl_head_screen_fin(s.out4, s.val, q.head, q.x, q.dim, s.cand, s.cand, s.cnt, q.n, s.cap, st);
+    if (!a.full && !stbl_hr_fin(s.out4, s.val, q.head, q.x, s.cnt, s.cand, q.n, s.cap, st))  // STBL_HEAD_ROWS: rows from the drive
+        stbl_head_screen_fin(s.out4, s.val, q.head, q.x, q.dim, s.cand, s.cand, s.cnt, q.n, s.cap, st);
     launch(k_sg_final, q.n, kSgThreads, 0, st, a, (const int *)s.cand, (const int *)s.cnt, (const float *)s.val, s.otok, s.oy, s.ou, s.ocnt);
     ck(cudaMemcpyAsync(s.h_ocnt, s.ocnt, q.n * sizeof(int), cudaMemcpyDeviceToHost, st), "out counts");
     ck(cudaMemcpyAsync(s.h_bad, s.bad, q.n * sizeof(int), cudaMemcpyDeviceToHost, st), "flags");
