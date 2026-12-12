@@ -76,6 +76,10 @@ void stbl_ik_proj_tree(float *y, const void *w, int wbf16, const float *x, int r
                        cudaStream_t st);
 // stbl_ik_proj_tree with BF16 weights and the tree (16, k, 1); k a multiple of 8, w 16-byte aligned.
 void stbl_ik_proj16(float *y, const void *w, const float *x, int rows, int k, int n, int round_out, cudaStream_t st);
+// The output head for n <= 8 positions, each as its own one-position F.linear: y [n][rows] = x [n][k] W^T, W BF16 [rows][k]
+// (16-byte aligned), x BF16 values; each sum a chain of tensor-core m16n8k16 MMAs over k in chunks of 16, fp32 from 0, ascending
+// (rev 1: descending); round_out: rounded to BF16; k a multiple of 16 (kernels_proj.cu).
+void stbl_ik_head_mma(float *y, const void *w, const float *x, int rows, int k, int n, int round_out, int rev, cudaStream_t st);
 // stbl_ik_bar_tree with the trees of a one-position forward (T rows, each as its own position; kernels_layer.cu): the logits
 // (16, 256, 0) for several queries, (32, H, 1) for one; the output (1, ceil(m / s), 0), s = 4 for several queries, 2 for one.
 void stbl_ik_bar_pos(float *out, const float *S, const float *Q, int T, int m, int nq, int H, cudaStream_t st);
