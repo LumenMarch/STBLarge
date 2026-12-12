@@ -238,6 +238,73 @@ caught = not chat.encode(conv[:1], "chat") == prefixes[("system", "chat")]  # co
 print(f"{'caught' if caught else 'NOT CAUGHT'} prefix: the system message's own encoding ends with the generation prompt")
 nfails += not caught
 
+# the arguments typed by the tool's schema (vLLM's hy_v4 parser _parse_value @ 926d5b1; this table its typings, tuples as JSON
+# arrays), streamed in pieces (serve.Streamer on stream_calls) that add up to the final arguments
+PROPS = {"s": {"type": "string"}, "i": {"type": "integer"}, "n": {"type": "number"}, "b": {"type": "boolean"}, "o": {"type": "object"},
+         "a": {"type": "array"}, "u": {"type": ["integer", "null"]}, "e": {"enum": [1, "a"]}, "x": {"description": "no type"},
+         "r": {"$ref": "#/$defs/n"}, "w": {"anyOf": [{"type": "boolean"}, {"type": "string"}]}}
+TYPED = [{"type": "function", "function": {"name": "typed", "parameters": {"type": "object", "properties": PROPS, "$defs": {"n": {"type": "integer"}}}}}]
+VALS = ["123", "1.50", "1e2", "true", "0", "null", "[1, 2]", "{\"k\": 1}", "abc", "(1, 2)"]
+S = list(VALS)
+NUM = [123, 1.5, 100.0, True, 0, None, [1, 2], {"k": 1}, "abc", [1, 2]]
+OFFICIAL = {"s": S, "i": NUM, "n": NUM, "b": NUM, "o": NUM, "a": NUM, "u": NUM, "e": S, "x": S, "r": NUM,
+            "w": ["123", "1.50", "1e2", True, "0", "null", "[1, 2]", "{\"k\": 1}", "abc", "(1, 2)"], "zz": S}
+wrong = []
+for j, v in enumerate(VALS):
+    text = C.TOOLCALLS_BEGIN + C.TOOLCALL_BEGIN + "typed" + "".join(C.ARGKEY_BEGIN + k + C.ARGKEY_END + C.ARGVALUE_BEGIN + v + C.ARGVALUE_END
+                                                                   for k in OFFICIAL) + C.TOOLCALL_END + C.TOOLCALLS_END + C.END
+    got = tools.parse(text, "chat", tools=TYPED)["tool_calls"][0]["function"]["arguments"]
+    wrong += [(k, v, got[k]) for k in OFFICIAL if json.dumps(got[k]) != json.dumps(OFFICIAL[k][j])]
+    other = tools.parse(text.replace("typed", "other", 1), "chat", tools=TYPED)["tool_calls"][0]["function"]["arguments"]
+    wrong += [("other tool", k, v, other[k]) for k in OFFICIAL if other[k] != v]
+check(not wrong, f"arguments by the schema: {12 * len(VALS)} typings as vLLM's hy_v4 {wrong[:4]}")
+plain = tools.parse(C.TOOLCALLS_BEGIN + C.TOOLCALL_BEGIN + "f" + C.ARGKEY_BEGIN + "i" + C.ARGKEY_END + C.ARGVALUE_BEGIN + "123" + C.ARGVALUE_END
+                    + C.TOOLCALL_END + C.TOOLCALLS_END, "chat")
+check(plain["tool_calls"][0]["function"]["arguments"] == {"i": 123}, "arguments without the tools: JSON when it parses, as before")
+s123 = text.replace("(1, 2)", "123")
+caught = json.dumps(T.Tools(chat).parse(s123, "chat")["tool_calls"][0]["function"]["arguments"]["s"]) != json.dumps("123")  # counter-example: no schema
+print(f"{'caught' if caught else 'NOT CAUGHT'} arguments: typed without the schema, a string parameter's \"123\" is a number")
+nfails += not caught
+
+
+def stream(tl, completion, tls, pieces):
+    """The tool call deltas serve.Streamer sends for completion, grown piece by piece, and its final message's calls."""
+    E = types.SimpleNamespace(stream_calls=getattr(tl, "stream_calls", lambda text, tools=None: None), edges=("", "", ""),
+                              tool_stops=tl.stops, eos_token=chat.eos_token)
+    sm = serve.Streamer(types.SimpleNamespace(E=E, tok=types.SimpleNamespace(decode="".join)), "chat", tls)
+    early = [d for k in range(1, len(pieces) + 1) for d in sm.tool_deltas(pieces[:k])]
+    msg = tl.parse(completion, "chat", tools=tls)
+    for c in msg["tool_calls"]:
+        c["function"]["arguments"] = json.dumps(c["function"]["arguments"], ensure_ascii=False)
+    return early, sm.final_tool_deltas(msg), msg["tool_calls"]
+
+
+specials = sorted((v for k, v in vars(C).items() if k.isupper() and isinstance(v, str) and v.startswith("<")), key=len, reverse=True)
+
+
+def pieces_of(text):  # a special string one piece (one token), other text a character each
+    out, i = [], 0
+    while i < len(text):
+        s = next((s for s in specials if text.startswith(s, i)), text[i])
+        out.append(s)
+        i += len(s)
+    return out
+
+
+completion = (C.THINK_BEGIN + C.THINK_END + "Calling." + C.TOOLCALLS_BEGIN + C.TOOLCALL_BEGIN + "get_weather" + C.ARGKEY_BEGIN + "city"
+              + C.ARGKEY_END + C.ARGVALUE_BEGIN + "北京 \"x\"" + C.ARGVALUE_END + C.ARGKEY_BEGIN + "days" + C.ARGKEY_END + C.ARGVALUE_BEGIN + "3"
+              + C.ARGVALUE_END + C.TOOLCALL_END + C.TOOLCALL_BEGIN + "bare_tool" + C.TOOLCALL_END + C.TOOLCALLS_END + C.END)
+early, final, calls = stream(tools, completion, TOOLS, pieces_of(completion))
+sent = {}
+for d in early + final:
+    sent[d["index"]] = sent.get(d["index"], "") + d["function"].get("arguments", "")
+names = [d["function"]["name"] for d in early if "name" in d["function"]]
+check(names == ["get_weather", "bare_tool"] and [sent[i] for i in range(len(calls))] == [c["function"]["arguments"] for c in calls]
+      and sum(1 for d in early if d["function"].get("arguments")) >= 3 and json.loads(calls[0]["function"]["arguments"]) == {"city": "北京 \"x\"", "days": 3},
+      f"streamed arguments: {len(early)} deltas before the end, names {names}, the pieces add up to the final arguments")
+early0, _, _ = stream(types.SimpleNamespace(parse=T.Tools(chat).parse, stops=tools.stops), completion, TOOLS, pieces_of(completion))
+print(f"{'caught' if not early0 else 'NOT CAUGHT'} streamed arguments: without stream_calls nothing comes before the end")
+nfails += bool(early0)
 # serve.py on test_serve's stand-in library (one id per character, the special strings one id each) with this chat.py: each
 # request held the tokens a new engine prefills for it (serve_checks)
 import test_serve  # noqa: E402
