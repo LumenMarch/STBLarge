@@ -308,6 +308,30 @@ void glm_evict_switches(stbl_model *m) {
     fprintf(stderr, "stbl: glm5_next: EVICT_TAIL %d (%g x %d slots, unless set)\n", m->ev_tail, frac, m->ec.slots);
 }
 
+// STBL_GLM_LEAF (default 0, off; 1 on): the draft head's runner-up as a leaf of the verify forward (core/leaf.h), with this recipe's
+// path state for it (attn.cu glm_leaf_mid, mtp.cu glm_leaf_adopt). It needs the draft head (the rule hangs leaves with its margins
+// only: STBL_CONF_MARGIN, on by default). STBL_LEAF_T (unset: 1, the draft head's own softmax scale): the temperature's prior, which
+// the request's labels move. Leaves are not hung where the leaf's position completes a k-pool group past the indexer's dense range
+// (the leaf would need a pooled key of its own).
+void glm_leaf_adopt(void *m, int pos0, int dep, int col, int tok);  // mtp.cu
+void glm_leaf_open(stbl_model *m, GlmState &s) {
+    const char *e = getenv("STBL_GLM_LEAF");
+    if (!e || !e[0] || !atoi(e)) return;
+    if (!m->drafter) throw std::runtime_error("glm5_next: STBL_GLM_LEAF needs the draft head (STBL_DSPARK)");
+    double t0 = 1;
+    if (const char *t = getenv("STBL_LEAF_T"); t && t[0]) {
+        char *end = nullptr;
+        t0 = strtod(t, &end);
+        if (*end || !(t0 > 0) || !std::isfinite(t0)) throw std::runtime_error(std::string("glm5_next: STBL_LEAF_T=") + t + " is not a number > 0");
+    }
+    const GlmCfg &h = s.c;
+    const size_t NP = kMaxPos, HD = (size_t)h.kda_heads * h.kda_hd;
+    s.lf_x = dalloc(3 * HD), s.lf_rec = dalloc(NP * h.kda_heads * stbl_glm_kda_rec_row(h.kda_hd)), s.lf_qn = dalloc(NP * HD);
+    s.lf_o = dalloc(NP * HD), s.lf_kvs = (uint16_t *)dalloc(NP * h.kv_rank / 2);
+    m->leaf = stbl_leaf_new(t0, h.kpool, h.idx_topk / h.kpool, kMaxPos, glm_leaf_adopt);
+    fprintf(stderr, "stbl: STBL_GLM_LEAF: 1 (the draft head's runner-up as a leaf of the verify forward; temperature prior %g)\n", t0);
+}
+
 extern const ExpertOp kGlmExpertOp;  // experts.cu
 void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
                         int rows, int k);  // experts.cu
@@ -378,6 +402,9 @@ void GlmRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         s.dg = dalloc(NP * std::max(h.dense_inter, c.inter)), s.du = dalloc(NP * std::max(h.dense_inter, c.inter));
         s.mid = dalloc(NP * std::max(h.dense_inter, c.inter));
         glm_evict_switches(m);
+        break;
+    case LoadStep::kLate2:  // STBL_GLM_LEAF: the draft head is made
+        glm_leaf_open(m, s);
         break;
     default:
         break;

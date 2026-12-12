@@ -1,4 +1,4 @@
-"""The leaf (core/leaf.h, Qwen3.8-Flash-Next's STBL_QW_LEAF) on the real model, bit for bit. From a saved state S0 at the end of a few
+"""The leaf (core/leaf.h; the recipe's switch: Qwen3.8-Flash-Next's STBL_QW_LEAF, GLM-5.3-Flash's STBL_GLM_LEAF) on the real model, bit for bit. From a saved state S0 at the end of a few
 rule rounds, with the main model's own greedy tokens g (one position a forward) as the drafts but draft d - 1 replaced by another token,
 and the leaf x = g[d - 1] at depth d:
   1. the drafts' columns of [t, drafts, x] = those of [t, drafts] (every logit);
@@ -12,7 +12,7 @@ Then rule rounds with leaves (stbl_draft_auto, as bench_suite.py runs them), the
 counts. Short prompt (en-story) and long prompt (a LongBench v2 prompt's first --long-len tokens). Writes <out>/leaf_check.json;
 exits 0 when it ran (its "ok": every check passed).
 Checks 1-4 run with nv = 4 drafts at a few depths; with --sweep at every nv 1 .. 6 and depth 1 .. nv.
-usage: python test_leaf.py --ckpt DIR --bench DIR --out DIR [--lib PATH] [--sweep]"""
+usage: python test_leaf.py --ckpt DIR --bench DIR --out DIR [--lib PATH] [--switch NAME] [--sweep]"""
 import argparse
 import ctypes
 import hashlib
@@ -29,6 +29,7 @@ ap.add_argument("--ckpt", required=True)
 ap.add_argument("--bench", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
+ap.add_argument("--switch", default="STBL_QW_LEAF", help="the recipe's leaf switch, set to 1")
 ap.add_argument("--short", default="en-story")
 ap.add_argument("--long", default="lbv2-66f39aa7")
 ap.add_argument("--long-len", type=int, default=2300)
@@ -38,7 +39,7 @@ ap.add_argument("--sweep", action="store_true", help="checks 1-4 at every drafts
                 "hangs a leaf at), not only nv 4")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
-os.environ.update({"STBL_QW_LEAF": "1", "STBL_DSPARK": "1", "STBL_STATE_DIR": os.path.join(a.out, "state"), "STBL_CALIB": "0"})
+os.environ.update({a.switch: "1", "STBL_DSPARK": "1", "STBL_STATE_DIR": os.path.join(a.out, "state"), "STBL_CALIB": "0"})
 os.makedirs(os.environ["STBL_STATE_DIR"], exist_ok=True)
 
 V_, I_, P_ = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER

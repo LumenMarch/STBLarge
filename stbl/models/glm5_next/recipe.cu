@@ -98,7 +98,8 @@ RouterSpec GlmRecipe::router(const CkptMeta &g) const {
 }
 
 // A sequence's start (position 0) zeroes the KDA states; the embeddings into every copy of the stream (Glm5NextTextModel.forward:
-// inputs_embeds expanded to hc_mult streams); the tokens kept for the draft head.
+// inputs_embeds expanded to hc_mult streams); the tokens kept for the draft head. A leaf hung for this forward (core/leaf.h, its
+// last token): its column and depth for the attention's middle (attn.cu glm_leaf_mid).
 void glm_zero_states(stbl_model *m) {
     GlmState &s = *glm_of(m);
     const GlmCfg &h = s.c;
@@ -113,6 +114,9 @@ void GlmRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const Cfg &c = m->c;
     GlmState &s = *glm_of(m);
     if (m->pos == 0) glm_zero_states(m);
+    s.lf_col = -1, s.lf_dep = 0;
+    if (m->leaf)
+        if (const int d = stbl_leaf_armed(m->leaf, m->pos, n, tokens)) s.lf_col = n - 1, s.lf_dep = d;
     s.tokens.assign(tokens, tokens + n);
     const size_t H = (size_t)c.hc * c.dim;
     embed_rows(m, tokens, n);

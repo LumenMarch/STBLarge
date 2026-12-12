@@ -100,4 +100,10 @@ struct GlmState : RecipeState {
     float *lens_pre = nullptr, *lens_part = nullptr, *lens_t0 = nullptr, *lens_xn = nullptr;
     std::vector<int> tokens;  // the last forward's tokens (the draft head's inputs)
     GlmPf pf;
+    // STBL_GLM_LEAF (core/leaf.h; load.cu glm_leaf_open, attn.cu glm_leaf_mid, mtp.cu glm_leaf_adopt): this forward's leaf, its column
+    // (the last; -1: none) and depth (its position m->pos + lf_dep), set at begin; the leaf's own path: the convolution input
+    // [3][heads hd], records [kMaxPos][heads][rec row], queries and outputs [kMaxPos][heads hd], latent rows [kMaxPos][kv_rank] BF16
+    int lf_col = -1, lf_dep = 0;
+    float *lf_x = nullptr, *lf_rec = nullptr, *lf_qn = nullptr, *lf_o = nullptr;
+    uint16_t *lf_kvs = nullptr;
 };
