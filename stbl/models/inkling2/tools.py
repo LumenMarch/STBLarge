@@ -50,6 +50,18 @@ class Tools:
         return {"role": "assistant", "content": "".join(content).strip(), "reasoning_content": "".join(reasoning).strip(),
                 "tool_calls": calls}
 
+    def stream_parts(self, text, thinking_mode):
+        """{"reasoning_content", "content"} of a growing completion as a client sees them: the bodies of its thinking and text
+        messages, without the markers (tool call messages are stream_calls'). Each only grows as text grows; parse's are these,
+        stripped."""
+        C, parts = self.C, {"reasoning_content": "", "content": ""}
+        for _, kind, body, _ in messages(C, self._strip(text)):
+            if kind == C.CONTENT_THINKING:
+                parts["reasoning_content"] += body
+            elif kind == C.CONTENT_TEXT:
+                parts["content"] += body
+        return {k: v.lstrip() for k, v in parts.items()}
+
     def stream_calls(self, text, tools=None):
         """The calls of a growing completion so far: a call's name once its <|content_invoke_tool_json|> is there, its arguments
         once its <|end_message|> is (they are one JSON object)."""

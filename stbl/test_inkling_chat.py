@@ -201,6 +201,29 @@ part = T.Tools(chat).stream_calls("<|message_model|>get_weather<|content_invoke_
 if part != [{"name": "get_weather", "params": [], "closed": False}]:
     bad += 1
     print("DIFF stream_calls on a call not closed yet:", part)
+# stream_parts on every prefix of a turn that a decode can give (a special string is one token: never cut inside one): no markers,
+# each part only grows, and at the end the parse's (stripped) reasoning and content
+turn = official(U + [{"role": "assistant", "content": " calling ", "reasoning_content": "r1 r2", "tool_calls": CALLS}], TOOLS, "none")
+text = turn[len(official(U, TOOLS, "none")):] + chat.S.END_SAMPLING
+inside = set()
+for s in {v for k, v in vars(chat.S).items() if isinstance(v, str) and v.startswith("<|") and v.endswith("|>")}:
+    j = text.find(s)
+    while j >= 0:
+        inside |= set(range(j + 1, j + len(s)))
+        j = text.find(s, j + 1)
+cuts = [i for i in range(len(text) + 1) if i not in inside]
+prev, sbad = {"reasoning_content": "", "content": ""}, []
+for i in cuts:
+    sp = T.Tools(chat).stream_parts(text[:i], "thinking")
+    if any("<|" in v or "|>" in v or not v.startswith(prev[k]) for k, v in sp.items() if v):
+        sbad.append((i, sp))
+    prev = {k: v or prev[k] for k, v in sp.items()}
+r = T.Tools(chat).parse(text, "thinking")
+if sbad or (prev["content"].strip(), prev["reasoning_content"].strip()) != (r["content"], r["reasoning_content"]):
+    bad += 1
+    print("DIFF stream_parts:", sbad[:3], prev, r)
+else:
+    print(f"ok   stream_parts on {len(cuts)} prefixes")
 # every later prompt of a conversation starts with the history before it (serve.py resumes a session by that prefix)
 traj = [{"role": "system", "content": "sys", "tools": TOOLS}, {"role": "user", "content": "go"},
         {"role": "assistant", "content": " calling ", "tool_calls": CALLS}, {"role": "tool", "tool_call_id": "c1", "content": "R1"},

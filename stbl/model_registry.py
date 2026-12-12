@@ -213,6 +213,11 @@ class Format:
             return self.tools.parse(text, thinking_mode, tools=tools)
         return self.tools.parse(text, thinking_mode)
 
+    def stream_parts(self, text, thinking_mode):
+        """The reasoning and content a client sees of a growing completion, when tools.py tells them (stream_parts: for turns
+        written with protocol markers); else None (the stream splits the text at thinking_end)."""
+        return self.tools.stream_parts(text, thinking_mode) if hasattr(self.tools, "stream_parts") else None
+
     def stream_calls(self, text, tools=None):
         """The tool calls of a growing completion so far, when tools.py can tell them (stream_calls); else None."""
         return self.tools.stream_calls(text, tools) if hasattr(self.tools, "stream_calls") else None

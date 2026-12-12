@@ -2388,13 +2388,16 @@ class Streamer:
         # not streamed
         ends, eos = set(self.eng.eos_ids), self.eng.eos
         text = self.eng.tok.decode([eos if t in ends else t for t in out if t not in self.stop_ids])
-        parts = {"content": text}
-        if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
-            end, (before, after, _) = self.eng.E.thinking_end, self.edges
-            r, sep, c = text.partition(end)
-            if sep:
-                c = "" if len(c) < len(after) and after.startswith(c) else c.removeprefix(after)
-            parts = {"reasoning_content": self.hold(r, [before + end]) if not sep else r.removesuffix(before), "content": c if sep else ""}
+        sp = getattr(self.eng.E, "stream_parts", None)
+        parts = sp(text, self.think) if sp else None  # the model's tools.py, for turns written with protocol markers
+        if parts is None:
+            parts = {"content": text}
+            if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
+                end, (before, after, _) = self.eng.E.thinking_end, self.edges
+                r, sep, c = text.partition(end)
+                if sep:
+                    c = "" if len(c) < len(after) and after.startswith(c) else c.removeprefix(after)
+                parts = {"reasoning_content": self.hold(r, [before + end]) if not sep else r.removesuffix(before), "content": c if sep else ""}
         res = []
         for k, v in parts.items():
             v = self.hold(v, self.stops)
