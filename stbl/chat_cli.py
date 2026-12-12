@@ -197,11 +197,14 @@ def candidates(text):
 
 
 def pip_hint(e):
-    """A ValueError's words; for missing image libraries ("images need torch and torchvision (...)"), the command that installs them."""
+    """A ValueError's words; for missing image libraries ("images need torch and torchvision (...)"), the command that installs them:
+    torch or torchvision through the qwen-images group of pyproject.toml, Pillow alone (STBL_IMAGE_BACKEND=pil) by its name."""
     s = str(e)
     if not s.startswith("images need "):
         return s
     names = s[len("images need "):].partition(" (")[0].split(" and ")
+    if {"torch", "torchvision"} & set(names):
+        return s + f"; to install them, from the top of the repository: {sys.executable} -m pip install -e '.[qwen-images]'"
     return s + f"; to install them: {sys.executable} -m pip install " + " ".join(n.lower() for n in names)
 
 

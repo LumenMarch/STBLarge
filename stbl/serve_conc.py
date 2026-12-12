@@ -892,7 +892,7 @@ def conc_engine(srv):
             positions of one sequence (vision_mm.cpp, one set a model), not one set a slot."""
             mod = model_registry.vision_module(srv.CKPT) if any(isinstance(m.get("content"), (list, tuple)) for m in msgs) else None
             if mod is None and srv.media_parts(msgs):
-                raise ValueError(f"{srv.media_parts(msgs)[0]} parts: {model_registry.images_refused(srv.CKPT)}")
+                raise ValueError(f"{srv.media_parts(msgs)[0]} parts: the server takes text only on this model")
             if mod is not None and mod.sources(msgs):
                 raise ValueError(f"images are not taken with --parallel {self.nslots}: the engine keeps the image positions of one "
                                  "sequence, not one for each slot; serve with --parallel 1 to send images")

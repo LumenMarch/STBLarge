@@ -1474,7 +1474,7 @@ class Engine:
         vision_serve.py any image, video or audio part is a ValueError (media_parts)."""
         mod = model_registry.vision_module(CKPT) if any(isinstance(m.get("content"), (list, tuple)) for m in msgs) else None
         if mod is None and media_parts(msgs):
-            raise ValueError(f"{media_parts(msgs)[0]} parts: {model_registry.images_refused(CKPT)}")
+            raise ValueError(f"{media_parts(msgs)[0]} parts: the server takes text only on this model")
         srcs = mod.sources(msgs) if mod is not None else []
         if not srcs:
             return []

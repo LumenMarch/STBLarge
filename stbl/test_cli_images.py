@@ -842,7 +842,7 @@ finally:
             sys.modules[k] = v
     VP._LIBS = None
 say("libs: torch missing: serve's words and a pip command, nothing sent", not ok_t and "images need torch and torchvision" in err_t
-    and "-m pip install torch torchvision" in err_t and c.msgs == [] and isinstance(g, ValueError) and "images need" in str(g), err_t.strip())
+    and "-m pip install -e '.[qwen-images]'" in err_t and c.msgs == [] and isinstance(g, ValueError) and "images need" in str(g), err_t.strip())
 caught("libs counter-example: no pip command", "pip install" not in err_t2, err_t2.strip()[-80:])
 os.environ["STBL_IMAGE_BACKEND"] = "pil"
 VP._LIBS = None
