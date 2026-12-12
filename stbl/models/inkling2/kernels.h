@@ -55,7 +55,8 @@ void stbl_ik_relbias(float *bias, const float *rs, const float *proj, int Sq, in
 // s = bf16(bf16(bf16(q k) D^-0.5) + bias), masked keys (kpos > qpos, or qpos - kpos >= window when window > 0) bf16(s + the
 // BF16 minimum); p = bf16(softmax over the Sk scores and the sink, torch's one-warp order) into p [heads][Sq][Sk];
 // o [Sq][heads][D] = bf16(p v). The two matmuls' sums by arm: 0 fp32 fma in index order, 1 the tensor cores' BF16 MMA
-// (m16n8k16, fp32 from 0, in chunks of 16 from index 0), 2 exact then one rounding; qk_arm -1: p already holds the
+// (m16n8k16, fp32 from 0, in chunks of 16 from index 0), 2 exact then one rounding; pv_arm 3 (Sq 1 only): the official order for one
+// query by the number of keys (ik_pv1_tree, kernels_attn.cu; provisional); qk_arm -1: p already holds the
 // probabilities (only o is computed). Sk + 1 <= 9216 (torch's softmax order: one warp a row up to 2048 values, a block of 1024 threads
 // a row above).
 void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const float *vc, const float *bias, const float *sink, int Sq, int Sk,
@@ -83,6 +84,10 @@ void stbl_ik_head_mma(float *y, const void *w, const float *x, int rows, int k, 
 // stbl_ik_bar_tree with the trees of a one-position forward (T rows, each as its own position; kernels_layer.cu): the logits
 // (16, 256, 0) for several queries, (32, H, 1) for one; the output (1, ceil(m / s), 0), s = 4 for several queries, 2 for one.
 void stbl_ik_bar_pos(float *out, const float *S, const float *Q, int T, int m, int nq, int H, cudaStream_t st);
+// stbl_ik_bar_pos with one query's logits by variant: 1 (32, H, 1) as above; 2..4 the order read on the machine (s3j: segments of
+// 256 summed pairwise in a bit-reversed order, the segments onto four groups), its pairs fma(a1, b1, a0 b0) / fma(a0, b0, a1 b1) /
+// a0 b0 + a1 b1; H a multiple of 256. stbl_ik_bar_tree takes that order as tree[0] = -1 - leaf (tree[1], tree[2] unused).
+void stbl_ik_bar_pos_v(float *out, const float *S, const float *Q, int T, int m, int nq, int H, int variant, cudaStream_t st);
 
 // The routed experts (kernels_moe.cu, kernels_mma.cu). NVFP4 rows: codes two e2m1 a byte (the lower index in the low nibble),
 // an E4M3 scale byte per 16; MXFP8 rows: an E4M3 byte a value, a UE8M0 byte per 32.
@@ -139,7 +144,7 @@ typedef struct IkDims {
     int log_floor;
     int qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip;
     int proj;     // 1: the k, v and relative-bias projections by stbl_ik_proj16; 0: all by the shared GEMV
-    int bar_pos;  // 1: the block residual by stbl_ik_bar_pos; 0: by stbl_ik_bar with bar_qk / bar_pv
+    int bar_pos;  // 1..4: the block residual by stbl_ik_bar_pos_v (that variant); 0: by stbl_ik_bar with bar_qk / bar_pv
 } IkDims;
 // A layer's state across positions: keys / values [row][kvh hd] (position p at row p % kv_ring, kv_ring 0: row p); the four
 // convolutions' inputs (k, v, after attention, after the MLP) at row p % conv_rows.
@@ -152,7 +157,7 @@ typedef struct IkLayerS {
 // Scratch floats a forward's steps take (heads / kvh / hd / dr the widest layer's, sk_cap the most keys a query sees).
 size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap);
 // "name=v,..." (names: qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip, exp, proj, bar_pos; v 0..2, exp 0..3,
-// proj and bar_pos 0..1) into arms[12] in that order, the rest left as they are. Returns 0, or -1 for an unknown name or value (arms then partly set).
+// pv 0..3, proj 0..1, bar_pos 0..4) into arms[12] in that order, the rest left as they are. Returns 0, or -1 for an unknown name or value (arms then partly set).
 int stbl_ik_arms_parse(const char *s, int *arms);
 // The layer's front half for positions pos .. pos + n - 1: from the stream h [n][dim] (BF16 values) and the block states
 // blk [b][maxpos][dim] (b < nb; a first layer stores h as block nb) to the attention residual res [n][dim] (fp32) and the FFN

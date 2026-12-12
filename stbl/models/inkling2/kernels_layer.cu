@@ -66,7 +66,7 @@ void bar1(const IkDims *d, Scr &s, const float *const *states, int m, const floa
     if (m > d->mmax) throw std::runtime_error("inkling2: " + std::to_string(m) + " block states, over " + std::to_string(d->mmax));
     for (int i = 0; i < m; i++) copy(s.stage + i * D, states[i], D * 4, st);
     stbl_ik_rms(s.snorm, s.stage, nullptr, m, d->dim, d->eps, 0, 0, 0, st);
-    if (d->bar_pos) stbl_ik_bar_pos(out, s.snorm, Q, 1, m, nq, d->dim, st);
+    if (d->bar_pos) stbl_ik_bar_pos_v(out, s.snorm, Q, 1, m, nq, d->dim, d->bar_pos, st);
     else stbl_ik_bar(out, s.snorm, Q, 1, m, nq, d->dim, d->bar_qk, d->bar_pv, st);
 }
 
@@ -100,7 +100,7 @@ int stbl_ik_arms_parse(const char *s, int *arms) {
         int k = -1;
         for (int i = 0; i < 12; i++)
             if ((size_t)(eq - s) == strlen(names[i]) && !strncmp(s, names[i], eq - s)) k = i;
-        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > (k == 9 ? '3' : k >= 10 ? '1' : '2')) return -1;
+        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > (k == 9 || k == 1 ? '3' : k == 10 ? '1' : k == 11 ? '4' : '2')) return -1;
         arms[k] = eq[1] - '0';
         s = *end ? end + 1 : end;
     }
@@ -111,8 +111,15 @@ int stbl_ik_arms_parse(const char *s, int *arms) {
 // (16, 256, 0); one query: (32, H, 1), its order for a whole prompt), the output over the m states in runs of ceil(m / s), each
 // run summed by fma from 0, the runs added in order.
 void stbl_ik_bar_pos(float *out, const float *S, const float *Q, int T, int m, int nq, int H, cudaStream_t st) {
+    stbl_ik_bar_pos_v(out, S, Q, T, m, nq, H, 1, st);
+}
+
+// variant 1: as stbl_ik_bar_pos; 2..4: one query's logits in the order s3j read (ik_bfly_dot), its pairs by leaf variant - 2.
+void stbl_ik_bar_pos_v(float *out, const float *S, const float *Q, int T, int m, int nq, int H, int variant, cudaStream_t st) {
+    if (variant < 1 || variant > 4) throw std::runtime_error("stbl_ik_bar_pos_v: variant " + std::to_string(variant));
     const int s = nq > 1 ? 4 : 2;
-    const int tree[6] = {nq > 1 ? 16 : 32, nq > 1 ? 256 : H, nq > 1 ? 0 : 1, 1, (m + s - 1) / s, 0};
+    const int one = nq > 1 ? 0 : variant >= 2 ? -(variant - 1) : 32;
+    const int tree[6] = {nq > 1 ? 16 : one, nq > 1 ? 256 : H, nq > 1 ? 0 : 1, 1, (m + s - 1) / s, 0};
     stbl_ik_bar_tree(out, S, Q, T, m, nq, H, tree, st);
 }
 
