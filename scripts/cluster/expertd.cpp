@@ -8,9 +8,11 @@
 // the answer is a 32-byte header, then the codes' bytes, then the scales'. Reads are O_DIRECT, so nothing passes through
 // this machine's page cache. A shard may be a symbolic link only into MODEL_DIR itself or, for a Hugging Face snapshot
 // directory, into its cache's blobs directory (MODEL_DIR/../../blobs).
-// There is no authentication and no encryption: whoever can reach the address can read the shard files. Give it addresses
-// of a private link only (an address that means every interface is refused).
-// Build: g++ -O2 -std=c++17 expertd.cpp -o expertd -lrdmacm -libverbs -lpthread
+// Without a key there is no authentication: whoever can reach the address can read the shard files. With STBL_CLUSTER_KEY
+// (or STBL_CLUSTER_KEY_FILE) set, a connection must first prove that it holds the same key (stbl/core/cluster_key.h has the
+// handshake; the worker sets the same variable). There is no encryption either way. Give it addresses of a private link
+// only (an address that means every interface is refused).
+// Build (in this directory): g++ -O2 -std=c++17 expertd.cpp -o expertd -lrdmacm -libverbs -lpthread
 #include <rdma/rdma_cma.h>
 #include <rdma/rdma_verbs.h>
 
@@ -33,6 +35,8 @@
 #include <thread>
 #include <vector>
 
+#include "../../stbl/core/cluster_key.h"  // the pre-shared key and its handshake, shared with the engine
+
 static const uint32_t kMagic = 0x444c5453;  // "STLD"
 static const uint64_t kMaxCodes = 4u << 20, kMaxScales = 1u << 20, kAlign = 4096;
 static const int kMaxConns = 64;  // connections at a time (a worker opens 32 by default)
@@ -46,6 +50,13 @@ struct LdRep {  // 32 bytes, then bytes + sbytes of payload
     uint32_t magic, seq, err, pad;
     uint64_t bytes, sbytes;
 };
+
+static const uint32_t kKeyMagic = 0x4b4c5453;  // "STLK"
+struct LdKey {  // 40 bytes: the key handshake's messages (stbl/core/cluster_load.cu has the other end)
+    uint32_t magic, type;  // 1 hello, 2 chal, 3 proof, 4 ok, 5 refused (a[0]: 1 no handshake, 2 another key, 3 no key here)
+    uint8_t a[32];
+};
+static std::vector<uint8_t> g_key;  // STBL_CLUSTER_KEY (empty: none)
 
 static std::string g_dir;
 static std::map<std::string, int> g_files;  // the shard files served: name -> O_DIRECT descriptor (opened once, read with pread)
@@ -63,11 +74,13 @@ static bool pread_all(int fd, uint8_t *buf, uint64_t len, uint64_t at, uint64_t 
 
 // One completion; false on an error or once the peer has gone (its disconnect arrives as an event on the id's channel,
 // which is looked at while idle).
-static bool poll_one(rdma_cm_id *id, ibv_cq *cq, ibv_wc &wc) {
+static bool poll_one(rdma_cm_id *id, ibv_cq *cq, ibv_wc &wc, double seconds = 0) {  // seconds > 0: false when nothing came by then
+    const auto t0 = std::chrono::steady_clock::now();
     for (uint32_t spins = 0;; spins++) {
         const int k = ibv_poll_cq(cq, 1, &wc);
         if (k < 0) return false;
         if (k == 1) return wc.status == IBV_WC_SUCCESS;
+        if (seconds > 0 && (spins & 1023) == 1023 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > seconds) return false;
         if (spins > 200000) {  // idle: do not hold a core
             usleep(200);
             rdma_cm_event *ev;
@@ -101,11 +114,56 @@ static void serve(rdma_cm_id *id) {
     if (!omr || !imr) return refuse("expertd: registering buffers");
     if (rdma_post_recv(id, nullptr, in, kAlign, imr) || rdma_accept(id, nullptr)) return refuse("expertd: accept");
     fcntl(id->channel->fd, F_SETFL, fcntl(id->channel->fd, F_GETFL) | O_NONBLOCK);  // poll_one looks for a disconnect
-    for (;;) {
+    auto say = [&](const void *msg, size_t len) {  // one short message out; a receive is posted first
+        ibv_wc wc;
+        memcpy(out, msg, len);
+        return !rdma_post_recv(id, nullptr, in, kAlign, imr) && !rdma_post_send(id, nullptr, out, len, omr, 0) && poll_one(id, id->send_cq, wc, stblkey::kSeconds);
+    };
+    bool open = true;
+    if (!g_key.empty()) {  // the peer proves the key within stblkey::kSeconds, before anything is read for it
+        open = false;
+        const char *why = "no key handshake";
+        ibv_wc wc;
+        LdKey k = {kKeyMagic, 5, {1}};
+        uint8_t cc[stblkey::kNonce], cs[stblkey::kNonce], mac[stblkey::kMac];
+        const LdKey *q = (const LdKey *)in;
+        if (!poll_one(id, id->recv_cq, wc, stblkey::kSeconds)) {
+            why = "no key handshake in time";
+        } else if (wc.byte_len == sizeof(LdReq) && ((const LdReq *)in)->magic == kMagic) {  // a loader without a key: an answer it reads
+            const LdRep rep = {kMagic, ((const LdReq *)in)->seq, 5, 0, 0, 0};
+            say(&rep, sizeof rep);
+        } else if (wc.byte_len != sizeof(LdKey) || q->magic != kKeyMagic || q->type != 1 || !stblkey::random_bytes(cs, sizeof cs)) {
+            say(&k, sizeof k);
+        } else {
+            memcpy(cc, q->a, sizeof cc);
+            k.type = 2, memcpy(k.a, cs, sizeof cs);
+            stblkey::proof(g_key, stblkey::kLoader, cc, cs, mac);
+            if (!say(&k, sizeof k) || !poll_one(id, id->recv_cq, wc, stblkey::kSeconds)) {
+                why = "no proof of the key in time";
+            } else if (wc.byte_len != sizeof(LdKey) || q->magic != kKeyMagic || q->type != 3 || !stblkey::same(q->a, mac, sizeof mac)) {
+                why = "another key";
+                k.type = 5, memset(k.a, 0, sizeof k.a), k.a[0] = 2;
+                say(&k, sizeof k);
+            } else {
+                k.type = 4;
+                stblkey::proof(g_key, stblkey::kExpertd, cc, cs, k.a);
+                open = say(&k, sizeof k);
+                why = "the link failed in the key handshake";
+            }
+        }
+        if (!open) fprintf(stderr, "expertd: a connection refused: %s\n", why);
+    }
+    while (open) {
         ibv_wc wc;
         if (!poll_one(id, id->recv_cq, wc)) break;
         const auto ta = std::chrono::steady_clock::now();
         const LdReq r = *(const LdReq *)in;
+        if (g_key.empty() && wc.byte_len == sizeof(LdKey) && r.magic == kKeyMagic) {  // a key handshake, and no key here: say so
+            const LdKey k = {kKeyMagic, 5, {3}};
+            say(&k, sizeof k);
+            fprintf(stderr, "expertd: a connection refused: it wants a key handshake and STBL_CLUSTER_KEY is not set here\n");
+            break;
+        }
         if (wc.byte_len != sizeof(LdReq) || r.magic != kMagic) break;
         uint32_t err = 0;
         uint8_t *data = out + kAlign;  // the codes start here + (off % kAlign); the header goes right before them
@@ -165,8 +223,12 @@ static void listener(std::string where) {
         exit(1);
     }
     rdma_freeaddrinfo(res);
-    fprintf(stderr, "expertd: serving %zu shard files of %s on %s (no authentication: whatever reaches this address can read them)\n",
-            g_files.size(), g_dir.c_str(), where.c_str());
+    if (g_key.empty())
+        fprintf(stderr, "expertd: serving %zu shard files of %s on %s (no authentication: whatever reaches this address can read them)\n",
+                g_files.size(), g_dir.c_str(), where.c_str());
+    else
+        fprintf(stderr, "expertd: serving %zu shard files of %s on %s (pre-shared key: a connection must prove it holds STBL_CLUSTER_KEY; "
+                "the link is not encrypted)\n", g_files.size(), g_dir.c_str(), where.c_str());
     for (;;) {
         rdma_cm_id *id;
         if (rdma_get_request(lid, &id)) {
@@ -190,6 +252,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     g_dir = argv[1];
+    if (const std::string e = stblkey::load(g_key); !e.empty()) {
+        fprintf(stderr, "expertd: %s\n", e.c_str());
+        return 2;
+    }
     // the shard files: *.safetensors entries of MODEL_DIR that are regular files inside it or, through a link of a Hugging Face
     // snapshot, inside MODEL_DIR/../../blobs
     char rd[PATH_MAX], rb[PATH_MAX], rf[PATH_MAX];

@@ -86,6 +86,85 @@ ClMsg *cl_head(Cluster &c, ClKind kind) {
     return h;
 }
 
+// ---- the pre-shared key (core/cluster_key.h) ---------------------------------------------------------------------------
+
+// This process's key (empty: none set). A key that is set and cannot be used stops the caller.
+std::vector<uint8_t> cl_key() {
+    std::vector<uint8_t> key;
+    if (const std::string e = stblkey::load(key); !e.empty()) throw std::runtime_error(e);
+    return key;
+}
+
+void cl_key_refuse(Cluster &c, uint32_t code) {  // (the connection is closed after it: no receive is posted)
+    ClMsg *r = cl_head(c, kClErr);
+    r->aux = code;
+    cl_send(c, sizeof(ClMsg));
+}
+
+// The head's side, right after it connected (one receive is posted): proves the key and checks the worker's proof.
+void cl_key_head(Cluster &c, const std::vector<uint8_t> &key) {
+    const char *both = "both machines must hold the same STBL_CLUSTER_KEY (or STBL_CLUSTER_KEY_FILE)";
+    uint8_t cc[stblkey::kNonce], cs[stblkey::kNonce], mac[stblkey::kMac];
+    if (!stblkey::random_bytes(cc, sizeof cc)) throw std::runtime_error("cluster: no random bytes from /dev/urandom for the key handshake");
+    c.seq++;
+    memcpy(cl_head(c, kClKeyHello) + 1, cc, sizeof cc);
+    cl_send(c, sizeof(ClMsg) + sizeof cc);
+    size_t len = cl_recv(c, stblkey::kSeconds);
+    const ClMsg *r = (const ClMsg *)c.rbuf;
+    if (r->kind == kClErr)
+        throw std::runtime_error("cluster: the worker takes no key (code " + std::to_string(r->aux) + "): it runs without one, or is an older build; " + both);
+    if (r->kind != kClKeyChal || len != sizeof(ClMsg) + sizeof cs) throw std::runtime_error("cluster: the worker's answer is not the key handshake's");
+    memcpy(cs, r + 1, sizeof cs);
+    stblkey::proof(key, stblkey::kHead, cc, cs, mac);
+    cl_post_recv(c);
+    memcpy(cl_head(c, kClKeyProof) + 1, mac, sizeof mac);
+    cl_send(c, sizeof(ClMsg) + sizeof mac);
+    len = cl_recv(c, stblkey::kSeconds);
+    if (r->kind == kClErr) throw std::runtime_error(std::string("cluster: the worker refused this machine's key: ") + both);
+    stblkey::proof(key, stblkey::kWorker, cc, cs, mac);
+    if (r->kind != kClKeyOk || len != sizeof(ClMsg) + sizeof mac || !stblkey::same((const uint8_t *)(r + 1), mac, sizeof mac))
+        throw std::runtime_error(std::string("cluster: the worker did not prove that it holds the key: ") + both);
+    cl_post_recv(c);
+}
+
+// The worker's side, right after it accepted a connection (one receive is posted): the peer proves the key within
+// stblkey::kSeconds or the connection is closed (the throw); only then does the worker show its own proof.
+void cl_key_worker(Cluster &c, const std::vector<uint8_t> &key) {
+    uint8_t cc[stblkey::kNonce], cs[stblkey::kNonce], mac[stblkey::kMac];
+    size_t len;
+    try {
+        len = cl_recv(c, stblkey::kSeconds);
+    } catch (const std::exception &) {
+        throw std::runtime_error("no key handshake within " + std::to_string((int)stblkey::kSeconds) + " s");
+    }
+    const ClMsg *h = (const ClMsg *)c.rbuf;
+    c.seq = h->seq;
+    if (h->kind != kClKeyHello || len != sizeof(ClMsg) + sizeof cc) {
+        cl_key_refuse(c, 10);
+        throw std::runtime_error("a peer without the key handshake (no STBL_CLUSTER_KEY on its side?): refused");
+    }
+    memcpy(cc, h + 1, sizeof cc);
+    if (!stblkey::random_bytes(cs, sizeof cs)) throw std::runtime_error("no random bytes from /dev/urandom for the key handshake");
+    memcpy(cl_head(c, kClKeyChal) + 1, cs, sizeof cs);
+    cl_post_recv(c);
+    cl_send(c, sizeof(ClMsg) + sizeof cs);
+    try {
+        len = cl_recv(c, stblkey::kSeconds);
+    } catch (const std::exception &) {
+        throw std::runtime_error("no proof of the key within " + std::to_string((int)stblkey::kSeconds) + " s");
+    }
+    c.seq = h->seq;
+    stblkey::proof(key, stblkey::kHead, cc, cs, mac);
+    if (h->kind != kClKeyProof || len != sizeof(ClMsg) + sizeof mac || !stblkey::same((const uint8_t *)(h + 1), mac, sizeof mac)) {
+        cl_key_refuse(c, 11);
+        throw std::runtime_error("a peer with another key: refused");
+    }
+    stblkey::proof(key, stblkey::kWorker, cc, cs, mac);
+    memcpy(cl_head(c, kClKeyOk) + 1, mac, sizeof mac);
+    cl_post_recv(c);
+    cl_send(c, sizeof(ClMsg) + sizeof mac);
+}
+
 // ---- head ------------------------------------------------------------------------------------------------------------
 
 // STBL_CLUSTER_WORKER=ADDR:PORT at open: connect to the worker and take its share (per_layer) from its answer.
@@ -112,6 +191,7 @@ void cl_connect(stbl_model *m, const char *where) {
     if (colon == std::string::npos) throw std::runtime_error("STBL_CLUSTER_WORKER wants ADDR:PORT");
     const std::string port = addr.substr(colon + 1);
     addr.resize(colon);
+    const std::vector<uint8_t> key = cl_key();  // STBL_CLUSTER_KEY: before anything is connected
     Cluster *c = new Cluster();
     m->cl = c;
     rdma_addrinfo hints = {}, *res = nullptr;
@@ -124,12 +204,15 @@ void cl_connect(stbl_model *m, const char *where) {
     cl_buffers(m, *c);
     cl_post_recv(*c);
     if (rdma_connect(c->id, nullptr)) cl_fail("connecting to the worker at " + std::string(where));
+    if (!key.empty()) cl_key_head(*c, key);
     ClMsg *h = cl_head(*c, kClHello);
     h->il = m->c.layers, h->n = m->c.experts, h->npairs = m->c.topk, h->xw = m->c.xw;
     cl_send(*c, sizeof(ClMsg));
     const size_t len = cl_recv(*c, 30);
     const ClMsg *r = (const ClMsg *)c->rbuf;
     const size_t bits = ((size_t)m->c.layers * m->c.experts + 7) / 8;
+    if (r->kind == kClErr && r->aux == 10)
+        throw std::runtime_error("cluster: the worker wants a key: set its STBL_CLUSTER_KEY (or STBL_CLUSTER_KEY_FILE) on this machine too");
     if (r->kind != kClInfo || (int)r->il != m->c.layers || (int)r->n != m->c.experts || (int)r->npairs != m->c.topk || (int)r->xw != m->c.xw ||
         len != sizeof(ClMsg) + bits)
         throw std::runtime_error("cluster: the worker holds another model");
@@ -138,6 +221,7 @@ void cl_connect(stbl_model *m, const char *where) {
     c->own.assign(c->rbuf + sizeof(ClMsg), c->rbuf + sizeof(ClMsg) + bits);
     fprintf(stderr, "stbl: cluster: worker at %s holds %d of the %d routed experts (%.1f GiB); message buffers %zu KiB\n", where, c->owned,
             m->c.layers * m->c.experts, (double)c->owned * m->ec.slot_bytes / (1 << 30), c->cap >> 10);
+    if (!key.empty()) fprintf(stderr, "stbl: cluster: the worker proved that it holds this machine's STBL_CLUSTER_KEY\n");
 }
 
 // The request for layer il's pairs on the worker's experts: the expert input is copied to the send buffer behind what the
@@ -308,6 +392,7 @@ void cl_serve(stbl_model *m, const char *addr, int port) {
     if (a.empty() || a == "0.0.0.0" || a == "::" || a == "[::]" || a == "*")  // the port has no authentication: one interface only
         throw std::runtime_error("stbl_cluster_serve: give the address of the link to the head, not " + (a.empty() ? std::string("none") : a) +
                                  ": the worker's port has no authentication");
+    const std::vector<uint8_t> key = cl_key();  // STBL_CLUSTER_KEY: a head must prove it knows it
     Cluster *c = new Cluster();
     m->cl = c;
     c->worker = true;
@@ -327,8 +412,12 @@ void cl_serve(stbl_model *m, const char *addr, int port) {
     rdma_freeaddrinfo(res);
     if (rc) cl_fail("creating the listening endpoint");
     if (rdma_listen(c->listen, 1)) cl_fail("listening");
-    fprintf(stderr, "stbl: cluster worker: %d of %d routed experts, listening on %s:%d (no authentication: whatever reaches this address "
-            "can use the worker)\n", c->owned, m->c.layers * m->c.experts, addr, port);
+    if (key.empty())
+        fprintf(stderr, "stbl: cluster worker: %d of %d routed experts, listening on %s:%d (no authentication: whatever reaches this address "
+                "can use the worker)\n", c->owned, m->c.layers * m->c.experts, addr, port);
+    else
+        fprintf(stderr, "stbl: cluster worker: %d of %d routed experts, listening on %s:%d (pre-shared key: a head must prove it holds "
+                "STBL_CLUSTER_KEY; the link is not encrypted)\n", c->owned, m->c.layers * m->c.experts, addr, port);
   for (;;) {  // a head
     if (rdma_get_request(c->listen, &c->id)) cl_fail("taking a connection");
     try {  // a head that fails (a dropped link, a bad message) is closed; the worker waits for the next
@@ -336,6 +425,7 @@ void cl_serve(stbl_model *m, const char *addr, int port) {
         cl_post_recv(*c);
         if (rdma_accept(c->id, nullptr)) cl_fail("accepting the head");
         fcntl(c->id->channel->fd, F_SETFL, fcntl(c->id->channel->fd, F_GETFL) | O_NONBLOCK);  // cl_recv looks for a disconnect
+        if (!key.empty()) cl_key_worker(*c, key);  // (a peer that fails it is closed by the catch below, before anything else is read)
         fprintf(stderr, "stbl: cluster worker: a head connected\n");
         uint64_t calls = 0;
         double busy_ms = 0, prep_ms = 0, gpu_ms = 0;
@@ -371,7 +461,7 @@ void cl_serve(stbl_model *m, const char *addr, int port) {
                     }
                 }
             }
-            int err = 9;
+            int err = h.kind == kClKeyHello ? 12 : 9;  // (12: a key handshake, and this worker has no key or is past it)
             size_t out = sizeof(ClMsg);
             if (h.kind == kClReq && h.n >= 1 && h.n <= kMaxPos && h.npairs <= (uint32_t)(kMaxPos * m->c.topk) &&
                 len == sizeof(ClMsg) + (size_t)h.n * m->c.xw * 4 + (size_t)h.npairs * sizeof(ClPair)) {
