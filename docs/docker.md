@@ -8,6 +8,8 @@ STBLarge in a container on an NVIDIA DGX Spark (arm64, CUDA 13). The host needs 
 docker build -t stblarge .
 ```
 
+To record the source revision in the copies the container converts, add `--build-arg STBL_REVISION=$(git rev-parse --short=12 HEAD)`.
+
 Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the converters and the Python package; the image you run is `nvidia/cuda:13.0.3-base-ubuntu24.04` with Python and the built tree. The CUDA runtime is linked into `libstbl.so`; the driver comes from the host.
 
 ## Run the server

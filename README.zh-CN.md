@@ -27,7 +27,32 @@
 
 ## 单台 DGX Spark 之外
 
-由于经费有限，引擎目前只在一台 NVIDIA DGX Spark 上开发和测试过。我很乐意和有其他机器的人合作，把这套方法用到别的机器上。
+引擎主要在一台 NVIDIA DGX Spark 上开发和测试。我很乐意和有其他机器的人合作，把这套方法用到别的机器上，你做出来的成果会展示在下面：
+
+<details>
+<summary>NVIDIA DGX Spark + ASUS Ascent GX10，用 200G DAC 线连接</summary>
+
+由 [azampatti](https://github.com/azampatti) 用 DeepSeek-V4.1-Flash-1017 测得，用的是 main 的 `bench_suite.py` 默认设置，内核为 64K 页：
+
+| 样本 | 两台，解码 tokens/s |
+|---|---|
+| c-hashtable | 42.65 |
+| py-lru | 37.16 |
+| bfcl-simple_python_0 | 29.63 |
+| bfcl-parallel_0 | 30.17 |
+| bfcl-multiple_0 | 33.04 |
+| tau-airline-113 | 29.60 |
+| chat | 24.06 |
+| lbv2-66fcf2f2 | 27.09 |
+| lbv2-66f39aa7 | 24.26 |
+| lbw-en-98 | 23.94 |
+| lbw-zh-95 | 21.76 |
+| zh-essay | 21.02 |
+| en-story | 20.99 |
+
+解码平均 **28.1 tokens/s**，**最高 42.7**。预填 **368 tokens/s**。输出的 token 与一台时相同。设置方法见 [docs/cluster](docs/cluster/README.md)。
+
+</details>
 
 提 PR 前，请先读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
@@ -49,6 +74,8 @@
 git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
 python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stbl
 ```
+
+`stblarge doctor` 检查这台机器有没有引擎要的东西（[docs/doctor.md](docs/doctor.md)）。
 
 `stblarge run 模型` 一步到位。第一次运行时，它先下载模型，需要转换的就转换，然后进入对话。以后再运行，直接用本机已有的；下载或转换中途停下，再运行会接着做。
 
@@ -170,7 +197,7 @@ stblarge run Qwen/Qwen4-35B-A3B
 - `--mid-system inline|merge|reject`: 对话中途的 system 消息留在原处（聊天模板放不下时改成原处的 user 消息，包在 `<system-reminder>` 标签里）、并进开头的 system 消息，或返回 400（默认 inline）。
 - `--prefill-chunk-s S`: 流式请求的长提示词按约 S 秒一块分块预填，客户端断开时在下一块就停下。输出不变，但预填会略慢。不带 `stream` 的请求一次喂完（默认 0，不分块）。
 - `--no-prompt-checkpoint`: 不在每段提示词的历史末尾保存对话状态（默认保存）。
-- `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。Qwen4-35B-A3B 上不生效。
+- `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。在 Qwen3.8-Flash-Next 与 Qwen4-35B-A3B 上生效。
 - `--responses-store N`: 在内存里保留 `/v1/responses` 最近的 N 个回答，供 `previous_response_id` 与 `GET /v1/responses/{id}` 使用。最久没用的先丢，重启后全部丢失（默认 256；0 表示不留）。
 - `--responses-strict-tools`: 在 `/v1/responses` 上，托管工具返回 400，而不是跳过（默认关）。
 - `--slot-save-path DIR`: `/slots` 存盘与读回文件用的目录（默认不设，此时存盘与读回返回 501）。
@@ -203,9 +230,7 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 ## 进行中
 
 - Qwen3.8-Flash-Next 的图片输入，以及服务接口收图片
-- DeepSeek-V4.1-Flash-1017 的图片输入，社区贡献（[#11](https://github.com/joyzhang14-14/STBLarge/pull/11)）
 - Inkling 2 Small，官方权重，单台 DGX Spark
-- 两台 DGX Spark 经 RDMA 协同，社区贡献（[#5](https://github.com/joyzhang14-14/STBLarge/pull/5)）
 - Kimi K3.1 Pro，四台 DGX Spark，社区在做
 
 ## 许可证

@@ -54,7 +54,7 @@ The last line must start with `same`.
 
 For DeepSeek-V4.1-Flash-1017, you can also compare with the official implementation. Run `STBL_OFFICIAL=MODEL python3 ref/run_ref.py ref.pt` with the same `--prompt` and `--tokens`, then `python3 scripts/compare.py ref.pt branch.npz`. This comparison is not expected to print `same`. It prints the first token that differs and how close the logits are before it.
 
-For a new model, or a new kind of input such as images, compare your branch with the official implementation, and also compare the official implementation with itself with only the order or the chunking of its computation changed, as Appendix A of the [technical report](docs/STBLarge-technical-report.pdf) does. Paste both comparisons. Where the engine's difference exceeds the official implementation's own, say at which token and why.
+For a new model, or a new kind of input such as images, compare your branch with the official implementation, and also compare the official implementation with itself with only the order or the chunking of its computation changed, as Appendix A of the [technical report](docs/STBLarge-technical-report.pdf) does. For DeepSeek-V4.1-Flash-1017 with text only, `ref/run_ref.py --stepwise` feeds the prompt one token at a time, which changes the chunking. Paste both comparisons. Where the engine's difference exceeds the official implementation's own, say at which token and why.
 
 ### 2. The speed, short check
 
@@ -115,6 +115,7 @@ python3 stbl/test_serve.py
 python3 stbl/test_serve_conc.py
 python3 stbl/test_cli_run.py
 python3 stbl/test_vision.py
+python3 stbl/test_doctor.py
 ```
 
 Each must exit with status 0. A fix in code that the tests reach comes with a test that fails without the fix and passes with it. For a fix on the GPU path, which the tests do not reach, checks 1 and 2 show that the output and the speed stay as they were. A new feature comes with tests for it.

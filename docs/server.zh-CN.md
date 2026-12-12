@@ -58,6 +58,6 @@
 |---|---|---|
 | `chat_template_kwargs.enable_thinking`、`reasoning_effort`、`thinking_mode` | 思考开关与力度，按各模型聊天模板接受的写法。`reasoning_effort` 写在请求顶层也认。 | 不思考，或 `--default-chat-template-kwargs` 的值 |
 | `thinking_budget` | 思考满 N 个 token 就收尾，接着生成回答。 | 不限，或 `--thinking-budget` 的值 |
-| `draft_accept_ratio` | 小于 1 时，草稿 token（引擎猜的、由模型核对的 token）的概率不低于最高者的 R 倍也会被接受。这时输出可能与模型自己的不同；`usage.lenient_tokens` 给出这样接受的 token 数。贪心解码下实测更快；`temperature` 大于 0 时没有量过，可能更慢。等于 1 时输出不变。 | 1，或 `--draft-accept-ratio` 的值 |
+| `draft_accept_ratio` | 小于 1 时，草稿 token（引擎猜的、由模型核对的 token）的概率不低于最高者的 R 倍也会被接受。这时输出可能与模型自己的不同；`usage.lenient_tokens` 给出这样接受的 token 数。贪心解码下实测更快；采样（`temperature` 0.7 或 1.0，4 位的 Qwen3.8-Flash-Next）时实测慢约 4%。等于 1 时输出不变。 | 1，或 `--draft-accept-ratio` 的值 |
 | `context_shift` | `true`：对话放不下时丢掉最早的几轮（系统提示词和工具保留），而不是返回 400。此时的回答针对的是缩短后的对话。 | 关，或 `--context-shift` |
 | `conversation_id`（或请求头 `X-Conversation-Id`） | 接着这个对话的引擎状态继续。不带时，引擎从与提示词开头相符的最长已存会话接着做。 | — |

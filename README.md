@@ -27,7 +27,32 @@
 
 ## Beyond the Single DGX Spark
 
-Due to limited funding, I have so far developed and tested the engine on only one NVIDIA DGX Spark. If you have other machines, I would be glad to work with you to bring this method to them.
+The engine is mainly developed and tested on only one NVIDIA DGX Spark. If you have other machines, I would be glad to work with you to bring this method to them, and what you built will be shown below:
+
+<details>
+<summary>NVIDIA DGX Spark + ASUS Ascent GX10 connected by 200G DAC cable</summary>
+
+By [azampatti](https://github.com/azampatti) with DeepSeek-V4.1-Flash-1017, from main's `bench_suite.py` at its default settings, on a kernel with 64K pages:
+
+| Sample | Two machines, decode tokens/s |
+|---|---|
+| c-hashtable | 42.65 |
+| py-lru | 37.16 |
+| bfcl-simple_python_0 | 29.63 |
+| bfcl-parallel_0 | 30.17 |
+| bfcl-multiple_0 | 33.04 |
+| tau-airline-113 | 29.60 |
+| chat | 24.06 |
+| lbv2-66fcf2f2 | 27.09 |
+| lbv2-66f39aa7 | 24.26 |
+| lbw-en-98 | 23.94 |
+| lbw-zh-95 | 21.76 |
+| zh-essay | 21.02 |
+| en-story | 20.99 |
+
+Decode **28.1 tokens/s** on average, **up to 42.7**. Prefill **368 tokens/s**. The output tokens are the same as on one machine. To set it up, see [docs/cluster](docs/cluster/README.md).
+
+</details>
 
 Before you open a pull request, please read [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -49,6 +74,8 @@ It needs an NVIDIA DGX Spark (CUDA 13) and Python 3.12 or later.
 git clone https://github.com/joyzhang14-14/STBLarge.git && cd STBLarge
 python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stbl
 ```
+
+`stblarge doctor` checks whether the machine has what the engine needs ([docs/doctor.md](docs/doctor.md)).
 
 `stblarge run MODEL` does everything in one step. The first time, it downloads the model and converts it if the model needs that, and then it opens a chat. Later runs start from what is already on the machine, and a download or a conversion that was stopped goes on from where it stopped.
 
@@ -170,7 +197,7 @@ In the chat, `/?` lists every command.
 - `--mid-system inline|merge|reject`: a system message in the middle of a conversation stays where it is (as a user message inside `<system-reminder>` tags when the chat template cannot place it there), goes into the first system message, or is a 400 (default inline).
 - `--prefill-chunk-s S`: feed a streamed request's long prompt in pieces of about S seconds, so a client that disconnects stops it at the next piece. The output is the same, but the prefill is slightly slower. A request without `stream` goes in at once (default 0, off).
 - `--no-prompt-checkpoint`: do not save a conversation's state where each prompt's history ends (saved by default).
-- `--message-checkpoints`: also save a conversation's state at earlier message boundaries, so a history changed in the middle is prefilled again only from the last boundary before the change. They share `--session-budget-gib`. The first one also measures the state's size; when the budget cannot hold three states of a full context, no more are saved, and the log says so (default off). It is off on Qwen4-35B-A3B.
+- `--message-checkpoints`: also save a conversation's state at earlier message boundaries, so a history changed in the middle is prefilled again only from the last boundary before the change. They share `--session-budget-gib`. The first one also measures the state's size; when the budget cannot hold three states of a full context, no more are saved, and the log says so (default off). It works on Qwen3.8-Flash-Next and Qwen4-35B-A3B.
 - `--responses-store N`: keep the last N responses of `/v1/responses` in memory, for `previous_response_id` and `GET /v1/responses/{id}`. The least recently used go first, and all are lost at a restart (default 256; 0 keeps none).
 - `--responses-strict-tools`: on `/v1/responses`, a hosted tool is a 400 instead of being skipped (default off).
 - `--slot-save-path DIR`: the folder where `/slots` saves and restores files (default: none, and save and restore answer 501).
@@ -203,9 +230,7 @@ The weights are repacked, not quantized. The converted files decode to the exact
 ## In Progress
 
 - Image input for Qwen3.8-Flash-Next and the server API
-- Image input for DeepSeek-V4.1-Flash-1017, by the community ([#11](https://github.com/joyzhang14-14/STBLarge/pull/11))
 - Inkling 2 Small with its official weights, on a single DGX Spark
-- Two DGX Sparks working together over RDMA, by the community ([#5](https://github.com/joyzhang14-14/STBLarge/pull/5))
 - Kimi K3.1 Pro on four DGX Sparks, by the community
 
 ## License
