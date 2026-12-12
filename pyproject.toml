@@ -18,6 +18,9 @@ ds-images = ["pillow>=12.3.0"]
 # imports torch, sympy and PIL (image_processor.py). On ARM64 Linux the PyPI torch wheels are CUDA builds (2.15.0+cu132
 # runs on GB10).
 dev = ["torch>=2.14.0", "transformers>=4.57.6", "sympy>=1.14.0", "safetensors>=0.8.0", "pillow>=12.3.0"]
+# Image preprocessing for Qwen3.8-Flash-Next (stbl/models/qwen4_exp/vision_pre.py, the default image backend); the serve runs
+# text-only without them.
+qwen-images = ["torch>=2.14.0", "torchvision>=0.29.0"]
 
 [project.scripts]
 stblarge = "stbl.cli:main"
