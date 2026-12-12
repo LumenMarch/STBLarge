@@ -1838,9 +1838,10 @@ def check_budget(ckpt):
 DS_STANDIN = '''"""A stand-in for DeepSeek-V4.1's encoding/encoding.py (the checkpoint's own; not on this machine): its names, a prompt that
 opens (thinking) or closes (chat) the thinking block, and a parse that splits at the end of thinking."""
 eos_token, thinking_end_token, dsml_token, tool_calls_block_name = "<|end_of_sentence|>", "</think>", "|DSML|", "function_calls"
+REASONING_EFFORT_MAPPINGS = {"low": 50, "high": 75, "max": 100}
 
 
-def encode_messages(msgs, thinking_mode="chat"):
+def encode_messages(msgs, thinking_mode="chat", reasoning_effort=None):
     return "".join(f"<|User|>{m['content']}" for m in msgs) + "<|Assistant|>" + ("<think>" if thinking_mode.startswith("thinking") else "</think>")
 
 
@@ -3502,9 +3503,10 @@ def check_anthropic_effort(ckpt):
 # effort, reasoning_effort, thinking), streamed or not, the thinking closed or cut, gives the reasoning apart from the answer
 DS_ENCODING = """eos_token, thinking_end_token = "<eos>", "</think>"
 dsml_token, tool_calls_block_name = "|DSML|", "function_calls"
+REASONING_EFFORT_MAPPINGS = {"low": 50, "high": 75, "max": 100}
 
 
-def encode_messages(msgs, thinking_mode="chat"):  # a stand-in of DeepSeek-V4.1's encoding (chat and thinking modes)
+def encode_messages(msgs, thinking_mode="chat", reasoning_effort=None):  # a stand-in of DeepSeek-V4.1's encoding (chat and thinking modes)
     return "".join(f"<{m['role']}>{m.get('content') or ''}" for m in msgs) + "<assistant>" + ("<think>" if thinking_mode == "thinking" else "")
 
 

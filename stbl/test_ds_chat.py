@@ -1,0 +1,402 @@
+"""DeepSeek-V4.1's chat format (models/deepseek_v41/chat.py, tools.py) against the checkpoint's own encoding/encoding.py: the
+reasoning efforts as encode_messages renders them; the histories serve.py keeps a checkpoint at, each the start of its prompt and
+of every later prompt of the conversation (as text, and as ids with the checkpoint's tokenizer.json); the tool calls of a growing
+completion. Then serve.py on test_serve.py's stand-in library with this encoding: requests with each effort, Anthropic's
+output_config.effort, a conversation resumed at its history checkpoints and at a message checkpoint, streamed tool calls.
+
+No GPU, no weights, no port. Each check prints PASS / FAIL; a counter-example (the earlier code or a broken variant) must make its
+check fail ("caught"). Exit status 0 only when every check passes and every counter-example is caught.
+usage: test_ds_chat.py [CHECKPOINT_DIR]   (encoding/encoding.py, tokenizer.json; default STBL_DS or ~/models/DeepSeek-V4.1-Flash-1017)
+"""
+
+import contextlib
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import test_serve as T  # noqa: E402  (its stand-in library, say / caught)
+
+say, caught = T.say, T.caught
+CKPT = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.environ.get("STBL_DS", "~/models/DeepSeek-V4.1-Flash-1017"))
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(f"ds_{name}", os.path.join(HERE, "models", "deepseek_v41", name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+C, TL = load("chat"), load("tools")
+chat = C.Chat(CKPT)
+tools = TL.Tools(chat)
+E = chat.E
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "the weather of a city",
+                                           "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}},
+         {"type": "function", "function": {"name": "ns::lookup", "description": "a namespaced tool", "parameters": {"type": "object"}}}]
+SYS = {"role": "system", "content": "You are a careful assistant. Answer briefly."}
+
+
+def u(t):
+    return {"role": "user", "content": t}
+
+
+def a(t, r=None, calls=None):
+    m = {"role": "assistant", "content": t}
+    if r is not None:
+        m["reasoning_content"] = r
+    if calls:
+        m["tool_calls"] = [{"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(x)}} for i, (n, x) in enumerate(calls)]
+    return m
+
+
+def tool(i, t):
+    return {"role": "tool", "tool_call_id": f"c{i}", "content": t}
+
+
+CALLS = [("get_weather", {"city": "Paris", "days": 3}), ("ns::lookup", {"q": "x"})]
+CONVS = {
+    "plain": [SYS, u("first question"), a("first answer", "thought one"), u("second"), a("second answer", "thought two"), u("third")],
+    "no_system": [u("hello"), a("hi there", "greet"), u("and now?")],
+    "tools": [{**SYS, "tools": TOOLS}, u("weather in Paris?"), a("Let me look.", "need the tool", CALLS), tool(0, "sunny"), tool(1, "found"),
+              a("It is sunny.", "read the results"), u("tomorrow?")],
+    "mid_system": [SYS, u("one"), a("ans one", "r1"), {"role": "system", "content": "be terse"}, u("two")],
+}
+MODES = ["chat", "thinking", "thinking:low", "thinking:high", "thinking:max", "thinking:60"]
+
+
+def official(msgs, mode):
+    """encode_messages with the mode's effort ("thinking:<effort>": reasoning_effort, digits as an integer)."""
+    base, _, eff = mode.partition(":")
+    eff = int(eff) if eff.isdigit() else eff or None
+    return E.encode_messages(msgs, thinking_mode=base, **({"reasoning_effort": eff} if eff is not None else {}))
+
+
+def prompts(conv):
+    """The prompts of a conversation: its messages up to each user (or tool-result) message that an answer follows."""
+    return [conv[:j + 1] for j, m in enumerate(conv) if m["role"] in ("user", "tool") and (j + 1 == len(conv) or conv[j + 1]["role"] == "assistant")]
+
+
+def check_efforts():
+    rows, bad = [], []
+    for name, conv in CONVS.items():
+        for mode in MODES:
+            ok = all(chat.encode(p, mode) == official(p, mode) for p in prompts(conv))
+            rows.append(f"{name} {mode}")
+            bad += [] if ok else [f"{name} {mode}"]
+    say("effort.as_official", not bad, f"{len(rows)} cases; differ: {bad}")
+    p = CONVS["plain"]
+    levels = {mode: chat.encode(p, mode).count(f"Reasoning Effort: {n} ") for mode, n in
+              (("thinking", 75), ("thinking:low", 50), ("thinking:high", 75), ("thinking:max", 100), ("thinking:60", 60))}
+    say("effort.rendered", all(v == 1 for v in levels.values()) and "Reasoning Effort" not in chat.encode(p, "chat")
+        and chat.encode(p, "thinking") == E.encode_messages(p, thinking_mode="thinking"), f"{levels}")
+    errs = {}
+    for mode in ("thinking:medium", "thinking:0", "thinking:101", "thinking:", "chat:low", "thinking:-5", "nothing"):
+        try:
+            chat.encode(p, mode)
+            errs[mode] = "rendered"
+        except ValueError as e:
+            errs[mode] = f"ValueError {str(e)[:40]}"
+        except Exception as e:  # noqa: BLE001
+            errs[mode] = type(e).__name__
+    say("effort.bad_values", all(v.startswith("ValueError") for v in errs.values()), f"{errs}")
+    try:  # the reproduction: the earlier chat.py passed the engine's "thinking:<effort>" to encode_messages as its thinking_mode
+        E.encode_messages(p, thinking_mode="thinking:low")
+        old = "rendered"
+    except AssertionError as e:
+        old = f"AssertionError {e}"
+    caught("effort.earlier_passes_level_as_mode", old.startswith("AssertionError"), old)
+
+
+def check_parse():
+    done = "plan it" + E.thinking_end_token + "The answer." + E.eos_token
+    same = {m: tools.parse(done, m) == tools.parse(done, "thinking") for m in ("thinking:low", "thinking:max", "thinking:60")}
+    say("parse.levels_as_thinking", all(same.values()) and tools.parse(done, "thinking")["reasoning_content"] == "plan it", f"{same}")
+    try:
+        r = E.parse_message_from_completion_text(done, "thinking:low")  # counter-example: the level passed on as the mode
+        old = r["reasoning_content"] == "plan it"
+    except AssertionError:
+        old = False
+    caught("parse.earlier_level_as_mode", not old, "the encoder reads thinking:low as not thinking")
+
+
+def ids_of():
+    path = os.path.join(CKPT, "tokenizer.json")
+    if not os.path.isfile(path):
+        return None
+    from tokenizers import Tokenizer
+    t = Tokenizer.from_file(path)
+    return lambda s: t.encode(s, add_special_tokens=True).ids
+
+
+def check_history():
+    ids = ids_of()
+    rows, bad, bad_ids, none = 0, [], [], []
+    for name, conv in CONVS.items():
+        for mode in MODES:
+            texts = [chat.encode(p, mode) for p in prompts(conv)]
+            tids = [ids(t) for t in texts] if ids else None
+            for j in range(1, len(conv) + 1):
+                h = chat.history(conv[:j], mode)
+                later = [k for k, p in enumerate(prompts(conv)) if len(p) >= j]
+                if h is None:
+                    none.append((name, mode, j)) if any(m["role"] == "user" for m in conv[:j]) else None
+                    continue
+                rows += 1
+                if not all(texts[k].startswith(h) and len(texts[k]) > len(h) for k in later):
+                    bad.append((name, mode, j))
+                if ids and not (j < len(conv) and conv[j]["role"] == "tool" == conv[j - 1]["role"]):  # (within a run of tool results:
+                    hi = ids(h)  # one user message to the encoder, the next result joined to it as text; serve takes no checkpoint there)
+                    if not all(tids[k][:len(hi)] == hi for k in later):
+                        bad_ids.append((name, mode, j))
+    say("history.starts_every_later_prompt", rows > 0 and not bad and not none,
+        f"{rows} histories (every boundary after a user message), not the start of a later prompt: {bad[:4]}; none: {none[:4]}")
+    say("history.ids", ids is not None and not bad_ids, "no tokenizer.json" if ids is None else f"tokenized: not a prefix {bad_ids[:4]}")
+    # counter-examples: the prompt itself (its generation prompt kept), and an answer's history as the encoder renders it
+    # without a later message (the thinking mode keeps that answer's reasoning, which a later prompt drops)
+    p = CONVS["plain"]
+    gen = chat.encode(p[:2], "thinking")
+    caught("history.with_generation_prompt", not chat.encode(p[:4], "thinking").startswith(gen), "the prompt's <think> is not in the next one")
+    caught("history.answer_as_rendered_alone", not chat.encode(p[:4], "thinking").startswith(E.encode_messages(p[:3], thinking_mode="thinking")),
+           "the answer's reasoning is dropped later")
+
+
+# ---- a growing completion's tool calls: what serve.Streamer sends of them is the start of the final message's arguments
+def targets(calls):
+    """serve.Streamer.tool_deltas's text of each call so far."""
+    out = []
+    for c in calls or []:
+        items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
+        out.append((c["name"], ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")))
+    return out
+
+
+def completion(mode, msg):
+    """The model's text for an answer msg: the encoder's own rendering of it."""
+    return E.render_message(1, [u("q"), msg], thinking_mode=mode, drop_thinking=False)
+
+
+VALUES = {"city": "Paris 中文\nnext \"line\"", "n": 3, "x": 2.5, "ok": True, "none": None, "list": [1, "a", {"b": False}], "obj": {"k": [1, 2]}}
+
+
+def stream_rows(st, text):
+    """(each call's streamed text is the start of the final one, the final calls were streamed whole, prefixes that streamed)"""
+    final = tools.parse(text, "thinking" if E.thinking_end_token in text else "chat")["tool_calls"]
+    want = [(c["function"]["name"], c["function"]["arguments"]) for c in final]
+    ok, grew, last = True, 0, None
+    for n in range(1, len(text) + 1):
+        got = targets(st(text[:n]))
+        ok &= len(got) <= len(want) and all(w[0] == g[0] and w[1].startswith(g[1]) for g, w in zip(got, want))
+        grew += got != last
+        last = got
+    return ok, last == want, grew, want
+
+
+def check_stream():
+    cases = {"one_call": a("Let me check.", "need it", [("get_weather", VALUES)]),
+             "two_calls": a("", "both", CALLS + [("get_weather", {})]),
+             "no_content": a("", None, [("get_weather", {"city": "Rome"})])}
+    rows, bad = [], []
+    for name, msg in cases.items():
+        for mode in ("chat", "thinking"):
+            text = completion(mode, msg)
+            ok, whole, grew, want = stream_rows(tools.stream_calls, text)
+            rows.append(f"{name} {mode} {len(want)} calls {grew} steps")
+            bad += [] if ok and whole and grew > 2 * len(want) else [f"{name} {mode} ok {ok} whole {whole} steps {grew}"]
+    say("stream.prefix_of_final", not bad, "; ".join(rows) + ("; BAD " + "; ".join(bad) if bad else ""))
+    # a value not written as its JSON (no space after the colon): streamed up to it, the rest with the final message
+    text = completion("chat", a("", None, [("get_weather", VALUES)]))
+    odd = text.replace(json.dumps(VALUES["obj"], ensure_ascii=False), '{"k":[1,2]}')
+    ok, whole, grew, want = stream_rows(tools.stream_calls, odd)
+    got = targets(tools.stream_calls(odd))
+    say("stream.as_written_only", odd != text and ok and not whole and '"obj"' not in got[0][1] and '{"k":[1,2]}' in want[0][1],
+        f"streamed {got[0][1][-30:]!r}; final ends {want[0][1][-30:]!r}")
+
+    class Same(str):  # counter-example: a value streamed as its JSON whatever was written
+        def __ne__(self, o):
+            return False
+    real = TL.json.dumps
+    TL.json.dumps = lambda *x, **k: Same("")
+    try:
+        bad_ok = stream_rows(tools.stream_calls, odd)[0]
+    finally:
+        TL.json.dumps = real
+    caught("stream.json_whatever_written", not bad_ok, "the streamed text left the final one")
+    # counter-example: a parameter the parser refuses (a duplicate name) streams nothing more
+    dup = text.replace("</｜DSML｜ invoke>", '<｜DSML｜ parameter name="n" string="false">4</｜DSML｜ parameter>\n</｜DSML｜ invoke>', 1)
+    sc = tools.stream_calls(dup)
+    refused = T.run(lambda: tools.parse(dup, "chat"))
+    say("stream.refused_stops", isinstance(refused, str) and sc and not sc[0]["closed"] and [k for k, _ in sc[0]["params"]].count("n") == 1,
+        f"the parser: {refused if isinstance(refused, str) else 'took it'}; streamed {[k for k, _ in sc[0]['params']] if sc else sc}")
+
+
+# ---- serve.py with this encoding (test_serve's stand-in library; the stand-in tokenizer with DeepSeek's special strings)
+DS_SPECIALS = [E.bos_token, E.eos_token, E.USER_SP_TOKEN, E.ASSISTANT_SP_TOKEN, E.SYSTEM_SP_TOKEN, E.thinking_start_token, E.thinking_end_token,
+               E.dsml_token, E.LATEST_REMINDER_SP_TOKEN]
+
+
+def standin():
+    d = os.path.join(tempfile.mkdtemp(prefix="stbl-test-ds-"), "deepseek_v41")
+    os.makedirs(os.path.join(d, "encoding"))
+    json.dump({"model_type": "deepseek_v41"}, open(os.path.join(d, "config.json"), "w"))
+    shutil.copy(os.path.join(CKPT, "encoding", "encoding.py"), os.path.join(d, "encoding", "encoding.py"))
+    sys.modules.pop("encoding", None)
+    return d
+
+
+def check_serve():
+    import serve
+    d = standin()
+    with T.special_tokens(DS_SPECIALS, (1,)):
+        e = T.make_engine(d)
+        texts, real_enc = [], serve.Engine.enc
+        serve.Engine.enc = lambda self, msgs, think: (lambda t: (texts.append(t), t)[1])(real_enc(self, msgs, think))
+        res = {}
+        try:
+            for eff in (None, "low", "high", "max", "60", "medium"):
+                texts.clear()
+                req = {"messages": [SYS, u("count to three")], "max_tokens": 6, **({"reasoning_effort": eff} if eff else {"chat_template_kwargs": {"enable_thinking": True}})}
+                r = T.run(lambda: T.chat(e, req))
+                res[eff] = (r if isinstance(r, str) else "ok", next((t.split("Reasoning Effort: ")[1].split(" ")[0] for t in texts if "Reasoning Effort: " in t), None))
+        finally:
+            serve.Engine.enc = real_enc
+        want = {None: ("ok", "75"), "low": ("ok", "50"), "high": ("ok", "75"), "max": ("ok", "100"), "60": ("ok", "60")}
+        say("serve.reasoning_effort", all(res[k] == v for k, v in want.items()) and res["medium"][0].startswith("ValueError"), f"{res}")
+        old = Earlier(e, True)  # the reproduction on serve: the earlier chat.py
+        r = T.run(lambda: T.chat(e, {"messages": [SYS, u("count")], "max_tokens": 6, "reasoning_effort": "low"}))
+        old.undo()
+        caught("serve.earlier_effort_not_a_400", isinstance(r, str) and not r.startswith("ValueError"), f"{r[:80] if isinstance(r, str) else r}")
+        # Anthropic's output_config.effort: the encoding's level of that name, else the next higher, else its highest
+        got = [serve.anthropic_request(e, {"messages": [u("x")], "max_tokens": 4, "thinking": {"type": "adaptive"}, "output_config": {"effort": x}})[1]
+               for x in serve.ANTHROPIC_EFFORTS]
+        levels = tuple(sorted(E.REASONING_EFFORT_MAPPINGS, key=serve.ANTHROPIC_EFFORTS.index))
+        say("serve.anthropic_effort", got == ["thinking:low", "thinking:high", "thinking:high", "thinking:max", "thinking:max"]
+            and serve.TEMPLATE_EFFORTS["deepseek_v41"][0] == levels, f"{got}; the encoding's levels {levels}")
+        check_resume(d)
+        check_marks(d)
+        check_streamer(d)
+
+
+class Earlier:
+    """Engine e's chat.py as before (a counter-example): no history(); encode (old_encode) passing the thinking_mode on as is."""
+
+    def __init__(self, e, old_encode=False):
+        self.e, self.c, self.old_encode = e, e.E.chat, old_encode
+        e.E.chat = self
+
+    def encode(self, msgs, thinking_mode="chat"):
+        return self.c.E.encode_messages(msgs, thinking_mode=thinking_mode) if self.old_encode else self.c.encode(msgs, thinking_mode)
+
+    def __getattr__(self, name):
+        if name == "history":
+            raise AttributeError(name)
+        return getattr(self.c, name)
+
+    def undo(self):
+        self.e.E.chat = self.c
+
+
+def converse(e, turns, sid):
+    """A named conversation: each request the messages so far, the answers sent back as the parsed messages (reasoning
+    included, which the encoder drops in the thinking mode). (how, held at the answer's start, out) per turn."""
+    msgs, rows = [], []
+    for text, extra, scr in turns:
+        msgs = msgs + [u(text)]
+        e.model.script = scr
+        out, st, held, back = T.held_turn(e, {"messages": [SYS] + msgs, "max_tokens": 30, **extra}, sid)
+        e.model.script = None
+        rows.append((st["how"], held, out))
+        msgs = msgs + [back]
+    return rows
+
+
+def check_resume(d):
+    """Two conversations, each in one thinking mode (another effort renders another first turn: a new sequence): answers whole,
+    cut by a stop string, cut in the reasoning by max_tokens."""
+    tok = T.FakeTok()
+    end = E.thinking_end_token
+    hows, old_hows, same = [], [], True
+    for mode in ("thinking", "thinking:max"):
+        turns = [("hello there", {"thinking_mode": mode}, tok.encode("say hi" + end + "Fine, thanks.") + [1]),
+                 ("count", {"thinking_mode": mode, "stop": ["two"]}, tok.encode("count up" + end + "one two three") + [1]),
+                 ("count to ten", {"thinking_mode": mode, "max_tokens": 4}, None),
+                 ("how many?", {"thinking_mode": mode}, tok.encode("plan" + end + "Three.") + [1]), ("bye", {"thinking_mode": mode}, None)]
+        rows = converse(T.held_engine(d, ctx=16384), turns, "conv")
+        e2 = T.held_engine(d, ctx=16384)
+        old = Earlier(e2)
+        old_rows = converse(e2, turns, "conv")
+        old.undo()
+        hows.append([r[0] for r in rows])
+        old_hows.append([r[0] for r in old_rows])
+        same &= [r[1:] for r in rows] == [r[1:] for r in old_rows]
+    say("serve.history_checkpoints", all(h == "resumed at checkpoint" for x in hows for h in x[1:]), f"{hows}")
+    say("serve.history_same_output", same, "the answers and the tokens held at each answer's start as without the checkpoints")
+    caught("serve.earlier_no_history", not all(h.startswith("resumed") for x in old_hows for h in x[1:]), f"{old_hows}")
+
+
+def check_marks(d):
+    e = T.held_engine(d, ctx=16384, marks=True)
+    msgs = [SYS, u("a first question")]
+    for t in ("b", "c", "d", "e"):
+        out, st, held, back = T.held_turn(e, {"messages": msgs, "max_tokens": 8, "thinking_mode": "thinking"}, "mk")
+        msgs = msgs + [back, u(t)]
+    s = e.store.get("mk")
+    marks = [list(mk[0]) for mk in (s.marks if s else [])]
+    j = 3  # the second user message written anew
+    edit = msgs[:j] + [{**msgs[j], "content": "written anew"}] + msgs[j + 1:]
+    out, st, held, _ = T.held_turn(e, {"messages": edit, "max_tokens": 8, "thinking_mode": "thinking"}, "mk")
+    f = T.held_engine(d, ctx=16384)
+    fo, _, fheld, _ = T.held_turn(f, {"messages": edit, "max_tokens": 8, "thinking_mode": "thinking"}, "new")
+    say("serve.message_checkpoints", e.mark_on and len(marks) >= 2 and st["how"] == "resumed at message checkpoint" and held == fheld and out == fo,
+        f"{len(marks)} marks; message {j} changed: {st['how']}, held and answer as a new request {held == fheld and out == fo}")
+
+
+def check_streamer(d):
+    import serve
+    e = T.make_engine(d)
+    msg = a("Checking.", None, [("get_weather", {"city": "Rome", "days": 2}), ("ns::lookup", {"q": "ab", "deep": {"k": [1, 2]}})])
+    text = completion("chat", msg)
+    out = T.FakeTok().encode(text)
+    req_tools = TOOLS
+
+    def stream(fmt_calls=True):
+        sm = serve.Streamer(e, "chat", req_tools)
+        if not fmt_calls:
+            sm.eng = type("Eng", (), {"E": type("F", (), {"stream_calls": staticmethod(lambda *x: None), **{k: getattr(e.E, k) for k in
+                                                                                                         ("tool_stops", "eos_token", "edges")}})(), "tok": e.tok})()
+        early, n_early = [], 0
+        for n in range(1, len(out)):
+            ds = sm.tool_deltas(out[:n])
+            early += ds
+        m = e.parse(out, "chat", req_tools, True, None)
+        late = sm.final_tool_deltas(m)
+        args = {}
+        for x in early + late:
+            args[x["index"]] = args.get(x["index"], "") + x["function"].get("arguments", "")
+        return early, args, [c["function"]["arguments"] for c in m["tool_calls"]]
+    early, args, want = stream()
+    say("serve.stream_tool_calls", len(early) > 4 and [args[i] for i in sorted(args)] == want,
+        f"{len(early)} deltas before the end; arguments joined = the message's {[args[i] for i in sorted(args)] == want}")
+    early, args, want = stream(False)
+    caught("serve.earlier_arguments_at_the_end", not len(early) > 4, f"{len(early)} deltas before the end without stream_calls")
+
+
+def main():
+    if not os.path.isfile(os.path.join(CKPT, "encoding", "encoding.py")):
+        sys.exit(f"{CKPT}: no encoding/encoding.py (the DeepSeek-V4.1 checkpoint directory)")
+    with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
+        for fn in (check_efforts, check_parse, check_history, check_stream, check_serve):
+            r = T.run(fn)
+            if isinstance(r, str):  # a check that could not run
+                say(fn.__name__, False, r)
+    print(f"test_ds_chat: {T.RESULTS['fail']} failed, {T.RESULTS['uncaught']} counter-examples not caught")
+    sys.exit(1 if T.RESULTS["fail"] or T.RESULTS["uncaught"] else 0)
+
+
+if __name__ == "__main__":
+    main()
