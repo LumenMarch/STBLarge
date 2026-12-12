@@ -1991,10 +1991,11 @@ ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.e
 # that asks for one. Anthropic's output_config.effort becomes the template's level of the same name, else the next higher one it
 # has, else its highest: Qwen3.8-Flash-Next high, xhigh, max -> xhigh (its default), GLM-5.3-Flash medium -> high, xhigh -> max,
 # Hunyuan low, medium -> high, xhigh -> max, DeepSeek-V4.1 medium -> high, xhigh -> max (its encoding's named levels; it also takes
-# 1 to 100). A model not here has no levels: the effort changes nothing there.
+# 1 to 100), Qwen4-35B-A3B medium -> high, max -> xhigh. A model not here has no levels: the effort changes nothing there.
 # Whether the turn then thinks is the model's chat.py's to say (Format.thinks), as for every thinking_mode.
 TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
-                    "hy_v4_flash": (("high", "max"), "thinking:{}"), "deepseek_v41": (("low", "high", "max"), "thinking:{}")}
+                    "hy_v4_flash": (("high", "max"), "thinking:{}"), "deepseek_v41": (("low", "high", "max"), "thinking:{}"),
+                    "qwen4_moe": (("low", "high", "xhigh"), "thinking:{}")}
 
 
 def template_effort(model_type, effort):

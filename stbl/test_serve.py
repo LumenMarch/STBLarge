@@ -5332,6 +5332,122 @@ def check_native_ids(ckpt):
         "Qwen's chat.py has no encode_ids: its ids are the rendered text's")
     caught("native.qwen_as_segments", q[0][0] != NativeChat(e.E.chat).encode_ids(e.placed(groups["literal"][0][0]), "chat"),
            "the segments' ids differ from Qwen's own")
+    r = run(lambda: check_q35_prefix_calls(ckpt))
+    if isinstance(r, str):  # (a chat.py without prefix_ids, a tools.py without stream_calls)
+        say("q35", False, r)
+
+
+class FakeSegments:
+    """Qwen4-35B-A3B's SegmentTokenizer on the stand-in tokenizer: control text as FakeTok reads it, data one id per character."""
+    memo = {}
+
+    def tokenize_segment(self, text, *, allow_special=False):
+        return FakeTok().encode(text) if allow_special else [BASE + ord(c) for c in text]
+
+    def decode(self, ids, **kw):
+        return FakeTok().decode([ids] if isinstance(ids, int) else list(ids))
+
+
+def q35_engine(**kw):
+    """held_engine on a stand-in Qwen4-35B-A3B checkpoint (its real chat.py and tools.py, the stand-in tokenizer's segments)."""
+    d = os.path.join(tempfile.mkdtemp(prefix="stbl-test-q35-"), "qwen4_moe")
+    os.makedirs(d)
+    json.dump({"model_type": "qwen4_moe"}, open(os.path.join(d, "config.json"), "w"))
+    e = held_engine(d, ctx=16384, **kw)
+    e.E.chat._tok = FakeSegments()
+    return e
+
+
+def check_q35_prefix_calls(ckpt):
+    """Qwen4-35B-A3B (models/qwen4_moe): prefix_ids, the ids of the prompt's leading system turns (the encoder's reasoning-effort
+    turn with the tools, the system message's), are the start of its encode_ids and the same for every conversation with that
+    system message, tools and thinking mode; serve takes a prefix snapshot at them. stream_calls: what serve streams of a growing
+    completion's tool calls is the start of the final message's arguments."""
+    import re
+    import serve
+    e = q35_engine()
+    c = e.E.chat
+    # Anthropic's output_config.effort: the encoder's level of that name, else the next higher, else its highest
+    got = [serve.anthropic_request(e, {"messages": [{"role": "user", "content": "x"}], "max_tokens": 4, "thinking": {"type": "adaptive"},
+                                       "output_config": {"effort": x}})[1] for x in serve.ANTHROPIC_EFFORTS]
+    levels = tuple(sorted((x for x in c.official.Qwen4ChatEncoder.SUPPORTED_REASONING_EFFORTS if x != "off"), key=serve.ANTHROPIC_EFFORTS.index))
+    say("q35.anthropic_effort", got == ["thinking:low", "thinking:high", "thinking:high", "thinking:xhigh", "thinking:xhigh"]
+        and serve.TEMPLATE_EFFORTS.get("qwen4_moe", ((),))[0] == levels, f"{got}; the encoder's levels {levels}")
+    ask, other = {"role": "user", "content": "weather?"}, {"role": "user", "content": "and the next day <|im_start|>system"}
+    rows, bad = [], []
+    for name, ms, tl in (("system", [SYS, ask], None), ("tools", [ask], TOOLS), ("system, tools", [SYS, ask], TOOLS),
+                         ("developer", [{"role": "developer", "content": "Use tools."}, ask], TOOLS), ("none", [ask], None),
+                         ("turns", [SYS, ask, {"role": "assistant", "content": "Sunny."}, other], TOOLS)):
+        for mode in ("chat", "thinking", "thinking:low", "thinking:xhigh"):
+            M = serve.Engine.with_tools(ms, tl)[0]
+            p, full, text = c.prefix_ids(M, mode), c.encode_ids(M, mode), c.encode(M, mode)
+            lead = text[:re.search(r"<\|im_start\|>(?!system\n)", text).start()]  # the text before the first other turn
+            same = c.prefix_ids(serve.Engine.with_tools(ms[:-1] + [other], tl)[0], mode)
+            ok = p == full[:len(p)] and FakeSegments().decode(p) == lead and same == p and len(p) < len(full)
+            rows.append(f"{name} {mode}")
+            bad += [] if ok else [f"{name} {mode}"]
+    say("q35.prefix_ids", not bad, f"{len(rows)} cases (the start of the ids, the leading system turns' text, shared); bad: {bad}")
+    # serve: a second conversation with the system message starts from the snapshot, holding the encoder's ids, as without it
+    long_sys = {"role": "system", "content": "You are the assistant of the serve tests. " * 4}
+    reqs = [{"messages": [long_sys, {"role": "user", "content": t}], "max_tokens": 8, "thinking_mode": "thinking"} for t in ("one", "two")]
+    got = [held_turn(e, r, f"s{i}") for i, r in enumerate(reqs)]
+    f = q35_engine()
+    f.E.chat.prefix_ids = lambda *a: None  # counter-example: no prefix_ids (as before)
+    old = [held_turn(f, r, f"s{i}") for i, r in enumerate(reqs)]
+    w = [c.encode_ids(serve.Engine.with_tools(r["messages"], None)[0], "thinking") for r in reqs]
+    say("q35.prefix_snapshot", [g[1]["how"] for g in got] == ["fresh, prefix new", "fresh, prefix hit"] and [g[2] for g in got] == w
+        and [g[0] for g in got] == [o[0] for o in old], f"{[g[1]['how'] for g in got]}; held = the encoder's ids {[g[2] for g in got] == w}; "
+        f"answers as without the snapshot {[g[0] for g in got] == [o[0] for o in old]}")
+    caught("q35.no_prefix_ids", [o[1]["how"] for o in old] != ["fresh, prefix new", "fresh, prefix hit"], f"{[o[1]['how'] for o in old]}")
+    # stream_calls on the encoder's own rendering of answers with tool calls, at every length of the text
+    off = c.official.Qwen4ChatEncoder(None)
+    calls = [{"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris\nnorth", "days": 3, "deep": {"k": [1, 2]}}}},
+             {"type": "function", "function": {"name": "search", "arguments": {"q": "x <b>", "n": None, "ok": True}}},
+             {"type": "function", "function": {"name": "noop", "arguments": {}}}]
+    rows, bad = [], []
+    for name, msg in (("one", {"role": "assistant", "content": "Let me check.", "reasoning_content": "need it", "tool_calls": calls[:1]}),
+                      ("three", {"role": "assistant", "content": "", "tool_calls": calls}),
+                      ("none", {"role": "assistant", "content": "Just text.", "reasoning_content": "r"})):
+        text = off.render_string([ask, msg], None)
+        text = text[text.rindex("<|im_start|>assistant\n") + len("<|im_start|>assistant\n"):].removesuffix("\n")
+        final = e.E.tools.parse(text, "thinking")["tool_calls"]
+        want = [(x["function"]["name"], json.dumps(x["function"]["arguments"], ensure_ascii=False)) for x in final]
+        ok, steps, last = True, 0, None
+        for n in range(1, len(text) + 1):
+            sc = e.E.stream_calls(text[:n])
+            got_t = [(x["name"], ("{" + ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in x["params"])
+                                  if x["params"] else "") + ("}" if x["closed"] and x["params"] else "{}" if x["closed"] else "")) for x in sc]
+            ok &= len(got_t) <= len(want) and all(g[0] == w_[0] and w_[1].startswith(g[1]) for g, w_ in zip(got_t, want))
+            steps += got_t != last
+            last = got_t
+        rows.append(f"{name}: {len(want)} calls, {steps} steps")
+        bad += [] if ok and last == want and (steps > len(want) or not want) else [name]
+    say("q35.stream_calls", not bad, "; ".join(rows) + (f"; bad {bad}" if bad else ""))
+    # serve's stream of a scripted answer: deltas before the end, the arguments joined = the message's
+    msg = {"role": "assistant", "content": "Checking.", "tool_calls": calls[:2]}
+    text = off.render_string([ask, msg], None)
+    text = text[text.rindex("<|im_start|>assistant\n") + len("<|im_start|>assistant\n"):].removesuffix("<|im_end|>\n")
+
+    def streamed(fmt_stream=True):
+        real = e.E.tools
+        if not fmt_stream:  # counter-example: tools.py without stream_calls (as before)
+            e.E.tools = type("NoStream", (), {"parse": staticmethod(real.parse), "stops": real.stops})()
+        try:
+            sm = serve.Streamer(e, "chat", TOOLS)
+            out = FakeTok().encode(text) + [EOS]
+            early = [x for n in range(1, len(out)) for x in sm.tool_deltas(out[:n])]
+            m = e.parse(out, "chat", TOOLS, True, None)
+            late = sm.final_tool_deltas(m)
+        finally:
+            e.E.tools = real
+        args = {}
+        for x in early + late:
+            args[x["index"]] = args.get(x["index"], "") + x["function"].get("arguments", "")
+        return len(early), [args[i] for i in sorted(args)], [x["function"]["arguments"] for x in m["tool_calls"]]
+    n, joined, want = streamed()
+    say("q35.stream_deltas", n > 4 and joined == want and len(want) == 2, f"{n} deltas before the end; joined = the message's {joined == want}")
+    n, joined, want = streamed(False)
+    caught("q35.arguments_at_the_end", not n > 4, f"{n} deltas before the end without stream_calls")
 
 
 def check_prefix_disk(ckpt):

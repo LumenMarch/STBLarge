@@ -120,6 +120,16 @@ class Chat:
         ms, tools, kw = self._args(msgs, thinking_mode)
         return self.official.Qwen4ChatEncoder(self.tok).render_tokens(ms, tools, **{**kw, "add_generation_prompt": False})
 
+    def prefix_ids(self, msgs, thinking_mode="chat"):
+        """The ids of the prompt's leading system turns (the encoder's reasoning-effort turn with the tools, the system
+        message's turn), for serve.py's prefix snapshot: the encoder renders them from the thinking mode, the tools and the system
+        message alone. None without one."""
+        ms, tools, kw = self._args(msgs, thinking_mode)
+        segs = self.official.Qwen4ChatEncoder(self.tok).encode(ms, tools, **kw)
+        n = next((i for i, s in enumerate(segs) if s.allow_special and s.text.startswith(IM_START) and s.text != IM_START + "system\n"),
+                 len(segs))
+        return self.official.Qwen4ChatEncoder(self.tok).to_tokens(segs[:n]) if n else None
+
     def segment_ids(self, prev, full):
         """The multi-turn replay's new ids after a history `prev` (ending with an assistant turn) in `full`: the model ends a turn
         with <|im_end|>, already in the context; the newline segment after it is not generated, so the new ids start with it."""
