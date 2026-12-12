@@ -7,6 +7,13 @@
 // decode path's own steps (its rows written into the caches in position order). The pass's streams stay in GlmPf::S. Not a
 // compile unit: stbl/prefill.cuh includes it inside the anonymous namespace, after core/prefill.cu.
 
+// glm_gemv for a sub-chunk's BF16 product (the KDA projections), STBL_PF_FAST=2 first (core/pf_fast.cu: an FP32 GEMM on the exact F32
+// values, not bit for bit the decode path); glm_gemv itself, which the decode path runs, is untouched.
+void glm_pf_gemv(stbl_model *m, const GLinear &l, float *y, const float *x, size_t xs, int n, float *qa) {
+    if (!l.fp8 && n > kMaxPos && pff_bf16(m, l.w, l.rows, l.k, y, x, (int)xs, n, true)) return;
+    glm_gemv(m, l, y, x, xs, n, qa);
+}
+
 void GlmRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     const Cfg &c = m->c;
     const GlmCfg &h = glm_of(m)->c;
@@ -70,20 +77,20 @@ void GlmRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int 
     };
     hc_in(0, f.pre, f.apost, f.acomb, W.in_norm, f.x);
     if (W.kda) {
-        glm_gemv(m, W.q, f.qkv_raw, f.x, c.dim, sn, nullptr);
-        glm_gemv(m, W.k, f.qkv_raw + sn * HD, f.x, c.dim, sn, nullptr);
-        glm_gemv(m, W.v, f.qkv_raw + 2 * sn * HD, f.x, c.dim, sn, nullptr);
-        glm_gemv(m, W.fa, f.fa, f.x, c.dim, sn, nullptr);
-        glm_gemv(m, W.fb, f.fb, f.fa, h.kda_hd, sn, nullptr);
-        glm_gemv(m, W.ga, f.ga, f.x, c.dim, sn, nullptr);
-        glm_gemv(m, W.gb, f.gb, f.ga, h.kda_hd, sn, nullptr);
-        glm_gemv(m, W.b, f.bb, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.q, f.qkv_raw, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.k, f.qkv_raw + sn * HD, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.v, f.qkv_raw + 2 * sn * HD, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.fa, f.fa, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.fb, f.fb, f.fa, h.kda_hd, sn, nullptr);
+        glm_pf_gemv(m, W.ga, f.ga, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.gb, f.gb, f.ga, h.kda_hd, sn, nullptr);
+        glm_pf_gemv(m, W.b, f.bb, f.x, c.dim, sn, nullptr);
         stbl_glm_kda_conv(f.qkv, W.ring, f.qkv_raw, W.conv_w, (int)(3 * HD), h.conv_kw, sn, m->pos + j0, h.ring, 1, m->st);
         stbl_glm_kda_prep(f.rec, f.qn, f.qkv, f.fb, f.bb, W.A_log, W.dt, h.lower, h.kda_heads, h.kda_hd, sn, m->st);
         const float *rec_old = s.rec[m->rec_par] + (size_t)W.kidx * s.rec_layer;
         stbl_glm_kda_rec(W.S, rec_old, j0 == 0 ? m->rec_pend : 0, f.rec, f.qn, f.o, sn, 1, 1, h.kda_heads, h.kda_hd, m->st);
         stbl_glm_gated_norm(f.on, f.o, f.gb, W.o_norm, h.kda_heads, h.kda_hd, c.eps, sn, m->st);
-        glm_gemv(m, W.o, f.att, f.on, HD, sn, nullptr);
+        glm_pf_gemv(m, W.o, f.att, f.on, HD, sn, nullptr);
     } else {
         for (int g = 0; g < sn; g += kMaxPos) {
             const int cnt = std::min(kMaxPos, sn - g);

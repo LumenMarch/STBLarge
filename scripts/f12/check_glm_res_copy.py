@@ -1,6 +1,6 @@
 """STBL_F12_RES on GLM-5.3-Flash: the copies in stbl/models/glm5_next/res_copy.cu and res_copy_pf.cu (GlmResRecipe, the recipe the
 factory makes with the switch on) must be their originals line for line but for two kinds of change: the names of the copied
-functions (NAMES), and the products with the KDA layers' q_proj, k_proj, v_proj and o_proj, glm_gemv(m, W.<q|k|v|o>, ...), made by
+functions (NAMES), and the products with the KDA layers' q_proj, k_proj, v_proj and o_proj, glm_gemv(m, W.<q|k|v|o>, ...) (in the prefill glm_pf_gemv), made by
 glm_res_gemv (the decode's copies) or pf_gemv (the prefill's copy) with the same arguments; besides, GlmResRecipe::pf_front's first
 line is HOOK (STBL_PF_FP8GEMM, stbl/pf_fp8gemm.cu: with it off the line returns nothing and the copy runs as it is). The copies of
 STBL_PF_FP8GEMM in res_copy_pf.cu (PF8) must be their originals but for the names (glm_gemv -> glm_pf8_gemv, glm_mlp -> glm_pf8_mlp,
@@ -15,7 +15,7 @@ D = "stbl/models/glm5_next"
 NAMES = [("glm_attn_pre(", "glm_res_attn_pre("), ("glm_attn_post(", "glm_res_attn_post("), ("glm_hc_in(", "glm_res_hc_in("),
          ("GlmRecipe::", "GlmResRecipe::")]
 HOOK = "    if (stbl_pf_fp8gemm_mode() && glm_res_pf_front_f8(m, p, il, j0, sn)) return;  // STBL_PF_FP8GEMM (stbl/pf_fp8gemm.cu)"
-GEMV = re.compile(r"\bglm_gemv\(m, (W\.(?:q|k|v|o)), ")
+GEMV = re.compile(r"\bglm_(?:pf_)?gemv\(m, (W\.(?:q|k|v|o)), ")
 # (original file, its first line, copy file, the copy's first line, what the products become, how many)
 PAIRS = [("attn.cu", "void glm_attn_pre(", "res_copy.cu", "void glm_res_attn_pre(", "glm_res_gemv", 3),
          ("attn.cu", "void glm_attn_post(", "res_copy.cu", "void glm_res_attn_post(", "glm_res_gemv", 1),
