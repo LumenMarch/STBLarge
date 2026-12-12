@@ -8,7 +8,7 @@
 // dynamic convolution's sum, the relative bias table, the L2 clip's multiply-add and reciprocal, the routed experts' products,
 // the k / v / relative-bias projections' order, the block residual's one-position trees.
 struct IkArms {
-    int qk = 1, pv = 1, bar_qk = 2, bar_pv = 0, sconv_fma = 1, dconv_pair = 0, relbias = 1, l2_fma = 1, l2_recip = 1, exp = 3, proj = 1, bar_pos = 2;
+    int qk = 3, pv = 3, bar_qk = 2, bar_pv = 0, sconv_fma = 1, dconv_pair = 0, relbias = 1, l2_fma = 1, l2_recip = 1, exp = 3, proj = 1, bar_pos = 2;
 };
 
 struct IkCfg {

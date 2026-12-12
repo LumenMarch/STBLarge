@@ -234,7 +234,28 @@ __global__ void ik_attn_softmax_blk(float *p, const float *bias, const float *si
                        Sk + 1, ik_sm);
 }
 
-// o [Sq][heads][D] = bf16(p v); arms 0 / 2 a thread an element; arm 3 by the summation tree (W, tile, comb) of ik_pv1_tree.
+// The sum of a(k) b(k), k < K, in tiles of T keys taken in turn by two accumulators (tile t by t % 2), each by fma from 0 in key
+// order, then the two added (s3l: torch's BF16 p v at one query for even key counts 674 and up that are not multiples of 8).
+template <class F>
+__device__ float ik_tile2_dot(F ab, int K, int T) {
+    float acc[2] = {0.f, 0.f};
+    bool two = false;
+    for (int s = 0, t = 0; s < K; s += T, t++) {
+        const int e = s + T < K ? s + T : K;
+        float x = t & 1 ? acc[1] : acc[0];
+        for (int k = s; k < e; k++) {
+            float a, b;
+            ab(k, a, b);
+            x = __fmaf_rn(a, b, x);
+        }
+        if (t & 1) acc[1] = x, two = true;
+        else acc[0] = x;
+    }
+    return two ? __fadd_rn(acc[0], acc[1]) : acc[0];
+}
+
+// o [Sq][heads][D] = bf16(p v); arms 0 / 2 a thread an element; arm 3 by the summation tree (W, tile, comb) of ik_pv1_tree (W < 0:
+// ik_tile2_dot with tiles of -W keys).
 __global__ void ik_pv(float *o, const float *p, const float *vc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring, int arm,
                       int W, int tile, int comb) {
     pdl_wait();
@@ -243,7 +264,7 @@ __global__ void ik_pv(float *o, const float *p, const float *vc, int Sq, int Sk,
     const int d = (int)(i % D), h = (int)(i / D % heads), r = (int)(i / ((size_t)D * heads)), kh = h / (heads / kvh);
     const float *pr = p + ((size_t)h * Sq + r) * Sk;
     auto ab = [&](int j, float &a, float &b) { a = pr[j], b = vc[((size_t)ik_slot(kpos0, j, ring) * kvh + kh) * D + d]; };
-    o[i] = bf16r(arm == 3 ? ik_tree_dot(ab, Sk, W, tile, comb) : ik_dot(ab, Sk, arm));
+    o[i] = bf16r(arm == 3 ? (W < 0 ? ik_tile2_dot(ab, Sk, -W) : ik_tree_dot(ab, Sk, W, tile, comb)) : ik_dot(ab, Sk, arm));
 }
 
 // The official orders for one query (torch's BF16 matmuls at M = 1, read by s3k for 1..kIk*1Class_N keys): the class of Sk keys, 0 =
@@ -259,24 +280,30 @@ int ik_attn1_class(const unsigned char *tab, int n, int Sk) {
 long g_ik_attn1_fallback = 0;  // one-query calls whose class is 0 (arm 1 taken instead)
 
 // p v's tree of class cls (kIkPv1Class: 1 one key, 2 (1, ceil(Sk / 2), 0), 3 (4, Sk, 1), 4 (1, Sk, 0), 5 (1, Sk / 4, 0), 6 (2, Sk, 0);
-// 7 the tensor-core chain = arm 1).
+// 7 the tensor-core chain = arm 1; 8 tiles of 64 keys by two accumulators in turn, W = -64).
 void ik_pv1_tree(int cls, int Sk, int *W, int *tile, int *comb) {
     *W = 1, *tile = Sk, *comb = 0;
     if (cls == 2) *tile = (Sk + 1) / 2;
     else if (cls == 3) *W = 4, *comb = 1;
     else if (cls == 5) *tile = Sk / 4;
     else if (cls == 6) *W = 2;
+    else if (cls == 8) *W = -64;
 }
 
-// Arm 1: a warp a 16 (query rows) x 8 (dims) tile of one head, the keys in chunks of 16 from key 0.
-__global__ void ik_pv_mma(float *o, const float *p, const float *vc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring) {
+// Arm 1: a warp a 16 (query rows) x 8 (dims) tile of one head, the keys in chunks of 16 from key 0; shift > 0 (pv arm 4, a check):
+// the chunks start shift keys before key 0 (the first chunk holds keys 0 .. 15 - shift), zeros in the room.
+__global__ void ik_pv_mma(float *o, const float *p, const float *vc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring, int shift) {
     pdl_wait();
     const int h = blockIdx.z, r0 = blockIdx.x * 16, c0 = blockIdx.y * 8, kh = h / (heads / kvh);
     const int lane = threadIdx.x, g = lane / 4, t = lane % 4;
     float c[4];
     ik_tile16x8(
-        c, [&](int r, int j) { return r0 + r < Sq && j < Sk ? p[((size_t)h * Sq + r0 + r) * Sk + j] : 0.f; },
-        [&](int j, int n) { return j < Sk && c0 + n < D ? vc[((size_t)ik_slot(kpos0, j, ring) * kvh + kh) * D + c0 + n] : 0.f; }, Sk);
+        c, [&](int r, int jj) { const int j = jj - shift; return r0 + r < Sq && j >= 0 && j < Sk ? p[((size_t)h * Sq + r0 + r) * Sk + j] : 0.f; },
+        [&](int jj, int n) {
+            const int j = jj - shift;
+            return j >= 0 && j < Sk && c0 + n < D ? vc[((size_t)ik_slot(kpos0, j, ring) * kvh + kh) * D + c0 + n] : 0.f;
+        },
+        Sk + shift);
     for (int e = 0; e < 4; e++) {
         const int r = r0 + g + 8 * (e >> 1), d = c0 + 2 * t + (e & 1);
         if (r < Sq && d < D) o[((size_t)r * heads + h) * D + d] = bf16r(c[e]);
@@ -439,7 +466,7 @@ void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const flo
         } else {
             ik_arm(qk_arm, "stbl_ik_attn");
         }
-        if (qk_arm == 1 || (qk_arm == 3 && !qcls))
+        if (qk_arm == 1 || (qk_arm == 3 && (!qcls || qcls == 6)))
             launch(ik_qk_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((Sk + 7) / 8), (unsigned)heads), 32, 0, st, p, q, kc, Sq, Sk, heads, kv_heads,
                    D, kpos0, ring);
         else
@@ -451,20 +478,22 @@ void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const flo
                    scaling);
     }
     int W = 1, tile = Sk, comb = 0, pcls = 0;
-    if (pv_arm == 3) {
+    int shift = 0;
+    if (pv_arm == 3 || pv_arm == 4) {
         if (Sq != 1) throw std::runtime_error("stbl_ik_attn: pv arm 3 (the one-query order) with " + std::to_string(Sq) + " queries");
         pcls = D == 128 ? ik_attn1_class(kIkPv1Class, kIkPv1Class_N, Sk) : 0;
         if (!pcls) g_ik_attn1_fallback++;
         ik_pv1_tree(pcls, Sk, &W, &tile, &comb);
+        if (pv_arm == 4 && pcls == 7 && Sk % 16) shift = 16 - Sk % 16;  // the partial chunk first (a check on the machine)
     } else {
         ik_arm(pv_arm, "stbl_ik_attn");
     }
-    if (pv_arm == 1 || (pv_arm == 3 && (pcls == 0 || pcls == 7)))
+    if (pv_arm == 1 || (pv_arm >= 3 && (pcls == 0 || pcls == 7)))
         launch(ik_pv_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((D + 7) / 8), (unsigned)heads), 32, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D,
-               kpos0, ring);
+               kpos0, ring, shift);
     else
-        launch(ik_pv, (unsigned)GRID((size_t)Sq * heads * D, 256), 256, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D, kpos0, ring, pv_arm, W, tile,
-               comb);
+        launch(ik_pv, (unsigned)GRID((size_t)Sq * heads * D, 256), 256, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D, kpos0, ring, pv_arm == 4 ? 3 : pv_arm,
+               W, tile, comb);
 }
 
 long stbl_ik_attn1_fallback(void) { return g_ik_attn1_fallback; }

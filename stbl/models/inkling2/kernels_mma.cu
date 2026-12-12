@@ -133,6 +133,38 @@ __global__ void ik_mm_fma(float *y, const uint8_t *wq, const uint8_t *ws, float 
     y[i] = bf16r(acc);
 }
 
+// Arm 3 for MXFP8 and one token (the experts' calls), the same values and order as ik_mm_fma's (16, k, 1) but read the way a GEMV
+// reads: half a warp a row (8 rows a block of 128), lane l adding the products k = l, l + 16, ... by fma from 0, then xor halving
+// 8, 4, 2, 1 as lane 0 sees it. The token's values (code x scale, exact) once into shared memory; each row's codes 256 at a time
+// through shared memory in 16-byte words. k a multiple of 256, rows 16-byte aligned.
+__global__ void __launch_bounds__(128) ik_mx8_16(float *y, const uint8_t *wq, const uint8_t *ws, const uint8_t *xq, const uint8_t *xs, int rows, int k) {
+    pdl_wait();
+    extern __shared__ float ik_sm[];
+    float *xv = ik_sm;
+    for (int j = threadIdx.x; j < k; j += 128) xv[j] = __fmul_rn(ik_e4m3_v(xq[j]), ik_e8m0_v(xs[j / 32]));
+    __syncthreads();
+    const int h = threadIdx.x / 16, l = threadIdx.x & 15, r = blockIdx.x * 8 + h, sr = k / 32;
+    const bool live = r < rows;
+    uint4 *stage = (uint4 *)(ik_sm + k) + h * 16;
+    const uint8_t *sb = (const uint8_t *)stage;
+    const uint4 *src = (const uint4 *)(wq + (size_t)(live ? r : 0) * k);
+    const uint8_t *wsr = ws + (size_t)(live ? r : 0) * sr;
+    float acc = 0.f;
+    for (int c0 = 0; c0 < k; c0 += 256) {
+        __syncwarp();
+        const uint4 zero = {};
+        stage[l] = live ? __ldcs(src + c0 / 16 + l) : zero;
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            const int j = c0 + l + 16 * i;
+            acc = __fmaf_rn(xv[j], __fmul_rn(ik_e4m3_v(sb[l + 16 * i]), ik_e8m0_v(wsr[j / 32])), acc);
+        }
+    }
+    for (int off = 8; off > 0; off /= 2) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, off));
+    if (live && l == 0) y[r] = bf16r(acc);
+}
+
 int mma_hw() {
     static const int v = [] {
         int hw = -1;
@@ -152,6 +184,10 @@ void mm(const char *what, float *y, const uint8_t *wq, const uint8_t *ws, float 
     if (arm == 4 && (tree[0] < 1 || tree[0] > 32 || tree[1] < 1 || (tree[2] == 1 && (tree[0] & (tree[0] - 1))) || tree[2] < 0 || tree[2] > 1))
         throw std::runtime_error(std::string(what) + ": tree " + std::to_string(tree[0]) + " / " + std::to_string(tree[1]) + " / " + std::to_string(tree[2]));
     if (arm < 2 && mma_hw() != 1) throw std::runtime_error(std::string(what) + ": built without the block-scaled MMA (needs sm_120a / sm_121a)");
+    if (!kFp4 && arm == 3 && n == 1 && k % 256 == 0 && !((uintptr_t)wq & 15)) {  // the experts' one-token calls
+        launch(ik_mx8_16, (unsigned)GRID(rows, 8), 128, (size_t)k * 4 + 8 * 256, st, y, wq, ws, xq, xs, rows, k);
+        return;
+    }
     if (arm >= 2) {
         const int W = arm == 2 ? 1 : arm == 3 ? 16 : tree[0], tile = arm == 4 ? tree[1] : k, comb = arm == 2 ? 0 : arm == 3 ? 1 : tree[2];
         launch(ik_mm_fma<kFp4>, dim3(GRID(n * rows, 256)), 256, 0, st, y, wq, ws, alpha, ap, xq, xs, xa, rows, k, n, W, tile, comb);
