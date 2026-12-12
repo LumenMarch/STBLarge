@@ -13,6 +13,8 @@
 
 namespace {
 
+#include "models/inkling2/attn1_tables.inc"  // kIkQk1Class / kIkPv1Class: the official one-query orders by key count, read by s3k
+
 constexpr int kMaxSoftmax = 2048;      // torch's persistent (one warp a row) softmax covers rows up to this many values (dispatch_softmax_forward)
 constexpr int kMaxIt = kMaxSoftmax / 32;
 constexpr int kMaxSoftmaxBlk = 9216;    // a block of 1024 threads a row, strided (measured on the machine: 2049 .. 9216; 9217 is another path)
@@ -62,14 +64,44 @@ __device__ float ik_dot(F ab, int n, int arm) {
 
 __device__ __forceinline__ int ik_slot(int kpos0, int j, int ring) { return ring ? (kpos0 + j) % ring : j; }
 
-// s1 = bf16(q k) into p [heads][Sq][Sk]; arms 0 / 2 a thread an element.
-__global__ void ik_qk(float *p, const float *q, const float *kc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring, int arm) {
+// The sum of a(k) b(k), k < K, in W = K / C contiguous runs of C each summed by fma from 0, the runs then by xor halving W / 2, ..., 1 as
+// run 0 sees it (s3k: torch's BF16 q k at one query for some key counts). C a power of two dividing K, W <= 32.
+template <int C, class F>
+__device__ float ik_chunk_dot(F ab, int K) {
+    float part[32];
+    const int W = K / C;
+    for (int l = 0; l < W; l++) {
+        float acc = 0.f;
+#pragma unroll
+        for (int e = 0; e < C; e++) {
+            float a, b;
+            ab(l * C + e, a, b);
+            acc = __fmaf_rn(a, b, acc);
+        }
+        part[l] = acc;
+    }
+    for (int off = W / 2; off > 0; off /= 2)
+        for (int l = 0; l < off; l++) part[l] = __fadd_rn(part[l], part[l + off]);
+    return part[0];
+}
+
+// s1 = bf16(q k) into p [heads][Sq][Sk]; arms 0 / 2 a thread an element; arm 3 (one query): the official order of class cls
+// (kIkQk1Class: 1 / 2 / 3 contiguous runs of 8 / 16 / 32 and halving, 4 (16, D, 0), 5 (8, D, 1)).
+__global__ void ik_qk(float *p, const float *q, const float *kc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring, int arm,
+                      int cls) {
     pdl_wait();
     const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
     if (i >= (size_t)heads * Sq * Sk) return;
     const int j = (int)(i % Sk), r = (int)(i / Sk % Sq), h = (int)(i / ((size_t)Sk * Sq));
     const float *qr = q + ((size_t)r * heads + h) * D, *kr = kc + ((size_t)ik_slot(kpos0, j, ring) * kvh + h / (heads / kvh)) * D;
-    p[i] = bf16r(ik_dot([&](int d, float &a, float &b) { a = qr[d], b = kr[d]; }, D, arm));
+    auto ab = [&](int d, float &a, float &b) { a = qr[d], b = kr[d]; };
+    float v;
+    if (arm != 3) v = ik_dot(ab, D, arm);
+    else if (cls == 1) v = ik_chunk_dot<8>(ab, D);
+    else if (cls == 2) v = ik_chunk_dot<16>(ab, D);
+    else if (cls == 3) v = ik_chunk_dot<32>(ab, D);
+    else v = ik_tree_dot(ab, D, cls == 4 ? 16 : 8, D, cls == 4 ? 0 : 1);
+    p[i] = bf16r(v);
 }
 
 // Arm 1: a warp a 16 (query rows) x 8 (keys) tile of one head.
@@ -214,11 +246,26 @@ __global__ void ik_pv(float *o, const float *p, const float *vc, int Sq, int Sk,
     o[i] = bf16r(arm == 3 ? ik_tree_dot(ab, Sk, W, tile, comb) : ik_dot(ab, Sk, arm));
 }
 
-// The official p v for one query over Sk keys (torch's BF16 matmul at M = 1; s3j read 40 and 51 keys as (1, ceil(Sk / 2), 0) and 127,
-// 129, 255, 767 as (2, Sk, 0)) -- PROVISIONAL: the switch between the two at 64 is not read yet (a later measurement reads every Sk).
-void ik_pv1_tree(int Sk, int *W, int *tile, int *comb) {
-    if (Sk <= 64) *W = 1, *tile = (Sk + 1) / 2, *comb = 0;
-    else *W = 2, *tile = Sk, *comb = 0;
+// The official orders for one query (torch's BF16 matmuls at M = 1, read by s3k for 1..kIk*1Class_N keys): the class of Sk keys, 0 =
+// not read or no closed form (the caller takes arm 1 and counts it). Past the table: odd Sk as the table's last odd, even as its
+// last even key count that is not a multiple of 8, multiples of 8 as its last one (the classes it ends on; checked on the machine).
+int ik_attn1_class(const unsigned char *tab, int n, int Sk) {
+    if (Sk < 1) return 0;
+    if (Sk <= n) return tab[Sk - 1];
+    for (int s = n; s >= 1; s--)
+        if ((s & 1) == (Sk & 1) && ((s % 8 == 0) == (Sk % 8 == 0))) return tab[s - 1];
+    return 0;
+}
+long g_ik_attn1_fallback = 0;  // one-query calls whose class is 0 (arm 1 taken instead)
+
+// p v's tree of class cls (kIkPv1Class: 1 one key, 2 (1, ceil(Sk / 2), 0), 3 (4, Sk, 1), 4 (1, Sk, 0), 5 (1, Sk / 4, 0), 6 (2, Sk, 0);
+// 7 the tensor-core chain = arm 1).
+void ik_pv1_tree(int cls, int Sk, int *W, int *tile, int *comb) {
+    *W = 1, *tile = Sk, *comb = 0;
+    if (cls == 2) *tile = (Sk + 1) / 2;
+    else if (cls == 3) *W = 4, *comb = 1;
+    else if (cls == 5) *tile = Sk / 4;
+    else if (cls == 6) *W = 2;
 }
 
 // Arm 1: a warp a 16 (query rows) x 8 (dims) tile of one head, the keys in chunks of 16 from key 0.
@@ -242,32 +289,74 @@ __global__ void ik_gate(float *u, const float *o, const float *g, size_t n) {
     if (i < n) u[i] = bf16r(__fmul_rn(o[i], __fdiv_rn(1.f, __fadd_rn(1.f, expf(-g[i])))));
 }
 
-// The official one-position, one-query logits order (s3j, read on the machine for H 4608, m 2..9): the products in segments of
-// 256; segment c's sum a balanced pairwise sum over q = 0..127 of the pairs (o, o + 1), o = bit-reversed7(q) * 2 (first the pairs,
-// then the halves whose o differ in bit 7, 6, ..., 1); segment c onto group c % 4 in segment order, the four groups added in order.
-// leaf: a pair as fma(a1, b1, a0 b0) (0), fma(a0, b0, a1 b1) (1) or a0 b0 + a1 b1 (2), each product rounded once. K a multiple of 256.
+// ik_tree_dot's sum with the warp together (every lane calls it; every lane gets the value): lane l < W computes ik_tree_dot's part l,
+// the parts then combined in the same order (comb 1: xor halving as lane 0 sees it; comb 0: in lane order). W <= 32.
 template <class F>
-__device__ float ik_bfly_dot(F ab, int K, int leaf) {
-    float grp[4];
-    for (int c = 0; c < K / 256; c++) {
-        float st[8];
-        for (int q = 0; q < 128; q++) {
-            int o = 0;
-            for (int b = 0; b < 7; b++) o |= ((q >> b) & 1) << (7 - b);
-            float a0, b0, a1, b1;
-            ab(256 * c + o, a0, b0);
-            ab(256 * c + o + 1, a1, b1);
-            float x = leaf == 0 ? __fmaf_rn(a1, b1, __fmul_rn(a0, b0)) : leaf == 1 ? __fmaf_rn(a0, b0, __fmul_rn(a1, b1))
-                                                                                   : __fadd_rn(__fmul_rn(a0, b0), __fmul_rn(a1, b1));
-            int l = 0;
-            for (; (q >> l) & 1; l++) x = __fadd_rn(st[l], x);
-            st[l] = x;
+__device__ float ik_tree_dot_warp(F ab, int K, int W, int tile, int comb) {
+    const int lane = threadIdx.x & 31;
+    float tot = 0.f;
+    if (lane < W) {
+        bool first = true;
+        for (int s = 0; s < K; s += tile) {
+            const int e = s + tile < K ? s + tile : K;
+            float acc = 0.f;
+            for (int k = s + lane; k < e; k += W) {
+                float a, b;
+                ab(k, a, b);
+                acc = __fmaf_rn(a, b, acc);
+            }
+            tot = first ? acc : __fadd_rn(tot, acc);
+            first = false;
         }
-        grp[c % 4] = c < 4 ? st[7] : __fadd_rn(grp[c % 4], st[7]);
     }
-    const int ng = K / 256 < 4 ? K / 256 : 4;
+    if (comb == 1) {
+        for (int off = W / 2; off > 0; off /= 2) {
+            const float o = __shfl_xor_sync(0xffffffffu, tot, off);
+            if (lane < off) tot = __fadd_rn(tot, o);
+        }
+        return __shfl_sync(0xffffffffu, tot, 0);
+    }
+    float r = __shfl_sync(0xffffffffu, tot, 0);
+    for (int l = 1; l < W; l++) r = __fadd_rn(r, __shfl_sync(0xffffffffu, tot, l));
+    return r;
+}
+
+// The official one-position, one-query logits order (s3j read the tree, s3k the pairs; H 4608, m 2..9): the products in segments of
+// 256; segment c a balanced pairwise sum over q = 0..127 of the pairs a(o) b(o) + a(o + 1) b(o + 1) (each product rounded, then added),
+// o = bit-reversed7(q) * 2: first the pairs, then the halves whose q differ in bit 0, 1, ..., 6; segment c onto group c % 4 in segment
+// order, the four groups added in order. The warp together (every lane gets the value): lane l holds q = l + 32 j (j < 4); q's bits
+// 0..4 by xor 1..16, bits 5, 6 in the lane. K a multiple of 256.
+template <class F>
+__device__ float ik_bfly_dot_warp(F ab, int K) {
+    const int lane = threadIdx.x & 31, nseg = K / 256;
+    float grp[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int c0 = 0; c0 < nseg; c0 += 4) {
+#pragma unroll
+        for (int g = 0; g < 4; g++) {
+            const int c = c0 + g;
+            if (c >= nseg) break;
+            float x[4];
+#pragma unroll
+            for (int jj = 0; jj < 4; jj++) {
+                const int qq = lane + 32 * jj;
+                int o = 0;
+#pragma unroll
+                for (int b = 0; b < 7; b++) o |= ((qq >> b) & 1) << (7 - b);
+                float a0, b0, a1, b1;
+                ab(256 * c + o, a0, b0);
+                ab(256 * c + o + 1, a1, b1);
+                x[jj] = __fadd_rn(__fmul_rn(a0, b0), __fmul_rn(a1, b1));
+            }
+#pragma unroll
+            for (int off = 1; off < 32; off *= 2)
+#pragma unroll
+                for (int jj = 0; jj < 4; jj++) x[jj] = __fadd_rn(x[jj], __shfl_xor_sync(0xffffffffu, x[jj], off));
+            const float sc = __fadd_rn(__fadd_rn(x[0], x[1]), __fadd_rn(x[2], x[3]));
+            grp[g] = c < 4 ? sc : __fadd_rn(grp[g], sc);
+        }
+    }
     float r = grp[0];
-    for (int g = 1; g < ng; g++) r = __fadd_rn(r, grp[g]);
+    for (int g = 1; g < (nseg < 4 ? nseg : 4); g++) r = __fadd_rn(r, grp[g]);
     return r;
 }
 
@@ -288,9 +377,9 @@ __global__ void ik_bar(float *out, const float *S, const float *Q, int T, int m,
         const float *qi = Q + (size_t)(e / m) * H, *sj = St + (size_t)(e % m) * H;
         float v;
         if (tree && tree[0] < 0) {
-            v = ik_bfly_dot([&](int h, float &a, float &b) { a = qi[h], b = sj[h]; }, H, -tree[0] - 1);
+            v = ik_bfly_dot_warp([&](int h, float &a, float &b) { a = qi[h], b = sj[h]; }, H);
         } else if (tree) {
-            v = ik_tree_dot([&](int h, float &a, float &b) { a = qi[h], b = sj[h]; }, H, tree[0], tree[1], tree[2]);
+            v = ik_tree_dot_warp([&](int h, float &a, float &b) { a = qi[h], b = sj[h]; }, H, tree[0], tree[1], tree[2]);
         } else if (qk_arm == 2) {
             float a = 0.f;
             for (int h = lane; h < H; h += 32) a = fmaf(qi[h], sj[h], a);
@@ -342,30 +431,43 @@ void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const flo
                                  ")");
     const float scaling = (float)pow((double)D, -0.5);  // head_dim ** -0.5 in Python, as fp32
     if (qk_arm >= 0) {
-        if (ik_arm(qk_arm, "stbl_ik_attn") == 1)
+        int qcls = 0;
+        if (qk_arm == 3) {
+            if (Sq != 1) throw std::runtime_error("stbl_ik_attn: qk arm 3 (the one-query order) with " + std::to_string(Sq) + " queries");
+            qcls = D == 128 ? ik_attn1_class(kIkQk1Class, kIkQk1Class_N, Sk) : 0;
+            if (!qcls) g_ik_attn1_fallback++;
+        } else {
+            ik_arm(qk_arm, "stbl_ik_attn");
+        }
+        if (qk_arm == 1 || (qk_arm == 3 && !qcls))
             launch(ik_qk_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((Sk + 7) / 8), (unsigned)heads), 32, 0, st, p, q, kc, Sq, Sk, heads, kv_heads,
                    D, kpos0, ring);
         else
-            launch(ik_qk, (unsigned)GRID((size_t)heads * Sq * Sk, 256), 256, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D, kpos0, ring, qk_arm);
+            launch(ik_qk, (unsigned)GRID((size_t)heads * Sq * Sk, 256), 256, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D, kpos0, ring, qk_arm, qcls);
         if (Sk + 1 <= kMaxSoftmax)
             launch(ik_attn_softmax, (unsigned)GRID((size_t)heads * Sq, 4), 128, 0, st, p, bias, sink, Sq, Sk, heads, qpos0, kpos0, window, scaling);
         else
             launch(ik_attn_softmax_blk, (unsigned)((size_t)heads * Sq), 1024, 34 * sizeof(float), st, p, bias, sink, Sq, Sk, heads, qpos0, kpos0, window,
                    scaling);
     }
-    int W = 1, tile = Sk, comb = 0;
+    int W = 1, tile = Sk, comb = 0, pcls = 0;
     if (pv_arm == 3) {
         if (Sq != 1) throw std::runtime_error("stbl_ik_attn: pv arm 3 (the one-query order) with " + std::to_string(Sq) + " queries");
-        ik_pv1_tree(Sk, &W, &tile, &comb);
+        pcls = D == 128 ? ik_attn1_class(kIkPv1Class, kIkPv1Class_N, Sk) : 0;
+        if (!pcls) g_ik_attn1_fallback++;
+        ik_pv1_tree(pcls, Sk, &W, &tile, &comb);
+    } else {
+        ik_arm(pv_arm, "stbl_ik_attn");
     }
-    if (pv_arm != 3) ik_arm(pv_arm, "stbl_ik_attn");
-    if (pv_arm == 1)
+    if (pv_arm == 1 || (pv_arm == 3 && (pcls == 0 || pcls == 7)))
         launch(ik_pv_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((D + 7) / 8), (unsigned)heads), 32, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D,
                kpos0, ring);
     else
         launch(ik_pv, (unsigned)GRID((size_t)Sq * heads * D, 256), 256, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D, kpos0, ring, pv_arm, W, tile,
                comb);
 }
+
+long stbl_ik_attn1_fallback(void) { return g_ik_attn1_fallback; }
 
 void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream_t st) {
     if (n) launch(ik_gate, (unsigned)GRID(n, 256), 256, 0, st, u, o, g, n);
@@ -382,7 +484,7 @@ void stbl_ik_bar(float *out, const float *S, const float *Q, int T, int m, int n
 void stbl_ik_bar_tree(float *out, const float *S, const float *Q, int T, int m, int nq, int H, const int *tree, cudaStream_t st) {
     if (T <= 0) return;
     if (m < 1 || m > kMaxSoftmax || nq < 1) throw std::runtime_error("stbl_ik_bar_tree: " + std::to_string(m) + " states, " + std::to_string(nq) + " queries");
-    if (tree[0] < 0 && (tree[0] < -3 || H % 256))
+    if (tree[0] < 0 && (tree[0] != -1 || H % 256))
         throw std::runtime_error("stbl_ik_bar_tree: the one-query logits order " + std::to_string(tree[0]) + " over " + std::to_string(H));
     for (int i = tree[0] < 0 ? 3 : 0; i < 6; i += 3)
         if (tree[i] < 1 || tree[i] > 32 || tree[i + 1] < 1 || tree[i + 2] < 0 || tree[i + 2] > 1 || (tree[i + 2] == 1 && (tree[i] & (tree[i] - 1))))

@@ -100,7 +100,7 @@ int stbl_ik_arms_parse(const char *s, int *arms) {
         int k = -1;
         for (int i = 0; i < 12; i++)
             if ((size_t)(eq - s) == strlen(names[i]) && !strncmp(s, names[i], eq - s)) k = i;
-        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > (k == 9 || k == 1 ? '3' : k == 10 ? '1' : k == 11 ? '4' : '2')) return -1;
+        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > (k == 9 || k <= 1 ? '3' : k == 10 ? '1' : '2')) return -1;
         arms[k] = eq[1] - '0';
         s = *end ? end + 1 : end;
     }
@@ -114,11 +114,11 @@ void stbl_ik_bar_pos(float *out, const float *S, const float *Q, int T, int m, i
     stbl_ik_bar_pos_v(out, S, Q, T, m, nq, H, 1, st);
 }
 
-// variant 1: as stbl_ik_bar_pos; 2..4: one query's logits in the order s3j read (ik_bfly_dot), its pairs by leaf variant - 2.
+// variant 1: as stbl_ik_bar_pos; 2: one query's logits in the official order (s3j's tree, s3k's pairs: ik_bfly_dot_warp).
 void stbl_ik_bar_pos_v(float *out, const float *S, const float *Q, int T, int m, int nq, int H, int variant, cudaStream_t st) {
-    if (variant < 1 || variant > 4) throw std::runtime_error("stbl_ik_bar_pos_v: variant " + std::to_string(variant));
+    if (variant < 1 || variant > 2) throw std::runtime_error("stbl_ik_bar_pos_v: variant " + std::to_string(variant));
     const int s = nq > 1 ? 4 : 2;
-    const int one = nq > 1 ? 0 : variant >= 2 ? -(variant - 1) : 32;
+    const int one = nq > 1 ? 0 : variant == 2 ? -1 : 32;
     const int tree[6] = {nq > 1 ? 16 : one, nq > 1 ? 256 : H, nq > 1 ? 0 : 1, 1, (m + s - 1) / s, 0};
     stbl_ik_bar_tree(out, S, Q, T, m, nq, H, tree, st);
 }
