@@ -13,10 +13,11 @@ RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
 WORKDIR /opt/stblarge
 
 # Layer 1: Python runtime dependencies (cached independently of C++/Python source edits)
+# pillow: pure-Python image decoding/resizing for DeepSeek-V4.1 vision (zero PyTorch)
 COPY requirements.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir "setuptools>=64" wheel -r requirements.txt
+    && /opt/venv/bin/pip install --no-cache-dir "setuptools>=64" wheel "pillow>=12.3.0" -r requirements.txt
 
 # Layer 2: Native CUDA/C++ engine and converters (cached across serve.py/cli.py edits)
 COPY stbl/Makefile stbl/gen_models.sh stbl/*.cu stbl/*.cpp stbl/*.h stbl/*.cuh ./stbl/
@@ -48,6 +49,9 @@ ARG HOST_GID=1000
 # git: the converters record the source version (none in the image: "unknown").
 RUN --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends python3 make git
+# Copy cuBLAS runtime shared libraries from build stage for pure-CUDA vision encoder (ViT + Aligner)
+COPY --from=build /usr/local/cuda/lib64/libcublas.so.13* /usr/local/cuda/lib64/libcublasLt.so.13* /usr/local/cuda/lib64/
+RUN ldconfig
 COPY --from=build /opt/stblarge /opt/stblarge
 COPY --from=build /opt/venv /opt/venv
 # Run with --user "$(id -u):$(id -g)" so that files written to the mounts stay yours.

@@ -41,10 +41,24 @@ class Chat:
         import encoding
         self.E = encoding
         self.eos_token, self.thinking_end_token = encoding.eos_token, encoding.thinking_end_token
-        self._has_effort = "reasoning_effort" in inspect.signature(encoding.encode_messages).parameters
+        sig = inspect.signature(encoding.encode_messages).parameters
+        self._has_effort = "reasoning_effort" in sig
+        self._has_mm = "return_multi_modal_data" in sig
 
     def encode(self, msgs, thinking_mode="chat"):
         mode, effort = _parse_thinking_mode(thinking_mode)
         if self._has_effort and effort is not None:
             return self.E.encode_messages(msgs, thinking_mode=mode, reasoning_effort=effort)
         return self.E.encode_messages(msgs, thinking_mode=mode)
+
+    def encode_mm(self, msgs, thinking_mode="chat"):
+        """Return (prompt_text, media_dict) using DeepSeek-V4.1's native multimodal encoder."""
+        mode, effort = _parse_thinking_mode(thinking_mode)
+        kw = {"thinking_mode": mode}
+        if self._has_effort and effort is not None:
+            kw["reasoning_effort"] = effort
+        if self._has_mm:
+            kw["return_multi_modal_data"] = True
+            text, media = self.E.encode_messages(msgs, **kw)
+            return text, (media or {})
+        return self.E.encode_messages(msgs, **kw), {}

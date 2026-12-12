@@ -116,6 +116,39 @@ import model_registry  # noqa: E402
 import run  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
+_dsv_vision_pre = model_registry._module("deepseek_v41", "vision_pre")
+
+
+class _EmbedCache:
+    """Small LRU cache mapping image sha256 -> uint16 [n_span, dim] BF16 embeddings."""
+
+    def __init__(self, max_items=8):
+        self.max_items = max(0, max_items)
+        self._items = OrderedDict()
+
+    def get(self, sha256):
+        arr = self._items.get(sha256)
+        if arr is not None:
+            self._items.move_to_end(sha256)
+        return arr
+
+    def put(self, sha256, embeds):
+        if self.max_items <= 0:
+            return
+        self._items[sha256] = embeds
+        self._items.move_to_end(sha256)
+        while len(self._items) > self.max_items:
+            self._items.popitem(last=False)
+
+
+def _spans_match_prefix(spans_a, spans_b, prefix_len):
+    """True iff every image span overlapping [0, prefix_len) is identical and complete in both sequences."""
+    a = tuple(s for s in spans_a if s[0] < prefix_len)
+    b = tuple(s for s in spans_b if s[0] < prefix_len)
+    if a != b:
+        return False
+    return all(s[0] + s[1] <= prefix_len for s in a)
+
 GiB = 1 << 30
 SHAPE_ERRORS = (TypeError, AttributeError, KeyError, IndexError, OverflowError)  # a request value its reader does not take
 
@@ -162,6 +195,7 @@ class Session:
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
         self.pending, self.state, self.turns, self.hist = [], None, 0, array("i")
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
+        self.img_spans, self.ckpt_img_spans = (), ()
 
 
 class Sessions:
@@ -185,21 +219,24 @@ class Sessions:
     def pop(self, sid):
         return self.items.pop(sid, None)
 
-    def by_tokens(self, ids, among=None):
+    def by_tokens(self, ids, among=None, img_spans=()):
         """(session, at_checkpoint) for the longest prefix of ids (a prompt that repeats a conversation so far, as clients
         that resend the whole history send it) among the sessions' tokens (at_checkpoint False), their checkpoints' (True) and
         their message checkpoints' (the mark: (tokens, state)); (None, False) for none. among: only these sessions."""
         ids, best, n_best, at = array("i", ids), None, -1, False
         for s in self.items.values() if among is None else among:
             n = len(s.hist)
-            if s.pending and n_best < n <= len(ids) and ids[:n] == s.hist:
+            if (s.pending and n_best < n <= len(ids) and ids[:n] == s.hist
+                    and (not (img_spans or s.img_spans) or _spans_match_prefix(img_spans, s.img_spans, n))):
                 best, n_best, at = s, n, False
             n = len(s.ckpt_ids)
-            if s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids:
+            if (s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids
+                    and (not (img_spans or s.ckpt_img_spans) or _spans_match_prefix(img_spans, s.ckpt_img_spans, n))):
                 best, n_best, at = s, n, True
             for mk in s.marks:
                 n = len(mk[0])
-                if n_best < n < len(ids) and ids[:n] == mk[0]:
+                if (n_best < n < len(ids) and ids[:n] == mk[0]
+                        and (not (img_spans or s.img_spans) or _spans_match_prefix(img_spans, s.img_spans, n))):
                     best, n_best, at = s, n, mk
         return best, at
 
@@ -736,6 +773,14 @@ class Engine:
             self.sgpu.argtypes, self.sgpu.restype = [V, I, V, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_double, I, V, V, V, V, V], I
         except AttributeError:
             self.sgpu = None
+        try:  # optional pure-CUDA vision encoder (DeepSeek-V4.1 ViT + Aligner)
+            lib.stbl_dsv_has_vision.argtypes, lib.stbl_dsv_has_vision.restype = [V], I
+            lib.stbl_dim.argtypes, lib.stbl_dim.restype = [V], I
+            lib.stbl_dsv_encode.argtypes, lib.stbl_dsv_encode.restype = [V, V, I, I, V, I, V], I
+            lib.stbl_dsv_prefill.argtypes, lib.stbl_dsv_prefill.restype = [V, V, I, V, V, I, V], I
+            self._has_vl_api = True
+        except AttributeError:
+            self._has_vl_api = False
         self.ctx, self.state_dir = a.ctx, a.state_dir
         self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
         self.store = Sessions(self.budget, a.max_prefixes)
@@ -761,6 +806,12 @@ class Engine:
             sys.exit(f"stbl: {err.value.decode()}")
         self.load_s = time.time() - t0
         self.vocab = lib.stbl_vocab(self.m)
+        self.dim = int(lib.stbl_dim(self.m)) if self._has_vl_api else 0
+        self.has_vision = bool(lib.stbl_dsv_has_vision(self.m)) if self._has_vl_api else False
+        self.vis_cfg = _dsv_vision_pre.VisionConfig.from_ckpt(CKPT) if self.has_vision else None
+        if self.has_vision and self.vis_cfg is None:
+            self.has_vision = False
+        self.vis_cache = _EmbedCache(max_items=8)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
@@ -793,6 +844,8 @@ class Engine:
         if self.mark_on:
             self.mark_s = [float(lib.stbl_state_size(self.m)), None]
         log(f"loaded in {self.load_s:.0f}s, ctx {a.ctx}, lib md5 {self.lib_md5[:8]}, {len(self.prefixes)} prefix snapshots from disk")
+        if self.has_vision:
+            log("vision enabled (pure CUDA/cuBLAS ViT + Aligner, lazy-loaded on first image)")
         log(f"developer messages {dev_how}")
 
     # ---- engine calls
@@ -819,7 +872,28 @@ class Engine:
         self.counters["state_load_s"] += time.time() - t0
         self.counters["loads"] += 1
 
-    def prefill(self, ids, logits=None):
+    def vision_encode(self, prep):
+        """Encode one PreparedImage via pure-CUDA ViT+Aligner (cached by sha256)."""
+        hit = self.vis_cache.get(prep.sha256)
+        if hit is not None:
+            return hit
+        if not self.has_vision or not self._has_vl_api:
+            raise ValueError("vision is not enabled on this server")
+        n_span = int(prep.types.size)
+        out = np.empty((n_span, self.dim), dtype=np.uint16)
+        self.check(self.lib.stbl_dsv_encode(
+            self.m,
+            prep.patches.ctypes.data,
+            int(prep.n_vit_h),
+            int(prep.n_vit_w),
+            prep.types.ctypes.data,
+            n_span,
+            out.ctypes.data,
+        ))
+        self.vis_cache.put(prep.sha256, out)
+        return out
+
+    def prefill(self, ids, logits=None, vl=None):
         """Prefill ids; the greedy token after them (the last position's logits in self.logits when the output head is not
         screened, or when logits is true). In a turn that can be stopped (pf_alive set, chunk_s > 0) a long prompt goes in
         pieces, alive() asked before each: stbl_prefill is bit for bit stbl_step_n in chunks of 8 (stbl.h), so any split
@@ -827,16 +901,25 @@ class Engine:
         pieces before it (the first one, with no rate yet, PF_PROBE tokens); PrefillStopped when alive() says no."""
         full = logits or not self.screen
         if self.pf_alive is None or self.chunk_s <= 0 or (self.chunk_streams_only and not self.pf_stream):
-            return self.prefill_call(ids, full)
+            return self.prefill_call_vl(ids, vl, full) if vl else self.prefill_call(ids, full)
         i = 0
         while True:
             n = self.pf_piece()
             if len(ids) - i <= n + n // 2:  # the rest in one call (no piece under half a piece's size)
                 n = len(ids) - i
+            if vl:  # never split in the middle of an image span
+                for st, emb in vl:
+                    ed = st + emb.shape[0]
+                    if i <= st < i + n < ed:
+                        n = ed - i
             if not self.pf_alive():
                 raise PrefillStopped()
             t0 = time.time()
-            g = self.prefill_call(ids[i:i + n], full and i + n == len(ids))
+            if vl:
+                sub_vl = [(st - i, emb) for st, emb in vl if i <= st and st + emb.shape[0] <= i + n]
+                g = self.prefill_call_vl(ids[i:i + n], sub_vl, full and i + n == len(ids)) if sub_vl else self.prefill_call(ids[i:i + n], full and i + n == len(ids))
+            else:
+                g = self.prefill_call(ids[i:i + n], full and i + n == len(ids))
             dt = time.time() - t0
             if n >= self.PF_PROBE and dt > 0:  # the rate of a piece big enough to stand for the next ones
                 self.pf_rate = n / dt if self.pf_rate is None else 0.5 * self.pf_rate + 0.5 * n / dt
@@ -856,6 +939,24 @@ class Engine:
         arr = (ctypes.c_int * len(ids))(*ids)
         return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
 
+    def prefill_call_vl(self, ids, vl, logits):
+        if not vl:
+            return self.prefill_call(ids, logits)
+        arr = (ctypes.c_int * len(ids))(*ids)
+        vl_sorted = sorted(vl, key=lambda x: x[0])
+        pos_list = []
+        emb_parts = []
+        for st, emb in vl_sorted:
+            L = emb.shape[0]
+            pos_list.append(np.arange(st, st + L, dtype=np.int32))
+            emb_parts.append(emb)
+        pos_arr = np.ascontiguousarray(np.concatenate(pos_list), dtype=np.int32)
+        emb_arr = np.ascontiguousarray(np.concatenate(emb_parts, axis=0), dtype=np.uint16)
+        return self.check(self.lib.stbl_dsv_prefill(
+            self.m, arr, len(ids), emb_arr.ctypes.data, pos_arr.ctypes.data, int(pos_arr.size),
+            self.logits.ctypes.data if logits else None,
+        ))
+
     def step_n(self, toks):
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
         buf = None if self.screen else np.empty((len(toks), self.vocab), np.float32)
@@ -863,8 +964,8 @@ class Engine:
         return list(nx)
 
     # the same with the full logits, the tokens picked by a Choice (not greedy)
-    def prefill_pick(self, ids, ch):
-        greedy = self.prefill(ids, logits=True)
+    def prefill_pick(self, ids, ch, vl=None):
+        greedy = self.prefill(ids, logits=True, vl=vl)
         return ch.first(self.logits, self.pos(), greedy)
 
     def step_pick(self, toks, ch, n_d, leaf, depth):
@@ -1018,9 +1119,11 @@ class Engine:
         if isinstance(at_checkpoint, tuple):  # a message checkpoint (tokens, state)
             self.load_state(at_checkpoint[1])
             sess.state, sess.hist, sess.pending = None, array("i", at_checkpoint[0]), []
+            sess.img_spans = tuple(s for s in sess.img_spans if s[0] < len(sess.hist))
         elif at_checkpoint:
             self.load_state(sess.ckpt)
             sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []
+            sess.img_spans = sess.ckpt_img_spans
         elif sess.state is not None:
             self.load_state(sess.state)
             sess.state = None
@@ -1038,10 +1141,11 @@ class Engine:
             return self.store.put(Session(sid))
         return self.store.put(old)
 
-    def start(self, sess, ids, prefix):
+    def start(self, sess, ids, prefix, img_spans=()):
         """sess (new) becomes the engine's, at a saved prefix state when ids start with the prefix; returns the ids to feed."""
         self.switch_to(sess)
-        if not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
+        if (not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix
+                or any(s[0] < len(prefix) for s in img_spans)):
             return ids, None
         key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()  # a state belongs to its build and
                              + os.path.abspath(self.ckpt_path).encode()).hexdigest()[:32]  # checkpoint (one of a model's several)
@@ -1134,7 +1238,7 @@ class Engine:
         return n_history - pos0
 
     # ---- one turn: prefill pending + ids, then decode as bench_suite.py run (greedy, DSpark drafts, conf auto)
-    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False):
+    def turn(self, sess, ids, cap, emit=None, fed_before=0, ckpt_at=0, ch=None, alive=None, stopper=None, budget=None, marks=(), stream=False, vl_spans=None, prepped=None):
         """fed_before: tokens of the sequence this request prefilled before the turn (a new prefix snapshot), not reused.
         marks (--message-checkpoints): cuts in the tokens fed (message boundaries) where the state is saved as one of sess's
         message checkpoints, the prefill going on from there (as with ckpt_at).
@@ -1150,9 +1254,32 @@ class Engine:
         feed = sess.pending + ids
         light = self.light(ch)
         step_ch = self.step_light if light else self.step_gpu if self.on_gpu(ch) else self.step_pick
-        prefill = self.prefill if ch is None or light else lambda x: self.prefill_pick(x, ch)  # light: the first token is greedy
+        prefill = (lambda x, vl=None: self.prefill(x, vl=vl)) if ch is None or light else (lambda x, vl=None: self.prefill_pick(x, ch, vl=vl))  # light: the first token is greedy
         pos0 = self.pos()
         cap = self.limit(pos0 + len(feed), cap)
+        # Lazily encode only images that fall inside the uncached portion [pos0, pos0 + len(feed))
+        feed_vl = []
+        if vl_spans and prepped:
+            for abs_st, length, sha in vl_spans:
+                if abs_st + length <= pos0:
+                    continue
+                if abs_st < pos0:
+                    raise ValueError("image span partially overlaps cached prefix")
+                emb = self.vision_encode(prepped[sha])
+                feed_vl.append((abs_st - pos0, emb))
+
+        def slice_vl(lo, hi):
+            if not feed_vl:
+                return None
+            out_s = []
+            for st, emb in feed_vl:
+                ed = st + emb.shape[0]
+                if st >= lo and ed <= hi:
+                    out_s.append((st - lo, emb))
+                elif not (ed <= lo or st >= hi):
+                    raise ValueError("checkpoint boundary splits an image span")
+            return out_s or None
+
         if ch is not None:  # the logit processors' context: the prompt, and the output as it grows (the same list)
             ch.out = []
             if ch.proc is not None:
@@ -1164,10 +1291,11 @@ class Engine:
             if marks:
                 prev = 0
                 for c in sorted({c for c in marks if 0 < c < len(feed)} | ({ckpt_at} if 0 < ckpt_at < len(feed) else set())):
-                    self.prefill(feed[prev:c])
+                    self.prefill(feed[prev:c], vl=slice_vl(prev, c))
                     prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
                     if c == ckpt_at:
                         sess.ckpt, sess.ckpt_ids = None, ids_c
+                        sess.ckpt_img_spans = tuple(s for s in (vl_spans or ()) if s[0] < len(ids_c))
                         sess.ckpt = self.save_state()
                     else:
                         buf = self.save_state()
@@ -1180,17 +1308,18 @@ class Engine:
                         self.mark_n[0] += 1
                     self.trim()
                     ck_s += time.time() - t1
-                out = [prefill(feed[prev:])]
+                out = [prefill(feed[prev:], vl=slice_vl(prev, len(feed)))]
             elif 0 < ckpt_at < len(feed):
-                self.prefill(feed[:ckpt_at])
+                self.prefill(feed[:ckpt_at], vl=slice_vl(0, ckpt_at))
                 t1 = time.time()
                 sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
+                sess.ckpt_img_spans = tuple(s for s in (vl_spans or ()) if s[0] < len(sess.ckpt_ids))
                 sess.ckpt = self.save_state()
                 self.trim()
                 ck_s = time.time() - t1
-                out = [prefill(feed[ckpt_at:])]
+                out = [prefill(feed[ckpt_at:], vl=slice_vl(ckpt_at, len(feed)))]
             else:
-                out = [prefill(feed)]
+                out = [prefill(feed, vl=slice_vl(0, len(feed)))]
         except PrefillStopped:
             return self.prefill_stopped(sess, feed, ids, pos0, fed_before, time.time() - t0, ck_s)
         finally:
@@ -1272,6 +1401,8 @@ class Engine:
         # a cut turn ends with EOS; one stopped at its thinking budget goes on (chat feeds the end of the thinking next)
         sess.hist.extend(ids)
         sess.hist.extend(out + sess.pending[1:])
+        if vl_spans is not None:
+            sess.img_spans = tuple(vl_spans)
         sess.turns += 1
         st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before,
               "prefill_tokens": len(feed), "prefill_s": round(pre_s, 3), "checkpoint_s": round(ck_s, 3),
@@ -1382,6 +1513,50 @@ class Engine:
         except SHAPE_ERRORS as e:
             raise ValueError(f"the chat template cannot render these messages ({type(e).__name__}: {e})") from None
 
+    def enc_mm(self, msgs, think):
+        try:
+            return self.E.encode_mm(msgs, think)
+        except SHAPE_ERRORS as e:
+            raise ValueError(f"the chat template cannot render these messages ({type(e).__name__}: {e})") from None
+
+    def encode_prompt(self, M, think, cont):
+        """Render messages M into (text, full_ids, img_spans, prepped_by_sha).
+
+        For text-only prompts, img_spans is () and prepped_by_sha is {}.
+        For multimodal prompts, each image placeholder token is expanded into its exact DeepSeek-V4.1
+        span of image_token_id tokens and fingerprinted by raw image SHA-256 without invoking GPU ViT yet.
+        """
+        nat = self.E.native_ids
+        text, media = self.enc_mm(M, think)
+        images = (media or {}).get("images") or []
+        if cont:  # vLLM's: the last (assistant) message is the start of the reply, continued
+            i = text.rfind(self.E.eos_token)
+            if not M or M[-1].get("role") != "assistant" or i < 0:
+                raise ValueError("continue_final_message: the last message must be the assistant's")
+            text = text[:i]
+        if not images:
+            full = self.native_prompt(M, think, cont) if nat else self.tok.encode(text)
+            return text, full, (), {}
+        if not self.has_vision or self.vis_cfg is None:
+            raise ValueError("Image inputs are not supported by this model or vision is disabled (STBL_VISION=0).")
+        base_ids = self.tok.encode(text)
+        img_tid = self.vis_cfg.image_token_id
+        n_ph = sum(1 for t in base_ids if t == img_tid)
+        if n_ph != len(images):
+            raise ValueError(f"Prompt contains {n_ph} image placeholders but {len(images)} image records")
+        full, spans, prepped = [], [], {}
+        img_iter = iter(images)
+        for tok in base_ids:
+            if tok != img_tid:
+                full.append(tok)
+                continue
+            prep = _dsv_vision_pre.prepare_image(next(img_iter), self.vis_cfg)
+            n_span = int(prep.types.size)
+            spans.append((len(full), n_span, prep.sha256))
+            prepped[prep.sha256] = prep
+            full.extend([img_tid] * n_span)
+        return text, full, tuple(spans), prepped
+
     def native(self, fn, *a):
         """A call into the model's own id encoder (Format.encode_ids / history_ids / prefix_ids where its chat.py makes the
         ids), one at a time, under the tokenizer's lock (--parallel: LockedTok's), so one text is tokenized at a time."""
@@ -1459,29 +1634,24 @@ class Engine:
                                  else None)
         M, off = self.with_tools(msgs, tools)
         old = self.store.get(sid) if given else None
-        ids, how, text = None, None, self.enc(M, think)
+        ids, how = None, None
         cont, nat = bool(req.get("continue_final_message")), self.E.native_ids
-        if cont:  # vLLM's: the last (assistant) message is the start of the reply, continued
-            i = text.rfind(self.E.eos_token)
-            if not msgs or msgs[-1].get("role") != "assistant" or i < 0:
-                raise ValueError("continue_final_message: the last message must be the assistant's")
-            text = text[:i]
-        # the model's own encoder's ids (its segments tokenized one by one) where it makes them, not the text's
-        full = self.native_prompt(M, think, cont) if nat else self.tok.encode(text)
+        if cont and (not msgs or msgs[-1].get("role") != "assistant"):
+            raise ValueError("continue_final_message: the last message must be the assistant's")
+        text, full, img_spans, prepped = self.encode_prompt(M, think, cont)
         shift = None
         on = self.shift_on if req.get("context_shift") is None else bool(req["context_shift"])
         if on and len(full) + (cap or 0) > self.max_len():
             msgs, shift = self.shift_turns(msgs, tools, think, cap, len(full))
             if shift:
                 M, off = self.with_tools(msgs, tools)
-                text = self.enc(M, think)
-                full = self.native_prompt(M, think, cont) if nat else self.tok.encode(text)
+                text, full, img_spans, prepped = self.encode_prompt(M, think, cont)
                 log(f"{sid}: context shift: dropped the first {shift['dropped_messages']} messages after the system prompt "
                     f"({shift['dropped_tokens']} tokens), {len(full)} left")
         self.limit(len(full), cap)  # before any session is touched (the turn checks the exact length again)
         ckpt_at, marks = 0, ()
         if ids is None:  # a named conversation: only its own session's tokens and checkpoints are looked at
-            hit, at = (self.store.by_tokens(full, among=[old]) if old else (None, False)) if given else self.store.by_tokens(full)
+            hit, at = (self.store.by_tokens(full, among=[old], img_spans=img_spans) if old else (None, False)) if given else self.store.by_tokens(full, img_spans=img_spans)
             if hit is not None:
                 sess = self.store.put(hit)
                 self.switch_to(sess, at)
@@ -1495,7 +1665,7 @@ class Engine:
                 else:
                     pt = self.E.prefix(M, think)
                     pids = self.tok.encode(pt) if pt else None
-                ids, pre = self.start(sess, full, pids)
+                ids, pre = self.start(sess, full, pids, img_spans=img_spans)
                 how = "fresh" + (f", prefix {pre}" if pre else "")
             if nat:  # the model's own history ids (none without its history_ids: no checkpoint, not from the text)
                 try:
@@ -1504,19 +1674,19 @@ class Engine:
                     hb = None
             else:
                 h = self.E.history(M, think) if self.prompt_ckpt else None
-                hb = self.tok.encode(h) if h and text.startswith(h) else None
+                hb = self.tok.encode(h) if h and text.startswith(h) and not img_spans else None
             if hb:  # the checkpoint goes where the history ends (the generation prompt is not kept)
                 pos0 = len(sess.hist) - len(sess.pending)
                 if pos0 < len(hb) < len(full) and full[:len(hb)] == hb:
                     ckpt_at = self.ckpt_at(len(hb), pos0)
-            if self.mark_on:
+            if self.mark_on and not img_spans:
                 marks = self.mark_cuts(sess, M, think, text, full, len(sess.hist) - len(sess.pending), ckpt_at)
         self.last_sid = sess.sid
         self.counters["resumed" if how.startswith("resumed") else "fresh"] += 1
         B = gen_opts.think_budget_of(req, self.think_budget) if self.E.thinks(think) else None
         budget = (max(B, 1), self.think_end_id()) if B is not None else None
         out, st = self.turn(sess, ids, cap, emit, len(sess.hist) if how == "fresh, prefix new" else 0, ckpt_at, ch, alive, stopper, budget,
-                            marks, bool(req.get("stream")))
+                            marks, bool(req.get("stream")), vl_spans=img_spans, prepped=prepped)
         if st["stopped"] == "think_budget":
             out, st = self.close_thinking(sess, out, st, cap, emit, ch, alive, stopper)
         sess.msgs, sess.tools, sess.think = [dict(m) for m in msgs], tools, think
@@ -2237,6 +2407,8 @@ class Handler(BaseHTTPRequestHandler):
             params.append("reasoning")
             if efforts:
                 params.append("reasoning_effort")
+        has_vision = bool(getattr(self.eng, "has_vision", False))
+        in_mods = ["text", "image"] if has_vision else ["text"]
         card = {
             "id": mid,
             "object": "model",
@@ -2251,15 +2423,19 @@ class Handler(BaseHTTPRequestHandler):
                 "max_completion_tokens": max_out,
                 "is_moderated": False,
             },
-            "modalities": {"input": ["text"], "output": ["text"]},
-            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            "modalities": {"input": in_mods, "output": ["text"]},
+            "architecture": {"input_modalities": in_mods, "output_modalities": ["text"]},
             "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
             "tool_call": True,
             "supported_parameters": params,
         }
+        features = []
+        if has_vision:
+            card["supports_images"] = True
+            features.append("vision")
         if has_thinking:
             all_efforts = ["none", *efforts] if efforts else []
-            card["supported_features"] = ["reasoning"]
+            features.append("reasoning")
             card["reasoning"] = {
                 "default_enabled": default_thinking,
                 **({"supported_efforts": all_efforts} if all_efforts else {}),
@@ -2267,6 +2443,8 @@ class Handler(BaseHTTPRequestHandler):
             if all_efforts:
                 card["reasoning_levels"] = all_efforts
                 card["supported_reasoning_levels"] = [{"effort": e} for e in all_efforts]
+        if features:
+            card["supported_features"] = features
         return card
 
     def do_GET(self):

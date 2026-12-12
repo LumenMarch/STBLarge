@@ -121,6 +121,11 @@ class Format:
     def encode(self, msgs, thinking_mode="chat"):
         return self.chat.encode(msgs, thinking_mode)
 
+    def encode_mm(self, msgs, thinking_mode="chat"):
+        if hasattr(self.chat, "encode_mm"):
+            return self.chat.encode_mm(msgs, thinking_mode)
+        return self.chat.encode(msgs, thinking_mode), {}
+
     @property
     def native_ids(self):
         """Whether the model's chat.py makes a prompt's token ids itself (encode_ids: its official encoder tokenizes the
