@@ -832,9 +832,11 @@ class Engine:
         self.mets, self.req_t0 = metrics_hist.Metrics(), None  # /metrics' histograms; the current request's arrival time
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
                          "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0, "not_saved": 0,
-                         "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
+                         "prompt_tokens": 0, "cached_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
         self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
+        self.gen_running, self.prefill_active, self.stored_bytes_snap = 0, False, 0  # lock-free /metrics gauges
         self.load_prefixes()
+        self.stored_bytes_snap = self.stored_bytes()
         # --message-checkpoints: saved states at message boundaries (mark_cuts); a state's bytes are s0 + s1 * positions, s0
         # measured here (the engine is empty after load_prefixes), s1 from each state saved at a mark
         self.mark_on, self.mark_s, self.mark_n = bool(getattr(a, "message_checkpoints", False)), None, [0, 0]  # mark_n: saved, used
@@ -1092,7 +1094,8 @@ class Engine:
         a request on it is waited for, and the slot it lives in becomes this request's)."""
 
     def extra_metrics(self):
-        return []
+        return [("requests_running", "gauge", "requests currently running in the engine", 1 if self.running else 0),
+                ("slots_total", "gauge", "total concurrent request slots", 1)]
 
     # ---- sessions
     def stored_bytes(self):
@@ -1100,12 +1103,14 @@ class Engine:
 
     def trim(self):
         self.counters["dropped"] += self.store.trim(self.cur)
+        self.stored_bytes_snap = self.stored_bytes()
 
     def drop(self, sid):
         """Forgets session sid (its state too); True when there was one."""
         s = self.store.pop(sid)
         if s is not None and s is self.cur:
             self.cur = None
+        self.stored_bytes_snap = self.stored_bytes()
         return s is not None
 
     def switch_to(self, sess, at_checkpoint=False):
@@ -1287,6 +1292,7 @@ class Engine:
         t0 = time.time()
         ck_s = 0.0
         self.pf_alive, self.pf_stream = alive, stream  # a long prefill goes in pieces, alive() asked between them
+        self.prefill_active = True
         try:
             if marks:
                 prev = 0
@@ -1323,6 +1329,7 @@ class Engine:
         except PrefillStopped:
             return self.prefill_stopped(sess, feed, ids, pos0, fed_before, time.time() - t0, ck_s)
         finally:
+            self.prefill_active = False
             self.pf_alive, self.pf_stream = None, False
         pre_s = time.time() - t0
         if self.req_t0 is not None:  # the request's first token
@@ -1338,65 +1345,80 @@ class Engine:
             emit(out)
         t0 = time.time()
         stopped = "stop" if stopper and stopper.cut([], out) else None
-        while len(out) < cap and out[-1] not in self.eos_ids and not stopped:
-            if alive is not None and not alive():
-                stopped = "client left"
-                break
-            d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # 8: the most a round gives (STBL_DRAFT_EXT)
-            t1 = time.time()
-            if self.lazy:
-                n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
-                t2 = time.time()
-                draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-            else:
-                nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
-                t2 = time.time()
-                draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-                n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
-            ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
-            leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
-            toks = [out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else [])
-            g = self.step_n(toks) if ch is None else step_ch(toks, ch, n_d, leaf, ld.value)
-            cost.add(n_d + 1 + leaf, time.time() - t2)
-            k = 0
-            while k < n_d and d[k] == g[k]:
-                k += 1
-            kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
-            gk = g[:ld.value] + [g[n_d + 1]] if kept else g[:k + 1]
-            keep = min(next((q + 1 for q in range(len(gk)) if gk[q] in self.eos_ids), len(gk)), cap - len(out))
-            q = stopper.cut(out, gk[:keep]) if stopper else None
-            if q:
-                keep, stopped = q, "stop"
-            if budget is not None and budget[1] not in out:  # the thinking budget: no reasoning token past it
-                q = next((i + 1 for i in range(keep) if gk[i] == budget[1]), None)
-                if q is None and len(out) + keep >= budget[0]:
-                    keep, stopped = max(budget[0] - len(out), 1), "think_budget"
-            self.check(self.lib.stbl_rollback_path(self.m, keep, int(kept and keep == len(gk)), k, g[k] if k < n_d else -1))
-            if ch is not None:
-                ch.took((list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1)))[:keep])
-            passes += 1
-            self.mets.verify(n_d, k, keep)
-            out += gk[:keep]
-            if emit:
-                emit(out)
-            if self.repeat and looping(out, *self.repeat):
-                stopped = "repetition"
-                log(f"{sess.sid}: stopped after {len(out)} tokens: the last {self.repeat[1]} repeat with a period of at most {self.repeat[0]}")
-                break
-        dec_s = time.time() - t0
-        for name, v in (("request_prefill_time_seconds", pre_s), ("request_decode_time_seconds", dec_s),
-                        ("request_prompt_tokens", pos0 + len(feed)), ("request_generation_tokens", len(out)),
-                        ("prefill_tokens_per_second", len(feed) / pre_s if pre_s > 0 and feed else None),
-                        ("decode_tokens_per_second", (len(out) - 1) / dec_s if dec_s > 0 and len(out) > 1 else None)):
-            if v is not None:
-                self.mets.observe(name, v)
-        h1, m1 = self.misses()
-        c = self.counters  # for /metrics
-        c["prompt_tokens"] += len(feed)
-        c["gen_tokens"] += len(out)
-        c["prefill_s"] += pre_s
-        c["decode_s"] += dec_s
+        with self.mets.lock:
+            self.gen_running = len(out)
+        committed = False
+        try:
+            while len(out) < cap and out[-1] not in self.eos_ids and not stopped:
+                if alive is not None and not alive():
+                    stopped = "client left"
+                    break
+                d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # 8: the most a round gives (STBL_DRAFT_EXT)
+                t1 = time.time()
+                if self.lazy:
+                    n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
+                    t2 = time.time()
+                    draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+                else:
+                    nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
+                    t2 = time.time()
+                    draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+                    n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
+                ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
+                leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+                toks = [out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else [])
+                g = self.step_n(toks) if ch is None else step_ch(toks, ch, n_d, leaf, ld.value)
+                cost.add(n_d + 1 + leaf, time.time() - t2)
+                k = 0
+                while k < n_d and d[k] == g[k]:
+                    k += 1
+                kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
+                gk = g[:ld.value] + [g[n_d + 1]] if kept else g[:k + 1]
+                keep = min(next((q + 1 for q in range(len(gk)) if gk[q] in self.eos_ids), len(gk)), cap - len(out))
+                q = stopper.cut(out, gk[:keep]) if stopper else None
+                if q:
+                    keep, stopped = q, "stop"
+                if budget is not None and budget[1] not in out:  # the thinking budget: no reasoning token past it
+                    q = next((i + 1 for i in range(keep) if gk[i] == budget[1]), None)
+                    if q is None and len(out) + keep >= budget[0]:
+                        keep, stopped = max(budget[0] - len(out), 1), "think_budget"
+                self.check(self.lib.stbl_rollback_path(self.m, keep, int(kept and keep == len(gk)), k, g[k] if k < n_d else -1))
+                if ch is not None:
+                    ch.took((list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1)))[:keep])
+                passes += 1
+                self.mets.verify(n_d, k, keep)
+                out += gk[:keep]
+                with self.mets.lock:
+                    self.gen_running = len(out)
+                if emit:
+                    emit(out)
+                if self.repeat and looping(out, *self.repeat):
+                    stopped = "repetition"
+                    log(f"{sess.sid}: stopped after {len(out)} tokens: the last {self.repeat[1]} repeat with a period of at most {self.repeat[0]}")
+                    break
+            dec_s = time.time() - t0
+            for name, v in (("request_prefill_time_seconds", pre_s), ("request_decode_time_seconds", dec_s),
+                            ("request_prompt_tokens", pos0 + len(feed)), ("request_generation_tokens", len(out)),
+                            ("prefill_tokens_per_second", len(feed) / pre_s if pre_s > 0 and feed else None),
+                            ("decode_tokens_per_second", (len(out) - 1) / dec_s if dec_s > 0 and len(out) > 1 else None)):
+                if v is not None:
+                    self.mets.observe(name, v)
+            h1, m1 = self.misses()
+            c = self.counters  # for /metrics
+            with self.mets.lock:
+                c["prompt_tokens"] += len(feed)
+                c["cached_tokens"] += max(0, pos0 - fed_before)
+                c["gen_tokens"] += len(out)
+                c["prefill_s"] += pre_s
+                c["decode_s"] += dec_s
+                self.gen_running = 0
+                committed = True
+        finally:
+            if not committed:
+                with self.mets.lock:
+                    self.gen_running = 0
         self.hits_misses, self.last_tok_s = (h1, m1), (len(out) - 1) / dec_s if dec_s > 0 else 0.0
+        self.stored_bytes_snap = self.stored_bytes()
         sess.pending = [out[-1]] + ([] if out[-1] in self.eos_ids or stopped == "think_budget" else [self.eos])  # as bench_suite.py:
         # a cut turn ends with EOS; one stopped at its thinking budget goes on (chat feeds the end of the thinking next)
         sess.hist.extend(ids)
@@ -1428,8 +1450,11 @@ class Engine:
         sess.hist.append(self.eos)
         sess.turns += 1
         c = self.counters
-        c["prompt_tokens"] += k
-        c["prefill_s"] += pre_s
+        with self.mets.lock:
+            c["prompt_tokens"] += k
+            c["cached_tokens"] += max(0, pos0 - fed_before)
+            c["prefill_s"] += pre_s
+        self.stored_bytes_snap = self.stored_bytes()
         log(f"{sess.sid}: stopped in the prefill after {k} of {len(feed)} tokens")
         st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before, "prefill_tokens": k, "prefill_s": round(pre_s, 3),
               "checkpoint_s": round(ck_s, 3), "gen_tokens": 0, "decode_s": 0.0, "decode_tok_s": None, "passes": 0, "misses_per_token": 0.0,
@@ -2479,11 +2504,21 @@ class Handler(BaseHTTPRequestHandler):
     def metrics(self):
         """Prometheus text format, from counters kept by the turns (no engine call, so no waiting for the lock)."""
         e, c = self.eng, self.eng.counters
+        with e.mets.lock:
+            prompt_tok = c["prompt_tokens"]
+            cached_tok = c["cached_tokens"]
+            gen_tok = c["gen_tokens"]
+            gen_run = e.gen_running
+            prefill_s = c["prefill_s"]
+            decode_s = c["decode_s"]
         rows = [("requests_total", "counter", "POST requests taken", c["requests"]),
-                ("prompt_tokens_total", "counter", "prompt tokens prefilled (after session and prefix reuse)", c["prompt_tokens"]),
-                ("generation_tokens_total", "counter", "tokens generated", c["gen_tokens"]),
-                ("prefill_seconds_total", "counter", "seconds spent prefilling", round(c["prefill_s"], 3)),
-                ("decode_seconds_total", "counter", "seconds spent decoding", round(c["decode_s"], 3)),
+                ("prompt_tokens_total", "counter", "prompt tokens prefilled (after session and prefix reuse)", prompt_tok),
+                ("prompt_tokens_cached_total", "counter", "prompt tokens reused from saved sessions and prefixes", cached_tok),
+                ("generation_tokens_total", "counter", "tokens generated", gen_tok),
+                ("generation_tokens_running", "gauge", "tokens generated so far in the in-flight request", gen_run),
+                ("prefill_active", "gauge", "1 while a request is prefilling, else 0", 1 if e.prefill_active else 0),
+                ("prefill_seconds_total", "counter", "seconds spent prefilling", round(prefill_s, 3)),
+                ("decode_seconds_total", "counter", "seconds spent decoding", round(decode_s, 3)),
                 ("last_decode_tokens_per_second", "gauge", "decode speed of the last request", round(e.last_tok_s, 3)),
                 ("expert_cache_hits_total", "counter", "routed experts found in the expert cache", e.hits_misses[0]),
                 ("expert_cache_misses_total", "counter", "routed experts read from the SSD", e.hits_misses[1]),
@@ -2491,6 +2526,8 @@ class Handler(BaseHTTPRequestHandler):
                 ("sessions_resumed_total", "counter", "requests that continued a saved conversation", c["resumed"]),
                 ("requests_waiting", "gauge", "requests waiting for the engine", e.waiting),
                 ("sessions", "gauge", "conversations kept in host memory", len(e.sessions)),
+                ("session_memory_bytes", "gauge", "host memory held by saved sessions and prefixes", e.stored_bytes_snap),
+                ("session_budget_bytes", "gauge", "configured host memory budget for saved sessions and prefixes", e.budget),
                 ("load_seconds", "gauge", "model load time", round(e.load_s, 1)),
                 ("resident_memory_bytes", "gauge", "resident memory of the server", rss())] + e.extra_metrics()
         return "".join(f"# HELP stblarge_{n} {h}\n# TYPE stblarge_{n} {t}\nstblarge_{n}{{model=\"{MODEL}\"}} {v}\n"

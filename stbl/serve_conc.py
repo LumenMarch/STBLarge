@@ -945,6 +945,7 @@ def conc_engine(srv):
             return st
 
         def extra_metrics(self):
-            return [("requests_running", "gauge", "requests holding a sequence slot", self.active)]
+            return [("requests_running", "gauge", "requests holding a sequence slot", self.active),
+                    ("slots_total", "gauge", "total concurrent request slots", self.nslots)]
 
     return ConcEngine
