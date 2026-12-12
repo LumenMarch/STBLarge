@@ -290,20 +290,31 @@ void ik_pv1_tree(int cls, int Sk, int *W, int *tile, int *comb) {
     else if (cls == 8) *W = -64;
 }
 
-// Arm 1: a warp a 16 (query rows) x 8 (dims) tile of one head, the keys in chunks of 16 from key 0; shift > 0 (pv arm 4, a check):
-// the chunks start shift keys before key 0 (the first chunk holds keys 0 .. 15 - shift), zeros in the room.
-__global__ void ik_pv_mma(float *o, const float *p, const float *vc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring, int shift) {
+// The key at place v of the chunked order: off 0, v itself (past Sk: none); else the first Sk % 32 keys with off zeros after them,
+// then the rest (-1 = a zero).
+__device__ __forceinline__ int ik_pv_key(int v, int Sk, int off) {
+    if (!off) return v < Sk ? v : -1;
+    const int r = Sk % 32, a = r / 16 * 16;
+    if (v < a) return v;
+    if (v < a + 16) return v < r ? v : -1;
+    return v - off < Sk ? v - off : -1;
+}
+
+// Arm 1: a warp a 16 (query rows) x 8 (dims) tile of one head, the keys in chunks of 16 from key 0, the last chunk filled with zeros.
+// off > 0 (arm 3's tensor-core class, the official chain s3m read): the first r = Sk % 32 keys in chunks of 16 from key 0, the last of
+// them partial (zeros after it), then the rest in chunks of 16 from key r; off = 16 - Sk % 16.
+__global__ void ik_pv_mma(float *o, const float *p, const float *vc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring, int off) {
     pdl_wait();
     const int h = blockIdx.z, r0 = blockIdx.x * 16, c0 = blockIdx.y * 8, kh = h / (heads / kvh);
     const int lane = threadIdx.x, g = lane / 4, t = lane % 4;
     float c[4];
     ik_tile16x8(
-        c, [&](int r, int jj) { const int j = jj - shift; return r0 + r < Sq && j >= 0 && j < Sk ? p[((size_t)h * Sq + r0 + r) * Sk + j] : 0.f; },
-        [&](int jj, int n) {
-            const int j = jj - shift;
-            return j >= 0 && j < Sk && c0 + n < D ? vc[((size_t)ik_slot(kpos0, j, ring) * kvh + kh) * D + c0 + n] : 0.f;
+        c, [&](int r, int v) { const int j = ik_pv_key(v, Sk, off); return r0 + r < Sq && j >= 0 ? p[((size_t)h * Sq + r0 + r) * Sk + j] : 0.f; },
+        [&](int v, int n) {
+            const int j = ik_pv_key(v, Sk, off);
+            return j >= 0 && c0 + n < D ? vc[((size_t)ik_slot(kpos0, j, ring) * kvh + kh) * D + c0 + n] : 0.f;
         },
-        Sk + shift);
+        Sk + off);
     for (int e = 0; e < 4; e++) {
         const int r = r0 + g + 8 * (e >> 1), d = c0 + 2 * t + (e & 1);
         if (r < Sq && d < D) o[((size_t)r * heads + h) * D + d] = bf16r(c[e]);
@@ -478,21 +489,21 @@ void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const flo
                    scaling);
     }
     int W = 1, tile = Sk, comb = 0, pcls = 0;
-    int shift = 0;
-    if (pv_arm == 3 || pv_arm == 4) {
+    int off = 0;
+    if (pv_arm == 3) {
         if (Sq != 1) throw std::runtime_error("stbl_ik_attn: pv arm 3 (the one-query order) with " + std::to_string(Sq) + " queries");
         pcls = D == 128 ? ik_attn1_class(kIkPv1Class, kIkPv1Class_N, Sk) : 0;
         if (!pcls) g_ik_attn1_fallback++;
         ik_pv1_tree(pcls, Sk, &W, &tile, &comb);
-        if (pv_arm == 4 && pcls == 7 && Sk % 16) shift = 16 - Sk % 16;  // the partial chunk first (a check on the machine)
+        if (pcls == 7 && Sk % 16) off = 16 - Sk % 16;  // the official chain: the partial chunk ends the first Sk % 32 keys
     } else {
         ik_arm(pv_arm, "stbl_ik_attn");
     }
     if (pv_arm == 1 || (pv_arm >= 3 && (pcls == 0 || pcls == 7)))
         launch(ik_pv_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((D + 7) / 8), (unsigned)heads), 32, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D,
-               kpos0, ring, shift);
+               kpos0, ring, off);
     else
-        launch(ik_pv, (unsigned)GRID((size_t)Sq * heads * D, 256), 256, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D, kpos0, ring, pv_arm == 4 ? 3 : pv_arm,
+        launch(ik_pv, (unsigned)GRID((size_t)Sq * heads * D, 256), 256, 0, st, o, p, vc, Sq, Sk, heads, kv_heads, D, kpos0, ring, pv_arm,
                W, tile, comb);
 }
 

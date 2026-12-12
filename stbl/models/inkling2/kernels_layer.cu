@@ -100,7 +100,7 @@ int stbl_ik_arms_parse(const char *s, int *arms) {
         int k = -1;
         for (int i = 0; i < 12; i++)
             if ((size_t)(eq - s) == strlen(names[i]) && !strncmp(s, names[i], eq - s)) k = i;
-        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > (k == 1 ? '4' : k == 9 || k == 0 ? '3' : k == 10 ? '1' : '2')) return -1;
+        if (k < 0 || end - eq != 2 || eq[1] < '0' || eq[1] > (k <= 1 || k == 9 ? '3' : k == 10 ? '1' : '2')) return -1;
         arms[k] = eq[1] - '0';
         s = *end ? end + 1 : end;
     }

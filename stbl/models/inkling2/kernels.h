@@ -57,7 +57,7 @@ void stbl_ik_relbias(float *bias, const float *rs, const float *proj, int Sq, in
 // o [Sq][heads][D] = bf16(p v). The two matmuls' sums by arm: 0 fp32 fma in index order, 1 the tensor cores' BF16 MMA
 // (m16n8k16, fp32 from 0, in chunks of 16 from index 0), 2 exact then one rounding; arm 3 (Sq 1 only, D 128): the official order for
 // one query by the number of keys (kernels_attn.cu ik_attn1_class: the classes s3k / s3l read; a class not read takes arm 1 and counts
-// in stbl_ik_attn1_fallback); pv_arm 4: arm 3 with the tensor-core class's partial chunk first (a check); qk_arm -1: p already holds the
+// in stbl_ik_attn1_fallback; p v's tensor-core class takes the first Sk % 32 keys first, as s3m read); qk_arm -1: p already holds the
 // probabilities (only o is computed). Sk + 1 <= 9216 (torch's softmax order: one warp a row up to 2048 values, a block of 1024 threads
 // a row above).
 void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const float *vc, const float *bias, const float *sink, int Sq, int Sk,
@@ -160,7 +160,7 @@ typedef struct IkLayerS {
 // Scratch floats a forward's steps take (heads / kvh / hd / dr the widest layer's, sk_cap the most keys a query sees).
 size_t stbl_ik_scratch_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int sk_cap);
 // "name=v,..." (names: qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip, exp, proj, bar_pos; v 0..2, exp 0..3,
-// qk 0..3, pv 0..4, proj 0..1, bar_pos 0..2) into arms[12] in that order, the rest left as they are. Returns 0, or -1 for an unknown name or value (arms then partly set).
+// qk and pv 0..3, proj 0..1, bar_pos 0..2) into arms[12] in that order, the rest left as they are. Returns 0, or -1 for an unknown name or value (arms then partly set).
 int stbl_ik_arms_parse(const char *s, int *arms);
 // The layer's front half for positions pos .. pos + n - 1: from the stream h [n][dim] (BF16 values) and the block states
 // blk [b][maxpos][dim] (b < nb; a first layer stores h as block nb) to the attention residual res [n][dim] (fp32) and the FFN
