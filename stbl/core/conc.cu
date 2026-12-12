@@ -171,6 +171,10 @@ void conc_forward(stbl_conc &C, ConcBatch &b, float *logits_out, int *next) {
     void *rs[kMaxPos];
     C.cur = -1;     // the live fields hold no slot until the end
     int live = -1;  // a slot loaded below, until it is saved again
+    // no stall-time guess in a batched forward (core/moe_guess.cu: its front half writes and puts back the bound slot's state list, not
+    // the members'); a slot's own forwards keep it
+    const int spec_pf = m->spec_pf;
+    m->spec_pf = 0;
     try {
         // each slot's pending kept positions into its draft head (its draft round did it: then nothing), its batch
         for (int i = 0; i < b.R; i++) {
@@ -264,11 +268,13 @@ void conc_forward(stbl_conc &C, ConcBatch &b, float *logits_out, int *next) {
         }
     } catch (...) {
         m->graph_now = false, m->fuse_xq = false;
+        m->spec_pf = spec_pf;
         if (live >= 0) conc_save(C, live);
         conc_load(C, bound);
         C.cur = bound;
         throw;
     }
+    m->spec_pf = spec_pf;
     conc_load(C, bound);
     C.cur = bound;
 }

@@ -1,5 +1,5 @@
-"""Concurrency on the real checkpoint (4-bit, every expert resident; run alone on the machine): a batched forward gives each sequence what its
-own forward gives, whoever shares the batch.
+"""Concurrency on the real checkpoint (a load with sequence slots, every expert resident; run alone on the machine): a batched forward
+gives each sequence what its own forward gives, whoever shares the batch.
 
 usage: test_conc.py --ckpt DIR --bench DIR --out DIR [--calib FILE] [--anchor DIR] [--checks cols,cache,ids] [--speed]
                     [--samples a,b,c,d] [--cap N] [--rounds R]
