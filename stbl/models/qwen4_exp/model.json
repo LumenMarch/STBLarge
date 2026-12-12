@@ -14,6 +14,7 @@
      "repo": "huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated",
      "revision": "93a1b466ce773185f21a49d1649b7933ce0fc910",
      "download": "about 106 GB",
+     "images_checked": true,
      "convert": []},
     {"dir": "~/models/Qwen3.8-Flash-Next",
      "repo": "Qwen/Qwen3.8-Flash-Next",

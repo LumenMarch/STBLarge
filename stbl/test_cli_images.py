@@ -129,7 +129,13 @@ def ckpt_dir(name, cfg=None, files=("preprocessor_config.json", "chat_template.j
 
 CFG0 = json.load(open(os.path.join(CK, "config.json")))
 Q4 = ckpt_dir("Qwen3.8-Flash-Next-NVFP4", {**CFG0, "quantization_config": {"quant_method": "modelopt"}})  # the 4-bit variant
+ABL = ckpt_dir("93a1b466ce773185f21a49d1649b7933ce0fc910", {**CFG0, "quantization_config": {"quant_method": "modelopt"}})  # by its revision
+# a variant whose model.json entry does not set images_checked (every Qwen3.8 variant sets it: this directory's entry is read without it)
 UNCHECKED = ckpt_dir("Qwen3.8-Flash-Next-NVFP4-Abliterated", {**CFG0, "quantization_config": {"quant_method": "modelopt"}})
+_ENTRY = model_registry.entry
+model_registry.entry = lambda t, ckpt=None, repo=None: (
+    {k: v for k, v in _ENTRY(t, ckpt, repo).items() if k != "images_checked"}
+    if ckpt is not None and os.path.realpath(ckpt) == os.path.realpath(UNCHECKED) else _ENTRY(t, ckpt, repo))
 NV = ckpt_dir("ckpt-text", {"model_type": "qwen4_exp"}, ("chat_template.jinja",))  # model_type and template only: no vision part
 
 # ---------------------------------------------------------------- the files
@@ -301,7 +307,9 @@ for name, ctx in [("backslash escapes and quotes not read", patched(chat_cli, "w
 # ---------------------------------------------------------------- files and message: what is sent
 PX = chat_cli.Pictures(CK)
 P4 = chat_cli.Pictures(Q4)
-say("models: the original and the 4-bit checkpoints take images (images_checked)", PX.why is None and P4.why is None, (PX.why, P4.why))
+PA = chat_cli.Pictures(ABL)
+say("models: the original, the 4-bit and the abliterated 4-bit checkpoints take images (images_checked)",
+    PX.why is None and P4.why is None and PA.why is None, (PX.why, P4.why, PA.why))
 
 
 def msg(text, pics=None, extra=()):
