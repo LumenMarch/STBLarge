@@ -35,6 +35,7 @@ CUdeviceptr mg_map_bands(stbl_model *m, size_t sz, size_t gran, int slots, uint6
 PfTmp *pft_want(stbl_model *m);                       // STBL_PF_DEVTMP (core/pf_devtmp.cu)
 CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint64_t eb, const CUmemAllocationProp &prop,
                     const CUmemAccessDesc *ad);
+void pft_free(PfTmp *t);                              // (where PfTmp is complete)
 
 // STBL_DIRECT_SLOT: the expert cache in host NUMA memory when the checks pass (see dslot), else nullptr; on success the
 // prefill buffers' slots come off *slots and get device memory (pf_dev). STBL_MEMGUARD: mapped in bands (mg_map_bands).
@@ -82,7 +83,7 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     ad[1].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, ad[1].location.id = 0, ad[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     if (tmp) {
         if (!(ptr = pft_map(*tmp, sz, gran, slots, take, expert_bytes, prop, ad))) {
-            delete tmp;
+            pft_free(tmp);
             return no("mapping the host NUMA memory in bands failed (STBL_PF_DEVTMP)");
         }
     } else if (m->mg) {
