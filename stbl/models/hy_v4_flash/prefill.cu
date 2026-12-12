@@ -6,6 +6,20 @@
 // pass's streams stay in HyPf::S (fp32, BF16 values). Not a compile unit: stbl/prefill.cuh includes it inside the anonymous
 // namespace, after core/prefill.cu.
 
+// STBL_PF_FAST=2 (core/pf_fast.cu): a resident matrix's product on n packed columns (x [n][k], y [n][rows]) as an FP32 GEMM on its
+// exact F32 values, from BF16 or its wv12 form (STBL_F12_RES); not bit for bit the decode path. false: the caller's exact kernels.
+bool hy_pff(stbl_model *m, const Linear &l, float *y, const float *x, int n) {
+    if (l.type == DT_BF16) return pff_bf16(m, l.w, l.rows, l.k, y, x, l.k, n, true);
+    if (l.type != kHyWv12) return false;
+    return pff_wv12(m, l.w, l.s, (const uint16_t *)((const uint8_t *)l.s + (size_t)l.rows * wv12::kRec), l.rows, l.k, y, x, l.k, n, true);
+}
+
+// stbl_pf_strided's product of a BF16 matrix (rows x k at w), the fast one first when the columns are packed.
+void hy_pf_bf16(stbl_model *m, const Linear &l, float *y, const float *x, int ldx, int ldy, int rows, int k, int sn) {
+    if (ldx == l.k && ldy == l.rows && rows == l.rows && k == l.k && hy_pff(m, l, y, x, sn)) return;
+    stbl_pf_strided(y, l.w, 1, nullptr, x, ldx, ldy, rows, k, sn, 1, 0, m->st);
+}
+
 void HyRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     const Cfg &c = m->c;
     const HyCfg &h = hy_of(m)->c;
@@ -112,11 +126,11 @@ void HyRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const Cfg &c = m->c;
     const Layer &l = m->L[il];
     const HyLayer &W = hy_of(m)->layer[il];
-    stbl_pf_strided(p.g, l.sh_w1.w, 1, nullptr, p.xn, c.dim, c.inter, c.inter, c.dim, sn, 1, 0, m->st);
-    stbl_pf_strided(p.u, l.sh_w3.w, 1, nullptr, p.xn, c.dim, c.inter, c.inter, c.dim, sn, 1, 0, m->st);
+    hy_pf_bf16(m, l.sh_w1, p.g, p.xn, c.dim, c.inter, c.inter, c.dim, sn);
+    hy_pf_bf16(m, l.sh_w3, p.u, p.xn, c.dim, c.inter, c.inter, c.dim, sn);
     stbl_silu_mul_bf16(p.mid, p.g, p.u, sn * c.inter, m->st);
-    stbl_pf_strided(p.shared + (size_t)j0 * c.dim, l.sh_w2.w, 1, nullptr, p.mid, c.inter, c.dim, c.dim, c.inter, sn, 1, 0, m->st);
-    stbl_pf_strided(p.xq + (size_t)j0 * c.xw, W.lat_down.w, 1, nullptr, p.xn, c.dim, c.xw, c.xw, c.dim, sn, 1, 0, m->st);
+    hy_pf_bf16(m, l.sh_w2, p.shared + (size_t)j0 * c.dim, p.mid, c.inter, c.dim, c.dim, c.inter, sn);
+    hy_pf_bf16(m, W.lat_down, p.xq + (size_t)j0 * c.xw, p.xn, c.dim, c.xw, c.xw, c.dim, sn);
 }
 
 // Layer 0's dense FFN (dense_ffn) on p.xn into p.shared rows j0...
@@ -127,10 +141,10 @@ void HyRecipe::pf_dense(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const HyLayer &W = s.layer[il];
     const int I = s.c.dense_inter;
     float *out = p.shared + (size_t)j0 * c.dim;
-    stbl_pf_strided(f.dg, W.d_gate.w, 1, nullptr, p.xn, c.dim, I, I, c.dim, sn, 1, 0, m->st);
-    stbl_pf_strided(f.du, W.d_up.w, 1, nullptr, p.xn, c.dim, I, I, c.dim, sn, 1, 0, m->st);
+    hy_pf_bf16(m, W.d_gate, f.dg, p.xn, c.dim, I, I, c.dim, sn);
+    hy_pf_bf16(m, W.d_up, f.du, p.xn, c.dim, I, I, c.dim, sn);
     stbl_silu_mul_bf16(f.dg, f.dg, f.du, sn * I, m->st);
-    stbl_pf_strided(out, W.d_down.w, 1, nullptr, f.dg, I, c.dim, c.dim, I, sn, 1, 0, m->st);
+    hy_pf_bf16(m, W.d_down, out, f.dg, I, c.dim, c.dim, I, sn);
     stbl_hy_rms_norm(out, c.dim, out, c.dim, W.fc2_norm, sn, c.dim, c.eps, m->st);
 }
 
@@ -140,7 +154,7 @@ void HyRecipe::pf_combine(stbl_model *m, PfState &p, int il, int j0, int sn) {
     HyState &s = *hy_of(m);
     const HyLayer &W = s.layer[il];
     float *up = s.pf.up;
-    stbl_pf_strided(up, W.lat_up.w, 1, nullptr, p.lat, c.xw, c.dim, c.dim, c.xw, sn, 1, 0, m->st);
+    hy_pf_bf16(m, W.lat_up, up, p.lat, c.xw, c.dim, c.dim, c.xw, sn);
     if (m->fuse & 2) {  // as expert_combine
         stbl_hy_add_norm(p.sub_out, up, up, p.shared + (size_t)j0 * c.dim, W.combine_norm, c.dim, c.eps, sn, m->st);
         return;

@@ -2,7 +2,7 @@
 the recipe the load swaps in when the manifest names any of the batch's matrices) must be their originals line for line but for
 these changes (RULES): the names of the copied functions and classes; the draft head's hy_attn_pre / hy_attn_post by HyResRecipe's
 hy_res_attn_pre / hy_res_attn_post; gemv_n(m, A, y, x, n, true) made by hy_gemv(m, A, y, x, n) and gemv_n(..., false) by
-hy_res2_gemv(..., false) (either takes the wv12 form); hy_gemv_pair by hy_res2_pair; stbl_pf_strided by hy_res2_pf; hy_linear by
+hy_res2_gemv(..., false) (either takes the wv12 form); hy_gemv_pair by hy_res2_pair; stbl_pf_strided and hy_pf_bf16 by hy_res2_pf; hy_linear by
 hy_res2_linear on the directory read again (the draft head's load; q_a_proj, kv_a_proj_with_mqa and kv_b_proj stay hy_linear); CK
 by HY_RES_CK. The main model's attention is HyResRecipe's own (q_a / kv_a stay BF16). Besides, three lines (EDITS): hy_res2_engram_on's first line hands an all-BF16 layer to the original and the copy has no
 merged launches (hy_engram_merged); HyRes2Recipe::drafter opens the directory after making its drafter and checks the draft
@@ -21,6 +21,7 @@ RULES = [(r"\bhy_res_guess_check\b", "hy_res2_guess_check"), (r"\bhy_res_guess_f
          (r"\bgemv_n\(m, ([^,()]+), ([^,()]+), ([^,()]+), ([^,()]+), false\)", r"hy_res2_gemv(m, \1, \2, \3, \4, false)"),
          (r"\bstbl_pf_strided\(([^,]+), ([^,]+)\.w, 1, nullptr, ([^,]+), ([^,]+), ([^,]+), [^,]+, [^,]+, sn, 1, 0, m->st\)",
           r"hy_res2_pf(m, \2, \1, \3, \4, \5, sn)"),
+         (r"\bhy_pf_bf16\(m, ([^,]+), ([^,]+), ([^,]+), ([^,]+), ([^,]+), [^,]+, [^,]+, sn\)", r"hy_res2_pf(m, \1, \2, \3, \4, \5, sn)"),
          (r"\bhy_linear\(f, (?!a \+ \"(?:kv_b_proj|q_a_proj|kv_a_proj_with_mqa)\")", "hy_res2_linear(rd.get(), f, "),
          (r"models/hy_v4_flash/prefill\.cu", "models/hy_v4_flash/res2_copy_pf.cu")]
 ENG_IN = "    if (!hy_res2_eng_packed(hy_of(m)->layer[il])) return hy_engram_on(m, il, n, S, stage, mask_);  // all BF16: the original (its merged launches)"

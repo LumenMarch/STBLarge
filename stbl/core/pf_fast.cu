@@ -213,6 +213,74 @@ bool pff_grouped_fp8(stbl_model *m, float *y, const void *w, const void *s, cons
     return true;
 }
 
+// ---- The other models' dense linears (their recipes call these from their layer-wise prefill, with the weights in their own
+// forms; DeepSeek-V4.1's go through pf_linear above). Each takes y [n][rows] = W [rows][k] x [n][k] (x's rows ldx >= k floats
+// apart, y packed) and returns true when it took it; false (nothing queued): the caller runs its exact kernels.
+
+// A wv12 block (core/wv12_format.h: dense, then rows 48-byte records, then the escapes esc) back into its values as F32: one
+// thread a (row, lane), in the order of wv12::decode_block (stages in order, the lane's values t = 0..15, an escape its next one).
+__global__ void k_pff_wv12_f32(float *d, const uint8_t *dense, const uint8_t *rec, const uint16_t *esc, int rows, int k) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * 32) return;
+    const int r = i / 32, lane = i % 32, ns = k / 512;
+    const uint8_t *R = rec + (size_t)r * 48;  // wv12::Rec: start (4 bytes, little-endian), base, 11 pad, cnt[32]
+    uint32_t cur = (uint32_t)R[0] | (uint32_t)R[1] << 8 | (uint32_t)R[2] << 16 | (uint32_t)R[3] << 24;
+    for (int l = 0; l < lane; l++) cur += R[16 + l];
+    const uint32_t base = R[4];
+    for (int s = 0; s < ns; s++) {
+        const uint8_t *st = dense + ((size_t)r * ns + s) * 768;
+        float *o = d + (size_t)r * k + s * 512;
+        for (int t = 0; t < 16; t++) {
+            const uint32_t raw = st[lane * 16 + t], nib = (st[512 + lane * 8 + t / 2] >> (4 * (t & 1))) & 15u;
+            const uint32_t b = nib == 15u ? esc[cur++] : ((raw & 0x80u) << 8) | ((base + nib) << 7) | (raw & 0x7fu);
+            o[((t / 8) * 32 + lane) * 8 + t % 8] = __uint_as_float(b << 16);
+        }
+    }
+}
+// y = w32 x as STBL_PF_FAST=2's FP32 GEMM, rounded to BF16 when round_out.
+void pff_gemm32(stbl_model *m, const float *w32, int rows, int k, float *y, const float *x, int ldx, int n, bool round_out) {
+    const float one = 1.f, zero = 0.f;
+    cublasSetStream(g_pff.h, m->st);
+    const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &one, w32, CUDA_R_32F, k, x, CUDA_R_32F, ldx, &zero, y,
+                                           CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS GEMM failed (status " + std::to_string((int)rc) + ")");
+    if (round_out) k_pff_round<<<(unsigned)(((size_t)n * rows + 255) / 256), 256, 0, m->st>>>(y, (size_t)n * rows);
+    g_pff.fast++;
+}
+
+// STBL_PF_FAST=2, a matrix of BF16 values: given as BF16 (w16), as a wv12 block (dense, rec, esc), or through dec(stage), which
+// queues its BF16 values into a stage (false: a shape it does not take). Its exact F32 copy goes into the arena once a layer (keyed
+// by key, the recipe's pointer to the matrix; a stage sits past the copy and is given back once the widening is queued: a later
+// stage is written after it ran), then pff_gemm32: the numbers the exact kernels multiply, added in another order.
+template <class Dec>
+bool pff_w16(stbl_model *m, const void *key, const void *w16, const void *dense, const void *rec, const uint16_t *esc, int rows, int k, float *y,
+             const float *x, int ldx, int n, bool round_out, Dec &&dec) {
+    if (pff_mode() < 2 || n < 32 || ldx < k || (dense && (rows % 4 || k % 512))) return false;
+    const size_t wn = (size_t)rows * k;
+    cudaStream_t st = m->st;
+    void *&c = g_pff.w[key];
+    if (!c) {
+        const size_t at = g_pff.used;
+        uint16_t *stage = nullptr;
+        if (!(c = pff_take(wn * 4)) || (!w16 && !dense && (!(stage = (uint16_t *)pff_take(wn * 2)) || !dec(stage)))) {
+            g_pff.used = at, g_pff.w.erase(key), g_pff.exact++;
+            return false;
+        }
+        if (dense) k_pff_wv12_f32<<<(unsigned)((rows * 32 + 255) / 256), 256, 0, st>>>((float *)c, (const uint8_t *)dense, (const uint8_t *)rec, esc, rows, k);
+        else k_pff_bf16_f32<<<(unsigned)((wn + 255) / 256), 256, 0, st>>>((float *)c, (const __nv_bfloat16 *)(w16 ? w16 : stage), wn);
+        g_pff.used = at + ((wn * 4 + 255) & ~(size_t)255);
+    }
+    pff_gemm32(m, (const float *)c, rows, k, y, x, ldx, n, round_out);
+    return true;
+}
+bool pff_bf16(stbl_model *m, const void *w16, int rows, int k, float *y, const float *x, int ldx, int n, bool round_out) {
+    return pff_w16(m, w16, w16, nullptr, nullptr, nullptr, rows, k, y, x, ldx, n, round_out, [](uint16_t *) { return false; });
+}
+bool pff_wv12(stbl_model *m, const void *dense, const void *rec, const uint16_t *esc, int rows, int k, float *y, const float *x, int ldx, int n,
+              bool round_out) {
+    return pff_w16(m, dense, nullptr, dense, rec, esc, rows, k, y, x, ldx, n, round_out, [](uint16_t *) { return false; });
+}
+
 // STBL_PF_FAST_CHECK=N: the first N linears also run the fast path into scratch after the exact one, and a line gives the
 // largest difference between the two outputs against the largest output (the exact outputs are the ones used).
 void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, int n, bool round_out) {
@@ -270,5 +338,12 @@ void pff_layer(stbl_model *) { pff_mode(); }  // (each layer of a pass comes her
 void *pff_take(size_t) { return nullptr; }
 bool pff_linear(stbl_model *, const Linear &, float *, const float *, int, bool) { return false; }
 bool pff_grouped_fp8(stbl_model *, float *, const void *, const void *, const float *, int, int, int, int, int, bool, int) { return false; }
+template <class Dec>
+bool pff_w16(stbl_model *, const void *, const void *, const void *, const void *, const uint16_t *, int, int, float *, const float *, int, int, bool,
+             Dec &&) {
+    return false;
+}
+bool pff_bf16(stbl_model *, const void *, int, int, float *, const float *, int, int, bool) { return false; }
+bool pff_wv12(stbl_model *, const void *, const void *, const uint16_t *, int, int, float *, const float *, int, int, bool) { return false; }
 void pff_check(stbl_model *, const Linear &, const float *, const float *, int, bool) {}
 #endif
