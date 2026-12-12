@@ -315,4 +315,16 @@ int stbl_sgpu_run(const StblSgpu *q, int *cnt, int *tok, float *y, double *u, in
     return 0;
 }
 
+void stbl_sgpu_forget(const void *model) {
+    for (SgState &s : g_sg)
+        if (model && s.model == model) {
+            for (void *p : {(void *)s.wmax, (void *)s.tau, (void *)s.val, (void *)s.oy, (void *)s.xn, (void *)s.cand, (void *)s.cnt, (void *)s.bad,
+                            (void *)s.otok, (void *)s.ocnt, (void *)s.out4, (void *)s.ou, (void *)s.pos})
+                if (p) cudaFree(p);
+            for (void *p : {(void *)s.h_ocnt, (void *)s.h_bad, (void *)s.h_tok, (void *)s.h_cnt, (void *)s.h_y, (void *)s.h_u})
+                if (p) cudaFreeHost(p);
+            s = SgState();
+        }
+}
+
 }  // extern "C"

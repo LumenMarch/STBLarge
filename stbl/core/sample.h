@@ -28,5 +28,7 @@ int stbl_sgpu_run(const StblSgpu *q, int *cnt, int *tok, float *y, double *u, in
 // The full head of the forward into q->logits (marked as that forward's full logits for stbl_sgpu_marked).
 void stbl_sgpu_full_head(const StblSgpu *q);
 int stbl_sgpu_marked(const StblSgpu *q);
+// stbl_close: the model's buffers freed and its entry free again (none kept: nothing).
+__attribute__((visibility("hidden"))) void stbl_sgpu_forget(const void *model);
 
 }  // extern "C"

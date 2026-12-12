@@ -85,6 +85,7 @@ struct HyPf {
 };
 
 struct HyState : RecipeState {
+    ~HyState() override;  // its Engram ring's descriptor (models/hy_v4_flash/engram.cu)
     HyCfg c;
     std::vector<HyLayer> layer;
     float *rope_swa = nullptr, *rope_idx = nullptr;  // [ctx][rope / 2][cos, sin] (BF16 values)

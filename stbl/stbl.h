@@ -177,6 +177,9 @@ int stbl_prefill_fast(stbl_model *m, int mode);
 // STBL_CLUSTER_WORKER=ADDR:PORT at stbl_open makes a head.
 int stbl_cluster_netload(stbl_model *m, const char *where, const uint64_t *keys, int n, int threads, double *stats);
 int stbl_cluster_serve(stbl_model *m, const char *addr, int port);
+// Stops the model's threads, prints its counters and frees its device and pinned host memory, so that the process can open it
+// again or another model in that room (STBL_CLOSE_FREE=0: the memory is left to the process's end); the STBL_* variables its load
+// set for itself are put back. m is invalid afterwards.
 void stbl_close(stbl_model *m);
 
 // Concurrency: sequence slots sharing the weights and the expert cache (a recipe with a batched forward: Qwen3.8-Flash-Next's 4-bit

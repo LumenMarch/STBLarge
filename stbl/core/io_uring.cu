@@ -268,7 +268,7 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
 void prefetch_worker(stbl_model *m) {
     uint8_t *stage = nullptr;
     cudaStream_t st = nullptr;
-    if (cudaMallocHost(&stage, kStage) != cudaSuccess ||
+    if ((cudaMallocHost)(&stage, kStage) != cudaSuccess ||  // (the thread's own: freed below; not the ledger's, core/close_ledger.h)
         cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess)
         return;  // queued jobs stay at 0 and are read on demand
     for (;;) {
@@ -304,7 +304,7 @@ void prefetch_worker(stbl_model *m) {
             job->state.compare_exchange_strong(state, 2);
         }
     }
-    cudaFreeHost(stage);
+    (cudaFreeHost)(stage);
     cudaStreamDestroy(st);
 }
 
@@ -602,6 +602,7 @@ void ring_setup(Uring &u, unsigned entries) {
     auto ring = [&](size_t bytes, uint64_t what) {
         void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u.fd, (off_t)what);
         if (p == MAP_FAILED) throw std::runtime_error("io_uring mmap failed");
+        stbl_ledger_mapped(p, bytes);  // unmapped at stbl_close: the ring (and the buffers registered with it) goes with its last mapping
         return (uint8_t *)p;
     };
     uint8_t *sq = ring(pr.sq_off.array + pr.sq_entries * 4, IORING_OFF_SQ_RING);

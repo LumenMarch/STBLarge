@@ -238,6 +238,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/close_ledger.h"  // this unit's device and pinned host buffers, noted per model for stbl_close: core/close_ledger.cpp
 #include "kernels.h"
 #include "core/content_id.h"  // a checkpoint file's sha256 without reading it (the derived copies' manifests)
 #include "core/head_rows.h"  // STBL_HEAD_ROWS: core/head_rows.cpp
