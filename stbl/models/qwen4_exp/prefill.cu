@@ -93,8 +93,8 @@ void QwRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     QwBufs b = qw_pf_bufs(s);
     b.N = Ng;
     if (qw_norm_in_front(W, il)) stbl_qw_hc_norm(Ng, Xg, W.gr[0].norm, sn, (int)D, s.round->rms, m->st);
-    qw_gr_mix(m, W.gr[0], Ng, f.x, inj_a, sn, s.role, b);
-    qw_attn_pre(m, W, sn, s.role, b);
+    qw_pf_gr_mix(m, W.gr[0], Ng, f.x, inj_a, sn, s.role, b);
+    qw_pf_attn_pre(m, W, sn, s.role, b);
     if (W.qsa) {
         const QwCfg &h = s.c;
         const size_t A = (size_t)h.heads * h.hd, KV = (size_t)h.kv_heads * h.hd, I = (size_t)(h.idx_heads + 1) * h.idx_dim;
@@ -107,9 +107,9 @@ void QwRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     } else {
         qw_attn_mid(m, W, sn, m->pos + j0, b, f.rec, j0 == 0 ? m->rec_pend : 0, 1, false);
     }
-    qw_attn_post(m, W, sn, s.role, b, f.att);
+    qw_pf_attn_post(m, W, sn, s.role, b, f.att);
     stbl_qw_hc_combine_norm(Xg, Ng, Xg, f.att, inj_a, W.gr[1].norm, sn, (int)D, s.round->gr_wb, s.fma_cnorm(), m->st);
-    qw_gr_mix(m, W.gr[1], Ng, p.xn, inj_m, sn, s.role, b);
+    qw_pf_gr_mix(m, W.gr[1], Ng, p.xn, inj_m, sn, s.role, b);
     (void)D;
 }
 
@@ -122,11 +122,11 @@ void QwRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const size_t D = c.dim, I = s.c.shared_inter;
     m->L[il].xop->in_quant(p.xq + j0 * D, p.xn, sn * c.dim, m->st);
     float *out = p.shared + j0 * D;
-    qw_lin(m, W.sh_gate, f.sg, p.xn, D, sn, s.role, f.lin_ws);
-    qw_lin(m, W.sh_up, f.su, p.xn, D, sn, s.role, f.lin_ws);
+    qw_pf_lin(m, W.sh_gate, f.sg, p.xn, D, sn, s.role, f.lin_ws);
+    qw_pf_lin(m, W.sh_up, f.su, p.xn, D, sn, s.role, f.lin_ws);
     stbl_qw_shared_act(f.smid, f.sg, f.su, sn, (int)I, s.round->shared_act, m->st);
-    qw_lin(m, W.sh_down, out, f.smid, I, sn, s.role, f.lin_ws);
-    qw_lin(m, W.sh_g, f.sgate, p.xn, D, sn, s.role, f.lin_ws);
+    qw_pf_lin(m, W.sh_down, out, f.smid, I, sn, s.role, f.lin_ws);
+    qw_pf_lin(m, W.sh_g, f.sgate, p.xn, D, sn, s.role, f.lin_ws);
     stbl_qw_shared_gate(out, out, f.sgate, sn, (int)D, s.round->shared_gate, m->st);
 }
 

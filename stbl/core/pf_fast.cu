@@ -237,6 +237,17 @@ __global__ void k_pff_wv12_f32(float *d, const uint8_t *dense, const uint8_t *re
         }
     }
 }
+// An MXFP8 matrix (E4M3 [rows][k], one E8M0 scale per 1 x 32: s [rows][k / 32]) into BF16: exact, as k_pff_fp8_bf16.
+__global__ void k_pff_mx8_bf16(__nv_bfloat16 *d, const uint8_t *w, const uint8_t *s, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint8_t x = w[i];
+    const int ex = (x >> 3) & 15, man = x & 7;
+    float v = ex ? ldexpf(1.f + man / 8.f, ex - 7) : ldexpf(man / 8.f, -6);
+    v = ldexpf(x & 0x80 ? -v : v, (int)s[i / 32] - 127);
+    d[i] = __float2bfloat16_rn(v);
+}
+
 // y = w32 x as STBL_PF_FAST=2's FP32 GEMM, rounded to BF16 when round_out.
 void pff_gemm32(stbl_model *m, const float *w32, int rows, int k, float *y, const float *x, int ldx, int n, bool round_out) {
     const float one = 1.f, zero = 0.f;
@@ -279,6 +290,45 @@ bool pff_bf16(stbl_model *m, const void *w16, int rows, int k, float *y, const f
 bool pff_wv12(stbl_model *m, const void *dense, const void *rec, const uint16_t *esc, int rows, int k, float *y, const float *x, int ldx, int n,
               bool round_out) {
     return pff_w16(m, dense, nullptr, dense, rec, esc, rows, k, y, x, ldx, n, round_out, [](uint16_t *) { return false; });
+}
+
+// An F11 block (core/f11_format.h; stbl_f11_decode: its BF16 values, bit for bit).
+bool pff_f11(stbl_model *m, const void *blk, int rows, int k, float *y, const float *x, int ldx, int n, bool round_out) {
+    return pff_w16(m, blk, nullptr, nullptr, nullptr, nullptr, rows, k, y, x, ldx, n, round_out,
+                   [&](uint16_t *d) { return stbl_f11_decode(d, blk, rows, k, nullptr, m->st) != 0; });
+}
+
+// STBL_PF_FAST=1 or 2, an MXFP8 matrix (w, s as k_pff_mx8_bf16) on inputs the caller quantized to MXFP8 by the model's own rule
+// (xq [n][k] E4M3, xsc [n][k / 32] E8M0, queued on the stream): both copied into BF16 exactly (the weights once a layer, in the
+// arena) and a BF16 GEMM with FP32 accumulation, rounded to BF16 when round_out -- as STBL_PF_FAST=1 takes the 32 x 32-block FP8
+// linears.
+bool pff_mx8(stbl_model *m, const void *w, const void *s, int rows, int k, float *y, const uint8_t *xq, const uint8_t *xsc, int n, bool round_out) {
+    if (pff_mode() < 1 || n < 32 || k % 32) return false;
+    const size_t wn = (size_t)rows * k, xn = (size_t)n * k;
+    cudaStream_t st = m->st;
+    void *&w16 = g_pff.w[w];
+    if (!w16) {
+        if (!(w16 = pff_take(wn * 2))) {
+            g_pff.w.erase(w), g_pff.exact++;
+            return false;
+        }
+        k_pff_mx8_bf16<<<(unsigned)((wn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)w16, (const uint8_t *)w, (const uint8_t *)s, wn);
+    }
+    if (xn > g_pff.x16_cap) {
+        CK(cudaStreamSynchronize(st));
+        if (g_pff.x16) CK(cudaFree(g_pff.x16));
+        g_pff.x16_cap = xn * 2;
+        CK(cudaMalloc(&g_pff.x16, g_pff.x16_cap * 2));
+    }
+    k_pff_mx8_bf16<<<(unsigned)((xn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)g_pff.x16, xq, xsc, xn);
+    const float one = 1.f, zero = 0.f;
+    cublasSetStream(g_pff.h, st);
+    const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &one, w16, CUDA_R_16BF, k, g_pff.x16, CUDA_R_16BF, k, &zero, y,
+                                           CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS GEMM failed (status " + std::to_string((int)rc) + ")");
+    if (round_out) k_pff_round<<<(unsigned)(((size_t)n * rows + 255) / 256), 256, 0, st>>>(y, (size_t)n * rows);
+    g_pff.fast++;
+    return true;
 }
 
 // STBL_PF_FAST_CHECK=N: the first N linears also run the fast path into scratch after the exact one, and a line gives the
@@ -345,5 +395,7 @@ bool pff_w16(stbl_model *, const void *, const void *, const void *, const void 
 }
 bool pff_bf16(stbl_model *, const void *, int, int, float *, const float *, int, int, bool) { return false; }
 bool pff_wv12(stbl_model *, const void *, const void *, const uint16_t *, int, int, float *, const float *, int, int, bool) { return false; }
+bool pff_f11(stbl_model *, const void *, int, int, float *, const float *, int, int, bool) { return false; }
+bool pff_mx8(stbl_model *, const void *, const void *, int, int, float *, const uint8_t *, const uint8_t *, int, bool) { return false; }
 void pff_check(stbl_model *, const Linear &, const float *, const float *, int, bool) {}
 #endif
