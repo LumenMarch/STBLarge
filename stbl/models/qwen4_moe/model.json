@@ -5,6 +5,7 @@
   "repo": "Qwen/Qwen4-35B-A3B",
   "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
   "download": "about 114 GB",
+  "images_checked": true,
   "expert_tensors": ["model.language_model.layers.{L}.mlp.experts.gate_up_proj",
                      "model.language_model.layers.{L}.mlp.experts.down_proj",
                      "mtp.layers.{L}.mlp.experts.gate_up_proj",
