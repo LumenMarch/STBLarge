@@ -48,6 +48,37 @@ __global__ void k_pf_engram_gate(float *h, const float *kv, const float *qw, con
     for (int i = threadIdx.x; i < dim; i += blockDim.x) hj[i] = bf16r(hj[i] + gate * value[i]);
 }
 
+// Separate masked variant for vision prefill: skips positions where skip_mask[blockIdx.y] != 0, leaving k_pf_engram_gate untouched.
+__global__ void k_pf_engram_gate_masked(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc,
+                                        float eps, float inv_sqrt_dim, const uint8_t *skip_mask) {
+    if (skip_mask && skip_mask[blockIdx.y]) return;
+    const int j = blockIdx.x;
+    h += (size_t)blockIdx.y * hc * dim, kv += (size_t)blockIdx.y * (hc + 1) * dim;
+    float *hj = h + (size_t)j * dim;
+    const float *key = kv + (size_t)j * dim, *value = kv + (size_t)hc * dim;
+    __shared__ float part[3][8];
+    float hh = 0.f, kk = 0.f, dot = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float w = qw[(size_t)j * dim + i] * kw[(size_t)j * dim + i];
+        hh += hj[i] * hj[i];
+        kk += key[i] * key[i];
+        dot += hj[i] * w * key[i];
+    }
+    hh = warp_sum(hh); kk = warp_sum(kk); dot = warp_sum(dot);
+    if ((threadIdx.x & 31) == 0) { part[0][threadIdx.x / 32] = hh; part[1][threadIdx.x / 32] = kk; part[2][threadIdx.x / 32] = dot; }
+    __syncthreads();
+    __shared__ float gate;
+    if (threadIdx.x == 0) {
+        float a = 0, b = 0, c = 0;
+        for (int w = 0; w < (int)blockDim.x / 32; w++) { a += part[0][w]; b += part[1][w]; c += part[2][w]; }
+        const float rstd = rsqrtf(a / dim + eps) * rsqrtf(b / dim + eps);
+        const float d = c * rstd * inv_sqrt_dim;
+        gate = 1.f / (1.f + expf(-copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d)));
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) hj[i] = bf16r(hj[i] + gate * value[i]);
+}
+
 // k_index_score for query blockIdx.y (q + y * heads * d, w + y * heads; its n[y] keys, scores at score + y * lds), one
 // thread per key: the 32 lane chains of the warp version (FMA over i = l, l + 32, ...) and its butterfly, in registers.
 // Needs d == 128.
@@ -469,6 +500,10 @@ void stbl_pf_compress_pool(float *out, const float *kv, const float *score, int 
 void stbl_pf_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps, int n,
                          cudaStream_t st) {
     k_pf_engram_gate<<<dim3(hc, n), 256, 0, st>>>(h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)));
+}
+void stbl_pf_engram_gate_masked(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,
+                                int n, const uint8_t *skip_mask, cudaStream_t st) {
+    k_pf_engram_gate_masked<<<dim3(hc, n), 256, 0, st>>>(h, kv, qw, kw, dim, hc, eps, (float)(1.0 / sqrt((double)dim)), skip_mask);
 }
 void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                          int heads, int nq, cudaStream_t st) {

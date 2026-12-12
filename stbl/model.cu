@@ -5,6 +5,9 @@
 // that layout); Engram rows are read from the files on lookup;
 // the token embedding rows are read from the file when a token is embedded (STBL_EMBED_RESIDENT=1 keeps the table on
 // the GPU instead, 1.2 GiB less for the expert cache); everything else is resident on the GPU.
+// STBL_VISION (DeepSeek-V4.1, default unset/auto): lazy-loads the vision tower on the first stbl_dsv_encode (0 GPU
+// memory for text-only; after the first image it keeps ~926 MiB of GPU memory, plus ~200 MiB transiently while each
+// image is encoded). STBL_VISION=1 loads eagerly at stbl_open; STBL_VISION=0 disables vision.
 // STBL_DUMP=FILE appends the residual stream (hc x dim fp32) after every layer of every token;
 // STBL_DUMP_ROUTES=FILE appends the routed expert ids (int32, top-k order) of every layer.
 // STBL_DUMP_MOE=FILE appends, for every MoE layer of every forward: int32 layer, positions n, first
@@ -533,4 +536,6 @@ namespace {
 #include "core/conc_rows.h"  // a batched forward's rows of one sequence (core/conc_rows.cu, a compile unit of its own)
 extern "C" {
 #include "core/conc_api.cu"
+#define STBL_MODEL_PART STBL_PART_API
+#include "build/models.gen.cuh"
 }  // extern "C"

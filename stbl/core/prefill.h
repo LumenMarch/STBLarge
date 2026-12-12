@@ -40,6 +40,12 @@ struct PfState {
     double read_wait = 0;  // STBL_PF_TIMING: host time waiting for expert reads before a group's GEMMs
     std::chrono::steady_clock::time_point t_last;  // STBL_PF_TIMING: the last pf_mark
     int keys = 0;  // STBL_PF_KEYS=1: after each prefill a line of the experts the cache holds (core/pf_devtmp.cu pf_keys_line)
+    // Transient per-pass vision overrides (set only inside prefill_vl, cleared before return; all empty/null for text-only)
+    const uint16_t *vl_embeds = nullptr;  // [vl_n][dim] BF16 host embeddings for this pass
+    const int *vl_pos = nullptr;          // [vl_n] strictly ascending pass-local positions in 0..n-1
+    int vl_n = 0;
+    std::vector<uint8_t> vl_mask;         // [n] 1 at image positions, 0 at text (empty when vl_n == 0)
+    uint8_t *vl_mask_d = nullptr;         // device copy of vl_mask for this pass (null when vl_n == 0)
 };
 
 // The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted

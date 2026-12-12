@@ -103,6 +103,8 @@ void stbl_draft_alt(const stbl_model *m, int *alt);
 // The draft head's expert cache lookups (0 with STBL_DRAFT_RESIDENT=1); not in stbl_stats.
 void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses);
 int stbl_vocab(const stbl_model *m);
+// Model hidden dimension (e.g. 5120 for DeepSeek-V4.1).
+int stbl_dim(const stbl_model *m);
 const char *stbl_error(const stbl_model *m);
 void stbl_stats(const stbl_model *m, uint64_t *expert_hits, uint64_t *expert_misses);
 // With STBL_BW_PROBE=2 (a measurement at the load; scripts/bench_suite.py sets it): the machine's state then, out[6] = free GiB
@@ -194,6 +196,24 @@ int stbl_conc_top1(stbl_conc *c, int seq, float *out);
 int stbl_conc_logit_at(stbl_conc *c, int seq, int count, const int *rows, const int *tokens, float *out);
 int stbl_conc_sample_gpu(stbl_conc *c, int seq, int n, const int64_t *pos, uint64_t seed, uint64_t choice, double T, int top_k, int *cnt,
                          int *tok, float *y, double *u, int *info);
+
+// DeepSeek-V4.1 vision (pure-CUDA ViT + Aligner; cuBLAS opened lazily via dlopen, nothing linked).
+// STBL_VISION: unset / auto (default): lazy-load on first stbl_dsv_encode (0 GPU memory for text-only; after the first
+// image the vision tower keeps ~926 MiB of GPU memory, plus ~200 MiB transiently while each image is encoded);
+// 1: load eagerly at stbl_open; 0: disable vision.
+// Returns 1 when this DeepSeek-V4.1 checkpoint has a valid vision config, bias_vl in every layer, vision is not disabled,
+// and the library was built with <cublas_v2.h>; else 0.
+int stbl_dsv_has_vision(const stbl_model *m);
+// Encode one image's patches_f32 [n_vit_h * n_vit_w, 3 * patch_size^2] through ViT + Aligner and assemble the full
+// image span [n_span, dim] BF16 (host uint16_t) using types[0..n_span-1] (0=START, 1=IMAGE, 2=NEWLINE, 3=END).
+// Returns 0, or -1 on error (see stbl_error).
+int stbl_dsv_encode(stbl_model *m, const float *patches_f32, int n_vit_h, int n_vit_w,
+                    const int *types, int n_span, uint16_t *out_bf16);
+// Prefill n positions with n_img DeepSeek-V4.1 image positions overridden: img_pos[0..n_img-1] (strictly ascending indices
+// in 0..n-1) take BF16 embeddings img_embeds[k * dim .. (k+1) * dim - 1], use bias_vl for MoE routing, and mask Engram
+// (DEAD history + skipped gate). When n_img == 0, behaves identically to stbl_prefill. Returns the greedy token, or -1.
+int stbl_dsv_prefill(stbl_model *m, const int *tokens, int n, const uint16_t *img_embeds,
+                     const int *img_pos, int n_img, float *logits);
 
 #ifdef __cplusplus
 }

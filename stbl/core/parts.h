@@ -22,3 +22,4 @@
 #define STBL_PART_CONC 14      // anonymous namespace, last in stbl/model.cu (core/conc_types.h before it): the model's sequence slots and
                                // the steps of a batched forward that depend on the sequence (core/conc.cu), defining its ConcOps
 #define STBL_PART_CONC_TABLE 15  // inside core/conc.cu's table: {"model_type", &its ConcOps},
+#define STBL_PART_API 16         // extern "C", last in stbl/model.cu: model-specific C API entry points

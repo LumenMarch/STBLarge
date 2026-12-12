@@ -114,6 +114,7 @@ python3 stbl/test_constraints.py
 python3 stbl/test_serve.py
 python3 stbl/test_serve_conc.py
 python3 stbl/test_cli_run.py
+python3 stbl/test_vision.py
 ```
 
 Each must exit with status 0. A fix in code that the tests reach comes with a test that fails without the fix and passes with it. For a fix on the GPU path, which the tests do not reach, checks 1 and 2 show that the output and the speed stay as they were. A new feature comes with tests for it.

@@ -210,18 +210,21 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             keep_prev.swap(keep_cur);
             std::fill(keep_cur.begin(), keep_cur.end(), 0);
             // STBL_PF_PAR: every position's top k first, on several threads (the same lists)
+            const std::vector<float> *bvl = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, il);
             std::vector<int> tops;
             if (p.par > 1 && n >= 256) {
                 tops.resize((size_t)n * K);
                 pf_par(p.par, n, [&](int j) {
-                    const std::vector<int> o = route_topk(c.router, p.scores_h + (size_t)j * E, L.bias_h, E, K);
+                    const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
+                    const std::vector<int> o = route_topk(c.router, p.scores_h + (size_t)j * E, bh, E, K);
                     std::copy(o.begin(), o.end(), tops.begin() + (size_t)j * K);
                 });
             }
             for (int j = 0; j < n; j++) {
                 const float *sc = p.scores_h + (size_t)j * E;
+                const std::vector<float> &bh = (bvl && p.vl_mask[j]) ? *bvl : L.bias_h;
                 const std::vector<int> order = p.par > 1 && n >= 256 ? std::vector<int>(tops.begin() + (size_t)j * K, tops.begin() + (size_t)(j + 1) * K)
-                                                         : route_topk(c.router, sc, L.bias_h, E, K);
+                                                         : route_topk(c.router, sc, bh, E, K);
                 if (j >= n - p.keep)
                     for (int e : order) keep_cur[e] = 1;
                 const float sum = route_sum(c.router, sc, order.data(), K);
@@ -434,15 +437,20 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             // uncached expert of the next two layers, while the pool has room
             if (il + 1 < c.layers && p.ahead > 0 && n >= p.ahead) {
                 std::vector<int> cnt(E, 0);
+                const std::vector<float> *bvl_nx = p.vl_mask.empty() ? nullptr : m->recipe->pf_bias_vl(m, il + 1);
+                const std::vector<float> &nx_bh0 = m->L[il + 1].bias_h;
                 if (p.par > 1 && n >= 256) {
                     std::vector<std::atomic<int>> ac(E);
                     pf_par(p.par, n, [&](int j) {
-                        for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) ac[e].fetch_add(1, std::memory_order_relaxed);
+                        const std::vector<float> &bh = (bvl_nx && p.vl_mask[j]) ? *bvl_nx : nx_bh0;
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, K)) ac[e].fetch_add(1, std::memory_order_relaxed);
                     });
                     for (int e = 0; e < E; e++) cnt[e] = ac[e].load();
                 } else {
-                    for (int j = 0; j < n; j++)
-                        for (int e : top_k(p.scores2_h + (size_t)j * E, m->L[il + 1].bias_h, E, K)) cnt[e]++;
+                    for (int j = 0; j < n; j++) {
+                        const std::vector<float> &bh = (bvl_nx && p.vl_mask[j]) ? *bvl_nx : nx_bh0;
+                        for (int e : top_k(p.scores2_h + (size_t)j * E, bh, E, K)) cnt[e]++;
+                    }
                 }
                 std::vector<int> o(E);
                 std::iota(o.begin(), o.end(), 0);
@@ -582,6 +590,83 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         const char *nm[8] = {"engram/hc", "attn products", "compressor/indexer", "sparse attn", "wo/ffn in/shared/moe sum",
                              "sync", "routing/reads queued", "experts"};
         fprintf(stderr, "stbl: prefill %d positions:", n);
+        for (int i = 0; i < 8; i++) fprintf(stderr, " %s %.2fs", nm[i], p->t[i]);
+        fprintf(stderr, "\n");
+        std::fill(p->t, p->t + 8, 0.0);
+    }
+    return last;
+}
+
+int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embeds, const int *img_pos, int n_img,
+               float *logits) {
+    if (n_img <= 0) return prefill(m, tokens, n, logits);
+    if (!img_embeds || !img_pos) throw std::runtime_error("vision prefill: null image buffers");
+    PfState *p = m->lwp;
+    if (!p) throw std::runtime_error("vision prefill requires layer-wise prefill (STBL_PREFILL_LAYERWISE!=0)");
+    if (m->pos + n > m->ctx) throw std::runtime_error("context full");
+    for (int j = 0; j < n; j++)
+        if (tokens[j] < 0 || tokens[j] >= m->c.vocab) throw std::runtime_error("token out of range");
+    for (int k = 0; k < n_img; k++) {
+        if (img_pos[k] < 0 || img_pos[k] >= n) throw std::runtime_error("vision prefill: img_pos out of range");
+        if (k > 0 && img_pos[k] <= img_pos[k - 1]) throw std::runtime_error("vision prefill: img_pos must be strictly ascending");
+    }
+    if (m->drafter) m->drafter->flush(m);
+    pf_settle(m);
+    pf_borrow(m, *p, std::min(p->cap, n));
+    int last = -1;
+    uint8_t *d_mask = nullptr;
+    auto clear_vl = [&] {
+        p->vl_embeds = nullptr;
+        p->vl_pos = nullptr;
+        p->vl_n = 0;
+        p->vl_mask.clear();
+        p->vl_mask_d = nullptr;
+        if (d_mask) { cudaFree(d_mask); d_mask = nullptr; }
+    };
+    try {
+        int k = 0;
+        for (int a = 0; a < n; a += p->cap) {
+            const int cnt = std::min(p->cap, n - a);
+            const int k0 = k;
+            while (k < n_img && img_pos[k] < a + cnt) k++;
+            const int k1 = k;
+            std::vector<int> loc_pos;
+            if (k1 > k0) {
+                loc_pos.resize(k1 - k0);
+                p->vl_mask.assign(cnt, 0);
+                for (int i = k0; i < k1; i++) {
+                    const int lp = img_pos[i] - a;
+                    loc_pos[i - k0] = lp;
+                    p->vl_mask[lp] = 1;
+                }
+                if (d_mask) { cudaFree(d_mask); d_mask = nullptr; }
+                CK(cudaMalloc(&d_mask, (size_t)cnt));
+                CK(cudaMemcpyAsync(d_mask, p->vl_mask.data(), (size_t)cnt, cudaMemcpyHostToDevice, m->st));
+                p->vl_embeds = img_embeds + (size_t)k0 * m->c.dim;
+                p->vl_pos = loc_pos.data();
+                p->vl_n = k1 - k0;
+                p->vl_mask_d = d_mask;
+            } else {
+                p->vl_embeds = nullptr;
+                p->vl_pos = nullptr;
+                p->vl_n = 0;
+                p->vl_mask.clear();
+                p->vl_mask_d = nullptr;
+            }
+            last = pf_pass(m, *p, tokens + a, cnt, a + cnt == n ? logits : nullptr);
+        }
+        clear_vl();
+    } catch (...) {
+        clear_vl();
+        pf_return(m, *p);
+        throw;
+    }
+    pf_return(m, *p);
+    if (p->keys) pf_keys_line(m, n);
+    if (p->timing) {
+        const char *nm[8] = {"engram/hc", "attn products", "compressor/indexer", "sparse attn", "wo/ffn in/shared/moe sum",
+                             "sync", "routing/reads queued", "experts"};
+        fprintf(stderr, "stbl: prefill_vl %d positions (%d image):", n, n_img);
         for (int i = 0; i < 8; i++) fprintf(stderr, " %s %.2fs", nm[i], p->t[i]);
         fprintf(stderr, "\n");
         std::fill(p->t, p->t + 8, 0.0);

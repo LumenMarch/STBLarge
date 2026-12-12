@@ -197,6 +197,7 @@ int stbl_timing(const stbl_model *m, double *sec, int n) {
 }
 
 int stbl_vocab(const stbl_model *m) { return m->c.vocab; }
+int stbl_dim(const stbl_model *m) { return m ? m->c.dim : 0; }
 const char *stbl_error(const stbl_model *m) { return m->err.c_str(); }
 
 void stbl_prefetch(const stbl_model *m, uint64_t *out) {

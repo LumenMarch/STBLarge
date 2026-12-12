@@ -172,6 +172,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--prompt")
     ap.add_argument("--system", default="")
+    ap.add_argument("--image", action="append", default=[], help="local image file path(s) for DeepSeek-V4.1 vision")
     ap.add_argument("--ids")
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--ctx", type=int, default=4096)
@@ -186,13 +187,29 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(CKPT)
     with open(os.path.join(CKPT, "inference", "config.json")) as f:
         cfg = json.load(f)
-    cfg.update(vision_n_layers=0, max_batch_size=1, max_seq_len=a.ctx, temperature=0)
+    cfg.update(max_batch_size=1, max_seq_len=a.ctx, temperature=0)
+    if not a.image:
+        cfg.update(vision_n_layers=0)
     if not a.dspark:
         cfg.update(dspark_block_size=0)
     args = M.ModelArgs(**{k: v for k, v in cfg.items() if k in M.ModelArgs.__dataclass_fields__})
 
+    image_inputs, token_types = None, None
     if a.ids:
         ids = [int(x) for x in a.ids.split(",")]
+    elif a.image:
+        import base64
+        from encoding import encode_messages
+        from image_processor import prepare_vl_inputs
+        parts = []
+        for img_path in a.image:
+            with open(img_path, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            parts.append({"type": "image_url", "image_url": {"url": f"data:application/octet-stream;base64,{b64}"}})
+        parts.append({"type": "text", "text": a.prompt or ""})
+        messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": parts}]
+        prompt_text, media = encode_messages(messages, thinking_mode=a.thinking_mode, return_multi_modal_data=True)
+        ids, token_types, image_inputs = prepare_vl_inputs(prompt_text, media["images"], tokenizer, args)
     else:
         from encoding import encode_messages
         messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": a.prompt}]
@@ -222,7 +239,11 @@ def main():
         cur = tokens[:, -1:]
     for step in range(a.tokens):
         t1 = time.time()
-        next_id, logits, main_hidden = model.forward(cur, pos)
+        if step == 0 and image_inputs is not None:
+            tt = torch.tensor([token_types], dtype=torch.long, device="cuda")
+            next_id, logits, main_hidden = model.forward(cur, pos, images=[image_inputs], token_types=tt)
+        else:
+            next_id, logits, main_hidden = model.forward(cur, pos)
         if a.dspark:  # at the prompt only seeds the draft head's window; afterwards drafts the next tokens
             spec = model.forward_spec(next_id, main_hidden, pos)
             if spec is not None:

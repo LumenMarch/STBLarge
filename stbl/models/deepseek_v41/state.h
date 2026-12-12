@@ -37,6 +37,7 @@ struct DsLayer {
     float *comp_kv = nullptr, *idx_k = nullptr;             // kv sources: [ctx/ratio][head_dim], [ctx/ratio][idim]
     float *comp_state_kv = nullptr, *comp_state_sc = nullptr;  // ratio > 1: [ratio][head_dim]
     float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window ring's undo rows [kMaxPos][head_dim] (the core's: state_place_undo)
+    std::vector<float> bias_vl_h;  // optional vision-token MoE routing bias (ffn.gate.bias_vl, host-side)
 };
 
 // The layer-wise prefill's buffers of DeepSeek-V4.1's dense part (allocated by DsRecipe::pf_alloc in the prefill's memory,
@@ -149,4 +150,6 @@ struct DsState : RecipeState {
     int *sp_picks = nullptr;
     std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
     DsPf pf;  // the layer-wise prefill's buffers of the dense part
+    DsVisionCfg vis_cfg;          // vision_config from config.json (enabled when present and STBL_VISION != 0)
+    DsVision *vision = nullptr;   // lazily created on first stbl_dsv_encode (or eager if STBL_VISION=1)
 };

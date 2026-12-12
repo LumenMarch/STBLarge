@@ -50,7 +50,8 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     DsPf &d = ds_of(m)->pf;
     const int S = p.sub;
     const size_t H = (size_t)c.hc * c.dim;
-    for (int j = 0; j < n; j++) ds_of(m)->history.push_back((int64_t)ds_of(m)->token_map[tokens[j]]);
+    for (int j = 0; j < n; j++)
+        ds_of(m)->history.push_back((!p.vl_mask.empty() && p.vl_mask[j]) ? kEngDead : (int64_t)ds_of(m)->token_map[tokens[j]]);
     // Engram rows of every position and engram layer, read (first engram layer first, positions in order) while the layers
     // before them run; eng_done[li * n + j] turns 1 once position j's rows of engram layer li are in (2: a read failed)
     const int erows = (ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads, nl = (int)ds_of(m)->eng_layers.size();
@@ -63,6 +64,7 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
         rb.first = (int64_t)ds_of(m)->history.size() - n;
         rb.rows_of = [](const void *ctx, int li, int64_t q) { return engram_rows((const stbl_model *)ctx, li, (int)q); };
         rb.ctx = m, rb.direct = (ds_of(m)->eng_direct & 1) != 0, rb.align = m->dio_align;
+        rb.skip = p.vl_mask.empty() ? nullptr : p.vl_mask.data();
         d.eng_read = row_batch_read(rb, d.eng_done.get());
     }
     // embedding and the one-hot pre_mix, sub-chunk by sub-chunk into hb (p.tok_dev holds the tokens)
@@ -70,11 +72,40 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
         std::vector<float> one((size_t)n * c.hc, 0.f);
         for (int j = 0; j < n; j++) one[(size_t)j * c.hc] = 1.f;
         CK(cudaMemcpyAsync(d.pre_mix, one.data(), one.size() * 4, cudaMemcpyHostToDevice, m->st));
+        std::vector<int> vl_idx;
+        if (p.vl_n > 0) {
+            vl_idx.assign(n, -1);
+            for (int k = 0; k < p.vl_n; k++) vl_idx[p.vl_pos[k]] = k;
+        }
+        const StTensor *emb_t = p.vl_n > 0 ? m->f.tensor("embed.weight") : nullptr;
+        const size_t row = (size_t)c.dim * 2;
         for (int j0 = 0; j0 < n; j0 += S) {
             const int sn = std::min(S, n - j0);
-            if (m->emb.fd[0] >= 0) {
+            bool has_vl = false;
+            if (!vl_idx.empty()) {
+                for (int j = 0; j < sn; j++)
+                    if (vl_idx[j0 + j] >= 0) { has_vl = true; break; }
+            }
+            if (has_vl) {
                 CK(cudaStreamSynchronize(m->st));  // emb_stage is reused
-                const size_t row = (size_t)c.dim * 2;
+                for (int j = 0; j < sn; j++) {
+                    uint8_t *dst = (uint8_t *)p.emb_stage + (size_t)j * row;
+                    const int vk = vl_idx[j0 + j];
+                    if (vk >= 0) {
+                        memcpy(dst, p.vl_embeds + (size_t)vk * c.dim, row);
+                    } else if (m->emb.fd[0] >= 0) {
+                        if (!row_read(m->emb, (uint64_t)tokens[j0 + j], dst))
+                            throw std::runtime_error("embedding row read failed");
+                    } else if (emb_t) {
+                        memcpy(dst, m->f.data(*emb_t) + (size_t)tokens[j0 + j] * row, row);
+                    } else {
+                        throw std::runtime_error("vision prefill: missing embed.weight");
+                    }
+                }
+                CK(cudaMemcpyAsync(p.emb_dev, p.emb_stage, (size_t)sn * row, cudaMemcpyHostToDevice, m->st));
+                stbl_pf_embed(d.h, p.emb_dev, nullptr, c.dim, c.hc, sn, m->st);
+            } else if (m->emb.fd[0] >= 0) {
+                CK(cudaStreamSynchronize(m->st));  // emb_stage is reused
                 for (int j = 0; j < sn; j++)
                     if (!row_read(m->emb, (uint64_t)tokens[j0 + j], (uint8_t *)p.emb_stage + j * row))
                         throw std::runtime_error("embedding row read failed");
@@ -122,7 +153,11 @@ void DsRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n
                            cudaMemcpyHostToDevice, m->st));
         stbl_engram_rows(d.eng_vals, d.eng_raw, sn * erows, m->st);
         pf_linear(m, p, ds_of(l)->eng_kv, d.eng_kv, d.eng_vals, sn, true);
-        stbl_pf_engram_gate(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn, m->st);
+        if (p.vl_mask_d)
+            stbl_pf_engram_gate_masked(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn,
+                                       p.vl_mask_d + j0, m->st);
+        else
+            stbl_pf_engram_gate(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn, m->st);
     }
 }
 

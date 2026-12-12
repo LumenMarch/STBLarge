@@ -12,6 +12,8 @@ requires-python = ">=3.12"
 dynamic = ["dependencies"]
 
 [project.optional-dependencies]
+# Optional image preprocessing for vision models (no PyTorch; text-only works without Pillow).
+vision = ["pillow>=12.3.0"]
 # Tests and tools (stbl/test_*.py, stbl/cmp_*.py, ref/, sim/, scripts/, stbl/ckpt_meta.py): the official inference code
 # imports torch, sympy and PIL (image_processor.py). On ARM64 Linux the PyPI torch wheels are CUDA builds (2.15.0+cu132
 # runs on GB10).
