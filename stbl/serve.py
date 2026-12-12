@@ -6,7 +6,7 @@ usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens, temperature / top_k / top_p / seed),
 one request at a time (the others wait); --parallel N: N at once on a model with sequence slots (serve_conc.py: Qwen3.8-Flash-Next's
-4-bit checkpoint), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
+4-bit checkpoint, Qwen4-35B-A3B), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
 max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This model's maximum context length is ...");
 --repetition-stop ends a generation that keeps repeating itself. --context-shift (off by default; a request's "context_shift"
 too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from
@@ -3098,8 +3098,8 @@ def main(prepare=None):
     ap.add_argument("--api-key", help="require this key (Authorization: Bearer KEY, or x-api-key) on every endpoint but /health")
     ap.add_argument("--parallel", type=int, default=1, metavar="N",
                     help="requests served at once (default 1: one at a time). N > 1 (at most 64): N sequence slots of --ctx positions each, "
-                         "on a model that has them (Qwen3.8-Flash-Next's 4-bit checkpoint); each request's output is the one it gets alone "
-                         "(draft_accept_ratio 1: a lower ratio's output follows the drafts by its definition)")
+                         "on a model that has them (Qwen3.8-Flash-Next's 4-bit checkpoint, Qwen4-35B-A3B); each request's output is the one "
+                         "it gets alone (draft_accept_ratio 1: a lower ratio's output follows the drafts by its definition)")
     ap.add_argument("--max-queue", type=int, default=0, metavar="N",
                     help="with --parallel: a request that finds N others waiting gets a 503 (default 0: no bound, they wait)")
     a = ap.parse_args()

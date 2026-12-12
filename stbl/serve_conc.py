@@ -38,7 +38,9 @@ import model_registry
 from run import VerifyCost
 
 ROUND_START = ("stbl_draft_auto", "stbl_draft")
-SLOTS_MODEL = "qwen4_exp"  # the model type whose recipe has sequence slots (its 4-bit checkpoint; the engine refuses the BF16 one at the load)
+# the model types whose recipe has sequence slots: Qwen3.8-Flash-Next (its 4-bit checkpoint; the engine refuses the BF16 one at the load,
+# whose experts are read from the drive) and Qwen4-35B-A3B (every expert resident)
+SLOTS_MODELS = ("qwen4_exp", "qwen4_moe")
 # the next step for each of the engine's refusals of sequence slots (stbl_conc_open), by a piece of its text
 REFUSAL_NEXT = (("MiB and 1 GiB to spare", "lower N, or --ctx (each slot holds --ctx positions)"),
                 ("not with STBL_TIMING", "unset those variables"),
@@ -572,9 +574,9 @@ def conc_engine(srv):
                 mt = model_registry.model_type(srv.CKPT)
             except (OSError, ValueError):
                 mt = None
-            if mt is not None and mt != SLOTS_MODEL:
+            if mt is not None and mt not in SLOTS_MODELS:
                 raise SystemExit(f"stblarge serve: --parallel {a.parallel}: {mt} has no sequence slots (only Qwen3.8-Flash-Next's 4-bit "
-                                 "checkpoint has them); --parallel 1 serves one request at a time on any model")
+                                 "checkpoint and Qwen4-35B-A3B have them); --parallel 1 serves one request at a time on any model")
             super().__init__(a)
             raw, n = self._raw, a.parallel
             V, I = ctypes.c_void_p, ctypes.c_int

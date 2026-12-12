@@ -876,9 +876,9 @@ def queue_and_errors(ckpt):
             return str(e)
         return "no exit"
     lib = FakeConcLib(ts.Model())
-    lib.conc_ok, lib.conc_err = False, b"qwen4_exp: batched forwards run on the 4-bit checkpoint (every expert resident) only"
+    lib.conc_ok, lib.conc_err = False, b"qwen4_exp: batched forwards need every routed expert resident; this load reads experts from the drive (the memory fit)"
     r = exit_of(lib)
-    say("conc.refused_model", "4-bit checkpoint" in r and "--parallel 2" in r, r[:160])
+    say("conc.refused_model", "every routed expert resident" in r and "--parallel 2" in r, r[:160])
     r = exit_of(ts.FakeLib(ts.Model()))  # a library before sequence slots
     say("conc.old_library", "no stbl_conc_open" in r and "build the engine again" in r, r[:160])
     lib = FakeConcLib(ts.Model())  # each refusal of the engine with its way out
@@ -900,6 +900,17 @@ def queue_and_errors(ckpt):
     except SystemExit as e:
         r = str(e)
     say("conc.refused_model_before_load", "deepseek_v41 has no sequence slots" in r and "--parallel 1 serves" in r and not opened, r[:200])
+    q35 = tempfile.mkdtemp(prefix="stbl-test-conc-q35-")  # Qwen4-35B-A3B's type: past the check, to the load (the engine decides there)
+    json.dump({"model_type": "qwen4_moe"}, open(os.path.join(q35, "config.json"), "w"))
+    lib = FakeConcLib(ts.Model())
+    opened, real_open = [], lib.stbl_open
+    lib.stbl_open = lambda *x: (opened.append(1), real_open(*x))[1]
+    try:
+        make_conc(q35, 2, lib=lib)
+        r = "opened"
+    except (SystemExit, Exception) as e:  # noqa: BLE001  (past the check, anything the load itself says is not this test's)
+        r = f"{type(e).__name__}: {e}"
+    say("conc.qwen4_moe_to_the_load", "has no sequence slots" not in r and bool(opened), r[:200])
 
 
 # ---- the server's other endpoints and options with --parallel: each request equal to alone, and the paths they take
