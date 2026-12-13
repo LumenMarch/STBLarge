@@ -605,13 +605,15 @@ extern "C" int stbl_hv_need_bytes(const char *dir, long patches, long long *out,
         out[0] = (dim * pk + dim) * 2 + c.depth * per + dim * 4 + (md * md + md) * 2 + ((long long)c.out * md + c.out) * 2 + (long long)c.out * 2 +
                  (long long)c.edge * c.edge * dim * 2 * (s.posgpu ? 2 : 1);  // + the merger's RMSNorm weight in fp32, its convolutions, the newline,
                                                                               // the host position table (and its device copy: STBL_HV_POSGPU)
-        // an upper bound for any one image of at most patches patches: every count at its largest (the merged blocks rounded up, a
-        // newline token for each of edge / merge rows, the fp32 grid of all patches); the image of the most rows reaches it
+        // an upper bound for any one encode of at most patches patches in all, however many images it has: every count at its
+        // largest (the merged blocks rounded up; a newline token for each merged row, and a row holds at least one merged block, so at
+        // most one a block; a segment for each image, and an image holds at least one merged block, so at most one a block; the fp32
+        // grid of all patches); images of one merged block's width each reach it
         const long mg2 = (long)c.merge * c.merge;
         if (patches < mg2) throw std::runtime_error("vision tower: " + std::to_string(patches) + " patches make no image");
         HvPlanT p;
-        p.n = (int)patches, p.nm = (int)((patches + mg2 - 1) / mg2), p.tokens = p.nm + c.edge / c.merge;
-        p.cu = {0, (int)patches};
+        p.n = (int)patches, p.nm = (int)((patches + mg2 - 1) / mg2), p.tokens = 2 * p.nm;
+        p.cu.assign((size_t)p.nm + 1, 0);
         p.rows.resize((size_t)p.nm * mg2), p.src.resize((size_t)p.tokens);
         const int grid[3] = {1, 1, (int)patches};
         long long dev = 0, host = 0;
