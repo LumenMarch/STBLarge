@@ -36,7 +36,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 - `torchvision` (the default) uses torch and torchvision.
 - `pil` uses Pillow and NumPy.
 
-The two backends' pixel values differ slightly from each other, as the official processor's two backends do.
+The two backends' pixel values differ slightly from each other, as the official processor's two backends do, so the same image can get a different answer on the other backend.
 
 ```bash
 STBL_IMAGE_BACKEND=pil stblarge serve "$M"

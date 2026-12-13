@@ -36,7 +36,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 - `torchvision`（默认）用 torch 与 torchvision。
 - `pil` 用 Pillow 与 NumPy。
 
-两种后端得到的像素值彼此略有不同，官方处理器的两种后端也是这样。
+两种后端得到的像素值彼此略有不同，官方处理器的两种后端也是这样，所以同一张图换一种后端，回答可能不同。
 
 ```bash
 STBL_IMAGE_BACKEND=pil stblarge serve "$M"
