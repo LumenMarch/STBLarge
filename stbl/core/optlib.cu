@@ -51,6 +51,10 @@ OPT_HIDDEN cublasStatus_t cublasCreate_v2(cublasHandle_t *handle) {
     static void *f = opt_cublas("cublasCreate_v2");
     return opt_call<cublasStatus_t>(f, handle);
 }
+OPT_HIDDEN cublasStatus_t cublasDestroy_v2(cublasHandle_t handle) {
+    static void *f = opt_cublas("cublasDestroy_v2");
+    return opt_call<cublasStatus_t>(f, handle);
+}
 OPT_HIDDEN cublasStatus_t cublasSetStream_v2(cublasHandle_t handle, cudaStream_t stream) {
     static void *f = opt_cublas("cublasSetStream_v2");
     return opt_call<cublasStatus_t>(f, handle, stream);

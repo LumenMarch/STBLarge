@@ -22,6 +22,17 @@ struct PfFast {
 };
 PfFast g_pff;
 
+// When no model is open (stbl_ledger_on_idle): the cuBLAS handle, the arena and the converted input freed, the mode kept (the next
+// pass's pff_layer makes them again). They belong to the process, not to a model: allocated around the ledger.
+void pff_idle() {
+    if (g_pff.h) cublasDestroy(g_pff.h);
+    if (g_pff.arena) (cudaFree)(g_pff.arena);
+    if (g_pff.x16) (cudaFree)(g_pff.x16);
+    const int mode = g_pff.mode;
+    g_pff = PfFast();
+    g_pff.mode = mode;
+}
+
 __global__ void k_pff_fp8_bf16(__nv_bfloat16 *d, const uint8_t *w, const uint8_t *s, int rows, int k) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * k) return;
@@ -60,13 +71,14 @@ void pff_set(int mode) {
         const size_t cap = (size_t)((g && g[0] ? atof(g) : 2.0) * (1 << 30));
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS did not start");
-        if (cudaMalloc(&g_pff.arena, cap) != cudaSuccess) {
+        if ((cudaMalloc)(&g_pff.arena, cap) != cudaSuccess) {  // (the process's, not a model's: not the ledger's; pff_idle frees it)
             cudaGetLastError();
             char why[160];
             snprintf(why, sizeof why, "STBL_PF_FAST: no device memory for its %.1f GiB arena (STBL_PF_FAST_GIB)", cap / (double)(1 << 30));
             throw std::runtime_error(why);
         }
         g_pff.h = h, g_pff.cap = cap;
+        stbl_ledger_on_idle(pff_idle);
         fprintf(stderr, "stbl: STBL_PF_FAST=%d: the prefill's dense linears through tensor-core GEMMs (not bit for bit the decode "
                 "path; arena %.1f GiB)\n", mode, g_pff.cap / (double)(1 << 30));
     }
@@ -92,8 +104,10 @@ int pff_mode() {
     return g_pff.mode;
 }
 
-// A layer begins: its predecessor's converted weights go (once the kernels that read them have run).
+// A layer begins: its predecessor's converted weights go (once the kernels that read them have run). A fast mode whose handle and
+// arena pff_idle freed (every model closed since) gets them again here, at a pass's first layer.
 void pff_layer(stbl_model *m) {
+    if (g_pff.mode > 0 && !g_pff.h) pff_set(g_pff.mode);
     if (!pff_mode() || !g_pff.used) return;
     CK(cudaStreamSynchronize(m->st));
     g_pff.used = 0, g_pff.w.clear();
@@ -131,9 +145,9 @@ bool pff_linear(stbl_model *m, const Linear &l, float *y, const float *x, int n,
         const size_t xn = (size_t)n * l.k;
         if (xn > g_pff.x16_cap) {
             CK(cudaStreamSynchronize(st));
-            if (g_pff.x16) CK(cudaFree(g_pff.x16));
+            if (g_pff.x16) CK((cudaFree)(g_pff.x16));
             g_pff.x16_cap = xn * 2;
-            CK(cudaMalloc(&g_pff.x16, g_pff.x16_cap * 2));
+            CK((cudaMalloc)(&g_pff.x16, g_pff.x16_cap * 2));
         }
         k_pff_f32_bf16<<<(unsigned)((xn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)g_pff.x16, x, xn);
         rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, l.rows, n, l.k, &one, w16, CUDA_R_16BF, l.k, g_pff.x16, CUDA_R_16BF, l.k, &zero, y,
@@ -181,9 +195,9 @@ bool pff_grouped_fp8(stbl_model *m, float *y, const void *w, const void *s, cons
     }
     if (xn > g_pff.x16_cap) {
         CK(cudaStreamSynchronize(st));
-        if (g_pff.x16) CK(cudaFree(g_pff.x16));
+        if (g_pff.x16) CK((cudaFree)(g_pff.x16));
         g_pff.x16_cap = xn * 2;
-        CK(cudaMalloc(&g_pff.x16, g_pff.x16_cap * 2));
+        CK((cudaMalloc)(&g_pff.x16, g_pff.x16_cap * 2));
     }
     k_pff_f32_bf16<<<(unsigned)((xn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)g_pff.x16, x, xn);
     const float one = 1.f, zero = 0.f;
@@ -208,7 +222,8 @@ void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, i
     if (g_pff.mode < 0) pff_mode();
     if (!g_pff.h) {
         g_pff.cap = (size_t)2 << 30;
-        if (cublasCreate(&g_pff.h) != CUBLAS_STATUS_SUCCESS || cudaMalloc(&g_pff.arena, g_pff.cap) != cudaSuccess) return;
+        if (cublasCreate(&g_pff.h) != CUBLAS_STATUS_SUCCESS || (cudaMalloc)(&g_pff.arena, g_pff.cap) != cudaSuccess) return;
+        stbl_ledger_on_idle(pff_idle);
     }
     g_pff.mode = 2;
     float *t;
