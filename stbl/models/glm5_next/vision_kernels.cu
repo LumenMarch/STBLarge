@@ -844,6 +844,155 @@ __global__ void __launch_bounds__(32 * kW) kg_attn1(float *o, uint16_t *o16, con
     kg_attn_d<kW, kAsync, kOb, kSplit, kOpt>(o, o16, pack, cu, segs, n, heads, sl2);
 }
 
+// kg_attn128: kg_attn's rows (kW 8, 16 rows a warp, 128 queries a block) with 128 keys a tile, FlashAttention-2's key block for
+// head dim 64 on this GPU (the official sdpa's flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4>>): each row's max, the
+// rescale of its sums and of acc once per 128 keys, the tiles from the segment's last backward, the first one masked, every row's
+// arithmetic otherwise kg_attn's text. K and V one buffer each by cp.async, in FlashAttention-2's order: the next K copied under this
+// tile's softmax and PV, the next V under the next tile's S. Not kg_attn's bits (the rescale points differ): judged against the
+// official forms. kMinB: __launch_bounds__'s blocks an SM. kSep: a row sum's rescale rounded on its own before the tile's first p is
+// added (l * cf, then + p) in place of one fused step (the two ways the official kernel's row_sum *= scale; row_sum += p may compile).
+template <bool kOb, int kMinB, bool kSep = false>
+__global__ void __launch_bounds__(256, kMinB) kg_attn128(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
+    pdl_wait();
+    constexpr int kT = 128, kC = kAD / 16, kCh = kT * (kAD / 8) / 256;
+    int j0, j1, q0;
+    if (!kg_seg(cu, segs, kAQ, j0, j1, q0)) return;
+    __shared__ __align__(16) uint16_t ks[kT * kAKs];
+    __shared__ __align__(16) uint16_t vs[kT * kAKs];
+    const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t = lane & 3;
+    const uint16_t *Q = pack + (size_t)h * n * kAD, *K = pack + ((size_t)heads + h) * n * kAD, *Vv = pack + ((size_t)2 * heads + h) * n * kAD;
+    const int r0 = q0 + 16 * warp + gr, r1 = r0 + 8;
+    const bool l0 = r0 < j1, l1 = r1 < j1;
+    uint32_t qa[kC][4];
+    {
+        const uint16_t *x0 = Q + (size_t)(l0 ? r0 : j0) * kAD, *x1 = Q + (size_t)(l1 ? r1 : j0) * kAD;
+#pragma unroll
+        for (int c = 0; c < kC; c++) {
+            const int ka = 16 * c + 2 * t, kb = ka + 8;
+            qa[c][0] = l0 ? *(const uint32_t *)(x0 + ka) : 0u, qa[c][1] = l1 ? *(const uint32_t *)(x1 + ka) : 0u;
+            qa[c][2] = l0 ? *(const uint32_t *)(x0 + kb) : 0u, qa[c][3] = l1 ? *(const uint32_t *)(x1 + kb) : 0u;
+        }
+    }
+    float acc[2 * kC][4];
+#pragma unroll
+    for (int u = 0; u < 2 * kC; u++) acc[u][0] = acc[u][1] = acc[u][2] = acc[u][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    const int tiles = (j1 - j0 + kT - 1) / kT;
+    auto cp = [&](uint16_t *dst, const uint16_t *src, int it) {  // one tile of K or V, one cp.async group
+        const int t0 = j0 + kT * (tiles - 1 - it), nk = min(kT, j1 - t0);
+#pragma unroll
+        for (int i = 0; i < kCh; i++) {
+            const int idx = tid + i * 256, j = idx >> 3, d0 = (idx & 7) * 8;
+            const bool in = j < nk;
+            kg_cp16(&dst[j * kAKs + d0], src + (size_t)(t0 + (in ? j : 0)) * kAD + d0, in);
+        }
+        kg_cp_commit();
+    };
+    const int mi = lane >> 3, mr = lane & 7;
+    cp(ks, K, 0);
+    cp(vs, Vv, 0);
+    kg_cp_wait<1>();  // tile 0's K
+    __syncthreads();
+    for (int it = 0; it < tiles; it++) {
+        const int t0 = j0 + kT * (tiles - 1 - it), nk = min(kT, j1 - t0);
+        const bool nxt = it + 1 < tiles;
+        float s[kT / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < kT / 8; nt++) {
+            uint32_t kb[kC][2];
+#pragma unroll
+            for (int c = 0; c < kC; c += 2) kg_ldm4(kb[c][0], kb[c][1], kb[c + 1][0], kb[c + 1][1], &ks[(8 * nt + mr) * kAKs + 16 * c + 8 * mi]);
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+            for (int c = 0; c < kC; c++) kg_mma(s[nt], qa[c][0], qa[c][1], qa[c][2], qa[c][3], kb[c][0], kb[c][1]);
+        }
+        __syncthreads();  // this tile's K read by every warp
+        if (nxt) cp(ks, K, it + 1);
+        float mt[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int nt = 0; nt < kT / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                s[nt][e] = in ? s[nt][e] : -INFINITY;
+                if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[nt][e]);
+            }
+        float mn[2], ms[2], cf[2];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
+            mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
+            mn[r] = fmaxf(m[r], mt[r]);
+            cf[r] = it ? exp2f(__fmul_rn(__fsub_rn(m[r], mn[r]), sl2)) : 0.f;
+            ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
+            m[r] = mn[r];
+        }
+#pragma unroll
+        for (int nt = 0; nt < kT / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                const int r = e >> 1;
+                const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[nt][e], sl2), ms[r])) : 0.f;
+                s[nt][e] = p;
+                if (nt == 0 && (e & 1) == 0)
+                    l[r] = !it ? p : kSep ? __fadd_rn(__fmul_rn(l[r], cf[r]), p) : __fmaf_rn(l[r], cf[r], p);
+                else
+                    l[r] = __fadd_rn(l[r], p);
+            }
+        if (it) {
+#pragma unroll
+            for (int u = 0; u < 2 * kC; u++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) acc[u][e] = __fmul_rn(acc[u][e], cf[e >> 1]);
+        }
+        uint32_t pk[kT / 16][4];
+#pragma unroll
+        for (int kc = 0; kc < kT / 16; kc++) {
+            pk[kc][0] = kg_pack(bf16r(s[2 * kc][0]), bf16r(s[2 * kc][1])), pk[kc][1] = kg_pack(bf16r(s[2 * kc][2]), bf16r(s[2 * kc][3]));
+            pk[kc][2] = kg_pack(bf16r(s[2 * kc + 1][0]), bf16r(s[2 * kc + 1][1])), pk[kc][3] = kg_pack(bf16r(s[2 * kc + 1][2]), bf16r(s[2 * kc + 1][3]));
+        }
+        if (nxt) kg_cp_wait<1>();  // this tile's V (the next K behind it)
+        else kg_cp_wait<0>();
+        __syncthreads();
+#pragma unroll
+        for (int kc = 0; kc < kT / 16; kc++)
+#pragma unroll
+            for (int u = 0; u < 2 * kC; u += 2) {
+                uint32_t vb[4];
+                kg_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[(16 * kc + (mi & 1) * 8 + mr) * kAKs + 8 * (u + (mi >> 1))]);
+                kg_mma(acc[u], pk[kc][0], pk[kc][1], pk[kc][2], pk[kc][3], vb[0], vb[1]);
+                kg_mma(acc[u + 1], pk[kc][0], pk[kc][1], pk[kc][2], pk[kc][3], vb[2], vb[3]);
+            }
+        if (nxt) {
+            kg_cp_wait<0>();  // the next K
+            __syncthreads();  // this tile's V read by every warp, the next K in
+            cp(vs, Vv, it + 1);
+        }
+    }
+    float inv[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 2));
+        l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 1));
+        inv[r] = l[r] == 0.f || l[r] != l[r] ? 1.f : __fdiv_rn(1.f, l[r]);
+    }
+#pragma unroll
+    for (int u = 0; u < 2 * kC; u++) {
+        const int d = 8 * u + 2 * t;
+        const float y00 = bf16r(__fmul_rn(acc[u][0], inv[0])), y01 = bf16r(__fmul_rn(acc[u][1], inv[0]));
+        const float y10 = bf16r(__fmul_rn(acc[u][2], inv[1])), y11 = bf16r(__fmul_rn(acc[u][3], inv[1]));
+        const size_t a0 = (size_t)r0 * heads * kAD + (size_t)h * kAD + d, a1 = (size_t)r1 * heads * kAD + (size_t)h * kAD + d;
+        if (kOb) {
+            if (l0) *(uint32_t *)(o16 + a0) = kg_pack(y00, y01);
+            if (l1) *(uint32_t *)(o16 + a1) = kg_pack(y10, y11);
+        } else {
+            if (l0) o[a0] = y00, o[a0 + 1] = y01;
+            if (l1) o[a1] = y10, o[a1 + 1] = y11;
+        }
+    }
+}
+
 __device__ __forceinline__ float kg_xor_sum(float v);
 
 // the SwiGLU pairs' reference (the one-warp path of kind 3): gu [n][2 w] with rows interleaved by 8 as the weights are -> y [n][w]
@@ -1123,7 +1272,7 @@ extern "C" void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint1
                                 : launch(kg_attn<8, true, false, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     // 6: 5 with the probabilities packed before the wait; 7: 6 with 2 blocks an SM asked; 8: 4 with the full tiles' softmax; 9: 7 and 8;
     // 10: 8 with 2 blocks an SM and the two groups a phase apart; 11: 9 with the fragments loaded a step ahead; 12: 4 declared with
-    // __launch_bounds__'s first argument only (kg_attn1)
+    // __launch_bounds__'s first argument only (kg_attn1); 13: kg_attn128 (128 keys a tile: not these bits), 14: 13 with 2 blocks an SM asked, 15: 13 with the row sum's rescale apart
 #define KG_ATTN_V(V, SPLIT, OPT)                                                                                                  \
     if (variant == V) return ob ? launch(kg_attn<8, true, true, SPLIT, OPT>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2) \
                                 : launch(kg_attn<8, true, false, SPLIT, OPT>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
@@ -1136,8 +1285,14 @@ extern "C" void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint1
 #undef KG_ATTN_V
     if (variant == 12) return ob ? launch(kg_attn1<8, true, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
                                  : launch(kg_attn1<8, true, false>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
+    if (variant == 13) return ob ? launch(kg_attn128<true, 1>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
+                                 : launch(kg_attn128<false, 1>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
+    if (variant == 14) return ob ? launch(kg_attn128<true, 2>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
+                                 : launch(kg_attn128<false, 2>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
+    if (variant == 15) return ob ? launch(kg_attn128<true, 1, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
+                                 : launch(kg_attn128<false, 1, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     throw std::runtime_error("stbl_gv_attn_v: variant " + std::to_string(variant) +
-                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart, 6 .. 12 vision.h)");
+                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart, 6 .. 15 vision.h)");
 }
 
 extern "C" void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,
@@ -1265,6 +1420,38 @@ extern "C" int stbl_gv_gemm_check(int n, int rows, int k, int kind, uint32_t see
     return rc;
 }
 
+extern "C" int stbl_gv_attn_run(int variant, const uint16_t *pack_h, int n, int heads, uint16_t *out_h, char *err, int errlen) {
+    std::vector<void *> mem;
+    auto dev = [&](size_t bytes) {
+        void *p = nullptr;
+        kg_ck(cudaMalloc(&p, bytes), "cudaMalloc");
+        mem.push_back(p);
+        return p;
+    };
+    int rc = 0;
+    cudaStream_t st = nullptr;
+    try {
+        if (n <= 0 || heads <= 0) throw std::runtime_error("stbl_gv_attn_run: n " + std::to_string(n) + ", heads " + std::to_string(heads));
+        kg_ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
+        const size_t np = (size_t)n * 3 * heads * kAD, no = (size_t)n * heads * kAD;
+        uint16_t *pack = (uint16_t *)dev(np * 2), *o16 = (uint16_t *)dev(no * 2);
+        int *dcu = (int *)dev(8);
+        const int cu[2] = {0, n};
+        kg_ck(cudaMemcpyAsync(pack, pack_h, np * 2, cudaMemcpyHostToDevice, st), "copy");
+        kg_ck(cudaMemcpyAsync(dcu, cu, 8, cudaMemcpyHostToDevice, st), "copy");
+        stbl_gv_attn_v(variant, nullptr, o16, pack, dcu, 1, n, heads, st);
+        kg_ck(cudaMemcpyAsync(out_h, o16, no * 2, cudaMemcpyDeviceToHost, st), "copy");
+        kg_ck(cudaStreamSynchronize(st), "sync");
+        kg_ck(cudaGetLastError(), "kernels");
+    } catch (const std::exception &x) {
+        if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", x.what());
+        rc = -1;
+    }
+    for (void *p : mem) cudaFree(p);
+    if (st) cudaStreamDestroy(st);
+    return rc;
+}
+
 extern "C" int stbl_gv_attn_check(const int *lens, int segs, int heads, uint32_t seed, long long *out, char *err, int errlen) {
     std::vector<void *> mem;
     auto dev = [&](size_t bytes) {
@@ -1363,7 +1550,8 @@ extern "C" int stbl_gv_kernel_info(char *out, int len) {
         kg_info1("kg_attn v6", kg_attn<8, true, true, true, 1>, 256), kg_info1("kg_attn v7", kg_attn<8, true, true, true, 5>, 256),
         kg_info1("kg_attn v8", kg_attn<8, true, true, false, 2>, 256), kg_info1("kg_attn v9", kg_attn<8, true, true, true, 7>, 256),
         kg_info1("kg_attn v10", kg_attn<8, true, true, false, 22>, 256), kg_info1("kg_attn v11", kg_attn<8, true, true, true, 39>, 256),
-        kg_info1("kg_attn v12", kg_attn1<8, true, true>, 256),
+        kg_info1("kg_attn v12", kg_attn1<8, true, true>, 256), kg_info1("kg_attn v13", kg_attn128<true, 1>, 256),
+        kg_info1("kg_attn v14", kg_attn128<true, 2>, 256),
         kg_info1("kg_gemm_tiled<1,xb,async>", kg_gemm_tiled<1, true, false, true>, 256),
         kg_info1("kg_gemm_tiled<3,xb,yb,async>", kg_gemm_tiled<3, true, true, true>, 256), kg_info1("kg_qkrope_pack", kg_qkrope_pack, 256),
         kg_info1("kg_rmsnorm", kg_rmsnorm<false>, 256)};
