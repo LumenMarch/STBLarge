@@ -47,6 +47,12 @@ def missing(ckpt):
     return ", ".join(need) or None
 
 
+def image_config(ckpt):
+    """the image processor's settings (processor_config.json) and the image token id, as Images and the terminal read them"""
+    cfg = json.load(open(os.path.join(ckpt, "config.json")))
+    return VP.Config(json.load(open(os.path.join(ckpt, "processor_config.json"))), cfg["image_token_id"])
+
+
 class Image:
     def __init__(self, key, grid, patches):
         self.key, self.grid, self.patches = key, tuple(int(v) for v in grid), patches
@@ -58,9 +64,8 @@ class Images:
 
     def __init__(self, ckpt, lib, m, max_bytes=2 << 30):
         cfg = json.load(open(os.path.join(ckpt, "config.json")))
-        pre = json.load(open(os.path.join(ckpt, "processor_config.json")))
         tc, vc = cfg["text_config"], cfg["vision_config"]
-        self.cfg = VP.Config(pre, cfg["image_token_id"])
+        self.cfg = image_config(ckpt)
         self.dim, self.hc, self.rot = int(tc["hidden_size"]), int(tc["hc_mult"]), int(tc["qk_rope_head_dim"])
         if int(vc["out_hidden_size"]) != self.dim:
             raise RuntimeError(f"vision tower output {vc['out_hidden_size']} wide, the language model {self.dim}")

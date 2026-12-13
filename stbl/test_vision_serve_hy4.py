@@ -16,6 +16,8 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
                as after a restore), the answers as each conversation alone
   refusals     a video part, an image_url part without its url (naming the message and part): 400s (an image with --parallel 2
                is serve.py's common 400, test_vision_serve.py)
+  terminal     chat_cli.Pictures: an image path in a typed message goes as an image part (vision_serve.image_config reads
+               processor_config.json)
 Exit status 0 only when every check passes and every counter-example is caught."""
 import argparse
 import ctypes
@@ -235,6 +237,25 @@ def main():
                                    {"role": "user", "content": [{"type": "text", "text": "x"}, {"type": "image_url"}]}]))
     say("refusals: an image_url part without its url names message 2, part 1", isinstance(r, ValueError) and "message 2, part 1" in str(r), repr(r)[:200])
     say(f"Hy4 chat strings: {HC.IMAGE_PAD!r} is the config's image token", TV.VSPECIAL[HC.IMAGE_PAD] == TV.CFG["image_token_id"])
+
+    # ---- the terminal (stblarge run / chat): an image path in the prompt goes as an image (processor_config.json read)
+    import chat_cli
+    pdir = tempfile.mkdtemp(prefix="stbl-test-vision-hy4-cli-")
+    pa = os.path.join(pdir, "a.png")
+    open(pa, "wb").write(A)
+    pics = chat_cli.Pictures(CK)
+    r = run(lambda: pics.message(f"what is {pa}?"))
+    say("terminal: an image path goes as an image part, the path out of the text", pics.why is None and isinstance(r, list)
+        and any(isinstance(p, dict) and p.get("type") == "image_url" for p in r) and not any(isinstance(p, dict) and pa in str(p.get("text", "")) for p in r),
+        (pics.why, repr(r)[:160]))
+    keep_ic = VM.image_config
+    VM.image_config = lambda ck: VM.VP.Config(json.load(open(os.path.join(ck, "preprocessor_config.json"))), TV.IMG_ID)  # counter-example: Qwen's file name
+    try:
+        p2 = chat_cli.Pictures(CK)
+    finally:
+        VM.image_config = keep_ic
+    caught("terminal counter-example: settings read from preprocessor_config.json (the path goes as text)", p2.why is not None, p2.why)
+    shutil.rmtree(pdir, ignore_errors=True)
     print(f"failed {RES['fail']}, not caught {RES['uncaught']}")
     return 1 if RES["fail"] or RES["uncaught"] else 0
 
