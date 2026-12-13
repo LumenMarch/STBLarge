@@ -23,7 +23,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 
 **限制。**
 
-- 一次只处理一个带图的请求，即 `--parallel 1`（默认）。`--parallel` 大于 1 时，带图的请求返回 400，报错里点名 `--parallel`。
+- 一次只处理一个带图的请求，即 `--parallel 1`（默认）。`--parallel` 大于 1 只能用在 Qwen3.8-Flash-Next 的 4 位检查点上（它有序列槽）；在那里，带图的请求返回 400，报错里点名 `--parallel`。
 - 视频与音频部件返回 400。
 - 一张图的 base64 最多 33,554,432 个字符，动图 GIF 或 WebP 返回 400。
 - 像素数超过该模型图片处理器所收上限（它的 `longest_edge`）的图返回 400。
@@ -49,4 +49,8 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 
 ## Hy4-flash
 
+它不能开 `--parallel`：大于 1 时载入就拒。
+
 ## GLM-5.3-Flash
+
+它不能开 `--parallel`：大于 1 时载入就拒。

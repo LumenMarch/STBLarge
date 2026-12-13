@@ -23,7 +23,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 
 **Limits.**
 
-- Images are taken one request at a time, with `--parallel 1` (the default). With `--parallel` above 1, a request with an image is a 400 that names `--parallel`.
+- Images are taken one request at a time, with `--parallel 1` (the default). `--parallel` above 1 runs only on the Qwen3.8-Flash-Next 4-bit checkpoint, the one with sequence slots; there, a request with an image is a 400 that names `--parallel`.
 - Video and audio parts are a 400.
 - An image's base64 is at most 33,554,432 characters, and an animated GIF or WebP is a 400.
 - An image with more pixels than the model's image processor takes (its `longest_edge`) is a 400.
@@ -49,4 +49,8 @@ Their image libraries are the dependency group `qwen-images` (torch and torchvis
 
 ## Hy4-flash
 
+It cannot run with `--parallel` above 1: the load refuses it.
+
 ## GLM-5.3-Flash
+
+It cannot run with `--parallel` above 1: the load refuses it.
