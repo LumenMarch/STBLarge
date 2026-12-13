@@ -48,9 +48,11 @@ struct HvBlock {
 // allocations, the copy into the caller's array.
 struct HvSwitch {
     int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 1, times = 0, fattn = 3, fuse = 1;
-    int attnx = 0, posgpu = 1, wskeep = 1, pinout = 1;
-    int qkvpack = 0;  // STBL_HV_QKVPACK=1 (off; with STBL_HV_GEMM >= 1 and STBL_HV_FATTN >= 1): the q / k / v GEMM writes the attention's
+    int attnx = 24, posgpu = 1, wskeep = 1, pinout = 1;
+    int qkvpack = 1;  // STBL_HV_QKVPACK=1 (with STBL_HV_GEMM >= 1 and STBL_HV_FATTN >= 1): the q / k / v GEMM writes the attention's
                       // BF16 pack itself (stbl_hv_linear_pack: kind 1's values), no fp32 QKV and no packing pass
+    // the defaults attnx 24 and qkvpack 1 (together bit for bit the defaults before them on the 10 test images, big 0.873 -> 0.786 s,
+    // screenshot 0.147 -> 0.134 s) fall back to 0 where they do not apply (a head dim not 16 k - 8; STBL_HV_GEMM=0 or STBL_HV_FATTN=0)
 };
 
 struct HvTower {

@@ -291,12 +291,14 @@ void hv_switches(HvSwitch &s, const HvCfg &c) {
     if (s.fattn && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) throw std::runtime_error("vision tower: STBL_HV_FATTN takes head dims 49-80 (8 | hd)");
     if (s.pos < 0 || s.pos > 15 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-15, STBL_HV_ATTN 1-4");
     s.attnx = hv_env_int("STBL_HV_ATTNX", d.attnx), s.posgpu = hv_env_int("STBL_HV_POSGPU", d.posgpu);
+    if (hv_env_int("STBL_HV_ATTNX", -1) < 0 && (!s.fattn || ((s.attnx & 8) && c.hd != 16 * ((c.hd + 15) / 16) - 8))) s.attnx = 0;  // the default where it does not apply
     s.wskeep = hv_env_int("STBL_HV_WSKEEP", d.wskeep), s.pinout = hv_env_int("STBL_HV_PINOUT", d.pinout);
     if ((s.attnx != 0 && s.attnx != 1 && s.attnx != 2 && s.attnx != 3 && s.attnx != 6 && s.attnx != 8 && s.attnx != 24) || (s.attnx && !s.fattn))
         throw std::runtime_error("vision tower: STBL_HV_ATTNX 0, 1, 2, 3, 6, 8 or 24 (with STBL_HV_FATTN >= 1)");
     if (s.posgpu < 0 || s.posgpu > 1 || s.wskeep < 0 || s.wskeep > 1 || s.pinout < 0 || s.pinout > 1)
         throw std::runtime_error("vision tower: STBL_HV_POSGPU, STBL_HV_WSKEEP, STBL_HV_PINOUT 0-1");
     s.qkvpack = hv_env_int("STBL_HV_QKVPACK", d.qkvpack);
+    if (hv_env_int("STBL_HV_QKVPACK", -1) < 0 && (!s.gemm || !s.fattn)) s.qkvpack = 0;  // the default where it does not apply
     if (s.qkvpack < 0 || s.qkvpack > 1 || (s.qkvpack && (!s.gemm || !s.fattn)))
         throw std::runtime_error("vision tower: STBL_HV_QKVPACK 0-1 (with STBL_HV_GEMM >= 1 and STBL_HV_FATTN >= 1)");
     if ((s.attnx == 8 || s.attnx == 24) && c.hd != 16 * ((c.hd + 15) / 16) - 8)
