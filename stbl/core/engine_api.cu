@@ -536,7 +536,29 @@ void stbl_close(stbl_model *m) {
             fprintf(stderr, "stbl: close: the expert cache's host NUMA mapping in bands (STBL_MEMGUARD) is kept till the process ends\n");
         }
     }
+    // its streams and events (each new one takes device memory of its own: ~14 MiB a load was left without this, measured):
+    // destroyed after its objects are deleted, which may still name them (the ops layer's per-stream hooks come off there)
+    std::vector<cudaStream_t> sts;
+    std::vector<cudaEvent_t> evs;
+    if (rel) {
+        sts = {m->st, m->sp_st, m->nur_st};
+        sts.insert(sts.end(), m->rstream.begin(), m->rstream.end());
+        evs = {m->route_ev[0], m->route_ev[1], m->route2_ev[0], m->route2_ev[1], m->wave_ev, m->idle_ev, m->sp_ready, m->sp_t0, m->sp_t1,
+               m->nur_ev, m->nur_cev};
+        evs.insert(evs.end(), m->tev.begin(), m->tev.end());
+        if (m->ur)
+            for (const auto &b : m->ur->b) sts.push_back(b.st), evs.push_back(b.ev);
+        auto once = [](auto &v) {  // each once (a stream may stand in for another, as Hy4's guess does with m->st)
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+        };
+        once(sts), once(evs);
+    }
     const void *key = m;  // (names its buffers in the ledger)
     delete m;
+    int ns = 0, ne = 0;
+    for (cudaEvent_t e : evs) ne += e && cudaEventDestroy(e) == cudaSuccess;
+    for (cudaStream_t s : sts) ns += s && cudaStreamDestroy(s) == cudaSuccess;
+    if (rel) fprintf(stderr, "stbl: close: destroyed %d streams and %d events\n", ns, ne);
     if (key && stbl_ledger_release(key, rel) == 0) g_up_list.clear();  // the list of the closed models' uploads (STBL_BW_PROBE)
 }

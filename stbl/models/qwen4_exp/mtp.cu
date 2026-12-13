@@ -99,6 +99,10 @@ struct QwCal {
 
 class QwMtp final : public Drafter {
    public:
+    ~QwMtp() override {  // EMBASYNC's events (stbl_close destroys the model's own)
+        for (cudaEvent_t e : {ev_rows, ev_ctx, ev_id})
+            if (e) cudaEventDestroy(e);
+    }
     // the feedback's norms and projections, the layer's attention and indexer, the shared expert, the Gated Residual sites
     QwLinear fc_e, fc_h, q, k, v, o, idx_qk, sh_gate, sh_up, sh_down, sh_g;
     const uint16_t *n_emb = nullptr, *n_hid = nullptr, *q_norm = nullptr, *k_norm = nullptr, *idx_qn = nullptr, *idx_kn = nullptr;
