@@ -423,7 +423,7 @@ class Doctor:
         made = [s["name"] for s, st, _ in state if st == "done"]
         if stale:
             return self.add("FAIL", "copies", "; ".join(f"{ckpt}{s['copy']} ({s['name']}): {why}" for s, why in stale),
-                            cli.STALE_HINT, "stbl/cli.py:386-390 (run and serve stop; with --no-convert they read the checkpoint)")
+                            cli.STALE_HINT, "stbl/cli.py:ensure_copies (run and serve stop)")
         if not todo:
             return self.add("ok", "copies", f"made: {', '.join(made)}")
         need, gb = cli.space_gb(todo)
@@ -433,9 +433,14 @@ class Doctor:
         now = (f"not made: {', '.join(s['name'] for s in todo)} (about {max(gb - temp - have, 0):.0f} GB"
                + (f", and {temp:.0f} GB more until the intermediate one can be deleted" if temp else "") + f"; {free:.0f} GB free in "
                f"{os.path.dirname(ckpt)}, about {max(need - have, 0):.0f} GB needed while they are made). Until they are, it runs from "
-               f"{cli.meanwhile(ckpt, todo)}, more slowly")
-        fix = f"stblarge convert {path}" if free >= need - have else "free some space there, then stblarge convert " + path
-        self.add("warn", "copies", now, fix, "stbl/cli.py:923-937")
+               f"{cli.meanwhile(ckpt, todo)}, more slowly than the published speeds")
+        no = cli.blocked(ckpt, todo, free, path, None, self.h.writable)
+        if no:  # run and serve do not make them now: they run without them
+            now += f"; they cannot be made now ({no[0]}): run and serve start without them and say so"
+        fix = (f"stblarge convert {path}" if not no else f"free about {no[2]} GB there, then stblarge convert {path}" if no[2]
+               else f"make that directory writable, or run stblarge convert {path} where it can be written (on the host, for a "
+                    "directory mounted into a container)")
+        self.add("warn", "copies", now, fix, "stbl/cli.py:ensure_copies, blocked")
 
     def direct(self, path, shards):
         p = os.path.join(path, shards[0])

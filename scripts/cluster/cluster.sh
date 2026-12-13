@@ -61,7 +61,7 @@ start)
   head "mkdir -p $HEAD_STATE"
   [ -f $WORK/head_warm.json ] && scp -q $WORK/head_warm.json $HEAD:$(head "echo $HEAD_STATE")/head_warm.json
   head "cd $HEAD_STATE; if [ ! -f cache-manifest.json ] && [ -f head_warm.json ]; then python3 -I -c 'import json,sys; json.dump({\"model\": sys.argv[1], \"time\": 0, \"keys\": json.load(open(\"head_warm.json\"))}, open(\"cache-manifest.json\", \"w\"))' $MODEL; fi
-    systemd-run --user --quiet --unit=stbl-serve --description='STBLarge head server' -p LimitMEMLOCK=infinity $KEYENV --setenv=STBL_CLUSTER_WORKER=$WORKER_ADDR:18700 --setenv=STBL_PF_FAST=${PF_FAST:-0} --setenv=STBL_PREFILL_MAX=$PREFILL_MAX --setenv=STBL_USAGE_FILE=$HEAD_STATE/usage.bin -p WorkingDirectory=$HEAD_REPO $HEAD_REPO/.venv/bin/stblarge serve $MODEL --no-download --host $API_HOST ${API_KEY:+--api-key $API_KEY} --port $PORT --ctx $CTX --session-budget-gib $SESSION_GIB --state-dir $HEAD_STATE" || { stop; exit 1; }
+    systemd-run --user --quiet --unit=stbl-serve --description='STBLarge head server' -p LimitMEMLOCK=infinity $KEYENV --setenv=STBL_CLUSTER_WORKER=$WORKER_ADDR:18700 --setenv=STBL_PF_FAST=${PF_FAST:-0} --setenv=STBL_PREFILL_MAX=$PREFILL_MAX --setenv=STBL_USAGE_FILE=$HEAD_STATE/usage.bin --setenv=HF_HUB_OFFLINE=1 -p WorkingDirectory=$HEAD_REPO $HEAD_REPO/.venv/bin/stblarge serve $MODEL --host $API_HOST ${API_KEY:+--api-key $API_KEY} --port $PORT --ctx $CTX --session-budget-gib $SESSION_GIB --state-dir $HEAD_STATE" || { stop; exit 1; }
   for i in $(seq 120); do head "curl -sf -m 3 localhost:$PORT/health >/dev/null" && break; sleep 2; done
   head "journalctl --user -u stbl-serve.service --no-pager --since '$t0' | grep -E 'expert cache|cluster:|listening|rror' | sed 's/^.*stblarge\[[0-9]*\]: /  /' | cut -c1-200"
   status ;;

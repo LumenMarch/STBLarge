@@ -257,7 +257,7 @@ def main():
             case(f"2 {sub} misspelled repo, HF_HUB_OFFLINE=1", [sub, "tencent/Hy4-flsh"], env=off,
                  has=[r"HF_HUB_OFFLINE is set", r"not one of the models here", r"check the name"], lacks=[r"fetching"])
         case("2 run known repo, HF_HUB_OFFLINE=1, not cached", ["run", HY], env=off,
-             has=[r"not in the local Hugging Face cache, and HF_HUB_OFFLINE"], lacks=[r"not one of the models"])
+             has=[r"is not here \(.*\), and HF_HUB_OFFLINE is set: without it, it is downloaded"], lacks=[r"not one of the models"])
         case("2 run known repo, Hub unreachable, not cached", ["run", HY], env={"HF_ENDPOINT": "http://127.0.0.1:9"},
              has=[r"Hugging Face cannot be reached"], timeout=180)
     # 2: what only the Hub answers (the stand-in package)
@@ -265,7 +265,7 @@ def main():
     case("2 convert repo that does not exist (Hub)", ["convert", "tencent/Hy4-flsh"], stub="notfound", has=[r"is not a repo on Hugging Face"])
     case("2 serve gated repo (Hub)", ["serve", "someone/gated", "--port", str(free_port())], stub="gated", has=[r"gated repo"])
     case("2 run --revision that does not exist (Hub)", ["run", HY, "--revision", "v9"], stub="revision", has=[r"has no revision 'v9'"])
-    case("2 run Ctrl+C during a download", ["run", HY, "-p", "x", "--no-convert"], stub="sleep", interrupt_after=3, want_rc=130,
+    case("2 run Ctrl+C during a download", ["run", HY, "-p", "x"], stub="sleep", interrupt_after=3, want_rc=130,
          has=[r"stopped \(Ctrl\+C\)"], timeout=60)
 
     # 3: a port in use: said before the model is looked for or fetched
@@ -287,11 +287,12 @@ def main():
          env={"STUB_HF_DIR": ds_dir}, has=[r"fetching .* from Hugging Face \(about 510 GB", r"load failed"], lacks=[r"local copy"])
     case("6 run repo not cached, not enough free space: said before any download", ["run", HY, "-p", "x"], stub="download",
          env={"STUB_HF_DIR": ds_dir, "STUB_HF_SIZE": str(10 ** 16)}, has=[r"needs about \d+ GB free in .* GB short", r"HF_HUB_CACHE",
-                                                                           r"--no-convert needs only the download"], lacks=[r"fetching"])
-    case("6 run repo not here, --no-download: no download, the places looked", ["run", HY, "-p", "x", "--no-download"], stub="notfound",
-         has=[r"is not here whole", r"--no-download is set", r"give that directory"], lacks=[r"fetching", r"not a repo"])
-    case("6 serve repo not here, --no-download", ["serve", HY, "--no-download", "--port", str(free_port()), *nolib], stub="notfound",
-         has=[r"--no-download is set"], lacks=[r"fetching", r"not a repo"])
+                                                                           r"its copies, which make it faster, need about \d+ GB more"],
+         lacks=[r"fetching"])
+    case("6 run repo not here, HF_HUB_OFFLINE=1: no download, the places looked", ["run", HY, "-p", "x"], stub="notfound", env=off,
+         has=[r"is not here \(\S+, \S+\), and HF_HUB_OFFLINE is set", r"give that directory"], lacks=[r"fetching", r"not a repo"])
+    case("6 serve repo not here, HF_HUB_OFFLINE=1", ["serve", HY, "--port", str(free_port()), *nolib], stub="notfound", env=off,
+         has=[r"HF_HUB_OFFLINE is set"], lacks=[r"fetching", r"not a repo"])
 
     # 10: --help of a repo that is not cached: no download, no error
     case("10 serve REPO --help (not cached, offline)", ["serve", HY, "--help"], want_rc=0, env=off, stub=hub,
@@ -338,7 +339,7 @@ def main():
     write(bad, "not a library")
     case("lib: run with a library that does not load", ["run", HY, "-p", "x", "--lib", bad], stub="download",
          env={"STUB_HF_DIR": ds_dir, "STUB_LIB": ""}, has=[r"does not load", r"build it again on this machine"], lacks=[r"fetching"])
-    counter("lib: counter-example, no check (the download starts)", ["run", HY, "-p", "x", "--no-convert"], stub="download",
+    counter("lib: counter-example, no check (the download starts)", ["run", HY, "-p", "x"], stub="download",
             env={"STUB_HF_DIR": ds_dir, **no_cuda, "STUB_BROKEN": "lib_check"}, has=nolib_says, lacks=[r"fetching"])
 
     # a checkpoint without a file its chat format reads besides the weights (DeepSeek-V4.1's encoding/encoding.py)
@@ -349,16 +350,16 @@ def main():
             has=[r"lacks encoding/encoding\.py"])
     cache2 = os.path.join(TMP, "hub-ds-bare")
     snap2 = fake_cache(cache2, DS, "deepseek_v41", files=False)
-    case("files: cached snapshot without encoding/, --no-download", ["run", DS, "-p", "x", "--no-download"],
-         env={"HF_HUB_CACHE": cache2, "HOME": os.path.join(TMP, "home-empty")}, stub="files",
-         has=[r"lacks encoding/encoding\.py", r"--no-download is set", re.escape(f"hf download {DS} encoding/encoding.py --revision "
+    case("files: cached snapshot without encoding/, HF_HUB_OFFLINE=1", ["run", DS, "-p", "x"],
+         env={"HF_HUB_CACHE": cache2, "HOME": os.path.join(TMP, "home-empty"), **off}, stub="files",
+         has=[r"lacks encoding/encoding\.py", r"HF_HUB_OFFLINE is set", re.escape(f"hf download {DS} encoding/encoding.py --revision "
                                                                                    f"{os.path.basename(snap2)}")],
          lacks=[r"fetching", r"--local-dir"])
 
     # a copy that lacks only those files (its weights there): they alone are fetched, into the model's own directory (as
     # hf download --local-dir) or into the cached snapshot; never the whole repo (STUB_WHOLE: the stand-in's whole-repo requests)
     def alone(name, tag, enc=None, cache=None, env=None, **kw):
-        """Case `run DS --no-convert` with HOME TMP/home-TAG (the model's own directory there: its weights, no encoding/ unless
+        """Case `run DS` with HOME TMP/home-TAG (the model's own directory there: its weights, no encoding/ unless
         cache is given); enc: where the fetched encoding.py must be (a link in the cache); True when the whole repo was asked for."""
         home, whole = os.path.join(TMP, "home-" + tag), os.path.join(TMP, f"whole-{tag}.txt")
         d = os.path.join(home, "models", "DeepSeek-V4.1-Flash-1017")
@@ -366,7 +367,7 @@ def main():
             for f, text in (("config.json", json.dumps({"model_type": "deepseek_v41"})), ("tokenizer.json", "{}"), ("model.safetensors", "x")):
                 write(os.path.join(d, f), text)
         n = len(FAILED)
-        case(name, ["run", DS, "--no-convert"], env={"HOME": home, "HF_HUB_CACHE": cache or os.path.join(TMP, "hub-empty"),
+        case(name, ["run", DS], env={"HOME": home, "HF_HUB_CACHE": cache or os.path.join(TMP, "hub-empty"),
                                                      "STUB_WHOLE": whole, **(env or {})}, stub=kw.pop("stub", "files"),
              lacks=[r"fetching \S+ from Hugging Face"], **kw)  # the whole repo's download line
         placed = enc is None or os.path.isfile(enc) and os.path.islink(enc) == bool(cache)
@@ -400,7 +401,7 @@ def main():
     # downloads go without xet unless HF_HUB_DISABLE_XET is set (any value: the user's)
     def xet(tag, **env):
         out = os.path.join(TMP, f"xet-{tag}.txt")
-        stblarge(["run", HY, "-p", "x", "--no-convert"], stub="download", env={"STUB_HF_DIR": ds_dir, "STUB_XET_OUT": out, **env})
+        stblarge(["run", HY, "-p", "x"], stub="download", env={"STUB_HF_DIR": ds_dir, "STUB_XET_OUT": out, **env})
         return open(out).read() if os.path.isfile(out) else None
     seen = {"default": xet("default"), "user 0": xet("user0", HF_HUB_DISABLE_XET="0"), "counter-example": xet("broken", STUB_BROKEN="xet")}
     ok = seen["default"] == "1" and seen["user 0"] == "0"

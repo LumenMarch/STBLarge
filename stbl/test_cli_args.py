@@ -88,7 +88,7 @@ def run_checks():
     got = {f: parsed(list(f)) for f in forms}
     check("run: the prompt after options", all(isinstance(g, argparse.Namespace) and (g.model, g.words) == forms[f] for f, g in got.items()),
           f"{ {' '.join(f): (g.model, g.words) if isinstance(g, argparse.Namespace) else g for f, g in got.items()} }")
-    models = {("serve", "--revision", "r", "M", "--port", "8080"): "M", ("serve", "--no-download", "M"): "M",
+    models = {("serve", "--revision", "r", "M", "--port", "8080"): "M", ("serve", "M", "--revision", "r"): "M",
               ("convert", "--revision", "r", "M"): "M", ("convert", "M", "--revision", "r"): "M", ("run", "-n", "4", "M", "-p", "q"): "M"}
     gm = {f: parsed(list(f)) for f in models}
     check("every command: the model before or after options", all(getattr(g, "model", None) == models[f] for f, g in gm.items()),

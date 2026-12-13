@@ -2283,6 +2283,7 @@ class Handler(BaseHTTPRequestHandler):
     resp_store = responses_api.Store(256)  # --responses-store: stored responses (previous_response_id, GET /v1/responses/{id})
     strict_tools = False  # --responses-strict-tools: a tool type /v1/responses cannot hand the model is a 400, not skipped
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
+    slow = None  # stblarge serve's line when the model's copies are not read (on /health)
 
     def log_message(self, fmt, *args):
         pass
@@ -2314,7 +2315,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/health":
-            return self.fail(503, "Loading model") if self.eng is None else self.reply(200, {"status": "ok", "ok": True})
+            return self.fail(503, "Loading model") if self.eng is None else self.reply(200, {"status": "ok", "ok": True, **(
+                {"warning": self.slow} if self.slow else {})})
         if not self.gate():
             return
         if path == "/v1/models":
@@ -3011,6 +3013,7 @@ def main(prepare=None):
         try:
             if prepare is not None:
                 CKPT = prepare()
+                Handler.slow = getattr(prepare, "slow", None)
             if a.parallel > 1:
                 import serve_conc
                 eng = serve_conc.conc_engine(sys.modules[__name__])(a)
@@ -3023,7 +3026,7 @@ def main(prepare=None):
         Handler.eng = eng
         if not a.no_warm:
             threading.Thread(target=eng.warm, args=(stop,), daemon=True).start()
-        log(f"listening on {a.host}:{a.port}, reserve {reserve:.17g} GiB")
+        log(f"listening on {a.host}:{a.port}, reserve {reserve:.17g} GiB" + (f"; {Handler.slow}" if Handler.slow else ""))
     threading.Thread(target=load, daemon=True).start()
     log(f"port {a.host}:{a.port} open, loading the model (503 until it is ready)")
     httpd.serve_forever()

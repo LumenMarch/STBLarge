@@ -301,7 +301,13 @@ q = checkpoint("Qwen4-35B-A3B", "qwen4_moe", ["tokenizer-compat/tokenizer.json"]
 c, r, _ = rows(Fake("q35"), q)
 check("copies not made: warn, stblarge convert", c == 1 and r["copies"]["status"] == "warn" and "stblarge convert" in r["copies"]["fix"]
       and "f11" in r["copies"]["now"], r["copies"])
-glm = checkpoint("GLM-5.3-Flash", "glm5_next")
+h = Fake("q35ro")
+h.writable = lambda p: os.path.realpath(p) != os.path.realpath(os.path.dirname(q))  # (as a directory mounted read-only)
+c, r, _ = rows(h, q)
+check("copies not made, their directory not writable: warn, run and serve start without them", c == 1 and r["copies"]["status"] == "warn"
+      and "cannot be written here" in r["copies"]["now"] and "start without them" in r["copies"]["now"]
+      and "where it can be written" in r["copies"]["fix"], r["copies"])
+glm =checkpoint("GLM-5.3-Flash", "glm5_next")
 c, r, _ = rows(Fake("glmnox64"), glm)
 check("an x64 copy listed, not made: 16 read buffers", "16 read buffers" in r["locked memory"]["now"]
       and r["copies"]["status"] == "warn" and "and 257 GB more until the intermediate" in r["copies"]["now"], (r["locked memory"], r["copies"]))

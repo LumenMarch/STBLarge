@@ -959,9 +959,13 @@ base_env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "STB
 base_env.update({"HOME": HOME, "TERM": "xterm", "PYTHONDONTWRITEBYTECODE": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "CLI_SO": SO})
 
 
+COPIES_OFF = {sw: "0" for s in model_registry.entry(model_registry.model_type(CK), CK).get("convert") or []  # no copy made or read
+              for sw in ([s["switch"]] if isinstance(s.get("switch"), str) else s.get("switch") or [])}
+
+
 def term(ck, *args, **env):
-    return tcr.Term(TREE, ["run", ck, "-n", "12", "--no-convert", "--state-dir", os.path.join(OUT, "tstate"), *args],
-                    {**base_env, **{k: str(v) for k, v in env.items()}})
+    return tcr.Term(TREE, ["run", ck, "-n", "12", "--state-dir", os.path.join(OUT, "tstate"), *args],
+                    {**base_env, **COPIES_OFF, **{k: str(v) for k, v in env.items()}})
 
 
 def esc(p):

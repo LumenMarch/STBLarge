@@ -7,7 +7,8 @@ usage: test_cli_run.py [CKPT_DIR] [--only pins,fetch,chat,pipe,trace] [--base TR
   CKPT_DIR: config.json (model_type qwen4_exp) and the checkpoint's chat_template.jinja (default STBL_QWEN or
             testdata/Qwen3.8-Flash-Next).
   pins   every model.json pins the Hugging Face revision the engine was checked with
-  fetch  where a model is found, fetched and converted (A-F), the free space (H), serve while it prepares (G)
+  fetch  where a model is found, fetched and converted (A-F), the free space and a directory that cannot be written: the run
+         without the copies and its notice (H, H2), serve while it prepares and without the copies (G)
   chat   the chat in a pseudo-terminal: line editing, history, several lines, Ctrl+C, the / commands, /save and /load
   pipe   a prompt from stdin, alone and before PROMPT words
   trace  with --base: one prompt (-p) gives the same library calls and output as the tree TREE's cli.py
@@ -187,6 +188,8 @@ def child(tree, argv):
         cli.older_copy = lambda step, ck: None
     elif broken == "missing_files":  # a checkpoint counts as whole whatever it lacks
         cli.missing_files = lambda d: []
+    elif broken == "blocked":  # copies made whatever the free space and the directory
+        cli.blocked = lambda *a, **k: None
     elif broken == "locate":  # nothing is looked for where it already is
         cli.locate = lambda m, r: (None, [cli.repo_cache(m)], [])
     elif broken == "stop":  # Ctrl+C stops the display only
@@ -543,9 +546,9 @@ def check_fetch(ckpt, root):
     say("B.models_dir_by_repo_id", rc == 0 and (dl, mi) == (0, 0) and cv == 2 and f"at {own} (the model's directory" in err,
         f"rc {rc}, downloads {dl}, converter runs {cv}; {[x for x in err.splitlines() if 'local copy' in x][:1]}")
     w.reset()
-    rc, o, err = w.run(["run", REPO, "--no-download", *P], HF_HUB_CACHE=os.path.join(w.root, "empty-hub"))
+    rc, o, err = w.run(["run", REPO, *P], HF_HUB_CACHE=os.path.join(w.root, "empty-hub"), HF_HUB_OFFLINE="1")
     dl, nb, cv, mi, _ = w.counts()
-    say("B.no_download_flag_finds_it", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0), f"rc {rc}")
+    say("B.offline_finds_it", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0), f"rc {rc}")
 
     # C: the cache under another HF_HOME (another user, a service): found there and said
     w = World(root, ckpt, "c")
@@ -557,9 +560,10 @@ def check_fetch(ckpt, root):
     say("C.hf_home_elsewhere", rc == 0 and (dl, nb, cv, mi) == (0, 0, 0, 0) and os.path.join(other, "hub") in err,
         [x for x in err.splitlines() if "local copy" in x][:1])
     w.reset()
-    rc, o, err = w.run(["run", REPO, "--no-download", *P])  # the default HOME cache: not there
-    say("C.not_there_says_where_looked", rc != 0 and "is not here whole" in err and "give that directory" in err and w.counts()[0] == 0,
-        err.strip().splitlines()[-1][:160])
+    rc, o, err = w.run(["run", REPO, *P], HF_HUB_OFFLINE="1")  # the default HOME cache: not there
+    say("C.not_there_says_where_looked", rc != 0 and re.search(r"is not here \(\S*FakeConv, \S*models--test-org--FakeConv\), and "
+                                                            r"HF_HUB_OFFLINE is set", err) is not None and "give that directory" in err
+        and w.counts()[0] == 0, err.strip().splitlines()[-1][:200])
 
     # D: a newer upstream revision: nothing pulled while the pinned one is here; a download says it; only another revision
     # here (not the pinned one): used, said, not downloaded again
@@ -587,10 +591,10 @@ def check_fetch(ckpt, root):
     rc, o, err = w.run(["run", REPO, *P], interrupt=(r"fetching", 0.6), STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.02")
     part = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(cache(w)) for f in fs if not os.path.islink(os.path.join(r, f)))
     say("E.download_stopped", rc == 130 and "resumes the download" in err and 0 < part < total * 2, f"rc {rc}, {part} bytes kept")
-    rc, o, err = w.run(["run", REPO, "--no-download", *P])
-    say("E.part_not_taken_as_whole", rc != 0 and "not here whole" in err, err.strip().splitlines()[-1][:120] if err.strip() else "")
-    rc, o, err = w.run(["run", REPO, "--no-download", "--no-convert", *P], FAKE_BROKEN="missing_files")
-    caught("E.part_taken_as_whole_without_the_check", "not here whole" not in err, f"rc {rc}")
+    rc, o, err = w.run(["run", REPO, *P], HF_HUB_OFFLINE="1")
+    say("E.part_not_taken_as_whole", rc != 0 and "is only partly here" in err, err.strip().splitlines()[-1][:120] if err.strip() else "")
+    rc, o, err = w.run(["run", REPO, *P], FAKE_BROKEN="missing_files", HF_HUB_OFFLINE="1", FAKE_FREE_GB="0.0000001")  # (no room: no copy)
+    caught("E.part_taken_as_whole_without_the_check", "is only partly here" not in err, f"rc {rc}")
     w.reset()
     rc, o, err = w.run(["run", REPO, *P], interrupt=(r"making its copies", 1.0), FAKE_CONV_DELAY="0.6")
     dl, nb, cv, mi, conv = w.counts()
@@ -600,7 +604,7 @@ def check_fetch(ckpt, root):
     half = os.path.isdir(snap(w) + ".mid") and not os.path.isfile(os.path.join(snap(w) + ".mid", "mid.manifest"))
     say("E.conversion_stopped_half_copy_not_made", rc == 130 and half, f"rc {rc}, a half copy without its manifest {half}")
     w.reset()
-    w.run(["run", REPO, "--no-download", *P], FAKE_BROKEN="copy_state", STBL_FAKE_FIN="0")  # fin pointed elsewhere: mid alone
+    w.run(["run", REPO, *P], FAKE_BROKEN="copy_state", STBL_FAKE_FIN="0", HF_HUB_OFFLINE="1")  # fin pointed elsewhere: mid alone
     caught("E.half_copy_taken_as_made_without_the_manifest_rule", w.counts()[2] == 0, f"converter runs {w.counts()[2]}")
     w.reset()
     rc, o, err = w.run(["run", REPO, *P])
@@ -628,10 +632,12 @@ def check_fetch(ckpt, root):
     say("H.space_before_download", rc != 0 and dl == 0 and cv == 0 and re.search(r"GB short", err) is not None, err.strip().splitlines()[-1][:160])
     mine = os.path.join(w.root, "dl", "FakeConv")
     shutil.copytree(w.remote, mine)
-    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="0.0000001")
-    say("H.space_before_conversion", rc != 0 and w.counts()[2] == 0 and "GB short" in err and "--no-convert" in err, err.strip().splitlines()[-1][:160])
-    rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001")
-    say("H.no_convert_runs", rc == 0 and w.counts()[2] == 0 and "not made yet" in err, f"rc {rc}")
+    notice = "this run is slower than the published speeds"
+    for k in (1, 2):  # the notice at each start
+        rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="0.0000001")
+        say(f"H.space_short_runs_without_copies_{k}", rc == 0 and o.strip() != "" and w.counts()[2] == 0 and notice in err
+            and "not made yet" in err and "GB short" in err and "free about 1 GB there, then run the same command again" in err,
+            f"rc {rc}; {[x for x in err.splitlines() if 'short' in x][:1]}")
     # an older copy made in the final copy's place (model.json "older"): both messages name it as what the load reads meanwhile;
     # one that does not fit this checkpoint is not named
     old = os.path.join(mine + ".old", "old.manifest")
@@ -641,13 +647,11 @@ def check_fetch(ckpt, root):
     open(old, "w").write(fits)
     meanwhile = r"runs from the older copy \S*FakeConv\.old"
     rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="0.0000001")
-    say("H.short_names_the_older_copy", rc != 0 and re.search(meanwhile + ", more slowly", err) is not None, err.strip().splitlines()[-1][-160:])
-    rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001")
-    say("H.no_convert_names_the_older_copy", rc == 0 and re.search("It " + meanwhile + " instead", err) is not None, f"rc {rc}")
-    rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001", FAKE_BROKEN="older")
+    say("H.short_names_the_older_copy", rc == 0 and re.search("It " + meanwhile + " instead", err) is not None, f"rc {rc}")
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="0.0000001", FAKE_BROKEN="older")
     caught("H.older_copy_not_looked_for", "It runs from the checkpoint's own weights instead" in err, f"rc {rc}")
     open(old, "w").write(other)
-    rc, o, err = w.run(["run", mine, "--no-convert", *P], FAKE_FREE_GB="0.0000001")
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="0.0000001")
     say("H.older_copy_not_fitting_not_named", rc == 0 and "It runs from the checkpoint's own weights instead" in err, f"rc {rc}")
     open(old, "w").write(fits)
     # once the copy is made, the older one is said to be deletable: by the conversion and by stblarge list (not before)
@@ -659,6 +663,43 @@ def check_fetch(ckpt, root):
     say("H.older_copy_deletable_once_made", rc == 0 and gone is not None and rc2 == 0 and re.search(r"can be deleted: .*FakeConv\.old \(", o2) is not None
         and not before, f"rc {rc}; before the copy, list says deletable {before}; the conversion's line {gone is not None}; list rc {rc2}")
 
+    # H2: a recipe whose copies take 50 GB each (fakeconv's model.json; statvfs says the free space): the notice's numbers; a
+    # directory that cannot be written; all made (no notice); one of the two made
+    w = World(root, ckpt, "h2")
+    json.dump(fake_model_json(50), open(os.path.join(w.tree, "stbl", "models", "fakeconv", "model.json"), "w"))
+    mine = os.path.join(w.root, "dl", "FakeConv")
+    shutil.copytree(w.remote, mine)
+    short = r"needs about (\d+) GB free in (\S+), with the 100 GB the converters keep free, and (\d+) GB is: about (\d+) GB short"
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="30")  # mid then fin: 50 + 100 GB needed while fin is made
+    m = re.search(short, err)
+    say("H2.notice_numbers", rc == 0 and w.counts()[2] == 0 and notice in err and m is not None
+        and m.groups() == ("150", os.path.dirname(mine), "30", "120") and "free about 120 GB there, then run the same command again" in err,
+        f"rc {rc}; {m.groups() if m else None}")
+    rc, o, err = w.run(["list"], STBL_OFFICIAL=mine, FAKE_FREE_GB="30")
+    say("H2.list_says_slower", rc == 0 and "ready   yes, more slowly than the published speeds: its copies (mid, fin) are not made, and "
+        "cannot be now" in o and "120 GB short" in o, [x for x in o.splitlines() if "ready" in x])
+    os.chmod(os.path.dirname(mine), 0o555)  # (as a directory mounted read-only)
+    try:
+        rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200")
+        rc2, o2, err2 = w.run(["run", mine, *P], FAKE_FREE_GB="200", FAKE_BROKEN="blocked")
+    finally:
+        os.chmod(os.path.dirname(mine), 0o755)
+    say("H2.read_only_runs_without_copies", rc == 0 and o.strip() != "" and w.counts()[2] == 0 and notice in err
+        and f"They are not made now: {os.path.dirname(mine)} cannot be written here" in err and "make them where it can be written" in err,
+        f"rc {rc}; {[x for x in err.splitlines() if 'written' in x][:1]}")
+    caught("H2.read_only_tried_without_the_check", rc2 != 0, f"rc {rc2}; {err2.strip().splitlines()[-1:]}")
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200")
+    rc2, o2, err2 = w.run(["run", mine, *P], FAKE_FREE_GB="200")
+    say("H2.room_all_made_no_notice", rc == 0 and w.counts()[2] == 2 and rc2 == 0 and "its copies are made" in err2
+        and notice not in err + err2, f"rc {rc} {rc2}, converter runs {w.counts()[2]}")
+    os.replace(mine + ".fin", os.path.join(w.root, "fin-moved-away"))  # mid made, fin not
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="30")
+    m = re.search(short, err)
+    say("H2.one_of_two_made", rc == 0 and w.counts()[2] == 2 and notice in err and re.search(r"FakeConv\.fin \(fin\)\n", err) is not None
+        and "FakeConv.mid (mid)" not in err and m is not None and m.groups() == ("100", os.path.dirname(mine), "30", "70"),
+        f"rc {rc}; {m.groups() if m else None}")
+    h2 = (w, mine)
+
     # G: serve: the port answers 503 while the model is fetched and converted, then the model answers
     w = World(root, ckpt, "g", shard_kb=384)
     s = socket.socket()
@@ -668,11 +709,12 @@ def check_fetch(ckpt, root):
     p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", w.tree, "serve", REPO, "--port", str(port), "--no-warm"],
                          env=w.env(STUB_CHUNK="16384", STUB_CHUNK_DELAY="0.01", FAKE_CONV_DELAY="0.3"), cwd=w.root,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    codes, t0, body = [], time.monotonic(), None
+    codes, t0, body, health = [], time.monotonic(), None, None
     while time.monotonic() - t0 < 120 and p.poll() is None:
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
                 codes.append(r.status)
+                health = json.loads(r.read())
                 break
         except urllib.error.HTTPError as e:
             codes.append(e.code)
@@ -686,16 +728,35 @@ def check_fetch(ckpt, root):
     p.send_signal(signal.SIGTERM)  # its PID
     log = p.communicate(timeout=60)[0].decode()
     dl, nb, cv, mi, _ = w.counts()
-    say("G.serve_503_while_preparing", codes.count(503) >= 3 and codes[-1] == 200 and dl == 1 and cv == 2 and body is not None,
-        f"health {codes.count(503)} x 503 then {codes[-1] if codes else None}; downloads {dl}, converter runs {cv}; "
+    say("G.serve_503_while_preparing", codes.count(503) >= 3 and codes[-1] == 200 and dl == 1 and cv == 2 and body is not None
+        and health == {"status": "ok", "ok": True},
+        f"health {codes.count(503)} x 503 then {codes[-1] if codes else None} {health}; downloads {dl}, converter runs {cv}; "
         f"answer {((body or {}).get('choices') or [{}])[0].get('message', {}).get('content', '')[:16]!r}")
     ok = "fetching test-org/FakeConv" in log and "making its copies now" in log and "listening on" in log
     say("G.serve_log_progress", ok, "" if ok else log.strip().splitlines()[-4:])
     w2 = World(root, ckpt, "g2")
-    r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", w2.tree, "serve", REPO, "--port", str(port), "--no-download"],
-                       env=w2.env(), cwd=w2.root, capture_output=True, text=True, timeout=60)
-    say("G.serve_no_download_exits", r.returncode != 0 and "--no-download is set" in r.stderr and w2.counts()[0] == 0,
+    r = subprocess.run(["nice", "-n", "15", PY, "-B", THIS, "--child", w2.tree, "serve", REPO, "--port", str(port)],
+                       env=w2.env(HF_HUB_OFFLINE="1"), cwd=w2.root, capture_output=True, text=True, timeout=60)
+    say("G.serve_offline_not_here_exits", r.returncode != 0 and "HF_HUB_OFFLINE is set" in r.stderr and w2.counts()[0] == 0,
         f"rc {r.returncode}; {r.stderr.strip().splitlines()[-1:]}")
+    # G3: serve without the copies (H2's checkpoint, fin not made, too little room): the notice in the log, on /health and in the
+    # "listening on" line
+    w3, mine3 = h2
+    p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", w3.tree, "serve", mine3, "--port", str(port), "--no-warm"],
+                         env=w3.env(FAKE_FREE_GB="30"), cwd=w3.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    t0, health = time.monotonic(), None
+    while time.monotonic() - t0 < 60 and p.poll() is None and health is None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                health = json.loads(r.read())
+        except OSError:  # (urllib's HTTPError is one: the 503 while it loads)
+            time.sleep(0.2)
+    p.send_signal(signal.SIGTERM)  # its PID
+    log = p.communicate(timeout=60)[0].decode()
+    warn = (health or {}).get("warning", "")
+    listen = next((x for x in log.splitlines() if "listening on" in x), "")
+    say("G3.serve_without_copies_says_so", notice in log and warn.startswith("slower than the published speeds: its copies fin are not made (")
+        and "about 70 GB short" in warn and warn in listen and w3.counts()[2] == 2, f"health {health}; {listen[:200]!r}")
 
 
 # ---------------------------------------------------------------- the chat in a pseudo-terminal

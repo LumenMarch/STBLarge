@@ -1,8 +1,8 @@
 """stblarge: one command for the server and for chatting in the terminal (installed by `pip install -e .`).
 
   stblarge run   [MODEL] [PROMPT ...] [-p PROMPT] [-n N] [--reserve GIB] [--ctx N] [--system TEXT] [--think[=LEVEL]]
-                 [--hidethinking] [--verbose] [--format json] [--no-download] [--no-convert]
-  stblarge serve [MODEL] [--host H] [--port P] [--reserve GIB] [--ctx N] [--no-download] [--no-convert] [other serve.py options]
+                 [--hidethinking] [--verbose] [--format json]
+  stblarge serve [MODEL] [--host H] [--port P] [--reserve GIB] [--ctx N] [other serve.py options]
   stblarge list
   stblarge doctor [MODEL] [--json]
   stblarge convert [MODEL] [--revision REV]
@@ -17,14 +17,16 @@ directory (its model.json "dir"), then the Hugging Face cache (at the revision i
 it), without the network; a copy there that lacks only files its chat format reads besides the weights (model.json "files")
 gets those files alone; otherwise the model is downloaded (a rerun resumes). `run` and `serve` then make the
 copies the model's recipe lists (model.json "convert", beside the checkpoint) that are not made yet; a stopped conversion goes
-on from where it stopped. Both check the free space first and say what they found. --no-download / --no-convert turn either
-off. `run` with a prompt answers it and exits; without one it is a chat in the terminal (chat_cli.py; /? lists its
-commands). `stblarge list` shows the models on this machine and whether each is ready. `stblarge doctor` checks the machine
+on from where it stopped. Both check the free space first and say what they found. HF_HUB_OFFLINE=1: nothing is downloaded.
+Copies that cannot be made now (too little free space, a directory that cannot be written) are not made: the model then runs
+from its checkpoint's own weights, more slowly, and a notice says so at each start. `run` with a prompt answers it and exits;
+without one it is a chat in the terminal (chat_cli.py; /? lists its commands). `stblarge list` shows the models on this machine and whether each is ready. `stblarge doctor` checks the machine
 (and MODEL's files) for what the engine needs and changes nothing (doctor.py). `convert` makes the copies ahead of time.
 """
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -217,7 +219,7 @@ def locate(model, revision):
     return None, looked, partial
 
 
-def fetch_files(model, d, lack, download):
+def fetch_files(model, d, lack):
     """The files `lack` (model.json "files") fetched alone from repo `model` into d, which has the rest: the model's own
     directory (as hf download --local-dir does, at the revision model.json pins), or a snapshot in the Hugging Face cache (into
     that snapshot, at its revision); their bytes. When they cannot be fetched: which files, and the command that fetches them
@@ -226,9 +228,7 @@ def fetch_files(model, d, lack, download):
     rev = os.path.basename(d) if cached else pin(model)[1]
     how = f"hf download {model} {' '.join(lack)}" + (f" --revision {rev}" if rev else "") + ("" if cached else f" --local-dir {d}")
     them = "it" if len(lack) == 1 else "them"
-    if not download:
-        why = f"--no-download is set: the same command without it, or {how}, fetches {them} alone"
-    elif os.environ.get("HF_HUB_OFFLINE", "").upper() in ("1", "ON", "YES", "TRUE"):
+    if os.environ.get("HF_HUB_OFFLINE", "").upper() in ("1", "ON", "YES", "TRUE"):
         why = f"HF_HUB_OFFLINE is set: without it, {how} fetches {them} alone"
     else:
         try:
@@ -244,9 +244,10 @@ def fetch_files(model, d, lack, download):
 ELSEWHERE_HINT = "if it is already downloaded somewhere else (hf download --local-dir, git clone), give that directory: stblarge run DIR"
 
 
-def resolve(model, revision=None, download=True, copies=True, sub="run"):
+def resolve(model, revision=None, copies=True, sub="run"):
     """(checkpoint directory, served name): a local directory as is; a repo id where it already is (locate), else fetched into
-    the Hugging Face cache (after a check of the free space, for the copies too unless copies is False)."""
+    the Hugging Face cache (after a check of the free space: for the download, and for the copies too under stblarge convert;
+    run and serve say when the copies will not fit, unless copies is False)."""
     import run
     if model is None:
         return run.CKPT, None
@@ -257,16 +258,13 @@ def resolve(model, revision=None, download=True, copies=True, sub="run"):
     if found[0]:
         path, where, note, lack = found
         if lack:
-            n = fetch_files(model, path, lack, download)
+            n = fetch_files(model, path, lack)
             say(f"using the local copy of {model} at {path} ({where}{note}), which lacked {', '.join(lack)}: fetched "
                 f"{'it' if len(lack) == 1 else 'them'} alone from Hugging Face ({n:,} bytes); the weights were there")
         else:
             say(f"using the local copy of {model} at {path} ({where}{note}): nothing to download")
         return path, model
     _, looked, partial = found
-    if not download:
-        sys.exit(f"stblarge: {model} is not here whole ({', '.join(looked)}) and --no-download is set: drop --no-download to "
-                 f"fetch it; {ELSEWHERE_HINT}")
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # stblarge's own line (Ticker) instead of a bar per file
     from huggingface_hub import errors, snapshot_download
     import model_registry
@@ -290,14 +288,20 @@ def resolve(model, revision=None, download=True, copies=True, sub="run"):
         need, made = space_gb(steps)
         dl = max((total or 0) - have, 0) / 1e9
         free = free_gb(hub_cache())
-        if free < dl + need:
+        conv = sub == "convert"  # run and serve: copies that do not fit are not made, and the model runs without them
+        hard = dl + need if conv else dl
+        if free < hard:
             temp = sum(s["gb"] for s in steps if s.get("until"))
-            sys.exit(f"stblarge: {model} needs about {dl + need:.0f} GB free in {hub_cache()} and {free:.0f} GB is: about "
-                     f"{dl + need - free:.0f} GB short (the download about {(total or 0) / 1e9:.0f} GB, {have / 1e9:.0f} GB of it already "
+            sys.exit(f"stblarge: {model} needs about {hard:.0f} GB free in {hub_cache()} and {free:.0f} GB is: about "
+                     f"{hard - free:.0f} GB short (the download about {(total or 0) / 1e9:.0f} GB, {have / 1e9:.0f} GB of it already "
                      "there" + (f"; its copies about {made - temp:.0f} GB" + (f" and an intermediate one of {temp:.0f} GB, deletable "
-                                "once made," if temp else "") + " with 100 GB kept free while they are made" if steps else "")
+                                "once made," if temp else "") + " with 100 GB kept free while they are made" if steps and conv else "")
                      + f"). Free some space or set HF_HUB_CACHE to a drive with room, then run {again(sub, model, revision)} again"
-                     + ("; --no-convert needs only the download (it then runs from the checkpoint's own weights, more slowly)" if steps else ""))
+                     + (f"; its copies, which make it faster, need about {need:.0f} GB more" if steps and not conv else ""))
+        if steps and free < dl + need:
+            say(f"{model}: its copies, which make it faster, need about {need:.0f} GB free in {hub_cache()} besides the download, "
+                f"and about {free - dl:.0f} GB will be left: about {dl + need - free:.0f} GB short. It is downloaded and then runs from "
+                "the checkpoint's own weights, more slowly; for the full speed, free that space (or set HF_HUB_CACHE to a drive with room)")
         size = known["download"] if known else "all of its weights" + (f", {total / 1e9:.1f} GB" if total else "")
         say(f"fetching {model} from Hugging Face ({size} the first time; a rerun resumes) into {hub_cache()}"
             + (f", revision {rev[:7]}" if rev else "") + (f"; {partial[0]} is there in part" if partial else ""))
@@ -327,8 +331,9 @@ def resolve(model, revision=None, download=True, copies=True, sub="run"):
             why = f"has no revision {rev!r} on Hugging Face"
         elif isinstance(e, errors.LocalEntryNotFoundError):
             part = bool(partial) or isinstance(e, getattr(errors, "IncompleteSnapshotError", ()))  # a download stopped part of the way
-            why = (f"is {'only partly' if part else 'not'} in the local Hugging Face cache, and "
-                   + ("HF_HUB_OFFLINE is set" if offline else "Hugging Face cannot be reached (check the network)"))
+            why = (f"is {'only partly' if part else 'not'} here ({', '.join(looked)}), and HF_HUB_OFFLINE is set: without it, it is "
+                   "downloaded" if offline else f"is {'only partly' if part else 'not'} in the local Hugging Face cache, and Hugging "
+                   "Face cannot be reached (check the network)")
             if model not in repos:
                 why += f"; it is also not one of the models here ({', '.join(repos)}): check the name"
             else:
@@ -368,9 +373,10 @@ def remote_sha(model):
 
 
 # ---- the copies, made when missing
-def ensure_copies(path, model, revision, sub, convert=True):
+def ensure_copies(path, model, revision, sub):
     """Before a load: one line on what the model's recipe copies are; those not made yet are made now (make_copies), after a
-    check of the free space; convert False: the box warn_copies gives instead (the engine reads the checkpoint, more slowly)."""
+    check of the free space and of their directory. When they cannot be made now (blocked), the box warn_copies gives (the
+    engine reads the checkpoint, more slowly), and its one-line form is returned; None when every copy is read."""
     import model_registry
     ckpt = os.path.abspath(path).rstrip("/")
     steps = model_registry.entry(model_registry.model_type(path), path).get("convert") or []
@@ -383,22 +389,22 @@ def ensure_copies(path, model, revision, sub, convert=True):
     stale = [(s, why) for s, st, why in state if st == "stale" and not _elsewhere(s)]
     if not todo and not stale:
         return say(f"{name}: its copies are made ({', '.join(made) or 'none needed here'}): nothing to convert")
-    if not convert or stale:
-        if stale and convert:
-            for s, why in stale:
-                say(f"{ckpt}{s['copy']} ({s['name']}): {why}; {STALE_HINT}")
-            sys.exit(9)
-        return warn_copies(path, model, revision)
+    if stale:
+        for s, why in stale:
+            say(f"{ckpt}{s['copy']} ({s['name']}): {why}; {STALE_HINT}")
+        sys.exit(9)
     lock = take_lock(ckpt, sub, model, revision)
     need, gb = space_gb(todo)
     have = sum(disk_bytes(ckpt + s["copy"]) for s in todo) / 1e9
     free = free_gb(os.path.dirname(ckpt))
     temp = [s for s in todo if s.get("until")]
-    if free < need - have:
-        sys.exit(f"stblarge: {name}: its copies need about {need - have:.0f} GB free in {os.path.dirname(ckpt)} and {free:.0f} GB "
-                 f"is: about {need - have - free:.0f} GB short (they take about {max(gb - have, 0):.0f} GB; the converters keep 100 GB "
-                 f"free). Free some space, then run {again(sub, model, revision)} again; or add --no-convert: it then runs from "
-                 f"{meanwhile(ckpt, todo)}, more slowly")
+    no = blocked(ckpt, todo, free, model, revision)
+    if no:
+        os.close(lock)
+        names = [s["name"] for s in todo if not s.get("until")]
+        warn_copies(path, model, revision, *no[:2])
+        return (f"slower than the published speeds: its copies {', '.join(names)} are not made ({no[0]}); it reads "
+                f"{meanwhile(ckpt, todo)} in their place") if names else None
     what = ", ".join(f"{s['name']} about {s['gb']:.{0 if s['gb'] >= 10 else 1}f} GB" for s in todo)
     later = f"; {', '.join(s['name'] for s in temp)} can be deleted once the later copies are made" if temp else ""
     say(f"{name}: making its copies now ({what}, beside {ckpt}; {free:.0f} GB free, about {max(need - have, 0):.0f} GB needed{later}). "
@@ -494,17 +500,18 @@ def make_copies(ckpt, todo, model, revision, sub, quiet):
 
 class Prepare:
     """What serve does before its engine loads (in its loading thread, the port answering 503 meanwhile): the checkpoint found
-    or fetched, the copies made; cancel() stops a converter still running when serve exits first."""
+    or fetched, the copies made; cancel() stops a converter still running when serve exits first. slow: ensure_copies' line when
+    copies are not read (serve shows it on /health and in its "listening on" line)."""
 
     def __init__(self, a):
-        self.a = a
+        self.a, self.slow = a, None
 
     def __call__(self):
         import run
         a = self.a
-        path, _ = resolve(a.model, a.revision, not a.no_download, not a.no_convert, "serve")
+        path, _ = resolve(a.model, a.revision, sub="serve")
         path = run.use_model(path)
-        ensure_copies(path, a.model, a.revision, "serve", not a.no_convert)
+        self.slow = ensure_copies(path, a.model, a.revision, "serve")
         return path
 
     @staticmethod
@@ -518,15 +525,13 @@ def serve(argv):
     ap = argparse.ArgumentParser(prog="stblarge serve", add_help=False)
     ap.add_argument("model", nargs="?")
     ap.add_argument("--revision")
-    ap.add_argument("--no-download", action="store_true")
-    ap.add_argument("--no-convert", action="store_true")
     a, rest = ap.parse_known_args(argv)
     import serve as srv
     if "-h" in rest or "--help" in rest:  # before resolve: no download, no load
-        print("usage: stblarge serve [MODEL] [--revision REV] [--no-download] [--no-convert] [the serve.py options below]\n\n"
-              "--no-download: a model that is not here is an error (no download); --no-convert: copies not made are not made\n"
-              "(it runs from the checkpoint's own weights, more slowly). The model is found, fetched and converted after the port\n"
-              "opens; until it is loaded every endpoint answers 503.\n")
+        print("usage: stblarge serve [MODEL] [--revision REV] [the serve.py options below]\n\n"
+              "The model is found, fetched and converted after the port opens; until it is loaded every endpoint answers 503.\n"
+              "HF_HUB_OFFLINE=1: nothing is downloaded. Copies that cannot be made now are not made: it then runs from the\n"
+              "checkpoint's own weights, more slowly, and says so at the start, in its \"listening on\" line and on /health.\n")
         sys.argv = ["stblarge serve", *rest]
         return srv.main()
     repo = a.model is not None and not (os.path.isdir(os.path.expanduser(a.model)) or a.model.startswith((".", "/", "~"))
@@ -638,9 +643,6 @@ def chat(argv):
     ap.add_argument("--prefill-chunk-s", type=float, default=3.0, metavar="S",
                     help="a long prompt goes in pieces of about S seconds, so Ctrl+C stops it within about S seconds; the output is "
                     "the same as one call, and each piece adds a fixed part of a prefill pass (0: one call)")
-    ap.add_argument("--no-download", action="store_true", help="a model that is not here is an error (no download)")
-    ap.add_argument("--no-convert", action="store_true", help="copies not made are not made now (it runs from the checkpoint's own "
-                    "weights, more slowly)")
     ap.add_argument("--lib", default=os.path.join(HERE, "libstbl.so"))
     ap.add_argument("--state-dir", default=os.path.expanduser("~/.cache/stblarge"))
     a = ap.parse_intermixed_args(argv)  # (the prompt's words may follow options: some 3.12 releases' parse_args refuse that)
@@ -650,10 +652,10 @@ def chat(argv):
     prompt = chat_cli.prompt_of(a)  # before the load: an empty pipe is said at once
     import run
     run.check_lib(a.lib)  # before a download or a conversion
-    path, repo = resolve(a.model, a.revision, not a.no_download, not a.no_convert)
+    path, repo = resolve(a.model, a.revision)
     import serve as srv
     srv.CKPT = run.use_model(path)
-    ensure_copies(srv.CKPT, a.model, a.revision, "run", not a.no_convert)
+    ensure_copies(srv.CKPT, a.model, a.revision, "run")
     if prompt == "":
         say(f"no prompt (stdin was empty, and no PROMPT or -p): the model is ready; {again('run', a.model, a.revision)} \"PROMPT\" answers one")
         sys.exit(2)
@@ -738,7 +740,12 @@ def list_models(argv):
         made = [s for s, st, _ in state if st == "done"]
         spare = [s for s, st, _ in state if st == "not needed" and os.path.isdir(d + s["copy"])]
         spare += [o for s, st, _ in state if st == "done" for o in s.get("older", []) if os.path.isdir(d + o["copy"])]
+        fresh = [s for s, st, _ in state if st == "to do" and not _elsewhere(s)]
+        no = not miss and len(fresh) == len(todo) and todo and blocked(d.rstrip("/"), fresh, free_gb(os.path.dirname(d.rstrip("/"))),
+                                                                        repo or d, None)  # (a stale copy: run stops instead)
         ready = (f"no: download not whole ({len(miss)} files missing; stblarge run {repo or d} resumes it)" if miss
+                 else f"yes, more slowly than the published speeds: its copies ({', '.join(todo)}) are not made, and cannot be now "
+                      f"({no[0]})" if no
                  else f"yes, after its copies are made ({', '.join(todo)}; stblarge run makes them)" if todo else "yes")
         copies = ", ".join(f"{s['name']} {disk_bytes(d + s['copy']) / 1e9:.1f} GB" for s in made) or ("none needed" if not steps else "none made")
         if spare:
@@ -936,21 +943,42 @@ def again(sub, model, revision):
 STALE_HINT = "this is an old or incomplete copy: move that directory away (or delete it), and stblarge convert makes it again"
 
 
-def warn_copies(path, model, revision):
+def blocked(ckpt, todo, free, model, revision, writable=lambda p: os.access(p, os.W_OK)):
+    """Why the copies todo cannot be made now, what makes them, and the GB short: (why, how, short or None); None when they can.
+    free: the GB free beside the checkpoint; writable: the test of a directory (their parent, and those of them already begun)."""
+    where = os.path.dirname(ckpt)
+    ro = next((p for p in [where, *(ckpt + s["copy"] for s in todo if os.path.isdir(ckpt + s["copy"]))] if not writable(p)), None)
+    if ro:
+        return (f"{ro} cannot be written here", "make it writable and run the same command again (it makes them first), or make "
+                f"them where it can be written ({again('convert', model, revision)}; for a directory mounted into a container, on the "
+                "host) and give the engine those copies beside the checkpoint", None)
+    need, _ = space_gb(todo)
+    have = sum(disk_bytes(ckpt + s["copy"]) for s in todo) / 1e9
+    if free < need - have:
+        short = max(math.ceil(need - have - free - 1e-3), 1)  # whole GB, up (not up past a MB's rounding of the free space)
+        return (f"making them needs about {need - have:.0f} GB free in {where}, with the 100 GB the converters keep free, and "
+                f"{free:.0f} GB is: about {short} GB short", f"free about {short} GB there, then run the same command again: it makes "
+                f"them first ({again('convert', model, revision)} makes them ahead of time)", short)
+    return None
+
+
+def warn_copies(path, model, revision, why=None, how=None):
     """Before a load: a box on stderr naming each copy of the model's recipe that is not made or is stale (the engine then reads an
-    older copy made in its place or the checkpoint's own weights, more slowly, or refuses the stale copy) and the command that
-    makes them."""
+    older copy made in its place or the checkpoint's own weights, more slowly, or refuses the stale copy), why they are not made
+    now and what makes them (blocked; by default the command that makes them)."""
     import model_registry
     steps = model_registry.entry(model_registry.model_type(path), path).get("convert") or []
     ckpt = os.path.abspath(path).rstrip("/")
     bad = [(s, st, why) for s, st, why in copies_state(ckpt, steps) if st in ("to do", "stale") and not s.get("until") and not _elsewhere(s)]
     if bad:
         bar = "!" * 100
-        print("\n".join([bar, "stblarge: this model has copies that make it faster, and these are not made yet or not usable:",
-                         *[f"  {ckpt}{s['copy']} ({s['name']})" + (f": {why}; {STALE_HINT}" if st == "stale" else "") for s, st, why in bad],
-                         f"It runs from {meanwhile(ckpt, [s for s, st, _ in bad if st == 'to do'])} instead, more slowly. "
-                         "To make the copies (once):",
-                         f"  {again('convert', model, revision)}", bar]), file=sys.stderr, flush=True)
+        print("\n".join([bar, "stblarge: this run is slower than the published speeds (the README's), which are measured with every copy "
+                         "made.", "This model has copies that make it faster, and these are not made yet or not usable:",
+                         *[f"  {ckpt}{s['copy']} ({s['name']})" + (f": {w}; {STALE_HINT}" if st == "stale" else "") for s, st, w in bad],
+                         f"It runs from {meanwhile(ckpt, [s for s, st, _ in bad if st == 'to do'])} instead, more slowly."
+                         + (f" They are not made now: {why}." if why else ""),
+                         f"For the full speed, {how}." if how else "To make the copies (once):",
+                         *([] if how else [f"  {again('convert', model, revision)}"]), bar]), file=sys.stderr, flush=True)
 
 
 def convert_model(argv):

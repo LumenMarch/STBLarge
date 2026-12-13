@@ -7,7 +7,9 @@ services:
     build: .
     image: stblarge
     # STBL_MODEL: a model directory on the host, mounted read-only at the same path
-    command: ["serve", "${STBL_MODEL:?set STBL_MODEL}", "--host", "0.0.0.0", "--port", "8008", "--no-download", "--no-convert"]
+    command: ["serve", "${STBL_MODEL:?set STBL_MODEL}", "--host", "0.0.0.0", "--port", "8008"]
+    environment:
+      HF_HUB_OFFLINE: "1"   # nothing is downloaded
     user: "${STBL_UID:-1000}:${STBL_GID:-1000}"
     init: true            # docker stop ends the server in about 2 s
     hostname: stblarge    # the read-speed calibration is kept per host name
