@@ -31,23 +31,29 @@ struct GvBlock {
 };
 
 // Switches (read at the open; vision_tower.cpp gv_switches, which refuses a value outside its range):
-//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 .. 4 (4 the default): vision_kernels.cu's attention for
+//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 .. 5 (4 the default): vision_kernels.cu's attention for
 //                      head dim 64 (stbl_gv_attn_v's variants: 1 8 warps, 2 4 warps of 32 rows, 3 4 warps with cp.async, 4 8 warps
-//                      with cp.async), per query row the arithmetic of kernels_vattn.cu's mode 3, so its bits
+//                      with cp.async, 5 the same with K and V as two copy groups), per query row the arithmetic of kernels_vattn.cu's
+//                      mode 3, so its bits
 //   STBL_GV_ATTN       the Qwen tower's mode when not fast, 1 to 4 (1 kv_attention's fp32 arithmetic by tiles; 3 the BF16
 //                      tensor-core form in FlashAttention-2's order, the official sdpa's backend on this GPU:
 //                      pytorch_flash::flash_fwd_kernel, recorded from the official run)
 //   STBL_GV_GEMM       1 the tiled GEMM, 0 the one-warp form: the same sums in the same order, so the same bits
-//   STBL_GV_GEMM_GROUP the tiled GEMM's raster, >= 1: g M tiles take the N tiles in turn (4 the default; 1 an M tile's N tiles in a row)
+//   STBL_GV_GEMM_GROUP the tiled GEMM's raster, >= 1: g M tiles take the N tiles in turn (4 the default; 1 an M tile's N tiles in a row);
+//                      0: by shape, each GEMM its own g from its sizes and the L2's (gv_group)
+//   STBL_GV_GEMM_ASYNC 1: the GEMMs on BF16 inputs (STBL_GV_XBF 1, 2) take x's and W's tiles by cp.async; 0 (the default) registers
 //   STBL_GV_XBF        the GEMMs' inputs after the norms, the attention and the SwiGLU: 0 fp32; 1 converted to BF16 by a pass of
 //                      their own; 2 (the default) written as BF16 by the step that makes them (the tiled form only)
+//   STBL_GV_UPLOAD     the patches' way to the device: 0 (the default) cudaMemcpyAsync from the caller's memory; 1 through a page-
+//                      locked buffer of the tower's own (made at the first encode that needs it, given back at the close); 2 read
+//                      by the conversion kernel from the caller's memory when the device can read pageable memory, else as 1
 //   STBL_GV_PROFILE    1: each encode's phases timed with events (stbl_gv_last_profile)
 // Every setting gives the same bits.
 // The defaults (measured: each of these arms bit-equal to the previous default at every stage of 11
 // images and faster on screen-1280x860 and big-4000x3000 — group 4 0.2003 / 2.6906 s, fast_attn 4 0.1921 / 2.2313 s, xbf 2
 // 0.1909 / 2.6437 s against 0.2079 / 2.7241 s; the fastest of its switch's arms): group 4, fast_attn 4, xbf 2.
 struct GvSwitch {
-    int attn = 3, gemm = 1, fast_attn = 4, profile = 0, xbf = 2, group = 4;
+    int attn = 3, gemm = 1, fast_attn = 4, profile = 0, xbf = 2, group = 4, gasync = 0, upload = 0;
 };
 
 struct GvTower {
@@ -61,6 +67,7 @@ struct GvTower {
     GvSwitch sw;
     cudaStream_t st = nullptr;
     void *owned = nullptr;  // vision_tower.cpp's allocations (stbl_gv_close gives them back)
+    int l2 = 0, pageable = 0;  // the device's L2 bytes (STBL_GV_GEMM_GROUP 0) and whether it reads pageable memory (STBL_GV_UPLOAD 2)
 };
 
 extern "C" {
@@ -71,8 +78,10 @@ extern "C" {
 // 8, y [n][w] = the clamped SwiGLU of kind 1's gate and up values (the tiled form in its epilogue; the one-warp form writes kind 1 into
 // res [n][2 w] and then pairs them: the same values). k % 8 == 0, rows % 8 == 0 (kind 3: % 16).
 void stbl_gv_linear(float *y, const GvLinear *l, const float *x, const float *res, int n, int kind, int tiled, cudaStream_t st);
-// the tiled form (raster group >= 1) on x as BF16 bits xb [n][k]: kinds 1, 2, 3 into y; kind 3 into yb as BF16 bits when y is null.
-void stbl_gv_linear_b(float *y, uint16_t *yb, const GvLinear *l, const uint16_t *xb, const float *res, int n, int kind, int group, cudaStream_t st);
+// the tiled form (raster group >= 1) on x as BF16 bits xb [n][k]: kinds 1, 2, 3 into y; kind 3 into yb as BF16 bits when y is null;
+// async 1: x's and W's tiles by cp.async (the same bits).
+void stbl_gv_linear_b(float *y, uint16_t *yb, const GvLinear *l, const uint16_t *xb, const float *res, int n, int kind, int group, int async,
+                      cudaStream_t st);
 void stbl_gv_f2b(uint16_t *y, const float *x, size_t count, cudaStream_t st);  // BF16 values in fp32 -> their bits (count % 8 == 0)
 void stbl_gv_rmsnorm_b(uint16_t *yb, const float *x, const uint16_t *w, int n, int dim, float eps, cudaStream_t st);  // stbl_gv_rmsnorm into BF16 bits
 // Glm5NextRMSNorm (1569-1583) on rows of dim: v = mean of x^2 (fp32), y = bf16(w x bf16(x rsqrt(v + eps))).

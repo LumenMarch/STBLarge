@@ -60,6 +60,17 @@ struct KgG {
     uint16_t *yb;        // kind 3 into BF16 bits (stbl_gv_linear_b with a BF16 output) in place of y
 };
 
+// cp.async (sm_80+, PTX ISA 7.0; the form stbl/pf_fp8gemm.cu q8_cp16 uses): 16 bytes global -> shared without registers; src-size 0
+// writes 16 zero bytes (rows past the end, as the register path's zero chunks). kg_cp_wait<N>: until at most N groups are pending.
+__device__ __forceinline__ void kg_cp16(void *smem, const void *gmem, bool in) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(gmem), "r"(in ? 16 : 0));
+}
+__device__ __forceinline__ void kg_cp_commit() { asm volatile("cp.async.commit_group;"); }
+template <int N>
+__device__ __forceinline__ void kg_cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void kg_cp_wait0() { kg_cp_wait<0>(); }
+
 // the clamped SwiGLU of one gate and one up value (BF16 values): Glm5NextVisionMLP / PatchMerger 1536-1542, 1557-1565
 __device__ __forceinline__ float kg_swiglu1(float gate, float up, float limit) {
     const float g = fminf(gate, limit), u = fmaxf(fminf(up, limit), -limit);
@@ -136,7 +147,9 @@ __device__ __forceinline__ void kg_tile(const KgG &g, int &m0, int &n0) {
     m0 = (first + r % gs) * kTM, n0 = (r / gs) * kTN;
 }
 
-template <int kKind, bool kXb = false, bool kYb = false>
+// kAsync (with kXb: both operands BF16 in memory): x's and W's tiles by cp.async straight into the other shared tile (no prefetch
+// registers; the same layout, rows past the end zero-filled), two stages, BK 32. The same operands, so the same bits.
+template <int kKind, bool kXb = false, bool kYb = false, bool kAsync = false>
 __global__ void __launch_bounds__(256) kg_gemm_tiled(KgG g) {
     pdl_wait();
     __shared__ __align__(16) uint16_t As[2][kTM][kTS];
@@ -195,13 +208,31 @@ __global__ void __launch_bounds__(256) kg_gemm_tiled(KgG g) {
             d[0] = rb[i].x, d[1] = rb[i].y, d[2] = rb[i].z, d[3] = rb[i].w;
         }
     };
+    auto issue = [&](int k0, int buf) {  // kAsync: 2 chunks of 8 a thread for x and for W
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int idx = tid + i * 256, row = idx >> 2, kc = (idx & 3) * 8, m = m0 + row, r = n0 + row, kk = k0 + kc;
+            const bool ia = m < g.n && kk < g.k, ib = r < g.rows && kk < g.k;
+            kg_cp16(&As[buf][row][kc], g.xb + (ia ? (size_t)m * g.k + kk : 0), ia);
+            kg_cp16(&Bs[buf][row][kc], g.w + (ib ? (size_t)r * g.k + kk : 0), ib);
+        }
+        kg_cp_commit();
+    };
     const int steps = (g.k + kTK - 1) / kTK;
-    fetch(0);
-    stash(0);
+    if (kAsync) {
+        issue(0, 0);
+        kg_cp_wait0();
+    } else {
+        fetch(0);
+        stash(0);
+    }
     __syncthreads();
     for (int s = 0; s < steps; s++) {
         const int cur = s & 1;
-        if (s + 1 < steps) fetch((s + 1) * kTK);
+        if (s + 1 < steps) {
+            if (kAsync) issue((s + 1) * kTK, cur ^ 1);  // (the other tile was last read before the previous step's barrier)
+            else fetch((s + 1) * kTK);
+        }
 #pragma unroll
         for (int kk = 0; kk < kTK; kk += 16) {
             if (s * kTK + kk >= g.k) break;  // past the end (k % 32 == 8, 16 or 24): a chunk of zeros is not run (the one-warp form stops too)
@@ -218,7 +249,10 @@ __global__ void __launch_bounds__(256) kg_gemm_tiled(KgG g) {
 #pragma unroll
                 for (int j = 0; j < 8; j++) kg_mma(c[i][j], a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
         }
-        if (s + 1 < steps) stash(cur ^ 1);
+        if (s + 1 < steps) {
+            if (kAsync) kg_cp_wait0();
+            else stash(cur ^ 1);
+        }
         __syncthreads();
     }
     if (kKind == 3) {  // SwiGLU pairs: rows interleaved by 8 (gate rows 8q .. 8q + 7, then up's), n-tiles j (gate) and j + 1 (up) one pair
@@ -433,22 +467,15 @@ __global__ void __launch_bounds__(32 * kAW) kg_attn64(float *o, const uint16_t *
     }
 }
 
-// cp.async (sm_80+, PTX ISA 7.0): 16 bytes global -> shared without registers; src-size 0 writes 16 zero bytes (the keys past a
-// segment's end, as the register path's zero chunks)
-__device__ __forceinline__ void kg_cp16(void *smem, const void *gmem, bool in) {
-    const unsigned a = (unsigned)__cvta_generic_to_shared(smem);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(gmem), "r"(in ? 16 : 0));
-}
-__device__ __forceinline__ void kg_cp_commit() { asm volatile("cp.async.commit_group;"); }
-__device__ __forceinline__ void kg_cp_wait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
-
 // kg_attn64's attention with kW warps for the same 128 queries a block: kW 8, a warp its 16 rows (kg_attn64's layout); kW 4, a warp
 // 32 rows as two halves of 16 (rows q0 + 32 w + 16 hh + g, + 8), the K and V fragments of a tile loaded once for both halves.
 // Every row's arithmetic is kg_attn64's text (the same tiles in the same order, the same MMA chains, lane sums, exp2f, roundings),
 // so the output is its bit for bit (stbl_gv_attn_check). kAsync: the next tile by cp.async straight into the other shared tile
 // (no prefetch registers); else read into registers while this one is computed, as kg_attn64. kOb: the output as BF16 bits
 // (o16 [n][heads][64]) in place of o (the next GEMM's BF16 input).
-template <int kW, bool kAsync, bool kOb>
+// kSplit (with kAsync): the next tile's K and V as two cp.async groups; this tile's PV waits for its V only, the tile's end for the next
+// K only, so the next V's copy runs under the next S and softmax (one barrier more a tile). The same operands, so the same bits.
+template <int kW, bool kAsync, bool kOb, bool kSplit = false>
 __global__ void __launch_bounds__(32 * kW) kg_attn(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
     pdl_wait();
     constexpr int H = kAQ / (16 * kW), kCh = kAK * (kAD / 8) / (32 * kW), kC = kAD / 16;
@@ -501,7 +528,7 @@ __global__ void __launch_bounds__(32 * kW) kg_attn(float *o, uint16_t *o16, cons
             *(uint4 *)&vs[b][j * kAKs + d0] = rv[kAsync ? 0 : i];
         }
     };
-    auto issue = [&](int it, int b) {  // cp.async (the async form)
+    auto issue = [&](int it, int b) {  // cp.async (the async form); kSplit: K's group, then V's
         const int t0 = j0 + kAK * (tiles - 1 - it), nk = min(kAK, j1 - t0);
 #pragma unroll
         for (int i = 0; i < kCh; i++) {
@@ -509,9 +536,18 @@ __global__ void __launch_bounds__(32 * kW) kg_attn(float *o, uint16_t *o16, cons
             const bool in = j < nk;
             const size_t row = (size_t)(t0 + (in ? j : 0)) * kAD + d0;
             kg_cp16(&ks[b][j * kAKs + d0], K + row, in);
-            kg_cp16(&vs[b][j * kAKs + d0], Vv + row, in);
+            if (!kSplit) kg_cp16(&vs[b][j * kAKs + d0], Vv + row, in);
         }
         kg_cp_commit();
+        if (kSplit) {
+#pragma unroll
+            for (int i = 0; i < kCh; i++) {
+                const int idx = tid + i * 32 * kW, j = idx >> 3, d0 = (idx & 7) * 8;
+                const bool in = j < nk;
+                kg_cp16(&vs[b][j * kAKs + d0], Vv + (size_t)(t0 + (in ? j : 0)) * kAD + d0, in);
+            }
+            kg_cp_commit();
+        }
     };
     const int mi = lane >> 3, mr = lane & 7;
     if (kAsync) {
@@ -584,6 +620,11 @@ __global__ void __launch_bounds__(32 * kW) kg_attn(float *o, uint16_t *o16, cons
                     for (int e = 0; e < 4; e++) acc[hh][u][e] = __fmul_rn(acc[hh][u][e], cf[hh][e >> 1]);
             }
         }
+        if (kSplit) {  // this tile's V (pending behind it: the next K and V when issued)
+            if (it + 1 < tiles) kg_cp_wait<2>();
+            else kg_cp_wait<0>();
+            __syncthreads();
+        }
 #pragma unroll
         for (int kc = 0; kc < kAK / 16; kc++) {
             uint32_t a[H][4];
@@ -604,7 +645,8 @@ __global__ void __launch_bounds__(32 * kW) kg_attn(float *o, uint16_t *o16, cons
             }
         }
         if (it + 1 < tiles) {
-            if (kAsync) kg_cp_wait0();
+            if (kSplit) kg_cp_wait<1>();  // the next K (its V still in flight)
+            else if (kAsync) kg_cp_wait0();
             else stash(cur ^ 1);
         }
         __syncthreads();
@@ -845,7 +887,7 @@ extern "C" void stbl_gv_linear(float *y, const GvLinear *l, const float *x, cons
 }
 
 extern "C" void stbl_gv_linear_b(float *y, uint16_t *yb, const GvLinear *l, const uint16_t *xb, const float *res, int n, int kind, int group,
-                                 cudaStream_t st) {
+                                 int async, cudaStream_t st) {
     if (l->rows <= 0 || l->rows % 8 || l->k <= 0 || l->k % 8 || kind < 1 || kind > 3 || (kind == 2) != (res != nullptr) ||
         (kind == 3 && l->rows % 16) || (yb != nullptr) != (kind == 3 && !y) || group < 1)
         throw std::runtime_error("stbl_gv_linear_b: shape " + std::to_string(l->rows) + " x " + std::to_string(l->k) + " / kind " + std::to_string(kind));
@@ -853,6 +895,13 @@ extern "C" void stbl_gv_linear_b(float *y, uint16_t *yb, const GvLinear *l, cons
     KgG g = {};
     g.y = y, g.yb = yb, g.xb = xb, g.res = res, g.w = l->w, g.bias = l->bias, g.rows = l->rows, g.k = l->k, g.n = n, g.limit = l->limit, g.group = group;
     const dim3 grid((unsigned)GRID(g.rows, kTN), (unsigned)GRID(g.n, kTM));
+    if (async) {
+        if (kind == 1) launch(kg_gemm_tiled<1, true, false, true>, grid, 256, 0, st, g);
+        else if (kind == 2) launch(kg_gemm_tiled<2, true, false, true>, grid, 256, 0, st, g);
+        else if (yb) launch(kg_gemm_tiled<3, true, true, true>, grid, 256, 0, st, g);
+        else launch(kg_gemm_tiled<3, true, false, true>, grid, 256, 0, st, g);
+        return;
+    }
     if (kind == 1) launch(kg_gemm_tiled<1, true>, grid, 256, 0, st, g);
     else if (kind == 2) launch(kg_gemm_tiled<2, true>, grid, 256, 0, st, g);
     else if (yb) launch(kg_gemm_tiled<3, true, true>, grid, 256, 0, st, g);
@@ -903,7 +952,10 @@ extern "C" void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint1
                                 : launch(kg_attn<4, true, false>, grid, 128, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     if (variant == 4) return ob ? launch(kg_attn<8, true, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
                                 : launch(kg_attn<8, true, false>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
-    throw std::runtime_error("stbl_gv_attn_v: variant " + std::to_string(variant) + " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async)");
+    if (variant == 5) return ob ? launch(kg_attn<8, true, true, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
+                                : launch(kg_attn<8, true, false, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
+    throw std::runtime_error("stbl_gv_attn_v: variant " + std::to_string(variant) +
+                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart)");
 }
 
 extern "C" void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,
@@ -983,7 +1035,10 @@ extern "C" int stbl_gv_gemm_check(int n, int rows, int k, int kind, uint32_t see
         kg_fill16<<<(unsigned)GRID((size_t)rows, 256), 256, 0, st>>>(bias, (size_t)rows, seed ^ 0x165667b1u);
         GvLinear l;
         l.rows = rows, l.k = k, l.w = w, l.bias = (kind == 3 || kind == 5) ? nullptr : bias, l.limit = 0.5f;  // a limit the random values cross
-        // kinds 6, 7, 8, 9: 1, 2, 4 and 4 with the BF16 output, the tiled form on x as BF16 bits (stbl_gv_linear_b)
+        // kinds 6, 7, 8, 9: 1, 2, 4 and 4 with the BF16 output, the tiled form on x as BF16 bits (stbl_gv_linear_b); 10 .. 13: the same
+        // by cp.async
+        const int as = kind >= 10 ? 1 : 0;
+        if (as) kind -= 4;
         const bool xbf = kind >= 6;
         const int kd = kind == 3 ? 1 : kind == 6 ? 1 : kind == 7 ? 2 : kind >= 8 ? 3 : kind >= 4 ? 3 : kind;
         const size_t outn = (size_t)n * (kd == 3 ? rows / 2 : rows);
@@ -996,14 +1051,14 @@ extern "C" int stbl_gv_gemm_check(int n, int rows, int k, int kind, uint32_t see
         auto fast = [&]() {
             if (!xbf) return stbl_gv_linear(y1, &l, x, r1, n, kd, grp, st);
             stbl_gv_f2b(xb, x, (size_t)n * k, st);  // (outside the timed region: the warm-up converts the same x)
-            if (kind == 9) stbl_gv_linear_b(nullptr, yb, &l, xb, nullptr, n, 3, grp, st);
-            else stbl_gv_linear_b(y1, nullptr, &l, xb, r1, n, kd, grp, st);
+            if (kind == 9) stbl_gv_linear_b(nullptr, yb, &l, xb, nullptr, n, 3, grp, as, st);
+            else stbl_gv_linear_b(y1, nullptr, &l, xb, r1, n, kd, grp, as, st);
         };
         fast();  // warm-up
         stbl_gv_linear(y0, &l, x, r0, n, kd, 0, st);
         kg_ck(cudaEventRecord(e0, st), "event");
-        if (xbf && kind == 9) stbl_gv_linear_b(nullptr, yb, &l, xb, nullptr, n, 3, grp, st);
-        else if (xbf) stbl_gv_linear_b(y1, nullptr, &l, xb, r1, n, kd, grp, st);
+        if (xbf && kind == 9) stbl_gv_linear_b(nullptr, yb, &l, xb, nullptr, n, 3, grp, as, st);
+        else if (xbf) stbl_gv_linear_b(y1, nullptr, &l, xb, r1, n, kd, grp, as, st);
         else stbl_gv_linear(y1, &l, x, r1, n, kd, grp, st);
         kg_ck(cudaEventRecord(e1, st), "event");
         if (kind == 9) kg_b2f<<<(unsigned)GRID(outn, 256), 256, 0, st>>>(y1, yb, outn);
@@ -1104,23 +1159,27 @@ static std::string kg_info1(const char *name, K k, int threads) {
 }
 
 extern "C" int stbl_gv_kernel_info(char *out, int len) {
-    int dev = 0, sms = 0, regs = 0, smem = 0, thr = 0, l2 = 0;
+    int dev = 0, sms = 0, regs = 0, smem = 0, thr = 0, l2 = 0, pageable = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     cudaDeviceGetAttribute(&regs, cudaDevAttrMaxRegistersPerMultiprocessor, dev);
     cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
     cudaDeviceGetAttribute(&thr, cudaDevAttrMaxThreadsPerMultiProcessor, dev);
     cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-    char d[256];
-    snprintf(d, sizeof d, "{\"device\": {\"sms\": %d, \"regs_per_sm\": %d, \"shared_per_sm\": %d, \"threads_per_sm\": %d, \"l2_bytes\": %d}, \"kernels\": {",
-             sms, regs, smem, thr, l2);
+    cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, dev);
+    char d[320];
+    snprintf(d, sizeof d, "{\"device\": {\"sms\": %d, \"regs_per_sm\": %d, \"shared_per_sm\": %d, \"threads_per_sm\": %d, \"l2_bytes\": %d, "
+             "\"pageable_memory_access\": %d}, \"kernels\": {", sms, regs, smem, thr, l2, pageable);
     std::string s = d;
     const std::string parts[] = {
         kg_info1("kg_gemm_tiled<1>", kg_gemm_tiled<1>, 256), kg_info1("kg_gemm_tiled<3>", kg_gemm_tiled<3>, 256),
         kg_info1("kg_gemm_tiled<1,xb>", kg_gemm_tiled<1, true>, 256), kg_info1("kg_gemm_tiled<3,xb,yb>", kg_gemm_tiled<3, true, true>, 256),
         kg_info1("kg_attn64", kg_attn64, 32 * kAW), kg_info1("kg_attn<8,async>", kg_attn<8, true, false>, 256),
         kg_info1("kg_attn<4>", kg_attn<4, false, false>, 128), kg_info1("kg_attn<4,async>", kg_attn<4, true, false>, 128),
-        kg_info1("kg_attn<4,async,ob>", kg_attn<4, true, true>, 128), kg_info1("kg_qkrope_pack", kg_qkrope_pack, 256),
+        kg_info1("kg_attn<4,async,ob>", kg_attn<4, true, true>, 128), kg_info1("kg_attn<8,async,ob>", kg_attn<8, true, true>, 256),
+        kg_info1("kg_attn<8,async,split>", kg_attn<8, true, false, true>, 256), kg_info1("kg_attn<8,async,ob,split>", kg_attn<8, true, true, true>, 256),
+        kg_info1("kg_gemm_tiled<1,xb,async>", kg_gemm_tiled<1, true, false, true>, 256),
+        kg_info1("kg_gemm_tiled<3,xb,yb,async>", kg_gemm_tiled<3, true, true, true>, 256), kg_info1("kg_qkrope_pack", kg_qkrope_pack, 256),
         kg_info1("kg_rmsnorm", kg_rmsnorm<false>, 256)};
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) s += (i ? ", " : "") + parts[i];
     s += "}}";

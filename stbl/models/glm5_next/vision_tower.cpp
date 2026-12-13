@@ -39,6 +39,8 @@ struct GvOwned {
     size_t bytes = 0;
     void *ws = nullptr;
     size_t ws_bytes = 0;
+    void *pin = nullptr;  // STBL_GV_UPLOAD 1, 2: the page-locked stage of the patches (in the ledger with the device bytes)
+    size_t pin_bytes = 0;
     double prof[6] = {-1, -1, -1, -1, -1, -1};
 };
 
@@ -67,7 +69,14 @@ void *gv_up(GvOwned &o, const void *src, size_t bytes) {
     return d;
 }
 
-void gv_release(GvOwned &o) {  // the weights and the workspace
+void gv_pin_free(GvOwned &o) {
+    if (!o.pin) return;
+    cudaFreeHost(o.pin);
+    g_bytes -= (long long)o.pin_bytes, g_blocks -= 1;
+    o.pin = nullptr, o.pin_bytes = 0;
+}
+
+void gv_release(GvOwned &o) {  // the weights, the workspace and the page-locked stage
     size_t total = 0;
     for (void *p : o.dev) cudaFree(p);
     total = o.bytes;
@@ -75,6 +84,7 @@ void gv_release(GvOwned &o) {  // the weights and the workspace
     o.dev.clear(), o.bytes = 0;
     gv_free(o.ws, o.ws_bytes);
     o.ws = nullptr, o.ws_bytes = 0;
+    gv_pin_free(o);
 }
 
 const StTensor &gv_need(const StDir &f, const std::string &name, size_t count) {
@@ -137,13 +147,28 @@ void gv_switches(GvSwitch &s, int hd) {
     const GvSwitch d;
     s.attn = gv_env("STBL_GV_ATTN", d.attn), s.gemm = gv_env("STBL_GV_GEMM", d.gemm), s.group = gv_env("STBL_GV_GEMM_GROUP", d.group);
     s.fast_attn = gv_env("STBL_GV_FAST_ATTN", d.fast_attn), s.profile = gv_env("STBL_GV_PROFILE", d.profile), s.xbf = gv_env("STBL_GV_XBF", d.xbf);
+    s.gasync = gv_env("STBL_GV_GEMM_ASYNC", d.gasync), s.upload = gv_env("STBL_GV_UPLOAD", d.upload);
     if (s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_GV_ATTN 1 to 4");
     if (s.gemm != 0 && s.gemm != 1) throw std::runtime_error("vision tower: STBL_GV_GEMM 0 or 1");
-    if (s.group < 1) throw std::runtime_error("vision tower: STBL_GV_GEMM_GROUP >= 1");
-    if (s.fast_attn < 0 || s.fast_attn > 4) throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 to 4");
+    if (s.group < 0) throw std::runtime_error("vision tower: STBL_GV_GEMM_GROUP >= 0");
+    if (s.fast_attn < 0 || s.fast_attn > 5) throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 to 5");
+    if (s.gasync != 0 && s.gasync != 1) throw std::runtime_error("vision tower: STBL_GV_GEMM_ASYNC 0 or 1");
+    if (s.upload < 0 || s.upload > 2) throw std::runtime_error("vision tower: STBL_GV_UPLOAD 0 to 2");
     if (s.xbf < 0 || s.xbf > 2) throw std::runtime_error("vision tower: STBL_GV_XBF 0 to 2");
     if (s.profile != 0 && s.profile != 1) throw std::runtime_error("vision tower: STBL_GV_PROFILE 0 or 1");
     if (s.fast_attn && hd != 64) s.fast_attn = 0;  // the fast kernels are written for head dim 64 only
+}
+
+// stbl_gv_linear's tiled argument for an M x rows x k GEMM with an x of bx bytes a value: 0 (the one-warp form), the switch's group, or
+// with STBL_GV_GEMM_GROUP 0 the shape's own (round 2's rule, mac/sim_group.py checked it against the measured rasters): 1 when all of
+// W and one M tile of x fit in 3 / 4 of L2, else min(M tiles, max(1, L2 / 2 / one M tile of x))
+int gv_group(const GvTower *t, long M, const GvLinear &L, int bx) {
+    if (!t->sw.gemm) return 0;
+    if (t->sw.group > 0) return t->sw.group;
+    const double l2 = t->l2 > 0 ? t->l2 : 0, tile = 128.0 * L.k * bx;
+    if ((double)L.rows * L.k * 2 + tile <= 0.75 * l2) return 1;
+    const long mt = (M + 127) / 128;
+    return (int)std::max(1L, std::min(mt, std::max(1L, (long)(0.5 * l2 / tile))));
 }
 
 void gv_err(char *err, int len, const std::string &s) {
@@ -248,14 +273,14 @@ void gv_block(GvTower *t, int i, const GvPlan &b, const GvSeq &s, cudaEvent_t *e
     const GvCfg &c = t->c;
     const GvBlock &k = t->blk[i];
     const cudaStream_t st = t->st;
-    const int n = s.n, g = t->sw.gemm ? t->sw.group : 0, segs = (int)s.cu.size() - 1;  // stbl_gv_linear's tiled: 0, or the raster group
+    const int n = s.n, segs = (int)s.cu.size() - 1, g = t->sw.gemm;  // g: 0 the one-warp form (each GEMM's raster: gv_group)
     const int xbf = g ? t->sw.xbf : 0;  // (the one-warp form reads fp32)
     const bool fused = xbf == 2 && t->sw.fast_attn;  // the attention writes BF16 itself on the fast path only
     // a GEMM on a BF16-valued fp32 input x, or on its BF16 bits xb: as the switch says (1: converted here; 2: xb written already)
     auto lin = [&](float *y, uint16_t *yb, const GvLinear *L, const float *x, uint16_t *xb, const float *res, int kind, bool have_xb) {
-        if (!xbf) return stbl_gv_linear(y, L, x, kind == 3 ? b.G : res, n, kind, g, st);
+        if (!xbf) return stbl_gv_linear(y, L, x, kind == 3 ? b.G : res, n, kind, gv_group(t, n, *L, 4), st);
         if (!have_xb) stbl_gv_f2b(xb, x, (size_t)n * L->k, st);
-        stbl_gv_linear_b(y, yb, L, xb, res, n, kind, g, st);
+        stbl_gv_linear_b(y, yb, L, xb, res, n, kind, gv_group(t, n, *L, 2), t->sw.gasync, st);
     };
     if (xbf == 2) stbl_gv_rmsnorm_b(b.XNb, b.H, k.n1, n, c.dim, c.eps, st);
     else stbl_gv_rmsnorm(b.XN, b.H, k.n1, n, c.dim, c.eps, st);
@@ -355,12 +380,19 @@ extern "C" GvTower *stbl_gv_open(const char *dir, char *err, int errlen) {
             if (used != want) throw std::runtime_error("vision tower: " + std::to_string(used) + " model.visual tensors, " + std::to_string(want) + " read");
         }  // the checkpoint's mappings and descriptors given back here
         gv_switches(t->sw, c.hd);
+        {
+            int dev = 0;
+            gv_ck(cudaGetDevice(&dev), "device");
+            gv_ck(cudaDeviceGetAttribute(&t->l2, cudaDevAttrL2CacheSize, dev), "attribute");
+            gv_ck(cudaDeviceGetAttribute(&t->pageable, cudaDevAttrPageableMemoryAccess, dev), "attribute");
+        }
         gv_ck(cudaStreamCreateWithFlags(&t->st, cudaStreamNonBlocking), "stream");
         g_streams += 1;
         const GvSwitch &s = t->sw;
-        fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d x %d x %d, merge %d -> %d, theta %g%s; attn %s%s gemm %d group %d xbf %d; "
-                "%.2f GiB\n", c.depth, c.dim, c.heads, c.tpatch, c.patch, c.patch, c.merge, c.out, c.theta, has_theta ? "" : " (the config class's default)",
-                s.fast_attn ? "fast " : "", std::to_string(s.fast_attn ? s.fast_attn : s.attn).c_str(), s.gemm, s.group, s.xbf, o->bytes / 1073741824.0);
+        fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d x %d x %d, merge %d -> %d, theta %g%s; attn %s%s gemm %d group %d "
+                "async %d xbf %d upload %d; %.2f GiB\n", c.depth, c.dim, c.heads, c.tpatch, c.patch, c.patch, c.merge, c.out, c.theta,
+                has_theta ? "" : " (the config class's default)", s.fast_attn ? "fast " : "", std::to_string(s.fast_attn ? s.fast_attn : s.attn).c_str(),
+                s.gemm, s.group, s.gasync, s.xbf, s.upload, o->bytes / 1073741824.0);
     } catch (const std::exception &x) {
         gv_err(err, errlen, x.what());
         gv_release(*o);
@@ -428,7 +460,7 @@ extern "C" int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *gr
     try {
         const GvCfg &c = t->c;
         const cudaStream_t st = t->st;
-        const int pk = c.patch_k(), m2 = c.merge * c.merge, g = t->sw.gemm ? t->sw.group : 0;
+        const int pk = c.patch_k(), m2 = c.merge * c.merge;
         if (prof) {
             ev.resize(6 + 2 * c.depth);
             for (auto &e : ev) gv_ck(cudaEventCreate(&e), "event");
@@ -438,7 +470,21 @@ extern "C" int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *gr
         const int N = s.n, NM = N / m2;
         const GvPlan b = gv_ws(t, N, (int)s.cu.size() - 1);
         gv_rope(t, b, s, grid, images);
-        gv_ck(cudaMemcpyAsync(b.pd, patches, (size_t)N * pk * 2, cudaMemcpyHostToDevice, st), "copy");
+        const size_t pbytes = (size_t)N * pk * 2;
+        const uint16_t *pdev = b.pd;  // what the conversion reads: the device copy, or (STBL_GV_UPLOAD 2) the caller's memory itself
+        if (t->sw.upload == 2 && t->pageable) {
+            pdev = patches;
+        } else if (t->sw.upload) {  // through the page-locked stage (the stream is idle here: the last encode ended with a sync)
+            if (o->pin_bytes < pbytes) {
+                gv_pin_free(*o);
+                gv_ck(cudaMallocHost(&o->pin, pbytes), "cudaMallocHost");
+                o->pin_bytes = pbytes, g_bytes += (long long)pbytes, g_blocks += 1;
+            }
+            memcpy(o->pin, patches, pbytes);
+            gv_ck(cudaMemcpyAsync(b.pd, o->pin, pbytes, cudaMemcpyHostToDevice, st), "copy");
+        } else {
+            gv_ck(cudaMemcpyAsync(b.pd, patches, pbytes, cudaMemcpyHostToDevice, st), "copy");
+        }
         size_t at = 0;
         auto rec = [&](const float *src, size_t count) {
             if (!dump) return;
@@ -448,8 +494,8 @@ extern "C" int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *gr
             at += count;
         };
         if (prof) cudaEventRecord(ev[1], st);
-        stbl_qv_bf16_in(b.X0, b.pd, (size_t)N * pk, st);
-        stbl_gv_linear(b.H, &t->patch, b.X0, nullptr, N, 0, g, st);
+        stbl_qv_bf16_in(b.X0, pdev, (size_t)N * pk, st);
+        stbl_gv_linear(b.H, &t->patch, b.X0, nullptr, N, 0, gv_group(t, N, t->patch, 4), st);
         if (prof) cudaEventRecord(ev[2], st);
         rec(b.H, (size_t)N * c.dim);
         for (int i = 0; i < c.depth; i++) {
@@ -459,13 +505,13 @@ extern "C" int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *gr
         if (prof) cudaEventRecord(ev[3], st);
         stbl_gv_rmsnorm(b.XN, b.H, t->post, N, c.dim, c.eps, st);
         rec(b.XN, (size_t)N * c.dim);
-        stbl_gv_linear(b.D, &t->down, b.XN, nullptr, NM, 0, g, st);  // XN [N][dim] read as [N / 4][4 dim]
+        stbl_gv_linear(b.D, &t->down, b.XN, nullptr, NM, 0, gv_group(t, NM, t->down, 4), st);  // XN [N][dim] read as [N / 4][4 dim]
         rec(b.D, (size_t)NM * c.out);
-        stbl_gv_linear(b.P, &t->mproj, b.D, nullptr, NM, 1, g, st);
+        stbl_gv_linear(b.P, &t->mproj, b.D, nullptr, NM, 1, gv_group(t, NM, t->mproj, 4), st);
         stbl_gv_layernorm(b.P, b.P, t->mnw, t->mnb, NM, c.out, 1e-5f, st);
         stbl_qv_gelu(b.P, (size_t)NM * c.out, 1, 0, st);
-        stbl_gv_linear(b.MS, &t->mgu, b.P, b.MG, NM, 3, g, st);
-        stbl_gv_linear(b.D, &t->mdown, b.MS, nullptr, NM, 1, g, st);
+        stbl_gv_linear(b.MS, &t->mgu, b.P, b.MG, NM, 3, gv_group(t, NM, t->mgu, 4), st);
+        stbl_gv_linear(b.D, &t->mdown, b.MS, nullptr, NM, 1, gv_group(t, NM, t->mdown, 4), st);
         if (prof) cudaEventRecord(ev[4], st);
         rec(b.D, (size_t)NM * c.out);
         stbl_qv_bf16_out(b.ob, b.D, (size_t)NM * c.out, st);
