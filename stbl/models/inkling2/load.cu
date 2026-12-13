@@ -35,6 +35,11 @@ void ik_config(stbl_model *m, const CkptMeta &g) {
     if (k.blk <= 0) throw std::runtime_error("inkling2: n_layers_per_attn_res_block");
     k.nblocks = (c.layers + k.blk - 1) / k.blk;
     k.cap_gate = g.f32("mlp_gate_softcap"), k.cap_up = g.f32("mlp_up_softcap");
+    k.cap_final = g.kv.count("final_logit_softcapping") ? g.f32("final_logit_softcapping") : 0.f;
+    // the screened output head (core/head_screen.cu: an MXFP6 copy scores every row, the candidates computed in the head's own
+    // order by ops/head_bf16.cu) by default for this load, where the environment says nothing; the core reads it before
+    // LoadStep::kLookahead, which unsets it again (before the load starts its threads)
+    if (!getenv("STBL_HEAD_SCREEN")) setenv("STBL_HEAD_SCREEN", "1", 1), s.env_screen = true;
     if (!g.u32("use_value_norm_no_gamma") || !g.u32("attn_res_normalize_values") || g.u32("q_bias") || g.u32("o_bias") ||
         g.u32("pre_norm_pre_affine") || g.u32("final_norm_pre_affine"))
         throw std::runtime_error("inkling2: unexpected attention or norm configuration");
@@ -224,6 +229,12 @@ void ik_weights(stbl_model *m) {
 
 void IkRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kConfig) return ik_config(m, g);
+    IkState &s = *ik_of(m);
+    if (step == LoadStep::kLookahead && s.env_screen) unsetenv("STBL_HEAD_SCREEN"), s.env_screen = false;
+    if (step == LoadStep::kLate2) {  // the output head as torch's BF16 F.linear takes one position, then the final softcap
+        stbl_hb_open_order(m->head, m->c.vocab, m->c.dim, 1, s.c.cap_final);
+        s.hook_head = m->head;
+    }
     if (step != LoadStep::kWeights) return;
     ik_weights(m);
     fp4.assign(m->c.layers, 0);

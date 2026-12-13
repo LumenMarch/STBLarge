@@ -16,6 +16,7 @@ struct IkCfg {
     int blk = 0;            // n_layers_per_attn_res_block
     int nblocks = 0;        // the block states after the last layer
     float cap_gate = 0, cap_up = 0;  // mlp_gate_softcap, mlp_up_softcap
+    float cap_final = 0;             // final_logit_softcapping (0: none)
     std::vector<char> sliding;       // per layer: a sliding-window layer (local_layer_ids)
     int kv_ring = 0;                 // the sliding layers' key / value rows: window + kMaxPos - 1
     int conv_rows = 0;               // the convolutions' input rows: K - 1 + kMaxPos
@@ -36,4 +37,10 @@ struct IkState : RecipeState {
     float *blk = nullptr;      // the block states [nblocks][kMaxPos][dim]
     float *emb = nullptr;      // the embedding rows [kMaxPos][dim] before their norm
     float *embed_norm = nullptr, *out_query = nullptr;
+    const void *hook_head = nullptr;  // the output head's entry in ops/head_bf16.cu (order 1, the final softcap)
+    bool env_screen = false;          // STBL_HEAD_SCREEN=1 set for the load (ik_config), unset at LoadStep::kLookahead
+    ~IkState() override {
+        if (env_screen) unsetenv("STBL_HEAD_SCREEN");  // a load that threw before LoadStep::kLookahead
+        if (hook_head) stbl_hb_close(hook_head);
+    }
 };

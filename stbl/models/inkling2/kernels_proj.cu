@@ -5,6 +5,7 @@
 #include "models/inkling2/kernels.h"
 #include "models/inkling2/tree_dot.cuh"
 #include "ops/common.cuh"
+#include "ops/head_mma.cuh"
 
 #include <stdexcept>
 #include <string>
@@ -73,59 +74,16 @@ __global__ void __launch_bounds__(128) ik_proj16(float *y, const uint4 *w, const
     }
 }
 
-// One mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 onto c (fragments as kernels_dense.cu's ik_mma16816).
-__device__ __forceinline__ void ik_hm_mma(float *c, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ unsigned ik_hm_pk(float lo, float hi) { return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u); }
-
-// The output head as torch's BF16 F.linear takes one position (s3h: a chain of tensor-core MMAs along k, each adding 16 products
-// to the running sum): a warp 16 rows; one m16n8k16 MMA per 16 values of k, fp32 from 0, k ascending (rev 1: descending); x's
-// column j (BF16 values) in B's column j, columns past n zero. Each warp stages its rows 64 values at a time through shared
-// memory (rows kHmStride words apart: the fragment reads hit 32 banks), the next 64 loaded ahead into registers.
-constexpr int kHmWarps = 4, kHmTile = 64, kHmStride = 36;
-
+// The output head as torch's BF16 F.linear takes one position (ops/head_mma.cuh): a warp 16 rows, x's column j (BF16 values) in
+// B's column j, columns past n zero.
 __global__ void __launch_bounds__(128) ik_head_mma(float *y, const uint4 *w, const float *x, int rows, int k, int n, int round_out, int rev) {
     pdl_wait();
     extern __shared__ float ik_sm[];
     const int wp = threadIdx.x / 32, lane = threadIdx.x & 31, g = lane / 4, t = lane % 4;
     const int r0 = (blockIdx.x * kHmWarps + wp) * 16;
     if (r0 >= rows) return;  // the whole warp: it shares only its own stage
-    uint32_t *stage = (uint32_t *)ik_sm + wp * 16 * kHmStride;
-    const int words = k / 8, tiles = (k + kHmTile - 1) / kHmTile;
-    uint4 next[4] = {};
-    auto load = [&](int tile) {
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            const int q = lane + 32 * i, rr = q / 8, cc = tile * 8 + q % 8;
-            const uint4 zero = {};
-            next[i] = r0 + rr < rows && cc < words ? __ldcs(w + (size_t)(r0 + rr) * words + cc) : zero;
-        }
-    };
-    float c[4] = {0.f, 0.f, 0.f, 0.f};
-    load(rev ? tiles - 1 : 0);
-    for (int it = 0; it < tiles; it++) {
-        const int tile = rev ? tiles - 1 - it : it;
-        __syncwarp();
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            const int q = lane + 32 * i;
-            *(uint4 *)(stage + (q / 8) * kHmStride + (q % 8) * 4) = next[i];
-        }
-        if (it + 1 < tiles) load(rev ? tile - 1 : tile + 1);
-        __syncwarp();
-        const int steps = (k - tile * kHmTile) / 16 < 4 ? (k - tile * kHmTile) / 16 : 4;
-        for (int si = 0; si < steps; si++) {
-            const int s = rev ? steps - 1 - si : si, k0 = tile * kHmTile + 16 * s;
-            const float *xg = x + (size_t)g * k + k0 + 2 * t;
-            const unsigned b0 = g < n ? ik_hm_pk(xg[0], xg[1]) : 0u, b1 = g < n ? ik_hm_pk(xg[8], xg[9]) : 0u;
-            ik_hm_mma(c, stage[g * kHmStride + 8 * s + t], stage[(g + 8) * kHmStride + 8 * s + t], stage[g * kHmStride + 8 * s + 4 + t],
-                      stage[(g + 8) * kHmStride + 8 * s + 4 + t], b0, b1);
-        }
-    }
+    float c[4];
+    hm_chain(c, w, [&](int rr) { return r0 + rr < rows ? r0 + rr : -1; }, x, (size_t)k, k, n, rev, (uint32_t *)ik_sm + wp * 16 * kHmStride);
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         const int r = r0 + g + 8 * (i >> 1), col = 2 * t + (i & 1);

@@ -95,7 +95,7 @@ static bool conc_rows_of(stbl_conc *c, int seq, StblCRows *r) {
     const int pos = seq == c->cur ? m->pos : c->seq[seq].pos;
     if (!w.batch || w.batch != c->batch || c->batch_fwd != m->hs_fwd || pos != w.pos0 + w.n)
         throw std::runtime_error("stbl_conc: slot " + std::to_string(seq) + " is not right after a batched forward it was in");
-    if (!m->head || stbl_hr_owns(m->head)) return false;
+    if (!m->head || stbl_hr_owns(m->head) || stbl_hb_order(m->head)) return false;  // a head of order 1: core/conc_rows.cu's rows are not its own
     const Cfg &cf = m->c;
     *r = StblCRows{};
     r->model = m, r->fwd = (1ull << 63) | (c->batch << 8) | (uint64_t)seq;  // its own key: a full head computed for these rows marks them alone
@@ -138,7 +138,7 @@ int stbl_conc_sample_gpu(stbl_conc *c, int seq, int n, const int64_t *pos, uint6
                          int *tok, float *y, double *u, int *info) {
     stbl_model *m = c->m;
     try {
-        if (!m->head || !m->c.vocab || stbl_hr_owns(m->head)) return -2;
+        if (!m->head || !m->c.vocab || stbl_hr_owns(m->head) || stbl_hb_order(m->head)) return -2;
         if (n == 0) return kScreenCap;
         StblCRows r;
         if (!conc_rows_of(c, seq, &r)) return -2;
