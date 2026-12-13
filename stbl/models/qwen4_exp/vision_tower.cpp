@@ -180,6 +180,7 @@ extern "C" void stbl_qv_close(QvTower *t) {
     QvOwned *o = (QvOwned *)t->owned;
     if (o) {
         for (void *p : o->dev) cudaFree(p);
+        if (o->st) cudaStreamDestroy(o->st);
         delete o;
     }
     delete t;
