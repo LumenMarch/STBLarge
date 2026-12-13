@@ -12,7 +12,7 @@
 
 // The RoPE rows of a call over sequence rows lo .. hi - 1 (hy_mm_tables), one per stream that runs attention calls (the main
 // stream's, the stall-time guess's): cs the two tables that call reads (sliding, indexed), indexed by slot as rope_swa / rope_idx
-// are; swa / idx the gathered rows [cap][rope] (STBL_HY_IMAGES=1 at the load), pdev / ph their 3-D positions.
+// are; swa / idx the gathered rows [cap][rope] (hy_mm_rows), pdev / ph their 3-D positions.
 constexpr int kHyMmRows = kMaxPos + 8;  // a forward's positions and the 3 slots before them back to a group's start (ratio 4)
 struct HyMmRows {
     int lo = -1, hi = -1;  // the rows cs is for (-1: none since the forward's start)
@@ -77,16 +77,21 @@ void hy_mm_make(stbl_model *m, const CkptMeta &g) {
     hy_mm_all()[m] = std::move(x);
 }
 
-// STBL_HY_IMAGES=1 at the load (LoadStep::kScratch): the rows' buffers of both streams.
-void hy_mm_alloc(stbl_model *m) {
-    const char *e = getenv("STBL_HY_IMAGES");
-    HyMm *x = hy_mm(m);
-    if (!x || !e || !e[0] || !atoi(e)) return;
+// The rows' buffers of both streams: at the load (LoadStep::kScratch) with the user's STBL_HY_IMAGES=1, else on the first forward
+// whose sequence holds an image (hy_mm_begin): a text-only load allocates nothing for images.
+void hy_mm_rows(stbl_model *m, HyMm *x) {
     const int rope = hy_of(m)->c.rope;
     for (HyMmRows &R : x->rows) {
         R.pdev = (int *)dalloc((size_t)kHyMmRows * 3);
         R.swa = dalloc((size_t)kHyMmRows * rope), R.idx = dalloc((size_t)kHyMmRows * rope);
     }
+}
+
+void hy_mm_alloc(stbl_model *m) {
+    const char *e = getenv("STBL_HY_IMAGES");
+    HyMm *x = hy_mm(m);
+    if (!x || !e || !e[0] || !atoi(e)) return;
+    hy_mm_rows(m, x);
 }
 
 // The close: m's records out of the registry (the device buffers are the model's, as its other dalloc buffers).
@@ -98,8 +103,8 @@ void hy_mm_close(stbl_model *m) {
     hy_mm_all().erase(it);
 }
 
-// A forward's or a layer-wise prefill pass's start (begin, pf_begin): the image set looked up; with an image, the M-RoPE
-// buffers must be there (STBL_HY_IMAGES=1 at the load) and the checkpoint must have its sections. The cached rows forgotten
+// A forward's or a layer-wise prefill pass's start (begin, pf_begin): the image set looked up; with an image, the checkpoint
+// must have its sections and the M-RoPE rows' buffers are made if the load did not make them (hy_mm_rows). The cached rows forgotten
 // (the set may have changed since the last forward). While the sequence holds an image its forwards replay no CUDA graphs
 // (stbl_model::graphs off: the forward reads it after begin): the graphs hold the text tables and the attention reads the
 // position from the device (hy_attention_graph); given back as it was once the sequence holds none. Returns m's records (null:
@@ -109,9 +114,8 @@ HyMm *hy_mm_begin(stbl_model *m) {
     if (!x) return nullptr;
     QvMm *mm = stbl_qv_mm_find(m);
     const bool on = mm && stbl_qv_mm_count(m) > 0;
-    if (on && (!x->rows[0].pdev || !x->lh))
-        throw std::runtime_error(!x->lh ? "hy_v4_flash: images need the checkpoint's mrope_section"
-                                        : "hy_v4_flash: images need STBL_HY_IMAGES=1 at the load (the M-RoPE rows' buffers)");
+    if (on && !x->lh) throw std::runtime_error("hy_v4_flash: images need the checkpoint's mrope_section");
+    if (on && !x->rows[0].pdev) hy_mm_rows(m, x);
     if (on && !x->on) x->graphs = m->graphs, m->graphs = false;
     if (!on && x->on) m->graphs = x->graphs;
     if (on != x->on) g_hy_mm_on.fetch_add(on ? 1 : -1);

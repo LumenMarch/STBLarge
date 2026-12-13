@@ -74,25 +74,12 @@ class Config:
         self.image_token_id = int(image_token_id)
 
 
-# The largest image taken, in pixels. The processor's size.longest_edge (max_pixels, 4,194,304) is not an input limit: smart_resize
-# scales a larger image down to it (image_processing_hy_v4_flash.py 76-79; a 4092 x 4096 picture reaches the model as 2048 x 2016).
-# The official loaders give their own limit: the Pillow backend's load_image opens the image with PIL, which raises
-# DecompressionBombError above 2 x Image.MAX_IMAGE_PIXELS = 2 x (1024 * 1024 * 1024 // 4 // 3) = 178,956,970 pixels
-# (PIL/Image.py _decompression_bomb_check); taken here as the bound for both backends (torchvision's decode_image has none), so
-# that decoding stays within 6 bytes a pixel of it (vision_decode.check's rule).
-MAX_INPUT_PX = 2 * (1024 * 1024 * 1024 // 4 // 3)
-
-
 def check(raw, max_px=None):
-    """vision_decode.check with the input bound MAX_INPUT_PX in place of max_px (the callers pass the processor's longest_edge, the
-    largest image the model gets, which the official processor reaches by resizing): (width, height), ValueError (a 400)"""
-    w, h = _VD.check(raw, None)  # the format, the size and the frames
-    nbytes = _VD.structure(raw)[3]
-    if w * h > MAX_INPUT_PX:
-        raise ValueError(f"image: {w} x {h} = {w * h} pixels, over the {MAX_INPUT_PX} taken (the official Pillow loader's limit)")
-    if nbytes > 6 * MAX_INPUT_PX:
-        raise ValueError(f"image: decoding it takes {nbytes} bytes, over the {6 * MAX_INPUT_PX} of the largest image taken")
-    return w, h
+    """vision_decode.check_input on this backend: the format, size and frames, and the official loader's bound (Pillow's on pil,
+    none on torchvision). max_px (the processor's longest_edge, max_pixels 4,194,304, what the model gets at most) is not an input
+    bound: smart_resize scales a larger image down to it (image_processing_hy_v4_flash.py 76-79; a 4092 x 4096 picture reaches the
+    model as 2048 x 2016); the memory it takes is judged when it is prepared (vision_mem.py)"""
+    return _VD.check_input(raw, backend())
 
 
 def raw_of(src, max_px=None):

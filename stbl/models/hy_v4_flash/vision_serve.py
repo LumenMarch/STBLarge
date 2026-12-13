@@ -9,8 +9,12 @@ row-end feature), grid (t, h, w) in patches. Registered with stbl_qv_mm_add as t
 qk_rope_head_dim, lh / lw = 3 x mrope_section[1] / [2]: the official 3-D positions (compared with the official ones at every slot).
 
 The order of the images is the chat template's (chat.py render_content). The image parts and their sources are the common
-parser's (stbl/vision_parts.py). load_env(ckpt): the variables serve.py sets before the load when the model takes images
-(STBL_HY_IMAGES=1: the load keeps the tower and its largest encode out of the expert cache)."""
+parser's (stbl/vision_parts.py). The images' host memory is one pool with the engine's (stbl/vision_mem.py): each image's
+decode and resize judged against the memory free at that moment, the caches counted in the same pool. The vision tower opens on
+the first image when the memory free then holds it and its largest encode (stbl_hv_need_bytes at the processor's largest image),
+else that request is a 400 saying what it needs; STBL_HY_IMAGES=1 set by the user at the load keeps them out of the expert cache
+there instead. load_env(ckpt): nothing (no load-time reservation unless the user asks for it: a text-only server keeps every
+expert slot)."""
 import ctypes
 import hashlib
 import importlib.util
@@ -28,11 +32,15 @@ _spec = importlib.util.spec_from_file_location("stbl_vision_parts", os.path.join
 _VPARTS = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_VPARTS)
 is_image, source_of, sources = _VPARTS.is_image, _VPARTS.source_of, _VPARTS.sources  # the image parts (stbl/vision_parts.py)
+_spec = importlib.util.spec_from_file_location("stbl_vision_mem", os.path.join(HERE, "..", "..", "vision_mem.py"))
+VM = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(VM)  # the images' host memory, one pool with the engine (stbl/vision_mem.py)
 
 
 def load_env(ckpt):
-    """the variables the load needs when this server takes images on ckpt (serve.py image_load_env)"""
-    return {"STBL_HY_IMAGES": "1"}
+    """the variables serve.py sets before the load when it takes images on ckpt: none (the tower opens on the first image; the
+    user's STBL_HY_IMAGES=1 asks for the load-time reservation)"""
+    return {}
 
 
 def missing(ckpt):
@@ -59,8 +67,9 @@ class Image:
 
 
 class Images:
-    """the serve's images: preparation, the tower, the features' cache (least recently used first, within max_bytes), the engine
-    set. lib, m: the engine library (CDLL) and model handle."""
+    """the serve's images: preparation, the tower, the features' cache and the decoded images' (least recently used first, their
+    bytes counted in one pool with the engine's free memory: vision_mem.py; each bounded by a context's worth), the engine set.
+    lib, m: the engine library (CDLL) and model handle; set_ctx(ctx): the server's context (the bounds and the margin)."""
 
     def __init__(self, ckpt, lib, m, max_bytes=2 << 30):
         cfg = json.load(open(os.path.join(ckpt, "config.json")))
@@ -73,17 +82,26 @@ class Images:
         self.lh, self.lw = 3 * int(sec[1]), 3 * int(sec[2])
         self.ckpt, self.lib, self.m = ckpt, lib, m
         self.tower = None
-        self.cache, self.cache_bytes, self.max_bytes = OrderedDict(), 0, max_bytes
-        self.prepared = OrderedDict()  # sha256 of a source -> its Image (decoded once: every turn re-sends a conversation's images)
+        self.pool = VM.Pool(pos=lambda: int(self.lib.stbl_pos(self.m)), lender=VM.Lender(lib, m))
+        self.cache = self.pool.add(VM.Cache(0))  # an image's key -> its features
+        self.prepared = self.pool.add(VM.Cache(0, size=lambda img: img.patches.nbytes))  # a source's sha256 -> its Image
+        self.set_ctx(None)
         self.used = False  # an image set registered in the engine (text-only serving never calls stbl_qv_mm_*)
         self.sig = False   # the library's vision entries typed (on their first use)
+
+    def set_ctx(self, ctx):
+        """the server's context: the margin's positions and the caches' bounds (a context's worth of image rows: the features
+        hidden size x 2 B a position, the decoded images merge^2 patches of C T P P BF16 values a position)"""
+        self.pool.ctx = ctx
+        self.cache.bound = VM.bound_bytes(ctx, self.dim * 2)
+        self.prepared.bound = VM.bound_bytes(ctx, self.cfg.merge ** 2 * 3 * self.cfg.tpatch * self.cfg.patch ** 2 * 2)
 
     def typed(self):
         """the library, its vision entries typed for ctypes (on the first use: a request refused before needs none)"""
         if self.sig:
             return self.lib
         V, I, P = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
-        sig = {"stbl_hv_open": ([P, P, I], V), "stbl_hv_encode": ([V, V, V, I, V, V, P, I], I),
+        sig = {"stbl_hv_open": ([P, P, I], V), "stbl_hv_encode": ([V, V, V, I, V, V, P, I], I), "stbl_hv_need_bytes": ([P, ctypes.c_long, V, P, I], I),
                "stbl_qv_mm_add": ([V, I, I, I, I, I, I, I, I, I, V, P, I], I), "stbl_qv_mm_cut": ([V, I], None),
                "stbl_qv_mm_done": ([V, I], None), "stbl_qv_mm_drop": ([V], None), "stbl_qv_mm_count": ([V], I),
                "stbl_qv_mm_pos": ([V, I, V], I)}
@@ -93,22 +111,27 @@ class Images:
         self.sig = True
         return self.lib
 
-    def prepare(self, srcs, keep_bytes=1 << 30):
+    def prepare(self, srcs, keep_bytes=None):
         """sources -> Images (decoded, resized and patched as the official processor does; ValueError: a 400); a source seen before
-        (the same string, on the same image backend) is not decoded again: the latest sources' Images are kept within keep_bytes
-        of pixel values"""
-        out = []
+        (the same string, on the same image backend) is not decoded again. Each one's decode, resize and patches in room for its
+        peak (vision_mem.Pool.room), one image at a time; kept for later turns when the pool admits it. keep_bytes: not used"""
+        out, mine = [], set()
         for s in srcs:
             sk = hashlib.sha256((VP.backend() + "\n" + s).encode()).hexdigest()
             img = self.prepared.get(sk)
             if img is None:
-                p, grid = VP.patches(VP.load(s, self.cfg.max_px), self.cfg)
+                raw = VP.raw_of(s)
+                w, h = VP.structure(raw)[:2]
+                del raw
+                oh, ow = VP.smart_resize(h, w, self.cfg.patch * self.cfg.merge, self.cfg.min_px, self.cfg.max_px)
+                with self.pool.room(f"decoding and resizing this {w} x {h} image", VM.peak_bytes(VP.backend(), w * h, oh * ow), keep=mine):
+                    p, grid = VP.patches(VP.load(s), self.cfg)
                 p = np.ascontiguousarray(p)
                 key = hashlib.sha256(p.tobytes() + np.asarray(grid, np.int64).tobytes()).hexdigest()
-                img = self.prepared[sk] = Image(key, grid, p)
-                while len(self.prepared) > 1 and sum(x.patches.nbytes for x in self.prepared.values()) > keep_bytes:
-                    self.prepared.popitem(last=False)
-            self.prepared.move_to_end(sk)
+                img = Image(key, grid, p)
+                if self.pool.admit(self.prepared, p.nbytes, keep=mine):
+                    self.prepared.put(sk, img)
+            mine.add(sk)
             out.append(img)
         return out
 
@@ -151,31 +174,48 @@ class Images:
         return out
 
     # ---- the tower
+    def open_tower(self):
+        """the vision tower, opened on the first image: with the user's STBL_HY_IMAGES=1 its memory was kept out of the expert cache
+        at the load; else the memory free now must hold the tower and the largest encode (stbl_hv_need_bytes at the processor's
+        largest image; the caches' oldest entries given up first), or the request is a 400 saying so"""
+        err = ctypes.create_string_buffer(512)
+        reserved = os.environ.get("STBL_HY_IMAGES", "") not in ("", "0")
+        if not reserved:
+            need = (ctypes.c_longlong * 2)()
+            patches = self.cfg.max_px // (self.cfg.patch * self.cfg.patch)
+            if self.typed().stbl_hv_need_bytes(self.ckpt.encode(), patches, need, err, 512):
+                raise RuntimeError(f"vision tower: {err.value.decode()}")
+            n = int(need[0]) + int(need[1])
+            f = self.pool.free()
+            if f is not None and n > f:
+                f += self.pool.evict(n - f)
+            if f is not None and n > f:
+                raise ValueError(f"image: opening the vision tower takes about {n / VM.GIB:.2f} GiB (its weights and the largest encode); "
+                                 f"{max(f, 0) / VM.GIB:.2f} GiB is free now (after {VM.margin_text()} kept for the engine): start the "
+                                 "server with a larger --reserve, or with STBL_HY_IMAGES=1 to keep it out of the expert cache at the load")
+        self.tower = self.typed().stbl_hv_open(self.ckpt.encode(), err, 512)
+        if not self.tower:
+            raise RuntimeError(f"vision tower: {err.value.decode()}")
+
     def features(self, imgs):
         """BF16 features [n][dim] (numpy uint16) per image, from the cache or an encode of each one not in it (one image an encode:
-        the load's reservation is the largest single image's workspace)"""
+        the load's reservation, when the user asks for it, is the largest single image's workspace); kept for later turns when the
+        pool admits them (the request's own images are not given up for that)"""
+        keep = {i.key for i in imgs}
         todo = list(OrderedDict((i.key, i) for i in imgs if i.key not in self.cache).values())
         if todo and self.tower is None:
-            err = ctypes.create_string_buffer(512)
-            self.tower = self.typed().stbl_hv_open(self.ckpt.encode(), err, 512)
-            if not self.tower:
-                raise RuntimeError(f"vision tower: {err.value.decode()}")
+            self.open_tower()
+        got = {}
         for i in todo:
             out = np.empty((self.tokens(i), self.dim), np.uint16)
             grid = np.asarray([i.grid], np.int32)
             err = ctypes.create_string_buffer(512)
             if self.lib.stbl_hv_encode(self.tower, i.patches.ctypes.data, grid.ctypes.data, 1, out.ctypes.data, None, err, 512) != 0:
                 raise RuntimeError(f"vision tower: {err.value.decode()}")
-            self.cache[i.key] = out
-            self.cache_bytes += out.nbytes
-        res = []
-        for i in imgs:
-            self.cache.move_to_end(i.key)
-            res.append(self.cache[i.key])
-        while self.cache_bytes > self.max_bytes and len(self.cache) > len(imgs):
-            _, v = self.cache.popitem(last=False)
-            self.cache_bytes -= v.nbytes
-        return res
+            got[i.key] = out
+            if self.pool.admit(self.cache, out.nbytes, keep=keep):
+                self.cache.put(i.key, out)
+        return [got[i.key] if i.key in got else self.cache.get(i.key) for i in imgs]
 
     # ---- the engine's set
     def add(self, span, feats=None):

@@ -5,7 +5,11 @@ of each image's patches) and the Hy4 template's image tokens (one id each).
 usage: test_vision_serve_hy4.py [CHECKPOINT_DIR]   (config.json, chat_template.jinja, processor_config.json; default STBL_HY4 or
        ~/models/Hy4-flash)
 Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one rule off and must make a check fail):
-  load env     serve.image_load_env: STBL_HY_IMAGES=1 with images taken and --parallel 1; nothing with --parallel 2
+  load env     serve.image_load_env: nothing by default (no load-time reservation: the tower opens on the first image), nothing with
+               --parallel 2
+  memory       (stbl/vision_mem.py) a decode the free memory cannot hold: a 400 saying what it needs and what is free; the tower
+               opened on the first image when the free memory holds it and the largest encode (stbl_hv_need_bytes), else a 400
+               naming --reserve and STBL_HY_IMAGES=1; with the user's STBL_HY_IMAGES=1 no check (the load kept it)
   text-only    no vision call, no "images" key
   one image    placeholders expanded to (h / 2)(w / 2 + 1), registered as (1, h / 2, w / 2 + 1) at their slot, fed with features,
                the features freed after the prefill; same request -> same output, another picture of the same size -> another
@@ -16,8 +20,9 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
                as after a restore), the answers as each conversation alone
   refusals     a video part, an image_url part without its url (naming the message and part): 400s (an image with --parallel 2
                is serve.py's common 400, test_vision_serve.py)
-  input bound  exactly vision_pre.MAX_INPUT_PX pixels taken, one more a 400; 4092 x 4096 taken and resized to 2048 x 2016 (the official
-               grid 128 x 126); counter-example: the processor's longest_edge as the input bound refuses it
+  input bound  the Pillow backend: exactly PIL's bound (178,956,970 pixels) taken, one more a 400; torchvision: no bound; 4092 x 4096
+               taken and resized to 2048 x 2016 (the official grid 128 x 126); counter-example: the processor's longest_edge as the
+               input bound refuses it
   terminal     chat_cli.Pictures: an image path in a typed message goes as an image part (vision_serve.image_config reads
                processor_config.json)
 Exit status 0 only when every check passes and every counter-example is caught."""
@@ -62,6 +67,11 @@ class FakeLibH(TV.FakeLibV):
     def stbl_hv_open(self, d, err, n):
         self.vcalls += 1
         return 9
+
+    def stbl_hv_need_bytes(self, d, patches, out, err, n):
+        o = (ctypes.c_longlong * 2).from_address(ctypes.cast(out, ctypes.c_void_p).value)
+        o[0], o[1] = 933258720, 1389838600  # the tower and one encode of 16,384 patches (8af61fe's on the machine)
+        return 0
 
     def stbl_hv_encode(self, t, patches, grid, images, out, dump, err, n):
         self.vcalls += 1
@@ -131,7 +141,7 @@ def main():
             return x
 
     # ---- load env
-    say("load env: STBL_HY_IMAGES=1 with images taken, --parallel 1", serve.image_load_env(CK, 1) == {"STBL_HY_IMAGES": "1"}, serve.image_load_env(CK, 1))
+    say("load env: nothing by default (the tower opens on the first image)", serve.image_load_env(CK, 1) == {}, serve.image_load_env(CK, 1))
     say("load env: nothing with --parallel 2", serve.image_load_env(CK, 2) == {}, serve.image_load_env(CK, 2))
 
     # ---- text-only
@@ -248,18 +258,66 @@ def main():
         def chunk(t, d):
             return len(d).to_bytes(4, "big") + t + d + zlib.crc32(t + d).to_bytes(4, "big")
         return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", w.to_bytes(4, "big") + h.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])) + chunk(b"IEND", b"")
-    cap = VP.MAX_INPUT_PX
+    cap = VP._VD.PIL_MAX_PX
     w_at = next(d for d in range(2, 1000) if cap % d == 0)
+    keep_be = os.environ.get("STBL_IMAGE_BACKEND")
+    os.environ["STBL_IMAGE_BACKEND"] = "pil"
     r_at = run(lambda: VP.check(png_header(cap // w_at, w_at)))
-    say(f"input bound: an image of exactly {cap:,} pixels is taken", r_at == (cap // w_at, w_at), repr(r_at)[:120])
+    say(f"input bound (pil): an image of exactly {cap:,} pixels is taken", r_at == (cap // w_at, w_at), repr(r_at)[:120])
     r_over = run(lambda: VP.check(png_header(cap + 1, 1)))
-    say(f"input bound: {cap + 1:,} pixels is a 400", isinstance(r_over, ValueError) and str(cap) in str(r_over), repr(r_over)[:160])
+    say(f"input bound (pil): {cap + 1:,} pixels is a 400", isinstance(r_over, ValueError) and str(cap) in str(r_over), repr(r_over)[:160])
+    os.environ["STBL_IMAGE_BACKEND"] = "torchvision"
+    r_tv = run(lambda: VP.check(png_header(cap + 1, 1)))
+    say(f"input bound (torchvision): {cap + 1:,} pixels taken (its loader has no bound; the memory is judged later)", r_tv == (cap + 1, 1), repr(r_tv)[:120])
+    if keep_be is None:
+        os.environ.pop("STBL_IMAGE_BACKEND", None)
+    else:
+        os.environ["STBL_IMAGE_BACKEND"] = keep_be
     big = run(lambda: VP.check(png_header(4092, 4096)))
     rs = VP.smart_resize(4096, 4092, VM.image_config(CK).patch * VM.image_config(CK).merge, VM.image_config(CK).min_px, VM.image_config(CK).max_px)
     say("input bound: 4092 x 4096 is taken and resized to 2048 x 2016 (the official processor's grid 128 x 126)",
         big == (4092, 4096) and rs == (2048, 2016), f"{big!r} {rs}")
     r_old = run(lambda: VM.VP._VD.check(png_header(4092, 4096), VM.image_config(CK).max_px))
     caught("input bound counter-example: the processor's longest_edge as the input bound refuses 4092 x 4096", isinstance(r_old, ValueError), repr(r_old)[:120])
+
+    # ---- memory (stbl/vision_mem.py): the decode and the tower judged against the free memory
+    MEM = VM.VM
+    keep_av = MEM.AVAILABLE
+    try:
+        MEM.AVAILABLE = lambda: 1 << 30  # less than the margin alone
+        r = run(lambda: chat(make_(), q))
+        say("memory: a decode the free memory cannot hold is a 400 saying what it needs and what is free", isinstance(r, ValueError)
+            and "decoding and resizing this 64 x 48 image takes about" in str(r) and "--reserve" in str(r), repr(r)[:200])
+        e = make_()
+        MEM.AVAILABLE = lambda: 1 << 40
+        chat(e, [{"role": "user", "content": "text first"}])
+        pics_free = {"v": 1 << 40}
+        MEM.AVAILABLE = lambda: pics_free["v"]
+        e.vis = None
+        q_t = [{"role": "user", "content": [img(C), {"type": "text", "text": "tower"}]}]
+        orig_open = VM.Images.open_tower
+
+        def low_then_open(self):
+            pics_free["v"] = int(1.5 * (1 << 30)) + 2 * (1 << 30) + 8192 * 4096  # the margin, and 2 GiB: under the tower's 2.15 GiB
+            return orig_open(self)
+        VM.Images.open_tower = low_then_open
+        try:
+            r = run(lambda: chat(e, q_t))
+        finally:
+            VM.Images.open_tower = orig_open
+        say("memory: the tower opened on the first image only when the free memory holds it: else a 400 naming --reserve and STBL_HY_IMAGES=1",
+            isinstance(r, ValueError) and "opening the vision tower takes about 2.16 GiB" in str(r) and "STBL_HY_IMAGES=1" in str(r)
+            and e.vis is not None and e.vis.tower is None, repr(r)[:240])
+        os.environ["STBL_HY_IMAGES"] = "1"
+        VM.Images.open_tower = low_then_open
+        try:
+            r = run(lambda: chat(make_(), q_t))
+        finally:
+            VM.Images.open_tower = orig_open
+            os.environ.pop("STBL_HY_IMAGES", None)
+        say("memory: with the user's STBL_HY_IMAGES=1 the tower opens without the check (the load kept its memory)", not isinstance(r, Exception), repr(r)[:160])
+    finally:
+        MEM.AVAILABLE = keep_av
 
     # ---- the terminal (stblarge run / chat): an image path in the prompt goes as an image (processor_config.json read)
     import chat_cli
