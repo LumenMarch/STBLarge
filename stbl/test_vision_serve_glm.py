@@ -13,9 +13,13 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
              request twice -> same output; another picture of the same size -> another; text-only requests never call the
              vision entries
   reuse      a follow-up resumes by tokens with the same picture and answers as a fresh run; another picture does not resume
-  gate       without images_checked in model.json an image request is a 400 naming it; load_env {"STBL_GLM_IMAGES": "1"} through
-             serve.image_load_env only when images are taken (and not with --parallel 2)
-  size       an image over vision_pre.MAX_PX pixels refused before decoding
+  gate       without images_checked in model.json an image request is a 400 naming it; load_env {} through serve.image_load_env
+             (no load-time reservation unless the user sets STBL_GLM_IMAGES=1)
+  tower      opened on the first image only: with the memory free short of stbl_gv_need_bytes a 400 naming --reserve and
+             STBL_GLM_IMAGES=1; with STBL_GLM_IMAGES=1 (the load's reservation) opened without that check; the answers of a
+             conversation the same in both configurations
+  size       no pixel bound before decoding (a 9460 x 9460 header passes vision_pre.check); an image whose decode the free
+             memory cannot hold a 400 saying what it takes (vision_mem.NoRoom)
   real       vision_pre's real load and patches (torch, torchvision) when they import: the grid = layout's canvas in patches,
              patches [t h w][3 x 2 x 14 x 14] BF16, image tokens = t h w / 4
   terminal   chat_cli.Pictures on the checkpoint (its settings from vision_serve.image_config): an image file's line gives
@@ -57,6 +61,11 @@ class FakeLibG(TV.FakeLibV):
     def stbl_gv_encode(self, *a):
         return TV.FakeLibV.stbl_qv_encode(self, *a)
 
+    def stbl_gv_need_bytes(self, d, patches, out, err, n):  # the tower: 2 GiB of weights, 1 GiB the largest encode
+        o = ctypes.cast(out, ctypes.POINTER(ctypes.c_longlong))
+        o[0], o[1] = 2 << 30, 1 << 30
+        return 0
+
     def stbl_qv_open(self, *a):
         raise AttributeError("stbl_qv_open: not the GLM tower's entry")
 
@@ -77,11 +86,9 @@ def setup(ck):
 
 
 def load_standin(src, max_px=None):
-    """vision_pre's checks before decoding (raw_of, size_of), then Pillow's decode"""
+    """vision_pre's checks before decoding (raw_of), then Pillow's decode"""
     from PIL import Image
-    VP = TV.VMOD.VP
-    raw = VP.raw_of(src)
-    VP.size_of(raw, max_px)
+    raw = TV.VMOD.VP.raw_of(src)
     return np.asarray(Image.open(io.BytesIO(raw)).convert("RGB")).transpose(2, 0, 1)
 
 
@@ -199,7 +206,7 @@ def main():
 
         # ---- gate
         env = serve.image_load_env(CK), serve.image_load_env(CK, 2)
-        say("gate: load_env through serve.image_load_env (not with --parallel 2)", env == ({"STBL_GLM_IMAGES": "1"}, {}), env)
+        say("gate: load_env through serve.image_load_env is empty (no load-time reservation)", env == ({}, {}), env)
         model_registry.entry = real_entry
         try:
             r = run(lambda: chat(make(CK), q))
@@ -209,14 +216,50 @@ def main():
         say("gate: without images_checked an image request is a 400 naming it, no load_env",
             isinstance(r, ValueError) and "images_checked" in str(r) and env0 == {}, repr(r)[:160])
 
+        # ---- tower: on the first image, against the memory free then; or reserved at the load
+        e = make(CK)
+        conv = [{"role": "user", "content": "hello"}]
+        o_t0, _ = chat(e, conv)
+        opened0 = e.fake.vcalls
+        GIB, keep_av = VMOD.VM.GIB, VMOD.VM.AVAILABLE
+        VMOD.VM.AVAILABLE = lambda: int(VMOD.VM.GUARD + 8192 * 4096 + 2.5 * GIB)  # the margin (ctx 8192) + 2.5 GiB: short of 3
+        try:
+            r_short = run(lambda: chat(e, q))
+            os.environ["STBL_GLM_IMAGES"] = "1"
+            try:
+                o_res, _ = chat(make(CK), q)
+            finally:
+                del os.environ["STBL_GLM_IMAGES"]
+        finally:
+            VMOD.VM.AVAILABLE = keep_av
+        o_def, _ = chat(make(CK), q)
+        say("tower: not opened for text; short of its 3 GiB a 400 naming --reserve and STBL_GLM_IMAGES=1",
+            opened0 == 0 and isinstance(r_short, ValueError) and "opening the vision tower takes about 3.00 GiB" in str(r_short)
+            and "STBL_GLM_IMAGES=1" in str(r_short) and "--reserve" in str(r_short), repr(r_short)[:200])
+        say("tower: reserved at the load (STBL_GLM_IMAGES=1) it opens without the check; the answer = the default's", o_res == o_def,
+            f"{o_res[:4]} {o_def[:4]}")
+        keep_need = FakeLibG.stbl_gv_need_bytes
+        FakeLibG.stbl_gv_need_bytes = lambda self, d, p, out, err, n: 0  # counter-example: the tower's memory not counted
+        VMOD.VM.AVAILABLE = lambda: int(VMOD.VM.GUARD + 8192 * 4096 + 2.5 * GIB)
+        try:
+            r = run(lambda: chat(make(CK), q))
+        finally:
+            FakeLibG.stbl_gv_need_bytes, VMOD.VM.AVAILABLE = keep_need, keep_av
+        caught("tower counter-example: the tower's bytes not counted, the request goes on", not isinstance(r, Exception), repr(r)[:100])
+
         # ---- size
         chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))  # noqa: E731
         big = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 9460, 9460, 8, 2, 0, 0, 0))  # 89,491,600 pixels
-               + chunk(b"IDAT", zlib.compress(b"")) + chunk(b"IEND", b""))  # its header only: refused before any decode
-        r = run(lambda: chat(make(CK), [{"role": "user", "content": [img(big)]}]))
-        say("size: over MAX_PX a 400 before decoding", isinstance(r, ValueError) and "pixels taken" in str(r), repr(r)[:120])
-        r = run(lambda: VP.size_of(VP.raw_of(TV.url(big)), None))
-        caught("size counter-example: no cap", not isinstance(r, Exception), repr(r)[:80])
+               + chunk(b"IDAT", zlib.compress(b"")) + chunk(b"IEND", b""))  # its header only
+        r = run(lambda: VP.check(big))
+        say("size: no pixel bound before decoding (9460 x 9460 passes the checks)", r == (9460, 9460), repr(r)[:80])
+        VMOD.VM.AVAILABLE = lambda: int(VMOD.VM.GUARD + 8192 * 4096 + (64 << 20))  # 64 MiB free past the margin
+        try:
+            r = run(lambda: chat(make(CK), [{"role": "user", "content": [img(big)]}]))
+        finally:
+            VMOD.VM.AVAILABLE = keep_av
+        say("size: its decode beyond the free memory a 400 saying what it takes (vision_mem)", isinstance(r, ValueError)
+            and "decoding and resizing this 9460 x 9460 image takes about" in str(r) and "--reserve" in str(r), repr(r)[:200])
 
     # ---- real load and patches
     VP.load, VP.patches, VP.libs = REAL["load"], REAL["patches"], REAL["libs"]

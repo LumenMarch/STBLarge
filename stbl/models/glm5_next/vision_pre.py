@@ -24,11 +24,8 @@ _spec = importlib.util.spec_from_file_location("stbl_vision_decode", os.path.joi
 _VD = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_VD)
 
-raw_of, check, check_b64, header_size, structure, backend = _VD.raw_of, _VD.check, _VD.check_b64, _VD.header_size, _VD.structure, _VD.backend
+check_b64, header_size, structure, backend = _VD.check_b64, _VD.header_size, _VD.structure, _VD.backend
 MAX_B64 = _VD.MAX_B64
-# The decoded image's pixels at most: the official processor scales any size down to its token budget, so this bounds the
-# decode's memory only; Pillow's decompression-bomb limit (PIL.Image.MAX_IMAGE_PIXELS, 89,478,485), 6 bytes a pixel at most
-MAX_PX = 1024 * 1024 * 1024 // 4 // 3
 _LIBS = None
 
 
@@ -52,7 +49,7 @@ class Config:
         self.rescale = float(pre.get("rescale_factor", 1 / 255))
         self.image_token_id = int(image_token_id)
         self.factor = self.patch * self.merge * self.expand_factor
-        self.max_px = MAX_PX
+        self.max_px = None  # no bound before decoding: the official processor resizes any size down to its token budget
 
 
 def smart_resize(num_frames, height, width, temporal_factor, factor, min_tokens, max_tokens):
@@ -99,31 +96,33 @@ def layout(height, width, cfg):
     return (th, tw), (ch, cw)
 
 
-def load(src, max_px=MAX_PX):
+def check(raw, max_px=None):
+    """vision_decode.check_input on the torchvision backend: the format, size and frames; no pixel bound (the official
+    processor resizes a larger image down to its token budget; the memory an image takes is judged when it is prepared,
+    vision_mem.py). max_px: not used (an input bound is not the processor's)"""
+    return _VD.check_input(raw, "torchvision")
+
+
+def raw_of(src, max_px=None):
+    """vision_decode.raw_of's source rules and base64 bound, then check on the bytes"""
+    raw = _VD.raw_of(src, None)
+    check(raw)
+    return raw
+
+
+def load(src, max_px=None):
     """a data URL or bare base64 string -> uint8 [3][H][W], decoded as the official loader decodes it (vision_decode.load, the
-    torchvision backend), after vision_decode's checks and, with max_px, at most max_px pixels and 6 max_px decoded bytes"""
+    torchvision backend), after raw_of's checks"""
     if backend() != "torchvision":
         raise ValueError("images: GLM-5.3-Flash takes the torchvision backend only (the official Glm5NextImageProcessor has no other)")
-    if max_px is not None:
-        size_of(raw_of(src), max_px)
+    raw_of(src)
     return _VD.load(src, None, libs, backend)
-
-
-def size_of(raw, max_px=MAX_PX):
-    """(width, height) of an image's bytes before decoding: vision_decode.check's checks, then at most max_px pixels and 6 max_px
-    decoded bytes; ValueError, a 400"""
-    w, h = check(raw)
-    nbytes = structure(raw)[3]
-    if max_px is not None and (w * h > max_px or nbytes > 6 * max_px):
-        raise ValueError(f"image: {w} x {h} pixels ({nbytes} bytes decoded), over the {max_px} pixels taken")
-    return w, h
-
 
 
 def picture(raw, cfg):
     """the terminal's line for an image file's bytes (chat_cli.Pictures.take): (width, height, the canvas's width, height, image
     tokens), before decoding; ValueError, a 400"""
-    w, h = size_of(raw, cfg.max_px)
+    w, h = check(raw)
     (th, tw), _ = layout(h, w, cfg)
     return w, h, tw, th, image_tokens((1, th // cfg.patch, tw // cfg.patch), cfg)
 
