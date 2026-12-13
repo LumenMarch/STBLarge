@@ -197,7 +197,7 @@ stblarge run Qwen/Qwen4-35B-A3B
 - `--mid-system inline|merge|reject`: 对话中途的 system 消息留在原处（聊天模板放不下时改成原处的 user 消息，包在 `<system-reminder>` 标签里）、并进开头的 system 消息，或返回 400（默认 inline）。
 - `--prefill-chunk-s S`: 流式请求的长提示词按约 S 秒一块分块预填，客户端断开时在下一块就停下。输出不变，但预填会略慢。不带 `stream` 的请求一次喂完（默认 0，不分块）。
 - `--no-prompt-checkpoint`: 不在每段提示词的历史末尾保存对话状态（默认保存）。
-- `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。在 Qwen3.8-Flash-Next 与 Qwen4-35B-A3B 上生效。
+- `--message-checkpoints`: 在更早的消息边界上也保存对话状态，这样改了中段历史时，只从改动之前最近的边界起重新预填。它与会话共用 `--session-budget-gib`。第一份同时用来量状态大小；预算放不下三份满上下文的状态时，之后不再存，日志会写明（默认关）。
 - `--responses-store N`: 在内存里保留 `/v1/responses` 最近的 N 个回答，供 `previous_response_id` 与 `GET /v1/responses/{id}` 使用。最久没用的先丢，重启后全部丢失（默认 256；0 表示不留）。
 - `--responses-strict-tools`: 在 `/v1/responses` 上，托管工具返回 400，而不是跳过（默认关）。
 - `--slot-save-path DIR`: `/slots` 存盘与读回文件用的目录（默认不设，此时存盘与读回返回 501）。
