@@ -52,11 +52,10 @@ def fingerprint(ckpt, env):
     return hashlib.sha256(json.dumps(detail, sort_keys=True).encode()).hexdigest(), detail
 
 
-def prune_prefixes(root, model, fp, lib_md5):
-    """Removes the prefix snapshot directories under root (its owner.json written by save_prefixes) of this model and fingerprint
-    saved by another engine build: their states this build cannot load. Only *.bin, *.part and owner.json files are removed, then
-    the directory once empty; a directory without owner.json (the layout before it) or of another model or fingerprint is kept.
-    Returns the directories removed."""
+def old_prefixes(root, model, fp, lib_md5):
+    """The prefix snapshot directories under root (their owner.json written by save_prefixes) of this model and fingerprint saved by
+    another engine build: their states this build cannot load. A directory without owner.json (the layout before it) or of another
+    model or fingerprint is not one. [(directory name, its snapshot files, their bytes)]."""
     out = []
     try:
         names = sorted(os.listdir(root))
@@ -70,6 +69,17 @@ def prune_prefixes(root, model, fp, lib_md5):
             continue
         if own.get("model") != model or own.get("fp") != fp or own.get("lib_md5") == lib_md5:
             continue
+        bins = [f for f in os.listdir(dd) if f.endswith(".bin")]
+        out.append((d, len(bins), sum(os.path.getsize(os.path.join(dd, f)) for f in bins)))
+    return out
+
+
+def prune_prefixes(root, model, fp, lib_md5):
+    """Removes old_prefixes' directories: only their *.bin, *.part and owner.json files, then the directory once empty. Returns the
+    directories removed."""
+    out = []
+    for d, _, _ in old_prefixes(root, model, fp, lib_md5):
+        dd = os.path.join(root, d)
         for f in os.listdir(dd):
             if f.endswith((".bin", ".part")) or f == "owner.json":
                 os.remove(os.path.join(dd, f))

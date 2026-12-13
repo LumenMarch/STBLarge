@@ -5565,9 +5565,12 @@ def check_prefix_fp(ckpt):
 
 
 def check_prune(ckpt):
-    """At start the prefix snapshots another engine build of this model and fingerprint saved are removed; another model's, another
-    fingerprint's, the layout before owner.json, and everything with --keep-old-prefixes, are kept."""
+    """At start the prefix snapshots another engine build of this model and fingerprint saved are counted in a line and kept; with
+    --prune-old-prefixes they are removed, and another model's, another fingerprint's and the layout before owner.json are kept."""
     import session_files
+    from unittest import mock
+
+    import serve
     state = tempfile.mkdtemp(prefix="stbl-test-prune-")
     other = os.path.join(tempfile.mkdtemp(prefix="stbl-test-prune-other-"), "other-checkpoint")
     os.symlink(os.path.abspath(ckpt), other)
@@ -5592,15 +5595,19 @@ def check_prune(ckpt):
     open(os.path.join(legacy, "x.bin"), "wb").write(b"x")
     root = os.path.join(state, "prefixes")
     keep = make_engine(ckpt)
-    keep.state_dir, keep.keep_old_prefixes = state, True
-    keep.load_prefixes()
+    keep.state_dir = state
+    lines = []
+    with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+        keep.load_prefixes()
     kept_all = sorted(os.listdir(root))
+    said = [x for x in lines if "--prune-old-prefixes" in x]
+    say("prune.default_kept", d_old in kept_all and len(kept_all) == 5 and len(said) == 1 and said[0].startswith("1 prefix snapshot saved by another")
+        and root in said[0], f"by default: {kept_all}; {said}")
     new = make_engine(ckpt)
-    new.state_dir = state
+    new.state_dir, new.prune_old_prefixes = state, True
     new.prefixes.clear()
     new.load_prefixes()
     left = sorted(os.listdir(root))
-    say("prune.keep_flag", d_old in kept_all and len(kept_all) == 5, f"--keep-old-prefixes: {kept_all}")
     say("prune.old_build", d_old not in left and sorted([d_cur, d_other, d_fp, "3" * 12]) == left and len(new.prefixes) == 1,
         f"left {left}, {len(new.prefixes)} snapshot read")
     own = os.path.join(root, d_other, "owner.json")
@@ -5615,6 +5622,9 @@ def check_spill(ckpt):
     """--session-disk-gib: a session past the memory budget goes to disk and the conversation goes on from it as if it had stayed
     (the same ids as a server with room for both); past the disk budget, or with its file gone, it is fed again, the output the same."""
     import session_files
+    from unittest import mock
+
+    import serve
     m1 = [SYS, {"role": "user", "content": "first conversation, first question about the weather"}]
     o1 = [SYS, {"role": "user", "content": "second conversation, a different question entirely"}]
 
@@ -5645,6 +5655,11 @@ def check_spill(ckpt):
     say("spill.file_gone", sp3 and got3 == want and e3.store.spill.counts["spill_lost"] == 1, f"{how3!r}, ids equal {got3 == want}, {e3.store.spill.counts}")
     got4, how4, _, _ = go(tiny)
     caught("spill.without", how4 != "resumed", f"without --session-disk-gib the conversation was dropped: {how4!r}")
+    lines = []
+    with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+        dflt = [serve.session_disk(None, 1), serve.session_disk(None, 4), serve.session_disk(0.0, 1), serve.session_disk(2.0, 4)]
+    say("spill.default", dflt[0] == (16.0, None) and dflt[1] == (0.0, None) and dflt[2] == (0.0, None) and dflt[3][1] is not None
+        and len(lines) == 1 and "--parallel N" in lines[0], f"unset: {dflt[0]}, unset with --parallel 4: {dflt[1]} ({lines}), 0: {dflt[2]}, 2 with --parallel 4: {dflt[3]}")
 
 
 def main():

@@ -39,12 +39,13 @@ the state where its prompt's history ends (before the generation prompt), so a r
 other than the model's tokens (without its reasoning, tool calls written anew, a cut answer stripped) goes on from there:
 only that answer as the template renders it and the new messages are fed. Any other request starts over. Idle sessions are
 saved to host memory (stbl_state_save) and the least recently used are dropped when their states and checkpoints pass
---session-budget-gib (with --session-disk-gib G: their states go to disk in --state-dir instead, up to G GiB, and are read back
-when the conversation goes on). Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
+--session-budget-gib (with --session-disk-gib G, by default 16: their states go to disk in --state-dir instead, up to G GiB,
+and are read back when the conversation goes on; 0, and with --parallel N: dropped). Prefix reuse: a new conversation whose first message is a system message (with its tools) restores a
 saved state of exactly that prefix (made the first time it is seen, kept across restarts in --state-dir), so only the rest is
 prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output. A saved
 state belongs to its engine build, its checkpoint's weights and config, and the engine switches (STBL_* variables) it was made
-with; the snapshots another build of the same model and switches saved are removed at start (--keep-old-prefixes: kept).
+with; the snapshots another build of the same model and switches saved, which this build cannot load, are counted in a line at
+start and kept (--prune-old-prefixes: removed at start).
 
 --reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
 (--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
@@ -820,7 +821,7 @@ class Engine:
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
         os.environ.update(image_load_env(CKPT, getattr(a, "parallel", 1)))  # read at the load (a model's image settings)
         self.fp, self.fp_detail = session_files.fingerprint(CKPT, os.environ)  # the weights and the switches the engine opens with
-        self.keep_old_prefixes = bool(getattr(a, "keep_old_prefixes", False))
+        self.prune_old_prefixes = bool(getattr(a, "prune_old_prefixes", False))
         t0 = time.time()
         self.m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
         if not self.m:
@@ -1740,10 +1741,14 @@ class Engine:
                 os.replace(p + ".part", p)
 
     def load_prefixes(self):
-        if not self.keep_old_prefixes:
-            gone = session_files.prune_prefixes(os.path.join(self.state_dir, "prefixes"), os.path.abspath(self.ckpt_path), self.fp, self.lib_md5)
+        root = os.path.join(self.state_dir, "prefixes")
+        if self.prune_old_prefixes:
+            gone = session_files.prune_prefixes(root, os.path.abspath(self.ckpt_path), self.fp, self.lib_md5)
             if gone:
                 log(f"prefix snapshots of other engine builds of this model removed: {', '.join(gone)}")
+        elif old := session_files.old_prefixes(root, os.path.abspath(self.ckpt_path), self.fp, self.lib_md5):
+            n, size = sum(x[1] for x in old), sum(x[2] for x in old)
+            log(old_prefixes_line(n, size, root))
         d = self.prefix_dir()
         if not os.path.isdir(d):
             return
@@ -1797,6 +1802,27 @@ def rss():
         if line.startswith("VmRSS:"):
             return int(line.split()[1]) * 1024
     return 0
+
+
+def session_disk(gib, parallel):
+    """--session-disk-gib as given (None: unset) -> (GiB, error or None): unset, 16 for one sequence at a time, 0 with --parallel N
+    (said in a line); set, as given, but with --parallel N only 0"""
+    if gib is None:
+        if parallel > 1:
+            log("sessions past --session-budget-gib are dropped: --session-disk-gib is for one sequence at a time, not --parallel N")
+            return 0.0, None
+        return 16.0, None
+    if gib and parallel > 1:
+        return gib, "--session-disk-gib is for one sequence at a time (no --parallel N)"
+    return gib, None
+
+
+def old_prefixes_line(n, size, root):
+    """the line at start for the prefix snapshots of other engine builds of this model, kept (--prune-old-prefixes removes them)"""
+    amount = (f"{size / 2**30:.1f} GiB" if size >= 2**30 else f"{round(size / 2**20)} MiB" if size >= 2**20 else
+              f"{max(1, round(size / 2**10))} KiB")
+    what = "1 prefix snapshot saved by another engine build" if n == 1 else f"{n} prefix snapshots saved by other engine builds"
+    return f"{what} of this model ({amount}, in {root}) cannot be loaded by this build; start with --prune-old-prefixes to remove them"
 
 
 def write_json(path, obj):
@@ -2970,10 +2996,11 @@ def main(prepare=None):
                     help="GiB of memory left free when sizing the expert cache, in place of the engine's own headroom (--reserve adds to it)")
     ap.add_argument("--cache-max-gib", type=float, help="upper bound of the expert cache")
     ap.add_argument("--session-budget-gib", type=float, default=2.0, help="host memory for saved sessions and prefix snapshots")
-    ap.add_argument("--session-disk-gib", type=float, default=0.0,
-                    help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 0: dropped)")
-    ap.add_argument("--keep-old-prefixes", action="store_true",
-                    help="keep the prefix snapshots other engine builds of this model saved (default: removed at start)")
+    ap.add_argument("--session-disk-gib", type=float, default=None,
+                    help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 16; 0, and with "
+                         "--parallel N: dropped)")
+    ap.add_argument("--prune-old-prefixes", action="store_true",
+                    help="remove at start the prefix snapshots other engine builds of this model saved (default: kept, counted in a line)")
     ap.add_argument("--max-prefixes", type=int, default=8)
     ap.add_argument("--prefix-min", type=int, default=64, help="shortest system prompt prefix (tokens) worth a snapshot")
     ap.add_argument("--default-chat-template-kwargs", type=defaults_arg(TEMPLATE_KEYS), metavar="JSON",
@@ -3043,8 +3070,9 @@ def main(prepare=None):
     a = ap.parse_args()
     if not 1 <= a.parallel <= 64 or a.max_queue < 0:
         ap.error("--parallel N: 1 <= N <= 64 (the engine's most sequence slots); --max-queue N: N >= 0")
-    if a.session_disk_gib and a.parallel > 1:
-        ap.error("--session-disk-gib is for one sequence at a time (no --parallel N)")
+    a.session_disk_gib, why = session_disk(a.session_disk_gib, a.parallel)
+    if why:
+        ap.error(why)
     if a.max_queue and a.parallel == 1:
         ap.error("--max-queue bounds the requests waiting for a slot of --parallel N (N > 1); add --parallel N, or leave --max-queue "
                  "out (one at a time, the others wait without bound)")
