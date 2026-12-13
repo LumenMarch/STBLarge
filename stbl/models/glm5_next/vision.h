@@ -31,20 +31,23 @@ struct GvBlock {
 };
 
 // Switches (read at the open; vision_tower.cpp gv_switches, which refuses a value outside its range):
-//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 (the default) .. 4: vision_kernels.cu's attention for
+//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 .. 4 (4 the default): vision_kernels.cu's attention for
 //                      head dim 64 (stbl_gv_attn_v's variants: 1 8 warps, 2 4 warps of 32 rows, 3 4 warps with cp.async, 4 8 warps
 //                      with cp.async), per query row the arithmetic of kernels_vattn.cu's mode 3, so its bits
 //   STBL_GV_ATTN       the Qwen tower's mode when not fast, 1 to 4 (1 kv_attention's fp32 arithmetic by tiles; 3 the BF16
 //                      tensor-core form in FlashAttention-2's order, the official sdpa's backend on this GPU:
 //                      pytorch_flash::flash_fwd_kernel, recorded from the official run)
 //   STBL_GV_GEMM       1 the tiled GEMM, 0 the one-warp form: the same sums in the same order, so the same bits
-//   STBL_GV_GEMM_GROUP the tiled GEMM's raster, >= 1: g M tiles take the N tiles in turn (1, the default: an M tile's N tiles in a row)
+//   STBL_GV_GEMM_GROUP the tiled GEMM's raster, >= 1: g M tiles take the N tiles in turn (4 the default; 1 an M tile's N tiles in a row)
 //   STBL_GV_XBF        the GEMMs' inputs after the norms, the attention and the SwiGLU: 0 fp32; 1 converted to BF16 by a pass of
-//                      their own; 2 written as BF16 by the step that makes them (the tiled form only)
+//                      their own; 2 (the default) written as BF16 by the step that makes them (the tiled form only)
 //   STBL_GV_PROFILE    1: each encode's phases timed with events (stbl_gv_last_profile)
 // Every setting gives the same bits.
+// The defaults (measured: each of these arms bit-equal to the previous default at every stage of 11
+// images and faster on screen-1280x860 and big-4000x3000 — group 4 0.2003 / 2.6906 s, fast_attn 4 0.1921 / 2.2313 s, xbf 2
+// 0.1909 / 2.6437 s against 0.2079 / 2.7241 s; the fastest of its switch's arms): group 4, fast_attn 4, xbf 2.
 struct GvSwitch {
-    int attn = 3, gemm = 1, fast_attn = 1, profile = 0, xbf = 0, group = 1;
+    int attn = 3, gemm = 1, fast_attn = 4, profile = 0, xbf = 2, group = 4;
 };
 
 struct GvTower {
@@ -118,7 +121,7 @@ int stbl_gv_attn_check(const int *lens, int segs, int heads, uint32_t seed, long
 size_t stbl_gv_weight_bytes(const GvTower *t);
 // What a tower of dir would take on the device, without opening it: out[0] the bytes of the checkpoint's model.visual.* tensors (the
 // weights it uploads: the gate / up pairs and the downsample's reordering are copies of the same size), out[1] the workspace of one
-// encode of patches positions (stbl_gv_encode_bytes' plan, the default switch). 0, or -1 with err.
+// encode of patches positions (stbl_gv_encode_bytes' plan, the switches the environment gives a tower opened now). 0, or -1 with err.
 int stbl_gv_need_bytes(const char *dir, long patches, long long *out, char *err, int errlen);
 // vision_kernels.cu: the fast path's q / k RMSNorm, RoPE and packing in one pass (hd 64), and the attention on that pack.
 void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,

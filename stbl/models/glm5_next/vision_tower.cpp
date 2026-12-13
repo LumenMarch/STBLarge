@@ -404,7 +404,9 @@ extern "C" int stbl_gv_need_bytes(const char *dir, long patches, long long *out,
         for (const auto &[name, t] : f.tensors)
             if (name.rfind("model.visual.", 0) == 0) w += (long long)t.nbytes;
         out[0] = w;
-        out[1] = (long long)gv_plan(c, patches, 64, nullptr, 1).total;  // as stbl_gv_encode_bytes
+        GvSwitch sw;
+        gv_switches(sw, c.hd);  // the switches a tower opened now would take (its workspace depends on them)
+        out[1] = (long long)gv_plan(c, patches, 64, nullptr, sw.gemm, sw.xbf).total;  // as stbl_gv_encode_bytes
         return 0;
     } catch (const std::exception &x) {
         if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", x.what());
