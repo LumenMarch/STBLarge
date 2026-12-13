@@ -1,9 +1,9 @@
-"""Hy4-flash's chat encoding: the checkpoint's chat_template.jinja (tencent/Hy4-flash @ d88c9df) written out in Python, text
-only, so that the engine needs no jinja2 at run time; stbl/test_hy4_chat.py renders the official template (with jinja2,
-the way transformers' apply_chat_template sets it up) on a set of conversations and checks the two agree to the character.
+"""Hy4-flash's chat encoding: the checkpoint's chat_template.jinja (tencent/Hy4-flash @ d88c9df) written out in Python, so
+that the engine needs no jinja2 at run time; stbl/test_hy4_chat.py renders the official template (with jinja2, the way
+transformers' apply_chat_template sets it up) on a set of conversations and checks the two agree to the character.
 
-Differences from the template, on input the template refuses or the engine does not take: images and videos raise
-(text only); a tool call's `arguments` given as a JSON string is parsed first (the template needs a mapping); the
+Differences from the template, on input the template refuses or the engine does not take: videos raise (images are taken);
+a tool call's `arguments` given as a JSON string is parsed first (the template needs a mapping); the
 fallback_strategy / add_vision_id switches are not offered.
 
 thinking_mode: the engine's "chat" is reasoning_effort "no_think" (what the DeepSeek suite's thinking_mode="chat" is to
@@ -23,6 +23,7 @@ ARGKEY_BEGIN, ARGKEY_END = f"<arg_key{HY}>", f"</arg_key{HY}>"
 ARGVALUE_BEGIN, ARGVALUE_END = f"<arg_value{HY}>", f"</arg_value{HY}>"
 TOOLRESPONSE_BEGIN, TOOLRESPONSE_END = f"<tool_response{HY}>", f"</tool_response{HY}>"
 REASONING_MODE = f"<｜reasoning_mode{HY}｜>"
+IMAGE_START, IMAGE_PAD, IMAGE_END = f"<｜hy_image▁start{HY}｜>", f"<｜hy_image▁pad{HY}｜>", f"<｜hy_image▁end{HY}｜>"
 EFFORTS = ("max", "high", "no_think")
 
 
@@ -35,8 +36,14 @@ def _is_mapping(x):
     return isinstance(x, dict)
 
 
+def is_image(item):
+    """the template's image test (render_content): 'image' in item or 'image_url' in item or item.type in ['image', 'image_url']"""
+    return _is_mapping(item) and ("image" in item or "image_url" in item or item.get("type") in ("image", "image_url"))
+
+
 def render_content(content):
-    """The template's render_content for text: a string, a list of parts ({"type": "text", "text": ...} or strings), None."""
+    """The template's render_content: a string, a list of parts ({"type": "text", "text": ...}, images, strings), None. An image
+    part is its start, pad and end tokens (vision_serve.py expands the pad to the image's tokens)."""
     if isinstance(content, str):
         return content
     if content is None:
@@ -46,9 +53,10 @@ def render_content(content):
         for item in content:
             if _is_mapping(item) and item.get("type") == "text":
                 out.append(item.get("text", ""))
-            elif _is_mapping(item) and ("image" in item or "image_url" in item or "video" in item or "video_url" in item
-                                        or item.get("type") in ("image", "image_url", "video", "video_url")):
-                raise NotImplementedError("images and videos: the engine runs Hy4-flash text only")
+            elif is_image(item):
+                out.append(IMAGE_START + IMAGE_PAD + IMAGE_END)
+            elif _is_mapping(item) and ("video" in item or "video_url" in item or item.get("type") in ("video", "video_url")):
+                raise NotImplementedError("videos: the engine takes images on Hy4-flash, not videos")
             elif isinstance(item, str):
                 out.append(item)
             else:

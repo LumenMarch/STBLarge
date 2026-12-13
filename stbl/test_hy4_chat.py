@@ -106,6 +106,17 @@ CASES = [
         {"role": "assistant", "content": "b", "reasoning_content": "r1"},
         {"role": "user", "content": "c"},
     ], TOOLS, {"preserved_thinking": False}),
+    ("images: the part forms", [
+        {"role": "user", "content": [{"type": "text", "text": "look: "}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+                                     {"type": "image", "image": "AA"}, {"image": "AA"}, {"image_url": "data:image/png;base64,AA"},
+                                     {"type": "image_url"}, " which?"]},
+    ], None, {}),
+    ("images: two turns, system with an image", [
+        {"role": "system", "content": [{"type": "text", "text": "S "}, {"type": "image", "image": "AA"}]},
+        {"role": "user", "content": [{"type": "image", "image": "AA"}, {"type": "text", "text": "q1"}]},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": [{"type": "text", "text": "q2"}, {"type": "image", "image": "AA"}]},
+    ], None, {}),
 ]
 
 fails = 0
@@ -165,6 +176,13 @@ as_sys = types.SimpleNamespace(dev_keeps=False, mid_keeps=eng.mid_keeps, mid_sys
 if chat.encode(Engine.placed(as_sys, ROLE_CASES[0][1]), "chat") == official(ROLE_CASES[0][1], "no_think"):
     fails += 1
     print("NOT CAUGHT serve's developer: as a system message it gives the template's text")
+n += 1
+try:  # a video part is refused (the engine takes images, not videos)
+    C.encode([{"role": "user", "content": [{"type": "video", "video": "x"}]}], "high")
+    fails += 1
+    print("NOT CAUGHT a video part rendered")
+except NotImplementedError:
+    pass
 print(f"encoder: {n - fails} of {n} renderings equal to chat_template.jinja")
 
 # the parser on the template's own rendering of assistant turns (the completion: what follows the generation prompt)
