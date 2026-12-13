@@ -18,6 +18,8 @@ namespace {
 constexpr int kMaxSoftmax = 2048;      // torch's persistent (one warp a row) softmax covers rows up to this many values (dispatch_softmax_forward)
 constexpr int kMaxIt = kMaxSoftmax / 32;
 constexpr int kMaxSoftmaxBlk = 9216;    // a block of 1024 threads a row, strided (measured on the machine: 2049 .. 9216; 9217 is another path)
+// Above: torch 2.14's cunn_SoftMaxForwardSmem<4> (n % 4 == 0 and n < its shared-memory capacity in fp32 values) or cunn_SoftMaxForward<4>
+// (SoftMax.cu host_softmax; the row is fp32, softmax's dtype=float32 converted it first: SoftMax.cpp softmax)
 constexpr float kMinBf16 = -0x1.fep127f;  // torch.finfo(bfloat16).min, the additive mask's value
 
 // One mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 onto c (fragment layout as in kernels_dense.cu's ik_mma16816).
@@ -194,6 +196,80 @@ __device__ void ik_softmax_row_blk(FZ z, FP put, int n, float *red) {
     for (int j = t; j < n; j += 1024) put(j, __fdiv_rn(expf(__fsub_rn(z(j), mx)), s));
 }
 
+// torch's softmax of one row of n > kMaxSoftmaxBlk fp32 values (a block of 1024 threads a row; SoftMax.cu v2.14.0). Each thread's own
+// running max / sum of exp(z - max), in the order of ilpReduce<ILP = 4> (cunn_SoftMaxForward): with shift = the row's start % 16 bytes in
+// values (s > 0), thread t first takes value t - s (t >= s), then from p = 1024 - s (else p = 0) the vectorized part
+// p + 4 (t + 1024 k) + i (i = 0..3) over the first 4096 floor((n - p) / 4096) values, then the rest p + 4096 q + t + 1024 k; smem (the
+// row through shared memory, cunn_SoftMaxForwardSmem<4>: n % 4 == 0, rows 16-byte aligned) takes 4 (t + 1024 k) + i. The block's partials
+// by BlockReduce: each warp folds by shfl_down 16 .. 1 (lane 0's tree is the xor fold's), warp 0 folds the 32 warp results the same way;
+// out = exp(z - max) / sum. red: 34 floats of shared memory.
+template <class F>
+__device__ __forceinline__ void ik_softmax_order_big(F f, int n, int shift, int smem) {
+    const int t = threadIdx.x;
+    if (smem) {
+        for (int o = t; 4 * o < n; o += 1024)
+            for (int i = 0; i < 4; i++) f(4 * o + i);
+        return;
+    }
+    int p = 0, R = n;
+    if (shift > 0) {
+        if (t >= shift && t < n + shift) f(t - shift);
+        p = 1024 - shift, R = n + shift - 1024;
+    }
+    const int last = R % 4096;
+    for (int o = t; 4 * o < R - last; o += 1024)
+        for (int i = 0; i < 4; i++) f(p + 4 * o + i);
+    for (int o = R - last + t; o < R; o += 1024) f(p + o);
+}
+
+template <class FZ, class FP>
+__device__ void ik_softmax_row_big(FZ z, FP put, int n, float *red, int shift, int smem) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float mx = -INFINITY;
+    ik_softmax_order_big([&](int j) { const float v = z(j); mx = mx > v ? mx : v; }, n, shift, smem);
+    for (int off = 16; off > 0; off /= 2) {
+        const float b = __shfl_xor_sync(0xffffffffu, mx, off);
+        mx = mx < b ? b : mx;
+    }
+    if (lane == 0) red[w] = mx;
+    __syncthreads();
+    if (w == 0) {
+        mx = red[lane];
+        for (int off = 16; off > 0; off /= 2) {
+            const float b = __shfl_xor_sync(0xffffffffu, mx, off);
+            mx = mx < b ? b : mx;
+        }
+        if (lane == 0) red[32] = mx;
+    }
+    __syncthreads();
+    mx = red[32];
+    float s = 0.f;
+    ik_softmax_order_big([&](int j) { s = __fadd_rn(s, expf(__fsub_rn(z(j), mx))); }, n, shift, smem);
+    for (int off = 16; off > 0; off /= 2) s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, off));
+    if (lane == 0) red[w] = s;
+    __syncthreads();
+    if (w == 0) {
+        s = red[lane];
+        for (int off = 16; off > 0; off /= 2) s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, off));
+        if (lane == 0) red[33] = s;
+    }
+    __syncthreads();
+    s = red[33];
+    for (int j = t; j < n; j += 1024) put(j, __fdiv_rn(expf(__fsub_rn(z(j), mx)), s));
+}
+
+// torch's choice for a row of n fp32 values above kMaxSoftmaxBlk: smem when n % 4 == 0 and n < (shared memory per block - 128) / 4.
+inline int ik_softmax_smem(int n) {
+    static int cap = -1;
+    if (cap < 0) {
+        int dev = 0, b = 0;
+        cudaGetDevice(&dev);
+        if (cudaDeviceGetAttribute(&b, cudaDevAttrMaxSharedMemoryPerBlock, dev) != cudaSuccess) b = 49152;
+        cap = (b - 128) / 4;
+    }
+    return n % 4 == 0 && n < cap;
+}
+
 // The value j of row (h, r) of the scores: s2 = bf16(s1 scaling), s3 = bf16(s2 + bias), masked keys bf16(s3 + min), the sink last.
 __device__ __forceinline__ float ik_score(const float *pr, const float *br, const float *sink, int j, int Sk, int r, int heads, int h, int qpos,
                                           int kpos0, int window, float scaling) {
@@ -201,6 +277,39 @@ __device__ __forceinline__ float ik_score(const float *pr, const float *br, cons
     const float s3 = bf16r(__fadd_rn(bf16r(__fmul_rn(pr[j], scaling)), br[j]));
     const int dist = qpos - (kpos0 + j);
     return dist < 0 || (window > 0 && dist >= window) ? bf16r(__fadd_rn(s3, kMinBf16)) : s3;
+}
+
+// A block of 1024 threads a row of more than kMaxSoftmaxBlk values: row (h, r) is row h Sq + r of torch's [heads][Sq][Sk + 1] fp32
+// softmax input, whose start sets the shift (the tensor itself 16-byte aligned).
+__global__ void ik_attn_softmax_big(float *p, const float *bias, const float *sink, int Sq, int Sk, int heads, int qpos0, int kpos0, int window,
+                                    float scaling, int smem) {
+    pdl_wait();
+    extern __shared__ float ik_sm[];
+    const int row = blockIdx.x, h = row / Sq, r = row % Sq, qpos = qpos0 + r, n = Sk + 1;
+    float *pr = p + (size_t)row * Sk;
+    const float *br = bias + (size_t)row * Sk;
+    ik_softmax_row_big([&](int j) { return ik_score(pr, br, sink, j, Sk, r, heads, h, qpos, kpos0, window, scaling); },
+                       [&](int j, float v) {
+                           if (j < Sk) pr[j] = bf16r(v);
+                       },
+                       n, ik_sm, (int)(((size_t)row * n) % 4), smem);
+}
+
+// stbl_ik_softmax_test: rows of n fp32 values z [rows][n] (one tensor) into out, by the path a row of n values takes in stbl_ik_attn.
+__global__ void ik_softmax_test(float *out, const float *z, int rows, int n, int smem) {
+    extern __shared__ float ik_sm[];
+    if (n <= kMaxSoftmax) {
+        const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+        if (row >= rows) return;
+        ik_softmax_row([&](int j) { return z[(size_t)row * n + j]; }, [&](int j, float v) { out[(size_t)row * n + j] = v; }, n);
+        return;
+    }
+    const int row = blockIdx.x;
+    if (n <= kMaxSoftmaxBlk)
+        ik_softmax_row_blk([&](int j) { return z[(size_t)row * n + j]; }, [&](int j, float v) { out[(size_t)row * n + j] = v; }, n, ik_sm);
+    else
+        ik_softmax_row_big([&](int j) { return z[(size_t)row * n + j]; }, [&](int j, float v) { out[(size_t)row * n + j] = v; }, n, ik_sm,
+                           (int)(((size_t)row * n) % 4), smem);
 }
 
 // A warp a row (h, r) of p (rows up to kMaxSoftmax values); p = bf16(softmax).
@@ -463,10 +572,8 @@ extern "C" {
 void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const float *vc, const float *bias, const float *sink, int Sq, int Sk,
                   int heads, int kv_heads, int D, int qpos0, int kpos0, int ring, int window, int qk_arm, int pv_arm, cudaStream_t st) {
     if (Sq <= 0 || Sk <= 0) return;
-    if (kv_heads <= 0 || heads % kv_heads || D % 16 || Sk + 1 > kMaxSoftmaxBlk)
-        throw std::runtime_error("stbl_ik_attn: " + std::to_string(heads) + " heads over " + std::to_string(kv_heads) + " of " + std::to_string(D) +
-                                 ", " + std::to_string(Sk) + " keys (torch's softmax order is written for up to " + std::to_string(kMaxSoftmaxBlk - 1) +
-                                 ")");
+    if (kv_heads <= 0 || heads % kv_heads || D % 16)
+        throw std::runtime_error("stbl_ik_attn: " + std::to_string(heads) + " heads over " + std::to_string(kv_heads) + " of " + std::to_string(D));
     const float scaling = (float)pow((double)D, -0.5);  // head_dim ** -0.5 in Python, as fp32
     if (qk_arm >= 0) {
         int qcls = 0;
@@ -484,9 +591,12 @@ void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const flo
             launch(ik_qk, (unsigned)GRID((size_t)heads * Sq * Sk, 256), 256, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D, kpos0, ring, qk_arm, qcls);
         if (Sk + 1 <= kMaxSoftmax)
             launch(ik_attn_softmax, (unsigned)GRID((size_t)heads * Sq, 4), 128, 0, st, p, bias, sink, Sq, Sk, heads, qpos0, kpos0, window, scaling);
-        else
+        else if (Sk + 1 <= kMaxSoftmaxBlk)
             launch(ik_attn_softmax_blk, (unsigned)((size_t)heads * Sq), 1024, 34 * sizeof(float), st, p, bias, sink, Sq, Sk, heads, qpos0, kpos0, window,
                    scaling);
+        else
+            launch(ik_attn_softmax_big, (unsigned)((size_t)heads * Sq), 1024, 34 * sizeof(float), st, p, bias, sink, Sq, Sk, heads, qpos0, kpos0, window,
+                   scaling, ik_softmax_smem(Sk + 1));
     }
     int W = 1, tile = Sk, comb = 0, pcls = 0;
     int off = 0;
@@ -508,6 +618,12 @@ void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const flo
 }
 
 long stbl_ik_attn1_fallback(void) { return g_ik_attn1_fallback; }
+
+void stbl_ik_softmax_test(float *out, const float *z, int rows, int n, cudaStream_t st) {
+    if (rows <= 0 || n <= 0) return;
+    if (n <= kMaxSoftmax) launch(ik_softmax_test, (unsigned)((rows + 3) / 4), 128, 0, st, out, z, rows, n, 0);
+    else launch(ik_softmax_test, (unsigned)rows, 1024, 34 * sizeof(float), st, out, z, rows, n, n > kMaxSoftmaxBlk ? ik_softmax_smem(n) : 0);
+}
 
 void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream_t st) {
     if (n) launch(ik_gate, (unsigned)GRID(n, 256), 256, 0, st, u, o, g, n);

@@ -221,9 +221,6 @@ void ik_weights(stbl_model *m) {
         k.wide_hd = std::max(k.wide_hd, w.hd), k.wide_dr = std::max(k.wide_dr, w.dr);
     }
     k.sk_cap = m->ctx;
-    if (m->ctx > kIkMaxKeys)  // stbl_ik_attn's limit (models/inkling2/kernels.h): a step past it returns -1 with stbl_ik_attn's error
-        fprintf(stderr, "stbl: inkling2: a context of %d positions; a full-attention layer takes at most %d keys (torch's softmax order is read for "
-                        "rows up to %d values), so a step at position %d or later stops with an error\n", m->ctx, kIkMaxKeys, kIkMaxKeys + 1, kIkMaxKeys);
     s.scr = dalloc(stbl_ik_scratch_floats(&k.d, k.wide_heads, k.wide_kvh, k.wide_hd, k.wide_dr, k.sk_cap));
     s.blk = dalloc((size_t)k.nblocks * kMaxPos * D);
     s.emb = dalloc((size_t)kMaxPos * D);
