@@ -12,10 +12,10 @@ link's packets is not. On a direct cable it adds nothing that the cable does not
 
 Both machines hold the same key, 16 to 4,096 bytes, in one of two variables:
 
-- `STBL_CLUSTER_KEY_FILE=PATH`: a file that holds the key (a trailing newline is dropped). It must be a regular file that
+- `STBL_CLUSTER_KEY_FILE=PATH`: a file that holds the key (newlines, spaces and tabs at its end are dropped). It must be a regular file that
   only its owner can read (`chmod 600`); another mode is an error. This is the form to prefer: the key is in no command
   line and in no unit's environment.
-- `STBL_CLUSTER_KEY=KEY`: the key itself.
+- `STBL_CLUSTER_KEY=KEY`: the key itself, as it is (a newline or space at its end is part of the key).
 
 Setting both is an error. To make a key:
 
