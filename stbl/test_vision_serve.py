@@ -1153,8 +1153,8 @@ def backends(make_, chat, img):
         else:
             print("note backends: torch / torchvision do not import here: the torchvision backend is not run (its pixels are checked on the machine)",
                   flush=True)
-        for b, names, want_t in ((None, ("torch", "torchvision", "torchvision.io", "torchvision.transforms.v2"), "images need torch and torchvision"),
-                                 ("pil", ("PIL", "PIL.Image", "PIL.ImageOps"), "images need Pillow")):
+        for b, names, want_t, cmd in ((None, ("torch", "torchvision", "torchvision.io", "torchvision.transforms.v2"), "images need torch and torchvision",
+                                       "-m pip install -e '.[qwen-images]'"), ("pil", ("PIL", "PIL.Image", "PIL.ImageOps"), "images need Pillow", "-m pip install pillow")):
             back = blocked(names)
             try:
                 use(b)
@@ -1162,8 +1162,9 @@ def backends(make_, chat, img):
                 t = run(lambda: chat(make_(), [{"role": "user", "content": "plain text"}]))
             finally:
                 back()
-            say(f"backends: {b or 'torchvision (the default)'} without its libraries: a 400 naming them; text answers",
-                isinstance(r, ValueError) and str(r).startswith(want_t) and isinstance(t, tuple), f"{r!r}"[:160])
+            say(f"backends: {b or 'torchvision (the default)'} without its libraries: a 400 naming them and the command that installs them "
+                "(the model's dependency group); text answers", isinstance(r, ValueError) and str(r).startswith(want_t) and cmd in str(r)
+                and isinstance(t, tuple), f"{r!r}"[:200])
         use("cuda")
         r = run(lambda: chat(make_(), q))
         say("backends: another STBL_IMAGE_BACKEND value: a 400 naming the variable", isinstance(r, ValueError) and "STBL_IMAGE_BACKEND" in str(r), repr(r)[:160])

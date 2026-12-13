@@ -6,6 +6,7 @@ its resize, patches and token layout, and its own cache of the libraries (libs()
 import base64
 import io
 import os
+import sys
 
 
 BACKENDS = ("torchvision", "pil")  # the official processors' backend names
@@ -19,16 +20,26 @@ def backend():
     return b
 
 
-def make_libs(b):
-    """backend b's libraries, imported (ValueError naming what is missing): torchvision -> torch, torchvision's decode_image /
-    ImageReadMode / functional; pil -> PIL.Image, PIL.ImageOps, numpy. A model's vision_pre.py keeps them per backend (its libs())."""
+def install_hint(missing, group=None):
+    """the command that installs the missing image libraries, as words to append to the refusal: torch or torchvision through the
+    model's dependency group of pyproject.toml (group: its name, from the model's vision_pre.py PIP_GROUP; none: no command, the
+    refusal only says what is missing), Pillow alone by its name"""
+    if {"torch", "torchvision"} & set(missing):
+        return f"; to install them, from the top of the repository: {sys.executable} -m pip install -e '.[{group}]'" if group else ""
+    return f"; to install them: {sys.executable} -m pip install " + " ".join(n.lower() for n in missing)
+
+
+def make_libs(b, group=None):
+    """backend b's libraries, imported (ValueError naming what is missing and, with the model's dependency group, the command that
+    installs it: install_hint): torchvision -> torch, torchvision's decode_image / ImageReadMode / functional; pil -> PIL.Image,
+    PIL.ImageOps, numpy. A model's vision_pre.py keeps them per backend (its libs())."""
     missing = []
     if b == "pil":
         try:
             import numpy as np
             from PIL import Image, ImageOps
         except ImportError:
-            raise ValueError("images need Pillow (the serve runs text-only without it)") from None
+            raise ValueError("images need Pillow (the serve runs text-only without them)" + install_hint(["Pillow"], group)) from None
         return (Image, ImageOps, np)
     try:
         import torch
@@ -40,7 +51,7 @@ def make_libs(b):
     except ImportError:
         missing.append("torchvision")
     if missing:
-        raise ValueError("images need " + " and ".join(missing) + " (the serve runs text-only without them)")
+        raise ValueError("images need " + " and ".join(missing) + " (the serve runs text-only without them)" + install_hint(missing, group))
     torch.set_num_threads(2)  # the CPU ops of a resize hold the engine's lock: not every core (each output value on its own: the same values)
     return (torch, decode_image, ImageReadMode, tvF)
 

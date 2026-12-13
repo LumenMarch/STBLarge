@@ -864,7 +864,7 @@ try:
         e = engine()
         c = new_chat(e)
         ok_t, _, err_t = send(c, f"{P['a.png']} what")
-        with patched(chat_cli, "pip_hint", str):
+        with patched(VP, "PIP_GROUP", None):  # a model without its dependency group: no command
             ok_t2, _, err_t2 = send(new_chat(engine()), f"{P['a.png']} what")
         g = run(lambda: PX.given([P["a.png"]]))
 finally:
@@ -876,7 +876,8 @@ finally:
     VP._LIBS = None
 say("libs: torch missing: serve's words and a pip command, nothing sent", not ok_t and "images need torch and torchvision" in err_t
     and "-m pip install -e '.[qwen-images]'" in err_t and c.msgs == [] and isinstance(g, ValueError) and "images need" in str(g), err_t.strip())
-caught("libs counter-example: no pip command", "pip install" not in err_t2, err_t2.strip()[-80:])
+caught("libs counter-example: a model without its dependency group: the refusal names what is missing, no command",
+       "pip install" not in err_t2 and "images need torch and torchvision" in err_t2, err_t2.strip()[-80:])
 os.environ["STBL_IMAGE_BACKEND"] = "pil"
 VP._LIBS = None
 try:

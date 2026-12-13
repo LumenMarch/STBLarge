@@ -48,6 +48,7 @@ BACKENDS, backend, MAX_B64, MAX_FRAMES = _VD.BACKENDS, _VD.backend, _VD.MAX_B64,
 _gif, _gif_tables, _png, _webp, _jpeg, structure, header_size = _VD._gif, _VD._gif_tables, _VD._png, _VD._webp, _VD._jpeg, _VD.structure, _VD.header_size
 check_b64 = _VD.check_b64
 _LIBS = None
+PIP_GROUP = "qwen-images"  # pyproject.toml's group with this model's image libraries (the refusal's install command)
 
 
 def libs():
@@ -55,7 +56,7 @@ def libs():
     global _LIBS
     b = backend()
     if _LIBS is None or _LIBS[0] != b:
-        _LIBS = (b, _VD.make_libs(b))
+        _LIBS = (b, _VD.make_libs(b, PIP_GROUP))
     return _LIBS[1]
 
 
