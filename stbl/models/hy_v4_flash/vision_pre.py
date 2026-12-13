@@ -27,6 +27,7 @@ _spec.loader.exec_module(_VD)
 backend, MAX_B64, check_b64, header_size, structure = _VD.backend, _VD.MAX_B64, _VD.check_b64, _VD.header_size, _VD.structure  # stbl/vision_decode.py (raw_of, check: this file's)
 
 _LIBS = None
+PIP_GROUP = "hy4-images"  # pyproject.toml's group with this model's image libraries (the refusal's install command)
 
 
 def libs():
@@ -34,7 +35,7 @@ def libs():
     global _LIBS
     b = backend()
     if _LIBS is None or _LIBS[0] != b:
-        _LIBS = (b, _VD.make_libs(b))
+        _LIBS = (b, _VD.make_libs(b, PIP_GROUP))
     return _LIBS[1]
 
 
