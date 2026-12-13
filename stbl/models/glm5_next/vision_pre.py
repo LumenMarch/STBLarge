@@ -1,6 +1,6 @@
 """GLM-5.3-Flash's image preprocessing and image-token layout for the serve's image requests. The steps are the official
 Glm5NextImageProcessor's (Transformers, image_processing_glm5_next.py, torchvision backend) with its arguments, so the pixels are
-the official ones by construction. Decoding and the checks before it are qwen4_exp/vision_pre.py's (the same official loader,
+the official ones by construction. Decoding and the checks before it are stbl/vision_decode.py's (the official loader,
 load_image_as_tensor: torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True)).
   smart_resize the aligned canvas (smart_resize 59-120): both sides multiples of factor = patch x merge, two frames' pixels within
                [min_image_tokens, max_image_tokens] x temporal x factor^2; over the budget a binary search on the height
@@ -14,19 +14,30 @@ load_image_as_tensor: torchvision.io.decode_image(bytes, mode=RGB, apply_exif_or
                pixel_values.type(BF16)
   tokens       each <|image|> id expanded to t h w / merge^2 of them (Glm5NextProcessor.replace_image_token); the language
                model's positions are one per token (Glm5NextTextModel: position_ids = arange), so there is no position index here
-torch and torchvision are imported on the first image only (qwen4_exp/vision_pre.libs), CPU tensors only."""
+torch and torchvision are imported on the first image only (libs: vision_decode.make_libs), CPU tensors only."""
 import importlib.util
 import math
 import os
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_spec = importlib.util.spec_from_file_location("stbl_models_qwen4_exp_vision_pre",
-                                               os.path.join(_HERE, os.pardir, "qwen4_exp", "vision_pre.py"))
-QV = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(QV)
+_spec = importlib.util.spec_from_file_location("stbl_vision_decode", os.path.join(_HERE, os.pardir, os.pardir, "vision_decode.py"))
+_VD = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_VD)
 
-raw_of, check, check_b64, header_size, structure = QV.raw_of, QV.check, QV.check_b64, QV.header_size, QV.structure
-MAX_B64 = QV.MAX_B64
+raw_of, check, check_b64, header_size, structure, backend = _VD.raw_of, _VD.check, _VD.check_b64, _VD.header_size, _VD.structure, _VD.backend
+MAX_B64 = _VD.MAX_B64
+# The decoded image's pixels at most: the official processor scales any size down to its token budget, so this bounds the
+# decode's memory only; Pillow's decompression-bomb limit (PIL.Image.MAX_IMAGE_PIXELS, 89,478,485), 6 bytes a pixel at most
+MAX_PX = 1024 * 1024 * 1024 // 4 // 3
+_LIBS = None
+
+
+def libs():
+    """the torchvision backend's libraries (vision_decode.make_libs), imported on the first image and kept"""
+    global _LIBS
+    if _LIBS is None:
+        _LIBS = _VD.make_libs("torchvision")
+    return _LIBS
 
 
 class Config:
@@ -41,6 +52,7 @@ class Config:
         self.rescale = float(pre.get("rescale_factor", 1 / 255))
         self.image_token_id = int(image_token_id)
         self.factor = self.patch * self.merge * self.expand_factor
+        self.max_px = MAX_PX
 
 
 def smart_resize(num_frames, height, width, temporal_factor, factor, min_tokens, max_tokens):
@@ -87,17 +99,38 @@ def layout(height, width, cfg):
     return (th, tw), (ch, cw)
 
 
-def load(src, max_px=None):
-    """a data URL or bare base64 string -> uint8 [3][H][W], decoded as the official loader decodes it (qwen4_exp/vision_pre.load,
-    the torchvision backend)"""
-    if QV.backend() != "torchvision":
+def load(src, max_px=MAX_PX):
+    """a data URL or bare base64 string -> uint8 [3][H][W], decoded as the official loader decodes it (vision_decode.load, the
+    torchvision backend), after vision_decode's checks and, with max_px, at most max_px pixels and 6 max_px decoded bytes"""
+    if backend() != "torchvision":
         raise ValueError("images: GLM-5.3-Flash takes the torchvision backend only (the official Glm5NextImageProcessor has no other)")
-    return QV.load(src, max_px)
+    if max_px is not None:
+        size_of(raw_of(src), max_px)
+    return _VD.load(src, None, libs, backend)
+
+
+def size_of(raw, max_px=MAX_PX):
+    """(width, height) of an image's bytes before decoding: vision_decode.check's checks, then at most max_px pixels and 6 max_px
+    decoded bytes; ValueError, a 400"""
+    w, h = check(raw)
+    nbytes = structure(raw)[3]
+    if max_px is not None and (w * h > max_px or nbytes > 6 * max_px):
+        raise ValueError(f"image: {w} x {h} pixels ({nbytes} bytes decoded), over the {max_px} pixels taken")
+    return w, h
+
+
+
+def picture(raw, cfg):
+    """the terminal's line for an image file's bytes (chat_cli.Pictures.take): (width, height, the canvas's width, height, image
+    tokens), before decoding; ValueError, a 400"""
+    w, h = size_of(raw, cfg.max_px)
+    (th, tw), _ = layout(h, w, cfg)
+    return w, h, tw, th, image_tokens((1, th // cfg.patch, tw // cfg.patch), cfg)
 
 
 def pixel_values(img, cfg):
     """uint8 [3][H][W] -> (pixel_values fp32 [n][C T P P] exactly as the official processor gives them, (t, h, w) in patches)"""
-    torch, _, _, tvF = QV.libs()
+    torch, _, _, tvF = libs()
     P, M, T = cfg.patch, cfg.merge, cfg.tpatch
     h, w = img.shape[-2:]
     (th, tw), (ch, cw) = layout(h, w, cfg)
@@ -117,7 +150,7 @@ def pixel_values(img, cfg):
 
 def patches(img, cfg):
     """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16)"""
-    torch = QV.libs()[0]
+    torch = libs()[0]
     pv, grid = pixel_values(img, cfg)
     return pv.to(torch.bfloat16).view(torch.int16).numpy().view("uint16"), grid
 
