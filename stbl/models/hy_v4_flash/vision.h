@@ -38,8 +38,14 @@ struct HvBlock {
 // 1.005 -> 0.988 s; 2 without that; 1 the compiler's choice, one block an SM; 0 stbl_qv_attention_tiled by STBL_HV_ATTN): the attention by stbl_hv_attention (mode 3's arithmetic per row, 128 queries a block,
 // packed BF16 inputs). STBL_HV_FUSE (1, the default; with STBL_HV_GEMM >= 1): the GELUs folded into the GEMMs before them (kinds
 // 3 / 4). Both bit for bit the default before them on the 10 test images; together big 2.79 -> 1.12 s, screenshot 0.276 -> 0.188 s.
+// Off by default, each meant to give the default's bits: STBL_HV_ATTNX (with STBL_HV_FATTN >= 1) the attention by stbl_hv_attention_x's
+// form (1 two warp groups a tile apart in phase, 2 q . k by chunk pairs outer, 3 both, 6 2 with q read from global memory each tile).
+// STBL_HV_POSGPU=1: the position grid computed on the device (stbl_hv_pos_grid_add, the host grid's arithmetic) and added in place,
+// with the table on the device from the open. STBL_HV_WSKEEP=1: encode's device buffers cut from one workspace the tower keeps (grown
+// to the largest encode, given back by close). STBL_HV_PINOUT=1: the features copied out through a pinned host buffer the tower keeps.
 struct HvSwitch {
     int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 1, times = 0, fattn = 3, fuse = 1;
+    int attnx = 0, posgpu = 0, wskeep = 0, pinout = 0;
 };
 
 struct HvTower {
@@ -52,6 +58,7 @@ struct HvTower {
     const uint16_t *newline = nullptr;                      // image_newline [out] (device)
     HvSwitch sw;
     void *owned = nullptr;
+    const uint16_t *pos_dev = nullptr;                      // STBL_HV_POSGPU: pos_host's rows on the device
 };
 
 extern "C" {
@@ -93,4 +100,8 @@ size_t stbl_hv_attn_pack_count(int n, int heads, int hd);
 // minb 2: the instance kept to two blocks an SM (__launch_bounds__(256, 2)); 3 that with the full tiles' own softmax; else the compiler's choice
 void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int minb, cudaStream_t st);
 void stbl_hv_newline(uint16_t *out, const float *o, const uint16_t *nl, const int *src, int tokens, int dim, cudaStream_t st);
+// stbl_hv_attention with minb 3's bits by hv_attn_x<kC, form> (STBL_HV_ATTNX: form 1, 2, 3 or 6)
+void stbl_hv_attention_x(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int form, cudaStream_t st);
+// h [hh ww][dim] += one image's position grid (stbl_hv_pos_table's values in mode, rh / rw its (float)(1 / scale)), BF16 as encode's
+void stbl_hv_pos_grid_add(float *h, const uint16_t *table, int edge, int dim, int hh, int ww, float rh, float rw, int mode, cudaStream_t st);
 }

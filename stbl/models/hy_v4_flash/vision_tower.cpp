@@ -40,6 +40,9 @@ struct HvOwned {
     std::vector<uint16_t> pos;  // position_embedding rows 1 .. edge^2 (host)
     cudaStream_t st = nullptr;
     long long ws_dev = 0, ws_host = 0;  // the last encode's device workspace (its own allocations) and host temporaries
+    std::vector<std::pair<void *, size_t>> arena;  // STBL_HV_WSKEEP: the kept workspace (one block, grown to the largest encode)
+    void *pin = nullptr;                           // STBL_HV_PINOUT: the pinned host buffer of the copy out
+    size_t pin_cap = 0;
 };
 
 void hv_ck(cudaError_t e, const char *what) {
@@ -153,10 +156,25 @@ HvPlanT hv_plan(const HvCfg &c, const int *grid, int images) {
     return p;
 }
 
-// the buffers of one call (given back before it returns)
+// the buffers of one call: its own cudaMalloc blocks (given back before it returns), or, with base (STBL_HV_WSKEEP), pieces cut in
+// order from the tower's kept workspace, each rounded up to 256 B (the plan rounds the same); used: the bytes the call took
 struct HvBufs {
     std::vector<std::pair<void *, size_t>> own;
-    float *f(size_t count) { return (float *)hv_dev(own, count * 4); }
+    char *base = nullptr;
+    size_t cap = 0, off = 0;
+    long long used = 0;
+    void *get(size_t bytes) {
+        if (!base) {
+            used += (long long)bytes;
+            return hv_dev(own, bytes);
+        }
+        const size_t b = (bytes + 255) / 256 * 256;
+        if (off + b > cap) throw std::runtime_error("vision tower: the kept workspace is smaller than the encode's plan");
+        void *p = base + off;
+        off += b, used += (long long)b;
+        return p;
+    }
+    float *f(size_t count) { return (float *)get(count * 4); }
     ~HvBufs() { hv_free(own); }
 };
 
@@ -172,7 +190,8 @@ void hv_block_fwd(const HvTower *t, const HvBlock &b, float *H, float *XN, float
     const HvSwitch &s = t->sw;
     stbl_hv_layernorm(XN, H, b.n1w, b.n1b, n, c.dim, c.eps, s.ln_fma, s.ln_threads, s.ln_swap, st);
     hv_lin(t, QKV, &b.qkv, XN, nullptr, n, 1, st);
-    if (s.fattn) stbl_hv_attention(A, PK, QKV, dcu, segs, n, c.heads, c.hd, s.fattn, st);
+    if (s.attnx) stbl_hv_attention_x(A, PK, QKV, dcu, segs, n, c.heads, c.hd, s.attnx, st);
+    else if (s.fattn) stbl_hv_attention(A, PK, QKV, dcu, segs, n, c.heads, c.hd, s.fattn, st);
     else stbl_qv_attention_tiled(A, QKV, dcu, segs, n, c.heads, c.hd, s.attn_pbf, s.attn, st);
     hv_lin(t, H, &b.o, A, H, n, 2, st);
     stbl_hv_layernorm(XN, H, b.n2w, b.n2b, n, c.dim, c.eps, s.ln_fma, s.ln_threads, s.ln_swap, st);
@@ -190,8 +209,8 @@ void hv_merger_fwd(const HvTower *t, const HvPlanT &p, float *H, HvBufs &B, uint
     const HvCfg &c = t->c;
     const int md = c.dim * c.merge * c.merge;
     float *XN = B.f((size_t)p.n * c.dim), *M = B.f((size_t)p.nm * md), *M2 = B.f((size_t)p.nm * md), *O = B.f((size_t)p.nm * c.out);
-    int *drows = (int *)hv_dev(B.own, p.rows.size() * 4), *dsrc = (int *)hv_dev(B.own, p.src.size() * 4);
-    uint16_t *ob = (uint16_t *)hv_dev(B.own, (size_t)p.tokens * c.out * 2);
+    int *drows = (int *)B.get(p.rows.size() * 4), *dsrc = (int *)B.get(p.src.size() * 4);
+    uint16_t *ob = (uint16_t *)B.get((size_t)p.tokens * c.out * 2);
     hv_ck(cudaMemcpyAsync(drows, p.rows.data(), p.rows.size() * 4, cudaMemcpyHostToDevice, st), "copy");
     hv_ck(cudaMemcpyAsync(dsrc, p.src.data(), p.src.size() * 4, cudaMemcpyHostToDevice, st), "copy");
     stbl_hy_rms_norm(XN, c.dim, H, c.dim, t->rms_w, p.n, c.dim, c.eps, st);
@@ -204,13 +223,27 @@ void hv_merger_fwd(const HvTower *t, const HvPlanT &p, float *H, HvBufs &B, uint
     }
     hv_lin(t, O, &t->proj, M2, nullptr, p.nm, 0, st);
     stbl_hv_newline(ob, O, t->newline, dsrc, p.tokens, c.out, st);
-    hv_ck(cudaMemcpyAsync(out, ob, (size_t)p.tokens * c.out * 2, cudaMemcpyDeviceToHost, st), "out");
+    const size_t ob_bytes = (size_t)p.tokens * c.out * 2;
+    HvOwned *own = (HvOwned *)t->owned;
+    if (t->sw.pinout && own->pin_cap < ob_bytes) {  // the pinned buffer grown to this encode's features (given back by close)
+        hv_ck(cudaStreamSynchronize(st), "merger");
+        if (own->pin) {
+            cudaFreeHost(own->pin);
+            g_host -= (long long)own->pin_cap, g_blocks--;
+            own->pin = nullptr, own->pin_cap = 0;
+        }
+        hv_ck(cudaMallocHost(&own->pin, ob_bytes), "cudaMallocHost");
+        own->pin_cap = ob_bytes;
+        g_host += (long long)ob_bytes, g_blocks++;
+    }
+    hv_ck(cudaMemcpyAsync(t->sw.pinout ? own->pin : out, ob, ob_bytes, cudaMemcpyDeviceToHost, st), "out");
     hv_ck(cudaStreamSynchronize(st), "merger");
     hv_ck(cudaGetLastError(), "merger");
+    if (t->sw.pinout) memcpy(out, own->pin, ob_bytes);
 }
 
 float *hv_in_bf16(HvBufs &B, const uint16_t *x, size_t count, cudaStream_t st) {
-    uint16_t *d = (uint16_t *)hv_dev(B.own, count * 2);
+    uint16_t *d = (uint16_t *)B.get(count * 2);
     hv_ck(cudaMemcpyAsync(d, x, count * 2, cudaMemcpyHostToDevice, st), "copy");
     float *f = B.f(count);
     stbl_qv_bf16_in(f, d, count, st);
@@ -255,22 +288,32 @@ void hv_switches(HvSwitch &s, const HvCfg &c) {
     if (s.fattn && hv_env_int("STBL_HV_FATTN", -1) < 1 && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) s.fattn = 0;  // a head dim it does not take: mode 3
     if (s.fattn && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) throw std::runtime_error("vision tower: STBL_HV_FATTN takes head dims 49-80 (8 | hd)");
     if (s.pos < 0 || s.pos > 15 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-15, STBL_HV_ATTN 1-4");
+    s.attnx = hv_env_int("STBL_HV_ATTNX", d.attnx), s.posgpu = hv_env_int("STBL_HV_POSGPU", d.posgpu);
+    s.wskeep = hv_env_int("STBL_HV_WSKEEP", d.wskeep), s.pinout = hv_env_int("STBL_HV_PINOUT", d.pinout);
+    if ((s.attnx != 0 && s.attnx != 1 && s.attnx != 2 && s.attnx != 3 && s.attnx != 6) || (s.attnx && !s.fattn))
+        throw std::runtime_error("vision tower: STBL_HV_ATTNX 0, 1, 2, 3 or 6 (with STBL_HV_FATTN >= 1)");
+    if (s.posgpu < 0 || s.posgpu > 1 || s.wskeep < 0 || s.wskeep > 1 || s.pinout < 0 || s.pinout > 1)
+        throw std::runtime_error("vision tower: STBL_HV_POSGPU, STBL_HV_WSKEEP, STBL_HV_PINOUT 0-1");
 }
 
-// What one encode of images (grid [images][3]) allocates: dev the device bytes (HvBufs, in encode's order), host the host
-// temporaries (the grid's fp32 rows of the largest image and the BF16 rows of all). stbl_hv_encode records what it allocated
+// What one encode of images (grid [images][3]) allocates: dev the device bytes (HvBufs, in encode's order; each rounded up to 256 B
+// with STBL_HV_WSKEEP, as HvBufs cuts them), host the host temporaries (the grid's fp32 rows of the largest image and the BF16 rows of
+// all, none with STBL_HV_POSGPU; the pinned buffer of the features with STBL_HV_PINOUT). stbl_hv_encode records what it allocated
 // (stbl_hv_last_ws) and checks it against this (any difference throws: the plan cannot drift from the code).
 void hv_ws_plan(const HvCfg &c, const HvSwitch &s, const HvPlanT &p, const int *grid, int images, long long &dev, long long &host) {
     const long long N = p.n, pk = c.patch_k(), md = (long long)c.dim * c.merge * c.merge;
     long long maxhw = 0;
     for (int i = 0; i < images; i++) maxhw = std::max(maxhw, (long long)grid[3 * i + 1] * grid[3 * i + 2]);
-    host = maxhw * c.dim * 4 + N * c.dim * 2;
-    dev = N * pk * 2 + N * pk * 4                                   // the patches: BF16 in, fp32
-          + N * c.dim * 2 + (long long)p.cu.size() * 4               // the position rows, the segments
-          + N * c.dim * 4 * 3 + N * 3 * c.dim * 4 + N * c.inter * 4  // H, XN, A; QKV; F1
-          + (s.fattn ? (long long)stbl_hv_attn_pack_count(p.n, c.heads, c.hd) * 2 : 0)
-          + N * c.dim * 4 + (long long)p.nm * md * 4 * 2 + (long long)p.nm * c.out * 4  // the merger: XN, M, M2, O
-          + (long long)p.rows.size() * 4 + (long long)p.src.size() * 4 + (long long)p.tokens * c.out * 2;  // rows, src, out
+    host = (s.posgpu ? 0 : maxhw * c.dim * 4 + N * c.dim * 2) + (s.pinout ? (long long)p.tokens * c.out * 2 : 0);
+    dev = 0;
+    auto add = [&](long long b) { dev += s.wskeep ? (b + 255) / 256 * 256 : b; };
+    add(N * pk * 2), add(N * pk * 4);  // the patches: BF16 in, fp32
+    if (!s.posgpu) add(N * c.dim * 2);  // the position rows
+    add((long long)p.cu.size() * 4);   // the segments
+    add(N * c.dim * 4), add(N * c.dim * 4), add(N * 3 * c.dim * 4), add(N * c.dim * 4), add(N * c.inter * 4);  // H, XN, QKV, A, F1
+    if (s.fattn) add((long long)stbl_hv_attn_pack_count(p.n, c.heads, c.hd) * 2);
+    add(N * c.dim * 4), add((long long)p.nm * md * 4), add((long long)p.nm * md * 4), add((long long)p.nm * c.out * 4);  // the merger: XN, M, M2, O
+    add((long long)p.rows.size() * 4), add((long long)p.src.size() * 4), add((long long)p.tokens * c.out * 2);  // rows, src, out
 }
 
 }  // namespace
@@ -368,11 +411,14 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
         t->newline = hv_bf16_up(*o, "vit.perceive.image_newline", c.out);
         HvSwitch &s = t->sw;
         hv_switches(s, c);
+        if (s.posgpu) t->pos_dev = (const uint16_t *)hv_up(*o, o->pos.data(), o->pos.size() * 2);
         hv_ck(cudaStreamCreateWithFlags(&o->st, cudaStreamNonBlocking), "stream");
         g_streams++;
         fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d, grid %d, merge %d -> %d, eps %g; pos %d ln_fma %d ln_threads %d ln_swap %d attn %d\n",
                 c.depth, c.dim, c.heads, c.patch, c.edge, c.merge, c.out, c.eps, s.pos, s.ln_fma, s.ln_threads, s.ln_swap, s.attn);
         fprintf(stderr, "stbl: vision tower: gemm %d fattn %d fuse %d times %d\n", s.gemm, s.fattn, s.fuse, s.times);
+        if (s.attnx || s.posgpu || s.wskeep || s.pinout)
+            fprintf(stderr, "stbl: vision tower: attnx %d posgpu %d wskeep %d pinout %d\n", s.attnx, s.posgpu, s.wskeep, s.pinout);
     } catch (const std::exception &x) {
         hv_put_err(err, errlen, x.what());
         hv_free(o->dev);
@@ -391,6 +437,11 @@ extern "C" void stbl_hv_close(HvTower *t) {
         if (o->st) {
             cudaStreamDestroy(o->st);
             g_streams--;
+        }
+        hv_free(o->arena);
+        if (o->pin) {
+            cudaFreeHost(o->pin);
+            g_host -= (long long)o->pin_cap, g_blocks--;
         }
         hv_free(o->dev);
         g_host -= (long long)o->pos.size() * 2;
@@ -422,9 +473,9 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
         const int N = p.n, pk = c.patch_k();
         long long plan_dev = 0, plan_host = 0;
         hv_ws_plan(c, t->sw, p, grid, images, plan_dev, plan_host);
-        // the position grid of every image (host fp32, BF16 once: .to(embeddings.dtype))
-        std::vector<uint16_t> posb((size_t)N * c.dim);
-        {
+        // the position grid of every image (host fp32, BF16 once: .to(embeddings.dtype)); STBL_HV_POSGPU: on the device below
+        std::vector<uint16_t> posb(t->sw.posgpu ? 0 : (size_t)N * c.dim);
+        if (!t->sw.posgpu) {
             std::vector<float> pf;
             size_t at = 0;
             for (int i = 0; i < images; i++) {
@@ -441,14 +492,25 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
         }
         mark(0, t0);
         HvBufs B;
+        if (t->sw.wskeep) {  // the kept workspace, grown to this encode's plan when smaller (the old one given back first)
+            if (o->arena.empty() || (long long)o->arena[0].second < plan_dev) {
+                hv_ck(cudaStreamSynchronize(st), "workspace");
+                hv_free(o->arena);
+                hv_dev(o->arena, (size_t)plan_dev);
+            }
+            B.base = (char *)o->arena[0].first, B.cap = o->arena[0].second;
+        }
         float *X0 = hv_in_bf16(B, patches, (size_t)N * pk, st);
-        uint16_t *dpos = (uint16_t *)hv_dev(B.own, posb.size() * 2);
-        hv_ck(cudaMemcpyAsync(dpos, posb.data(), posb.size() * 2, cudaMemcpyHostToDevice, st), "copy");
-        int *dcu = (int *)hv_dev(B.own, p.cu.size() * 4);
+        uint16_t *dpos = nullptr;
+        if (!t->sw.posgpu) {
+            dpos = (uint16_t *)B.get(posb.size() * 2);
+            hv_ck(cudaMemcpyAsync(dpos, posb.data(), posb.size() * 2, cudaMemcpyHostToDevice, st), "copy");
+        }
+        int *dcu = (int *)B.get(p.cu.size() * 4);
         hv_ck(cudaMemcpyAsync(dcu, p.cu.data(), p.cu.size() * 4, cudaMemcpyHostToDevice, st), "copy");
         float *H = B.f((size_t)N * c.dim), *XN = B.f((size_t)N * c.dim), *QKV = B.f((size_t)N * 3 * c.dim), *A = B.f((size_t)N * c.dim);
         float *F1 = B.f((size_t)N * c.inter);
-        uint16_t *PK = t->sw.fattn ? (uint16_t *)hv_dev(B.own, stbl_hv_attn_pack_count(N, c.heads, c.hd) * 2) : nullptr;
+        uint16_t *PK = t->sw.fattn ? (uint16_t *)B.get(stbl_hv_attn_pack_count(N, c.heads, c.hd) * 2) : nullptr;
         mark(1, t0);
         size_t at = 0;
         auto rec = [&](const float *src) {
@@ -462,7 +524,17 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
             hv_lin(t, H, &pl, X0, nullptr, N, 0, st);  // stbl_qv_patch's linear
         }
         rec(H);
-        stbl_hv_pos_add(H, dpos, (size_t)N * c.dim, st);
+        if (t->sw.posgpu) {
+            size_t row = 0;
+            for (int i = 0; i < images; i++) {  // stbl_hv_pos_table's scales, the same expressions
+                const int Hh = grid[3 * i + 1], Ww = grid[3 * i + 2];
+                const double sh = ((double)Hh + 0.1) / (double)c.edge, sw = ((double)Ww + 0.1) / (double)c.edge;
+                stbl_hv_pos_grid_add(H + row * c.dim, t->pos_dev, c.edge, c.dim, Hh, Ww, (float)(1.0 / sh), (float)(1.0 / sw), t->sw.pos, st);
+                row += (size_t)Hh * Ww;
+            }
+        } else {
+            stbl_hv_pos_add(H, dpos, (size_t)N * c.dim, st);
+        }
         rec(H);
         mark(2, t0);
         for (int i = 0; i < c.depth; i++) {
@@ -471,9 +543,7 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
         }
         mark(3, t0);
         hv_merger_fwd(t, p, H, B, out, st);
-        long long got = 0;
-        for (const auto &x : B.own) got += (long long)x.second;
-        o->ws_dev = got - (dump ? (long long)(c.depth + 2) * N * c.dim * 2 : 0), o->ws_host = plan_host;  // the dump's copies are the tests' own
+        o->ws_dev = B.used, o->ws_host = plan_host;  // (the dump's copies, the tests' own, are not taken through B.get)
         if (o->ws_dev != plan_dev)
             throw std::runtime_error("vision tower: the encode allocated " + std::to_string(o->ws_dev) + " B, its plan " + std::to_string(plan_dev));
         if (dump) memcpy(dump + at, out, (size_t)p.tokens * c.out * 2);
@@ -533,7 +603,8 @@ extern "C" int stbl_hv_need_bytes(const char *dir, long patches, long long *out,
         const long long per = 4 * dim * 2 + (3 * dim * dim + 3 * dim) * 2 + (dim * dim + dim) * 2 + ((long long)c.inter * dim + c.inter) * 2 +
                               (dim * c.inter + dim) * 2;  // a block as stbl_hv_open uploads it (BF16 as stored, q / k / v stacked)
         out[0] = (dim * pk + dim) * 2 + c.depth * per + dim * 4 + (md * md + md) * 2 + ((long long)c.out * md + c.out) * 2 + (long long)c.out * 2 +
-                 (long long)c.edge * c.edge * dim * 2;  // + the merger's RMSNorm weight in fp32, its convolutions, the newline, the host position table
+                 (long long)c.edge * c.edge * dim * 2 * (s.posgpu ? 2 : 1);  // + the merger's RMSNorm weight in fp32, its convolutions, the newline,
+                                                                              // the host position table (and its device copy: STBL_HV_POSGPU)
         // an upper bound for any one image of at most patches patches: every count at its largest (the merged blocks rounded up, a
         // newline token for each of edge / merge rows, the fp32 grid of all patches); the image of the most rows reaches it
         const long mg2 = (long)c.merge * c.merge;

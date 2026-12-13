@@ -468,6 +468,269 @@ __global__ void __launch_bounds__(32 * kVW, kMinB) hv_attn(float *o, const uint1
     }
 }
 
+// named barriers (bar.sync waits until n threads arrived at barrier id, bar.arrive arrives without waiting; ids 1 .. 15, 0 is
+// __syncthreads'), with a barrier's memory ordering for the threads taking part
+__device__ __forceinline__ void hv_bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void hv_bar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+
+// hv_attn<kC, 2, true> (two blocks an SM asked, the full tiles' own softmax) in other forms, kForm's bits (STBL_HV_ATTNX); every row the
+// same tiles in the same order, the same MMA chains, lane sums, exp2f and roundings, so the same bits:
+//   1  two groups of 4 warps a tile apart in phase (models/glm5_next/vision_kernels.cu kg_attn_d's kOpt 16): group 1 starts a tile's S
+//      once group 0 has done its S (named barrier 4), each group copies half of the next tile (keys 32 g .. 32 g + 31) and tells the
+//      other when it is in (barriers 1, 2), group 0 writes the tile after group 1 has read it (barrier 3); no __syncthreads in the loop
+//   2  q . k by pairs of head-dim chunks outer and the 8-key columns inner: each s[nt] still sums chunks 0 .. kC - 1 in order (the same
+//      chain), and only one pair's K fragments are live
+//   4  (with 2) q's fragments of a pair read from global memory each tile in place of kC x 4 registers held from the start
+template <int kC, int kForm>
+__global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, int hd, float sl2) {
+    pdl_wait();
+    constexpr bool kPP = (kForm & 1) != 0, kRO = (kForm & 2) != 0, kQG = (kForm & 4) != 0;
+    static_assert(!kQG || kRO, "q from global memory goes with the pair order");
+    constexpr int kD = 16 * kC, kS = kD + 8, kChunks = kVK * (kD / 8);
+    int j0, j1, q0;
+    if (!hv_seg(cu, segs, kVQ, j0, j1, q0)) return;
+    __shared__ __align__(16) uint16_t ks[2][kVK * kS];
+    __shared__ __align__(16) uint16_t vs[2][kVK * kS];
+    const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t = lane & 3;
+    const uint16_t *Q = pack + (size_t)h * n * kD, *K = pack + ((size_t)heads + h) * n * kD, *Vv = pack + ((size_t)2 * heads + h) * n * kD;
+    const int r0 = q0 + 16 * warp + gr, r1 = r0 + 8;
+    const bool l0 = r0 < j1, l1 = r1 < j1;
+    const uint16_t *x0 = Q + (size_t)(l0 ? r0 : j0) * kD, *x1 = Q + (size_t)(l1 ? r1 : j0) * kD;
+    auto qload = [&](int c, uint32_t *q) {
+        const int ka = 16 * c + 2 * t, kb = ka + 8;
+        q[0] = l0 ? *(const uint32_t *)(x0 + ka) : 0u, q[1] = l1 ? *(const uint32_t *)(x1 + ka) : 0u;
+        q[2] = l0 ? *(const uint32_t *)(x0 + kb) : 0u, q[3] = l1 ? *(const uint32_t *)(x1 + kb) : 0u;
+    };
+    uint32_t qa[kC][4];
+    if constexpr (!kQG) {
+#pragma unroll
+        for (int c = 0; c < kC; c++) qload(c, qa[c]);
+    }
+    float acc[2 * kC][4];
+#pragma unroll
+    for (int u = 0; u < 2 * kC; u++) acc[u][0] = acc[u][1] = acc[u][2] = acc[u][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    const int tiles = (j1 - j0 + kVK - 1) / kVK;
+    auto issue = [&](int it, int b) {
+        const int t0 = j0 + kVK * (tiles - 1 - it), nk = min(kVK, j1 - t0);
+        for (int idx = tid; idx < kChunks; idx += 32 * kVW) {
+            const int j = idx / (kD / 8), d0 = (idx % (kD / 8)) * 8;
+            const bool in = j < nk;
+            const size_t row = (size_t)(t0 + (in ? j : 0)) * kD + d0;
+            hv_cp16(&ks[b][j * kS + d0], K + row, in);
+            hv_cp16(&vs[b][j * kS + d0], Vv + row, in);
+        }
+        hv_cp_commit();
+    };
+    const int grp = warp >> 2;  // kPP: the warp's group
+    auto issue_half = [&](int it, int b) {  // kPP: keys 32 grp .. 32 grp + 31 of tile it by the group's 128 threads, one cp.async group
+        const int t0 = j0 + kVK * (tiles - 1 - it), nk = min(kVK, j1 - t0), lt = tid & 127;
+        for (int idx = lt; idx < (kVK / 2) * (kD / 8); idx += 128) {
+            const int j = grp * (kVK / 2) + idx / (kD / 8), d0 = (idx % (kD / 8)) * 8;
+            const bool in = j < nk;
+            const size_t row = (size_t)(t0 + (in ? j : 0)) * kD + d0;
+            hv_cp16(&ks[b][j * kS + d0], K + row, in);
+            hv_cp16(&vs[b][j * kS + d0], Vv + row, in);
+        }
+        hv_cp_commit();
+    };
+    const int mi = lane >> 3, mr = lane & 7;
+    issue(0, 0);
+    hv_cp_wait0();
+    __syncthreads();
+    for (int it = 0; it < tiles; it++) {
+        const int cur = it & 1;
+        const int t0 = j0 + kVK * (tiles - 1 - it), nk = min(kVK, j1 - t0);
+        const bool nxt = it + 1 < tiles;
+        if constexpr (kPP) {
+            if (grp == 0) {
+                if (it) hv_bar_sync(1, 256);  // group 1's half of this tile is in
+            } else {
+                if (nxt) issue_half(it + 1, cur ^ 1);  // (group 0 read that tile before barrier 2 at the end of the last iteration)
+                hv_bar_sync(4, 256);  // group 0 has done this tile's S
+            }
+        } else if (nxt) {
+            issue(it + 1, cur ^ 1);
+        }
+        float s[kVK / 8][4];
+        if constexpr (kRO) {
+#pragma unroll
+            for (int nt = 0; nt < kVK / 8; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+            for (int c = 0; c < kC; c += 2) {
+                uint32_t qp[2][4];
+                if constexpr (kQG) {
+                    qload(c, qp[0]);
+                    if (c + 1 < kC) qload(c + 1, qp[1]);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; i++) qp[0][i] = qa[c][i], qp[1][i] = qa[c + 1 < kC ? c + 1 : c][i];
+                }
+#pragma unroll
+                for (int nt = 0; nt < kVK / 8; nt++) {
+                    uint32_t kb[2][2];
+                    if (c + 1 < kC) hv_ldm4(kb[0][0], kb[0][1], kb[1][0], kb[1][1], &ks[cur][(8 * nt + mr) * kS + 16 * c + 8 * mi]);
+                    else hv_ldm2(kb[0][0], kb[0][1], &ks[cur][(8 * nt + mr) * kS + 16 * c + 8 * (mi & 1)]);
+                    hv_mma(s[nt], qp[0][0], qp[0][1], qp[0][2], qp[0][3], kb[0][0], kb[0][1]);
+                    if (c + 1 < kC) hv_mma(s[nt], qp[1][0], qp[1][1], qp[1][2], qp[1][3], kb[1][0], kb[1][1]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < kVK / 8; nt++) {
+                uint32_t kb[kC + 1][2];
+#pragma unroll
+                for (int c = 0; c < kC; c += 2) {
+                    if (c + 1 < kC) hv_ldm4(kb[c][0], kb[c][1], kb[c + 1][0], kb[c + 1][1], &ks[cur][(8 * nt + mr) * kS + 16 * c + 8 * mi]);
+                    else hv_ldm2(kb[c][0], kb[c][1], &ks[cur][(8 * nt + mr) * kS + 16 * c + 8 * (mi & 1)]);
+                }
+                s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+                for (int c = 0; c < kC; c++) hv_mma(s[nt], qa[c][0], qa[c][1], qa[c][2], qa[c][3], kb[c][0], kb[c][1]);
+            }
+        }
+        if constexpr (kPP) {
+            if (grp == 0) {
+                hv_bar_arrive(4, 256);  // this tile's S done: group 1 may start its own
+                if (nxt) {
+                    if (it) hv_bar_sync(3, 256);  // group 1 has read the tile that buffer held (tile it - 1)
+                    issue_half(it + 1, cur ^ 1);
+                }
+            } else if (nxt) {
+                hv_cp_wait0();
+                hv_bar_arrive(1, 256);  // our half of the next tile is in
+            }
+        }
+        float cf[2];
+        auto soft = [&](auto full) {  // hv_attn's softmax text
+            constexpr bool kF = decltype(full)::value;
+            float mt[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int nt = 0; nt < kVK / 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const bool in = kF || 8 * nt + 2 * t + (e & 1) < nk;
+                    s[nt][e] = in ? s[nt][e] : -INFINITY;
+                    if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[nt][e]);
+                }
+            float mn[2], ms[2];
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
+                mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
+                mn[r] = fmaxf(m[r], mt[r]);
+                cf[r] = it ? exp2f(__fmul_rn(__fsub_rn(m[r], mn[r]), sl2)) : 0.f;
+                ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
+                m[r] = mn[r];
+            }
+#pragma unroll
+            for (int nt = 0; nt < kVK / 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const bool in = kF || 8 * nt + 2 * t + (e & 1) < nk;
+                    const int r = e >> 1;
+                    const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[nt][e], sl2), ms[r])) : 0.f;
+                    s[nt][e] = p;
+                    if (nt == 0 && (e & 1) == 0)
+                        l[r] = !it ? p : __fmaf_rn(l[r], cf[r], p);
+                    else
+                        l[r] = __fadd_rn(l[r], p);
+                }
+            if (it) {
+#pragma unroll
+                for (int u = 0; u < 2 * kC; u++)
+#pragma unroll
+                    for (int e = 0; e < 4; e++) acc[u][e] = __fmul_rn(acc[u][e], cf[e >> 1]);
+            }
+        };
+        if (nk == kVK) soft(std::true_type{});
+        else soft(std::false_type{});
+#pragma unroll
+        for (int kc = 0; kc < kVK / 16; kc++) {
+            const uint32_t a0 = hv_pack(bf16r(s[2 * kc][0]), bf16r(s[2 * kc][1])), a1 = hv_pack(bf16r(s[2 * kc][2]), bf16r(s[2 * kc][3]));
+            const uint32_t a2 = hv_pack(bf16r(s[2 * kc + 1][0]), bf16r(s[2 * kc + 1][1])), a3 = hv_pack(bf16r(s[2 * kc + 1][2]), bf16r(s[2 * kc + 1][3]));
+#pragma unroll
+            for (int u = 0; u < 2 * kC; u += 2) {
+                uint32_t vb[4];
+                hv_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kS + 8 * (u + (mi >> 1))]);
+                hv_mma(acc[u], a0, a1, a2, a3, vb[0], vb[1]);
+                hv_mma(acc[u + 1], a0, a1, a2, a3, vb[2], vb[3]);
+            }
+        }
+        if constexpr (kPP) {
+            if (grp == 0) {
+                if (nxt) {
+                    hv_cp_wait0();
+                    hv_bar_arrive(2, 256);  // our half of the next tile is in, and this tile's reading done
+                }
+            } else {
+                if (nxt) hv_bar_sync(2, 256);  // group 0's half of the next tile is in (before barrier 3: a barrier's arrivals one round apart)
+                if (it + 2 < tiles) hv_bar_arrive(3, 256);  // this tile read: group 0 may write tile it + 2 into it
+            }
+            continue;
+        }
+        if (nxt) hv_cp_wait0();
+        __syncthreads();
+    }
+    float inv[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 2));
+        l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 1));
+        inv[r] = l[r] == 0.f || l[r] != l[r] ? 1.f : __fdiv_rn(1.f, l[r]);
+    }
+#pragma unroll
+    for (int u = 0; u < 2 * kC; u++) {
+        const int d = 8 * u + 2 * t;
+        if (d >= hd) break;
+        if (l0) {
+            float *y = o + (size_t)r0 * heads * hd + (size_t)h * hd + d;
+            y[0] = bf16r(__fmul_rn(acc[u][0], inv[0])), y[1] = bf16r(__fmul_rn(acc[u][1], inv[0]));
+        }
+        if (l1) {
+            float *y = o + (size_t)r1 * heads * hd + (size_t)h * hd + d;
+            y[0] = bf16r(__fmul_rn(acc[u][2], inv[1])), y[1] = bf16r(__fmul_rn(acc[u][3], inv[1]));
+        }
+    }
+}
+
+// One value of an image's position grid: stbl_hv_pos_table's arithmetic (vision_tower.cpp) for row (y, x), column k: the same IEEE
+// operations on the same operands in the same order, each rounded once as there (rh, rw: its (float)(1 / scale), from the host).
+__device__ __forceinline__ float hv_pos_one(const uint16_t *table, int edge, int dim, int hh, int ww, int y, int x, int k, float rh, float rw, int mode) {
+    if (hh == edge && ww == edge && !(mode & 8)) return hv_bfw(table[((size_t)y * ww + x) * dim + k]);  // the same-size copy
+    auto src = [&](float r, int d) {
+        const float v = (mode & 1) ? __fmaf_rn(r, __fadd_rn((float)d, 0.5f), -0.5f) : __fadd_rn(__fmul_rn(r, __fadd_rn((float)d, 0.5f)), -0.5f);
+        return v < 0.f ? 0.f : v;
+    };
+    auto two = [&](float a, float b, float c, float d, int m) {  // a b + c d
+        if (m == 1) return __fmaf_rn(a, b, __fmul_rn(c, d));
+        if (m == 2) return __fmaf_rn(c, d, __fmul_rn(a, b));
+        return __fadd_rn(__fmul_rn(a, b), __fmul_rn(c, d));
+    };
+    const int lerp = (mode >> 1) & 3, mt = lerp == 3 ? 2 : lerp, mb = lerp == 3 ? 1 : lerp;
+    const float hy = src(rh, y);
+    const int y0 = (int)hy, y1 = y0 + (y0 < edge - 1 ? 1 : 0);
+    const float l1h = __fadd_rn(hy, -(float)y0), l0h = __fadd_rn(1.f, -l1h);
+    const float wx = src(rw, x);
+    const int x0 = (int)wx, x1 = x0 + (x0 < edge - 1 ? 1 : 0);
+    const float l1w = __fadd_rn(wx, -(float)x0), l0w = __fadd_rn(1.f, -l1w);
+    auto val = [&](int r, int q) { return hv_bfw(table[((size_t)r * edge + q) * dim + k]); };
+    const float top = two(l0w, val(y0, x0), l1w, val(y0, x1), mt), bot = two(l0w, val(y1, x0), l1w, val(y1, x1), mb);
+    return two(l0h, top, l1h, bot, mb);
+}
+
+// h [hh ww][dim] (one image's rows) = bf16(h + bf16(the grid's value)): encode's round to nearest even (no NaN in the table), then
+// hv_pos_add's add (STBL_HV_POSGPU: the host grid, its BF16 rows and their upload replaced)
+__global__ void hv_pos_grid(float *h, const uint16_t *table, int edge, int dim, int hh, int ww, float rh, float rw, int mode) {
+    pdl_wait();
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (size_t)hh * ww * dim) return;
+    const int k = (int)(i % dim), p = (int)(i / dim);
+    uint32_t u = __float_as_uint(hv_pos_one(table, edge, dim, hh, ww, p / ww, p % ww, k, rh, rw, mode));
+    u += 0x7fffu + ((u >> 16) & 1u);
+    h[i] = bf16r(__fadd_rn(h[i], hv_bfw((uint16_t)(u >> 16))));
+}
+
 }  // namespace
 
 extern "C" void stbl_hv_layernorm(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int fma, int threads,
@@ -528,4 +791,34 @@ extern "C" void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, co
     else if (minb == 3) launch(hv_attn<5, 2, true>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
     else if (minb == 2) launch(hv_attn<5, 2, false>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
     else launch(hv_attn<5, 1, false>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+}
+
+extern "C" void stbl_hv_attention_x(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int form, cudaStream_t st) {
+    const int kc = (hd + 15) / 16;
+    if (hd <= 0 || hd % 8 || kc < 4 || kc > 5) throw std::runtime_error("stbl_hv_attention_x: head dim " + std::to_string(hd) + " (8 | hd, 49 .. 80)");
+    if (form != 1 && form != 2 && form != 3 && form != 6) throw std::runtime_error("stbl_hv_attention_x: form " + std::to_string(form) + " (1, 2, 3, 6)");
+    if (n <= 0) return;
+    const int kD = 16 * kc;
+    const size_t chunks = (size_t)n * 3 * heads * (kD / 8);
+    launch(hv_pack_qkv, dim3((unsigned)GRID(chunks, 256)), 256, 0, st, pack, qkv, n, heads, hd, kD);
+    const float scale = (float)(1.0 / sqrt((double)hd));               // stbl_hv_attention's
+    const float sl2 = (float)((double)scale * 1.4426950408889634074);
+    const dim3 grid((unsigned)(GRID(n, kVQ) + segs), (unsigned)heads);
+    const uint16_t *pk = pack;
+    if (kc == 4) {
+        if (form == 1) launch(hv_attn_x<4, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+        else if (form == 2) launch(hv_attn_x<4, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+        else if (form == 3) launch(hv_attn_x<4, 3>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+        else launch(hv_attn_x<4, 6>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    } else {
+        if (form == 1) launch(hv_attn_x<5, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+        else if (form == 2) launch(hv_attn_x<5, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+        else if (form == 3) launch(hv_attn_x<5, 3>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+        else launch(hv_attn_x<5, 6>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    }
+}
+
+extern "C" void stbl_hv_pos_grid_add(float *h, const uint16_t *table, int edge, int dim, int hh, int ww, float rh, float rw, int mode, cudaStream_t st) {
+    const size_t count = (size_t)hh * ww * dim;
+    if (count) launch(hv_pos_grid, dim3((unsigned)GRID(count, 256)), 256, 0, st, h, table, edge, dim, hh, ww, rh, rw, mode);
 }
