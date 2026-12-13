@@ -62,6 +62,7 @@ void stbl_ik_relbias(float *bias, const float *rs, const float *proj, int Sq, in
 // a row above).
 void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const float *vc, const float *bias, const float *sink, int Sq, int Sk,
                   int heads, int kv_heads, int D, int qpos0, int kpos0, int ring, int window, int qk_arm, int pv_arm, cudaStream_t st);
+constexpr int kIkMaxKeys = 9215;  // the most keys stbl_ik_attn takes a row (its softmax row adds the sink: kMaxSoftmaxBlk = 9216 values)
 // The output gate: u = bf16(o sigmoid(g)), sigmoid = 1 / (1 + exp(-g)).
 void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream_t st);
 // One-query attention calls (arm 3) whose key count has no class read on the machine (arm 1 taken instead), since load.
