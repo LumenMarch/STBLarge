@@ -1,0 +1,92 @@
+// GLM-5.3-Flash's vision tower (the checkpoint's model.visual.*, BF16 as stored; Transformers modeling_glm5_next.py
+// Glm5NextVisionModel 1809-1887): the C entries of vision_kernels.cu and vision_tower.cpp. The tower is an object of its own,
+// opened on its first use (a text-only run never reads or uploads it) and closed with everything it allocated given back.
+// Reused from the Qwen tower (models/qwen4_exp/vision.h): the axial RoPE (its table on the device and its application),
+// the non-causal attention by query blocks and key tiles, the erf GELU, the BF16 conversions.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#include <cuda_runtime.h>
+
+// vision_config's sizes (head_dim = hidden / heads; the merger works at out = out_hidden_size, its SwiGLU at proj_inter =
+// projection_intermediate_size).
+struct GvCfg {
+    int depth = 0, dim = 0, heads = 0, hd = 0, inter = 0, in_ch = 0, patch = 0, tpatch = 0, merge = 0, out = 0, proj_inter = 0;
+    float eps = 0.f, limit = 0.f;  // rms_norm_eps (the blocks' and the q / k RMSNorms, post_layernorm); swiglu_limit
+    double theta = 0;              // rope_parameters.rope_theta (the config class's default when the file has none)
+    int patch_k() const { return in_ch * tpatch * patch * patch; }
+};
+
+// A linear layer as stored: BF16 w [rows][k], bias BF16 [rows] or none.
+struct GvLinear {
+    int rows = 0, k = 0;
+    const uint16_t *w = nullptr, *bias = nullptr;
+};
+
+struct GvBlock {
+    const uint16_t *n1, *n2, *qn, *kn;  // norm1, norm2 [dim]; attn.q_norm, attn.k_norm [hd]
+    GvLinear qkv, proj, gate, up, down;
+};
+
+// Switches (read at the open): STBL_GV_ATTN the attention form, models/qwen4_exp/kernels_vattn.cu's modes 1 to 4 (1 kv_attention's
+// fp32 arithmetic by tiles; 3 the BF16 tensor-core form in FlashAttention-2's order, the official sdpa's backend on this GPU:
+// pytorch_flash::flash_fwd_kernel, recorded from the official run); STBL_GV_GEMM (1 the tiled GEMM, 0 the Qwen tower's
+// one-warp form; the same sums in the same order, so the same bits).
+struct GvSwitch {
+    int attn = 3, gemm = 1;
+};
+
+struct GvTower {
+    GvCfg c;
+    GvLinear patch;                        // patch_embed.proj as [dim][patch_k] (the Conv3d's kernel flattened, its own order)
+    GvBlock *blk = nullptr;                // host array of depth
+    const uint16_t *post = nullptr;        // post_layernorm [dim]
+    GvLinear down;                         // downsample as [out][merge^2 dim]: the Conv2d kernel [out][dim][kh][kw] copied to [out][kh][kw][dim]
+    GvLinear mproj, mgate, mup, mdown;     // the merger's (no biases)
+    const uint16_t *mnw = nullptr, *mnb = nullptr;  // merger.post_projection_norm (LayerNorm, eps 1e-5)
+    GvSwitch sw;
+    cudaStream_t st = nullptr;
+    void *owned = nullptr;  // vision_tower.cpp's allocations (stbl_gv_close gives them back)
+};
+
+extern "C" {
+// ---- device steps (buffers hold BF16 values in fp32 unless named otherwise; st the stream)
+// y [n][rows] = epilogue of x [n][k] . W^T, the fp32 sum over k in chunks of 16 in order (the BF16 MMA): kind 0 (a
+// convolution: torch adds its bias after it) bf16(bf16(acc) + bias); kind 1 bf16(acc + bias), bf16(acc) without a bias; kind 2
+// kind 1, then bf16(that + res[n][rows]) (a block's residual). k % 8 == 0, rows % 8 == 0.
+void stbl_gv_linear(float *y, const GvLinear *l, const float *x, const float *res, int n, int kind, int tiled, cudaStream_t st);
+// Glm5NextRMSNorm (1569-1583) on rows of dim: v = mean of x^2 (fp32), y = bf16(w x bf16(x rsqrt(v + eps))).
+void stbl_gv_rmsnorm(float *y, const float *x, const uint16_t *w, int n, int dim, float eps, cudaStream_t st);
+// the same on the q and the k of qkv [n][3][heads][hd] in place, per head (q_norm, k_norm: weights [hd]).
+void stbl_gv_qk_norm(float *qkv, const uint16_t *qw, const uint16_t *kw, int n, int heads, int hd, float eps, cudaStream_t st);
+// The clamped SwiGLU (1536-1542, 1557-1565): y = bf16(bf16(silu(min(gate, limit))) x max(min(up, limit), -limit)), count values.
+void stbl_gv_swiglu(float *y, const float *gate, const float *up, size_t count, float limit, cudaStream_t st);
+// nn.LayerNorm(dim) with weight and bias, eps as given: torch's vectorized Welford form (the Qwen tower's kernel, eps a parameter).
+void stbl_gv_layernorm(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, cudaStream_t st);
+// The patches' (row, col) in the merge order (vision_utils.py get_vision_position_ids 81-127): rc [n][2], n = sum t h w.
+void stbl_gv_rc(const int *grid, int images, int merge, int *rc);
+// The fp32 inverse frequencies 1 / theta^(2 i / (hd / 2)), i < hd / 4 (compute_axial_rope_parameters on the CPU).
+void stbl_gv_inv_freq(const GvCfg *c, float *inv);
+
+// ---- the tower (vision_tower.cpp)
+// open: config.json's vision_config and model.visual.* from the checkpoint directory (null with err when it has none or a tensor
+// is off). close: every allocation of the open and of the encodes given back (device memory, the stream, the checkpoint's
+// mappings and descriptors).
+GvTower *stbl_gv_open(const char *dir, char *err, int errlen);
+void stbl_gv_close(GvTower *t);
+// encode: patches BF16 [n][patch_k] (the processor's pixel_values rounded to BF16, merge order), grid [images][3] (t, h, w in
+// patches); out BF16 [n / merge^2][out]. dump (optional, tests): the BF16 rows after the patch embedding, after each block,
+// after post_layernorm ([n][dim] each), the downsample and the merger ([n / merge^2][out] each), in that order. 0, or -1 with err.
+int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *grid, int images, uint16_t *out, uint16_t *dump, char *err, int errlen);
+// blocks i0 .. i1 - 1 alone on the BF16 rows x [n][dim] (a block's own input, e.g. the official model's): y BF16 [n][dim]
+// (tests: each block against the official block on the same input). 0, or -1 with err.
+int stbl_gv_blocks(GvTower *t, int i0, int i1, const uint16_t *x, const int *grid, int images, uint16_t *y, char *err, int errlen);
+// the device memory an encode of n patches takes beyond the tower's weights (bytes): what a caller reserves before it encodes.
+size_t stbl_gv_encode_bytes(const GvTower *t, long n);
+// the bytes the open allocated on the device (the weights).
+size_t stbl_gv_weight_bytes(const GvTower *t);
+// kernel check (tests): y = stbl_gv_linear with the tiled GEMM and with the one-warp form on the same x; out[0] the values that
+// differ (bit for bit), out[1] the tiled form's microseconds, out[2] the one-warp form's. 0, or -1 with err.
+int stbl_gv_gemm_check(int n, int rows, int k, int kind, uint32_t seed, long long *out, char *err, int errlen);
+}
