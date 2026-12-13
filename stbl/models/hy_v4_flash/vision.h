@@ -38,14 +38,17 @@ struct HvBlock {
 // 1.005 -> 0.988 s; 2 without that; 1 the compiler's choice, one block an SM; 0 stbl_qv_attention_tiled by STBL_HV_ATTN): the attention by stbl_hv_attention (mode 3's arithmetic per row, 128 queries a block,
 // packed BF16 inputs). STBL_HV_FUSE (1, the default; with STBL_HV_GEMM >= 1): the GELUs folded into the GEMMs before them (kinds
 // 3 / 4). Both bit for bit the default before them on the 10 test images; together big 2.79 -> 1.12 s, screenshot 0.276 -> 0.188 s.
-// Off by default, each meant to give the default's bits: STBL_HV_ATTNX (with STBL_HV_FATTN >= 1) the attention by stbl_hv_attention_x's
-// form (1 two warp groups a tile apart in phase, 2 q . k by chunk pairs outer, 3 both, 6 2 with q read from global memory each tile).
-// STBL_HV_POSGPU=1: the position grid computed on the device (stbl_hv_pos_grid_add, the host grid's arithmetic) and added in place,
-// with the table on the device from the open. STBL_HV_WSKEEP=1: encode's device buffers cut from one workspace the tower keeps (grown
-// to the largest encode, given back by close). STBL_HV_PINOUT=1: the features copied out through a pinned host buffer the tower keeps.
+// STBL_HV_ATTNX (off by default; with STBL_HV_FATTN >= 1) the attention by stbl_hv_attention_x's form (1 two warp groups a tile apart
+// in phase, 2 q . k by chunk pairs outer, 3 both, 6 2 with q read from global memory each tile): each bit for bit the default, none
+// faster (big +1.0 / -0.7 / +1.5 / +13.5 %). On by default, the three together bit for bit the defaults before them on the 10 test
+// images, big 0.988 -> 0.881 s, screenshot 0.177 -> 0.148 s: STBL_HV_POSGPU=1 the position grid computed on the device
+// (stbl_hv_pos_grid_add, the host grid's arithmetic) and added in place, with the table on the device from the open;
+// STBL_HV_WSKEEP=1 encode's device buffers cut from one workspace the tower keeps (grown to the largest encode, given back by close);
+// STBL_HV_PINOUT=1 the features copied out through a pinned host buffer the tower keeps. 0 each: the host grid, a call's own
+// allocations, the copy into the caller's array.
 struct HvSwitch {
     int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 1, times = 0, fattn = 3, fuse = 1;
-    int attnx = 0, posgpu = 0, wskeep = 0, pinout = 0;
+    int attnx = 0, posgpu = 1, wskeep = 1, pinout = 1;
 };
 
 struct HvTower {
