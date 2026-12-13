@@ -18,6 +18,43 @@ struct LdRep {  // 32 bytes, then bytes + sbytes of payload
     uint32_t magic, seq, err, pad;
     uint64_t bytes, sbytes;
 };
+constexpr uint32_t kLdKeyMagic = 0x4b4c5453;  // "STLK": the pre-shared key's handshake (core/cluster_key.h), before the first request
+struct LdKey {  // 40 bytes. type 1 hello (a: the loader's challenge), 2 chal (expertd's), 3 proof, 4 ok (each side's HMAC), 5 refused (a[0]: why)
+    uint32_t magic, type;
+    uint8_t a[32];
+};
+
+// The loader's side of the handshake on a fresh connection (rb / sb: its registered buffers).
+void cl_netload_key(rdma_cm_id *id, uint8_t *rb, size_t cap, ibv_mr *rmr, uint8_t *sb, ibv_mr *smr, const std::vector<uint8_t> &key, const std::string &a) {
+    const std::string both = ": both machines must hold the same STBL_CLUSTER_KEY (or STBL_CLUSTER_KEY_FILE)";
+    uint8_t cc[stblkey::kNonce], cs[stblkey::kNonce], mac[stblkey::kMac];
+    if (!stblkey::random_bytes(cc, sizeof cc)) throw std::runtime_error("cluster load: no random bytes from /dev/urandom for the key handshake");
+    auto turn = [&](uint32_t type, const uint8_t *body, uint32_t want) {  // one message out, one in
+        LdKey *k = (LdKey *)sb;
+        k->magic = kLdKeyMagic, k->type = type;
+        memcpy(k->a, body, sizeof k->a);
+        if (rdma_post_recv(id, nullptr, rb, cap, rmr) || rdma_post_send(id, nullptr, sb, sizeof(LdKey), smr, 0)) cl_fail("the key handshake with " + a);
+        ibv_wc wc;
+        bool got = false;
+        try {
+            got = cl_poll(id->send_cq, wc, stblkey::kSeconds) && cl_poll(id->recv_cq, wc, stblkey::kSeconds);
+        } catch (const std::exception &) {  // (an expertd without this handshake closes the connection)
+        }
+        const LdKey *r = (const LdKey *)rb;
+        if (!got || wc.byte_len != sizeof(LdKey) || r->magic != kLdKeyMagic)
+            throw std::runtime_error("cluster load: the expert server at " + a + " did not answer the key handshake (an older expertd?)");
+        if (r->type == 5)
+            throw std::runtime_error("cluster load: the expert server at " + a + (r->a[0] == 3 ? " has no key" : " refused this machine's key") + both);
+        if (r->type != want) throw std::runtime_error("cluster load: the expert server's answer is not the key handshake's");
+    };
+    turn(1, cc, 2);
+    memcpy(cs, ((const LdKey *)rb)->a, sizeof cs);
+    stblkey::proof(key, stblkey::kLoader, cc, cs, mac);
+    turn(3, mac, 4);
+    stblkey::proof(key, stblkey::kExpertd, cc, cs, mac);
+    if (!stblkey::same(((const LdKey *)rb)->a, mac, sizeof mac))
+        throw std::runtime_error("cluster load: the expert server at " + a + " did not prove that it holds the key" + both);
+}
 
 // where: "ADDR:PORT[,ADDR:PORT...]". Returns the experts loaded; out (3 values, if given): bytes moved, seconds, pieces.
 int cl_netload(stbl_model *m, const char *where, const uint64_t *keys, int n, int threads, double *out) {
@@ -29,6 +66,7 @@ int cl_netload(stbl_model *m, const char *where, const uint64_t *keys, int n, in
         s = c == std::string::npos ? "" : s.substr(c + 1);
     }
     if (addrs.empty()) throw std::runtime_error("cluster load: no address");
+    const std::vector<uint8_t> key = cl_key();  // STBL_CLUSTER_KEY: each connection proves it and checks expertd's proof
     std::vector<Piece> ps;
     std::vector<std::pair<uint64_t, int>> got;
     const int groups = (int)m->xg.size();
@@ -80,6 +118,7 @@ int cl_netload(stbl_model *m, const char *where, const uint64_t *keys, int n, in
             ibv_mr *rmr = rdma_reg_msgs(id, rb, cap), *smr = rdma_reg_msgs(id, sb, 4096);
             if (!rmr || !smr) cl_fail("registering the load buffers");
             if (rdma_connect(id, nullptr)) cl_fail("connecting to the expert server at " + a);
+            if (!key.empty()) cl_netload_key(id, rb, cap, rmr, sb, smr, key, a);
             uint32_t seq = 0;
             for (size_t j; (j = next++) < ps.size();) {
                 {
@@ -96,6 +135,8 @@ int cl_netload(stbl_model *m, const char *where, const uint64_t *keys, int n, in
                 const auto ta = std::chrono::steady_clock::now();
                 if (!cl_poll(id->send_cq, wc, 30) || !cl_poll(id->recv_cq, wc, 60)) throw std::runtime_error("cluster load: the expert server did not answer");
                 const LdRep *p = (const LdRep *)rb;
+                if (p->magic == kLdMagic && p->err == 5)
+                    throw std::runtime_error("cluster load: the expert server at " + a + " wants a key: set its STBL_CLUSTER_KEY (or STBL_CLUSTER_KEY_FILE) on this machine too");
                 if (p->magic != kLdMagic || p->seq != seq || p->err || p->bytes != pc.bytes || p->sbytes != pc.sbytes ||
                     wc.byte_len != sizeof(LdRep) + pc.bytes + pc.sbytes)
                     throw std::runtime_error("cluster load: the expert server could not read " + name[pc.fd] + " (code " + std::to_string(p->err) + ")");

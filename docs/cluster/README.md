@@ -11,6 +11,7 @@ starting from STBLarge commit `6608257` (2026-12-08). One document per fix or fe
 | 5 | [Launcher, benchmark switches and helper tools](05-tools.md) | Tooling | Done |
 | 6 | [Fast dense prefill (`STBL_PF_FAST`)](06-fast-dense-prefill.md) | Feature | Done, measured; no quality evaluation yet |
 | 7 | [Prefill split between the head and the worker](07-split-prefill.md) | Feature | Done, measured; bitwise equal to one machine in both modes |
+| 10 | [A pre-shared key for the two links (`STBL_CLUSTER_KEY`)](10-link-key.md) | Feature | Done, tested; off by default |
 | 9 | [What limits prefill speed on two machines](09-prefill-limits.md) | Measurements | 13 samples in four configurations, the I/O and GPU-work limits, what was tried |
 
 Every figure in these documents was measured on 2026-12-09 and 2026-12-10 on the setup described in each, with
@@ -21,13 +22,16 @@ Qwen3.8-Flash-Next; where the code is written for DeepSeek's expert layout only,
 
 The two-machine mode is written for two machines of one owner on a private link. What that means in practice:
 
-- **No authentication and no encryption** on the worker's port, on `expertd`'s ports or between them. Whoever can reach
-  the worker's port can have it compute experts; whoever can reach `expertd` can read the checkpoint's shard files (the
-  `*.safetensors` files of the directory it serves, nothing else). Both refuse an address that means every interface and
-  say at the start that there is no authentication. Give them addresses of the private link only, and check that nothing
-  routes other networks onto that link
+- **No authentication by default, and no encryption** on the worker's port, on `expertd`'s ports or between them.
+  Without a key, whoever can reach the worker's port can have it compute experts; whoever can reach `expertd` can read the
+  checkpoint's shard files (the `*.safetensors` files of the directory it serves, nothing else). Both refuse an address
+  that means every interface and say at the start that there is no authentication. Give them addresses of the private link
+  only, and check that nothing routes other networks onto that link
   (RoCE v2 is routable UDP: a host with IP forwarding on and no forwarding rule between its LAN and the link exposes
   both ports to the LAN).
+- **A pre-shared key, when the link is on a shared network.** With `STBL_CLUSTER_KEY` (or `STBL_CLUSTER_KEY_FILE`) set
+  on both machines, each connection must first prove that it holds the key, and the start lines say so
+  ([document 10](10-link-key.md)). It keeps other hosts from connecting; it does not encrypt the link or sign its messages.
 - **The worker checks what it is sent.** Every count, index and length of a request is validated against bounds the
   worker knows (written so that the checks themselves cannot overflow) before it sizes or indexes anything, so a wrong or
   hostile peer gets an error code, not a crash or a write outside its buffers. A head whose connection fails is closed and

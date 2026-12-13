@@ -16,7 +16,8 @@
 
 constexpr uint32_t kClMagic = 0x4c435453;  // "STCL"
 enum ClKind : uint32_t { kClHello = 1, kClInfo = 2, kClReq = 3, kClRep = 4, kClBye = 5, kClErr = 6,
-                         kClPfBegin = 7, kClPfOk = 8, kClPfLayer = 9, kClPfDone = 10, kClPfEnd = 11, kClPfExp = 12 };  // core/cluster_pf.cu
+                         kClPfBegin = 7, kClPfOk = 8, kClPfLayer = 9, kClPfDone = 10, kClPfEnd = 11, kClPfExp = 12,  // core/cluster_pf.cu
+                         kClKeyHello = 13, kClKeyChal = 14, kClKeyProof = 15, kClKeyOk = 16 };  // the pre-shared key's handshake (core/cluster_key.h)
 
 struct ClMsg {  // 32 bytes, then the payload
     uint32_t magic, kind, seq, il, n, npairs, xw, aux;

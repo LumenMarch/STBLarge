@@ -67,7 +67,8 @@ open (codes 1 to 4).
   direct-slot pieces, and derived stores (f12, ent) were not considered: "this model's expert pieces are not supported
   yet".
 - **No integrity check.** The bytes are trusted as the local reader trusts the drive.
-- **No authentication.** `expertd` serves the checkpoint's shard files (the `*.safetensors` files of its directory; a link
+- **No authentication unless a key is set.** With `STBL_CLUSTER_KEY` on both machines a connection must prove the key
+  first ([document 10](10-link-key.md)). Without it, `expertd` serves the checkpoint's shard files (the `*.safetensors` files of its directory; a link
   may point only into that directory or, for a Hugging Face snapshot, into its cache's blobs) to anything that can reach
   its address. It refuses an address that means every interface; it is meant for a private point-to-point link.
 - **The worker still opens a local directory** (the skeleton) for the model's metadata and its resident weights, which a

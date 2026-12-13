@@ -280,6 +280,7 @@ namespace {
 }  // namespace
 #include "core/optlib.cu"  // the optional libraries' loader and forwarders (file scope)
 #include "core/optlib_rdma.cu"
+#include "core/cluster_key.h"  // cluster support: the links' pre-shared key (STBL_CLUSTER_KEY)
 #include "core/engine.h"
 #include "core/cluster.h"  // cluster support: the expert worker
 
