@@ -1,0 +1,52 @@
+# Images
+
+## Sending an image
+
+The server takes images on the models listed below. An image goes in a message's content list:
+
+- `/v1/chat/completions`: `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`. `{"type": "image", "image": "<data URL or base64>"}` works too.
+- `/v1/messages`: an image block with a base64 source, `{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}`.
+- `/v1/responses`: an `input_image` part with an `image_url`.
+
+The image must be inline, as a data URL or base64. The server fetches no URL, so an `http://` or `https://` URL is a 400.
+
+With `$M` the model's directory and `photo.png` a picture:
+
+```bash
+stblarge serve "$M"
+```
+
+```bash
+python3 -c 'import base64, json; print(json.dumps({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(open("photo.png", "rb").read()).decode()}}, {"type": "text", "text": "What is in this picture?"}]}], "max_tokens": 64}))' > request.json
+curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/json' -d @request.json
+```
+
+**Limits.**
+
+- Images are taken one request at a time, with `--parallel 1` (the default). With `--parallel` above 1, a request with an image is a 400 that names `--parallel`.
+- Video and audio parts are a 400.
+- An image's base64 is at most 33,554,432 characters, and an animated GIF or WebP is a 400.
+- An image with more pixels than the model's image processor takes (its `longest_edge`) is a 400.
+
+**Image libraries.** Each model's image libraries are an optional dependency group, named in the model's section. A server without them still answers text; an image request is then a 400 that names what is missing.
+
+`STBL_IMAGE_BACKEND` chooses how images are decoded and resized, as the official processors' two backends do:
+
+- `torchvision` (the default) uses torch and torchvision.
+- `pil` uses Pillow and NumPy.
+
+The two backends' pixel values differ slightly from each other, as the official processor's two backends do.
+
+```bash
+STBL_IMAGE_BACKEND=pil stblarge serve "$M"
+```
+
+## Qwen3.8-Flash-Next and Qwen4-35B-A3B
+
+These checkpoints take images: `Qwen/Qwen3.8-Flash-Next`, `local-inference-lab/Qwen3.8-Flash-Next-NVFP4`, `huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated`, and `Qwen/Qwen4-35B-A3B`.
+
+Their image libraries are the dependency group `qwen-images` (torch and torchvision).
+
+## Hy4-flash
+
+## GLM-5.3-Flash

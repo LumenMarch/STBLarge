@@ -1,0 +1,52 @@
+# 图片
+
+## 在请求里带图
+
+服务端在下面列出的模型上收图。图片放在一条消息的内容列表里：
+
+- `/v1/chat/completions`：`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`。也可以写成 `{"type": "image", "image": "<数据 URL 或 base64>"}`。
+- `/v1/messages`：来源是 base64 的图片块，`{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}`。
+- `/v1/responses`：带 `image_url` 的 `input_image` 部件。
+
+图片要内联，写成数据 URL 或 base64。服务端不下载任何链接，所以 `http://` 或 `https://` 链接返回 400。
+
+设 `$M` 为模型目录，`photo.png` 为一张图片：
+
+```bash
+stblarge serve "$M"
+```
+
+```bash
+python3 -c 'import base64, json; print(json.dumps({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(open("photo.png", "rb").read()).decode()}}, {"type": "text", "text": "What is in this picture?"}]}], "max_tokens": 64}))' > request.json
+curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/json' -d @request.json
+```
+
+**限制。**
+
+- 一次只处理一个带图的请求，即 `--parallel 1`（默认）。`--parallel` 大于 1 时，带图的请求返回 400，报错里点名 `--parallel`。
+- 视频与音频部件返回 400。
+- 一张图的 base64 最多 33,554,432 个字符，动图 GIF 或 WebP 返回 400。
+- 像素数超过该模型图片处理器所收上限（它的 `longest_edge`）的图返回 400。
+
+**图片库。** 每个模型的图片库是一组可选依赖，组名写在该模型那一节。没装这些库时服务端照样回答文字，带图的请求返回 400，报错里点名缺什么。
+
+`STBL_IMAGE_BACKEND` 选图片的解码与缩放方式，与官方处理器的两种后端相同：
+
+- `torchvision`（默认）用 torch 与 torchvision。
+- `pil` 用 Pillow 与 NumPy。
+
+两种后端得到的像素值彼此略有不同，官方处理器的两种后端也是这样。
+
+```bash
+STBL_IMAGE_BACKEND=pil stblarge serve "$M"
+```
+
+## Qwen3.8-Flash-Next 与 Qwen4-35B-A3B
+
+这几个检查点收图：`Qwen/Qwen3.8-Flash-Next`、`local-inference-lab/Qwen3.8-Flash-Next-NVFP4`、`huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated`、`Qwen/Qwen4-35B-A3B`。
+
+它们的图片库是依赖组 `qwen-images`（torch 与 torchvision）。
+
+## Hy4-flash
+
+## GLM-5.3-Flash
