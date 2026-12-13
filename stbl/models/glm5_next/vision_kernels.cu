@@ -31,6 +31,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "ops/common.cuh"
@@ -475,8 +476,11 @@ __global__ void __launch_bounds__(32 * kAW) kg_attn64(float *o, const uint16_t *
 // (o16 [n][heads][64]) in place of o (the next GEMM's BF16 input).
 // kSplit (with kAsync): the next tile's K and V as two cp.async groups; this tile's PV waits for its V only, the tile's end for the next
 // K only, so the next V's copy runs under the next S and softmax (one barrier more a tile). The same operands, so the same bits.
-template <int kW, bool kAsync, bool kOb, bool kSplit = false>
-__global__ void __launch_bounds__(32 * kW) kg_attn(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
+// kOpt (bits): 1 the probabilities packed to BF16 pairs right after the softmax (before kSplit's wait: 16 registers live across it,
+// not 32); 2 the full tiles' softmax without the key mask (a tile of 64 keys: every key in, the same values); 4 at least 2 blocks an SM
+// asked of the compiler (__launch_bounds__'s second argument). None changes an operand or an operation, so the same bits.
+template <int kW, bool kAsync, bool kOb, bool kSplit = false, int kOpt = 0>
+__global__ void __launch_bounds__(32 * kW, (kOpt & 4) ? 2 : 1) kg_attn(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
     pdl_wait();
     constexpr int H = kAQ / (16 * kW), kCh = kAK * (kAD / 8) / (32 * kW), kC = kAD / 16;
     int j0, j1, q0;
@@ -579,46 +583,107 @@ __global__ void __launch_bounds__(32 * kW) kg_attn(float *o, uint16_t *o16, cons
             }
         }
         float cf[H][2];
-#pragma unroll
-        for (int hh = 0; hh < H; hh++) {
-            float mt[2] = {-INFINITY, -INFINITY};
-#pragma unroll
-            for (int nt = 0; nt < kAK / 8; nt++)
-#pragma unroll
-                for (int e = 0; e < 4; e++) {
-                    const bool in = 8 * nt + 2 * t + (e & 1) < nk;
-                    s[hh][nt][e] = in ? s[hh][nt][e] : -INFINITY;
-                    if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[hh][nt][e]);
+        if (kOpt & 2) {  // the full tiles' softmax: the mask folded away (F a compile-time true)
+            auto softmax = [&](auto full) {
+                constexpr bool F = decltype(full)::value;
+        #pragma unroll
+                for (int hh = 0; hh < H; hh++) {
+                    float mt[2] = {-INFINITY, -INFINITY};
+        #pragma unroll
+                    for (int nt = 0; nt < kAK / 8; nt++)
+        #pragma unroll
+                        for (int e = 0; e < 4; e++) {
+                            const bool in = F || 8 * nt + 2 * t + (e & 1) < nk;
+                            s[hh][nt][e] = in ? s[hh][nt][e] : -INFINITY;
+                            if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[hh][nt][e]);
+                        }
+                    float mn[2], ms[2];
+        #pragma unroll
+                    for (int r = 0; r < 2; r++) {
+                        mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
+                        mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
+                        mn[r] = fmaxf(m[hh][r], mt[r]);
+                        cf[hh][r] = it ? exp2f(__fmul_rn(__fsub_rn(m[hh][r], mn[r]), sl2)) : 0.f;
+                        ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
+                        m[hh][r] = mn[r];
+                    }
+        #pragma unroll
+                    for (int nt = 0; nt < kAK / 8; nt++)
+        #pragma unroll
+                        for (int e = 0; e < 4; e++) {
+                            const bool in = F || 8 * nt + 2 * t + (e & 1) < nk;
+                            const int r = e >> 1;
+                            const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[hh][nt][e], sl2), ms[r])) : 0.f;
+                            s[hh][nt][e] = p;
+                            if (nt == 0 && (e & 1) == 0)
+                                l[hh][r] = !it ? p : __fmaf_rn(l[hh][r], cf[hh][r], p);
+                            else
+                                l[hh][r] = __fadd_rn(l[hh][r], p);
+                        }
+                    if (it) {
+        #pragma unroll
+                        for (int u = 0; u < 2 * kC; u++)
+        #pragma unroll
+                            for (int e = 0; e < 4; e++) acc[hh][u][e] = __fmul_rn(acc[hh][u][e], cf[hh][e >> 1]);
+                    }
                 }
-            float mn[2], ms[2];
-#pragma unroll
-            for (int r = 0; r < 2; r++) {
-                mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
-                mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
-                mn[r] = fmaxf(m[hh][r], mt[r]);
-                cf[hh][r] = it ? exp2f(__fmul_rn(__fsub_rn(m[hh][r], mn[r]), sl2)) : 0.f;
-                ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
-                m[hh][r] = mn[r];
-            }
-#pragma unroll
-            for (int nt = 0; nt < kAK / 8; nt++)
-#pragma unroll
-                for (int e = 0; e < 4; e++) {
-                    const bool in = 8 * nt + 2 * t + (e & 1) < nk;
-                    const int r = e >> 1;
-                    const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[hh][nt][e], sl2), ms[r])) : 0.f;
-                    s[hh][nt][e] = p;
-                    if (nt == 0 && (e & 1) == 0)
-                        l[hh][r] = !it ? p : __fmaf_rn(l[hh][r], cf[hh][r], p);
-                    else
-                        l[hh][r] = __fadd_rn(l[hh][r], p);
+            };
+            if (nk == kAK) softmax(std::true_type{});
+            else softmax(std::false_type{});
+        } else {
+    #pragma unroll
+            for (int hh = 0; hh < H; hh++) {
+                float mt[2] = {-INFINITY, -INFINITY};
+    #pragma unroll
+                for (int nt = 0; nt < kAK / 8; nt++)
+    #pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                        s[hh][nt][e] = in ? s[hh][nt][e] : -INFINITY;
+                        if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[hh][nt][e]);
+                    }
+                float mn[2], ms[2];
+    #pragma unroll
+                for (int r = 0; r < 2; r++) {
+                    mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
+                    mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
+                    mn[r] = fmaxf(m[hh][r], mt[r]);
+                    cf[hh][r] = it ? exp2f(__fmul_rn(__fsub_rn(m[hh][r], mn[r]), sl2)) : 0.f;
+                    ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
+                    m[hh][r] = mn[r];
                 }
-            if (it) {
-#pragma unroll
-                for (int u = 0; u < 2 * kC; u++)
-#pragma unroll
-                    for (int e = 0; e < 4; e++) acc[hh][u][e] = __fmul_rn(acc[hh][u][e], cf[hh][e >> 1]);
+    #pragma unroll
+                for (int nt = 0; nt < kAK / 8; nt++)
+    #pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                        const int r = e >> 1;
+                        const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[hh][nt][e], sl2), ms[r])) : 0.f;
+                        s[hh][nt][e] = p;
+                        if (nt == 0 && (e & 1) == 0)
+                            l[hh][r] = !it ? p : __fmaf_rn(l[hh][r], cf[hh][r], p);
+                        else
+                            l[hh][r] = __fadd_rn(l[hh][r], p);
+                    }
+                if (it) {
+    #pragma unroll
+                    for (int u = 0; u < 2 * kC; u++)
+    #pragma unroll
+                        for (int e = 0; e < 4; e++) acc[hh][u][e] = __fmul_rn(acc[hh][u][e], cf[hh][e >> 1]);
+                }
             }
+        }
+        uint32_t pk[H][kAK / 16][4];  // kOpt 1: the PV's A fragments, packed before the wait
+        if (kOpt & 1) {
+#pragma unroll
+            for (int kc = 0; kc < kAK / 16; kc++)
+#pragma unroll
+                for (int hh = 0; hh < H; hh++) {
+                    pk[hh][kc][0] = kg_pack(bf16r(s[hh][2 * kc][0]), bf16r(s[hh][2 * kc][1]));
+                    pk[hh][kc][1] = kg_pack(bf16r(s[hh][2 * kc][2]), bf16r(s[hh][2 * kc][3]));
+                    pk[hh][kc][2] = kg_pack(bf16r(s[hh][2 * kc + 1][0]), bf16r(s[hh][2 * kc + 1][1]));
+                    pk[hh][kc][3] = kg_pack(bf16r(s[hh][2 * kc + 1][2]), bf16r(s[hh][2 * kc + 1][3]));
+                }
         }
         if (kSplit) {  // this tile's V (pending behind it: the next K and V when issued)
             if (it + 1 < tiles) kg_cp_wait<2>();
@@ -630,8 +695,12 @@ __global__ void __launch_bounds__(32 * kW) kg_attn(float *o, uint16_t *o16, cons
             uint32_t a[H][4];
 #pragma unroll
             for (int hh = 0; hh < H; hh++) {
-                a[hh][0] = kg_pack(bf16r(s[hh][2 * kc][0]), bf16r(s[hh][2 * kc][1])), a[hh][1] = kg_pack(bf16r(s[hh][2 * kc][2]), bf16r(s[hh][2 * kc][3]));
-                a[hh][2] = kg_pack(bf16r(s[hh][2 * kc + 1][0]), bf16r(s[hh][2 * kc + 1][1])), a[hh][3] = kg_pack(bf16r(s[hh][2 * kc + 1][2]), bf16r(s[hh][2 * kc + 1][3]));
+                if (kOpt & 1) {
+                    a[hh][0] = pk[hh][kc][0], a[hh][1] = pk[hh][kc][1], a[hh][2] = pk[hh][kc][2], a[hh][3] = pk[hh][kc][3];
+                } else {
+                    a[hh][0] = kg_pack(bf16r(s[hh][2 * kc][0]), bf16r(s[hh][2 * kc][1])), a[hh][1] = kg_pack(bf16r(s[hh][2 * kc][2]), bf16r(s[hh][2 * kc][3]));
+                    a[hh][2] = kg_pack(bf16r(s[hh][2 * kc + 1][0]), bf16r(s[hh][2 * kc + 1][1])), a[hh][3] = kg_pack(bf16r(s[hh][2 * kc + 1][2]), bf16r(s[hh][2 * kc + 1][3]));
+                }
             }
 #pragma unroll
             for (int u = 0; u < 2 * kC; u += 2) {
@@ -954,8 +1023,17 @@ extern "C" void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint1
                                 : launch(kg_attn<8, true, false>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     if (variant == 5) return ob ? launch(kg_attn<8, true, true, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
                                 : launch(kg_attn<8, true, false, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
+    // 6: 5 with the probabilities packed before the wait; 7: 6 with 2 blocks an SM asked; 8: 4 with the full tiles' softmax; 9: 7 and 8
+#define KG_ATTN_V(V, SPLIT, OPT)                                                                                                  \
+    if (variant == V) return ob ? launch(kg_attn<8, true, true, SPLIT, OPT>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2) \
+                                : launch(kg_attn<8, true, false, SPLIT, OPT>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
+    KG_ATTN_V(6, true, 1)
+    KG_ATTN_V(7, true, 5)
+    KG_ATTN_V(8, false, 2)
+    KG_ATTN_V(9, true, 7)
+#undef KG_ATTN_V
     throw std::runtime_error("stbl_gv_attn_v: variant " + std::to_string(variant) +
-                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart)");
+                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart, 6 .. 9 vision.h)");
 }
 
 extern "C" void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,
@@ -1178,6 +1256,8 @@ extern "C" int stbl_gv_kernel_info(char *out, int len) {
         kg_info1("kg_attn<4>", kg_attn<4, false, false>, 128), kg_info1("kg_attn<4,async>", kg_attn<4, true, false>, 128),
         kg_info1("kg_attn<4,async,ob>", kg_attn<4, true, true>, 128), kg_info1("kg_attn<8,async,ob>", kg_attn<8, true, true>, 256),
         kg_info1("kg_attn<8,async,split>", kg_attn<8, true, false, true>, 256), kg_info1("kg_attn<8,async,ob,split>", kg_attn<8, true, true, true>, 256),
+        kg_info1("kg_attn v6", kg_attn<8, true, true, true, 1>, 256), kg_info1("kg_attn v7", kg_attn<8, true, true, true, 5>, 256),
+        kg_info1("kg_attn v8", kg_attn<8, true, true, false, 2>, 256), kg_info1("kg_attn v9", kg_attn<8, true, true, true, 7>, 256),
         kg_info1("kg_gemm_tiled<1,xb,async>", kg_gemm_tiled<1, true, false, true>, 256),
         kg_info1("kg_gemm_tiled<3,xb,yb,async>", kg_gemm_tiled<3, true, true, true>, 256), kg_info1("kg_qkrope_pack", kg_qkrope_pack, 256),
         kg_info1("kg_rmsnorm", kg_rmsnorm<false>, 256)};
