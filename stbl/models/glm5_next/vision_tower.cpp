@@ -98,6 +98,33 @@ GvLinear gv_lin(GvOwned &o, const StDir &f, const std::string &name, int rows, i
     return l;
 }
 
+// gate_proj and up_proj as one linear layer [2 rows][k] (and their biases), rows interleaved by 8: gate rows 8q .. 8q + 7, then up's
+// (a copy: no arithmetic), so the tiled GEMM's thread holds a gate value and the up value of the same column (kind 3)
+GvLinear gv_pair(GvOwned &o, const StDir &f, const std::string &gate, const std::string &up, int rows, int k, bool bias, float limit) {
+    if (rows % 8) throw std::runtime_error("vision tower: " + gate + " rows not a multiple of 8");
+    const StTensor &g = gv_need(f, gate + ".weight", (size_t)rows * k), &u = gv_need(f, up + ".weight", (size_t)rows * k);
+    const uint16_t *gw = (const uint16_t *)f.data(g), *uw = (const uint16_t *)f.data(u);
+    std::vector<uint16_t> w((size_t)2 * rows * k);
+    for (int q = 0; q < rows / 8; q++)
+        for (int e = 0; e < 8; e++) {
+            memcpy(&w[((size_t)16 * q + e) * k], gw + ((size_t)8 * q + e) * k, (size_t)k * 2);
+            memcpy(&w[((size_t)16 * q + 8 + e) * k], uw + ((size_t)8 * q + e) * k, (size_t)k * 2);
+        }
+    GvLinear l;
+    l.rows = 2 * rows, l.k = k, l.limit = limit;
+    l.w = (const uint16_t *)gv_up(o, w.data(), w.size() * 2);
+    if (bias) {
+        const uint16_t *gb = (const uint16_t *)f.data(gv_need(f, gate + ".bias", rows)), *ub = (const uint16_t *)f.data(gv_need(f, up + ".bias", rows));
+        std::vector<uint16_t> b((size_t)2 * rows);
+        for (int q = 0; q < rows / 8; q++)
+            for (int e = 0; e < 8; e++) b[16 * q + e] = gb[8 * q + e], b[16 * q + 8 + e] = ub[8 * q + e];
+        l.bias = (const uint16_t *)gv_up(o, b.data(), b.size() * 2);
+    } else if (f.tensor(gate + ".bias") || f.tensor(up + ".bias")) {
+        throw std::runtime_error("vision tower: " + gate + " has a bias (the official layer has none)");
+    }
+    return l;
+}
+
 int gv_env(const char *name, int def) {
     const char *e = getenv(name);
     return e && e[0] ? atoi(e) : def;
@@ -113,10 +140,11 @@ struct GvPlan {
     uint16_t *pd = nullptr, *ob = nullptr, *pack = nullptr;
     float *X0 = nullptr, *H = nullptr, *XN = nullptr, *QKV = nullptr, *A = nullptr, *G = nullptr, *U = nullptr;
     float *D = nullptr, *P = nullptr, *MG = nullptr, *MU = nullptr, *cosv = nullptr, *sinv = nullptr, *inv = nullptr;
+    float *S = nullptr, *MS = nullptr;  // the SwiGLU outputs: G / MG on the tiled path; their own on the one-warp path (G U / MG MU its scratch)
     int *rc = nullptr, *cu = nullptr;
 };
 
-GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base) {
+GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base, int tiled) {
     GvPlan p;
     const long nm = n / (c.merge * c.merge);
     size_t at = 0;
@@ -136,6 +164,13 @@ GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base) {
     p.ob = (uint16_t *)take((size_t)std::max<long>(n * c.dim, nm * c.out) * 2);
     p.cosv = (float *)take((size_t)n * c.hd * 4), p.sinv = (float *)take((size_t)n * c.hd * 4);
     p.rc = (int *)take((size_t)n * 2 * 4), p.inv = (float *)take((size_t)c.hd / 4 * 4 + 16), p.cu = (int *)take((size_t)(segs + 1) * 4);
+    if (tiled) {
+        p.S = p.G, p.MS = p.MG;
+    } else {
+        p.S = (float *)take((size_t)n * c.inter * 4), p.MS = (float *)take((size_t)nm * c.proj_inter * 4);
+        if (base && ((char *)p.U != (char *)p.G + (size_t)n * c.inter * 4 || (char *)p.MU != (char *)p.MG + (size_t)nm * c.proj_inter * 4))
+            throw std::runtime_error("vision tower: the one-warp path's scratch (G U, MG MU) is not contiguous");
+    }
     p.total = at;
     return p;
 }
@@ -143,7 +178,7 @@ GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base) {
 // the workspace for n patches and segs segments (grown when too small: the stream drained first), the plan on it
 GvPlan gv_ws(GvTower *t, long n, int segs) {
     GvOwned *o = (GvOwned *)t->owned;
-    const size_t need = gv_plan(t->c, n, segs, nullptr).total;
+    const size_t need = gv_plan(t->c, n, segs, nullptr, t->sw.gemm).total;
     if (need > o->ws_bytes) {
         gv_ck(cudaStreamSynchronize(t->st), "sync");
         gv_free(o->ws, o->ws_bytes);
@@ -151,7 +186,7 @@ GvPlan gv_ws(GvTower *t, long n, int segs) {
         o->ws = gv_malloc(need);
         o->ws_bytes = need;
     }
-    return gv_plan(t->c, n, segs, (char *)o->ws);
+    return gv_plan(t->c, n, segs, (char *)o->ws, t->sw.gemm);
 }
 
 struct GvSeq {  // the segments of one encode's grid
@@ -195,18 +230,20 @@ void gv_block(GvTower *t, int i, const GvPlan &b, const GvSeq &s, cudaEvent_t *e
     const int n = s.n, g = t->sw.gemm, segs = (int)s.cu.size() - 1;
     stbl_gv_rmsnorm(b.XN, b.H, k.n1, n, c.dim, c.eps, st);
     stbl_gv_linear(b.QKV, &k.qkv, b.XN, nullptr, n, 1, g, st);
-    stbl_gv_qk_norm(b.QKV, k.qn, k.kn, n, c.heads, c.hd, c.eps, st);
-    stbl_qv_rope(b.QKV, b.cosv, b.sinv, n, c.heads, c.hd, st);
     if (ev) cudaEventRecord(ev[0], st);
-    if (t->sw.fast_attn) stbl_gv_attn64(b.A, b.QKV, b.pack, b.cu, segs, n, c.heads, st);
-    else stbl_qv_attention_tiled(b.A, b.QKV, b.cu, segs, n, c.heads, c.hd, 1, t->sw.attn, st);
+    if (t->sw.fast_attn) {  // q / k norms, RoPE and the BF16 pack in one pass, then the attention on the pack
+        stbl_gv_qkrope_pack(b.pack, b.QKV, k.qn, k.kn, b.cosv, b.sinv, n, c.heads, c.hd, c.eps, st);
+        stbl_gv_attn64_packed(b.A, b.pack, b.cu, segs, n, c.heads, st);
+    } else {
+        stbl_gv_qk_norm(b.QKV, k.qn, k.kn, n, c.heads, c.hd, c.eps, st);
+        stbl_qv_rope(b.QKV, b.cosv, b.sinv, n, c.heads, c.hd, st);
+        stbl_qv_attention_tiled(b.A, b.QKV, b.cu, segs, n, c.heads, c.hd, 1, t->sw.attn, st);
+    }
     if (ev) cudaEventRecord(ev[1], st);
     stbl_gv_linear(b.H, &k.proj, b.A, b.H, n, 2, g, st);
     stbl_gv_rmsnorm(b.XN, b.H, k.n2, n, c.dim, c.eps, st);
-    stbl_gv_linear(b.G, &k.gate, b.XN, nullptr, n, 1, g, st);
-    stbl_gv_linear(b.U, &k.up, b.XN, nullptr, n, 1, g, st);
-    stbl_gv_swiglu(b.G, b.G, b.U, (size_t)n * c.inter, c.limit, st);
-    stbl_gv_linear(b.H, &k.down, b.G, b.H, n, 2, g, st);
+    stbl_gv_linear(b.S, &k.gu, b.XN, b.G, n, 3, g, st);  // gate, up and the SwiGLU (the one-warp path: G U its scratch)
+    stbl_gv_linear(b.H, &k.down, b.S, b.H, n, 2, g, st);
 }
 
 }  // namespace
@@ -250,7 +287,7 @@ extern "C" GvTower *stbl_gv_open(const char *dir, char *err, int errlen) {
                 k.n1 = gv_bf16(*o, f, b + "norm1.weight", c.dim), k.n2 = gv_bf16(*o, f, b + "norm2.weight", c.dim);
                 k.qn = gv_bf16(*o, f, b + "attn.q_norm.weight", c.hd), k.kn = gv_bf16(*o, f, b + "attn.k_norm.weight", c.hd);
                 k.qkv = gv_lin(*o, f, b + "attn.qkv", 3 * c.dim, c.dim, true), k.proj = gv_lin(*o, f, b + "attn.proj", c.dim, c.dim, true);
-                k.gate = gv_lin(*o, f, b + "mlp.gate_proj", c.inter, c.dim, true), k.up = gv_lin(*o, f, b + "mlp.up_proj", c.inter, c.dim, true);
+                k.gu = gv_pair(*o, f, b + "mlp.gate_proj", b + "mlp.up_proj", c.inter, c.dim, true, c.limit);
                 k.down = gv_lin(*o, f, b + "mlp.down_proj", c.dim, c.inter, true);
             }
             t->blk = o->blk.data();
@@ -270,8 +307,7 @@ extern "C" GvTower *stbl_gv_open(const char *dir, char *err, int errlen) {
             t->mproj = gv_lin(*o, f, v + "merger.proj", c.out, c.out, false);
             t->mnw = gv_bf16(*o, f, v + "merger.post_projection_norm.weight", c.out);
             t->mnb = gv_bf16(*o, f, v + "merger.post_projection_norm.bias", c.out);
-            t->mgate = gv_lin(*o, f, v + "merger.gate_proj", c.proj_inter, c.out, false);
-            t->mup = gv_lin(*o, f, v + "merger.up_proj", c.proj_inter, c.out, false);
+            t->mgu = gv_pair(*o, f, v + "merger.gate_proj", v + "merger.up_proj", c.proj_inter, c.out, false, c.limit);
             t->mdown = gv_lin(*o, f, v + "merger.down_proj", c.out, c.proj_inter, false);
             size_t used = 0;
             for (const auto &kv : f.tensors)
@@ -324,7 +360,7 @@ extern "C" void stbl_gv_live(long long *out) {
 
 extern "C" size_t stbl_gv_weight_bytes(const GvTower *t) { return t && t->owned ? ((const GvOwned *)t->owned)->bytes : 0; }
 
-extern "C" size_t stbl_gv_encode_bytes(const GvTower *t, long n) { return gv_plan(t->c, n, 64, nullptr).total; }
+extern "C" size_t stbl_gv_encode_bytes(const GvTower *t, long n) { return gv_plan(t->c, n, 64, nullptr, t->sw.gemm).total; }
 
 extern "C" void stbl_gv_last_profile(const GvTower *t, double *out) {
     const GvOwned *o = (const GvOwned *)t->owned;
@@ -374,10 +410,8 @@ extern "C" int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *gr
         stbl_gv_linear(b.P, &t->mproj, b.D, nullptr, NM, 1, g, st);
         stbl_gv_layernorm(b.P, b.P, t->mnw, t->mnb, NM, c.out, 1e-5f, st);
         stbl_qv_gelu(b.P, (size_t)NM * c.out, 1, 0, st);
-        stbl_gv_linear(b.MG, &t->mgate, b.P, nullptr, NM, 1, g, st);
-        stbl_gv_linear(b.MU, &t->mup, b.P, nullptr, NM, 1, g, st);
-        stbl_gv_swiglu(b.MG, b.MG, b.MU, (size_t)NM * c.proj_inter, c.limit, st);
-        stbl_gv_linear(b.D, &t->mdown, b.MG, nullptr, NM, 1, g, st);
+        stbl_gv_linear(b.MS, &t->mgu, b.P, b.MG, NM, 3, g, st);
+        stbl_gv_linear(b.D, &t->mdown, b.MS, nullptr, NM, 1, g, st);
         if (prof) cudaEventRecord(ev[4], st);
         rec(b.D, (size_t)NM * c.out);
         stbl_qv_bf16_out(b.ob, b.D, (size_t)NM * c.out, st);

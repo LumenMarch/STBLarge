@@ -22,11 +22,12 @@ struct GvCfg {
 struct GvLinear {
     int rows = 0, k = 0;
     const uint16_t *w = nullptr, *bias = nullptr;
+    float limit = 0.f;  // a SwiGLU pair's (kind 3)
 };
 
 struct GvBlock {
     const uint16_t *n1, *n2, *qn, *kn;  // norm1, norm2 [dim]; attn.q_norm, attn.k_norm [hd]
-    GvLinear qkv, proj, gate, up, down;
+    GvLinear qkv, proj, gu, down;       // gu: gate_proj and up_proj as one [2 inter][dim], their rows interleaved by 8 (a copy)
 };
 
 // Switches (read at the open): STBL_GV_FAST_ATTN (1, the default: vision_kernels.cu's attention for head dim 64, 128 queries a
@@ -46,7 +47,7 @@ struct GvTower {
     GvBlock *blk = nullptr;                // host array of depth
     const uint16_t *post = nullptr;        // post_layernorm [dim]
     GvLinear down;                         // downsample as [out][merge^2 dim]: the Conv2d kernel [out][dim][kh][kw] copied to [out][kh][kw][dim]
-    GvLinear mproj, mgate, mup, mdown;     // the merger's (no biases)
+    GvLinear mproj, mgu, mdown;            // the merger's (no biases; mgu its gate_proj and up_proj interleaved by 8 as gu)
     const uint16_t *mnw = nullptr, *mnb = nullptr;  // merger.post_projection_norm (LayerNorm, eps 1e-5)
     GvSwitch sw;
     cudaStream_t st = nullptr;
@@ -57,7 +58,9 @@ extern "C" {
 // ---- device steps (buffers hold BF16 values in fp32 unless named otherwise; st the stream)
 // y [n][rows] = epilogue of x [n][k] . W^T, the fp32 sum over k in chunks of 16 in order (the BF16 MMA): kind 0 (a
 // convolution: torch adds its bias after it) bf16(bf16(acc) + bias); kind 1 bf16(acc + bias), bf16(acc) without a bias; kind 2
-// kind 1, then bf16(that + res[n][rows]) (a block's residual). k % 8 == 0, rows % 8 == 0.
+// kind 1, then bf16(that + res[n][rows]) (a block's residual); kind 3 a SwiGLU pair: W [2 w][k] with gate and up rows interleaved by
+// 8, y [n][w] = the clamped SwiGLU of kind 1's gate and up values (the tiled form in its epilogue; the one-warp form writes kind 1 into
+// res [n][2 w] and then pairs them: the same values). k % 8 == 0, rows % 8 == 0 (kind 3: % 16).
 void stbl_gv_linear(float *y, const GvLinear *l, const float *x, const float *res, int n, int kind, int tiled, cudaStream_t st);
 // Glm5NextRMSNorm (1569-1583) on rows of dim: v = mean of x^2 (fp32), y = bf16(w x bf16(x rsqrt(v + eps))).
 void stbl_gv_rmsnorm(float *y, const float *x, const uint16_t *w, int n, int dim, float eps, cudaStream_t st);
@@ -103,7 +106,12 @@ void stbl_gv_attn64(float *o, const float *qkv, uint16_t *pack, const int *cu, i
 int stbl_gv_attn_check(const int *lens, int segs, int heads, uint32_t seed, long long *out, char *err, int errlen);
 // the bytes the open allocated on the device (the weights).
 size_t stbl_gv_weight_bytes(const GvTower *t);
-// kernel check (tests): y = stbl_gv_linear with the tiled GEMM and with the one-warp form on the same x; out[0] the values that
+// vision_kernels.cu: the fast path's q / k RMSNorm, RoPE and packing in one pass (hd 64), and the attention on that pack.
+void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,
+                         int n, int heads, int hd, float eps, cudaStream_t st);
+void stbl_gv_attn64_packed(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, cudaStream_t st);
+// kernel check (tests): y = stbl_gv_linear with the tiled GEMM and with the one-warp form on the same x (kind 0, 1, 2; 3 kind 1 without a
+// bias; 4 / 5 the SwiGLU pair with / without biases, limit 0.5); out[0] the values that
 // differ (bit for bit), out[1] the tiled form's microseconds, out[2] the one-warp form's. 0, or -1 with err.
 int stbl_gv_gemm_check(int n, int rows, int k, int kind, uint32_t seed, long long *out, char *err, int errlen);
 }
