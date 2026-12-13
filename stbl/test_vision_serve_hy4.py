@@ -16,6 +16,8 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
                as after a restore), the answers as each conversation alone
   refusals     a video part, an image_url part without its url (naming the message and part): 400s (an image with --parallel 2
                is serve.py's common 400, test_vision_serve.py)
+  input bound  exactly vision_pre.MAX_INPUT_PX pixels taken, one more a 400; 4092 x 4096 taken and resized to 2048 x 2016 (the official
+               grid 128 x 126); counter-example: the processor's longest_edge as the input bound refuses it
   terminal     chat_cli.Pictures: an image path in a typed message goes as an image part (vision_serve.image_config reads
                processor_config.json)
 Exit status 0 only when every check passes and every counter-example is caught."""
@@ -237,6 +239,27 @@ def main():
                                    {"role": "user", "content": [{"type": "text", "text": "x"}, {"type": "image_url"}]}]))
     say("refusals: an image_url part without its url names message 2, part 1", isinstance(r, ValueError) and "message 2, part 1" in str(r), repr(r)[:200])
     say(f"Hy4 chat strings: {HC.IMAGE_PAD!r} is the config's image token", TV.VSPECIAL[HC.IMAGE_PAD] == TV.CFG["image_token_id"])
+
+    # ---- the input bound: the official processor resizes a larger image down to longest_edge, its loader stops at 178,956,970
+    VP = VM.VP
+
+    def png_header(w, h):
+        """a PNG's signature and IHDR (8-bit RGB) with its IEND: enough for the checks before decoding (they read the header only)"""
+        def chunk(t, d):
+            return len(d).to_bytes(4, "big") + t + d + zlib.crc32(t + d).to_bytes(4, "big")
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", w.to_bytes(4, "big") + h.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])) + chunk(b"IEND", b"")
+    cap = VP.MAX_INPUT_PX
+    w_at = next(d for d in range(2, 1000) if cap % d == 0)
+    r_at = run(lambda: VP.check(png_header(cap // w_at, w_at)))
+    say(f"input bound: an image of exactly {cap:,} pixels is taken", r_at == (cap // w_at, w_at), repr(r_at)[:120])
+    r_over = run(lambda: VP.check(png_header(cap + 1, 1)))
+    say(f"input bound: {cap + 1:,} pixels is a 400", isinstance(r_over, ValueError) and str(cap) in str(r_over), repr(r_over)[:160])
+    big = run(lambda: VP.check(png_header(4092, 4096)))
+    rs = VP.smart_resize(4096, 4092, VM.image_config(CK).patch * VM.image_config(CK).merge, VM.image_config(CK).min_px, VM.image_config(CK).max_px)
+    say("input bound: 4092 x 4096 is taken and resized to 2048 x 2016 (the official processor's grid 128 x 126)",
+        big == (4092, 4096) and rs == (2048, 2016), f"{big!r} {rs}")
+    r_old = run(lambda: VM.VP._VD.check(png_header(4092, 4096), VM.image_config(CK).max_px))
+    caught("input bound counter-example: the processor's longest_edge as the input bound refuses 4092 x 4096", isinstance(r_old, ValueError), repr(r_old)[:120])
 
     # ---- the terminal (stblarge run / chat): an image path in the prompt goes as an image (processor_config.json read)
     import chat_cli

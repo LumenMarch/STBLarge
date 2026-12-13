@@ -24,7 +24,7 @@ _spec = importlib.util.spec_from_file_location("stbl_vision_decode", os.path.joi
 _VD = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_VD)
 
-backend, MAX_B64, raw_of, check, check_b64, header_size, structure = _VD.backend, _VD.MAX_B64, _VD.raw_of, _VD.check, _VD.check_b64, _VD.header_size, _VD.structure  # stbl/vision_decode.py
+backend, MAX_B64, check_b64, header_size, structure = _VD.backend, _VD.MAX_B64, _VD.check_b64, _VD.header_size, _VD.structure  # stbl/vision_decode.py (raw_of, check: this file's)
 
 _LIBS = None
 
@@ -74,9 +74,39 @@ class Config:
         self.image_token_id = int(image_token_id)
 
 
+# The largest image taken, in pixels. The processor's size.longest_edge (max_pixels, 4,194,304) is not an input limit: smart_resize
+# scales a larger image down to it (image_processing_hy_v4_flash.py 76-79; a 4092 x 4096 picture reaches the model as 2048 x 2016).
+# The official loaders give their own limit: the Pillow backend's load_image opens the image with PIL, which raises
+# DecompressionBombError above 2 x Image.MAX_IMAGE_PIXELS = 2 x (1024 * 1024 * 1024 // 4 // 3) = 178,956,970 pixels
+# (PIL/Image.py _decompression_bomb_check); taken here as the bound for both backends (torchvision's decode_image has none), so
+# that decoding stays within 6 bytes a pixel of it (vision_decode.check's rule).
+MAX_INPUT_PX = 2 * (1024 * 1024 * 1024 // 4 // 3)
+
+
+def check(raw, max_px=None):
+    """vision_decode.check with the input bound MAX_INPUT_PX in place of max_px (the callers pass the processor's longest_edge, the
+    largest image the model gets, which the official processor reaches by resizing): (width, height), ValueError (a 400)"""
+    w, h = _VD.check(raw, None)  # the format, the size and the frames
+    nbytes = _VD.structure(raw)[3]
+    if w * h > MAX_INPUT_PX:
+        raise ValueError(f"image: {w} x {h} = {w * h} pixels, over the {MAX_INPUT_PX} taken (the official Pillow loader's limit)")
+    if nbytes > 6 * MAX_INPUT_PX:
+        raise ValueError(f"image: decoding it takes {nbytes} bytes, over the {6 * MAX_INPUT_PX} of the largest image taken")
+    return w, h
+
+
+def raw_of(src, max_px=None):
+    """vision_decode.raw_of's source rules and base64 bound, then check (this file's) on the bytes"""
+    raw = _VD.raw_of(src, None)
+    check(raw)
+    return raw
+
+
 def load(src, max_px=None):
-    """a data URL or bare base64 string -> uint8 [3][H][W] as the backend's official loader decodes it (vision_decode.load)"""
-    return _VD.load(src, max_px, libs, backend)
+    """a data URL or bare base64 string -> uint8 [3][H][W] as the backend's official loader decodes it (vision_decode.load), after
+    this file's check: an image larger than the processor gives the model is taken and resized, as the official one is"""
+    raw_of(src)
+    return _VD.load(src, None, libs, backend)
 
 
 def _patchify(x, P, M, T, np_or_torch):
