@@ -316,9 +316,9 @@ bool pff_mx8(stbl_model *m, const void *w, const void *s, int rows, int k, float
     }
     if (xn > g_pff.x16_cap) {
         CK(cudaStreamSynchronize(st));
-        if (g_pff.x16) CK(cudaFree(g_pff.x16));
+        if (g_pff.x16) CK((cudaFree)(g_pff.x16));
         g_pff.x16_cap = xn * 2;
-        CK(cudaMalloc(&g_pff.x16, g_pff.x16_cap * 2));
+        CK((cudaMalloc)(&g_pff.x16, g_pff.x16_cap * 2));  // (the process's, as pff_linear's: not the ledger's; pff_idle frees it)
     }
     k_pff_mx8_bf16<<<(unsigned)((xn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)g_pff.x16, xq, xsc, xn);
     const float one = 1.f, zero = 0.f;
