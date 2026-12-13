@@ -44,6 +44,7 @@ import sys
 import tempfile
 import time
 import tracemalloc
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 THIS = os.path.abspath(__file__)
@@ -310,6 +311,20 @@ P4 = chat_cli.Pictures(Q4)
 PA = chat_cli.Pictures(ABL)
 say("models: the original, the 4-bit and the abliterated 4-bit checkpoints take images (images_checked)",
     PX.why is None and P4.why is None and PA.why is None, (PX.why, P4.why, PA.why))
+# the processor settings come from the model's vision module (image_config): a model whose file is processor_config.json (Hy4-flash,
+# GLM-5.3-Flash) takes the terminal's images too
+PCK = ckpt_dir("ckpt-processor-config", files=("chat_template.jinja",))
+open(os.path.join(PCK, "processor_config.json"), "w").write(open(os.path.join(CK, "preprocessor_config.json")).read())
+_VM0 = model_registry.vision_module(CK)
+_PVM = types.SimpleNamespace(VP=_VM0.VP, missing=lambda ck: None, image_config=lambda ck: _VM0.VP.Config(json.load(open(os.path.join(ck, "processor_config.json"))),
+                                                                              json.load(open(os.path.join(ck, "config.json")))["image_token_id"]))
+_vm_real = model_registry.vision_module
+with patched(model_registry, "vision_module", lambda ck: _PVM if os.path.realpath(ck) == os.path.realpath(PCK) else _vm_real(ck)):
+    PP = chat_cli.Pictures(PCK)
+    pp_r = run(lambda: PP.message(f"look {P['a.png']}"))
+say("models: a vision module's own settings file (processor_config.json): the terminal takes the image, not the text",
+    PP.why is None and isinstance(pp_r, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in pp_r),
+    (PP.why, repr(pp_r)[:160]))
 
 
 def msg(text, pics=None, extra=()):

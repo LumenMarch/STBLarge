@@ -17,7 +17,6 @@ message (Pictures); --image PATH sends one with the first message.
 
 import base64
 import faulthandler
-import json
 import os
 import re
 import signal
@@ -219,10 +218,9 @@ class Pictures:
         self.why = model_registry.images_refused(ckpt)
         if self.why is None:
             try:
-                self.VP = model_registry.vision_module(ckpt).VP
-                cfg = json.load(open(os.path.join(ckpt, "config.json")))
-                self.cfg = self.VP.Config(json.load(open(os.path.join(ckpt, "preprocessor_config.json"))), cfg["image_token_id"])
-            except (OSError, KeyError, TypeError, ValueError) as e:  # text still goes
+                vm = model_registry.vision_module(ckpt)
+                self.VP, self.cfg = vm.VP, vm.image_config(ckpt)  # the model's image processor settings, from its own file
+            except (OSError, KeyError, TypeError, ValueError, AttributeError) as e:  # text still goes (AttributeError: a vision module without image_config)
                 self.why = f"its image processor's settings do not read ({type(e).__name__}: {e})"
 
     def probe(self, p):

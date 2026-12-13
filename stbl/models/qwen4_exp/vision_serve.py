@@ -45,6 +45,12 @@ def missing(ckpt):
     return ", ".join(need) or None
 
 
+def image_config(ckpt):
+    """the image processor's settings (preprocessor_config.json) and the image token id, as Images and the terminal read them"""
+    cfg = json.load(open(os.path.join(ckpt, "config.json")))
+    return VP.Config(json.load(open(os.path.join(ckpt, "preprocessor_config.json"))), cfg["image_token_id"])
+
+
 class Image:
     def __init__(self, key, grid, patches):
         self.key, self.grid, self.patches = key, tuple(int(v) for v in grid), patches
