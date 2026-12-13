@@ -9,7 +9,7 @@ row-end feature), grid (t, h, w) in patches. Registered with stbl_qv_mm_add as t
 qk_rope_head_dim, lh / lw = 3 x mrope_section[1] / [2]: the official 3-D positions (compared with the official ones at every slot).
 
 The order of the images is the chat template's (chat.py render_content). The image parts and their sources are the common
-parser's (is_image, source_of, sources). load_env(): the variables serve.py sets before the load when the model takes images
+parser's (stbl/vision_parts.py). load_env(ckpt): the variables serve.py sets before the load when the model takes images
 (STBL_HY_IMAGES=1: the load keeps the tower and its largest encode out of the expert cache)."""
 import ctypes
 import hashlib
@@ -24,14 +24,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("stbl_models_hy_v4_flash_vision_pre", os.path.join(HERE, "vision_pre.py"))
 VP = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(VP)
-_spec = importlib.util.spec_from_file_location("stbl_models_qwen4_exp_vision_serve", os.path.join(HERE, os.pardir, "qwen4_exp", "vision_serve.py"))
-_QS = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_QS)
-is_image, source_of, sources = _QS.is_image, _QS.source_of, _QS.sources
+_spec = importlib.util.spec_from_file_location("stbl_vision_parts", os.path.join(HERE, "..", "..", "vision_parts.py"))
+_VPARTS = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_VPARTS)
+is_image, source_of, sources = _VPARTS.is_image, _VPARTS.source_of, _VPARTS.sources  # the image parts (stbl/vision_parts.py)
 
 
-def load_env():
-    """the variables the load needs when images are taken"""
+def load_env(ckpt):
+    """the variables the load needs when this server takes images on ckpt (serve.py image_load_env)"""
     return {"STBL_HY_IMAGES": "1"}
 
 

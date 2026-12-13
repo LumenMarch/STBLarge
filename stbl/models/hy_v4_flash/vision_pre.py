@@ -1,10 +1,10 @@
 """Hy4-flash's image preprocessing and image-token layout for the serve's image requests. The steps are the official
 HYV4FlashImageProcessor's (Transformers 5.24.0.dev0, image_processing_hy_v4_flash.py; the Pillow backend
 image_processing_pil_hy_v4_flash.py) with its arguments, so the pixels are the official ones by construction. Decoding, the
-checks before it and the backend switch (STBL_IMAGE_BACKEND) are qwen4_exp/vision_pre.py's: the same official loader
+checks before it and the backend switch (STBL_IMAGE_BACKEND) are stbl/vision_decode.py's: the official loaders
 (load_image_as_tensor: torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True); the Pillow backend's
-load_image), the same smart_resize.
-  smart_resize the target size (smart_resize 58-84: Qwen2-VL's formula, factor = patch x merge)
+load_image).
+  smart_resize the target size (smart_resize 58-84: Qwen2-VL's formula, factor = patch x merge; Python's round, half to even)
   resize       always BICUBIC, whatever processor_config.json's resample says (HYV4FlashImageProcessor.resize 147-174: the
                reference processor never used it); torchvision: tvF.resize(uint8, [h, w], BICUBIC, antialias=True) on the CPU
   normalize    torchvision: x.to(float32), tvF.normalize with mean = torch.tensor(image_mean) * (1 / rescale_factor), std the same
@@ -15,18 +15,50 @@ load_image), the same smart_resize.
                of them: one more per merged row, the tower's row-end feature (HYV4FlashProcessor.replace_image_token and
                _num_frame_tokens); the language model's 3-D positions are the engine's (stbl_qv_mm_add with lh, lw from
                mrope_section), so there is no position index here
-torch and torchvision are imported on the first image only (qwen4_exp/vision_pre.libs), CPU tensors only."""
+torch and torchvision are imported on the first image only (libs()), CPU tensors only."""
 import importlib.util
+import math
 import os
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_spec = importlib.util.spec_from_file_location("stbl_models_qwen4_exp_vision_pre",
-                                               os.path.join(_HERE, os.pardir, "qwen4_exp", "vision_pre.py"))
-QV = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(QV)
+_spec = importlib.util.spec_from_file_location("stbl_vision_decode", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "vision_decode.py"))
+_VD = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_VD)
 
-backend, libs, raw_of, check, check_b64, header_size, structure = QV.backend, QV.libs, QV.raw_of, QV.check, QV.check_b64, QV.header_size, QV.structure
-smart_resize, bf16_bits, MAX_B64 = QV.smart_resize, QV.bf16_bits, QV.MAX_B64
+backend, MAX_B64, raw_of, check, check_b64, header_size, structure = _VD.backend, _VD.MAX_B64, _VD.raw_of, _VD.check, _VD.check_b64, _VD.header_size, _VD.structure  # stbl/vision_decode.py
+
+_LIBS = None
+
+
+def libs():
+    """the backend's libraries (vision_decode.make_libs), imported on the first image and kept for that backend"""
+    global _LIBS
+    b = backend()
+    if _LIBS is None or _LIBS[0] != b:
+        _LIBS = (b, _VD.make_libs(b))
+    return _LIBS[1]
+
+
+def smart_resize(height, width, factor, min_px, max_px):
+    """image_processing_hy_v4_flash.py smart_resize 58-84: both sides multiples of factor, the area within [min_px, max_px], the
+    aspect kept as near as may be"""
+    if max(height, width) / min(height, width) > 200:
+        raise ValueError(f"image: aspect ratio {max(height, width) / min(height, width)} over 200")
+    hb, wb = round(height / factor) * factor, round(width / factor) * factor
+    if hb * wb > max_px:
+        beta = math.sqrt((height * width) / max_px)
+        hb = max(factor, math.floor(height / beta / factor) * factor)
+        wb = max(factor, math.floor(width / beta / factor) * factor)
+    elif hb * wb < min_px:
+        beta = math.sqrt(min_px / (height * width))
+        hb = math.ceil(height * beta / factor) * factor
+        wb = math.ceil(width * beta / factor) * factor
+    return hb, wb
+
+
+def bf16_bits(x, np):
+    """fp32 -> BF16 bits (numpy uint16), rounded to nearest, ties to even, as torch's .to(bfloat16) rounds a finite value"""
+    b = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).astype(np.uint16)
 
 
 class Config:
@@ -43,8 +75,8 @@ class Config:
 
 
 def load(src, max_px=None):
-    """a data URL or bare base64 string -> uint8 [3][H][W] as the backend's official loader decodes it (qwen4_exp's load)"""
-    return QV.load(src, max_px)
+    """a data URL or bare base64 string -> uint8 [3][H][W] as the backend's official loader decodes it (vision_decode.load)"""
+    return _VD.load(src, max_px, libs, backend)
 
 
 def _patchify(x, P, M, T, np_or_torch):
@@ -78,7 +110,8 @@ def pixel_values(img, cfg):
 
 def pixel_values_pil(img, cfg):
     """uint8 [3][H][W] (numpy) -> (pixel_values fp32 [n][C T P P] as the Pillow backend gives them, (t, h, w)):
-    HYV4FlashImageProcessorPil._preprocess (resize BICUBIC, rescale, normalize as qwen4_exp's pixel_values_pil; patchify)"""
+    HYV4FlashImageProcessorPil._preprocess (image_processing_pil_hy_v4_flash.py: resize = image_transforms.py resize, PIL
+    resize((w, h), BICUBIC, reducing_gap=None); rescale in float64 then float32; normalize (x - mean) / std in float32; patchify)"""
     Image, _, np = libs()
     P, M, T = cfg.patch, cfg.merge, cfg.tpatch
     h, w = img.shape[-2:]
