@@ -9,6 +9,13 @@
 //                 rsqrt on the GPU); bf16(x r); bf16(w x that) (BF16 x BF16, the product in fp32 rounded once)
 //   SwiGLU        min(gate, limit), clamp(up, -limit, limit) (exact on BF16 values); silu = x / (1 + expf(-x)) (torch's SiLU kernel,
 //                 opmath fp32), bf16; the product of two BF16 values, bf16
+//   attention     (stbl_gv_attn64, head dim 64) per query row the arithmetic of models/qwen4_exp/kernels_vattn.cu kva_mma in mode 3
+//                 (FlashAttention-2's order and forms: key tiles of 64 from the segment's last to its first, the same MMA chains, the
+//                 same lane sums and shuffles, the same exp2f and roundings: that code's text with kC = 4, kForm = 1): its output bit for
+//                 bit, which stbl_gv_attn_check measures. What differs is the data's way in: a block is 128 queries (8 warps of 16 rows:
+//                 each warp's rows the same 16 as in mode 3, whose blocks are 64), so a key tile is read once for 128 queries; q, k, v
+//                 come from a packed BF16 copy [3][heads][n][64] (kg_pack_qkv: the BF16 values of the fp32 rows, exact) by 16-byte loads,
+//                 the next tile read into registers while this one is computed
 //   LayerNorm     torch's vectorized Welford form (models/qwen4_exp/kernels_vision.cu kv_layernorm with the arms the Qwen tower's
 //                 checks chose for torch 2.14: fused multiply-adds as nvcc contracts them, 128 threads a row, the other side first
 //                 in each combine), eps a parameter
@@ -24,6 +31,7 @@
 
 #include "ops/common.cuh"
 #include "models/glm5_next/vision.h"
+#include "models/qwen4_exp/vision.h"
 
 namespace {
 
@@ -178,6 +186,175 @@ __global__ void __launch_bounds__(256) kg_gemm_tiled(KgG g) {
                 float *o = g.y + (size_t)mb * g.rows + r;
                 o[0] = kg_epi<kKind>(g, c[i][j][2], mb, r), o[1] = kg_epi<kKind>(g, c[i][j][3], mb, r + 1);
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- attention, head dim 64
+
+constexpr int kAW = 8, kAQ = 16 * kAW, kAK = 64, kAD = 64, kAKs = kAD + 8, kAVs = kAK + 8;
+
+// q, k, v of qkv [n][3][heads][64] (fp32, BF16 values) -> pack [3][heads][n][64] BF16: a thread 8 values
+__global__ void kg_pack_qkv(uint16_t *pack, const float *qkv, int n, int heads) {
+    pdl_wait();
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x, per = (size_t)3 * heads * (kAD / 8);
+    if (i >= (size_t)n * per) return;
+    const int r = (int)(i / per), rest = (int)(i % per), part = rest / (heads * (kAD / 8)), h = rest / (kAD / 8) % heads, c = rest % (kAD / 8);
+    const float *x = qkv + (size_t)r * 3 * heads * kAD + (size_t)part * heads * kAD + (size_t)h * kAD + 8 * c;
+    const float4 a = *(const float4 *)x, b = *(const float4 *)(x + 4);
+    uint4 v;
+    v.x = kg_pack(a.x, a.y), v.y = kg_pack(a.z, a.w), v.z = kg_pack(b.x, b.y), v.w = kg_pack(b.z, b.w);
+    *(uint4 *)(pack + (((size_t)part * heads + h) * n + r) * kAD + 8 * c) = v;
+}
+
+// this block's segment [j0, j1) and first query q0, the segments' blocks of per queries counted in segment order (kva_seg's)
+__device__ __forceinline__ bool kg_seg(const int *cu, int segs, int per, int &j0, int &j1, int &q0) {
+    int b = blockIdx.x;
+    for (int s = 0; s < segs; s++) {
+        const int a = cu[s], e = cu[s + 1], nb = (e - a + per - 1) / per;
+        if (b < nb) {
+            j0 = a, j1 = e, q0 = a + b * per;
+            return true;
+        }
+        b -= nb;
+    }
+    return false;
+}
+
+__global__ void __launch_bounds__(32 * kAW) kg_attn64(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
+    pdl_wait();
+    int j0, j1, q0;
+    if (!kg_seg(cu, segs, kAQ, j0, j1, q0)) return;
+    constexpr int kC = kAD / 16;
+    __shared__ __align__(16) uint16_t ks[kAK * kAKs];  // K [key][dim]
+    __shared__ __align__(16) uint16_t vt[kAD * kAVs];  // V [dim][key]
+    const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t = lane & 3;
+    const uint16_t *Q = pack + (size_t)h * n * kAD, *K = pack + ((size_t)heads + h) * n * kAD, *Vv = pack + ((size_t)2 * heads + h) * n * kAD;
+    const int r0 = q0 + 16 * warp + gr, r1 = r0 + 8;
+    const bool l0 = r0 < j1, l1 = r1 < j1;
+    const uint16_t *x0 = Q + (size_t)(l0 ? r0 : j0) * kAD, *x1 = Q + (size_t)(l1 ? r1 : j0) * kAD;
+    uint32_t qa[kC][4];
+#pragma unroll
+    for (int c = 0; c < kC; c++) {
+        const int ka = 16 * c + 2 * t, kb = ka + 8;
+        qa[c][0] = l0 ? *(const uint32_t *)(x0 + ka) : 0u, qa[c][1] = l1 ? *(const uint32_t *)(x1 + ka) : 0u;
+        qa[c][2] = l0 ? *(const uint32_t *)(x0 + kb) : 0u, qa[c][3] = l1 ? *(const uint32_t *)(x1 + kb) : 0u;
+    }
+    float acc[2 * kC][4];
+#pragma unroll
+    for (int u = 0; u < 2 * kC; u++) acc[u][0] = acc[u][1] = acc[u][2] = acc[u][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    const int tiles = (j1 - j0 + kAK - 1) / kAK;
+    uint4 rk[2], rv[2];  // a tile: 64 keys x 8 chunks of 8 dims = 512 chunks, 2 a thread for K and 2 for V
+    auto fetch = [&](int it) {
+        const int t0 = j0 + kAK * (tiles - 1 - it), nk = min(kAK, j1 - t0);
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int idx = tid + i * 32 * kAW, j = idx >> 3, d0 = (idx & 7) * 8;
+            const bool in = j < nk;
+            rk[i] = in ? *(const uint4 *)(K + (size_t)(t0 + j) * kAD + d0) : make_uint4(0u, 0u, 0u, 0u);
+            rv[i] = in ? *(const uint4 *)(Vv + (size_t)(t0 + j) * kAD + d0) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto stash = [&]() {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int idx = tid + i * 32 * kAW, j = idx >> 3, d0 = (idx & 7) * 8;
+            *(uint4 *)&ks[j * kAKs + d0] = rk[i];
+            const uint32_t w[4] = {rv[i].x, rv[i].y, rv[i].z, rv[i].w};
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                vt[(d0 + 2 * e) * kAVs + j] = (uint16_t)(w[e] & 0xffffu);
+                vt[(d0 + 2 * e + 1) * kAVs + j] = (uint16_t)(w[e] >> 16);
+            }
+        }
+    };
+    fetch(0);
+    stash();
+    __syncthreads();
+    for (int it = 0; it < tiles; it++) {
+        const int t0 = j0 + kAK * (tiles - 1 - it), nk = min(kAK, j1 - t0);
+        if (it + 1 < tiles) fetch(it + 1);
+        float s[kAK / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < kAK / 8; nt++) {
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+            const uint16_t *kr = ks + (8 * nt + gr) * kAKs + 2 * t;
+#pragma unroll
+            for (int c = 0; c < kC; c++)
+                kg_mma(s[nt], qa[c][0], qa[c][1], qa[c][2], qa[c][3], *(const uint32_t *)(kr + 16 * c), *(const uint32_t *)(kr + 16 * c + 8));
+        }
+        float mt[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int nt = 0; nt < kAK / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                s[nt][e] = in ? s[nt][e] : -INFINITY;
+                if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[nt][e]);
+            }
+        float mn[2], cf[2], ms[2];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
+            mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
+            mn[r] = fmaxf(m[r], mt[r]);
+            cf[r] = it ? exp2f(__fmul_rn(__fsub_rn(m[r], mn[r]), sl2)) : 0.f;
+            ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
+            m[r] = mn[r];
+        }
+#pragma unroll
+        for (int nt = 0; nt < kAK / 8; nt++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                const int r = e >> 1;
+                const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[nt][e], sl2), ms[r])) : 0.f;
+                s[nt][e] = p;
+                if (nt == 0 && (e & 1) == 0)  // the lane's first value of the row: the tile's l starts here
+                    l[r] = !it ? p : __fmaf_rn(l[r], cf[r], p);
+                else
+                    l[r] = __fadd_rn(l[r], p);
+            }
+        if (it) {
+#pragma unroll
+            for (int u = 0; u < 2 * kC; u++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) acc[u][e] = __fmul_rn(acc[u][e], cf[e >> 1]);
+        }
+#pragma unroll
+        for (int kc = 0; kc < kAK / 16; kc++) {
+            const uint32_t a0 = kg_pack(bf16r(s[2 * kc][0]), bf16r(s[2 * kc][1])), a1 = kg_pack(bf16r(s[2 * kc][2]), bf16r(s[2 * kc][3]));
+            const uint32_t a2 = kg_pack(bf16r(s[2 * kc + 1][0]), bf16r(s[2 * kc + 1][1])), a3 = kg_pack(bf16r(s[2 * kc + 1][2]), bf16r(s[2 * kc + 1][3]));
+#pragma unroll
+            for (int u = 0; u < 2 * kC; u++) {
+                const uint16_t *vr = vt + (8 * u + gr) * kAVs + 16 * kc + 2 * t;
+                kg_mma(acc[u], a0, a1, a2, a3, *(const uint32_t *)vr, *(const uint32_t *)(vr + 8));
+            }
+        }
+        __syncthreads();  // this tile is read
+        if (it + 1 < tiles) {
+            stash();
+            __syncthreads();
+        }
+    }
+    float inv[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 2));
+        l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 1));
+        inv[r] = l[r] == 0.f || l[r] != l[r] ? 1.f : __fdiv_rn(1.f, l[r]);
+    }
+#pragma unroll
+    for (int u = 0; u < 2 * kC; u++) {
+        const int d = 8 * u + 2 * t;
+        if (l0) {
+            float *y = o + (size_t)r0 * heads * kAD + (size_t)h * kAD + d;
+            y[0] = bf16r(__fmul_rn(acc[u][0], inv[0])), y[1] = bf16r(__fmul_rn(acc[u][1], inv[0]));
+        }
+        if (l1) {
+            float *y = o + (size_t)r1 * heads * kAD + (size_t)h * kAD + d;
+            y[0] = bf16r(__fmul_rn(acc[u][2], inv[1])), y[1] = bf16r(__fmul_rn(acc[u][3], inv[1]));
         }
     }
 }
@@ -337,6 +514,14 @@ extern "C" void stbl_gv_linear(float *y, const GvLinear *l, const float *x, cons
     }
 }
 
+extern "C" void stbl_gv_attn64(float *o, const float *qkv, uint16_t *pack, const int *cu, int segs, int n, int heads, cudaStream_t st) {
+    if (n <= 0) return;
+    launch(kg_pack_qkv, dim3((unsigned)GRID((size_t)n * 3 * heads * (kAD / 8), 256)), 256, 0, st, pack, qkv, n, heads);
+    const float scale = (float)(1.0 / sqrt((double)kAD));                    // kernels_vattn.cu's
+    const float sl2 = (float)((double)scale * 1.4426950408889634074);       // its FlashAttention scale_softmax_log2
+    launch(kg_attn64, dim3((unsigned)(GRID(n, kAQ) + segs), (unsigned)heads), 32 * kAW, 0, st, o, (const uint16_t *)pack, cu, segs, n, heads, sl2);
+}
+
 extern "C" void stbl_gv_rmsnorm(float *y, const float *x, const uint16_t *w, int n, int dim, float eps, cudaStream_t st) {
     if (dim % 128) throw std::runtime_error("stbl_gv_rmsnorm: dim " + std::to_string(dim));
     if (n > 0) launch(kg_rmsnorm, dim3((unsigned)GRID(n, 8)), 256, 0, st, y, x, w, n, dim, eps);
@@ -415,6 +600,56 @@ extern "C" int stbl_gv_gemm_check(int n, int rows, int k, int kind, uint32_t see
         cudaEventElapsedTime(&t1, e0, e1), cudaEventElapsedTime(&t0, e1, e2);
         cudaEventDestroy(e0), cudaEventDestroy(e1), cudaEventDestroy(e2);
         out[0] = (long long)h, out[1] = (long long)(t1 * 1000.f), out[2] = (long long)(t0 * 1000.f);
+    } catch (const std::exception &x) {
+        if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", x.what());
+        rc = -1;
+    }
+    for (void *p : mem) cudaFree(p);
+    if (st) cudaStreamDestroy(st);
+    return rc;
+}
+
+extern "C" int stbl_gv_attn_check(const int *lens, int segs, int heads, uint32_t seed, long long *out, char *err, int errlen) {
+    std::vector<void *> mem;
+    auto dev = [&](size_t bytes) {
+        void *p = nullptr;
+        kg_ck(cudaMalloc(&p, bytes), "cudaMalloc");
+        mem.push_back(p);
+        return p;
+    };
+    int rc = 0;
+    cudaStream_t st = nullptr;
+    try {
+        std::vector<int> cu(1, 0);
+        for (int i = 0; i < segs; i++) cu.push_back(cu.back() + lens[i]);
+        const int n = cu.back();
+        kg_ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
+        float *qkv = (float *)dev((size_t)n * 3 * heads * kAD * 4), *o1 = (float *)dev((size_t)n * heads * kAD * 4);
+        float *o0 = (float *)dev((size_t)n * heads * kAD * 4);
+        uint16_t *pack = (uint16_t *)dev((size_t)n * 3 * heads * kAD * 2);
+        int *dcu = (int *)dev(cu.size() * 4);
+        unsigned long long *cnt = (unsigned long long *)dev(8);
+        kg_ck(cudaMemcpyAsync(dcu, cu.data(), cu.size() * 4, cudaMemcpyHostToDevice, st), "copy");
+        kg_fill<<<(unsigned)GRID((size_t)n * 3 * heads * kAD, 256), 256, 0, st>>>(qkv, (size_t)n * 3 * heads * kAD, seed);
+        cudaEvent_t e0, e1, e2;
+        kg_ck(cudaEventCreate(&e0), "event"), kg_ck(cudaEventCreate(&e1), "event"), kg_ck(cudaEventCreate(&e2), "event");
+        stbl_gv_attn64(o1, qkv, pack, dcu, segs, n, heads, st);  // warm-up
+        stbl_qv_attention_tiled(o0, qkv, dcu, segs, n, heads, kAD, 1, 3, st);
+        kg_ck(cudaEventRecord(e0, st), "event");
+        stbl_gv_attn64(o1, qkv, pack, dcu, segs, n, heads, st);
+        kg_ck(cudaEventRecord(e1, st), "event");
+        stbl_qv_attention_tiled(o0, qkv, dcu, segs, n, heads, kAD, 1, 3, st);
+        kg_ck(cudaEventRecord(e2, st), "event");
+        kg_ck(cudaMemsetAsync(cnt, 0, 8, st), "memset");
+        kg_count_diff<<<(unsigned)GRID((size_t)n * heads * kAD, 256), 256, 0, st>>>(o1, o0, (size_t)n * heads * kAD, cnt);
+        unsigned long long hcount = 0;
+        kg_ck(cudaMemcpyAsync(&hcount, cnt, 8, cudaMemcpyDeviceToHost, st), "copy");
+        kg_ck(cudaStreamSynchronize(st), "sync");
+        kg_ck(cudaGetLastError(), "kernels");
+        float t1 = 0, t0 = 0;
+        cudaEventElapsedTime(&t1, e0, e1), cudaEventElapsedTime(&t0, e1, e2);
+        cudaEventDestroy(e0), cudaEventDestroy(e1), cudaEventDestroy(e2);
+        out[0] = (long long)hcount, out[1] = (long long)(t1 * 1000.f), out[2] = (long long)(t0 * 1000.f);
     } catch (const std::exception &x) {
         if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", x.what());
         rc = -1;

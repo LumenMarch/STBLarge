@@ -29,12 +29,15 @@ struct GvBlock {
     GvLinear qkv, proj, gate, up, down;
 };
 
-// Switches (read at the open): STBL_GV_ATTN the attention form, models/qwen4_exp/kernels_vattn.cu's modes 1 to 4 (1 kv_attention's
-// fp32 arithmetic by tiles; 3 the BF16 tensor-core form in FlashAttention-2's order, the official sdpa's backend on this GPU:
-// pytorch_flash::flash_fwd_kernel, recorded from the official run); STBL_GV_GEMM (1 the tiled GEMM, 0 the Qwen tower's
-// one-warp form; the same sums in the same order, so the same bits).
+// Switches (read at the open): STBL_GV_FAST_ATTN (1, the default: vision_kernels.cu's attention for head dim 64, 128 queries a
+// block from a packed BF16 copy of q, k, v: per query row the arithmetic of kernels_vattn.cu's mode 3, so its bits; 0: the Qwen
+// tower's kernels in STBL_GV_ATTN's mode); STBL_GV_ATTN the Qwen tower's mode when not fast, 1 to 4 (1 kv_attention's fp32
+// arithmetic by tiles; 3 the BF16 tensor-core form in FlashAttention-2's order, the official sdpa's backend on this GPU:
+// pytorch_flash::flash_fwd_kernel, recorded from the official run); STBL_GV_GEMM (1 the tiled GEMM, 0 the one-warp form:
+// the same sums in the same order, so the same bits); STBL_GV_PROFILE (1: each encode's phases timed with events,
+// stbl_gv_last_profile).
 struct GvSwitch {
-    int attn = 3, gemm = 1;
+    int attn = 3, gemm = 1, fast_attn = 1, profile = 0;
 };
 
 struct GvTower {
@@ -82,8 +85,22 @@ int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *grid, int ima
 // blocks i0 .. i1 - 1 alone on the BF16 rows x [n][dim] (a block's own input, e.g. the official model's): y BF16 [n][dim]
 // (tests: each block against the official block on the same input). 0, or -1 with err.
 int stbl_gv_blocks(GvTower *t, int i0, int i1, const uint16_t *x, const int *grid, int images, uint16_t *y, char *err, int errlen);
-// the device memory an encode of n patches takes beyond the tower's weights (bytes): what a caller reserves before it encodes.
+// the device memory an encode of n patches takes beyond the tower's weights (bytes): the workspace it grows to (the tower keeps one
+// workspace, grown to the largest encode and given back by stbl_gv_close): what a caller reserves before it encodes.
 size_t stbl_gv_encode_bytes(const GvTower *t, long n);
+// The tower's own ledger, for every tower of the process: out[0] device bytes it holds (weights and workspaces), out[1] its live
+// cudaMalloc blocks, out[2] its live streams, out[3] towers open. All 0 once every tower is closed.
+void stbl_gv_live(long long *out);
+// the last encode's phases with STBL_GV_PROFILE=1 (milliseconds): out[0] workspace and host tables, [1] patch embedding, [2] the
+// attention of all blocks (packing included), [3] the rest of the blocks, [4] post_layernorm to the merger's end, [5] the whole
+// encode on the device; -1 without the switch.
+void stbl_gv_last_profile(const GvTower *t, double *out);
+// vision_kernels.cu: the fast attention (head dim 64): q, k, v of qkv [n][3][heads][64] packed to BF16 into pack [3][heads][n][64],
+// then o [n][heads 64] within each segment (cu [segs + 1]).
+void stbl_gv_attn64(float *o, const float *qkv, uint16_t *pack, const int *cu, int segs, int n, int heads, cudaStream_t st);
+// kernel check (tests): the fast attention against kernels_vattn.cu's mode 3 on random BF16 q, k, v (segments of lens[segs] rows,
+// heads): out[0] values that differ, out[1] the fast kernel's microseconds, out[2] mode 3's. 0, or -1 with err.
+int stbl_gv_attn_check(const int *lens, int segs, int heads, uint32_t seed, long long *out, char *err, int errlen);
 // the bytes the open allocated on the device (the weights).
 size_t stbl_gv_weight_bytes(const GvTower *t);
 // kernel check (tests): y = stbl_gv_linear with the tiled GEMM and with the one-warp form on the same x; out[0] the values that

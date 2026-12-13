@@ -4,11 +4,14 @@
 //   patch_embed  Conv3d as a GEMM over the C x T x P x P values of a patch, bf16, + bias, bf16
 //   RoPE         (row, col) of each patch in the merge order; cos / sin on the device (the official module computes them on the GPU)
 //   block        x + proj(attn(rope(k_norm(k)), rope(q_norm(q)), v)); x + down(swiglu(gate(norm2 x), up(norm2 x))), norm1 / norm2 the
-//                RMSNorm; attention within each image's frame (cu_seqlens), the Qwen tower's tiled kernels (STBL_GV_ATTN)
+//                RMSNorm; attention within each image's frame (cu_seqlens): vision_kernels.cu's fast kernel for head dim 64 (the
+//                Qwen tower's mode-3 arithmetic, its bits; STBL_GV_FAST_ATTN=0: the Qwen tower's kernels in STBL_GV_ATTN's mode)
 //   merge        post_layernorm (RMSNorm); 4 consecutive patches of the merge order are one 2 x 2 block, so the Conv2d is a GEMM over
 //                [4][dim] rows with the kernel copied to [out][kh][kw][dim] at the open (a copy: no arithmetic), bf16, + bias, bf16
 //   merger       proj (no bias), LayerNorm (eps 1e-5), erf GELU, the clamped SwiGLU, down
-// Nothing it allocates outlives stbl_gv_close: the weights, the stream; an encode's buffers are given back before it returns.
+// Nothing it allocates outlives stbl_gv_close: the weights, the stream, the workspace (one per tower: every encode's buffers are
+// carved from it by one plan, gv_plan; it grows to the largest encode, so a request never pays for cudaMalloc / cudaFree of
+// its buffers). The tower's own ledger (stbl_gv_live) counts its device bytes, blocks and streams, and is 0 after every close.
 // A host compile unit linked after every other unit (stbl/Makefile GLM_VISION_LAST).
 #include <math.h>
 #include <stdio.h>
@@ -16,6 +19,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -27,23 +31,50 @@
 
 namespace {
 
+std::atomic<long long> g_bytes{0}, g_blocks{0}, g_streams{0}, g_towers{0};  // the ledger (stbl_gv_live)
+
 struct GvOwned {
     std::vector<void *> dev;
     std::vector<GvBlock> blk;
     size_t bytes = 0;
+    void *ws = nullptr;
+    size_t ws_bytes = 0;
+    double prof[6] = {-1, -1, -1, -1, -1, -1};
 };
 
 void gv_ck(cudaError_t e, const char *what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("vision tower: ") + what + ": " + cudaGetErrorString(e));
 }
 
-void *gv_up(GvOwned &o, const void *src, size_t bytes) {
+void *gv_malloc(size_t bytes) {
     void *d = nullptr;
     gv_ck(cudaMalloc(&d, bytes), "cudaMalloc");
+    g_bytes += (long long)bytes, g_blocks += 1;
+    return d;
+}
+
+void gv_free(void *d, size_t bytes) {
+    if (!d) return;
+    cudaFree(d);
+    g_bytes -= (long long)bytes, g_blocks -= 1;
+}
+
+void *gv_up(GvOwned &o, const void *src, size_t bytes) {
+    void *d = gv_malloc(bytes);
     o.dev.push_back(d);
     o.bytes += bytes;
     gv_ck(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice), "upload");
     return d;
+}
+
+void gv_release(GvOwned &o) {  // the weights and the workspace
+    size_t total = 0;
+    for (void *p : o.dev) cudaFree(p);
+    total = o.bytes;
+    g_bytes -= (long long)total, g_blocks -= (long long)o.dev.size();
+    o.dev.clear(), o.bytes = 0;
+    gv_free(o.ws, o.ws_bytes);
+    o.ws = nullptr, o.ws_bytes = 0;
 }
 
 const StTensor &gv_need(const StDir &f, const std::string &name, size_t count) {
@@ -76,29 +107,59 @@ void gv_err(char *err, int len, const std::string &s) {
     if (err && len > 0) snprintf(err, (size_t)len, "%s", s.c_str());
 }
 
-// an encode's device buffers, given back when it goes out of scope
-struct GvTmp {
-    std::vector<void *> p;
-    void *get(size_t bytes) {
-        void *d = nullptr;
-        gv_ck(cudaMalloc(&d, bytes ? bytes : 4), "cudaMalloc");
-        p.push_back(d);
-        return d;
-    }
-    ~GvTmp() {
-        for (void *d : p) cudaFree(d);
-    }
+// One encode's buffers, carved from the workspace in this order (offsets 256-aligned); n patches, images segments.
+struct GvPlan {
+    size_t total = 0;
+    uint16_t *pd = nullptr, *ob = nullptr, *pack = nullptr;
+    float *X0 = nullptr, *H = nullptr, *XN = nullptr, *QKV = nullptr, *A = nullptr, *G = nullptr, *U = nullptr;
+    float *D = nullptr, *P = nullptr, *MG = nullptr, *MU = nullptr, *cosv = nullptr, *sinv = nullptr, *inv = nullptr;
+    int *rc = nullptr, *cu = nullptr;
 };
 
-struct GvSeq {  // the segments and the RoPE tables of one encode's grid
+GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base) {
+    GvPlan p;
+    const long nm = n / (c.merge * c.merge);
+    size_t at = 0;
+    auto take = [&](size_t bytes) {
+        char *q = base ? base + at : nullptr;
+        at += (bytes + 255) & ~(size_t)255;
+        return q;
+    };
+    p.pd = (uint16_t *)take((size_t)n * c.patch_k() * 2);
+    p.X0 = (float *)take((size_t)n * c.patch_k() * 4);
+    p.H = (float *)take((size_t)n * c.dim * 4), p.XN = (float *)take((size_t)n * c.dim * 4);
+    p.QKV = (float *)take((size_t)n * 3 * c.dim * 4), p.A = (float *)take((size_t)n * c.dim * 4);
+    p.G = (float *)take((size_t)n * c.inter * 4), p.U = (float *)take((size_t)n * c.inter * 4);
+    p.pack = (uint16_t *)take((size_t)n * 3 * c.dim * 2);
+    p.D = (float *)take((size_t)nm * c.out * 4), p.P = (float *)take((size_t)nm * c.out * 4);
+    p.MG = (float *)take((size_t)nm * c.proj_inter * 4), p.MU = (float *)take((size_t)nm * c.proj_inter * 4);
+    p.ob = (uint16_t *)take((size_t)std::max<long>(n * c.dim, nm * c.out) * 2);
+    p.cosv = (float *)take((size_t)n * c.hd * 4), p.sinv = (float *)take((size_t)n * c.hd * 4);
+    p.rc = (int *)take((size_t)n * 2 * 4), p.inv = (float *)take((size_t)c.hd / 4 * 4 + 16), p.cu = (int *)take((size_t)(segs + 1) * 4);
+    p.total = at;
+    return p;
+}
+
+// the workspace for n patches and segs segments (grown when too small: the stream drained first), the plan on it
+GvPlan gv_ws(GvTower *t, long n, int segs) {
+    GvOwned *o = (GvOwned *)t->owned;
+    const size_t need = gv_plan(t->c, n, segs, nullptr).total;
+    if (need > o->ws_bytes) {
+        gv_ck(cudaStreamSynchronize(t->st), "sync");
+        gv_free(o->ws, o->ws_bytes);
+        o->ws = nullptr, o->ws_bytes = 0;
+        o->ws = gv_malloc(need);
+        o->ws_bytes = need;
+    }
+    return gv_plan(t->c, n, segs, (char *)o->ws);
+}
+
+struct GvSeq {  // the segments of one encode's grid
     int n = 0;
     std::vector<int> cu;
-    float *cosv = nullptr, *sinv = nullptr;
-    int *dcu = nullptr;
 };
 
-GvSeq gv_seq(GvTower *t, GvTmp &tmp, const int *grid, int images) {
-    const GvCfg &c = t->c;
+GvSeq gv_seq(const GvCfg &c, const int *grid, int images) {
     GvSeq s;
     s.cu.push_back(0);
     long n = 0;
@@ -110,43 +171,36 @@ GvSeq gv_seq(GvTower *t, GvTmp &tmp, const int *grid, int images) {
     }
     if (images <= 0 || n <= 0 || n > (1L << 22)) throw std::runtime_error("vision tower: " + std::to_string(n) + " patches in one encode");
     s.n = (int)n;
-    std::vector<int> rc((size_t)n * 2);
-    std::vector<float> inv(c.hd / 4);
-    stbl_gv_rc(grid, images, c.merge, rc.data());
-    stbl_gv_inv_freq(&c, inv.data());
-    int *drc = (int *)tmp.get(rc.size() * 4);
-    float *dinv = (float *)tmp.get(inv.size() * 4);
-    s.dcu = (int *)tmp.get(s.cu.size() * 4);
-    gv_ck(cudaMemcpyAsync(drc, rc.data(), rc.size() * 4, cudaMemcpyHostToDevice, t->st), "copy");
-    gv_ck(cudaMemcpyAsync(dinv, inv.data(), inv.size() * 4, cudaMemcpyHostToDevice, t->st), "copy");
-    gv_ck(cudaMemcpyAsync(s.dcu, s.cu.data(), s.cu.size() * 4, cudaMemcpyHostToDevice, t->st), "copy");
-    s.cosv = (float *)tmp.get((size_t)n * c.hd * 4), s.sinv = (float *)tmp.get((size_t)n * c.hd * 4);
-    stbl_qv_rope_table(s.cosv, s.sinv, drc, dinv, s.n, c.hd, t->st);
     return s;
 }
 
-struct GvBuf {  // the block's working buffers (fp32, BF16 values)
-    float *H, *XN, *QKV, *A, *G, *U;
-};
-
-GvBuf gv_buf(const GvCfg &c, GvTmp &tmp, int n) {
-    GvBuf b;
-    b.H = (float *)tmp.get((size_t)n * c.dim * 4), b.XN = (float *)tmp.get((size_t)n * c.dim * 4);
-    b.QKV = (float *)tmp.get((size_t)n * 3 * c.dim * 4), b.A = (float *)tmp.get((size_t)n * c.dim * 4);
-    b.G = (float *)tmp.get((size_t)n * c.inter * 4), b.U = (float *)tmp.get((size_t)n * c.inter * 4);
-    return b;
+// the RoPE table of the grid on the device (the official module computes it on the GPU: fp32 position x inv_freq, cosf / sinf)
+void gv_rope(GvTower *t, const GvPlan &p, const GvSeq &s, const int *grid, int images) {
+    const GvCfg &c = t->c;
+    std::vector<int> rc((size_t)s.n * 2);
+    std::vector<float> inv(c.hd / 4);
+    stbl_gv_rc(grid, images, c.merge, rc.data());
+    stbl_gv_inv_freq(&c, inv.data());
+    gv_ck(cudaMemcpyAsync(p.rc, rc.data(), rc.size() * 4, cudaMemcpyHostToDevice, t->st), "copy");
+    gv_ck(cudaMemcpyAsync(p.inv, inv.data(), inv.size() * 4, cudaMemcpyHostToDevice, t->st), "copy");
+    gv_ck(cudaMemcpyAsync(p.cu, s.cu.data(), s.cu.size() * 4, cudaMemcpyHostToDevice, t->st), "copy");
+    stbl_qv_rope_table(p.cosv, p.sinv, p.rc, p.inv, s.n, c.hd, t->st);
+    gv_ck(cudaStreamSynchronize(t->st), "copy");  // the host vectors go out of scope
 }
 
-void gv_block(GvTower *t, int i, const GvBuf &b, const GvSeq &s) {
+void gv_block(GvTower *t, int i, const GvPlan &b, const GvSeq &s, cudaEvent_t *ev) {
     const GvCfg &c = t->c;
     const GvBlock &k = t->blk[i];
     const cudaStream_t st = t->st;
-    const int n = s.n, g = t->sw.gemm;
+    const int n = s.n, g = t->sw.gemm, segs = (int)s.cu.size() - 1;
     stbl_gv_rmsnorm(b.XN, b.H, k.n1, n, c.dim, c.eps, st);
     stbl_gv_linear(b.QKV, &k.qkv, b.XN, nullptr, n, 1, g, st);
     stbl_gv_qk_norm(b.QKV, k.qn, k.kn, n, c.heads, c.hd, c.eps, st);
-    stbl_qv_rope(b.QKV, s.cosv, s.sinv, n, c.heads, c.hd, st);
-    stbl_qv_attention_tiled(b.A, b.QKV, s.dcu, (int)s.cu.size() - 1, n, c.heads, c.hd, 1, t->sw.attn, st);
+    stbl_qv_rope(b.QKV, b.cosv, b.sinv, n, c.heads, c.hd, st);
+    if (ev) cudaEventRecord(ev[0], st);
+    if (t->sw.fast_attn) stbl_gv_attn64(b.A, b.QKV, b.pack, b.cu, segs, n, c.heads, st);
+    else stbl_qv_attention_tiled(b.A, b.QKV, b.cu, segs, n, c.heads, c.hd, 1, t->sw.attn, st);
+    if (ev) cudaEventRecord(ev[1], st);
     stbl_gv_linear(b.H, &k.proj, b.A, b.H, n, 2, g, st);
     stbl_gv_rmsnorm(b.XN, b.H, k.n2, n, c.dim, c.eps, st);
     stbl_gv_linear(b.G, &k.gate, b.XN, nullptr, n, 1, g, st);
@@ -228,18 +282,23 @@ extern "C" GvTower *stbl_gv_open(const char *dir, char *err, int errlen) {
         GvSwitch &s = t->sw;
         const GvSwitch d;
         s.attn = gv_env("STBL_GV_ATTN", d.attn), s.gemm = gv_env("STBL_GV_GEMM", d.gemm);
+        s.fast_attn = gv_env("STBL_GV_FAST_ATTN", d.fast_attn), s.profile = gv_env("STBL_GV_PROFILE", d.profile);
         if (s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_GV_ATTN 1 to 4");
         if (s.gemm != 0 && s.gemm != 1) throw std::runtime_error("vision tower: STBL_GV_GEMM 0 or 1");
+        if (s.fast_attn != 0 && s.fast_attn != 1) throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 or 1");
+        if (s.fast_attn && c.hd != 64) s.fast_attn = 0;  // the fast kernel is written for head dim 64 only
         gv_ck(cudaStreamCreateWithFlags(&t->st, cudaStreamNonBlocking), "stream");
-        fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d x %d x %d, merge %d -> %d, theta %g%s; attn %d gemm %d; %.2f GiB\n",
+        g_streams += 1;
+        fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d x %d x %d, merge %d -> %d, theta %g%s; attn %s gemm %d; %.2f GiB\n",
                 c.depth, c.dim, c.heads, c.tpatch, c.patch, c.patch, c.merge, c.out, c.theta, has_theta ? "" : " (the config class's default)",
-                s.attn, s.gemm, o->bytes / 1073741824.0);
+                s.fast_attn ? "fast" : std::to_string(s.attn).c_str(), s.gemm, o->bytes / 1073741824.0);
     } catch (const std::exception &x) {
         gv_err(err, errlen, x.what());
-        for (void *p : o->dev) cudaFree(p);
+        gv_release(*o);
         return nullptr;
     }
     t->owned = o.release();
+    g_towers += 1;
     return t.release();
 }
 
@@ -248,94 +307,115 @@ extern "C" void stbl_gv_close(GvTower *t) {
     if (t->st) {
         cudaStreamSynchronize(t->st);
         cudaStreamDestroy(t->st);
+        g_streams -= 1;
     }
     GvOwned *o = (GvOwned *)t->owned;
     if (o) {
-        for (void *p : o->dev) cudaFree(p);
+        gv_release(*o);
         delete o;
     }
     delete t;
+    g_towers -= 1;
+}
+
+extern "C" void stbl_gv_live(long long *out) {
+    out[0] = g_bytes.load(), out[1] = g_blocks.load(), out[2] = g_streams.load(), out[3] = g_towers.load();
 }
 
 extern "C" size_t stbl_gv_weight_bytes(const GvTower *t) { return t && t->owned ? ((const GvOwned *)t->owned)->bytes : 0; }
 
-extern "C" size_t stbl_gv_encode_bytes(const GvTower *t, long n) {
-    const GvCfg &c = t->c;
-    const long nm = n / (c.merge * c.merge);
-    const size_t f = 4;
-    size_t b = (size_t)n * (2 * c.patch_k() + f * c.patch_k());                             // patches BF16, then fp32
-    b += (size_t)n * f * (2 * c.dim + 3 * c.dim + c.dim + 2 * c.inter);                  // H XN QKV A G U
-    b += (size_t)n * (2 * 4 + 2 * c.hd * f) + (size_t)nm * f * (3 * c.out + 2 * c.proj_inter) + (size_t)nm * 2 * c.out;
-    return b + (1u << 20);
+extern "C" size_t stbl_gv_encode_bytes(const GvTower *t, long n) { return gv_plan(t->c, n, 64, nullptr).total; }
+
+extern "C" void stbl_gv_last_profile(const GvTower *t, double *out) {
+    const GvOwned *o = (const GvOwned *)t->owned;
+    for (int i = 0; i < 6; i++) out[i] = o ? o->prof[i] : -1;
 }
 
 extern "C" int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *grid, int images, uint16_t *out, uint16_t *dump, char *err, int errlen) {
+    GvOwned *o = (GvOwned *)t->owned;
+    const bool prof = t->sw.profile != 0;
+    std::vector<cudaEvent_t> ev;
     try {
-        GvTmp tmp;
         const GvCfg &c = t->c;
         const cudaStream_t st = t->st;
         const int pk = c.patch_k(), m2 = c.merge * c.merge, g = t->sw.gemm;
-        GvSeq s = gv_seq(t, tmp, grid, images);
+        if (prof) {
+            ev.resize(6 + 2 * c.depth);
+            for (auto &e : ev) gv_ck(cudaEventCreate(&e), "event");
+            gv_ck(cudaEventRecord(ev[0], st), "event");
+        }
+        const GvSeq s = gv_seq(c, grid, images);
         const int N = s.n, NM = N / m2;
-        uint16_t *pd = (uint16_t *)tmp.get((size_t)N * pk * 2);
-        gv_ck(cudaMemcpyAsync(pd, patches, (size_t)N * pk * 2, cudaMemcpyHostToDevice, st), "copy");
-        float *X0 = (float *)tmp.get((size_t)N * pk * 4);
-        GvBuf b = gv_buf(c, tmp, N);
-        float *D = (float *)tmp.get((size_t)NM * c.out * 4), *P = (float *)tmp.get((size_t)NM * c.out * 4);
-        float *MG = (float *)tmp.get((size_t)NM * c.proj_inter * 4), *MU = (float *)tmp.get((size_t)NM * c.proj_inter * 4);
-        uint16_t *ob = (uint16_t *)tmp.get((size_t)std::max<long>((long)N * c.dim, (long)NM * c.out) * 2);
+        const GvPlan b = gv_ws(t, N, (int)s.cu.size() - 1);
+        gv_rope(t, b, s, grid, images);
+        gv_ck(cudaMemcpyAsync(b.pd, patches, (size_t)N * pk * 2, cudaMemcpyHostToDevice, st), "copy");
         size_t at = 0;
         auto rec = [&](const float *src, size_t count) {
             if (!dump) return;
-            stbl_qv_bf16_out(ob, src, count, st);
-            gv_ck(cudaMemcpyAsync(dump + at, ob, count * 2, cudaMemcpyDeviceToHost, st), "dump");
+            stbl_qv_bf16_out(b.ob, src, count, st);
+            gv_ck(cudaMemcpyAsync(dump + at, b.ob, count * 2, cudaMemcpyDeviceToHost, st), "dump");
             gv_ck(cudaStreamSynchronize(st), "dump");
             at += count;
         };
-        stbl_qv_bf16_in(X0, pd, (size_t)N * pk, st);
-        stbl_gv_linear(b.H, &t->patch, X0, nullptr, N, 0, g, st);
+        if (prof) cudaEventRecord(ev[1], st);
+        stbl_qv_bf16_in(b.X0, b.pd, (size_t)N * pk, st);
+        stbl_gv_linear(b.H, &t->patch, b.X0, nullptr, N, 0, g, st);
+        if (prof) cudaEventRecord(ev[2], st);
         rec(b.H, (size_t)N * c.dim);
         for (int i = 0; i < c.depth; i++) {
-            gv_block(t, i, b, s);
+            gv_block(t, i, b, s, prof ? &ev[6 + 2 * i] : nullptr);
             rec(b.H, (size_t)N * c.dim);
         }
+        if (prof) cudaEventRecord(ev[3], st);
         stbl_gv_rmsnorm(b.XN, b.H, t->post, N, c.dim, c.eps, st);
         rec(b.XN, (size_t)N * c.dim);
-        stbl_gv_linear(D, &t->down, b.XN, nullptr, NM, 0, g, st);  // XN [N][dim] read as [N / 4][4 dim]
-        rec(D, (size_t)NM * c.out);
-        stbl_gv_linear(P, &t->mproj, D, nullptr, NM, 1, g, st);
-        stbl_gv_layernorm(P, P, t->mnw, t->mnb, NM, c.out, 1e-5f, st);
-        stbl_qv_gelu(P, (size_t)NM * c.out, 1, 0, st);
-        stbl_gv_linear(MG, &t->mgate, P, nullptr, NM, 1, g, st);
-        stbl_gv_linear(MU, &t->mup, P, nullptr, NM, 1, g, st);
-        stbl_gv_swiglu(MG, MG, MU, (size_t)NM * c.proj_inter, c.limit, st);
-        stbl_gv_linear(D, &t->mdown, MG, nullptr, NM, 1, g, st);
-        rec(D, (size_t)NM * c.out);
-        stbl_qv_bf16_out(ob, D, (size_t)NM * c.out, st);
-        gv_ck(cudaMemcpyAsync(out, ob, (size_t)NM * c.out * 2, cudaMemcpyDeviceToHost, st), "out");
+        stbl_gv_linear(b.D, &t->down, b.XN, nullptr, NM, 0, g, st);  // XN [N][dim] read as [N / 4][4 dim]
+        rec(b.D, (size_t)NM * c.out);
+        stbl_gv_linear(b.P, &t->mproj, b.D, nullptr, NM, 1, g, st);
+        stbl_gv_layernorm(b.P, b.P, t->mnw, t->mnb, NM, c.out, 1e-5f, st);
+        stbl_qv_gelu(b.P, (size_t)NM * c.out, 1, 0, st);
+        stbl_gv_linear(b.MG, &t->mgate, b.P, nullptr, NM, 1, g, st);
+        stbl_gv_linear(b.MU, &t->mup, b.P, nullptr, NM, 1, g, st);
+        stbl_gv_swiglu(b.MG, b.MG, b.MU, (size_t)NM * c.proj_inter, c.limit, st);
+        stbl_gv_linear(b.D, &t->mdown, b.MG, nullptr, NM, 1, g, st);
+        if (prof) cudaEventRecord(ev[4], st);
+        rec(b.D, (size_t)NM * c.out);
+        stbl_qv_bf16_out(b.ob, b.D, (size_t)NM * c.out, st);
+        gv_ck(cudaMemcpyAsync(out, b.ob, (size_t)NM * c.out * 2, cudaMemcpyDeviceToHost, st), "out");
+        if (prof) cudaEventRecord(ev[5], st);
         gv_ck(cudaStreamSynchronize(st), "encode");
         gv_ck(cudaGetLastError(), "encode");
+        if (prof) {
+            float ms = 0, att = 0;
+            auto el = [&](int a, int z) {
+                cudaEventElapsedTime(&ms, ev[a], ev[z]);
+                return (double)ms;
+            };
+            for (int i = 0; i < c.depth; i++) att += (float)el(6 + 2 * i, 7 + 2 * i);
+            o->prof[0] = el(0, 1), o->prof[1] = el(1, 2), o->prof[2] = att, o->prof[3] = el(2, 3) - att, o->prof[4] = el(3, 4), o->prof[5] = el(0, 5);
+        }
     } catch (const std::exception &x) {
-        if (t && t->st) cudaStreamSynchronize(t->st);  // the kernels done before their buffers go back
+        if (t->st) cudaStreamSynchronize(t->st);
+        for (auto &e : ev) cudaEventDestroy(e);
         gv_err(err, errlen, x.what());
         return -1;
     }
+    for (auto &e : ev) cudaEventDestroy(e);
     return 0;
 }
 
 extern "C" int stbl_gv_blocks(GvTower *t, int i0, int i1, const uint16_t *x, const int *grid, int images, uint16_t *y, char *err, int errlen) {
     try {
         if (i0 < 0 || i1 > t->c.depth || i0 >= i1) throw std::runtime_error("vision tower: blocks " + std::to_string(i0) + " .. " + std::to_string(i1));
-        GvTmp tmp;
         const GvCfg &c = t->c;
-        GvSeq s = gv_seq(t, tmp, grid, images);
-        GvBuf b = gv_buf(c, tmp, s.n);
-        uint16_t *ob = (uint16_t *)tmp.get((size_t)s.n * c.dim * 2);
-        gv_ck(cudaMemcpyAsync(ob, x, (size_t)s.n * c.dim * 2, cudaMemcpyHostToDevice, t->st), "copy");
-        stbl_qv_bf16_in(b.H, ob, (size_t)s.n * c.dim, t->st);
-        for (int i = i0; i < i1; i++) gv_block(t, i, b, s);
-        stbl_qv_bf16_out(ob, b.H, (size_t)s.n * c.dim, t->st);
-        gv_ck(cudaMemcpyAsync(y, ob, (size_t)s.n * c.dim * 2, cudaMemcpyDeviceToHost, t->st), "out");
+        const GvSeq s = gv_seq(c, grid, images);
+        const GvPlan b = gv_ws(t, s.n, (int)s.cu.size() - 1);
+        gv_rope(t, b, s, grid, images);
+        gv_ck(cudaMemcpyAsync(b.ob, x, (size_t)s.n * c.dim * 2, cudaMemcpyHostToDevice, t->st), "copy");
+        stbl_qv_bf16_in(b.H, b.ob, (size_t)s.n * c.dim, t->st);
+        for (int i = i0; i < i1; i++) gv_block(t, i, b, s, nullptr);
+        stbl_qv_bf16_out(b.ob, b.H, (size_t)s.n * c.dim, t->st);
+        gv_ck(cudaMemcpyAsync(y, b.ob, (size_t)s.n * c.dim * 2, cudaMemcpyDeviceToHost, t->st), "out");
         gv_ck(cudaStreamSynchronize(t->st), "blocks");
         gv_ck(cudaGetLastError(), "blocks");
     } catch (const std::exception &x) {
