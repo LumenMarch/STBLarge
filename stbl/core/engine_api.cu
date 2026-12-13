@@ -502,6 +502,7 @@ void stbl_close(stbl_model *m) {
         for (const auto &g : m->gexec)
             if (g.second) cudaGraphExecDestroy(g.second);
         stbl_sgpu_forget(m);
+        if (m->d_pos) cuMemFree(m->d_pos), m->d_pos = 0;  // STBL_GRAPH's position (cuMemAlloc: not the ledger's)
         if (m->dslot && !m->pft && !m->mg && m->ec.mem) {  // STBL_DIRECT_SLOT (Hy4-flash's and the BF16 checkpoints' default): the one
             // mapping dslot_alloc made, of the kept slots rounded up to the granularity; its handle went with cuMemRelease there
             CUmemAllocationProp prop = {};

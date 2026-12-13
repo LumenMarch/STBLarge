@@ -49,6 +49,7 @@ struct RowRing {
     std::vector<int> left;  // per group: reads not yet reaped
     unsigned inflight = 0;
     bool bad = false;
-    uint8_t *dio = nullptr;    // O_DIRECT reads: 2 * dio_align bytes per read, nullptr: plain reads
+    uint8_t *dio = nullptr;    // O_DIRECT reads: 2 * dio_align bytes per read, nullptr: plain reads (aligned_alloc: freed with the ring)
     std::vector<RowCopy> cp;   // per read slot (dio)
+    ~RowRing() { free(dio); }
 };
