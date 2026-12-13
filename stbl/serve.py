@@ -133,6 +133,16 @@ def parse_body(body):
 MEDIA_TYPES = ("image", "image_url", "input_image", "video", "video_url", "audio", "audio_url", "input_audio")
 
 
+def image_load_env(ckpt, parallel=1):
+    """The environment a model wants set before its load when this server takes images on it (one request at a time: --parallel 1
+    and model_registry.images_refused None): its vision_serve.py's load_env(ckpt), a dict of names to strings ({} for a model
+    whose vision_serve.py has none, and for any other server)."""
+    if parallel > 1 or model_registry.images_refused(ckpt) is not None:
+        return {}
+    fn = getattr(model_registry.vision_module(ckpt), "load_env", None)
+    return dict(fn(ckpt)) if fn else {}
+
+
 def media_parts(msgs):
     """The types of the image, video and audio parts in the messages' content lists (a part of such a type, or one with an image /
     image_url key as the chat templates test), in order."""
@@ -776,6 +786,7 @@ class Engine:
         self.dev_keeps, dev_how = keeps_developer(self.E)                            # placed()
         err = ctypes.create_string_buffer(512)
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
+        os.environ.update(image_load_env(CKPT, getattr(a, "parallel", 1)))  # read at the load (a model's image settings)
         t0 = time.time()
         self.m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
         if not self.m:
