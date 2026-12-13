@@ -168,7 +168,10 @@ def main():
         ok = run(lambda: VM.Pool(ctx=ctx).room("x", 100 * GIB).__enter__())
         say("no /proc/meminfo (the Mac): free memory unknown, taken as unlimited", not isinstance(ok, Exception), repr(ok)[:80])
         say("bound: a context's worth", VM.bound_bytes(65536, 3072 * 2) == 65536 * 6144 and VM.bound_bytes(None, 2) == 65536 * 2)
-        say("peak: a x input + c x output per backend", VM.peak_bytes("torchvision", 10, 2) == int(VM.PEAK["torchvision"][0] * 10 + VM.PEAK["torchvision"][1] * 2))
+        tv = VM.peak_bytes("torchvision", 178944129, 4194304)
+        pl_big, pl_small = VM.peak_bytes("pil", 178944129, 4194304), VM.peak_bytes("pil", 4194304, 4194304)
+        say("peak: the machine's runs within the table (x 1.15 above each)", 660385792 <= tv <= 660385792 * 1.2
+            and 1974644736 <= pl_big <= 1974644736 * 1.2 and 229679104 <= pl_small <= 229679104 * 1.2, (tv, pl_big, pl_small))
     finally:
         VM.AVAILABLE = keep
     print(f"test_vision_mem: {RES['fail']} failed, {RES['uncaught']} counter-examples not caught")

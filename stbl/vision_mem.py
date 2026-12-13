@@ -26,16 +26,21 @@ import os
 GIB = 1 << 30
 GUARD = int(1.5 * GIB)  # core/memguard.h MgCfg::oom: MemAvailable + SwapFree below this is "about to run out"
 HOST_PER_POS = 4096  # core/engine_types.h kHostPerPos
-# One image's decode, resize and patches, peak host bytes = a x input pixels + c x output pixels (the resized image) + d, per
-# image backend (the margin x 1.15 included). Measured with mac/pre_mem.py on the Mac's libraries (torch 2.9.1, torchvision
-# 0.24.1, Pillow 12.1.0) at 4,194,304 and 16,777,216 input pixels, output 2048 x 2048: torchvision 141.4 / 192.4 MB, pil 422.0 /
-# 589.3 MB; to be measured again on the machine's libraries (the coefficients task) and replaced here.
-PEAK = {"torchvision": (4.05 * 1.15, 29.6 * 1.15, 0), "pil": (13.3 * 1.15, 87.3 * 1.15, 0)}
+# One image's decode, resize and patches, peak host bytes per image backend: the largest of its stages, each a x input pixels + c x
+# output pixels (the resized image) + d, times 1.15 (the margin). Measured on a DGX Spark with these libraries
+# (2026-12-13: torch 2.14.0+cu130, torchvision 0.29.0+cu130, the vision site's Pillow; 4 inputs from 4,194,304 to 178,944,129
+# pixels x output bounds 4,194,304 and 16,777,216; mac/pre_mem.py, one process a run):
+#   torchvision  one stage: 3.032 x in + 23.65 x out + 15.1 MB (least squares, residuals within 5.7 MB): the decoded uint8 image
+#                (3 B a pixel) is resized as it is, the output side (float32, normalized, patches, BF16) 23.65 B an output pixel
+#   pil          the decode: 11.04 x in (PIL's RGB image 4 B a pixel, convert("RGB")'s copy, numpy's 3 B, measured 11.03-11.04 at
+#                89 and 179 megapixels); the output side: 3.02 x in + 48.0 x out + 2.5 MB (the float64 rescale); the larger one
+#                is the peak (residuals within 13.1 MB, the smallest input's)
+PEAK = {"torchvision": ((3.032 * 1.15, 23.65 * 1.15, 15.1e6 * 1.15),),
+        "pil": ((11.04 * 1.15, 0.0, 0.0), (3.02 * 1.15, 48.0 * 1.15, 2.5e6 * 1.15))}
 
 
 def peak_bytes(backend, in_px, out_px):
-    a, c, d = PEAK[backend]
-    return int(a * in_px + c * out_px + d)
+    return int(max(a * in_px + c * out_px + d for a, c, d in PEAK[backend]))
 
 
 def _meminfo():
