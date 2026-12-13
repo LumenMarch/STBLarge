@@ -97,6 +97,14 @@ def old_prefixes(root, model, fp, lib_md5):
     return out
 
 
+def remove_snapshot(path):
+    """A prefix snapshot file of this build that cannot be used (no checksum, or one it does not match): a cache file, removed."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def prune_prefixes(root, model, fp, lib_md5):
     """Removes old_prefixes' directories: only their *.bin, *.part and owner.json files, then the directory once empty. Returns the
     directories removed."""
@@ -118,16 +126,21 @@ class Spill:
     """Sessions past the memory budget on disk instead of dropped (serve --session-disk-gib): a session's state is written to
     <dir>/<n>.state and read back (then removed) when the conversation goes on; at most `budget` bytes on disk, the least recently
     used session past it dropped as before. dir is this process's own (<state dir>/sessions/<pid>); at start the directories of
-    processes no longer running are emptied (their *.state files) and removed."""
+    processes no longer running are emptied (their *.state files) and removed; cleared: (states removed, their bytes), for the
+    line serve prints."""
 
     def __init__(self, root, budget):
         self.dir, self.budget, self.used, self.n = os.path.join(root, str(os.getpid())), budget, 0, 0
         self.counts = {"spilled": 0, "spill_loads": 0, "spill_lost": 0}
+        self.cleared = [0, 0]
         for d in os.listdir(root) if os.path.isdir(root) else []:
             if d.isdigit() and (int(d) == os.getpid() or not alive(int(d))):
                 for f in os.listdir(os.path.join(root, d)):
                     if f.endswith((".state", ".part")):
-                        os.remove(os.path.join(root, d, f))
+                        p = os.path.join(root, d, f)
+                        self.cleared[0] += f.endswith(".state")
+                        self.cleared[1] += os.path.getsize(p)
+                        os.remove(p)
                 try:
                     os.rmdir(os.path.join(root, d))
                 except OSError:

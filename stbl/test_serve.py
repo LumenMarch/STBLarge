@@ -5565,8 +5565,8 @@ def check_prefix_fp(ckpt):
 
 
 def check_prune(ckpt):
-    """At start the prefix snapshots another engine build of this model and fingerprint saved are counted in a line and kept; with
-    --prune-old-prefixes they are removed, and another model's, another fingerprint's and the layout before owner.json are kept."""
+    """At start the prefix snapshots another engine build of this model and fingerprint saved are removed, with one line; another
+    model's, another fingerprint's and the layout before owner.json are kept; with --keep-old-prefixes all are kept, with one line."""
     import session_files
     from unittest import mock
 
@@ -5595,19 +5595,24 @@ def check_prune(ckpt):
     open(os.path.join(legacy, "x.bin"), "wb").write(b"x")
     root = os.path.join(state, "prefixes")
     keep = make_engine(ckpt)
-    keep.state_dir = state
+    keep.state_dir, keep.keep_old_prefixes = state, True
     lines = []
     with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
         keep.load_prefixes()
     kept_all = sorted(os.listdir(root))
-    said = [x for x in lines if "--prune-old-prefixes" in x]
-    say("prune.default_kept", d_old in kept_all and len(kept_all) == 5 and len(said) == 1 and said[0].startswith("1 prefix snapshot saved by another")
-        and root in said[0], f"by default: {kept_all}; {said}")
+    said = [x for x in lines if "--keep-old-prefixes" in x]
+    say("prune.keep_flag", d_old in kept_all and len(kept_all) == 5 and len(said) == 1 and said[0].startswith("kept 1 prefix snapshot that another")
+        and root in said[0], f"--keep-old-prefixes: {kept_all}; {said}")
     new = make_engine(ckpt)
-    new.state_dir, new.prune_old_prefixes = state, True
+    new.state_dir = state
     new.prefixes.clear()
-    new.load_prefixes()
+    lines = []
+    with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+        new.load_prefixes()
     left = sorted(os.listdir(root))
+    said = [x for x in lines if "--keep-old-prefixes" in x]
+    say("prune.default_line", len(said) == 1 and said[0].startswith("removed 1 prefix snapshot that another engine build of this model saved")
+        and root in said[0], f"{said}")
     say("prune.old_build", d_old not in left and sorted([d_cur, d_other, d_fp, "3" * 12]) == left and len(new.prefixes) == 1,
         f"left {left}, {len(new.prefixes)} snapshot read")
     own = os.path.join(root, d_other, "owner.json")
@@ -5655,6 +5660,12 @@ def check_spill(ckpt):
     say("spill.file_gone", sp3 and got3 == want and e3.store.spill.counts["spill_lost"] == 1, f"{how3!r}, ids equal {got3 == want}, {e3.store.spill.counts}")
     got4, how4, _, _ = go(tiny)
     caught("spill.without", how4 != "resumed", f"without --session-disk-gib the conversation was dropped: {how4!r}")
+    root = os.path.join(tempfile.mkdtemp(prefix="stbl-test-spill-gone-"), "sessions")
+    os.makedirs(os.path.join(root, "999999999"))  # (a process id no process has)
+    open(os.path.join(root, "999999999", "1.state"), "wb").write(b"x" * 3000)
+    sp = session_files.Spill(root, 1 << 20)
+    say("spill.cleared", sp.cleared == [1, 3000] and not os.path.exists(os.path.join(root, "999999999")) and serve.size_text(3000) == "3 KiB",
+        f"a gone process's states removed at start: {sp.cleared}, said as {serve.size_text(3000)}")
     lines = []
     with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
         dflt = [serve.session_disk(None, 1), serve.session_disk(None, 4), serve.session_disk(0.0, 1), serve.session_disk(2.0, 4)]
@@ -5701,20 +5712,23 @@ def check_checksums(ckpt):
     bins = sorted(f for f in os.listdir(d) if f.endswith(".bin"))
     ok_saved = len(bins) == 1 and own.get("sha256", {}).get(bins[0][:-4]) == session_files.sha256_of(np.fromfile(os.path.join(d, bins[0]), np.uint8))
     flip_token_byte(os.path.join(d, bins[0]))
-    lines = []
-    e = engine(lines)
-    n_read = len(e.prefixes)
-    out, st = chat(e, dict(req))
-    said = [x for x in lines if "does not match its checksum" in x and bins[0] in x]
-    say("sums.prefix_changed", ok_saved and n_read == 0 and len(said) == 1 and st["how"] == "fresh, prefix new" and out == want,
-        f"saved with its sha256 {ok_saved}; after one byte changed: {n_read} read, {said}, {st['how']!r}, ids equal {out == want}")
     sums = own["sha256"]
     with mock.patch.object(session_files, "sha256_of", lambda buf: sums[bins[0][:-4]]):  # counter-example: the check skipped
         e2 = engine([])
         out2, st2 = chat(e2, dict(req))
     caught("sums.prefix_unchecked", st2["how"] == "fresh, prefix hit" and out2 != want,
            f"without the check the changed snapshot is used: {st2['how']!r}, ids equal {out2 == want}")
-    flip_token_byte(os.path.join(d, bins[0]))  # (the byte back: the snapshot as it was saved)
+    lines = []
+    e = engine(lines)
+    n_read = len(e.prefixes)
+    out, st = chat(e, dict(req))
+    said = [x for x in lines if "does not match its checksum" in x and bins[0] in x]
+    gone = not os.path.exists(os.path.join(d, bins[0]))
+    say("sums.prefix_changed", ok_saved and n_read == 0 and len(said) == 1 and "removed" in said[0] and gone and st["how"] == "fresh, prefix new"
+        and out == want, f"saved with its sha256 {ok_saved}; after one byte changed: {n_read} read, file removed {gone}, {said}, {st['how']!r}, "
+        f"ids equal {out == want}")
+    first.save_prefixes()  # (the snapshot written again as it was saved)
+    own = json.load(open(os.path.join(d, "owner.json")))
     own.pop("sha256")  # a snapshot saved before the checksum
     json.dump(own, open(os.path.join(d, "owner.json"), "w"))
     lines = []

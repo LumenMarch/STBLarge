@@ -44,8 +44,8 @@ and are read back when the conversation goes on; 0, and with --parallel N: dropp
 saved state of exactly that prefix (made the first time it is seen, kept across restarts in --state-dir), so only the rest is
 prefilled; the state after a prefix is bit for bit the same as when prefilling the whole prompt, so is the output. A saved
 state belongs to its engine build, its checkpoint's weights and config, and the engine switches (STBL_* variables) it was made
-with; the snapshots another build of the same model and switches saved, which this build cannot load, are counted in a line at
-start and kept (--prune-old-prefixes: removed at start).
+with; the snapshots another build of the same model and switches saved, which this build cannot load, are removed at start
+with a line (--keep-old-prefixes: kept), and so is a snapshot of this build that does not match its checksum.
 
 --reserve GIB (run.py): memory left to other programs beyond the engine's own headroom; by default 15 GiB left free in all
 (--mode agent: 11 GiB less 4 KiB per position of ctx, 10.75 at ctx 65536); --reserve 0 gives the expert cache all it can
@@ -803,6 +803,10 @@ class Engine:
         self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
         disk = int(getattr(a, "session_disk_gib", 0) * GiB)
         self.store = Sessions(self.budget, a.max_prefixes, session_files.Spill(os.path.join(a.state_dir, "sessions"), disk) if disk > 0 else None)
+        if self.store.spill is not None and self.store.spill.cleared[0]:
+            n, size = self.store.spill.cleared
+            log(f"removed {n} session state{'s' if n != 1 else ''} that server processes no longer running had pushed to disk "
+                f"({size_text(size)}, in {os.path.join(a.state_dir, 'sessions')})")
         self.prompt_ckpt = not getattr(a, "no_prompt_checkpoint", False)
         self.default_kwargs = getattr(a, "default_chat_template_kwargs", None) or {}  # thinking when the request does not say
         self.default_gen = getattr(a, "override_generation_config", None) or {}      # sampling when the request does not say
@@ -821,7 +825,7 @@ class Engine:
         os.environ.setdefault("STBL_STATE_DIR", a.state_dir)  # the engine's calib.json goes beside the saved sessions
         os.environ.update(image_load_env(CKPT, getattr(a, "parallel", 1)))  # read at the load (a model's image settings)
         self.fp, self.fp_detail = session_files.fingerprint(CKPT, os.environ)  # the weights and the switches the engine opens with
-        self.prune_old_prefixes = bool(getattr(a, "prune_old_prefixes", False))
+        self.keep_old_prefixes = bool(getattr(a, "keep_old_prefixes", False))
         t0 = time.time()
         self.m = lib.stbl_open(CKPT.encode(), a.ctx, 0, err, 512)
         if not self.m:
@@ -1746,13 +1750,11 @@ class Engine:
 
     def load_prefixes(self):
         root = os.path.join(self.state_dir, "prefixes")
-        if self.prune_old_prefixes:
-            gone = session_files.prune_prefixes(root, os.path.abspath(self.ckpt_path), self.fp, self.lib_md5)
-            if gone:
-                log(f"prefix snapshots of other engine builds of this model removed: {', '.join(gone)}")
-        elif old := session_files.old_prefixes(root, os.path.abspath(self.ckpt_path), self.fp, self.lib_md5):
+        if old := session_files.old_prefixes(root, os.path.abspath(self.ckpt_path), self.fp, self.lib_md5):
             n, size = sum(x[1] for x in old), sum(x[2] for x in old)
-            log(old_prefixes_line(n, size, root))
+            if not self.keep_old_prefixes:
+                session_files.prune_prefixes(root, os.path.abspath(self.ckpt_path), self.fp, self.lib_md5)
+            log(old_prefixes_line(n, size, root, removed=not self.keep_old_prefixes))
         d = self.prefix_dir()
         if not os.path.isdir(d):
             return
@@ -1763,13 +1765,16 @@ class Engine:
         for f in sorted(os.listdir(d), key=lambda f: os.path.getmtime(os.path.join(d, f))):
             if f.endswith(".bin") and len(self.prefixes) < self.max_prefixes:
                 path = os.path.join(d, f)
-                if f[:-4] not in sums:  # saved before snapshots were checked: prefilled again when seen, then saved with its checksum
-                    log(f"prefix snapshot {path} not used: it has no checksum (saved before snapshots were checked); the prefix is "
+                # a cache file that cannot be trusted is removed (the prefix is prefilled again when seen, then saved with its checksum)
+                if f[:-4] not in sums:
+                    session_files.remove_snapshot(path)
+                    log(f"prefix snapshot {path} removed: it has no checksum (saved before snapshots were checked); the prefix is "
                         "prefilled again")
                     continue
                 buf = np.fromfile(path, np.uint8)
                 if session_files.sha256_of(buf) != sums[f[:-4]]:
-                    log(f"prefix snapshot {path} not used: it does not match its checksum; the prefix is prefilled again")
+                    session_files.remove_snapshot(path)
+                    log(f"prefix snapshot {path} removed: it does not match its checksum; the prefix is prefilled again")
                     continue
                 try:  # longer than ctx, or another state format: the load refuses, the prefix is prefilled again when seen
                     self.load_state(buf)
@@ -1833,12 +1838,20 @@ def session_disk(gib, parallel):
     return gib, None
 
 
-def old_prefixes_line(n, size, root):
-    """the line at start for the prefix snapshots of other engine builds of this model, kept (--prune-old-prefixes removes them)"""
-    amount = (f"{size / 2**30:.1f} GiB" if size >= 2**30 else f"{round(size / 2**20)} MiB" if size >= 2**20 else
-              f"{max(1, round(size / 2**10))} KiB")
-    what = "1 prefix snapshot saved by another engine build" if n == 1 else f"{n} prefix snapshots saved by other engine builds"
-    return f"{what} of this model ({amount}, in {root}) cannot be loaded by this build; start with --prune-old-prefixes to remove them"
+def size_text(size):
+    """bytes as the lines at start say them: GiB, MiB or KiB"""
+    return (f"{size / 2**30:.1f} GiB" if size >= 2**30 else f"{round(size / 2**20)} MiB" if size >= 2**20 else
+            f"{max(1, round(size / 2**10))} KiB")
+
+
+def old_prefixes_line(n, size, root, removed=True):
+    """the line at start for the prefix snapshots of other engine builds of this model: removed, or kept (--keep-old-prefixes)"""
+    amount = size_text(size)
+    what = ("1 prefix snapshot that another engine build of this model saved" if n == 1 else
+            f"{n} prefix snapshots that other engine builds of this model saved")
+    if removed:
+        return f"removed {what} and this build cannot load ({amount}, in {root}); start with --keep-old-prefixes to keep them"
+    return f"kept {what} and this build cannot load ({amount}, in {root}; --keep-old-prefixes)"
 
 
 def write_json(path, obj):
@@ -3020,8 +3033,9 @@ def main(prepare=None):
     ap.add_argument("--session-disk-gib", type=float, default=None,
                     help="disk in --state-dir for the sessions past --session-budget-gib, read back when they go on (default 16; 0, and with "
                          "--parallel N: dropped)")
-    ap.add_argument("--prune-old-prefixes", action="store_true",
-                    help="remove at start the prefix snapshots other engine builds of this model saved (default: kept, counted in a line)")
+    ap.add_argument("--keep-old-prefixes", action="store_true",
+                    help="keep the prefix snapshots other engine builds of this model saved, which this build cannot load (default: removed "
+                         "at start, with a line)")
     ap.add_argument("--max-prefixes", type=int, default=8)
     ap.add_argument("--prefix-min", type=int, default=64, help="shortest system prompt prefix (tokens) worth a snapshot")
     ap.add_argument("--default-chat-template-kwargs", type=defaults_arg(TEMPLATE_KEYS), metavar="JSON",
