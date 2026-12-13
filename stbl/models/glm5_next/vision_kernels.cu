@@ -71,6 +71,10 @@ __device__ __forceinline__ void kg_cp_commit() { asm volatile("cp.async.commit_g
 template <int N>
 __device__ __forceinline__ void kg_cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
 __device__ __forceinline__ void kg_cp_wait0() { kg_cp_wait<0>(); }
+// named barriers (bar.sync waits until n threads arrived at barrier id, bar.arrive arrives without waiting; ids 1 .. 15, 0 is
+// __syncthreads'), with the memory ordering of a barrier for the threads taking part
+__device__ __forceinline__ void kg_bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void kg_bar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(n) : "memory"); }
 
 // the clamped SwiGLU of one gate and one up value (BF16 values): Glm5NextVisionMLP / PatchMerger 1536-1542, 1557-1565
 __device__ __forceinline__ float kg_swiglu1(float gate, float up, float limit) {
@@ -478,10 +482,16 @@ __global__ void __launch_bounds__(32 * kAW) kg_attn64(float *o, const uint16_t *
 // K only, so the next V's copy runs under the next S and softmax (one barrier more a tile). The same operands, so the same bits.
 // kOpt (bits): 1 the probabilities packed to BF16 pairs right after the softmax (before kSplit's wait: 16 registers live across it,
 // not 32); 2 the full tiles' softmax without the key mask (a tile of 64 keys: every key in, the same values); 4 at least 2 blocks an SM
-// asked of the compiler (__launch_bounds__'s second argument). None changes an operand or an operation, so the same bits.
-template <int kW, bool kAsync, bool kOb, bool kSplit = false, int kOpt = 0>
-__global__ void __launch_bounds__(32 * kW, (kOpt & 4) ? 2 : 1) kg_attn(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
+// asked of the compiler (__launch_bounds__'s second argument); 16 (kW 8, kAsync, not kSplit) two groups of 4 warps a tile apart in
+// phase: group 1 starts a tile's S once group 0 has done its S (named barrier 4), each group copies half of the next tile (keys 32 g ..
+// 32 g + 31) and tells the other when it is in (barriers 1, 2), group 0 writes the tile after group 1 has read it (barrier 3), no
+// __syncthreads in the loop; 32 the next ldmatrix fragments of S and of PV loaded before this step's MMAs (two sets). None changes an
+// operand or an operation, so the same bits. kg_attn1: the same kernel declared with __launch_bounds__'s first argument only.
+template <int kW, bool kAsync, bool kOb, bool kSplit, int kOpt>
+__device__ __forceinline__ void kg_attn_d(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
     pdl_wait();
+    constexpr bool kPP = (kOpt & 16) != 0, kPf = (kOpt & 32) != 0;
+    static_assert(!kPP || (kW == 8 && kAsync && !kSplit), "the two groups' form: 8 warps, cp.async, K and V together");
     constexpr int H = kAQ / (16 * kW), kCh = kAK * (kAD / 8) / (32 * kW), kC = kAD / 16;
     int j0, j1, q0;
     if (!kg_seg(cu, segs, kAQ, j0, j1, q0)) return;
@@ -553,6 +563,19 @@ __global__ void __launch_bounds__(32 * kW, (kOpt & 4) ? 2 : 1) kg_attn(float *o,
             kg_cp_commit();
         }
     };
+    const int grp = warp >> 2;  // kPP: the warp's group
+    auto issue_half = [&](int it, int b) {  // kPP: keys 32 grp .. 32 grp + 31 of tile it by the group's 128 threads, one cp.async group
+        const int t0 = j0 + kAK * (tiles - 1 - it), nk = min(kAK, j1 - t0), lt = tid & 127;
+#pragma unroll
+        for (int i = 0; i < (kAK / 2) * (kAD / 8) / 128; i++) {
+            const int idx = lt + i * 128, j = grp * (kAK / 2) + (idx >> 3), d0 = (idx & 7) * 8;
+            const bool in = j < nk;
+            const size_t row = (size_t)(t0 + (in ? j : 0)) * kAD + d0;
+            kg_cp16(&ks[b][j * kAKs + d0], K + row, in);
+            kg_cp16(&vs[b][j * kAKs + d0], Vv + row, in);
+        }
+        kg_cp_commit();
+    };
     const int mi = lane >> 3, mr = lane & 7;
     if (kAsync) {
         issue(0, 0);
@@ -565,21 +588,63 @@ __global__ void __launch_bounds__(32 * kW, (kOpt & 4) ? 2 : 1) kg_attn(float *o,
     for (int it = 0; it < tiles; it++) {
         const int cur = it & 1;
         const int t0 = j0 + kAK * (tiles - 1 - it), nk = min(kAK, j1 - t0);
-        if (it + 1 < tiles) {
+        const bool nxt = it + 1 < tiles;
+        if (kPP) {
+            if (grp == 0) {
+                if (it) kg_bar_sync(1, 256);  // group 1's half of this tile is in
+            } else {
+                if (nxt) issue_half(it + 1, cur ^ 1);  // (group 0 read that tile before barrier 2 at the end of the last iteration)
+                kg_bar_sync(4, 256);  // group 0 has done this tile's S
+            }
+        } else if (nxt) {
             if (kAsync) issue(it + 1, cur ^ 1);  // (the other tile was last read before the previous iteration's barrier)
             else fetch(it + 1);
         }
         float s[H][kAK / 8][4];
+        if (kPf) {  // the next fragments loaded before this step's MMAs
+            uint32_t kb[2][kC][2];
 #pragma unroll
-        for (int nt = 0; nt < kAK / 8; nt++) {
-            uint32_t kb[kC][2];
+            for (int c = 0; c < kC; c += 2) kg_ldm4(kb[0][c][0], kb[0][c][1], kb[0][c + 1][0], kb[0][c + 1][1], &ks[cur][mr * kAKs + 16 * c + 8 * mi]);
 #pragma unroll
-            for (int c = 0; c < kC; c += 2) kg_ldm4(kb[c][0], kb[c][1], kb[c + 1][0], kb[c + 1][1], &ks[cur][(8 * nt + mr) * kAKs + 16 * c + 8 * mi]);
+            for (int nt = 0; nt < kAK / 8; nt++) {
+                if (nt + 1 < kAK / 8) {
 #pragma unroll
-            for (int hh = 0; hh < H; hh++) {
-                s[hh][nt][0] = s[hh][nt][1] = s[hh][nt][2] = s[hh][nt][3] = 0.f;
+                    for (int c = 0; c < kC; c += 2)
+                        kg_ldm4(kb[(nt + 1) & 1][c][0], kb[(nt + 1) & 1][c][1], kb[(nt + 1) & 1][c + 1][0], kb[(nt + 1) & 1][c + 1][1],
+                                &ks[cur][(8 * (nt + 1) + mr) * kAKs + 16 * c + 8 * mi]);
+                }
 #pragma unroll
-                for (int c = 0; c < kC; c++) kg_mma(s[hh][nt], qa[hh][c][0], qa[hh][c][1], qa[hh][c][2], qa[hh][c][3], kb[c][0], kb[c][1]);
+                for (int hh = 0; hh < H; hh++) {
+                    s[hh][nt][0] = s[hh][nt][1] = s[hh][nt][2] = s[hh][nt][3] = 0.f;
+#pragma unroll
+                    for (int c = 0; c < kC; c++)
+                        kg_mma(s[hh][nt], qa[hh][c][0], qa[hh][c][1], qa[hh][c][2], qa[hh][c][3], kb[nt & 1][c][0], kb[nt & 1][c][1]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < kAK / 8; nt++) {
+                uint32_t kb[kC][2];
+#pragma unroll
+                for (int c = 0; c < kC; c += 2) kg_ldm4(kb[c][0], kb[c][1], kb[c + 1][0], kb[c + 1][1], &ks[cur][(8 * nt + mr) * kAKs + 16 * c + 8 * mi]);
+#pragma unroll
+                for (int hh = 0; hh < H; hh++) {
+                    s[hh][nt][0] = s[hh][nt][1] = s[hh][nt][2] = s[hh][nt][3] = 0.f;
+#pragma unroll
+                    for (int c = 0; c < kC; c++) kg_mma(s[hh][nt], qa[hh][c][0], qa[hh][c][1], qa[hh][c][2], qa[hh][c][3], kb[c][0], kb[c][1]);
+                }
+            }
+        }
+        if (kPP) {
+            if (grp == 0) {
+                kg_bar_arrive(4, 256);  // this tile's S done: group 1 may start its own
+                if (nxt) {
+                    if (it) kg_bar_sync(3, 256);  // group 1 has read the tile that buffer held (tile it - 1)
+                    issue_half(it + 1, cur ^ 1);
+                }
+            } else if (nxt) {
+                kg_cp_wait0();
+                kg_bar_arrive(1, 256);  // our half of the next tile is in
             }
         }
         float cf[H][2];
@@ -690,6 +755,13 @@ __global__ void __launch_bounds__(32 * kW, (kOpt & 4) ? 2 : 1) kg_attn(float *o,
             else kg_cp_wait<0>();
             __syncthreads();
         }
+        uint32_t vp[2][4];  // kPf: the V fragments, the next one loaded before this step's MMAs
+        constexpr int kSteps = (kAK / 16) * kC;  // (kc, u / 2)
+        auto ldv = [&](int q, uint32_t *vb) {
+            const int kc = q / kC, u = 2 * (q % kC);
+            kg_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kAKs + 8 * (u + (mi >> 1))]);
+        };
+        if (kPf) ldv(0, vp[0]);
 #pragma unroll
         for (int kc = 0; kc < kAK / 16; kc++) {
             uint32_t a[H][4];
@@ -705,13 +777,31 @@ __global__ void __launch_bounds__(32 * kW, (kOpt & 4) ? 2 : 1) kg_attn(float *o,
 #pragma unroll
             for (int u = 0; u < 2 * kC; u += 2) {
                 uint32_t vb[4];
-                kg_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kAKs + 8 * (u + (mi >> 1))]);
+                const int q = kc * kC + u / 2;
+                if (kPf) {
+                    if (q + 1 < kSteps) ldv(q + 1, vp[(q + 1) & 1]);
+                    vb[0] = vp[q & 1][0], vb[1] = vp[q & 1][1], vb[2] = vp[q & 1][2], vb[3] = vp[q & 1][3];
+                } else {
+                    kg_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kAKs + 8 * (u + (mi >> 1))]);
+                }
 #pragma unroll
                 for (int hh = 0; hh < H; hh++) {
                     kg_mma(acc[hh][u], a[hh][0], a[hh][1], a[hh][2], a[hh][3], vb[0], vb[1]);
                     kg_mma(acc[hh][u + 1], a[hh][0], a[hh][1], a[hh][2], a[hh][3], vb[2], vb[3]);
                 }
             }
+        }
+        if (kPP) {
+            if (grp == 0) {
+                if (nxt) {
+                    kg_cp_wait0();
+                    kg_bar_arrive(2, 256);  // our half of the next tile is in, and this tile's reading done
+                }
+            } else {
+                if (nxt) kg_bar_sync(2, 256);  // group 0's half of the next tile is in (before barrier 3: a barrier's arrivals one round apart)
+                if (it + 2 < tiles) kg_bar_arrive(3, 256);  // this tile read: group 0 may write tile it + 2 into it
+            }
+            continue;
         }
         if (it + 1 < tiles) {
             if (kSplit) kg_cp_wait<1>();  // the next K (its V still in flight)
@@ -744,6 +834,14 @@ __global__ void __launch_bounds__(32 * kW, (kOpt & 4) ? 2 : 1) kg_attn(float *o,
             }
         }
     }
+}
+template <int kW, bool kAsync, bool kOb, bool kSplit = false, int kOpt = 0>
+__global__ void __launch_bounds__(32 * kW, (kOpt & 4) ? 2 : 1) kg_attn(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
+    kg_attn_d<kW, kAsync, kOb, kSplit, kOpt>(o, o16, pack, cu, segs, n, heads, sl2);
+}
+template <int kW, bool kAsync, bool kOb, bool kSplit = false, int kOpt = 0>
+__global__ void __launch_bounds__(32 * kW) kg_attn1(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
+    kg_attn_d<kW, kAsync, kOb, kSplit, kOpt>(o, o16, pack, cu, segs, n, heads, sl2);
 }
 
 __device__ __forceinline__ float kg_xor_sum(float v);
@@ -1023,7 +1121,9 @@ extern "C" void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint1
                                 : launch(kg_attn<8, true, false>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     if (variant == 5) return ob ? launch(kg_attn<8, true, true, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
                                 : launch(kg_attn<8, true, false, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
-    // 6: 5 with the probabilities packed before the wait; 7: 6 with 2 blocks an SM asked; 8: 4 with the full tiles' softmax; 9: 7 and 8
+    // 6: 5 with the probabilities packed before the wait; 7: 6 with 2 blocks an SM asked; 8: 4 with the full tiles' softmax; 9: 7 and 8;
+    // 10: 8 with 2 blocks an SM and the two groups a phase apart; 11: 9 with the fragments loaded a step ahead; 12: 4 declared with
+    // __launch_bounds__'s first argument only (kg_attn1)
 #define KG_ATTN_V(V, SPLIT, OPT)                                                                                                  \
     if (variant == V) return ob ? launch(kg_attn<8, true, true, SPLIT, OPT>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2) \
                                 : launch(kg_attn<8, true, false, SPLIT, OPT>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
@@ -1031,9 +1131,13 @@ extern "C" void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint1
     KG_ATTN_V(7, true, 5)
     KG_ATTN_V(8, false, 2)
     KG_ATTN_V(9, true, 7)
+    KG_ATTN_V(10, false, 22)
+    KG_ATTN_V(11, true, 39)
 #undef KG_ATTN_V
+    if (variant == 12) return ob ? launch(kg_attn1<8, true, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
+                                 : launch(kg_attn1<8, true, false>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     throw std::runtime_error("stbl_gv_attn_v: variant " + std::to_string(variant) +
-                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart, 6 .. 9 vision.h)");
+                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart, 6 .. 12 vision.h)");
 }
 
 extern "C" void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,
@@ -1258,6 +1362,8 @@ extern "C" int stbl_gv_kernel_info(char *out, int len) {
         kg_info1("kg_attn<8,async,split>", kg_attn<8, true, false, true>, 256), kg_info1("kg_attn<8,async,ob,split>", kg_attn<8, true, true, true>, 256),
         kg_info1("kg_attn v6", kg_attn<8, true, true, true, 1>, 256), kg_info1("kg_attn v7", kg_attn<8, true, true, true, 5>, 256),
         kg_info1("kg_attn v8", kg_attn<8, true, true, false, 2>, 256), kg_info1("kg_attn v9", kg_attn<8, true, true, true, 7>, 256),
+        kg_info1("kg_attn v10", kg_attn<8, true, true, false, 22>, 256), kg_info1("kg_attn v11", kg_attn<8, true, true, true, 39>, 256),
+        kg_info1("kg_attn v12", kg_attn1<8, true, true>, 256),
         kg_info1("kg_gemm_tiled<1,xb,async>", kg_gemm_tiled<1, true, false, true>, 256),
         kg_info1("kg_gemm_tiled<3,xb,yb,async>", kg_gemm_tiled<3, true, true, true>, 256), kg_info1("kg_qkrope_pack", kg_qkrope_pack, 256),
         kg_info1("kg_rmsnorm", kg_rmsnorm<false>, 256)};
