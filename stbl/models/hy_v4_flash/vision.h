@@ -62,8 +62,8 @@ int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *grid, int ima
 // One block / the merger alone (the block-local checks): x BF16 [n][dim] in, y BF16 [n][dim] / out as encode's.
 int stbl_hv_block(HvTower *t, int i, const uint16_t *x, const int *grid, int images, uint16_t *y, char *err, int errlen);
 int stbl_hv_merger(HvTower *t, const uint16_t *x, const int *grid, int images, uint16_t *out, char *err, int errlen);
-// Bytes the open towers hold on the device and the host, and how many are open (0 0 0 after every close).
-void stbl_hv_live(long long *out3);
+// The towers' ledger: device bytes, host bytes, towers open, live cudaMalloc blocks, streams (all 0 after every close).
+void stbl_hv_live(long long *out5);
 // kernels_hvision.cu
 void stbl_hv_layernorm(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int fma, int threads,
                        int swap, cudaStream_t st);

@@ -30,7 +30,7 @@
 
 namespace {
 
-std::atomic<long long> g_dev{0}, g_host{0}, g_open{0};
+std::atomic<long long> g_dev{0}, g_host{0}, g_open{0}, g_blocks{0}, g_streams{0};
 
 struct HvOwned {
     StDir f;
@@ -49,6 +49,7 @@ void *hv_dev(std::vector<std::pair<void *, size_t>> &own, size_t bytes) {
     hv_ck(cudaMalloc(&d, bytes), "cudaMalloc");
     own.push_back({d, bytes});
     g_dev += (long long)bytes;
+    g_blocks++;
     return d;
 }
 
@@ -56,6 +57,7 @@ void hv_free(std::vector<std::pair<void *, size_t>> &own) {
     for (auto &p : own) {
         cudaFree(p.first);
         g_dev -= (long long)p.second;
+        g_blocks--;
     }
     own.clear();
 }
@@ -315,6 +317,7 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
         s.attn = hv_env_int("STBL_HV_ATTN", d.attn), s.attn_pbf = hv_env_int("STBL_HV_ATTN_PBF", d.attn_pbf);
         if (s.pos < 0 || (s.pos & 7) > 5 || s.pos > 13 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-5 (+8), STBL_HV_ATTN 1-4");
         hv_ck(cudaStreamCreateWithFlags(&o->st, cudaStreamNonBlocking), "stream");
+        g_streams++;
         fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d, grid %d, merge %d -> %d, eps %g; pos %d ln_fma %d ln_threads %d ln_swap %d attn %d\n",
                 c.depth, c.dim, c.heads, c.patch, c.edge, c.merge, c.out, c.eps, s.pos, s.ln_fma, s.ln_threads, s.ln_swap, s.attn);
     } catch (const std::exception &x) {
@@ -332,7 +335,10 @@ extern "C" void stbl_hv_close(HvTower *t) {
     if (!t) return;
     HvOwned *o = (HvOwned *)t->owned;
     if (o) {
-        if (o->st) cudaStreamDestroy(o->st);
+        if (o->st) {
+            cudaStreamDestroy(o->st);
+            g_streams--;
+        }
         hv_free(o->dev);
         g_host -= (long long)o->pos.size() * 2;
         delete o;  // the StDir's maps and descriptors with it
@@ -341,7 +347,9 @@ extern "C" void stbl_hv_close(HvTower *t) {
     g_open--;
 }
 
-extern "C" void stbl_hv_live(long long *out3) { out3[0] = g_dev.load(), out3[1] = g_host.load(), out3[2] = g_open.load(); }
+extern "C" void stbl_hv_live(long long *out5) {
+    out5[0] = g_dev.load(), out5[1] = g_host.load(), out5[2] = g_open.load(), out5[3] = g_blocks.load(), out5[4] = g_streams.load();
+}
 
 extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *grid, int images, uint16_t *out, uint16_t *dump, char *err, int errlen) {
     try {
