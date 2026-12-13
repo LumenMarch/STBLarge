@@ -1,0 +1,73 @@
+// Hy4-flash's vision tower (the checkpoint's vit.*): HYV4FlashVisionTransformer (modeling_hy_v4_flash.py 1086-1345, Transformers
+// c2ec850). The tower is an object of its own, opened on the first image (a text-only run never reads or uploads it) and closed
+// with every byte it allocated given back (stbl_hv_live counts what is open). Sizes from config.json's vision_config and the
+// tensor headers; nothing written for this checkpoint's sizes but the forms the official module has (Conv2d patches, a learned
+// position grid interpolated per image, pre-LayerNorm blocks without RoPE, RMSNorm + 2 x 2 Conv2d + GELU + 1 x 1 Conv2d merger,
+// a newline vector after each merged row).
+#pragma once
+#include <stdint.h>
+
+#include <cuda_runtime.h>
+
+#include "models/qwen4_exp/vision.h"  // QvLinear and the Qwen tower's device steps (stbl_qv_*), reused as they are
+
+// vision_config (attribute_map: attention_heads = num_attention_heads, layer_norm_eps = rms_norm_eps)
+struct HvCfg {
+    int depth = 0, dim = 0, heads = 0, hd = 0, inter = 0, in_ch = 0, patch = 0, merge = 0, out = 0, edge = 0;
+    float eps = 0.f;
+    int patch_k() const { return in_ch * patch * patch; }
+};
+
+struct HvBlock {
+    const uint16_t *n1w = nullptr, *n1b = nullptr, *n2w = nullptr, *n2b = nullptr;
+    QvLinear qkv, o, fc1, fc2;  // qkv: q_proj, k_proj, v_proj rows stacked (each output value the same sum as its own layer's)
+};
+
+// Switches (read at the open). STBL_HV_POS: the position grid's arithmetic (torch upsample_bilinear2d with scale_factor,
+// align_corners False, fp32; which contractions nvcc made of its two expressions cannot be read from the source): bit 0 the
+// source index scale (dst + 0.5) - 0.5 as one fused multiply-add; bits 1-2 the interpolation: 0 every product and sum rounded,
+// 1 a x b + c x d as fma(a, b, c x d), 2 as fma(c, d, a x b); bit 3 off: a grid the same size as the table both ways is
+// copied (the CUDA kernel's special case, UpSampleBilinear2d.cu), on: interpolated like the rest. STBL_HV_LN_FMA / _THREADS / _SWAP: the LayerNorm's (as the Qwen
+// tower's STBL_QV_LN_*). STBL_HV_ATTN: stbl_qv_attention_tiled's mode (1: the fp32 online softmax by key tiles).
+struct HvSwitch {
+    int pos = 0, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 1, attn_pbf = 1;
+};
+
+struct HvTower {
+    HvCfg c;
+    const uint16_t *patch_w = nullptr, *patch_b = nullptr;  // Conv2d [dim][in_ch patch patch], bias [dim]
+    const uint16_t *pos_host = nullptr;                     // position_embedding rows 1 .. edge^2 on the host [edge^2][dim]
+    HvBlock *blk = nullptr;
+    const float *rms_w = nullptr;                           // patch_merger.before_rms (BF16 values in fp32) [dim]
+    QvLinear conv, proj;                                    // proj_conv [4 dim][dim 2 2] as [4 dim][dim x 4], proj_out [out][4 dim]
+    const uint16_t *newline = nullptr;                      // image_newline [out] (device)
+    HvSwitch sw;
+    void *owned = nullptr;
+};
+
+extern "C" {
+// The position grid of one image of h x w patches: fp32 [h w][dim] (rows raster) from the table [edge^2][dim] BF16, mode as
+// STBL_HV_POS. Host only (the tests call it on the official table).
+void stbl_hv_pos_table(const uint16_t *table, int edge, int dim, int h, int w, int mode, float *out);
+// The merger's plan of an encode (host only, the tests): rows [nm][merge^2] (the patch rows of each merged block, (kh, kw)
+// order), src [tokens] (each output token's merged block, -1 the newline), nm_tokens {nm, tokens}. 0, or -1 (a bad grid).
+int stbl_hv_plan(const int *grid, int images, int merge, int *rows, int *src, int *nm_tokens);
+// open: null with err when the directory has no vision tower or a tensor is off; close gives back everything open took.
+HvTower *stbl_hv_open(const char *dir, char *err, int errlen);
+void stbl_hv_close(HvTower *t);
+// encode: patches BF16 [n][in_ch patch patch] (the processor's pixel_values in BF16, raster order per image), grid
+// [images][3] (t, h, w in patches; t 1); out BF16 [sum of (h / 2)(w / 2 + 1)][out]. dump (optional): BF16 [n][dim] after the
+// patch Conv2d, after the position grid, after each block; then out once more. 0, or -1 with err.
+int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *grid, int images, uint16_t *out, uint16_t *dump, char *err, int errlen);
+// One block / the merger alone (the block-local checks): x BF16 [n][dim] in, y BF16 [n][dim] / out as encode's.
+int stbl_hv_block(HvTower *t, int i, const uint16_t *x, const int *grid, int images, uint16_t *y, char *err, int errlen);
+int stbl_hv_merger(HvTower *t, const uint16_t *x, const int *grid, int images, uint16_t *out, char *err, int errlen);
+// Bytes the open towers hold on the device and the host, and how many are open (0 0 0 after every close).
+void stbl_hv_live(long long *out3);
+// kernels_hvision.cu
+void stbl_hv_layernorm(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int fma, int threads,
+                       int swap, cudaStream_t st);
+void stbl_hv_pos_add(float *h, const uint16_t *pos, size_t count, cudaStream_t st);
+void stbl_hv_im2col(float *m, const float *x, const int *rows, int nm, int dim, int merge, cudaStream_t st);
+void stbl_hv_newline(uint16_t *out, const float *o, const uint16_t *nl, const int *src, int tokens, int dim, cudaStream_t st);
+}
