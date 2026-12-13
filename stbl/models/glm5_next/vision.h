@@ -106,6 +106,10 @@ void stbl_gv_attn64(float *o, const float *qkv, uint16_t *pack, const int *cu, i
 int stbl_gv_attn_check(const int *lens, int segs, int heads, uint32_t seed, long long *out, char *err, int errlen);
 // the bytes the open allocated on the device (the weights).
 size_t stbl_gv_weight_bytes(const GvTower *t);
+// What a tower of dir would take on the device, without opening it: out[0] the bytes of the checkpoint's model.visual.* tensors (the
+// weights it uploads: the gate / up pairs and the downsample's reordering are copies of the same size), out[1] the workspace of one
+// encode of patches positions (stbl_gv_encode_bytes' plan, the default switch). 0, or -1 with err.
+int stbl_gv_need_bytes(const char *dir, long patches, long long *out, char *err, int errlen);
 // vision_kernels.cu: the fast path's q / k RMSNorm, RoPE and packing in one pass (hd 64), and the attention on that pack.
 void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,
                          int n, int heads, int hd, float eps, cudaStream_t st);

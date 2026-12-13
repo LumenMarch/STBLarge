@@ -246,33 +246,38 @@ void gv_block(GvTower *t, int i, const GvPlan &b, const GvSeq &s, cudaEvent_t *e
     stbl_gv_linear(b.H, &k.down, b.S, b.H, n, 2, g, st);
 }
 
+// config.json's vision_config into c, with the checks the kernels need (stbl_gv_open, stbl_gv_need_bytes)
+void gv_read_cfg(const char *dir, GvCfg &c) {
+    CkptMeta g;
+    g.add_json(std::string(dir) + "/config.json", "vision_config", "v.");
+    if (!g.kv.count("v.depth")) throw std::runtime_error("vision tower: config.json has no vision_config");
+    if (g.strs("v.model_type").empty() || g.strs("v.model_type")[0] != "glm5_next_vision")
+        throw std::runtime_error("vision tower: vision_config model_type is not glm5_next_vision");
+    c.depth = (int)g.u32("v.depth"), c.dim = (int)g.u32("v.hidden_size"), c.heads = (int)g.u32("v.num_heads");
+    c.inter = (int)g.u32("v.intermediate_size"), c.in_ch = (int)g.u32("v.in_channels"), c.patch = (int)g.u32("v.patch_size");
+    c.tpatch = (int)g.u32("v.temporal_patch_size"), c.merge = (int)g.u32("v.spatial_merge_size"), c.out = (int)g.u32("v.out_hidden_size");
+    c.proj_inter = (int)g.u32("v.projection_intermediate_size");
+    c.eps = g.f32("v.rms_norm_eps"), c.limit = g.f32("v.swiglu_limit");
+    c.hd = c.heads ? c.dim / c.heads : 0;
+    if (g.strs("v.hidden_act").empty() || g.strs("v.hidden_act")[0] != "silu") throw std::runtime_error("vision tower: hidden_act is not silu");
+    if (g.u32("v.attention_bias") != 1) throw std::runtime_error("vision tower: attention_bias is not true");
+    if (!c.heads || c.dim % c.heads || c.hd % 32 || c.hd > 96 || c.dim % 128 || c.out % 128 || c.inter % 8 || c.proj_inter % 8 ||
+        c.patch_k() % 8 || c.merge != 2)
+        throw std::runtime_error("vision tower: sizes this tower is not written for");
+    // vision_config without rope_parameters: Glm5NextVisionConfig's default_rope_type "axial" with the standardized default
+    // theta 10000 (the official run's rope_parameters: {rope_theta 10000, rope_type axial})
+    const bool has_theta = g.kv.count("v.rope_parameters.rope_theta") > 0;
+    c.theta = has_theta ? (double)g.f32("v.rope_parameters.rope_theta") : 10000.0;
+}
+
 }  // namespace
 
 extern "C" GvTower *stbl_gv_open(const char *dir, char *err, int errlen) {
     std::unique_ptr<GvTower> t(new GvTower);
     std::unique_ptr<GvOwned> o(new GvOwned);
     try {
-        CkptMeta g;
-        g.add_json(std::string(dir) + "/config.json", "vision_config", "v.");
-        if (!g.kv.count("v.depth")) throw std::runtime_error("vision tower: config.json has no vision_config");
-        if (g.strs("v.model_type").empty() || g.strs("v.model_type")[0] != "glm5_next_vision")
-            throw std::runtime_error("vision tower: vision_config model_type is not glm5_next_vision");
         GvCfg &c = t->c;
-        c.depth = (int)g.u32("v.depth"), c.dim = (int)g.u32("v.hidden_size"), c.heads = (int)g.u32("v.num_heads");
-        c.inter = (int)g.u32("v.intermediate_size"), c.in_ch = (int)g.u32("v.in_channels"), c.patch = (int)g.u32("v.patch_size");
-        c.tpatch = (int)g.u32("v.temporal_patch_size"), c.merge = (int)g.u32("v.spatial_merge_size"), c.out = (int)g.u32("v.out_hidden_size");
-        c.proj_inter = (int)g.u32("v.projection_intermediate_size");
-        c.eps = g.f32("v.rms_norm_eps"), c.limit = g.f32("v.swiglu_limit");
-        c.hd = c.heads ? c.dim / c.heads : 0;
-        if (g.strs("v.hidden_act").empty() || g.strs("v.hidden_act")[0] != "silu") throw std::runtime_error("vision tower: hidden_act is not silu");
-        if (g.u32("v.attention_bias") != 1) throw std::runtime_error("vision tower: attention_bias is not true");
-        if (!c.heads || c.dim % c.heads || c.hd % 32 || c.hd > 96 || c.dim % 128 || c.out % 128 || c.inter % 8 || c.proj_inter % 8 ||
-            c.patch_k() % 8 || c.merge != 2)
-            throw std::runtime_error("vision tower: sizes this tower is not written for");
-        // vision_config without rope_parameters: Glm5NextVisionConfig's default_rope_type "axial" with the standardized default
-        // theta 10000 (the official run's rope_parameters: {rope_theta 10000, rope_type axial})
-        const bool has_theta = g.kv.count("v.rope_parameters.rope_theta") > 0;
-        c.theta = has_theta ? (double)g.f32("v.rope_parameters.rope_theta") : 10000.0;
+        gv_read_cfg(dir, c);
         {
             StDir f;
             std::string e;
@@ -359,6 +364,25 @@ extern "C" void stbl_gv_live(long long *out) {
 }
 
 extern "C" size_t stbl_gv_weight_bytes(const GvTower *t) { return t && t->owned ? ((const GvOwned *)t->owned)->bytes : 0; }
+
+extern "C" int stbl_gv_need_bytes(const char *dir, long patches, long long *out, char *err, int errlen) {
+    try {
+        GvCfg c;
+        gv_read_cfg(dir, c);
+        StDir f;
+        std::string e;
+        if (!f.open(dir, e)) throw std::runtime_error("vision tower: " + e);
+        long long w = 0;
+        for (const auto &[name, t] : f.tensors)
+            if (name.rfind("model.visual.", 0) == 0) w += (long long)t.nbytes;
+        out[0] = w;
+        out[1] = (long long)gv_plan(c, patches, 64, nullptr, 1).total;  // as stbl_gv_encode_bytes
+        return 0;
+    } catch (const std::exception &x) {
+        if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", x.what());
+        return -1;
+    }
+}
 
 extern "C" size_t stbl_gv_encode_bytes(const GvTower *t, long n) { return gv_plan(t->c, n, 64, nullptr, t->sw.gemm).total; }
 

@@ -43,6 +43,7 @@ void GlmRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     f.n = n;
     f.tokens.assign(tokens, tokens + n);
     if (m->pos == 0) glm_zero_states(m);
+    s.mm = stbl_qv_mm_find(m);
     for (int j0 = 0; j0 < n; j0 += S) {
         const int sn = std::min(S, n - j0);
         if (m->emb.fd[0] >= 0) {
@@ -56,6 +57,7 @@ void GlmRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
         } else {
             stbl_pf_embed(f.S + j0 * H, m->embed, p.tok_dev + j0, c.dim, c.hc, sn, m->st);
         }
+        if (s.mm) stbl_qv_mm_embed(s.mm, f.S + j0 * H, m->pos + j0, sn, c.dim, c.hc, m->st);  // image tokens: their features
     }
 }
 

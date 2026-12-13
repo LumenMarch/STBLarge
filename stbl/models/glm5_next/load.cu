@@ -410,3 +410,20 @@ void GlmRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         break;
     }
 }
+
+// STBL_GLM_IMAGES=1 at the load (the caller will send images: serve with images on): the vision tower's weights and one encode of
+// the largest image (processor_config.json image_processor.max_image_tokens merged tokens, spatial_merge_size^2 patches each) kept
+// out of the expert cache, so the tower opened at the first image finds its memory. Unset or 0: nothing (a text-only load as before).
+double GlmRecipe::load_reserve_gib(const stbl_model *m, const std::string &dir) const {
+    const char *e = getenv("STBL_GLM_IMAGES");
+    if (!e || !e[0] || !atoi(e)) return 0;
+    CkptMeta g;
+    g.add_json(dir + "/processor_config.json", "image_processor", "p.");
+    g.add_json(dir + "/config.json", "vision_config", "v.");
+    const long patches = (long)g.u32("p.max_image_tokens") * g.u32("v.spatial_merge_size") * g.u32("v.spatial_merge_size");
+    long long need[2] = {0, 0};
+    char err[512] = {0};
+    if (stbl_gv_need_bytes(dir.c_str(), patches, need, err, (int)sizeof err))
+        throw std::runtime_error(std::string("STBL_GLM_IMAGES: ") + err);
+    return (double)(need[0] + need[1]) / (double)(1LL << 30);
+}

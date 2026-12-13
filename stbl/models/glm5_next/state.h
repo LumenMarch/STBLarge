@@ -106,4 +106,7 @@ struct GlmState : RecipeState {
     int lf_col = -1, lf_dep = 0;
     float *lf_x = nullptr, *lf_rec = nullptr, *lf_qn = nullptr, *lf_o = nullptr;
     uint16_t *lf_kvs = nullptr;
+    // the sequence's images (models/qwen4_exp/vision.h stbl_qv_mm_*; null: none ever registered for this model), looked up at each
+    // forward's start (begin, pf_begin): their features in place of the placeholders' embeddings (the positions stay 1-D)
+    QvMm *mm = nullptr;  // (last: the members before it keep their offsets)
 };
