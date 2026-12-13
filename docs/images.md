@@ -59,4 +59,8 @@ The checkpoint `tencent/Hy4-flash` takes images. Its image libraries are the dep
 
 ## GLM-5.3-Flash
 
-It cannot run with `--parallel` above 1: the load refuses it.
+The checkpoint `zai-org/GLM-5.3-Flash` takes images. Its image libraries are the dependency group `glm-images` (torch and torchvision).
+
+- The vision tower opens on the first image, so the first request with an image takes about 3 seconds more.
+- The tower needs about 4.5 GiB of memory. If that much is not free when the first image arrives, the request is a 400. Start the server with a larger `--reserve`, or set `STBL_GLM_IMAGES=1` when the server starts to keep the tower's memory aside at the load.
+- It cannot run with `--parallel` above 1: the load refuses it.

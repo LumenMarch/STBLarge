@@ -59,4 +59,8 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 
 ## GLM-5.3-Flash
 
-它不能开 `--parallel`：大于 1 时载入就拒。
+检查点 `zai-org/GLM-5.3-Flash` 收图。它的图片库是依赖组 `glm-images`（torch 与 torchvision）。
+
+- 视觉塔在第一张图到来时才打开，所以第一个带图的请求多花约 3 秒。
+- 视觉塔要约 4.5 GiB 内存。第一张图到来时空闲的内存不够，这个请求返回 400。可以用更大的 `--reserve` 启动服务，或者在启动时设 `STBL_GLM_IMAGES=1`，在载入时就把视觉塔的内存留出来。
+- 它不能开 `--parallel`：大于 1 时载入就拒。
