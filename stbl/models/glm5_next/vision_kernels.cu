@@ -14,8 +14,12 @@
 //                 same lane sums and shuffles, the same exp2f and roundings: that code's text with kC = 4, kForm = 1): its output bit for
 //                 bit, which stbl_gv_attn_check measures. What differs is the data's way in: a block is 128 queries (8 warps of 16 rows:
 //                 each warp's rows the same 16 as in mode 3, whose blocks are 64), so a key tile is read once for 128 queries; q, k, v
-//                 come from a packed BF16 copy [3][heads][n][64] (kg_pack_qkv: the BF16 values of the fp32 rows, exact) by 16-byte loads,
-//                 the next tile read into registers while this one is computed
+//                 come from a packed BF16 copy [3][heads][n][64] (kg_pack_qkv, or kg_qkrope_pack with the q / k norms and the RoPE: the
+//                 BF16 values of the fp32 rows, exact) by 16-byte loads, the next tile read into registers while this one is computed
+//                 and stored into a second shared tile (one barrier a tile); K and V kept [key][dim], their MMA fragments by ldmatrix
+//                 (V's transposed): the same operands as mode 3's
+//   linear        (tiled) its fragments by ldmatrix (the same operands); kind 3 a SwiGLU pair in the epilogue (gate and up rows
+//                 interleaved by 8 at load: a thread holds both of a column)
 //   LayerNorm     torch's vectorized Welford form (models/qwen4_exp/kernels_vision.cu kv_layernorm with the arms the Qwen tower's
 //                 checks chose for torch 2.14: fused multiply-adds as nvcc contracts them, 128 threads a row, the other side first
 //                 in each combine), eps a parameter
@@ -66,6 +70,11 @@ __device__ __forceinline__ float kg_swiglu1(float gate, float up, float limit) {
 __device__ __forceinline__ void kg_ldm4(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *row) {
     const unsigned a = (unsigned)__cvta_generic_to_shared(row);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+// the same, each matrix transposed: lane (g, t) gets of matrix j the pair (rows 2t, 2t + 1; column g), row 2t in the low half
+__device__ __forceinline__ void kg_ldm4t(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *row) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(row);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
 
 // kind 0 bf16(bf16(acc) + bias); 1 bf16(acc + bias) (bf16(acc) without a bias); 2 that, then bf16(that + res)
@@ -229,7 +238,7 @@ __global__ void __launch_bounds__(256) kg_gemm_tiled(KgG g) {
 
 // ---------------------------------------------------------------------------------------------------- attention, head dim 64
 
-constexpr int kAW = 8, kAQ = 16 * kAW, kAK = 64, kAD = 64, kAKs = kAD + 8, kAVs = kAK + 8;
+constexpr int kAW = 8, kAQ = 16 * kAW, kAK = 64, kAD = 64, kAKs = kAD + 8;
 
 // q, k, v of qkv [n][3][heads][64] (fp32, BF16 values) -> pack [3][heads][n][64] BF16: a thread 8 values
 __global__ void kg_pack_qkv(uint16_t *pack, const float *qkv, int n, int heads) {
@@ -263,8 +272,8 @@ __global__ void __launch_bounds__(32 * kAW) kg_attn64(float *o, const uint16_t *
     int j0, j1, q0;
     if (!kg_seg(cu, segs, kAQ, j0, j1, q0)) return;
     constexpr int kC = kAD / 16;
-    __shared__ __align__(16) uint16_t ks[kAK * kAKs];  // K [key][dim]
-    __shared__ __align__(16) uint16_t vt[kAD * kAVs];  // V [dim][key]
+    __shared__ __align__(16) uint16_t ks[2][kAK * kAKs];  // K [key][dim], two tiles (this one, the next)
+    __shared__ __align__(16) uint16_t vs[2][kAK * kAKs];  // V [key][dim] (its MMA fragments by ldmatrix.trans)
     const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t = lane & 3;
     const uint16_t *Q = pack + (size_t)h * n * kAD, *K = pack + ((size_t)heads + h) * n * kAD, *Vv = pack + ((size_t)2 * heads + h) * n * kAD;
     const int r0 = q0 + 16 * warp + gr, r1 = r0 + 8;
@@ -293,33 +302,31 @@ __global__ void __launch_bounds__(32 * kAW) kg_attn64(float *o, const uint16_t *
             rv[i] = in ? *(const uint4 *)(Vv + (size_t)(t0 + j) * kAD + d0) : make_uint4(0u, 0u, 0u, 0u);
         }
     };
-    auto stash = [&]() {
+    auto stash = [&](int b) {
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             const int idx = tid + i * 32 * kAW, j = idx >> 3, d0 = (idx & 7) * 8;
-            *(uint4 *)&ks[j * kAKs + d0] = rk[i];
-            const uint32_t w[4] = {rv[i].x, rv[i].y, rv[i].z, rv[i].w};
-#pragma unroll
-            for (int e = 0; e < 4; e++) {
-                vt[(d0 + 2 * e) * kAVs + j] = (uint16_t)(w[e] & 0xffffu);
-                vt[(d0 + 2 * e + 1) * kAVs + j] = (uint16_t)(w[e] >> 16);
-            }
+            *(uint4 *)&ks[b][j * kAKs + d0] = rk[i];
+            *(uint4 *)&vs[b][j * kAKs + d0] = rv[i];
         }
     };
+    const int mi = lane >> 3, mr = lane & 7;  // this lane's matrix and row in ldmatrix's addressing
     fetch(0);
-    stash();
+    stash(0);
     __syncthreads();
     for (int it = 0; it < tiles; it++) {
+        const int cur = it & 1;
         const int t0 = j0 + kAK * (tiles - 1 - it), nk = min(kAK, j1 - t0);
         if (it + 1 < tiles) fetch(it + 1);
         float s[kAK / 8][4];
 #pragma unroll
         for (int nt = 0; nt < kAK / 8; nt++) {
             s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
-            const uint16_t *kr = ks + (8 * nt + gr) * kAKs + 2 * t;
+            uint32_t kb[kC][2];  // keys 8 nt + g, dims 16 c + 2t (b0) and + 8 (b1): matrices (c, b0), (c, b1), (c + 1, b0), (c + 1, b1)
 #pragma unroll
-            for (int c = 0; c < kC; c++)
-                kg_mma(s[nt], qa[c][0], qa[c][1], qa[c][2], qa[c][3], *(const uint32_t *)(kr + 16 * c), *(const uint32_t *)(kr + 16 * c + 8));
+            for (int c = 0; c < kC; c += 2) kg_ldm4(kb[c][0], kb[c][1], kb[c + 1][0], kb[c + 1][1], &ks[cur][(8 * nt + mr) * kAKs + 16 * c + 8 * mi]);
+#pragma unroll
+            for (int c = 0; c < kC; c++) kg_mma(s[nt], qa[c][0], qa[c][1], qa[c][2], qa[c][3], kb[c][0], kb[c][1]);
         }
         float mt[2] = {-INFINITY, -INFINITY};
 #pragma unroll
@@ -364,16 +371,15 @@ __global__ void __launch_bounds__(32 * kAW) kg_attn64(float *o, const uint16_t *
             const uint32_t a0 = kg_pack(bf16r(s[2 * kc][0]), bf16r(s[2 * kc][1])), a1 = kg_pack(bf16r(s[2 * kc][2]), bf16r(s[2 * kc][3]));
             const uint32_t a2 = kg_pack(bf16r(s[2 * kc + 1][0]), bf16r(s[2 * kc + 1][1])), a3 = kg_pack(bf16r(s[2 * kc + 1][2]), bf16r(s[2 * kc + 1][3]));
 #pragma unroll
-            for (int u = 0; u < 2 * kC; u++) {
-                const uint16_t *vr = vt + (8 * u + gr) * kAVs + 16 * kc + 2 * t;
-                kg_mma(acc[u], a0, a1, a2, a3, *(const uint32_t *)vr, *(const uint32_t *)(vr + 8));
+            for (int u = 0; u < 2 * kC; u += 2) {  // keys 16 kc + 2t (b0) / + 8 (b1), dims 8 u + g and 8 (u + 1) + g, transposed
+                uint32_t vb[4];
+                kg_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kAKs + 8 * (u + (mi >> 1))]);
+                kg_mma(acc[u], a0, a1, a2, a3, vb[0], vb[1]);
+                kg_mma(acc[u + 1], a0, a1, a2, a3, vb[2], vb[3]);
             }
         }
-        __syncthreads();  // this tile is read
-        if (it + 1 < tiles) {
-            stash();
-            __syncthreads();
-        }
+        if (it + 1 < tiles) stash(cur ^ 1);  // (the other tile was last read before the previous iteration's barrier)
+        __syncthreads();
     }
     float inv[2];
 #pragma unroll
