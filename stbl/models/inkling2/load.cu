@@ -234,6 +234,11 @@ void IkRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kLate2) {  // the output head as torch's BF16 F.linear takes one position, then the final softcap
         stbl_hb_open_order(m->head, m->c.vocab, m->c.dim, 1, s.c.cap_final);
         s.hook_head = m->head;
+        // the screen's bound on the chain's rounding (ops/head_bf16.cu stbl_hb_bound): STBL_IK_HEAD_BOUND=1 (default) the chain's
+        // bound with no extra alignment bits and up to 4 truncations a step, 0 the GEMV's gamma the core's cb has (not a bound
+        // for the chain: 288 steps round more than 149 times)
+        const char *hbd = getenv("STBL_IK_HEAD_BOUND");
+        if (m->hs_c && (!hbd || !hbd[0] || atoi(hbd))) stbl_hb_bound(m->head, m->hs_c);
     }
     if (step != LoadStep::kWeights) return;
     ik_weights(m);

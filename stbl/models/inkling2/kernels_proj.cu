@@ -91,9 +91,38 @@ __global__ void __launch_bounds__(128) ik_head_mma(float *y, const uint4 *w, con
     }
 }
 
+// A test of the hardware behind the head's chain: one warp, one m16n8k16 MMA (BF16 in, FP32 accumulator), the fragments as
+// ops/head_mma.cuh lays them out: A [16][16] and B [16][8] (k x n) BF16 bits, C and D [16][8] fp32, all row-major.
+__global__ void __launch_bounds__(32) ik_mma1(float *d, const uint16_t *a, const uint16_t *b, const float *cc) {
+    const int lane = threadIdx.x, g = lane / 4, t = lane % 4;
+    auto A = [&](int r, int k) { return (unsigned)a[r * 16 + k]; };
+    auto B = [&](int k, int n) { return (unsigned)b[k * 8 + n]; };
+    const unsigned a0 = A(g, 2 * t) | A(g, 2 * t + 1) << 16, a1 = A(g + 8, 2 * t) | A(g + 8, 2 * t + 1) << 16;
+    const unsigned a2 = A(g, 2 * t + 8) | A(g, 2 * t + 9) << 16, a3 = A(g + 8, 2 * t + 8) | A(g + 8, 2 * t + 9) << 16;
+    const unsigned b0 = B(2 * t, g) | B(2 * t + 1, g) << 16, b1 = B(2 * t + 8, g) | B(2 * t + 9, g) << 16;
+    float c[4] = {cc[g * 8 + 2 * t], cc[g * 8 + 2 * t + 1], cc[(g + 8) * 8 + 2 * t], cc[(g + 8) * 8 + 2 * t + 1]};
+    hm_mma(c, a0, a1, a2, a3, b0, b1);
+    d[g * 8 + 2 * t] = c[0], d[g * 8 + 2 * t + 1] = c[1], d[(g + 8) * 8 + 2 * t] = c[2], d[(g + 8) * 8 + 2 * t + 1] = c[3];
+}
+
 }  // namespace
 
 extern "C" {
+
+// ik_mma1 on device copies of a, b, c (host pointers), d back to the host; for the probes only.
+void stbl_ik_mma1(float *d, const uint16_t *a, const uint16_t *b, const float *c, cudaStream_t st) {
+    uint16_t *da = nullptr, *db = nullptr;
+    float *dc = nullptr, *dd = nullptr;
+    if (cudaMalloc(&da, 512) || cudaMalloc(&db, 256) || cudaMalloc(&dc, 512) || cudaMalloc(&dd, 512)) {
+        cudaFree(da), cudaFree(db), cudaFree(dc), cudaFree(dd);
+        throw std::runtime_error("stbl_ik_mma1: cudaMalloc");
+    }
+    cudaMemcpy(da, a, 512, cudaMemcpyHostToDevice), cudaMemcpy(db, b, 256, cudaMemcpyHostToDevice), cudaMemcpy(dc, c, 512, cudaMemcpyHostToDevice);
+    launch(ik_mma1, 1, 32, 0, st, dd, da, db, dc);
+    const cudaError_t e = cudaMemcpy(d, dd, 512, cudaMemcpyDeviceToHost);
+    cudaFree(da), cudaFree(db), cudaFree(dc), cudaFree(dd);
+    if (e != cudaSuccess) throw std::runtime_error("stbl_ik_mma1: the kernel");
+}
 
 void stbl_ik_head_mma(float *y, const void *w, const float *x, int rows, int k, int n, int round_out, int rev, cudaStream_t st) {
     if (n <= 0) return;

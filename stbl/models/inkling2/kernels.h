@@ -84,6 +84,9 @@ void stbl_ik_proj16(float *y, const void *w, const float *x, int rows, int k, in
 // (16-byte aligned), x BF16 values; each sum a chain of tensor-core m16n8k16 MMAs over k in chunks of 16, fp32 from 0, ascending
 // (rev 1: descending); round_out: rounded to BF16; k a multiple of 16 (kernels_proj.cu).
 void stbl_ik_head_mma(float *y, const void *w, const float *x, int rows, int k, int n, int round_out, int rev, cudaStream_t st);
+// One m16n8k16 MMA (BF16 in, FP32 accumulator) on host arrays A [16][16], B [16][8] (BF16 bits), C [16][8] into D [16][8]; a probe of
+// the hardware behind stbl_ik_head_mma.
+void stbl_ik_mma1(float *d, const uint16_t *a, const uint16_t *b, const float *c, cudaStream_t st);
 // stbl_ik_bar_tree with the trees of a one-position forward (T rows, each as its own position; kernels_layer.cu): the logits
 // (16, 256, 0) for several queries, (32, H, 1) for one; the output (1, ceil(m / s), 0), s = 4 for several queries, 2 for one.
 void stbl_ik_bar_pos(float *out, const float *S, const float *Q, int T, int m, int nq, int H, cudaStream_t st);

@@ -15,10 +15,18 @@
 // A head of order 1 (stbl_hb_open_order; Inkling 2): every value as torch's BF16 F.linear takes one position, the chain of
 // tensor-core MMAs along k (ops/head_mma.cuh), in place of stbl_gemv_bf16_n's order, and with softcap > 0 the logits are
 // softcap tanh(bf16(value) / softcap) (fp32, the division a multiply by fp32(1 / softcap)): the full head computes every row so;
-// the screen's candidates are those rows' values by the same chain (a row's value depends only on its row and its column), the
-// argmax that of their BF16 values (ties to the lowest row), out[j]'s value that row's logit; when the BF16 value one step below
-// the top one has the same logit after the softcap (a row there could tie with a lower row number), out[j]'s count is cap + 1,
-// so that the forward takes the full head. The screen's certificate is the caller's cb as it is (its gamma is the GEMV's).
+// the screen of order 1 seeds with an exact value: the row with the largest lower bound z - cb |x| has its value computed by the
+// chain, B = bf16 of it; a row can tie with or beat the top one's BF16 value only if bf16 of its upper bound z + cb |x| (rounded
+// up, plus kTiny1 for the products' underflow) is >= B, and one with a larger row number than the seed's only if it is > B; so
+// those rows are the candidates (needing only |y_r - z_r| <= cb_r |x| for every row; the seed changes how many, not which
+// rows can win). Their values come from the same chain (a row's value depends only on its row and its column), the argmax that
+// of their BF16 values (ties to the lowest row), out[j]'s value that row's logit; when the BF16 value one step below the top one
+// has a logit >= the top one's after the softcap (a row there could tie or win), out[j]'s count is cap + 1, so that the forward
+// takes the full head. The certificate: the caller's cb (its gamma is the GEMV's, for both the row and the copy), or with
+// stbl_hb_bound the head's own copy with the row's part widened to the chain's bound beta = a / (1 - a),
+// a = (k + 4 ceil(k / 16)) 2^-23: every product aligned to the largest addend and truncated (no extra bits), and each MMA step
+// rounding its result toward zero in up to 4 sub-steps (no documentation for sm_121; the model Fasi et al. 2021 measured on
+// V100 / T4 / A100 has fewer roundings): cb' = cb + (beta - gamma) |w_r|.
 // Off (no head open): each hook returns 0 after one test.
 #include "ops/common.cuh"
 #include "ops/argmax.cuh"
@@ -32,11 +40,13 @@ struct HeadBf16 {  // stbl_hb_open's head and its shape; order 1: the tensor-cor
     const void *head;
     int rows, k, order;
     float softcap, inv;
+    const float *cb_src = nullptr;  // stbl_hb_bound: the caller's cb, and the head's own widened copy (cudaMalloc, freed at close)
+    float *cb = nullptr;
 };
 constexpr int kHbMax = 8;  // models with the BF16 head open at once
 HeadBf16 g_hb[kHbMax];
 int g_hb_n = 0;  // none: off
-const HeadBf16 *hb_find(const void *w) {
+HeadBf16 *hb_find(const void *w) {
     for (int i = 0; i < g_hb_n; i++)
         if (g_hb[i].head == w) return &g_hb[i];
     return nullptr;
@@ -44,6 +54,7 @@ const HeadBf16 *hb_find(const void *w) {
 thread_local bool g_hb_busy = false;  // this thread is in stbl_hb_gemv's own call of stbl_gemv_bf16_n on the head
 
 constexpr float kTiny = 1e-37f;  // as ops/head_screen.cu kScreenTiny: covers the underflow of the dot products' roundings
+constexpr float kTiny1 = 1e-33f;  // order 1: k products each flushed to zero (2^-126 at most) if the MMA does that
 
 // L - d rounded down (d: one BF16 spacing of |L|'s binade, two when L <= 0; at least the smallest BF16 spacing).
 __device__ __forceinline__ float bf16_floor_spacing(float L) {
@@ -88,6 +99,70 @@ __global__ void k_hb_select(int *cand, int *count, const float *part, int nparts
             const int i = atomicAdd(count + j, 1);
             if (i < cap) cand[(size_t)j * cap + i] = r;
         }
+}
+
+// Order 1: per block the row with the largest lower bound z - cb |x| (rounded down; the lowest row on ties): part / pidx.
+__global__ void k_hb_lo1(float *part, int *pidx, const float *z, const float *cb, const float *xn, int rows) {
+    pdl_wait();
+    const int j = blockIdx.y;
+    const float X = xn[j], *zr = z + (size_t)j * rows;
+    float a = -INFINITY;
+    int ai = 0x7fffffff;
+    for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x) amax_merge(a, ai, __fmaf_rd(-cb[r], X, zr[r]), r);
+    __shared__ float s1[256];
+    __shared__ int si[256];
+    s1[threadIdx.x] = a, si[threadIdx.x] = ai;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) amax_merge(s1[threadIdx.x], si[threadIdx.x], s1[threadIdx.x + o], si[threadIdx.x + o]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) part[(size_t)j * gridDim.x + blockIdx.x] = s1[0], pidx[(size_t)j * gridDim.x + blockIdx.x] = si[0];
+}
+
+// Order 1: block j (one warp) picks the seed (the parts' largest lower bound, the lowest row on ties) and computes its value by
+// the chain: part[j][0] = bf16 of it, part[j][1] = the seed's row (bits).
+__global__ void __launch_bounds__(32) k_hb_seed(float *part, const int *pidx, int nparts, const uint4 *w, const float *x, int k) {
+    pdl_wait();
+    extern __shared__ float hb_sm[];
+    const int j = blockIdx.x, lane = threadIdx.x, g = lane / 4, t = lane % 4;
+    float a = -INFINITY;
+    int s = 0;
+    for (int p = 0; p < nparts; p++) amax_merge(a, s, part[(size_t)j * nparts + p], pidx[(size_t)j * nparts + p]);
+    float c[4];
+    hm_chain(c, w, [&](int rr) { return rr == 0 ? s : -1; }, x + (size_t)j * k, (size_t)k, k, 1, 0, (uint32_t *)hb_sm);
+    __syncwarp();
+    if (g == 0 && t == 0) part[(size_t)j * nparts] = bf16r(c[0]), part[(size_t)j * nparts + 1] = __int_as_float(s);
+}
+
+// Order 1's candidates: bf16 of the upper bound z + cb |x| (rounded up, + kTiny1) > B, or == B for rows up to the seed's.
+__global__ void k_hb_select1(int *cand, int *count, const float *part, int nparts, const float *z, const float *cb, const float *xn, int rows,
+                             int cap) {
+    pdl_wait();
+    const int j = blockIdx.y;
+    const float X = xn[j], B = part[(size_t)j * nparts], *zr = z + (size_t)j * rows;
+    const int s = __float_as_int(part[(size_t)j * nparts + 1]);
+    for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += gridDim.x * blockDim.x) {
+        const float u = bf16r(__fadd_ru(__fmaf_ru(cb[r], X, zr[r]), kTiny1));
+        if (u > B || (u == B && r <= s)) {
+            const int i = atomicAdd(count + j, 1);
+            if (i < cap) cand[(size_t)j * cap + i] = r;
+        }
+    }
+}
+
+// stbl_hb_bound: cb1[r] = cb[r] + dbeta |w_r| (double, rounded up), a warp a row.
+__global__ void k_hb_bound(float *cb1, const float *cb, const __nv_bfloat16 *w, int rows, int k, double dbeta) {
+    pdl_wait();
+    const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    double w2 = 0;
+    for (int i = lane; i < k; i += 32) {
+        const double a = __bfloat162float(w[(size_t)r * k + i]);
+        w2 += a * a;
+    }
+    for (int o = 16; o > 0; o >>= 1) w2 += __shfl_xor_sync(0xffffffffu, w2, o);
+    if (lane == 0) cb1[r] = __double2float_ru(((double)cb[r] + dbeta * sqrt(w2)) * (1 + 1e-9));
 }
 
 __device__ __forceinline__ float hb_softcap(float v, float softcap, float inv) { return __fmul_rn(tanhf(__fmul_rn(v, inv)), softcap); }
@@ -178,7 +253,7 @@ __global__ void k_hb_reduce1(int *out, const float *val, const int *cand, const 
         float v = s1[0];
         int c = count[j];
         if (softcap > 0.f && cnt > 0) {
-            if (hb_softcap(bf16_below(v), softcap, inv) == hb_softcap(v, softcap, inv)) c = cap + 1;
+            if (hb_softcap(bf16_below(v), softcap, inv) >= hb_softcap(v, softcap, inv)) c = cap + 1;
             v = hb_softcap(v, softcap, inv);
         }
         out[j * 4] = si[0], out[j * 4 + 1] = c, out[j * 4 + 2] = __float_as_int(v), out[j * 4 + 3] = 0;
@@ -202,9 +277,21 @@ void stbl_hb_open_order(const void *head, int rows, int k, int order, float soft
 
 void stbl_hb_open(const void *head, int rows, int k) { stbl_hb_open_order(head, rows, k, 0, 0.f); }
 
+void stbl_hb_bound(const void *head, const float *cb) {
+    HeadBf16 *hb = g_hb_n ? hb_find(head) : nullptr;
+    if (!hb || hb->order != 1 || !cb || hb->cb) throw std::runtime_error("stbl_hb_bound: not an opened head of order 1, no cb, or bound already");
+    const double u = 1.0 / (1 << 24), n = hb->k / 32 + 5, gamma = n * u / (1 - n * u);
+    const double a = (hb->k + 4.0 * ((hb->k + 15) / 16)) * 2 * u, beta = a / (1 - a);
+    if (cudaMalloc(&hb->cb, (size_t)hb->rows * sizeof(float)) != cudaSuccess) throw std::runtime_error("stbl_hb_bound: cudaMalloc");
+    launch(k_hb_bound, GRID(hb->rows, 8), 256, 0, nullptr, hb->cb, cb, (const __nv_bfloat16 *)head, hb->rows, hb->k, beta - gamma);
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) throw std::runtime_error("stbl_hb_bound: the bound's kernel");
+    hb->cb_src = cb;
+}
+
 void stbl_hb_close(const void *head) {
     for (int i = 0; i < g_hb_n; i++)
         if (g_hb[i].head == head) {
+            if (g_hb[i].cb) cudaFree(g_hb[i].cb);
             g_hb[i] = g_hb[--g_hb_n];
             return;
         }
@@ -231,13 +318,24 @@ int stbl_hb_screen(int *out, const float *z, const float *cb, const void *w, con
     const HeadBf16 *hb = hb_find(w);
     if (!hb) return 0;
     if (rows != hb->rows || k != hb->k) throw std::runtime_error("the BF16 output head: a screen of another shape");
+    if (hb->cb) {  // stbl_hb_bound: the head's own widened copy of the caller's cb
+        if (cb != hb->cb_src) throw std::runtime_error("the BF16 output head: a screen with another cb than stbl_hb_bound's");
+        cb = hb->cb;
+    }
     float *part = (float *)scratch;  // stbl_head_screen's layout (stbl_head_screen_scratch)
     float *xn = (float *)(part + (size_t)n * kScreenParts), *val = xn + n;
     int *count = (int *)(val + (size_t)n * cap), *cand = count + n;
     cudaMemsetAsync(count, 0, n * sizeof(int), st);
     stbl_norm_ru(xn, x, n, k, st);
-    launch(k_hb_lo, dim3(kScreenParts, n), 256, 0, st, part, z, cb, xn, rows);
-    launch(k_hb_select, dim3(kScreenParts, n), 256, 0, st, cand, count, part, kScreenParts, z, cb, xn, rows, cap);
+    if (hb->order == 1) {
+        if (cap < kScreenParts) throw std::runtime_error("the BF16 output head of order 1: a screen of fewer than " + std::to_string(kScreenParts) + " candidates");
+        launch(k_hb_lo1, dim3(kScreenParts, n), 256, 0, st, part, cand, z, cb, xn, rows);  // the parts' rows in cand (free until the select)
+        launch(k_hb_seed, n, 32, 16 * kHmStride * 4, st, part, (const int *)cand, kScreenParts, (const uint4 *)w, x, k);
+        launch(k_hb_select1, dim3(kScreenParts, n), 256, 0, st, cand, count, part, kScreenParts, z, cb, xn, rows, cap);
+    } else {
+        launch(k_hb_lo, dim3(kScreenParts, n), 256, 0, st, part, z, cb, xn, rows);
+        launch(k_hb_select, dim3(kScreenParts, n), 256, 0, st, cand, count, part, kScreenParts, z, cb, xn, rows, cap);
+    }
     if (hb->order == 1) {
         launch(k_hb_cand, dim3((unsigned)((cap + 16 * kHmWarps - 1) / (16 * kHmWarps)), n), 32 * kHmWarps, kHmWarps * 16 * kHmStride * 4, st, val,
                (const uint4 *)w, x, k, cand, count, cap, 0, 0.f, 0.f);
