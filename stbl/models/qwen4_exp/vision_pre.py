@@ -46,7 +46,7 @@ _VD = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_VD)
 BACKENDS, backend, MAX_B64, MAX_FRAMES = _VD.BACKENDS, _VD.backend, _VD.MAX_B64, _VD.MAX_FRAMES  # stbl/vision_decode.py
 _gif, _gif_tables, _png, _webp, _jpeg, structure, header_size = _VD._gif, _VD._gif_tables, _VD._png, _VD._webp, _VD._jpeg, _VD.structure, _VD.header_size
-check_b64, check, raw_of = _VD.check_b64, _VD.check, _VD.raw_of
+check_b64 = _VD.check_b64
 _LIBS = None
 
 
@@ -59,9 +59,25 @@ def libs():
     return _LIBS[1]
 
 
+def check(raw, max_px=None):
+    """vision_decode.check_input on this backend: the format, size and frames, and the official loader's bound (Pillow's on pil,
+    none on torchvision). max_px (the processor's longest_edge, what the model gets at most) is not an input bound: a larger
+    image is resized down to it, as the official processor does; the memory it takes is judged when it is prepared
+    (vision_mem.py)"""
+    return _VD.check_input(raw, backend())
+
+
+def raw_of(src, max_px=None):
+    """vision_decode.raw_of's source rules and base64 bound, then check (this file's) on the bytes"""
+    raw = _VD.raw_of(src, None)
+    check(raw)
+    return raw
+
+
 def load(src, max_px=None):
-    """vision_decode.load with this module's libs() and backend()"""
-    return _VD.load(src, max_px, libs, backend)
+    """vision_decode.load with this module's libs() and backend(), after this file's check"""
+    raw_of(src)
+    return _VD.load(src, None, libs, backend)
 
 
 def load_pil(raw):

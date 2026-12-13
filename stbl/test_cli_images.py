@@ -11,7 +11,7 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
   files      what is sent: an image; a symlink to one; 0 bytes, image extension but not an image, a directory, no read
              permission (refused with why, nothing sent); an image without an image extension, a dangling link, a missing file
              (text, nothing said); a non-UTF-8 name; 1 x 1; 4096 x 4096 (the processor's largest) through a whole turn; 4097 x
-             4096 and a file over 32 MiB of base64 (refused with serve's words, the big one not read); animated GIF (refused
+             4096 (sent, resized as the official processor does); a file over 32 MiB of base64 (refused with serve's words, not read); animated GIF (refused
              before decoding); CMYK, 16-bit, alpha, EXIF-rotated, an APNG (sent: what they decode to is serve's)
   message    the content = [images in order, the text without their paths]; 20 images in one line; the same picture twice
   chat       turns with images and text in one conversation = Engine.chat on the same messages; /save, the picture deleted,
@@ -470,9 +470,8 @@ r, said = msg(f"{P['cap.png']} what")
 say("files: 4096 x 4096: sent (16384 image tokens)", isinstance(r, list) and "(4096 x 4096 pixels, resized to 4096 x 4096: 16384 image tokens)" in said, said.strip())
 CAP_CONTENT = r
 r, said = msg(f"{P['over.png']} what")
-serve_err = run(lambda: V.REAL["load"](V.url(open(P["over.png"], "rb").read()), PX.cfg.max_px))
-say("files: 4097 x 4096: refused with serve's words, nothing sent", isinstance(r, ValueError) and str(r) == f"'{P['over.png']}': {serve_err}"
-    and "over the 16777216" in str(r), f"{r} | serve: {serve_err}")
+say("files: 4097 x 4096: sent, resized as the official processor does (4096 x 4096, 16384 image tokens)", isinstance(r, list)
+    and "(4097 x 4096 pixels, resized to 4096 x 4096: 16384 image tokens)" in said, said.strip())
 READ = [0]
 real_open = open
 
@@ -850,8 +849,9 @@ say("--image: with the first message, before the images it names; not with the n
 g = run(lambda: PX.given([P["fake.png"]]))
 g2 = run(lambda: PX.given([os.path.join(IMG, "missing.png")]))
 g3 = run(lambda: PX.given([P["over.png"]]))
-say("--image: not an image / no such file / over the pixels: refused with why", isinstance(g, ValueError) and "not a PNG" in str(g)
-    and isinstance(g2, ValueError) and "no such file" in str(g2) and isinstance(g3, ValueError) and "over the 16777216" in str(g3), f"{g} | {g2} | {g3}")
+say("--image: not an image / no such file: refused with why; 4097 x 4096 taken (resized as the official processor does)",
+    isinstance(g, ValueError) and "not a PNG" in str(g) and isinstance(g2, ValueError) and "no such file" in str(g2)
+    and not isinstance(g3, Exception), f"{g} | {g2} | {g3!r}"[:300])
 
 # ---------------------------------------------------------------- libs: torch missing
 VP = VMOD.VP
@@ -1038,7 +1038,11 @@ t = term(NV, "--image", P["a.png"], "-p", "describe")
 rc = t.wait(60)
 say("terminal: --image on a model without images: exit 2 before the load, why and which models take images", rc == 2
     and "has no vision part" in t.text and "Models that take images" in t.text and "loaded" not in t.text, f"rc {rc}; {time.monotonic() - t0:.1f} s; {t.text[-240:]!r}")
-for name, words in [("over.png", "over the 16777216"), ("fake.png", "not a PNG, JPEG, GIF or WebP"), ("trunc.png", "image: cannot decode")]:
+t = term(CK, "-p", f"what about {P['over.png']}")
+rc = t.wait(60)
+say("terminal: -p with over.png (4097 x 4096): taken, resized to 4096 x 4096 as the official processor does, answered", rc == 0
+    and "resized to 4096 x 4096: 16384 image tokens" in t.text and " loaded" in t.text, f"rc {rc}; {t.text[-200:]!r}")
+for name, words in [("fake.png", "not a PNG, JPEG, GIF or WebP"), ("trunc.png", "image: cannot decode")]:
     t = term(CK, "-p", f"what about {P[name]}")
     rc = t.wait(60)
     say(f"terminal: -p with {name}: serve's words before the model is loaded, exit 1", rc == 1 and words in t.text and " loaded" not in t.text,

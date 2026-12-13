@@ -983,8 +983,14 @@ def main():
 
     bad = []
     for name, data in [("not an image", b"text, not a picture" * 9), ("animated GIF", gif_frames(2, 64, 64)),
-                       ("over the pixels", png_solid(4097, 4096)), ("frame outside its canvas", gif_outside(16, 16, 64, 64, 10, 0))]:
-        t, u = form_errors(data)
+                       ("over the free memory", png_solid(4097, 4096)), ("frame outside its canvas", gif_outside(16, 16, 64, 64, 10, 0))]:
+        keep_av = VMOD.VM.AVAILABLE
+        if name == "over the free memory":  # vision_mem's judgement: 1 GiB available, less than its margin alone
+            VMOD.VM.AVAILABLE = lambda: 1 << 30
+        try:
+            t, u = form_errors(data)
+        finally:
+            VMOD.VM.AVAILABLE = keep_av
         if not (isinstance(t, ValueError) and isinstance(u, ValueError) and str(t) == str(u)):
             bad.append((name, repr(t)[:80], repr(u)[:80]))
     say("tools+images: a picture refused in a tool message is refused with the user message's words (4 kinds)", not bad, bad[:2])

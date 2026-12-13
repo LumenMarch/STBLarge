@@ -221,6 +221,28 @@ def check(raw, max_px=None):
     return w, h
 
 
+# An image is not refused by its size against the processor: the official processors resize a larger image down to their
+# longest_edge. The official loaders' own bound: the Pillow backend's load_image opens the image with PIL, which raises
+# DecompressionBombError above 2 x Image.MAX_IMAGE_PIXELS = 2 x (1024 * 1024 * 1024 // 4 // 3) pixels (PIL/Image.py
+# _decompression_bomb_check); torchvision's decode_image has none. The memory an image takes is judged by vision_mem.py when it
+# is prepared, against the memory free then.
+PIL_MAX_PX = 2 * (1024 * 1024 * 1024 // 4 // 3)
+
+
+def input_bound(backend):
+    """the most pixels an image may have before decoding on backend: PIL's bound on pil, none on torchvision"""
+    return PIL_MAX_PX if backend == "pil" else None
+
+
+def check_input(raw, backend):
+    """check's format, size and frame rules, then input_bound(backend): (width, height); ValueError (a 400)"""
+    w, h = check(raw, None)
+    bound = input_bound(backend)
+    if bound is not None and w * h > bound:
+        raise ValueError(f"image: {w} x {h} = {w * h} pixels, over the {bound} the official Pillow loader takes")
+    return w, h
+
+
 def raw_of(src, max_px=None):
     """the bytes of a data URL or bare base64 string, checked before decoding: at most MAX_B64 characters of base64, and check
     (with max_px: the processor's longest_edge, the largest image it gives the model); ValueError (a 400) naming no content

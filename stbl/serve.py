@@ -1060,6 +1060,7 @@ class Engine:
             self.lib.stbl_reset(self.m)
         if sess.imgs and self.vis is None:  # a conversation restored from its files (session_files.py) before any image request
             self.vis = model_registry.vision_module(CKPT).Images(CKPT, self.lib, self.m)
+            getattr(self.vis, "set_ctx", lambda c: None)(self.ctx)  # the images' memory bounds (vision_mem.py)
         if self.vis is not None:
             self.vis.sync(sess.imgs)  # the engine's image set follows its sequence (a saved state holds none)
         self.cur = sess
@@ -1495,6 +1496,7 @@ class Engine:
             if why:
                 raise ValueError(f"images: {why}")
             self.vis = mod.Images(CKPT, self.lib, self.m)
+            getattr(self.vis, "set_ctx", lambda c: None)(self.ctx)  # the images' memory bounds (vision_mem.py)
         return self.vis.prepare(srcs)
 
     def expand(self, ids, imgs):

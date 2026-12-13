@@ -30,6 +30,9 @@ _spec = importlib.util.spec_from_file_location("stbl_vision_parts", os.path.join
 _VPARTS = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_VPARTS)
 is_image, source_of, sources = _VPARTS.is_image, _VPARTS.source_of, _VPARTS.sources  # the image parts (stbl/vision_parts.py)
+_spec = importlib.util.spec_from_file_location("stbl_vision_mem", os.path.join(HERE, "..", "..", "vision_mem.py"))
+VM = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(VM)  # the images' host memory, one pool with the engine (stbl/vision_mem.py)
 
 
 def missing(ckpt):
@@ -57,8 +60,9 @@ class Image:
 
 
 class Images:
-    """the serve's images: preparation, the tower, the features' cache (least recently used first, within max_bytes), the engine
-    set. lib, m: the engine library (CDLL) and model handle."""
+    """the serve's images: preparation, the tower, the features' cache and the decoded images' (least recently used first, their
+    bytes counted in one pool with the engine's free memory: vision_mem.py; each bounded by a context's worth), the engine set.
+    lib, m: the engine library (CDLL) and model handle; set_ctx(ctx): the server's context (the bounds and the margin)."""
 
     def __init__(self, ckpt, lib, m, max_bytes=2 << 30):
         cfg = json.load(open(os.path.join(ckpt, "config.json")))
@@ -72,10 +76,20 @@ class Images:
         self.lh, self.lw = 3 * int(sec[1]), 3 * int(sec[2])
         self.ckpt, self.lib, self.m = ckpt, lib, m
         self.tower = None
-        self.cache, self.cache_bytes, self.max_bytes = OrderedDict(), 0, max_bytes
-        self.prepared = OrderedDict()  # sha256 of a source -> its Image (decoded once: every turn re-sends a conversation's images)
+        self.pool = VM.Pool(pos=lambda: int(self.lib.stbl_pos(self.m)), lender=VM.Lender(lib, m))
+        self.cache = self.pool.add(VM.Cache(0))  # an image's key -> its features
+        self.prepared = self.pool.add(VM.Cache(0, size=lambda img: img.patches.nbytes))  # a source's sha256 -> its Image (decoded
+        # once: every turn re-sends a conversation's images)
+        self.set_ctx(None)
         self.used = False  # an image set registered in the engine (text-only serving never calls stbl_qv_mm_*)
         self.sig = False   # the library's vision entries typed (on their first use)
+
+    def set_ctx(self, ctx):
+        """the server's context: the margin's positions and the caches' bounds (a context's worth of image rows: the features
+        hidden size x 2 B a position, the decoded images merge^2 patches of C T P P BF16 values a position)"""
+        self.pool.ctx = ctx
+        self.cache.bound = VM.bound_bytes(ctx, self.dim * 2)
+        self.prepared.bound = VM.bound_bytes(ctx, self.cfg.merge ** 2 * 3 * self.cfg.tpatch * self.cfg.patch ** 2 * 2)
 
     def typed(self):
         """the library, its vision entries typed for ctypes (on the first use: a request refused before needs none)"""
@@ -92,22 +106,29 @@ class Images:
         self.sig = True
         return self.lib
 
-    def prepare(self, srcs, keep_bytes=1 << 30):
+    def prepare(self, srcs, keep_bytes=None):
         """sources -> Images (decoded, resized and patched as the official processor does; ValueError: a 400); a source seen before
-        (the same string, on the same image backend) is not decoded again: the latest sources' Images are kept within keep_bytes
-        of pixel values"""
-        out = []
+        (the same string, on the same image backend) is not decoded again. Each one's decode, resize and patches in room for its
+        peak (vision_mem.Pool.room: the free memory, the caches' oldest entries given up, else a 400 saying what it needs);
+        kept for later turns when the pool admits it. keep_bytes: no longer used (the pool bounds the cache)"""
+        out, mine = [], set()
         for s in srcs:
             sk = hashlib.sha256((VP.backend() + "\n" + s).encode()).hexdigest()
             img = self.prepared.get(sk)
             if img is None:
-                p, grid = VP.patches(VP.load(s, self.cfg.max_px), self.cfg)
+                raw = VP.raw_of(s, self.cfg.max_px)
+                w, h = VP.structure(raw)[:2]
+                del raw
+                oh, ow = VP.smart_resize(h, w, self.cfg.patch * self.cfg.merge, self.cfg.min_px, self.cfg.max_px)
+                with self.pool.room(f"decoding and resizing this {w} x {h} image", VM.peak_bytes(VP.backend(), w * h, oh * ow),
+                                    keep=mine | {x.key for x in out}):
+                    p, grid = VP.patches(VP.load(s, self.cfg.max_px), self.cfg)
                 p = np.ascontiguousarray(p)
                 key = hashlib.sha256(p.tobytes() + np.asarray(grid, np.int64).tobytes()).hexdigest()
-                img = self.prepared[sk] = Image(key, grid, p)
-                while len(self.prepared) > 1 and sum(x.patches.nbytes for x in self.prepared.values()) > keep_bytes:
-                    self.prepared.popitem(last=False)
-            self.prepared.move_to_end(sk)
+                img = Image(key, grid, p)
+                if self.pool.admit(self.prepared, p.nbytes, keep=mine):
+                    self.prepared.put(sk, img)
+            mine.add(sk)
             out.append(img)
         return out
 
@@ -150,8 +171,11 @@ class Images:
 
     # ---- the tower
     def features(self, imgs):
-        """BF16 features [n][dim] (numpy uint16) per image, from the cache or one encode of those not in it"""
+        """BF16 features [n][dim] (numpy uint16) per image, from the cache or one encode of those not in it; kept for later turns
+        when the pool admits them (the request's own images are not given up for that)"""
+        keep = {i.key for i in imgs}
         todo = [i for i in imgs if i.key not in self.cache]
+        got = {}
         if todo:
             if self.tower is None:
                 err = ctypes.create_string_buffer(512)
@@ -169,17 +193,11 @@ class Images:
             k = 0
             for i in uniq:
                 t = self.tokens(i)
-                self.cache[i.key] = out[k:k + t]
-                self.cache_bytes += out[k:k + t].nbytes
+                got[i.key] = out[k:k + t]
+                if self.pool.admit(self.cache, got[i.key].nbytes, keep=keep):
+                    self.cache.put(i.key, got[i.key])
                 k += t
-        res = []
-        for i in imgs:
-            self.cache.move_to_end(i.key)
-            res.append(self.cache[i.key])
-        while self.cache_bytes > self.max_bytes and len(self.cache) > len(imgs):
-            _, v = self.cache.popitem(last=False)
-            self.cache_bytes -= v.nbytes
-        return res
+        return [got[i.key] if i.key in got else self.cache.get(i.key) for i in imgs]
 
     # ---- the engine's set
     def add(self, span, feats=None):
