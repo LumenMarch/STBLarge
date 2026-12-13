@@ -250,13 +250,16 @@ class Pictures:
             with open(p, "rb") as f:
                 raw = f.read()
             VP.check_b64(4 * ((len(raw) + 2) // 3))
-            w, h = VP.check(raw, c.max_px)
-            rh, rw = VP.smart_resize(h, w, c.patch * c.merge, c.min_px, c.max_px)
+            if hasattr(VP, "picture"):  # the model's own sizes: picture(raw, cfg) -> (w, h, resized w, resized h, image tokens)
+                w, h, rw, rh, n = VP.picture(raw, c)
+            else:
+                w, h = VP.check(raw, c.max_px)
+                rh, rw = VP.smart_resize(h, w, c.patch * c.merge, c.min_px, c.max_px)
+                n = VP.image_tokens((1, rh // c.patch, rw // c.patch), c)
         except OSError as e:
             raise ValueError(f"'{p}': {e.strerror or type(e).__name__}") from None
         except ValueError as e:
             raise ValueError(f"'{p}': {e}") from None
-        n = VP.image_tokens((1, rh // c.patch, rw // c.patch), c)
         kind = "png" if raw[:4] == b"\x89PNG" else "gif" if raw[:3] == b"GIF" else "webp" if raw[:4] == b"RIFF" else "jpeg"
         part = {"type": "image_url", "image_url": {"url": f"data:image/{kind};base64," + base64.b64encode(raw).decode()}}
         return part, f"Added image '{p}' ({w} x {h} pixels, resized to {rw} x {rh}: {n} image tokens)"

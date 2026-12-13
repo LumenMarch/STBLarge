@@ -325,6 +325,16 @@ with patched(model_registry, "vision_module", lambda ck: _PVM if os.path.realpat
 say("models: a vision module's own settings file (processor_config.json): the terminal takes the image, not the text",
     PP.why is None and isinstance(pp_r, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in pp_r),
     (PP.why, repr(pp_r)[:160]))
+# a vision_pre with its own sizes (picture(raw, cfg): GLM-5.3-Flash's canvas) gives the line's numbers; one without: smart_resize's
+_PVP = types.SimpleNamespace(**{k: getattr(_VM0.VP, k) for k in dir(_VM0.VP) if not k.startswith("__")},
+                             picture=lambda raw, c: (*_VM0.VP.check(raw, c.max_px), 112, 56, 8))
+_PVM2 = types.SimpleNamespace(VP=_PVP, missing=_PVM.missing, image_config=_PVM.image_config)
+with patched(model_registry, "vision_module", lambda ck: _PVM2 if os.path.realpath(ck) == os.path.realpath(PCK) else _vm_real(ck)):
+    pq_r = run(lambda: chat_cli.Pictures(PCK).take(P["a.png"]))
+px_r = run(lambda: PX.take(P["a.png"]))
+say("models: a vision_pre's own picture() gives the terminal's sizes; Qwen's smart_resize otherwise",
+    isinstance(pq_r, tuple) and "resized to 112 x 56: 8 image tokens" in pq_r[1] and isinstance(px_r, tuple) and ": 8 image tokens" not in px_r[1],
+    (repr(pq_r)[-80:], repr(px_r)[-80:]))
 
 
 def msg(text, pics=None, extra=()):
