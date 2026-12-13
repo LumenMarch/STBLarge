@@ -198,9 +198,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const char *hr = getenv("STBL_CACHE_HEADROOM_GIB"), *rs = getenv("STBL_CACHE_RESERVE_GIB");
         const double clr = cl_pf_load_reserve_gib(m, m->lwp ? m->lwp->cap : 0);  // STBL_CLUSTER_WORKER set at the load: room for a split prefill's buffers (core/cluster.cu)
         const double pfr = pff_load_reserve_gib();  // STBL_PF_FAST set at the load: room for cuBLAS and its arena (core/pf_fast.cu)
-        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0) + pfr + clr;
+        const double vrr = m->recipe->load_reserve_gib(m, dir);  // the recipe's own later allocations (a vision tower)
+        const double head = (hr && hr[0] ? atof(hr) : kTurboBaseGiB + (double)ctx * kHostPerPos / (1LL << 30)) + (rs && rs[0] ? atof(rs) : 0.0) + pfr + clr + vrr;
         if (pfr > 0) fprintf(stderr, "stbl: STBL_PF_FAST: %.2f GiB kept out of the expert cache for cuBLAS and its arena\n", pfr);
         if (clr > 0) fprintf(stderr, "stbl: cluster: %.2f GiB kept out of the expert cache for a split prefill's buffers\n", clr);
+        if (vrr > 0) fprintf(stderr, "stbl: %s: %.2f GiB kept out of the expert cache for the vision tower\n", m->recipe->name(), vrr);
         head_gib = head;
         const int64_t room = (int64_t)(avail_kb << 10) - (int64_t)(head * (1LL << 30));
         slots = (int)std::max<int64_t>(0, room / (int64_t)expert_bytes);
