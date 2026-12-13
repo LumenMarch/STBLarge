@@ -13,7 +13,7 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
              request twice -> same output; another picture of the same size -> another; text-only requests never call the
              vision entries
   reuse      a follow-up resumes by tokens with the same picture and answers as a fresh run; another picture does not resume
-  gate       without images_checked in model.json an image request is a 400 naming it; load_env {} through serve.image_load_env
+  gate       model.json marks the checkpoint images_checked; without the mark an image request is a 400 naming it; load_env {} through serve.image_load_env
              (no load-time reservation unless the user sets STBL_GLM_IMAGES=1)
   tower      opened on the first image only: with the memory free short of stbl_gv_need_bytes a 400 naming --reserve and
              STBL_GLM_IMAGES=1; with STBL_GLM_IMAGES=1 (the load's reservation) opened without that check; the answers of a
@@ -209,7 +209,9 @@ def main():
         # ---- gate
         env = serve.image_load_env(CK), serve.image_load_env(CK, 2)
         say("gate: load_env through serve.image_load_env is empty (no load-time reservation)", env == ({}, {}), env)
-        model_registry.entry = real_entry
+        say("gate: model.json marks GLM-5.3-Flash images_checked", real_entry("glm5_next", CK).get("images_checked") is True,
+            real_entry("glm5_next", CK).get("images_checked"))
+        model_registry.entry = lambda t, ck: {k: v for k, v in real_entry(t, ck).items() if k != "images_checked"}
         try:
             r = run(lambda: chat(make(CK), q))
             env0 = serve.image_load_env(CK)
