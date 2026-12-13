@@ -25,7 +25,8 @@ docker run --rm --gpus all --init --hostname stblarge \
   -p 127.0.0.1:8008:8008 \
   -v "$M:$M:ro" \
   -v ~/.cache/stblarge:/home/stbl/.cache/stblarge \
-  stblarge serve "$M" --host 0.0.0.0 --port 8008 --no-download --no-convert
+  -e HF_HUB_OFFLINE=1 \
+  stblarge serve "$M" --host 0.0.0.0 --port 8008
 ```
 
 The server answers on `http://127.0.0.1:8008`. The same with Docker Compose:
@@ -42,6 +43,7 @@ STBL_MODEL="$M" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose up
 | `--security-opt seccomp=docker/seccomp-io_uring.json` | The engine reads weights through io_uring, which Docker's default seccomp profile blocks. This file is Docker's default profile plus the three io_uring system calls. Without it the load stops with `io_uring_setup failed: Operation not permitted (errno 1)`. |
 | `--ulimit memlock=-1` | io_uring registers its read buffers as locked memory. Docker's default limit is 8 MiB, too small for them: the engine then says so and reads without registered buffers. |
 | `-v "$M:$M:ro"` | The weights, read-only, at the same path as on the host. If the model's files are symbolic links (a Hugging Face cache), also mount the directories they point into, at the same paths. If your files are readable only through a group, add `--group-add GID`. |
+| `-e HF_HUB_OFFLINE=1` | Nothing is downloaded from Hugging Face. |
 | `-v ~/.cache/stblarge:…` | The read-speed calibration (`calib.json`), the expert list the server warms its cache from, and saved prompt prefixes. Without it all three start over each time. |
 | `--hostname stblarge` | The calibration is kept per host name, and Docker gives each container a new one. Without this flag, each start measures again (about 1 s) and adds an entry. |
 | `--user "$(id -u):$(id -g)"` | Files written to the mounts belong to you. |
@@ -49,6 +51,10 @@ STBL_MODEL="$M" STBL_UID=$(id -u) STBL_GID=$(id -g) docker compose up
 | `--host 0.0.0.0`, `-p 127.0.0.1:8008:8008` | The server listens on 127.0.0.1 by default, which is the container's own. Publish to 127.0.0.1 on the host; open it wider only with `--api-key`. |
 
 Not needed: `--privileged`, `--ipc=host`, `--shm-size`, extra capabilities.
+
+## Converted copies
+
+A model that needs conversion reads its converted copies from the directories beside `M` (`M` followed by the copy's suffix, such as `M.f11`). With `M` mounted read-only, the server cannot make them. When they are missing, it runs from the model's original weights, more slowly than the published speeds, and says so in a notice at each start, in its `listening on` line, and in the `warning` field of `/health`. For the full speed, run `stblarge convert "$M"` once on the host, then also mount each copy at the same path (`-v "$M.f11:$M.f11:ro"`, one for each copy the notice names).
 
 ## Memory
 
@@ -68,4 +74,4 @@ The container gave the same tokens as the host, and its decode speed was within 
 
 ## A repo id instead of a directory
 
-To give a repo id, also mount the Hugging Face cache (`-v ~/.cache/huggingface:/home/stbl/.cache/huggingface`) and leave out `--no-download --no-convert`. A model already in the cache needs no network, and the cache can be mounted read-only. To download a model, or to make the copies a model needs, mount the cache writable on a drive with room. The copies are written beside the checkpoint, inside the cache. A stopped download goes on from where it stopped.
+To give a repo id, also mount the Hugging Face cache (`-v ~/.cache/huggingface:/home/stbl/.cache/huggingface`). A model already in the cache needs no network, and the cache can be mounted read-only (copies not made there are then not made, as above). To download a model, leave out `-e HF_HUB_OFFLINE=1`. To download a model, or to make the copies a model needs, mount the cache writable on a drive with room. The copies are written beside the checkpoint, inside the cache. A stopped download goes on from where it stopped.
