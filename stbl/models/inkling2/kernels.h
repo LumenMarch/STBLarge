@@ -69,6 +69,10 @@ void stbl_ik_softmax_test(float *out, const float *z, int rows, int n, cudaStrea
 // tiles of -W keys by two accumulators in turn), then rounded to BF16; a probe of the official order at a key count.
 void stbl_ik_pv_tree_test(float *o, const float *p, const float *vc, int Sk, int heads, int kv_heads, int D, int W, int tile, int comb,
                           cudaStream_t st);
+// The same in a GEMV order (kernels_attn.cu ik_pv_gemv_probe: W partials over runs of V keys, fm the product's rounding, groups of G
+// partials by xor halving, then the groups by `cross`); a probe of cuBLAS's gemvx order at long key counts.
+void stbl_ik_pv_gemv_test(float *o, const float *p, const float *vc, int Sk, int heads, int kv_heads, int D, int W, int V, int fm, int G, int cross,
+                          cudaStream_t st);
 // The output gate: u = bf16(o sigmoid(g)), sigmoid = 1 / (1 + exp(-g)).
 void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream_t st);
 // One-query attention calls (arm 3) whose key count has no class read on the machine (arm 1 taken instead), since load.

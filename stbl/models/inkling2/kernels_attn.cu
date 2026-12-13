@@ -377,6 +377,52 @@ __global__ void ik_pv(float *o, const float *p, const float *vc, int Sq, int Sk,
     o[i] = bf16r(arm == 3 ? (W < 0 ? ik_tile2_dot(ab, Sk, -W) : ik_tree_dot(ab, Sk, W, tile, comb)) : ik_dot(ab, Sk, arm));
 }
 
+// A probe of GEMV orders for one query's p v (stbl_ik_pv_gemv_test): W partials, partial l takes the runs of V keys l, l + W, l + 2W, ...
+// (run c = keys cV .. cV + V - 1) into its fp32 sum from 0, each product by fma (fm 0), by a rounded product then an add (fm 1), or a
+// run summed from 0 first and then added (fm 2); then groups of G consecutive partials by xor halving G / 2, ..., 1 as the first of
+// them sees it, and the W / G group sums in order (cross 0), by xor halving (1) or by doubling offsets 1, 2, ... (2). W <= 256.
+__global__ void ik_pv_gemv_probe(float *o, const float *p, const float *vc, int Sk, int heads, int kvh, int D, int W, int V, int fm, int G,
+                                 int cross) {
+    pdl_wait();
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (size_t)heads * D) return;
+    const int d = (int)(i % D), h = (int)(i / D), kh = h / (heads / kvh);
+    const float *pr = p + (size_t)h * Sk;
+    float part[256];
+    for (int l = 0; l < W; l++) {
+        float acc = 0.f;
+        for (int c = l; (size_t)c * V < (size_t)Sk; c += W) {
+            float run = 0.f;
+            for (int e = 0; e < V && c * V + e < Sk; e++) {
+                const int k = c * V + e;
+                const float a = pr[k], b = vc[((size_t)k * kvh + kh) * D + d];
+                if (fm == 2) run = __fmaf_rn(a, b, run);
+                else acc = fm ? __fadd_rn(acc, __fmul_rn(a, b)) : __fmaf_rn(a, b, acc);
+            }
+            if (fm == 2) acc = __fadd_rn(acc, run);
+        }
+        part[l] = acc;
+    }
+    for (int g = 0; g < W; g += G)
+        for (int off = G / 2; off > 0; off /= 2)
+            for (int l = 0; l < off; l++) part[g + l] = __fadd_rn(part[g + l], part[g + l + off]);
+    const int n = W / G;
+    if (cross == 0) {
+        float r = part[0];
+        for (int g = 1; g < n; g++) r = __fadd_rn(r, part[g * G]);
+        o[i] = bf16r(r);
+        return;
+    }
+    if (cross == 1) {
+        for (int off = n / 2; off > 0; off /= 2)
+            for (int g = 0; g < off; g++) part[g * G] = __fadd_rn(part[g * G], part[(g + off) * G]);
+    } else {
+        for (int off = 1; off < n; off *= 2)
+            for (int g = 0; g + off < n; g += 2 * off) part[g * G] = __fadd_rn(part[g * G], part[(g + off) * G]);
+    }
+    o[i] = bf16r(part[0]);
+}
+
 // The official orders for one query (torch's BF16 matmuls at M = 1, read by s3k for 1..kIk*1Class_N keys): the class of Sk keys, 0 =
 // not read or no closed form (the caller takes arm 1 and counts it). Past the table: odd Sk as the table's last odd, multiples of 8 as
 // its last one, other even Sk as its last even key count that is not a multiple of 8, except where s3o2's trees (every even count
@@ -640,6 +686,14 @@ void stbl_ik_pv_tree_test(float *o, const float *p, const float *vc, int Sk, int
                           cudaStream_t st) {
     if (Sk <= 0 || W == 0 || W > 32 || W < -4096 || tile <= 0 || kv_heads <= 0 || heads % kv_heads) throw std::runtime_error("stbl_ik_pv_tree_test: bad arguments");
     launch(ik_pv, (unsigned)GRID((size_t)heads * D, 256), 256, 0, st, o, p, vc, 1, Sk, heads, kv_heads, D, 0, 0, 3, W, tile, comb);
+}
+
+void stbl_ik_pv_gemv_test(float *o, const float *p, const float *vc, int Sk, int heads, int kv_heads, int D, int W, int V, int fm, int G, int cross,
+                          cudaStream_t st) {
+    const bool pow2 = W > 0 && !(W & (W - 1)) && G > 0 && !(G & (G - 1));
+    if (Sk <= 0 || !pow2 || W > 256 || G > W || V < 1 || V > 64 || fm < 0 || fm > 2 || cross < 0 || cross > 2 || kv_heads <= 0 || heads % kv_heads)
+        throw std::runtime_error("stbl_ik_pv_gemv_test: bad arguments");
+    launch(ik_pv_gemv_probe, (unsigned)GRID((size_t)heads * D, 256), 256, 0, st, o, p, vc, Sk, heads, kv_heads, D, W, V, fm, G, cross);
 }
 
 void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream_t st) {
