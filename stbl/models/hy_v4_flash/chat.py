@@ -3,7 +3,8 @@ that the engine needs no jinja2 at run time; stbl/test_hy4_chat.py renders the o
 transformers' apply_chat_template sets it up) on a set of conversations and checks the two agree to the character.
 
 Differences from the template, on input the template refuses or the engine does not take: videos raise (images are taken);
-a tool call's `arguments` given as a JSON string is parsed first (the template needs a mapping); the
+an image_url part without its image_url raises ValueError (the template renders it as an image with no picture:
+check_image_parts); a tool call's `arguments` given as a JSON string is parsed first (the template needs a mapping); the
 fallback_strategy / add_vision_id switches are not offered.
 
 thinking_mode: the engine's "chat" is reasoning_effort "no_think" (what the DeepSeek suite's thinking_mode="chat" is to
@@ -39,6 +40,24 @@ def _is_mapping(x):
 def is_image(item):
     """the template's image test (render_content): 'image' in item or 'image_url' in item or item.type in ['image', 'image_url']"""
     return _is_mapping(item) and ("image" in item or "image_url" in item or item.get("type") in ("image", "image_url"))
+
+
+def check_image_parts(messages):
+    """A part of type "image_url" without an "image_url" (or "image") key has no source: ValueError (a 400) naming the message
+    and the part. The template renders it as an image (its test looks at the type), so it would reach the image count with no
+    picture; refused here first, stricter than the template. Tool outputs' parts are checked the same way."""
+    def walk(content, where):
+        if isinstance(content, (list, tuple)):
+            for j, item in enumerate(content):
+                if _is_mapping(item):
+                    if item.get("type") == "image_url" and "image_url" not in item and "image" not in item:
+                        raise ValueError(f"{where}, part {j}: an image_url part without its image_url (send the image as "
+                                         '{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}})')
+                    if "output" in item:
+                        walk(item["output"], f"{where}, part {j}'s output")
+    for i, m in enumerate(messages or []):
+        if _is_mapping(m):
+            walk(m.get("content"), f"message {i}")
 
 
 def render_content(content):
@@ -157,6 +176,7 @@ def encode(messages, reasoning_effort="high", tools=None, add_generation_prompt=
     """chat_template.jinja's text for messages (OpenAI-style dicts) and tools."""
     if reasoning_effort not in EFFORTS:
         raise ValueError(f"reasoning_effort error : {reasoning_effort}, should be no_think/high/max")
+    check_image_parts(messages)
     if preserved_thinking is None:
         preserved_thinking = bool(tools)
     msgs = merge_tool_responses(messages)
