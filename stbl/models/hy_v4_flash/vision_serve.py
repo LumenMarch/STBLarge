@@ -20,6 +20,8 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
+import time
 from collections import OrderedDict
 
 import numpy as np
@@ -193,9 +195,11 @@ class Images:
                 raise ValueError(f"image: opening the vision tower takes about {n / VM.GIB:.2f} GiB (its weights and the largest encode); "
                                  f"{max(f, 0) / VM.GIB:.2f} GiB is free now (after {VM.margin_text()} kept for the engine): start the "
                                  "server with a larger --reserve, or with STBL_HY_IMAGES=1 to keep it out of the expert cache at the load")
+        t0 = time.time()
         self.tower = self.typed().stbl_hv_open(self.ckpt.encode(), err, 512)
         if not self.tower:
             raise RuntimeError(f"vision tower: {err.value.decode()}")
+        print(f"stbl: hy_v4_flash: the vision tower opened on the first image in {time.time() - t0:.2f} s", file=sys.stderr, flush=True)
 
     def features(self, imgs):
         """BF16 features [n][dim] (numpy uint16) per image, from the cache or an encode of each one not in it (one image an encode:
