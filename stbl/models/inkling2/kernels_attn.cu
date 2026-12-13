@@ -427,9 +427,9 @@ __global__ void ik_pv_gemv_probe(float *o, const float *p, const float *vc, int 
 // not read or no closed form (the caller takes arm 1 and counts it). Past the table: odd Sk as the table's last odd, multiples of 8 as
 // its last one, other even Sk as its last even key count that is not a multiple of 8, except where s3o2's trees (every even count
 // 938..1598, then 1602..16,386 sparsely) show another order: q k the tensor-core chain (6) from 940 keys, p v 9 = (8, Sk, 1) past
-// kIkPv1W8 keys (2050 and 4098 read so, 1500 the table's class). p v at multiples of 8 past kIkPv1Gemv keys: s3r's cuBLAS logs show
+// kIkPv1W8 keys (s3s read the trees: 2038 the table's class, 2042 and 2046 (8, Sk, 1); 2050 and 4098 too). p v at multiples of 8 past kIkPv1Gemv keys: s3r's cuBLAS logs show
 // the tensor-core GEMM at 16,384 keys and from 24,576 a GEMV kernel (gemvx, no workspace: no split-K), taken as class 9 (s3t checks).
-constexpr int kIkPv1W8 = 2048, kIkPv1Gemv = 16384;
+constexpr int kIkPv1W8 = 2040, kIkPv1Gemv = 16384;
 int ik_attn1_class(const unsigned char *tab, int n, int Sk) {
     if (Sk < 1) return 0;
     if (Sk <= n) return tab[Sk - 1];
