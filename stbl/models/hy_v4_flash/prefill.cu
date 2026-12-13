@@ -28,8 +28,10 @@ void HyRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     const int S = p.sub;
     const size_t H = (size_t)c.hc * c.dim;
     f.n = n;
+    const HyMm *mx = hy_mm_begin(m);  // the sequence's images (images.cu)
+    const int img = mx ? mx->img : -1, vid = mx ? mx->vid : -1;
     f.mask.assign(n, 1);
-    for (int j = 0; j < n; j++) s.history.push_back(tokens[j]), f.mask[j] = tokens[j] != h.eng_pad;
+    for (int j = 0; j < n; j++) s.history.push_back(tokens[j]), f.mask[j] = tokens[j] != h.eng_pad && tokens[j] != img && tokens[j] != vid;
     const int nl = (int)h.eng_layers.size(), per = (h.eng_ngram - 1) * h.eng_heads;
     f.eng_done.reset(new std::atomic<uint8_t>[std::max(1, nl * n)]());
     if (nl) {
@@ -60,6 +62,7 @@ void HyRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
         } else {
             stbl_pf_embed(f.S + j0 * H, m->embed, p.tok_dev + j0, c.dim, c.hc, sn, m->st);
         }
+        if (mx && mx->mm) stbl_qv_mm_embed(mx->mm, f.S + j0 * H, m->pos + j0, sn, c.dim, c.hc, m->st);  // image tokens: their features
     }
 }
 

@@ -53,6 +53,8 @@ class HyRecipe final : public Recipe {
     void pf_final(stbl_model *m, PfState &p, int j) override;
     void pf_end(stbl_model *m, PfState &p, bool ok) override;
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override;  // models/hy_v4_flash/dfly.cu
+    void close(stbl_model *m) override { hy_mm_close(m); }                                      // models/hy_v4_flash/images.cu
+    double load_reserve_gib(const stbl_model *m, const std::string &dir) const override;        // models/hy_v4_flash/load.cu
 };
 
 // sigmoid scores in fp32 (the reference's fp32 router), top k of score + bias, w = s / (sum + 1e-20) * routed_scaling_factor on
@@ -70,14 +72,18 @@ RouterSpec HyRecipe::router(const CkptMeta &g) const {
 }
 
 // The tokens' history (Engram) and padding mask, their Engram rows read in the background, the embeddings into every copy of
-// the stream (HYV4FlashTextModel.forward: inputs_embeds expanded to hc_mult streams).
+// the stream (HYV4FlashTextModel.forward: inputs_embeds expanded to hc_mult streams); the image tokens' features in their place
+// (images.cu).
 void HyRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const Cfg &c = m->c;
     HyState &s = *hy_of(m);
+    const HyMm *mx = hy_mm_begin(m);
+    const int img = mx ? mx->img : -1, vid = mx ? mx->vid : -1;
     s.eng_mask.assign(n, 1);
     for (int j = 0; j < n; j++) {
         s.history.push_back(tokens[j]);
-        s.eng_mask[j] = tokens[j] != s.c.eng_pad;  // build_engram_inputs: the padding token owns no n-gram
+        // build_engram_inputs: the padding, image and video tokens own no n-gram
+        s.eng_mask[j] = tokens[j] != s.c.eng_pad && tokens[j] != img && tokens[j] != vid;
     }
     s.n_last = n;
     s.post_def = false;
@@ -85,6 +91,7 @@ void HyRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const size_t H = (size_t)c.hc * c.dim;
     embed_rows(m, tokens, n);
     for (int j = 0; j < n; j++) stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
+    if (mx && mx->mm) stbl_qv_mm_embed(mx->mm, m->h, m->pos, n, c.dim, c.hc, m->st);  // image tokens: their features (masked_scatter)
 }
 
 // STBL_ENGRAM_URING: the Engram batch once layer 0's front half is queued (as DeepSeek-V4.1's: submitted at the forward's start,

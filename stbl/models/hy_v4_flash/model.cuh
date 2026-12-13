@@ -3,6 +3,7 @@
 #include "engram_hash.h"
 #include "kernels.h"
 #include "res_io.h"  // STBL_F12_RES's reading and checks (res_io.cpp, its own compile unit)
+#include "vision.h"  // the vision tower's need at the load (vision_tower.cpp); the sequence's images (../qwen4_exp/vision_mm.cpp)
 #elif STBL_MODEL_PART == STBL_PART_TYPES
 #include "state.h"
 #elif STBL_MODEL_PART == STBL_PART_ACCESS
@@ -10,6 +11,7 @@
 #elif STBL_MODEL_PART == STBL_PART_RECIPE
 #include "../../core/wv12_format.h"
 #include "experts.cu"
+#include "images.cu"  // the sequence's images: their features, 3-D positions and Engram mask
 #include "attn_mla.cu"
 #include "engram.cu"
 #include "recipe.cu"
