@@ -104,6 +104,7 @@ class Images:
             return self.lib
         V, I, P = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
         sig = {"stbl_hv_open": ([P, P, I], V), "stbl_hv_encode": ([V, V, V, I, V, V, P, I], I), "stbl_hv_need_bytes": ([P, ctypes.c_long, V, P, I], I),
+               "stbl_hv_close": ([V], None),
                "stbl_qv_mm_add": ([V, I, I, I, I, I, I, I, I, I, V, P, I], I), "stbl_qv_mm_cut": ([V, I], None),
                "stbl_qv_mm_done": ([V, I], None), "stbl_qv_mm_drop": ([V], None), "stbl_qv_mm_count": ([V], I),
                "stbl_qv_mm_pos": ([V, I, V], I)}
@@ -264,3 +265,11 @@ class Images:
     def drop(self):
         if self.used:
             self.typed().stbl_qv_mm_drop(self.m)
+
+    def close(self):
+        """before the model's stbl_close (serve.py's exit, the terminal's end): the image set dropped and the vision tower closed (its
+        device and host memory back, its ledger to zero); a later image opens the tower again"""
+        self.drop()
+        if self.tower is not None:
+            self.typed().stbl_hv_close(self.tower)
+            self.tower = None

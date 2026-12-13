@@ -23,6 +23,7 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
   input bound  the Pillow backend: exactly PIL's bound (178,956,970 pixels) taken, one more a 400; torchvision: no bound; 4092 x 4096
                taken and resized to 2048 x 2016 (the official grid 128 x 126); counter-example: the processor's longest_edge as the
                input bound refuses it
+  close        Images.close(): the image set dropped, the tower closed (stbl_hv_close, its handle empty); the next image opens it again
   terminal     chat_cli.Pictures: an image path in a typed message goes as an image part (vision_serve.image_config reads
                processor_config.json)
 Exit status 0 only when every check passes and every counter-example is caught."""
@@ -67,6 +68,10 @@ class FakeLibH(TV.FakeLibV):
     def stbl_hv_open(self, d, err, n):
         self.vcalls += 1
         return 9
+
+    def stbl_hv_close(self, t):
+        self.vcalls += 1
+        self.closes = getattr(self, "closes", 0) + 1
 
     def stbl_hv_need_bytes(self, d, patches, out, err, n):
         o = (ctypes.c_longlong * 2).from_address(ctypes.cast(out, ctypes.c_void_p).value)
@@ -318,6 +323,16 @@ def main():
         say("memory: with the user's STBL_HY_IMAGES=1 the tower opens without the check (the load kept its memory)", not isinstance(r, Exception), repr(r)[:160])
     finally:
         MEM.AVAILABLE = keep_av
+
+    # ---- close: before the model's stbl_close the set dropped and the tower closed; a later image opens it again
+    e = make_()
+    chat(e, q)
+    opened = e.vis.tower
+    e.vis.close()
+    closed = e.vis.tower is None and getattr(e.fake, "closes", 0) == 1 and e.fake.mm == []
+    chat(e, [{"role": "user", "content": [img(B), {"type": "text", "text": "again"}]}])
+    say("close: the set dropped and the tower closed (its handle empty); the next image opens it again", opened is not None and closed
+        and e.vis.tower is not None, (opened, getattr(e.fake, "closes", 0), e.vis.tower))
 
     # ---- the image libraries' install command: this model's group
     hint = VM.VP._VD.install_hint(["torchvision"], VM.VP.PIP_GROUP)
