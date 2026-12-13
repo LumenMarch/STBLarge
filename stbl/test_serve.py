@@ -5662,6 +5662,114 @@ def check_spill(ckpt):
         and len(lines) == 1 and "--parallel N" in lines[0], f"unset: {dflt[0]}, unset with --parallel 4: {dflt[1]} ({lines}), 0: {dflt[2]}, 2 with --parallel 4: {dflt[3]}")
 
 
+def flip_token_byte(path):
+    """One byte of a saved stand-in state changed, in the middle of its token ids (its header and length unchanged)."""
+    b = bytearray(open(path, "rb").read())
+    k = int.from_bytes(b[8:16], "little")
+    i = 16 + 4 * (k // 2)
+    b[i] ^= 1
+    open(path, "wb").write(bytes(b))
+
+
+def check_checksums(ckpt):
+    """The files kept across restarts carry their sha256: a prefix snapshot whose bytes changed (its header and length as they were)
+    is not used and the prefix is prefilled again, the output as with no snapshot; a /slots save likewise is refused (400, save it
+    again); each says so in a line. A snapshot saved before the checksum is not used (prefilled again, then saved with one); a
+    /slots save from before it is restored as it is, with a line."""
+    import hashlib
+    from unittest import mock
+
+    import serve
+    import session_files
+    req = {"messages": [SYS, {"role": "user", "content": "hi there"}], "max_tokens": 8}
+    want = chat(make_engine(ckpt), dict(req))[0]  # no snapshot anywhere: the output a snapshot must not change
+    state = tempfile.mkdtemp(prefix="stbl-test-sums-")
+
+    def engine(lines):
+        e = make_engine(ckpt)
+        e.state_dir = state
+        e.prefixes.clear()
+        with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+            e.load_prefixes()
+        return e
+    first = make_engine(ckpt)
+    first.state_dir = state
+    chat(first, dict(req))
+    first.save_prefixes()
+    d = first.prefix_dir()
+    own = json.load(open(os.path.join(d, "owner.json")))
+    bins = sorted(f for f in os.listdir(d) if f.endswith(".bin"))
+    ok_saved = len(bins) == 1 and own.get("sha256", {}).get(bins[0][:-4]) == session_files.sha256_of(np.fromfile(os.path.join(d, bins[0]), np.uint8))
+    flip_token_byte(os.path.join(d, bins[0]))
+    lines = []
+    e = engine(lines)
+    n_read = len(e.prefixes)
+    out, st = chat(e, dict(req))
+    said = [x for x in lines if "does not match its checksum" in x and bins[0] in x]
+    say("sums.prefix_changed", ok_saved and n_read == 0 and len(said) == 1 and st["how"] == "fresh, prefix new" and out == want,
+        f"saved with its sha256 {ok_saved}; after one byte changed: {n_read} read, {said}, {st['how']!r}, ids equal {out == want}")
+    sums = own["sha256"]
+    with mock.patch.object(session_files, "sha256_of", lambda buf: sums[bins[0][:-4]]):  # counter-example: the check skipped
+        e2 = engine([])
+        out2, st2 = chat(e2, dict(req))
+    caught("sums.prefix_unchecked", st2["how"] == "fresh, prefix hit" and out2 != want,
+           f"without the check the changed snapshot is used: {st2['how']!r}, ids equal {out2 == want}")
+    flip_token_byte(os.path.join(d, bins[0]))  # (the byte back: the snapshot as it was saved)
+    own.pop("sha256")  # a snapshot saved before the checksum
+    json.dump(own, open(os.path.join(d, "owner.json"), "w"))
+    lines = []
+    e3 = engine(lines)
+    out3, st3 = chat(e3, dict(req))
+    e3.save_prefixes()
+    e4 = engine([])
+    out4, st4 = chat(e4, dict(req))
+    said3 = [x for x in lines if "has no checksum" in x and bins[0] in x]
+    say("sums.prefix_old_file", len(said3) == 1 and st3["how"] == "fresh, prefix new" and out3 == want and st4["how"] == "fresh, prefix hit"
+        and out4 == want, f"{said3}; then {st3['how']!r}, saved with its checksum: next start {st4['how']!r}, ids equal {out3 == want and out4 == want}")
+    # /slots saves
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    keep_dir = serve.Handler.slot_dir
+    serve.Handler.slot_dir = os.path.join(tempfile.mkdtemp(prefix="stbl-test-sums-slots-"), "slots")
+    try:
+        m1 = [SYS, {"role": "user", "content": "first question"}]
+        c, r1 = h.post("/v1/chat/completions", {"messages": m1, "max_tokens": 12, "conversation_id": "c1"})
+        m2 = m1 + [r1["choices"][0]["message"], {"role": "user", "content": "second question"}]
+        ref = make_engine(ckpt)
+        ref.chat({"messages": m1, "max_tokens": 12}, "r1", None)
+        want2 = ref.chat({"messages": m2, "max_tokens": 12}, "r1", None)[0]
+        c1, _ = h.post("/slots/c1?action=save", {"filename": "s1"})
+        base = os.path.join(serve.Handler.slot_dir, "s1")
+        rec = json.load(open(base + ".json"))
+        good = open(base + ".state", "rb").read()
+        flip_token_byte(base + ".state")
+        lines = []
+        with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+            c2, e2r = h.post("/slots/c2?action=restore", {"filename": "s1"})
+        said = [x for x in lines if "does not match its checksum" in x and base in x]
+        say("sums.slot_changed", c1 == 200 and rec["session"].get("state_sha256") == hashlib.sha256(good).hexdigest() and c2 == 400
+            and "does not match its checksum: save it again" in e2r["error"]["message"] and len(said) == 1 and eng.store.get("c2") is None,
+            f"save {c1}, sha256 recorded {rec['session'].get('state_sha256', '')[:12]}; after one byte changed: restore {c2} "
+            f"{e2r.get('error', {}).get('message', '')[:90]!r}, {said}")
+        with mock.patch.object(session_files, "sha256_of", lambda buf: rec["session"]["state_sha256"]):  # counter-example: unchecked
+            c3, _ = h.post("/slots/c3?action=restore", {"filename": "s1"})
+            c, r3 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 12, "conversation_id": "c3", "stbl_ids": True})
+        caught("sums.slot_unchecked", c3 == 200 and r3["stbl"]["ids"] != want2, f"without the check: restore {c3}, ids equal {r3['stbl']['ids'] == want2}")
+        open(base + ".state", "wb").write(good)
+        rec["session"].pop("state_sha256")  # a save from before the checksum
+        json.dump(rec, open(base + ".json", "w"))
+        lines = []
+        with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+            c4, _ = h.post("/slots/c4?action=restore", {"filename": "s1"})
+        c, r4 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 12, "conversation_id": "c4", "stbl_ids": True})
+        said4 = [x for x in lines if "has no checksum" in x and base in x]
+        say("sums.slot_old_file", c4 == 200 and len(said4) == 1 and r4["stbl"]["how"] == "resumed" and r4["stbl"]["ids"] == want2,
+            f"restore {c4}, {said4}, then {r4['stbl']['how']!r}, ids equal {r4['stbl']['ids'] == want2}")
+    finally:
+        serve.Handler.slot_dir = keep_dir
+        h.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", nargs="?", default=os.path.expanduser(os.environ.get("STBL_QWEN", os.path.join(HERE, "testdata", "Qwen3.8-Flash-Next"))))
@@ -5682,7 +5790,8 @@ def main():
               "resume_models": check_resume_models, "session_files": check_session_files,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
-              "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill}
+              "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill,
+              "sums": check_checksums}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

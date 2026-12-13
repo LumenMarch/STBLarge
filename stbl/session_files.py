@@ -52,6 +52,29 @@ def fingerprint(ckpt, env):
     return hashlib.sha256(json.dumps(detail, sort_keys=True).encode()).hexdigest(), detail
 
 
+def durable_write(path, data):
+    """data (bytes, or a contiguous numpy array) to path through path.part: the file synced, renamed, then its directory synced, so
+    that after a power loss or a kernel crash path is the old file or the whole new one, not a renamed file whose data never
+    reached the disk. Returns data's sha256 (hex). For the files kept across restarts: prefix snapshots and /slots saves."""
+    mv = memoryview(data).cast("B")
+    digest = hashlib.sha256(mv).hexdigest()
+    with open(path + ".part", "wb") as f:
+        f.write(mv)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".part", path)
+    fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return digest
+
+
+def sha256_of(buf):
+    return hashlib.sha256(memoryview(buf).cast("B")).hexdigest()
+
+
 def old_prefixes(root, model, fp, lib_md5):
     """The prefix snapshot directories under root (their owner.json written by save_prefixes) of this model and fingerprint saved by
     another engine build: their states this build cannot load. A directory without owner.json (the layout before it) or of another
@@ -179,16 +202,13 @@ def save(eng, sess, base, record):
     n, nbytes = 0, 0
     if sess is not None and sess.turns and (eng.cur is sess or sess.state is not None):
         buf = eng.save_state() if eng.cur is sess else sess.state
-        buf.tofile(base + ".state.part")
-        os.replace(base + ".state.part", base + ".state")
+        digest = durable_write(base + ".state", buf)
         data["session"] = {"msgs": sess.msgs, "tools": sess.tools, "think": sess.think, "pending": list(sess.pending),
-                           "hist": list(sess.hist), "state_bytes": int(buf.nbytes)}
+                           "hist": list(sess.hist), "state_bytes": int(buf.nbytes), "state_sha256": digest}
         if getattr(sess, "imgs", None):  # the images among its tokens (their positions: the state holds none)
             data["session"]["imgs"] = [[s, n, key, list(grid)] for s, n, key, grid in sess.imgs]
         n, nbytes = len(sess.hist), int(buf.nbytes)
-    with open(base + ".json.part", "w") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(base + ".json.part", base + ".json")
+    durable_write(base + ".json", json.dumps(data, ensure_ascii=False).encode())
     return n, nbytes
 
 
@@ -212,6 +232,8 @@ def load(eng, base, Session, sid):
     buf = np.fromfile(base + ".state", np.uint8) if os.path.isfile(base + ".state") else None
     if buf is None or buf.nbytes != ses["state_bytes"]:
         return data, None, "its state file is missing or of another size"
+    if "state_sha256" in ses and sha256_of(buf) != ses["state_sha256"]:  # (a save made before the checksum: read as it is; the caller says so)
+        return data, None, "its state file does not match its checksum"
     if len(ses["hist"]) >= eng.max_len():
         return data, None, "longer than this server's context"
     eng.drop(sid)  # only now: a save that cannot be restored leaves the conversation sid as it was

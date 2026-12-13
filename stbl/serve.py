@@ -1731,14 +1731,18 @@ class Engine:
     def save_prefixes(self):
         d = self.prefix_dir()
         os.makedirs(d, exist_ok=True)
-        own = os.path.join(d, "owner.json")  # what session_files.prune_prefixes reads
-        if not os.path.exists(own):
-            write_json(own, {"model": os.path.abspath(self.ckpt_path), "lib_md5": self.lib_md5, "fp": self.fp, **self.fp_detail})
+        own_p = os.path.join(d, "owner.json")  # what session_files.prune_prefixes and load_prefixes read
+        try:
+            own = json.load(open(own_p))
+        except (OSError, ValueError):
+            own = {"model": os.path.abspath(self.ckpt_path), "lib_md5": self.lib_md5, "fp": self.fp, **self.fp_detail}
+        sums, new = own.setdefault("sha256", {}), False  # each snapshot's sha256, checked when it is read back
         for key, buf in self.prefixes.items():
             p = os.path.join(d, f"{key}.bin")
-            if not os.path.exists(p):
-                buf.tofile(p + ".part")
-                os.replace(p + ".part", p)
+            if not os.path.exists(p) or key not in sums:  # (one saved before the checksum, or not checked: written again)
+                sums[key], new = session_files.durable_write(p, buf), True
+        if new or not os.path.exists(own_p):
+            session_files.durable_write(own_p, json.dumps(own, ensure_ascii=False, indent=1).encode())
 
     def load_prefixes(self):
         root = os.path.join(self.state_dir, "prefixes")
@@ -1752,9 +1756,21 @@ class Engine:
         d = self.prefix_dir()
         if not os.path.isdir(d):
             return
+        try:
+            sums = json.load(open(os.path.join(d, "owner.json"))).get("sha256") or {}
+        except (OSError, ValueError, AttributeError):
+            sums = {}
         for f in sorted(os.listdir(d), key=lambda f: os.path.getmtime(os.path.join(d, f))):
             if f.endswith(".bin") and len(self.prefixes) < self.max_prefixes:
-                buf = np.fromfile(os.path.join(d, f), np.uint8)
+                path = os.path.join(d, f)
+                if f[:-4] not in sums:  # saved before snapshots were checked: prefilled again when seen, then saved with its checksum
+                    log(f"prefix snapshot {path} not used: it has no checksum (saved before snapshots were checked); the prefix is "
+                        "prefilled again")
+                    continue
+                buf = np.fromfile(path, np.uint8)
+                if session_files.sha256_of(buf) != sums[f[:-4]]:
+                    log(f"prefix snapshot {path} not used: it does not match its checksum; the prefix is prefilled again")
+                    continue
                 try:  # longer than ctx, or another state format: the load refuses, the prefix is prefilled again when seen
                     self.load_state(buf)
                     self.prefixes[f[:-4]] = buf
@@ -2081,7 +2097,8 @@ def anthropic_options(req, default_think):
 RESTORE_NEXT = {"saved by another engine build": ": save it again on a server of this build",
                 "longer than this server's context": ": start the server with a larger --ctx",
                 "no engine state saved": ": save it from a conversation that has run a request",
-                "its state file is missing or of another size": ": save it again"}
+                "its state file is missing or of another size": ": save it again",
+                "its state file does not match its checksum": ": save it again"}
 
 
 ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.effort, lowest first
@@ -2613,7 +2630,11 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, KeyError) as e:
                 return self.fail(400, f"cannot restore {req['filename']!r}: {e}")
             if sess is None:  # the conversation sid is left as it was
+                if why == "its state file does not match its checksum":
+                    log(f"slot restore: {base}.state does not match its checksum: not restored")
                 return self.fail(400, f"cannot restore {req['filename']!r}: {why}{RESTORE_NEXT.get(why, '')}")
+            if "state_sha256" not in (data.get("session") or {}):
+                log(f"slot restore: {base}.state has no checksum (saved before saves were checked): restored as it is")
             return self.reply(200, {"id_slot": sid, "filename": req["filename"], "n_restored": len(sess.hist), "n_read": int(sess.state.nbytes),
                                     "timings": {"restore_ms": round((time.time() - t0) * 1000, 3)}})
 
