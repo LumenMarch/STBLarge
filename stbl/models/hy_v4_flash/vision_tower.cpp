@@ -336,7 +336,9 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
         s.gemm = hv_env_int("STBL_HV_GEMM", d.gemm), s.times = hv_env_int("STBL_HV_TIMES", d.times);
         s.fattn = hv_env_int("STBL_HV_FATTN", d.fattn), s.fuse = hv_env_int("STBL_HV_FUSE", d.fuse);
         if (s.gemm < 0 || s.gemm > 64) throw std::runtime_error("vision tower: STBL_HV_GEMM 0-64");
-        if (s.fattn < 0 || s.fattn > 1 || s.fuse < 0 || s.fuse > 1 || (s.fuse && !s.gemm)) throw std::runtime_error("vision tower: STBL_HV_FATTN 0-1, STBL_HV_FUSE 0-1 (with STBL_HV_GEMM >= 1)");
+        if (s.fattn < 0 || s.fattn > 1 || s.fuse < 0 || s.fuse > 1 || (s.fuse && !s.gemm && hv_env_int("STBL_HV_FUSE", -1) == 1)) throw std::runtime_error("vision tower: STBL_HV_FATTN 0-1, STBL_HV_FUSE 0-1 (with STBL_HV_GEMM >= 1)");
+        if (s.fuse && !s.gemm) s.fuse = 0;  // the default fuse with STBL_HV_GEMM=0: the separate GELU (kinds 3 / 4 are the tiled GEMM's)
+        if (s.fattn && hv_env_int("STBL_HV_FATTN", -1) != 1 && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) s.fattn = 0;  // a head dim it does not take: mode 3
         if (s.fattn && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) throw std::runtime_error("vision tower: STBL_HV_FATTN takes head dims 49-80 (8 | hd)");
         if (s.pos < 0 || s.pos > 15 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-15, STBL_HV_ATTN 1-4");
         hv_ck(cudaStreamCreateWithFlags(&o->st, cudaStreamNonBlocking), "stream");
