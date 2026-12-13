@@ -26,11 +26,13 @@ struct HvBlock {
 // Switches (read at the open). STBL_HV_POS: the position grid's arithmetic (torch upsample_bilinear2d with scale_factor,
 // align_corners False, fp32; which contractions nvcc made of its two expressions cannot be read from the source): bit 0 the
 // source index scale (dst + 0.5) - 0.5 as one fused multiply-add; bits 1-2 the interpolation: 0 every product and sum rounded,
-// 1 a x b + c x d as fma(a, b, c x d), 2 as fma(c, d, a x b); bit 3 off: a grid the same size as the table both ways is
+// 1 a x b + c x d as fma(a, b, c x d), 2 as fma(c, d, a x b), 3 the top row as 2 and the bottom row and the outer sum as 1 (the
+// default 7 with bit 0: torch 2.14's NHWC kernel on sm_121, bit for bit on every grid measured); bit 3 off: a grid the same size as the table both ways is
 // copied (the CUDA kernel's special case, UpSampleBilinear2d.cu), on: interpolated like the rest. STBL_HV_LN_FMA / _THREADS / _SWAP: the LayerNorm's (as the Qwen
-// tower's STBL_QV_LN_*). STBL_HV_ATTN: stbl_qv_attention_tiled's mode (1: the fp32 online softmax by key tiles).
+// tower's STBL_QV_LN_*). STBL_HV_ATTN: stbl_qv_attention_tiled's mode (1: the fp32 online softmax by key tiles; 3, the default:
+// FlashAttention-2's order and forms, bit for bit the official sdpa's on the blocks measured).
 struct HvSwitch {
-    int pos = 0, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 1, attn_pbf = 1;
+    int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1;
 };
 
 struct HvTower {

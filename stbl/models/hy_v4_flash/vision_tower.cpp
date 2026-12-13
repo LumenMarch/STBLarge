@@ -224,11 +224,12 @@ extern "C" void stbl_hv_pos_table(const uint16_t *table, int edge, int dim, int 
         const float x = (mode & 1) ? fmaf(r, hv_add_rn((float)d, 0.5f), -0.5f) : hv_add_rn(hv_mul_rn(r, hv_add_rn((float)d, 0.5f)), -0.5f);
         return x < 0.f ? 0.f : x;
     };
-    auto two = [&](float a, float b, float c, float d) {  // a b + c d
-        if (lerp == 1) return fmaf(a, b, hv_mul_rn(c, d));
-        if (lerp == 2) return fmaf(c, d, hv_mul_rn(a, b));
+    auto two = [&](float a, float b, float c, float d, int m) {  // a b + c d
+        if (m == 1) return fmaf(a, b, hv_mul_rn(c, d));
+        if (m == 2) return fmaf(c, d, hv_mul_rn(a, b));
         return hv_add_rn(hv_mul_rn(a, b), hv_mul_rn(c, d));
     };
+    const int mt = lerp == 3 ? 2 : lerp, mb = lerp == 3 ? 1 : lerp;  // the top row's form; the bottom row's and the outer sum's
     auto val = [&](int r, int q, int k) { return hv_bf2f(table[((size_t)r * edge + q) * dim + k]); };
     for (int y = 0; y < h; y++) {
         const float hy = src(rh, y);
@@ -240,8 +241,8 @@ extern "C" void stbl_hv_pos_table(const uint16_t *table, int edge, int dim, int 
             const float l1w = hv_add_rn(wx, -(float)x0), l0w = hv_add_rn(1.f, -l1w);
             float *o = out + ((size_t)y * w + x) * dim;
             for (int k = 0; k < dim; k++) {
-                const float top = two(l0w, val(y0, x0, k), l1w, val(y0, x1, k)), bot = two(l0w, val(y1, x0, k), l1w, val(y1, x1, k));
-                o[k] = two(l0h, top, l1h, bot);
+                const float top = two(l0w, val(y0, x0, k), l1w, val(y0, x1, k), mt), bot = two(l0w, val(y1, x0, k), l1w, val(y1, x1, k), mb);
+                o[k] = two(l0h, top, l1h, bot, mb);
             }
         }
     }
@@ -315,7 +316,7 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
         s.pos = hv_env_int("STBL_HV_POS", d.pos), s.ln_fma = hv_env_int("STBL_HV_LN_FMA", d.ln_fma);
         s.ln_threads = hv_env_int("STBL_HV_LN_THREADS", d.ln_threads), s.ln_swap = hv_env_int("STBL_HV_LN_SWAP", d.ln_swap);
         s.attn = hv_env_int("STBL_HV_ATTN", d.attn), s.attn_pbf = hv_env_int("STBL_HV_ATTN_PBF", d.attn_pbf);
-        if (s.pos < 0 || (s.pos & 7) > 5 || s.pos > 13 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-5 (+8), STBL_HV_ATTN 1-4");
+        if (s.pos < 0 || s.pos > 15 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-15, STBL_HV_ATTN 1-4");
         hv_ck(cudaStreamCreateWithFlags(&o->st, cudaStreamNonBlocking), "stream");
         g_streams++;
         fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d, grid %d, merge %d -> %d, eps %g; pos %d ln_fma %d ln_threads %d ln_swap %d attn %d\n",
