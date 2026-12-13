@@ -149,6 +149,13 @@ def child(tree, argv):
             err.value = os.environ["FAKE_OPEN_FAIL"].encode()
             return 0
         lib.stbl_open = bad_open
+    if os.environ.get("FAKE_ENV_OUT"):  # the copies' switches as the library opens (a JSON object in that file)
+        env_open = lib.stbl_open
+
+        def open_env(*a):
+            json.dump({k: v for k, v in os.environ.items() if k.startswith("STBL_FAKE")}, open(os.environ["FAKE_ENV_OUT"], "w"))
+            return env_open(*a)
+        lib.stbl_open = open_env
     if os.environ.get("FAKE_OPEN_DELAY"):
         real_open = lib.stbl_open
         lib.stbl_open = lambda *a: (time.sleep(float(os.environ["FAKE_OPEN_DELAY"])), real_open(*a))[1]
@@ -190,6 +197,10 @@ def child(tree, argv):
         cli.missing_files = lambda d: []
     elif broken == "blocked":  # copies made whatever the free space and the directory
         cli.blocked = lambda *a, **k: None
+    elif broken == "no_switch_off":  # a copy not to be read left on for the load
+        cli.switch_off = lambda steps: None
+    elif broken == "lock":  # another process's lock not looked at
+        cli.try_lock = lambda ck: os.open(ck, os.O_RDONLY)
     elif broken == "locate":  # nothing is looked for where it already is
         cli.locate = lambda m, r: (None, [cli.repo_cache(m)], [])
     elif broken == "stop":  # Ctrl+C stops the display only
@@ -632,11 +643,11 @@ def check_fetch(ckpt, root):
     say("H.space_before_download", rc != 0 and dl == 0 and cv == 0 and re.search(r"GB short", err) is not None, err.strip().splitlines()[-1][:160])
     mine = os.path.join(w.root, "dl", "FakeConv")
     shutil.copytree(w.remote, mine)
-    notice = "this run is slower than the published speeds"
+    notice = "this run is slower than with the converted copies"
     for k in (1, 2):  # the notice at each start
         rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="0.0000001")
         say(f"H.space_short_runs_without_copies_{k}", rc == 0 and o.strip() != "" and w.counts()[2] == 0 and notice in err
-            and "not made yet" in err and "GB short" in err and "free about 1 GB there, then run the same command again" in err,
+            and "these are not read this time" in err and "GB short" in err and "free about 1 GB there, then run the same command again" in err,
             f"rc {rc}; {[x for x in err.splitlines() if 'short' in x][:1]}")
     # an older copy made in the final copy's place (model.json "older"): both messages name it as what the load reads meanwhile;
     # one that does not fit this checkpoint is not named
@@ -676,8 +687,8 @@ def check_fetch(ckpt, root):
         and m.groups() == ("150", os.path.dirname(mine), "30", "120") and "free about 120 GB there, then run the same command again" in err,
         f"rc {rc}; {m.groups() if m else None}")
     rc, o, err = w.run(["list"], STBL_OFFICIAL=mine, FAKE_FREE_GB="30")
-    say("H2.list_says_slower", rc == 0 and "ready   yes, more slowly than the published speeds: its copies (mid, fin) are not made, and "
-        "cannot be now" in o and "120 GB short" in o, [x for x in o.splitlines() if "ready" in x])
+    say("H2.list_says_slower", rc == 0 and "ready   yes, more slowly than with the converted copies: the mid, fin copies not read (making "
+        "the mid, fin copies needs about 150 GB" in o and "120 GB short" in o, [x for x in o.splitlines() if "ready" in x])
     os.chmod(os.path.dirname(mine), 0o555)  # (as a directory mounted read-only)
     try:
         rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200")
@@ -685,7 +696,8 @@ def check_fetch(ckpt, root):
     finally:
         os.chmod(os.path.dirname(mine), 0o755)
     say("H2.read_only_runs_without_copies", rc == 0 and o.strip() != "" and w.counts()[2] == 0 and notice in err
-        and f"They are not made now: {os.path.dirname(mine)} cannot be written here" in err and "make them where it can be written" in err,
+        and f"  - {os.path.dirname(mine)} cannot be written here. To run with them, make it writable and run the same command again" in err
+        and "make them where it can be written" in err,
         f"rc {rc}; {[x for x in err.splitlines() if 'written' in x][:1]}")
     caught("H2.read_only_tried_without_the_check", rc2 != 0, f"rc {rc2}; {err2.strip().splitlines()[-1:]}")
     rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200")
@@ -699,6 +711,79 @@ def check_fetch(ckpt, root):
         and "FakeConv.mid (mid)" not in err and m is not None and m.groups() == ("100", os.path.dirname(mine), "30", "70"),
         f"rc {rc}; {m.groups() if m else None}")
     h2 = (w, mine)
+
+    # H3: the other reasons, each on its own line with its own way back to the copies: a stale copy (not opened: its switch 0 for
+    # the load), another process making them (its lock held here; what it has written; those copies not opened), a switch set to 0,
+    # a conversion stopped part of the way (with a switch set to 0; with too little room)
+    w = World(root, ckpt, "h3")
+    json.dump(fake_model_json(50), open(os.path.join(w.tree, "stbl", "models", "fakeconv", "model.json"), "w"))
+    mine = os.path.join(w.root, "dl", "FakeConv")
+    shutil.copytree(w.remote, mine)
+    envf = os.path.join(w.root, "env-at-open.json")
+
+    def at_open():
+        try:
+            return json.load(open(envf))
+        except (OSError, ValueError):
+            return None
+
+    def reasons(err):
+        return [x for x in err.splitlines() if x.startswith("  - ")]
+
+    def partial_fin():  # 64 MiB of the fin copy written (0.1 of its 50 GB), its conversion stopped
+        os.makedirs(mine + ".fin")
+        with open(os.path.join(mine + ".fin", "L00.part"), "wb") as f:
+            for _ in range(4):
+                f.write(os.urandom(16 << 20))
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200")  # both made
+    fin = os.path.join(mine + ".fin", "fin.manifest")
+    good = open(fin).read()
+    open(fin, "w").write("fake-fin 0\n" + good.split("\n", 1)[1])
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200", FAKE_ENV_OUT=envf)
+    say("H3.stale_runs_without_it", rc == 0 and w.counts()[2] == 2 and notice in err and reasons(err) == [
+        f"  - {mine}.fin (fin) does not fit this checkpoint or this version: made in another format ('fake-fin 0'; this version writes "
+        f"'fake-fin 1'). To run with them, move that directory away or delete it (stblarge leaves it as it is), then run the same "
+        f"command again: it makes it again (stblarge convert {mine} makes them ahead of time)."]
+        and (at_open() or {}).get("STBL_FAKE_FIN") == "0" and open(fin).read().startswith("fake-fin 0"), f"rc {rc}; {reasons(err)}; {at_open()}")
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200", FAKE_ENV_OUT=envf, FAKE_BROKEN="no_switch_off")
+    caught("H3.stale_opened_without_its_switch_off", rc == 0 and (at_open() or {}).get("STBL_FAKE_FIN") != "0", f"{at_open()}")
+    rc, o, err = w.run(["list"], STBL_OFFICIAL=mine, FAKE_FREE_GB="200")
+    say("H3.list_stale", "ready   yes, more slowly than with the converted copies: the fin copy not read (" in o and "does not fit" in o,
+        [x for x in o.splitlines() if "ready" in x])
+    open(fin, "w").write(good)
+    os.replace(mine + ".fin", os.path.join(w.root, "fin-made-1"))  # fin not made, mid made
+    partial_fin()
+    held = os.open(mine, os.O_RDONLY)
+    fcntl.flock(held, fcntl.LOCK_EX)  # (as another stblarge making them)
+    try:
+        rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200", FAKE_ENV_OUT=envf)
+        seen, cv = at_open(), w.counts()[2]
+        rc2, o2, err2 = w.run(["run", mine, *P], FAKE_FREE_GB="200", FAKE_BROKEN="lock")
+    finally:
+        os.close(held)
+    say("H3.busy_runs_without_them", rc == 0 and cv == 2 and reasons(err) == [
+        "  - another stblarge is making them now (fin about 0.1 of 50.0 GB written). To run with them, when it has finished, run the "
+        "same command again."] and (seen or {}).get("STBL_FAKE_FIN") == "0", f"rc {rc}; {reasons(err)}; {seen}")
+    caught("H3.busy_converted_without_the_lock", "making its copies now" in err2, f"rc {rc2}")
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200", STBL_FAKE_FIN="0")  # fin made (by the counter-example), switched off
+    say("H3.switch_off_says_which", rc == 0 and w.counts()[2] == 3 and notice in err and reasons(err) == [
+        "  - STBL_FAKE_FIN=0 is set here, which turns off the fin copy. To run with them, leave out STBL_FAKE_FIN."], f"rc {rc}; {reasons(err)}")
+    os.replace(mine + ".fin", os.path.join(w.root, "fin-made-2"))
+    partial_fin()
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="200", STBL_FAKE_FIN="0")
+    say("H3.partial_with_switch_off_two_lines", rc == 0 and w.counts()[2] == 3 and reasons(err) == [
+        "  - STBL_FAKE_FIN=0 is set here, which turns off the fin copy. To run with them, leave out STBL_FAKE_FIN and run the same "
+        "command again: it makes it first.",
+        "  - fin is partly made (about 0.1 of 50.0 GB): its conversion stopped. To run with them, without STBL_FAKE_FIN, the same "
+        "command goes on from there."], f"rc {rc}; {reasons(err)}")
+    rc, o, err = w.run(["run", mine, *P], FAKE_FREE_GB="30")
+    got = reasons(err)
+    m = re.search(short, got[0]) if got else None
+    say("H3.partial_with_too_little_room_two_lines", rc == 0 and w.counts()[2] == 3 and len(got) == 2 and m is not None
+        and m.groups() == ("100", os.path.dirname(mine), "30", "70") and got[1] == "  - fin is partly made (about 0.1 of 50.0 GB): its "
+        "conversion stopped. To run with them, once the above is dealt with, the same command goes on from there."
+        and got[0].startswith("  - making the fin copy needs"), f"rc {rc}; {got}")
+    h3 = (w, mine)
 
     # G: serve: the port answers 503 while the model is fetched and converted, then the model answers
     w = World(root, ckpt, "g", shard_kb=384)
@@ -755,8 +840,27 @@ def check_fetch(ckpt, root):
     log = p.communicate(timeout=60)[0].decode()
     warn = (health or {}).get("warning", "")
     listen = next((x for x in log.splitlines() if "listening on" in x), "")
-    say("G3.serve_without_copies_says_so", notice in log and warn.startswith("slower than the published speeds: its copies fin are not made (")
+    say("G3.serve_without_copies_says_so", notice in log and warn.startswith("slower than with the converted copies: its copies fin are not read (")
         and "about 70 GB short" in warn and warn in listen and w3.counts()[2] == 2, f"health {health}; {listen[:200]!r}")
+    # G4: two reasons at once (H3's checkpoint: fin partly made, its switch 0): both, apart, on /health and in "listening on"
+    w4, mine4 = h3
+    p = subprocess.Popen(["nice", "-n", "15", PY, "-B", THIS, "--child", w4.tree, "serve", mine4, "--port", str(port), "--no-warm"],
+                         env=w4.env(FAKE_FREE_GB="200", STBL_FAKE_FIN="0"), cwd=w4.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT)
+    t0, health = time.monotonic(), None
+    while time.monotonic() - t0 < 60 and p.poll() is None and health is None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                health = json.loads(r.read())
+        except OSError:
+            time.sleep(0.2)
+    p.send_signal(signal.SIGTERM)  # its PID
+    log = p.communicate(timeout=60)[0].decode()
+    warn = (health or {}).get("warning", "")
+    listen = next((x for x in log.splitlines() if "listening on" in x), "")
+    say("G4.serve_two_reasons_apart", warn == "slower than with the converted copies: its copies fin are not read (STBL_FAKE_FIN=0 is set "
+        "here, which turns off the fin copy; fin is partly made (about 0.1 of 50.0 GB): its conversion stopped); it reads the "
+        "checkpoint's own weights in their place" and warn in listen, f"health {health}; {listen[-200:]!r}")
 
 
 # ---------------------------------------------------------------- the chat in a pseudo-terminal

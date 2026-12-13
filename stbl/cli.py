@@ -18,8 +18,9 @@ it), without the network; a copy there that lacks only files its chat format rea
 gets those files alone; otherwise the model is downloaded (a rerun resumes). `run` and `serve` then make the
 copies the model's recipe lists (model.json "convert", beside the checkpoint) that are not made yet; a stopped conversion goes
 on from where it stopped. Both check the free space first and say what they found. HF_HUB_OFFLINE=1: nothing is downloaded.
-Copies that cannot be made now (too little free space, a directory that cannot be written) are not made: the model then runs
-from its checkpoint's own weights, more slowly, and a notice says so at each start. `run` with a prompt answers it and exits;
+Copies that are not read this time (too little free space or a directory that cannot be written to make them, a stale copy,
+another stblarge making them, a switch set to 0) leave the model running from its checkpoint's own weights, more slowly, and a
+notice at each start says so, each reason with what lets it read them (slow_reasons). `run` with a prompt answers it and exits;
 without one it is a chat in the terminal (chat_cli.py; /? lists its commands). `stblarge list` shows the models on this machine and whether each is ready. `stblarge doctor` checks the machine
 (and MODEL's files) for what the engine needs and changes nothing (doctor.py). `convert` makes the copies ahead of time.
 """
@@ -301,7 +302,7 @@ def resolve(model, revision=None, copies=True, sub="run"):
         if steps and free < dl + need:
             say(f"{model}: its copies, which make it faster, need about {need:.0f} GB free in {hub_cache()} besides the download, "
                 f"and about {free - dl:.0f} GB will be left: about {dl + need - free:.0f} GB short. It is downloaded and then runs from "
-                "the checkpoint's own weights, more slowly; for the full speed, free that space (or set HF_HUB_CACHE to a drive with room)")
+                "the checkpoint's own weights, more slowly than with them; to run with them, free that space (or set HF_HUB_CACHE to a drive with room)")
         size = known["download"] if known else "all of its weights" + (f", {total / 1e9:.1f} GB" if total else "")
         say(f"fetching {model} from Hugging Face ({size} the first time; a rerun resumes) into {hub_cache()}"
             + (f", revision {rev[:7]}" if rev else "") + (f"; {partial[0]} is there in part" if partial else ""))
@@ -375,8 +376,11 @@ def remote_sha(model):
 # ---- the copies, made when missing
 def ensure_copies(path, model, revision, sub):
     """Before a load: one line on what the model's recipe copies are; those not made yet are made now (make_copies), after a
-    check of the free space and of their directory. When they cannot be made now (blocked), the box warn_copies gives (the
-    engine reads the checkpoint, more slowly), and its one-line form is returned; None when every copy is read."""
+    check of the free space and of their directory, unless another stblarge holds the checkpoint's lock (it is making them) or a
+    copy there is stale. Whatever is then not read (slow_reasons: each reason with what lets it read them) gets the box
+    warn_copies gives, and its one-line form is returned; None when every copy is read. A stale copy, and while another process
+    makes them the copies it writes, are switched off for this load (their switches set to 0: the engine opens none of them and
+    reads the checkpoint, or an older copy made in their place)."""
     import model_registry
     ckpt = os.path.abspath(path).rstrip("/")
     steps = model_registry.entry(model_registry.model_type(path), path).get("convert") or []
@@ -386,40 +390,59 @@ def ensure_copies(path, model, revision, sub):
     state = copies_state(ckpt, steps)
     made = [s["name"] for s, st, _ in state if st == "done"]
     todo = [s for s, st, _ in state if st == "to do" and not _elsewhere(s)]
-    stale = [(s, why) for s, st, why in state if st == "stale" and not _elsewhere(s)]
-    if not todo and not stale:
+    stale = [s for s, st, _ in state if st == "stale" and not _elsewhere(s)]
+    if not todo and not stale and not any(_off(s) for s, st, _ in state if st != "not needed"):
         return say(f"{name}: its copies are made ({', '.join(made) or 'none needed here'}): nothing to convert")
-    if stale:
-        for s, why in stale:
-            say(f"{ckpt}{s['copy']} ({s['name']}): {why}; {STALE_HINT}")
-        sys.exit(9)
-    lock = take_lock(ckpt, sub, model, revision)
-    need, gb = space_gb(todo)
-    have = sum(disk_bytes(ckpt + s["copy"]) for s in todo) / 1e9
-    free = free_gb(os.path.dirname(ckpt))
-    temp = [s for s in todo if s.get("until")]
-    no = blocked(ckpt, todo, free, model, revision)
-    if no:
-        os.close(lock)
-        names = [s["name"] for s in todo if not s.get("until")]
-        warn_copies(path, model, revision, *no[:2])
-        return (f"slower than the published speeds: its copies {', '.join(names)} are not made ({no[0]}); it reads "
-                f"{meanwhile(ckpt, todo)} in their place") if names else None
-    what = ", ".join(f"{s['name']} about {s['gb']:.{0 if s['gb'] >= 10 else 1}f} GB" for s in todo)
-    later = f"; {', '.join(s['name'] for s in temp)} can be deleted once the later copies are made" if temp else ""
-    say(f"{name}: making its copies now ({what}, beside {ckpt}; {free:.0f} GB free, about {max(need - have, 0):.0f} GB needed{later}). "
-        f"If this stops, {again(sub, model, revision)} goes on from where it stopped; stblarge convert makes them ahead of time")
-    make_copies(ckpt, todo, model, revision, sub, quiet=sys.stderr.isatty())
-    os.close(lock)
+    busy = None
+    if todo and not stale:
+        lock = try_lock(ckpt)
+        if lock is None:
+            busy = progress(ckpt, todo)
+        else:
+            free = free_gb(os.path.dirname(ckpt))
+            if not blocked(ckpt, todo, free, model, revision):
+                need, gb = space_gb(todo)
+                have = sum(disk_bytes(ckpt + s["copy"]) for s in todo) / 1e9
+                temp = [s for s in todo if s.get("until")]
+                what = ", ".join(f"{s['name']} about {s['gb']:.{0 if s['gb'] >= 10 else 1}f} GB" for s in todo)
+                later = f"; {', '.join(s['name'] for s in temp)} can be deleted once the later copies are made" if temp else ""
+                say(f"{name}: making its copies now ({what}, beside {ckpt}; {free:.0f} GB free, about {max(need - have, 0):.0f} GB "
+                    f"needed{later}). If this stops, {again(sub, model, revision)} goes on from where it stopped; stblarge convert makes "
+                    "them ahead of time")
+                make_copies(ckpt, todo, model, revision, sub, quiet=sys.stderr.isatty())
+                state = copies_state(ckpt, steps)
+            os.close(lock)
+    reasons = slow_reasons(ckpt, state, free_gb(os.path.dirname(ckpt)), model, revision, busy=busy)
+    if not reasons:
+        return None
+    dirs = {ckpt + s["copy"] for s, st, _ in state if st == "to do"} if busy is not None else set()
+    switch_off([s for s, st, _ in state if st == "stale" and s in stale or ckpt + s["copy"] in dirs])
+    unread = unread_steps(ckpt, state, busy)
+    names = [s["name"] for s in unread if not s.get("until")]
+    if not names:  # (an intermediate copy alone: nothing the engine reads)
+        return None
+    warn_copies(path, model, revision, reasons, unread)
+    return (f"slower than with the converted copies: its copies {', '.join(names)} are not read ({'; '.join(w for w, _ in reasons)}); it "
+            f"reads {meanwhile(ckpt, unread)} in their place")
 
 
-def take_lock(ckpt, sub, model, revision):
-    """The checkpoint directory's lock, held while copies are made: two conversions of one model would write over each other."""
+def try_lock(ckpt):
+    """The checkpoint directory's lock, held while copies are made (two conversions of one model would write over each other): its
+    descriptor, or None when another process holds it (nothing kept)."""
     import fcntl
     lock = os.open(ckpt, os.O_RDONLY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        os.close(lock)
+        return None
+    return lock
+
+
+def take_lock(ckpt, sub, model, revision):
+    """try_lock, or exit 8 saying so."""
+    lock = try_lock(ckpt)
+    if lock is None:
         say(f"another stblarge is making this model's copies ({ckpt}): when it has finished, run {again(sub, model, revision)} again")
         sys.exit(8)
     return lock
@@ -530,8 +553,9 @@ def serve(argv):
     if "-h" in rest or "--help" in rest:  # before resolve: no download, no load
         print("usage: stblarge serve [MODEL] [--revision REV] [the serve.py options below]\n\n"
               "The model is found, fetched and converted after the port opens; until it is loaded every endpoint answers 503.\n"
-              "HF_HUB_OFFLINE=1: nothing is downloaded. Copies that cannot be made now are not made: it then runs from the\n"
-              "checkpoint's own weights, more slowly, and says so at the start, in its \"listening on\" line and on /health.\n")
+              "HF_HUB_OFFLINE=1: nothing is downloaded. Copies not read this time (not makeable now, stale, being made by another\n"
+              "stblarge, switched off) leave it running from the checkpoint's own weights, more slowly; it says why at the start,\n"
+              "in its \"listening on\" line and on /health.\n")
         sys.argv = ["stblarge serve", *rest]
         return srv.main()
     repo = a.model is not None and not (os.path.isdir(os.path.expanduser(a.model)) or a.model.startswith((".", "/", "~"))
@@ -740,12 +764,15 @@ def list_models(argv):
         made = [s for s, st, _ in state if st == "done"]
         spare = [s for s, st, _ in state if st == "not needed" and os.path.isdir(d + s["copy"])]
         spare += [o for s, st, _ in state if st == "done" for o in s.get("older", []) if os.path.isdir(d + o["copy"])]
+        ck, busy = d.rstrip("/"), None
         fresh = [s for s, st, _ in state if st == "to do" and not _elsewhere(s)]
-        no = not miss and len(fresh) == len(todo) and todo and blocked(d.rstrip("/"), fresh, free_gb(os.path.dirname(d.rstrip("/"))),
-                                                                        repo or d, None)  # (a stale copy: run stops instead)
+        if fresh and len(fresh) == len(todo):  # another stblarge making them: its lock held (tried, not kept)
+            fd = try_lock(ck)
+            busy = progress(ck, fresh) if fd is None else os.close(fd)
+        slow = [] if miss else slow_reasons(ck, state, free_gb(os.path.dirname(ck)), repo or d, None, busy)
         ready = (f"no: download not whole ({len(miss)} files missing; stblarge run {repo or d} resumes it)" if miss
-                 else f"yes, more slowly than the published speeds: its copies ({', '.join(todo)}) are not made, and cannot be now "
-                      f"({no[0]})" if no
+                 else f"yes, more slowly than with the converted copies: {_copies(unread_steps(ck, state, busy))} not read "
+                      f"({'; '.join(w for w, _ in slow)})" if slow
                  else f"yes, after its copies are made ({', '.join(todo)}; stblarge run makes them)" if todo else "yes")
         copies = ", ".join(f"{s['name']} {disk_bytes(d + s['copy']) / 1e9:.1f} GB" for s in made) or ("none needed" if not steps else "none made")
         if spare:
@@ -956,29 +983,109 @@ def blocked(ckpt, todo, free, model, revision, writable=lambda p: os.access(p, o
     have = sum(disk_bytes(ckpt + s["copy"]) for s in todo) / 1e9
     if free < need - have:
         short = max(math.ceil(need - have - free - 1e-3), 1)  # whole GB, up (not up past a MB's rounding of the free space)
-        return (f"making them needs about {need - have:.0f} GB free in {where}, with the 100 GB the converters keep free, and "
+        return (f"making {_copies(todo)} needs about {need - have:.0f} GB free in {where}, with the 100 GB the converters keep free, and "
                 f"{free:.0f} GB is: about {short} GB short", f"free about {short} GB there, then run the same command again: it makes "
                 f"them first ({again('convert', model, revision)} makes them ahead of time)", short)
     return None
 
 
-def warn_copies(path, model, revision, why=None, how=None):
-    """Before a load: a box on stderr naming each copy of the model's recipe that is not made or is stale (the engine then reads an
-    older copy made in its place or the checkpoint's own weights, more slowly, or refuses the stale copy), why they are not made
-    now and what makes them (blocked; by default the command that makes them)."""
+def switch_off(steps):
+    """The copies of steps not opened by this load: each switch set to 0 (the engine's off, core/derived_store.cu's on())."""
+    for s in steps:
+        for v in _switches(s):
+            os.environ[v] = "0"
+
+
+def _off(step):
+    """The step's switches set to 0 here (the copy turned off)."""
+    return [v for v in _switches(step) if os.environ.get(v) == "0"]
+
+
+def _copies(steps):
+    names = [s["name"] for s in steps]
+    return f"the {', '.join(names)} cop{'y' if len(names) == 1 else 'ies'}"
+
+
+def _shared(state, step):
+    """Another step of the recipe writes into step's directory too (kc10's index in the x64 copy's)."""
+    return any(s is not step and s["copy"] == step["copy"] for s, _, _ in state)
+
+
+def progress(ckpt, todo):
+    """What is written so far of the copies todo (another process making them): "f11 about 12.3 of 46.8 GB written"."""
+    return ", ".join(f"{s['name']} about {disk_bytes(ckpt + s['copy']) / 1e9:.1f} of {s['gb']:.1f} GB written" for s in todo
+                     if os.path.isdir(ckpt + s["copy"]) and not any(x is not s and x["copy"] == s["copy"] for x in todo))
+
+
+def unread_steps(ckpt, state, busy=None):
+    """The recipe's steps a load does not read: not made, stale, or switched off (and, while another process makes the copies,
+    those in a directory it writes)."""
+    dirs = {s["copy"] for s, st, _ in state if st == "to do"} if busy is not None else set()
+    return [s for s, st, _ in state if st != "not needed" and (_off(s) or st in ("to do", "stale") and not _elsewhere(s) or s["copy"] in dirs)]
+
+
+def slow_reasons(ckpt, state, free, model, revision, busy=None, writable=lambda p: os.access(p, os.W_OK)):
+    """Why a load does not read every copy of the recipe, each with what lets it read them: [(why, how)]; [] when it reads them
+    all. state: copies_state's; free: the GB free beside the checkpoint; busy: progress's line when another stblarge holds the
+    checkpoint's lock. One reason a line: a switch set to 0, a stale copy, another process making them, a directory that cannot
+    be written, too little free space, and a conversion that stopped part of the way (said with the reason that keeps it from
+    going on)."""
+    conv, out = again("convert", model, revision), []
+    off = {}
+    for s, st, _ in state:
+        if st != "not needed":
+            for v in _off(s):
+                off.setdefault(v, []).append((s, st))
+    for v, ss in off.items():
+        left = [s for s, st in ss if st != "done"]
+        out.append((f"{v}=0 is set here, which turns off {_copies(s for s, _ in ss)}", f"leave out {v}" + (
+            f" and run the same command again: it makes {'it' if len(left) == 1 else 'them'} first" if left else "")))
+    stale = [(s, why) for s, st, why in state if st == "stale" and not _elsewhere(s)]
+    todo = [s for s, st, _ in state if st == "to do" and not _elsewhere(s)]
+    for s, why in stale:
+        out.append((f"{ckpt}{s['copy']} ({s['name']}) does not fit this checkpoint or this version: {why}",
+                    "move that directory away or delete it (stblarge leaves it as it is), then run the same command again: it makes it "
+                    f"again{' with the copies not made yet' if todo else ''} ({conv} makes them ahead of time)"))
+    if todo and not stale:
+        if busy is not None:
+            out.append(("another stblarge is making them now" + (f" ({busy})" if busy else ""),
+                        "when it has finished, run the same command again"))
+        else:
+            no = blocked(ckpt, todo, free, model, revision, writable)
+            if no:
+                out.append(no[:2])
+    held = bool(out) and busy is None  # a stopped conversion goes on once nothing holds it back
+    for s, st, _ in state:
+        if st == "to do" and (held and s in todo or _off(s)) and not _shared(state, s) and os.path.isdir(ckpt + s["copy"]):
+            got = disk_bytes(ckpt + s["copy"]) / 1e9
+            out.append((f"{s['name']} is partly made (about {got:.1f} of {s['gb']:.1f} GB): its conversion stopped",
+                        ("without " + ", ".join(_off(s)) + ", the same command goes on from there" if _off(s)
+                         else "once the above is dealt with, the same command goes on from there")))
+    return out
+
+
+def warn_copies(path, model, revision, reasons=None, unread=None):
+    """Before a load: a box on stderr naming each copy of the model's recipe that this load does not read (unread; by default
+    those not made or stale) and what it reads instead (an older copy made in its place, or the checkpoint's own weights), then
+    each reason with what lets it read them (slow_reasons; by default the command that makes them)."""
     import model_registry
     steps = model_registry.entry(model_registry.model_type(path), path).get("convert") or []
     ckpt = os.path.abspath(path).rstrip("/")
-    bad = [(s, st, why) for s, st, why in copies_state(ckpt, steps) if st in ("to do", "stale") and not s.get("until") and not _elsewhere(s)]
+    state = copies_state(ckpt, steps)
+    if unread is None:
+        unread = [s for s, st, _ in state if st in ("to do", "stale") and not _elsewhere(s)]
+    why = {s["name"]: w for s, st, w in state if st == "stale"}
+    bad = [s for s in unread if not s.get("until")]
     if bad:
         bar = "!" * 100
-        print("\n".join([bar, "stblarge: this run is slower than the published speeds (the README's), which are measured with every copy "
-                         "made.", "This model has copies that make it faster, and these are not made yet or not usable:",
-                         *[f"  {ckpt}{s['copy']} ({s['name']})" + (f": {w}; {STALE_HINT}" if st == "stale" else "") for s, st, w in bad],
-                         f"It runs from {meanwhile(ckpt, [s for s, st, _ in bad if st == 'to do'])} instead, more slowly."
-                         + (f" They are not made now: {why}." if why else ""),
-                         f"For the full speed, {how}." if how else "To make the copies (once):",
-                         *([] if how else [f"  {again('convert', model, revision)}"]), bar]), file=sys.stderr, flush=True)
+        print("\n".join([bar, "stblarge: this run is slower than with the converted copies.",
+                         "This model has copies that make it faster, and these are not read this time:",
+                         *[f"  {ckpt}{s['copy']} ({s['name']})" + (f": {why[s['name']]}; {STALE_HINT}" if s["name"] in why and not reasons
+                                                                 else "") for s in bad],
+                         f"It runs from {meanwhile(ckpt, unread)} instead, more slowly."
+                         + (" Why, and what lets it read them:" if reasons else " To make the copies (once):"),
+                         *([f"  - {w}. To run with them, {h}." for w, h in reasons] if reasons else [f"  {again('convert', model, revision)}"]),
+                         bar]), file=sys.stderr, flush=True)
 
 
 def convert_model(argv):

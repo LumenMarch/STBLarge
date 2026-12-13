@@ -418,29 +418,34 @@ class Doctor:
             return self.add("ok", "copies", f"{t} reads its checkpoint as is")
         ckpt = os.path.abspath(path).rstrip("/")
         state = cli.copies_state(ckpt, steps)
-        stale = [(s, why) for s, st, why in state if st == "stale" and not cli._elsewhere(s)]
+        stale = [s for s, st, _ in state if st == "stale" and not cli._elsewhere(s)]
         todo = [s for s, st, _ in state if st == "to do" and not cli._elsewhere(s)]
         made = [s["name"] for s, st, _ in state if st == "done"]
-        if stale:
-            return self.add("FAIL", "copies", "; ".join(f"{ckpt}{s['copy']} ({s['name']}): {why}" for s, why in stale),
-                            cli.STALE_HINT, "stbl/cli.py:ensure_copies (run and serve stop)")
-        if not todo:
-            return self.add("ok", "copies", f"made: {', '.join(made)}")
-        need, gb = cli.space_gb(todo)
-        have = sum(cli.disk_bytes(ckpt + s["copy"]) for s in todo) / 1e9
         free = self.h.free_bytes(os.path.dirname(ckpt)) / 1e9
-        temp = sum(s["gb"] for s in todo if s.get("until"))  # intermediate copies, deletable once the later ones are made
-        now = (f"not made: {', '.join(s['name'] for s in todo)} (about {max(gb - temp - have, 0):.0f} GB"
-               + (f", and {temp:.0f} GB more until the intermediate one can be deleted" if temp else "") + f"; {free:.0f} GB free in "
-               f"{os.path.dirname(ckpt)}, about {max(need - have, 0):.0f} GB needed while they are made). Until they are, it runs from "
-               f"{cli.meanwhile(ckpt, todo)}, more slowly than the published speeds")
-        no = cli.blocked(ckpt, todo, free, path, None, self.h.writable)
-        if no:  # run and serve do not make them now: they run without them
-            now += f"; they cannot be made now ({no[0]}): run and serve start without them and say so"
-        fix = (f"stblarge convert {path}" if not no else f"free about {no[2]} GB there, then stblarge convert {path}" if no[2]
-               else f"make that directory writable, or run stblarge convert {path} where it can be written (on the host, for a "
-                    "directory mounted into a container)")
-        self.add("warn", "copies", now, fix, "stbl/cli.py:ensure_copies, blocked")
+        busy = None
+        if todo and not stale:  # another stblarge making them: its lock held (tried, not kept)
+            fd = cli.try_lock(ckpt)
+            busy = cli.progress(ckpt, todo) if fd is None else os.close(fd)
+        slow = cli.slow_reasons(ckpt, state, free, path, None, busy, self.h.writable)
+        if not todo and not slow:
+            return self.add("ok", "copies", f"made: {', '.join(made)}")
+        now = []
+        if todo:
+            need, gb = cli.space_gb(todo)
+            have = sum(cli.disk_bytes(ckpt + s["copy"]) for s in todo) / 1e9
+            temp = sum(s["gb"] for s in todo if s.get("until"))  # intermediate copies, deletable once the later ones are made
+            now.append(f"not made: {', '.join(s['name'] for s in todo)} (about {max(gb - temp - have, 0):.0f} GB"
+                       + (f", and {temp:.0f} GB more until the intermediate one can be deleted" if temp else "") + f"; {free:.0f} GB free in "
+                       f"{os.path.dirname(ckpt)}, about {max(need - have, 0):.0f} GB needed while they are made)")
+        unread = cli.unread_steps(ckpt, state, busy)
+        if slow:  # run and serve start without them: the reasons their notice gives
+            now.append(f"run and serve start without {cli._copies(unread)}, reading {cli.meanwhile(ckpt, unread)}, more slowly than "
+                       "with them, and say so: " + "; ".join(w for w, _ in slow))
+        else:
+            now.append(f"until they are, it runs from {cli.meanwhile(ckpt, todo)}, more slowly than with them")
+        again = f"stblarge run {path}"
+        fix = ("; ".join(h.replace("the same command", again) for _, h in slow) if slow else f"stblarge convert {path}")
+        self.add("warn", "copies", "; ".join(now), fix, "stbl/cli.py:ensure_copies, slow_reasons")
 
     def direct(self, path, shards):
         p = os.path.join(path, shards[0])

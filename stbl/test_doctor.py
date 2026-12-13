@@ -305,9 +305,21 @@ h = Fake("q35ro")
 h.writable = lambda p: os.path.realpath(p) != os.path.realpath(os.path.dirname(q))  # (as a directory mounted read-only)
 c, r, _ = rows(h, q)
 check("copies not made, their directory not writable: warn, run and serve start without them", c == 1 and r["copies"]["status"] == "warn"
-      and "cannot be written here" in r["copies"]["now"] and "start without them" in r["copies"]["now"]
+      and "cannot be written here" in r["copies"]["now"] and "start without the f11, f11res copies" in r["copies"]["now"]
       and "where it can be written" in r["copies"]["fix"], r["copies"])
-glm =checkpoint("GLM-5.3-Flash", "glm5_next")
+os.environ["STBL_F11"] = "0"
+c, r, _ = rows(Fake("q35off"), q)
+del os.environ["STBL_F11"]
+check("a copy switched off (STBL_F11=0): warn, which switch and to leave it out", c == 1 and r["copies"]["status"] == "warn"
+      and "STBL_F11=0 is set here, which turns off the f11 copy" in r["copies"]["now"] and "leave out STBL_F11" in r["copies"]["fix"], r["copies"])
+import fcntl  # noqa: E402
+held = os.open(q, os.O_RDONLY)
+fcntl.flock(held, fcntl.LOCK_EX)  # (as another stblarge making them)
+c, r, _ = rows(Fake("q35busy"), q)
+os.close(held)
+check("another process making the copies: warn, wait for it", c == 1 and "another stblarge is making them now" in r["copies"]["now"]
+      and "when it has finished, run stblarge run" in r["copies"]["fix"], r["copies"])
+glm = checkpoint("GLM-5.3-Flash", "glm5_next")
 c, r, _ = rows(Fake("glmnox64"), glm)
 check("an x64 copy listed, not made: 16 read buffers", "16 read buffers" in r["locked memory"]["now"]
       and r["copies"]["status"] == "warn" and "and 257 GB more until the intermediate" in r["copies"]["now"], (r["locked memory"], r["copies"]))
@@ -319,7 +331,8 @@ os.makedirs(q + ".f11", exist_ok=True)
 with open(os.path.join(q + ".f11", "f11.manifest"), "w") as f:
     f.write("stbl-f11 0\n")
 c, r, _ = rows(Fake("q35stale"), q)
-check("a copy of another format: FAIL", c == 2 and r["copies"]["status"] == "FAIL" and "another format" in r["copies"]["now"], r["copies"])
+check("a copy of another format: warn, run and serve start without it, how to make it again", c == 1 and r["copies"]["status"] == "warn"
+      and "another format" in r["copies"]["now"] and "move that directory away or delete it" in r["copies"]["fix"], r["copies"])
 
 # ---- it writes nothing
 h = Fake("ro")

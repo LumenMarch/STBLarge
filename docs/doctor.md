@@ -30,7 +30,7 @@ Each line is `ok`, `note` (a fact to know), `warn` (the engine runs, with the fa
 | memory | Available memory and swap from `/proc/meminfo` | FAIL only when less than the engine's own headroom (4 GiB plus 4 KiB per position of context) is available. Otherwise it reports the numbers. |
 | python packages | The packages in `requirements.txt`; the dev extra | FAIL when one in `requirements.txt` is missing. A missing dev package is a note, since only the tests and tools use them. |
 | model | `config.json`, a model this engine runs, every shard and file its chat format reads, and each shard as long as its header says | FAIL. |
-| copies | The copies the model's recipe lists (`model.json` `"convert"`) | warn when they are not made yet (`stblarge convert` makes them), and say so when they cannot be made now (too little free space, or a directory that cannot be written): `run` and `serve` then start without them, more slowly. FAIL for a copy that does not fit the checkpoint. |
+| copies | The copies the model's recipe lists (`model.json` `"convert"`) | warn when they are not made yet (`stblarge convert` makes them). Also warn, with the reason and what lets them read the copies, when `run` and `serve` would start without some of them, more slowly: too little free space or a directory that cannot be written to make them, a copy that does not fit the checkpoint, another `stblarge` making them, or a copy's switch set to 0. |
 | direct reads | The checkpoint opens with `O_DIRECT` | warn. Expert reads then go through the page cache. |
 | read speed | `calib.json` in the state directory (`STBL_STATE_DIR`, default `~/.cache/stblarge`): the drive speed the engine measured on this host | note when not measured yet. The first load measures it. |
 
