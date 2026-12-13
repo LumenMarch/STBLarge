@@ -37,8 +37,12 @@ struct GvBlock {
 // pytorch_flash::flash_fwd_kernel, recorded from the official run); STBL_GV_GEMM (1 the tiled GEMM, 0 the one-warp form:
 // the same sums in the same order, so the same bits); STBL_GV_PROFILE (1: each encode's phases timed with events,
 // stbl_gv_last_profile).
+// STBL_GV_ATTN (the slow path's mode), STBL_GV_GEMM (0 the one-warp form; g >= 1 the tiled one with the grouped raster of g M
+// tiles, 1 an M tile's N tiles in a row), STBL_GV_FAST_ATTN (0 the slow path; 1 .. 4 stbl_gv_attn_v's variants), STBL_GV_XBF (the
+// GEMMs' inputs after the norms, the attention and the SwiGLU: 0 fp32, 1 converted to BF16 by a pass of their own, 2 written as BF16
+// by the step that makes them; the tiled form only), STBL_GV_PROFILE. Every setting gives the same bits.
 struct GvSwitch {
-    int attn = 3, gemm = 1, fast_attn = 1, profile = 0;
+    int attn = 3, gemm = 1, fast_attn = 1, profile = 0, xbf = 0;
 };
 
 struct GvTower {
@@ -62,6 +66,10 @@ extern "C" {
 // 8, y [n][w] = the clamped SwiGLU of kind 1's gate and up values (the tiled form in its epilogue; the one-warp form writes kind 1 into
 // res [n][2 w] and then pairs them: the same values). k % 8 == 0, rows % 8 == 0 (kind 3: % 16).
 void stbl_gv_linear(float *y, const GvLinear *l, const float *x, const float *res, int n, int kind, int tiled, cudaStream_t st);
+// the tiled form (raster group >= 1) on x as BF16 bits xb [n][k]: kinds 1, 2, 3 into y; kind 3 into yb as BF16 bits when y is null.
+void stbl_gv_linear_b(float *y, uint16_t *yb, const GvLinear *l, const uint16_t *xb, const float *res, int n, int kind, int group, cudaStream_t st);
+void stbl_gv_f2b(uint16_t *y, const float *x, size_t count, cudaStream_t st);  // BF16 values in fp32 -> their bits (count % 8 == 0)
+void stbl_gv_rmsnorm_b(uint16_t *yb, const float *x, const uint16_t *w, int n, int dim, float eps, cudaStream_t st);  // stbl_gv_rmsnorm into BF16 bits
 // Glm5NextRMSNorm (1569-1583) on rows of dim: v = mean of x^2 (fp32), y = bf16(w x bf16(x rsqrt(v + eps))).
 void stbl_gv_rmsnorm(float *y, const float *x, const uint16_t *w, int n, int dim, float eps, cudaStream_t st);
 // the same on the q and the k of qkv [n][3][heads][hd] in place, per head (q_norm, k_norm: weights [hd]).
@@ -114,6 +122,11 @@ int stbl_gv_need_bytes(const char *dir, long patches, long long *out, char *err,
 void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,
                          int n, int heads, int hd, float eps, cudaStream_t st);
 void stbl_gv_attn64_packed(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, cudaStream_t st);
+// the attention on the pack by variant (1 stbl_gv_attn64_packed's 8 warps, 2 4 warps of 32 rows, 3 4 warps with cp.async, 4 8 warps with
+// cp.async; the same bits): into o (fp32), or into o16 as BF16 bits when o16 is given.
+void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, cudaStream_t st);
+// tests: the device's and the kernels' resources as JSON (registers, spills, shared memory, blocks an SM holds); 0, -1 when out is short
+int stbl_gv_kernel_info(char *out, int len);
 // kernel check (tests): y = stbl_gv_linear with the tiled GEMM and with the one-warp form on the same x (kind 0, 1, 2; 3 kind 1 without a
 // bias; 4 / 5 the SwiGLU pair with / without biases, limit 0.5); out[0] the values that
 // differ (bit for bit), out[1] the tiled form's microseconds, out[2] the one-warp form's. 0, or -1 with err.

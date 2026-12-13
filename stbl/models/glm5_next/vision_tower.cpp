@@ -141,10 +141,11 @@ struct GvPlan {
     float *X0 = nullptr, *H = nullptr, *XN = nullptr, *QKV = nullptr, *A = nullptr, *G = nullptr, *U = nullptr;
     float *D = nullptr, *P = nullptr, *MG = nullptr, *MU = nullptr, *cosv = nullptr, *sinv = nullptr, *inv = nullptr;
     float *S = nullptr, *MS = nullptr;  // the SwiGLU outputs: G / MG on the tiled path; their own on the one-warp path (G U / MG MU its scratch)
+    uint16_t *XNb = nullptr, *Ab = nullptr, *Sb = nullptr;  // STBL_GV_XBF 1, 2: the GEMMs' BF16 inputs
     int *rc = nullptr, *cu = nullptr;
 };
 
-GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base, int tiled) {
+GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base, int tiled, int xbf = 0) {
     GvPlan p;
     const long nm = n / (c.merge * c.merge);
     size_t at = 0;
@@ -171,6 +172,10 @@ GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base, int tiled) {
         if (base && ((char *)p.U != (char *)p.G + (size_t)n * c.inter * 4 || (char *)p.MU != (char *)p.MG + (size_t)nm * c.proj_inter * 4))
             throw std::runtime_error("vision tower: the one-warp path's scratch (G U, MG MU) is not contiguous");
     }
+    if (tiled && xbf) {
+        p.XNb = (uint16_t *)take((size_t)n * c.dim * 2), p.Ab = (uint16_t *)take((size_t)n * c.dim * 2);
+        p.Sb = (uint16_t *)take((size_t)n * c.inter * 2);
+    }
     p.total = at;
     return p;
 }
@@ -178,7 +183,7 @@ GvPlan gv_plan(const GvCfg &c, long n, int segs, char *base, int tiled) {
 // the workspace for n patches and segs segments (grown when too small: the stream drained first), the plan on it
 GvPlan gv_ws(GvTower *t, long n, int segs) {
     GvOwned *o = (GvOwned *)t->owned;
-    const size_t need = gv_plan(t->c, n, segs, nullptr, t->sw.gemm).total;
+    const size_t need = gv_plan(t->c, n, segs, nullptr, t->sw.gemm, t->sw.xbf).total;
     if (need > o->ws_bytes) {
         gv_ck(cudaStreamSynchronize(t->st), "sync");
         gv_free(o->ws, o->ws_bytes);
@@ -186,7 +191,7 @@ GvPlan gv_ws(GvTower *t, long n, int segs) {
         o->ws = gv_malloc(need);
         o->ws_bytes = need;
     }
-    return gv_plan(t->c, n, segs, (char *)o->ws, t->sw.gemm);
+    return gv_plan(t->c, n, segs, (char *)o->ws, t->sw.gemm, t->sw.xbf);
 }
 
 struct GvSeq {  // the segments of one encode's grid
@@ -228,22 +233,33 @@ void gv_block(GvTower *t, int i, const GvPlan &b, const GvSeq &s, cudaEvent_t *e
     const GvBlock &k = t->blk[i];
     const cudaStream_t st = t->st;
     const int n = s.n, g = t->sw.gemm, segs = (int)s.cu.size() - 1;
-    stbl_gv_rmsnorm(b.XN, b.H, k.n1, n, c.dim, c.eps, st);
-    stbl_gv_linear(b.QKV, &k.qkv, b.XN, nullptr, n, 1, g, st);
+    const int xbf = g ? t->sw.xbf : 0;  // (the one-warp form reads fp32)
+    const bool fused = xbf == 2 && t->sw.fast_attn;  // the attention writes BF16 itself on the fast path only
+    // a GEMM on a BF16-valued fp32 input x, or on its BF16 bits xb: as the switch says (1: converted here; 2: xb written already)
+    auto lin = [&](float *y, uint16_t *yb, const GvLinear *L, const float *x, uint16_t *xb, const float *res, int kind, bool have_xb) {
+        if (!xbf) return stbl_gv_linear(y, L, x, kind == 3 ? b.G : res, n, kind, g, st);
+        if (!have_xb) stbl_gv_f2b(xb, x, (size_t)n * L->k, st);
+        stbl_gv_linear_b(y, yb, L, xb, res, n, kind, g, st);
+    };
+    if (xbf == 2) stbl_gv_rmsnorm_b(b.XNb, b.H, k.n1, n, c.dim, c.eps, st);
+    else stbl_gv_rmsnorm(b.XN, b.H, k.n1, n, c.dim, c.eps, st);
+    lin(b.QKV, nullptr, &k.qkv, b.XN, b.XNb, nullptr, 1, xbf == 2);
     if (ev) cudaEventRecord(ev[0], st);
     if (t->sw.fast_attn) {  // q / k norms, RoPE and the BF16 pack in one pass, then the attention on the pack
         stbl_gv_qkrope_pack(b.pack, b.QKV, k.qn, k.kn, b.cosv, b.sinv, n, c.heads, c.hd, c.eps, st);
-        stbl_gv_attn64_packed(b.A, b.pack, b.cu, segs, n, c.heads, st);
+        stbl_gv_attn_v(t->sw.fast_attn, fused ? nullptr : b.A, fused ? b.Ab : nullptr, b.pack, b.cu, segs, n, c.heads, st);
     } else {
         stbl_gv_qk_norm(b.QKV, k.qn, k.kn, n, c.heads, c.hd, c.eps, st);
         stbl_qv_rope(b.QKV, b.cosv, b.sinv, n, c.heads, c.hd, st);
         stbl_qv_attention_tiled(b.A, b.QKV, b.cu, segs, n, c.heads, c.hd, 1, t->sw.attn, st);
     }
     if (ev) cudaEventRecord(ev[1], st);
-    stbl_gv_linear(b.H, &k.proj, b.A, b.H, n, 2, g, st);
-    stbl_gv_rmsnorm(b.XN, b.H, k.n2, n, c.dim, c.eps, st);
-    stbl_gv_linear(b.S, &k.gu, b.XN, b.G, n, 3, g, st);  // gate, up and the SwiGLU (the one-warp path: G U its scratch)
-    stbl_gv_linear(b.H, &k.down, b.S, b.H, n, 2, g, st);
+    lin(b.H, nullptr, &k.proj, b.A, b.Ab, b.H, 2, fused);
+    if (xbf == 2) stbl_gv_rmsnorm_b(b.XNb, b.H, k.n2, n, c.dim, c.eps, st);
+    else stbl_gv_rmsnorm(b.XN, b.H, k.n2, n, c.dim, c.eps, st);
+    // gate, up and the SwiGLU (the one-warp path: G U its scratch); xbf 2: its output as BF16 bits for down
+    lin(xbf == 2 ? nullptr : b.S, xbf == 2 ? b.Sb : nullptr, &k.gu, b.XN, b.XNb, nullptr, 3, xbf == 2);
+    lin(b.H, nullptr, &k.down, b.S, b.Sb, b.H, 2, xbf == 2);
 }
 
 // config.json's vision_config into c, with the checks the kernels need (stbl_gv_open, stbl_gv_need_bytes)
@@ -324,6 +340,9 @@ extern "C" GvTower *stbl_gv_open(const char *dir, char *err, int errlen) {
         const GvSwitch d;
         s.attn = gv_env("STBL_GV_ATTN", d.attn), s.gemm = gv_env("STBL_GV_GEMM", d.gemm);
         s.fast_attn = gv_env("STBL_GV_FAST_ATTN", d.fast_attn), s.profile = gv_env("STBL_GV_PROFILE", d.profile);
+        s.xbf = gv_env("STBL_GV_XBF", d.xbf);
+        if (s.fast_attn < 0 || s.fast_attn > 4 || s.xbf < 0 || s.xbf > 2 || s.gemm < 0)
+            throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 .. 4, STBL_GV_XBF 0 .. 2, STBL_GV_GEMM >= 0");
         if (s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_GV_ATTN 1 to 4");
         if (s.gemm != 0 && s.gemm != 1) throw std::runtime_error("vision tower: STBL_GV_GEMM 0 or 1");
         if (s.fast_attn != 0 && s.fast_attn != 1) throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 or 1");
@@ -384,7 +403,7 @@ extern "C" int stbl_gv_need_bytes(const char *dir, long patches, long long *out,
     }
 }
 
-extern "C" size_t stbl_gv_encode_bytes(const GvTower *t, long n) { return gv_plan(t->c, n, 64, nullptr, t->sw.gemm).total; }
+extern "C" size_t stbl_gv_encode_bytes(const GvTower *t, long n) { return gv_plan(t->c, n, 64, nullptr, t->sw.gemm, t->sw.xbf).total; }
 
 extern "C" void stbl_gv_last_profile(const GvTower *t, double *out) {
     const GvOwned *o = (const GvOwned *)t->owned;
