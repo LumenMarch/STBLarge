@@ -987,8 +987,8 @@ extern "C" int stbl_gv_gemm_check(int n, int rows, int k, int kind, uint32_t see
         const bool xbf = kind >= 6;
         const int kd = kind == 3 ? 1 : kind == 6 ? 1 : kind == 7 ? 2 : kind >= 8 ? 3 : kind >= 4 ? 3 : kind;
         const size_t outn = (size_t)n * (kd == 3 ? rows / 2 : rows);
-        const char *ge = getenv("STBL_GV_GEMM");
-        const int grp = std::max(1, ge && ge[0] ? atoi(ge) : 1);  // the tiled form's raster (the tower's switch)
+        const char *ge = getenv("STBL_GV_GEMM_GROUP");
+        const int grp = std::max(1, ge && ge[0] ? atoi(ge) : 1);  // the tiled form's raster (the tower's switch STBL_GV_GEMM_GROUP)
         uint16_t *xb = (uint16_t *)dev((size_t)n * k * 2), *yb = (uint16_t *)dev(outn * 2);
         cudaEvent_t e0, e1, e2;
         kg_ck(cudaEventCreate(&e0), "event"), kg_ck(cudaEventCreate(&e1), "event"), kg_ck(cudaEventCreate(&e2), "event");

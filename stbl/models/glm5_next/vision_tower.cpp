@@ -125,9 +125,25 @@ GvLinear gv_pair(GvOwned &o, const StDir &f, const std::string &gate, const std:
     return l;
 }
 
+// the switches of vision.h from the environment, each checked against its range (a value outside it: thrown, the open fails)
+void gv_switches(GvSwitch &s, int hd);
+
 int gv_env(const char *name, int def) {
     const char *e = getenv(name);
     return e && e[0] ? atoi(e) : def;
+}
+
+void gv_switches(GvSwitch &s, int hd) {
+    const GvSwitch d;
+    s.attn = gv_env("STBL_GV_ATTN", d.attn), s.gemm = gv_env("STBL_GV_GEMM", d.gemm), s.group = gv_env("STBL_GV_GEMM_GROUP", d.group);
+    s.fast_attn = gv_env("STBL_GV_FAST_ATTN", d.fast_attn), s.profile = gv_env("STBL_GV_PROFILE", d.profile), s.xbf = gv_env("STBL_GV_XBF", d.xbf);
+    if (s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_GV_ATTN 1 to 4");
+    if (s.gemm != 0 && s.gemm != 1) throw std::runtime_error("vision tower: STBL_GV_GEMM 0 or 1");
+    if (s.group < 1) throw std::runtime_error("vision tower: STBL_GV_GEMM_GROUP >= 1");
+    if (s.fast_attn < 0 || s.fast_attn > 4) throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 to 4");
+    if (s.xbf < 0 || s.xbf > 2) throw std::runtime_error("vision tower: STBL_GV_XBF 0 to 2");
+    if (s.profile != 0 && s.profile != 1) throw std::runtime_error("vision tower: STBL_GV_PROFILE 0 or 1");
+    if (s.fast_attn && hd != 64) s.fast_attn = 0;  // the fast kernels are written for head dim 64 only
 }
 
 void gv_err(char *err, int len, const std::string &s) {
@@ -232,7 +248,7 @@ void gv_block(GvTower *t, int i, const GvPlan &b, const GvSeq &s, cudaEvent_t *e
     const GvCfg &c = t->c;
     const GvBlock &k = t->blk[i];
     const cudaStream_t st = t->st;
-    const int n = s.n, g = t->sw.gemm, segs = (int)s.cu.size() - 1;
+    const int n = s.n, g = t->sw.gemm ? t->sw.group : 0, segs = (int)s.cu.size() - 1;  // stbl_gv_linear's tiled: 0, or the raster group
     const int xbf = g ? t->sw.xbf : 0;  // (the one-warp form reads fp32)
     const bool fused = xbf == 2 && t->sw.fast_attn;  // the attention writes BF16 itself on the fast path only
     // a GEMM on a BF16-valued fp32 input x, or on its BF16 bits xb: as the switch says (1: converted here; 2: xb written already)
@@ -338,22 +354,13 @@ extern "C" GvTower *stbl_gv_open(const char *dir, char *err, int errlen) {
             const size_t want = 2 + (size_t)c.depth * 14 + 1 + 2 + 1 + 2 + 3;  // every model.visual.* tensor read above
             if (used != want) throw std::runtime_error("vision tower: " + std::to_string(used) + " model.visual tensors, " + std::to_string(want) + " read");
         }  // the checkpoint's mappings and descriptors given back here
-        GvSwitch &s = t->sw;
-        const GvSwitch d;
-        s.attn = gv_env("STBL_GV_ATTN", d.attn), s.gemm = gv_env("STBL_GV_GEMM", d.gemm);
-        s.fast_attn = gv_env("STBL_GV_FAST_ATTN", d.fast_attn), s.profile = gv_env("STBL_GV_PROFILE", d.profile);
-        s.xbf = gv_env("STBL_GV_XBF", d.xbf);
-        if (s.fast_attn < 0 || s.fast_attn > 4 || s.xbf < 0 || s.xbf > 2 || s.gemm < 0)
-            throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 .. 4, STBL_GV_XBF 0 .. 2, STBL_GV_GEMM >= 0");
-        if (s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_GV_ATTN 1 to 4");
-        if (s.gemm != 0 && s.gemm != 1) throw std::runtime_error("vision tower: STBL_GV_GEMM 0 or 1");
-        if (s.fast_attn != 0 && s.fast_attn != 1) throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 or 1");
-        if (s.fast_attn && c.hd != 64) s.fast_attn = 0;  // the fast kernel is written for head dim 64 only
+        gv_switches(t->sw, c.hd);
         gv_ck(cudaStreamCreateWithFlags(&t->st, cudaStreamNonBlocking), "stream");
         g_streams += 1;
-        fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d x %d x %d, merge %d -> %d, theta %g%s; attn %s gemm %d; %.2f GiB\n",
-                c.depth, c.dim, c.heads, c.tpatch, c.patch, c.patch, c.merge, c.out, c.theta, has_theta ? "" : " (the config class's default)",
-                s.fast_attn ? "fast" : std::to_string(s.attn).c_str(), s.gemm, o->bytes / 1073741824.0);
+        const GvSwitch &s = t->sw;
+        fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d x %d x %d, merge %d -> %d, theta %g%s; attn %s%s gemm %d group %d xbf %d; "
+                "%.2f GiB\n", c.depth, c.dim, c.heads, c.tpatch, c.patch, c.patch, c.merge, c.out, c.theta, has_theta ? "" : " (the config class's default)",
+                s.fast_attn ? "fast " : "", std::to_string(s.fast_attn ? s.fast_attn : s.attn).c_str(), s.gemm, s.group, s.xbf, o->bytes / 1073741824.0);
     } catch (const std::exception &x) {
         gv_err(err, errlen, x.what());
         gv_release(*o);
@@ -419,7 +426,7 @@ extern "C" int stbl_gv_encode(GvTower *t, const uint16_t *patches, const int *gr
     try {
         const GvCfg &c = t->c;
         const cudaStream_t st = t->st;
-        const int pk = c.patch_k(), m2 = c.merge * c.merge, g = t->sw.gemm;
+        const int pk = c.patch_k(), m2 = c.merge * c.merge, g = t->sw.gemm ? t->sw.group : 0;
         if (prof) {
             ev.resize(6 + 2 * c.depth);
             for (auto &e : ev) gv_ck(cudaEventCreate(&e), "event");

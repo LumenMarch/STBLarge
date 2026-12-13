@@ -30,19 +30,21 @@ struct GvBlock {
     GvLinear qkv, proj, gu, down;       // gu: gate_proj and up_proj as one [2 inter][dim], their rows interleaved by 8 (a copy)
 };
 
-// Switches (read at the open): STBL_GV_FAST_ATTN (1, the default: vision_kernels.cu's attention for head dim 64, 128 queries a
-// block from a packed BF16 copy of q, k, v: per query row the arithmetic of kernels_vattn.cu's mode 3, so its bits; 0: the Qwen
-// tower's kernels in STBL_GV_ATTN's mode); STBL_GV_ATTN the Qwen tower's mode when not fast, 1 to 4 (1 kv_attention's fp32
-// arithmetic by tiles; 3 the BF16 tensor-core form in FlashAttention-2's order, the official sdpa's backend on this GPU:
-// pytorch_flash::flash_fwd_kernel, recorded from the official run); STBL_GV_GEMM (1 the tiled GEMM, 0 the one-warp form:
-// the same sums in the same order, so the same bits); STBL_GV_PROFILE (1: each encode's phases timed with events,
-// stbl_gv_last_profile).
-// STBL_GV_ATTN (the slow path's mode), STBL_GV_GEMM (0 the one-warp form; g >= 1 the tiled one with the grouped raster of g M
-// tiles, 1 an M tile's N tiles in a row), STBL_GV_FAST_ATTN (0 the slow path; 1 .. 4 stbl_gv_attn_v's variants), STBL_GV_XBF (the
-// GEMMs' inputs after the norms, the attention and the SwiGLU: 0 fp32, 1 converted to BF16 by a pass of their own, 2 written as BF16
-// by the step that makes them; the tiled form only), STBL_GV_PROFILE. Every setting gives the same bits.
+// Switches (read at the open; vision_tower.cpp gv_switches, which refuses a value outside its range):
+//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 (the default) .. 4: vision_kernels.cu's attention for
+//                      head dim 64 (stbl_gv_attn_v's variants: 1 8 warps, 2 4 warps of 32 rows, 3 4 warps with cp.async, 4 8 warps
+//                      with cp.async), per query row the arithmetic of kernels_vattn.cu's mode 3, so its bits
+//   STBL_GV_ATTN       the Qwen tower's mode when not fast, 1 to 4 (1 kv_attention's fp32 arithmetic by tiles; 3 the BF16
+//                      tensor-core form in FlashAttention-2's order, the official sdpa's backend on this GPU:
+//                      pytorch_flash::flash_fwd_kernel, recorded from the official run)
+//   STBL_GV_GEMM       1 the tiled GEMM, 0 the one-warp form: the same sums in the same order, so the same bits
+//   STBL_GV_GEMM_GROUP the tiled GEMM's raster, >= 1: g M tiles take the N tiles in turn (1, the default: an M tile's N tiles in a row)
+//   STBL_GV_XBF        the GEMMs' inputs after the norms, the attention and the SwiGLU: 0 fp32; 1 converted to BF16 by a pass of
+//                      their own; 2 written as BF16 by the step that makes them (the tiled form only)
+//   STBL_GV_PROFILE    1: each encode's phases timed with events (stbl_gv_last_profile)
+// Every setting gives the same bits.
 struct GvSwitch {
-    int attn = 3, gemm = 1, fast_attn = 1, profile = 0, xbf = 0;
+    int attn = 3, gemm = 1, fast_attn = 1, profile = 0, xbf = 0, group = 1;
 };
 
 struct GvTower {
