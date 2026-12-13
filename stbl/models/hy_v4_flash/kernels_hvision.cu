@@ -468,10 +468,12 @@ __global__ void __launch_bounds__(32 * kVW, kMinB) hv_attn(float *o, const uint1
     }
 }
 
-// named barriers (bar.sync waits until n threads arrived at barrier id, bar.arrive arrives without waiting; ids 1 .. 15, 0 is
-// __syncthreads'), with a barrier's memory ordering for the threads taking part
-__device__ __forceinline__ void hv_bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
-__device__ __forceinline__ void hv_bar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+// named barriers (barrier.sync waits until n threads arrived at barrier id, barrier.arrive arrives without waiting; ids 1 .. 15, 0 is
+// __syncthreads'), with a barrier's memory ordering for the threads taking part. Without .aligned: the two warp groups run different
+// barrier instructions (PTX ISA 9.0, bar / barrier: bar.sync and bar.arrive are barrier's .aligned forms, which require every thread of
+// the CTA to execute the same one; barrier without .aligned needs sm_70 or later)
+__device__ __forceinline__ void hv_bar_sync(int id, int n) { asm volatile("barrier.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void hv_bar_arrive(int id, int n) { asm volatile("barrier.arrive %0, %1;" ::"r"(id), "r"(n) : "memory"); }
 
 // hv_attn<kC, 2, true> (two blocks an SM asked, the full tiles' own softmax) in other forms, kForm's bits (STBL_HV_ATTNX); every row the
 // same tiles in the same order, the same MMA chains, lane sums, exp2f and roundings, so the same bits:
