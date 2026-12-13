@@ -534,14 +534,15 @@ extern "C" int stbl_hv_need_bytes(const char *dir, long patches, long long *out,
                               (dim * c.inter + dim) * 2;  // a block as stbl_hv_open uploads it (BF16 as stored, q / k / v stacked)
         out[0] = (dim * pk + dim) * 2 + c.depth * per + dim * 4 + (md * md + md) * 2 + ((long long)c.out * md + c.out) * 2 + (long long)c.out * 2 +
                  (long long)c.edge * c.edge * dim * 2;  // + the merger's RMSNorm weight in fp32, its convolutions, the newline, the host position table
-        const int mg = c.merge;
-        long h = std::min<long>(c.edge, std::max<long>(mg, patches / mg)), w = 0;  // the worst grid of patches: the most rows (one newline token each)
-        h -= h % mg;
-        w = h > 0 ? patches / h : 0;
-        w -= w % mg;
-        if (h < mg || w < mg) throw std::runtime_error("vision tower: " + std::to_string(patches) + " patches make no image");
-        const int grid[3] = {1, (int)h, (int)w};
-        const HvPlanT p = hv_plan(c, grid, 1);
+        // an upper bound for any one image of at most patches patches: every count at its largest (the merged blocks rounded up, a
+        // newline token for each of edge / merge rows, the fp32 grid of all patches); the image of the most rows reaches it
+        const long mg2 = (long)c.merge * c.merge;
+        if (patches < mg2) throw std::runtime_error("vision tower: " + std::to_string(patches) + " patches make no image");
+        HvPlanT p;
+        p.n = (int)patches, p.nm = (int)((patches + mg2 - 1) / mg2), p.tokens = p.nm + c.edge / c.merge;
+        p.cu = {0, (int)patches};
+        p.rows.resize((size_t)p.nm * mg2), p.src.resize((size_t)p.tokens);
+        const int grid[3] = {1, 1, (int)patches};
         long long dev = 0, host = 0;
         hv_ws_plan(c, s, p, grid, 1, dev, host);
         out[1] = dev + host;

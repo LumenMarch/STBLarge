@@ -71,9 +71,9 @@ int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *grid, int ima
 int stbl_hv_block(HvTower *t, int i, const uint16_t *x, const int *grid, int images, uint16_t *y, char *err, int errlen);
 int stbl_hv_merger(HvTower *t, const uint16_t *x, const int *grid, int images, uint16_t *out, char *err, int errlen);
 // What a tower of dir takes, without opening it (the load's reservation for images): out[0] the bytes stbl_hv_open keeps (the
-// weights on the device as it uploads them, the position table on the host: this machine's memory is one pool), out[1] one encode
-// of an image of patches patches at most (the grid of the most rows: the most newline tokens), device workspace plus host
-// temporaries, under the switches the environment gives a tower opened now. 0, or -1 with err.
+// weights on the device as it uploads them, the position table on the host: this machine's memory is one pool), out[1] the most
+// one encode of an image of at most patches patches takes (device workspace plus host temporaries, every count at its largest:
+// the image of edge rows reaches it), under the switches the environment gives a tower opened now. 0, or -1 with err.
 int stbl_hv_need_bytes(const char *dir, long patches, long long *out, char *err, int errlen);
 // The last encode's workspace: out2[0] its device allocations (checked equal to the plan inside encode), out2[1] its host temporaries.
 void stbl_hv_last_ws(const HvTower *t, long long *out2);
