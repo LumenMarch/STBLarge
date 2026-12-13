@@ -19,6 +19,8 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
                an Anthropic system image block raises
   one image    placeholders expanded to t h w / 4, the features registered at their slots, then freed; same request twice -> same
                output; another picture of the same size -> another output; text-only requests never call the vision entries
+  close        serve.close_images (serve's exit, the terminal's end): Images.close drops the set and closes the tower; the next new
+               picture opens it again, answered as a fresh server
   reuse        a follow-up without the conversation id resumes by tokens (same picture) and answers as a fresh run of the whole
                prompt would; with another picture of the same size it does not resume
   switch       sessions with and without images taking turns: the engine's set always the sequence's, the answers and the sequence
@@ -143,7 +145,12 @@ class FakeLibV(TS.FakeLib):
     # the vision entries
     def stbl_qv_open(self, d, err, n):
         self.vcalls += 1
+        self.opens = getattr(self, "opens", 0) + 1
         return 7
+
+    def stbl_qv_close(self, t):
+        self.vcalls += 1
+        self.closes = getattr(self, "closes", 0) + 1
 
     def stbl_qv_encode(self, t, patches, grid, images, out, dump, err, n):
         self.vcalls += 1
@@ -456,6 +463,28 @@ def main():
         VMOD.Images.feed = keep_feed
     caught("one image counter-example: no features fed (the engine refuses the image rows, or the answer differs)",
            isinstance(r, Exception) or r[0] != o_a, repr(r)[:120] if isinstance(r, Exception) else f"equal {r[0] == o_a}")
+    # ---- close: serve's exit path (serve.close_images) closes the tower and drops the set; a later image opens the tower again
+    e = make_()
+    o_c, _ = chat(e, q)
+    opened = getattr(e.fake, "opens", 0)
+    serve.close_images(e)
+    shut = (e.vis.tower is None, getattr(e.fake, "closes", 0), len(e.fake.mm))
+    qb = [{"role": "user", "content": [img(B), {"type": "text", "text": "describe"}]}]
+    o_c2, _ = chat(e, qb)  # a picture not in the features' cache: an encode, so the tower again
+    o_ref, _ = chat(make_(), qb)
+    say("close: the tower closed and the set dropped (serve.close_images: Images.close); the next new picture opens the tower again, "
+        "answered as a fresh server", opened == 1 and shut == (True, 1, 0) and getattr(e.fake, "opens", 0) == 2 and o_c2 == o_ref,
+        f"opens {opened} -> {getattr(e.fake, 'opens', 0)}, {shut}")
+    keep_close = VMOD.Images.close
+    del VMOD.Images.close  # counter-example: a vision module without close (drop only: the tower stays open)
+    try:
+        e = make_()
+        chat(e, q)
+        serve.close_images(e)
+        left = e.vis.tower is not None and getattr(e.fake, "closes", 0) == 0
+    finally:
+        VMOD.Images.close = keep_close
+    caught("close counter-example: without Images.close the tower stays open", left, f"tower {e.vis.tower}")
 
     # ---- reuse by tokens
     e = make_()

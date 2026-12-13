@@ -133,6 +133,14 @@ def parse_body(body):
 MEDIA_TYPES = ("image", "image_url", "input_image", "video", "video_url", "audio", "audio_url", "input_audio")
 
 
+def close_images(eng):
+    """the engine's images given back before its stbl_close (serve's exit, the terminal's end): its vision module's Images.close
+    (the image set dropped, the vision tower closed) where it has one, else Images.drop; nothing when no image came"""
+    vis = getattr(eng, "vis", None)
+    if vis is not None:
+        getattr(vis, "close", vis.drop)()
+
+
 def image_load_env(ckpt, parallel=1):
     """The environment a model wants set before its load when this server takes images on it (one request at a time: --parallel 1
     and model_registry.images_refused None): its vision_serve.py's load_env(ckpt), a dict of names to strings ({} for a model
@@ -3053,8 +3061,7 @@ def main(prepare=None):
         n = eng.save_manifest()
         eng.save_prefixes()
         log(f"exit: cache manifest {n} experts, {len(eng.prefixes)} prefix snapshots in {a.state_dir}")
-        if eng.vis is not None:
-            eng.vis.drop()
+        close_images(eng)
         eng.lib.stbl_close(eng.m)
         os._exit(0)  # still holding the lock: no waiting request reaches the closed engine
 

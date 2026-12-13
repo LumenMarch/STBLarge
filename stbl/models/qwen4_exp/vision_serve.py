@@ -242,3 +242,13 @@ class Images:
     def drop(self):
         if self.used:
             self.typed().stbl_qv_mm_drop(self.m)
+
+    def close(self):
+        """before the model's close (serve.close_images): the image set dropped and the vision tower closed, its memory given back;
+        a later image opens the tower again"""
+        self.drop()
+        if self.tower:
+            f = self.lib.stbl_qv_close
+            f.argtypes, f.restype = [ctypes.c_void_p], None
+            f(self.tower)
+            self.tower = None

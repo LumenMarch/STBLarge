@@ -806,6 +806,7 @@ def run(srv, eng, ckpt, a, think, prompt):
     c = Chat(srv, eng, ckpt, a, think)
     if prompt is not None:
         ok = c.answer(prompt, content=getattr(a, "content", None))
+        srv.close_images(eng)
         eng.lib.stbl_close(eng.m)
         if not ok:
             sys.exit(1)
@@ -813,4 +814,5 @@ def run(srv, eng, ckpt, a, think, prompt):
     try:
         c.repl()
     finally:
+        srv.close_images(eng)
         eng.lib.stbl_close(eng.m)
