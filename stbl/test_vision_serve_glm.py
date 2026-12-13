@@ -12,6 +12,8 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
   one image  placeholders expanded to t h w / 4 and fed with features through stbl_gv_open / stbl_gv_encode, then freed; same
              request twice -> same output; another picture of the same size -> another; text-only requests never call the
              vision entries
+  close      serve.close_images (serve's exit, the terminal's end): the GLM tower closed through stbl_gv_close, the set dropped; a new
+             picture opens the tower again, answered as a fresh server
   reuse      a follow-up resumes by tokens with the same picture and answers as a fresh run; another picture does not resume
   gate       model.json marks the checkpoint images_checked; without the mark an image request is a 400 naming it; load_env {} through serve.image_load_env
              (no load-time reservation unless the user sets STBL_GLM_IMAGES=1)
@@ -63,6 +65,9 @@ class FakeLibG(TV.FakeLibV):
     def stbl_gv_encode(self, *a):
         return TV.FakeLibV.stbl_qv_encode(self, *a)
 
+    def stbl_gv_close(self, t):
+        return TV.FakeLibV.stbl_qv_close(self, t)
+
     def stbl_gv_need_bytes(self, d, patches, out, err, n):  # the tower: 2 GiB of weights, 1 GiB the largest encode
         o = ctypes.cast(out, ctypes.POINTER(ctypes.c_longlong))
         o[0], o[1] = 2 << 30, 1 << 30
@@ -73,6 +78,9 @@ class FakeLibG(TV.FakeLibV):
 
     def stbl_qv_encode(self, *a):
         raise AttributeError("stbl_qv_encode: not the GLM tower's entry")
+
+    def stbl_qv_close(self, *a):
+        raise AttributeError("stbl_qv_close: not the GLM tower's entry")
 
 
 def setup(ck):
@@ -189,6 +197,19 @@ def main():
         finally:
             VMOD._Lib.NAMES = keep
         caught("one image counter-example: the Qwen tower's entries", isinstance(r, Exception), repr(r)[:120])
+
+        # ---- close: serve's exit path closes the GLM tower (stbl_gv_close) and drops the set; a new picture opens it again
+        e = make(CK)
+        chat(e, q)
+        opened = getattr(e.fake, "opens", 0)
+        serve.close_images(e)
+        shut = (e.vis.tower is None, getattr(e.fake, "closes", 0), len(e.fake.mm))
+        qb = [{"role": "user", "content": [img(B), {"type": "text", "text": "describe"}]}]
+        o_c2, _ = chat(e, qb)
+        o_ref, _ = chat(make(CK), qb)
+        say("close: serve.close_images closes the tower (stbl_gv_close) and drops the set; a new picture opens it again, answered as a "
+            "fresh server", opened == 1 and shut == (True, 1, 0) and getattr(e.fake, "opens", 0) == 2 and o_c2 == o_ref,
+            f"opens {opened} -> {getattr(e.fake, 'opens', 0)}, {shut}")
 
         # ---- reuse
         e = make(CK)

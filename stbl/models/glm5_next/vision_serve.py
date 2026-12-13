@@ -15,6 +15,7 @@ Glm5NextImageProcessor's steps), so every method it inherits prepares, counts an
              400 saying what it needs; STBL_GLM_IMAGES=1 set by the user at the load keeps them out of the expert cache there
              instead (load.cu GlmRecipe::load_reserve_gib). One image an encode: the largest single image's workspace bounds it.
   load_env   nothing (serve.image_load_env): a text-only load keeps every expert slot
+  close      Qwen's Images.close (serve.close_images, before the model's close): the set dropped, the tower closed (stbl_gv_close)
 The draft head (mtp.cu) reads the token embedding at every position, an image's placeholders too, as vLLM's GLM MTP does (its
 drafter takes no image features: Glm5NextMTP has no supports_multimodal_embeddings); drafts are verified, so this changes the
 acceptance only."""
@@ -88,7 +89,7 @@ def load_env(ckpt):
 
 class _Lib:
     """the engine library with the GLM tower's entries under the names the Qwen Images calls"""
-    NAMES = {"stbl_qv_open": "stbl_gv_open", "stbl_qv_encode": "stbl_gv_encode"}
+    NAMES = {"stbl_qv_open": "stbl_gv_open", "stbl_qv_encode": "stbl_gv_encode", "stbl_qv_close": "stbl_gv_close"}
 
     def __init__(self, lib):
         self._lib = lib
