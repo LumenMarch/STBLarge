@@ -56,7 +56,7 @@ void stbl_ik_relbias(float *bias, const float *rs, const float *proj, int Sq, in
 // BF16 minimum); p = bf16(softmax over the Sk scores and the sink, torch's one-warp order) into p [heads][Sq][Sk];
 // o [Sq][heads][D] = bf16(p v). The two matmuls' sums by arm: 0 fp32 fma in index order, 1 the tensor cores' BF16 MMA
 // (m16n8k16, fp32 from 0, in chunks of 16 from index 0), 2 exact then one rounding; arm 3 (Sq 1 only, D 128): the official order for
-// one query by the number of keys (kernels_attn.cu ik_attn1_class: the classes s3k / s3l read; a class not read takes arm 1 and counts
+// one query by the number of keys (kernels_attn.cu ik_attn1_class: the classes s3k / s3l read, past them as s3o2 read; a class not read takes arm 1 and counts
 // in stbl_ik_attn1_fallback; p v's tensor-core class takes the first Sk % 32 keys first, as s3m read); qk_arm -1: p already holds the
 // probabilities (only o is computed). The softmax row (Sk + 1 values) in torch 2.14's order: one warp a row up to 2048 values, a block of
 // 1024 threads a row above (the register kernel to 9216, then the shared-memory or the plain one by n and the row's start).

@@ -378,11 +378,18 @@ __global__ void ik_pv(float *o, const float *p, const float *vc, int Sq, int Sk,
 }
 
 // The official orders for one query (torch's BF16 matmuls at M = 1, read by s3k for 1..kIk*1Class_N keys): the class of Sk keys, 0 =
-// not read or no closed form (the caller takes arm 1 and counts it). Past the table: odd Sk as the table's last odd, even as its
-// last even key count that is not a multiple of 8, multiples of 8 as its last one (the classes it ends on; checked on the machine).
+// not read or no closed form (the caller takes arm 1 and counts it). Past the table: odd Sk as the table's last odd, multiples of 8 as
+// its last one, other even Sk as its last even key count that is not a multiple of 8, except where s3o2's trees (every even count
+// 938..1598, then 1602..16,386 sparsely) show another order: q k the tensor-core chain (6) from 940 keys, p v 9 = (8, Sk, 1) past
+// kIkPv1W8 keys (2050 and 4098 read so, 1500 the table's class).
+constexpr int kIkPv1W8 = 2048;
 int ik_attn1_class(const unsigned char *tab, int n, int Sk) {
     if (Sk < 1) return 0;
     if (Sk <= n) return tab[Sk - 1];
+    if (Sk % 2 == 0 && Sk % 8) {
+        if (tab == kIkQk1Class && Sk >= 940) return 6;
+        if (tab == kIkPv1Class && Sk > kIkPv1W8) return 9;
+    }
     for (int s = n; s >= 1; s--)
         if ((s & 1) == (Sk & 1) && ((s % 8 == 0) == (Sk % 8 == 0))) return tab[s - 1];
     return 0;
@@ -390,7 +397,7 @@ int ik_attn1_class(const unsigned char *tab, int n, int Sk) {
 long g_ik_attn1_fallback = 0;  // one-query calls whose class is 0 (arm 1 taken instead)
 
 // p v's tree of class cls (kIkPv1Class: 1 one key, 2 (1, ceil(Sk / 2), 0), 3 (4, Sk, 1), 4 (1, Sk, 0), 5 (1, Sk / 4, 0), 6 (2, Sk, 0);
-// 7 the tensor-core chain = arm 1; 8 tiles of 64 keys by two accumulators in turn, W = -64).
+// 7 the tensor-core chain = arm 1; 8 tiles of 64 keys by two accumulators in turn, W = -64; 9 (8, Sk, 1)).
 void ik_pv1_tree(int cls, int Sk, int *W, int *tile, int *comb) {
     *W = 1, *tile = Sk, *comb = 0;
     if (cls == 2) *tile = (Sk + 1) / 2;
@@ -398,6 +405,7 @@ void ik_pv1_tree(int cls, int Sk, int *W, int *tile, int *comb) {
     else if (cls == 5) *tile = Sk / 4;
     else if (cls == 6) *W = 2;
     else if (cls == 8) *W = -64;
+    else if (cls == 9) *W = 8, *comb = 1;
 }
 
 // The key at place v of the chunked order: off 0, v itself (past Sk: none); else the first Sk % 32 keys with off zeros after them,
