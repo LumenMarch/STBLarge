@@ -39,6 +39,7 @@ struct HvOwned {
     std::vector<HvBlock> blk;
     std::vector<uint16_t> pos;  // position_embedding rows 1 .. edge^2 (host)
     cudaStream_t st = nullptr;
+    long long ws_dev = 0, ws_host = 0;  // the last encode's device workspace (its own allocations) and host temporaries
 };
 
 void hv_ck(cudaError_t e, const char *what) {
@@ -171,7 +172,7 @@ void hv_block_fwd(const HvTower *t, const HvBlock &b, float *H, float *XN, float
     const HvSwitch &s = t->sw;
     stbl_hv_layernorm(XN, H, b.n1w, b.n1b, n, c.dim, c.eps, s.ln_fma, s.ln_threads, s.ln_swap, st);
     hv_lin(t, QKV, &b.qkv, XN, nullptr, n, 1, st);
-    if (s.fattn) stbl_hv_attention(A, PK, QKV, dcu, segs, n, c.heads, c.hd, st);
+    if (s.fattn) stbl_hv_attention(A, PK, QKV, dcu, segs, n, c.heads, c.hd, s.fattn, st);
     else stbl_qv_attention_tiled(A, QKV, dcu, segs, n, c.heads, c.hd, s.attn_pbf, s.attn, st);
     hv_lin(t, H, &b.o, A, H, n, 2, st);
     stbl_hv_layernorm(XN, H, b.n2w, b.n2b, n, c.dim, c.eps, s.ln_fma, s.ln_threads, s.ln_swap, st);
@@ -221,6 +222,55 @@ void hv_out_bf16(HvBufs &B, uint16_t *dst, const float *src, size_t count, cudaS
     stbl_qv_bf16_out(d, src, count, st);
     hv_ck(cudaMemcpyAsync(dst, d, count * 2, cudaMemcpyDeviceToHost, st), "copy");
     hv_ck(cudaStreamSynchronize(st), "copy");
+}
+
+// config.json's vision_config into c, with the checks the kernels need (stbl_hv_open, stbl_hv_need_bytes)
+void hv_read_cfg(const char *dir, HvCfg &c) {
+    CkptMeta g;
+    g.add_json(std::string(dir) + "/config.json", "vision_config", "v.");
+    if (!g.kv.count("v.num_hidden_layers")) throw std::runtime_error("vision tower: config.json has no vision_config");
+    c.depth = (int)g.u32("v.num_hidden_layers"), c.dim = (int)g.u32("v.hidden_size"), c.heads = (int)g.u32("v.num_attention_heads");
+    c.inter = (int)g.u32("v.intermediate_size"), c.in_ch = (int)g.u32("v.num_channels"), c.patch = (int)g.u32("v.patch_size");
+    c.merge = (int)g.u32("v.spatial_merge_size"), c.out = (int)g.u32("v.out_hidden_size"), c.eps = g.f32("v.rms_norm_eps");
+    c.edge = (int)g.u32("v.max_image_size") / c.patch, c.hd = c.dim / c.heads;
+    if (g.strs("v.hidden_act").empty() || g.strs("v.hidden_act")[0] != "gelu") throw std::runtime_error("vision tower: hidden_act is not gelu");
+    if (g.strs("v.interpolate_mode").empty() || g.strs("v.interpolate_mode")[0] != "bilinear")
+        throw std::runtime_error("vision tower: interpolate_mode is not bilinear");
+    if (g.kv.count("v.temporal_patch_size") && g.u32("v.temporal_patch_size") != 1) throw std::runtime_error("vision tower: temporal_patch_size is not 1");
+    if (c.dim % c.heads || c.hd % 4 || c.hd > 96 || c.dim % 16 || c.out % 8 || c.inter % 16 || c.merge < 1)
+        throw std::runtime_error("vision tower: sizes this tower is not written for");
+}
+
+// the switches from the environment, checked against c (stbl_hv_open, stbl_hv_need_bytes: the workspace depends on them)
+void hv_switches(HvSwitch &s, const HvCfg &c) {
+    const HvSwitch d;
+    s.pos = hv_env_int("STBL_HV_POS", d.pos), s.ln_fma = hv_env_int("STBL_HV_LN_FMA", d.ln_fma);
+    s.ln_threads = hv_env_int("STBL_HV_LN_THREADS", d.ln_threads), s.ln_swap = hv_env_int("STBL_HV_LN_SWAP", d.ln_swap);
+    s.attn = hv_env_int("STBL_HV_ATTN", d.attn), s.attn_pbf = hv_env_int("STBL_HV_ATTN_PBF", d.attn_pbf);
+    s.gemm = hv_env_int("STBL_HV_GEMM", d.gemm), s.times = hv_env_int("STBL_HV_TIMES", d.times);
+    s.fattn = hv_env_int("STBL_HV_FATTN", d.fattn), s.fuse = hv_env_int("STBL_HV_FUSE", d.fuse);
+    if (s.gemm < 0 || s.gemm > 64) throw std::runtime_error("vision tower: STBL_HV_GEMM 0-64");
+    if (s.fattn < 0 || s.fattn > 2 || s.fuse < 0 || s.fuse > 1 || (s.fuse && !s.gemm && hv_env_int("STBL_HV_FUSE", -1) == 1)) throw std::runtime_error("vision tower: STBL_HV_FATTN 0-2, STBL_HV_FUSE 0-1 (with STBL_HV_GEMM >= 1)");
+    if (s.fuse && !s.gemm) s.fuse = 0;  // the default fuse with STBL_HV_GEMM=0: the separate GELU (kinds 3 / 4 are the tiled GEMM's)
+    if (s.fattn && hv_env_int("STBL_HV_FATTN", -1) < 1 && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) s.fattn = 0;  // a head dim it does not take: mode 3
+    if (s.fattn && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) throw std::runtime_error("vision tower: STBL_HV_FATTN takes head dims 49-80 (8 | hd)");
+    if (s.pos < 0 || s.pos > 15 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-15, STBL_HV_ATTN 1-4");
+}
+
+// What one encode of images (grid [images][3]) allocates: dev the device bytes (HvBufs, in encode's order), host the host
+// temporaries (the grid's fp32 rows of the largest image and the BF16 rows of all). stbl_hv_encode records what it allocated
+// (stbl_hv_last_ws) and checks it against this (any difference throws: the plan cannot drift from the code).
+void hv_ws_plan(const HvCfg &c, const HvSwitch &s, const HvPlanT &p, const int *grid, int images, long long &dev, long long &host) {
+    const long long N = p.n, pk = c.patch_k(), md = (long long)c.dim * c.merge * c.merge;
+    long long maxhw = 0;
+    for (int i = 0; i < images; i++) maxhw = std::max(maxhw, (long long)grid[3 * i + 1] * grid[3 * i + 2]);
+    host = maxhw * c.dim * 4 + N * c.dim * 2;
+    dev = N * pk * 2 + N * pk * 4                                   // the patches: BF16 in, fp32
+          + N * c.dim * 2 + (long long)p.cu.size() * 4               // the position rows, the segments
+          + N * c.dim * 4 * 3 + N * 3 * c.dim * 4 + N * c.inter * 4  // H, XN, A; QKV; F1
+          + (s.fattn ? (long long)stbl_hv_attn_pack_count(p.n, c.heads, c.hd) * 2 : 0)
+          + N * c.dim * 4 + (long long)p.nm * md * 4 * 2 + (long long)p.nm * c.out * 4  // the merger: XN, M, M2, O
+          + (long long)p.rows.size() * 4 + (long long)p.src.size() * 4 + (long long)p.tokens * c.out * 2;  // rows, src, out
 }
 
 }  // namespace
@@ -283,20 +333,8 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
     std::unique_ptr<HvTower> t(new HvTower);
     std::unique_ptr<HvOwned> o(new HvOwned);
     try {
-        CkptMeta g;
-        g.add_json(std::string(dir) + "/config.json", "vision_config", "v.");
-        if (!g.kv.count("v.num_hidden_layers")) throw std::runtime_error("vision tower: config.json has no vision_config");
         HvCfg &c = t->c;
-        c.depth = (int)g.u32("v.num_hidden_layers"), c.dim = (int)g.u32("v.hidden_size"), c.heads = (int)g.u32("v.num_attention_heads");
-        c.inter = (int)g.u32("v.intermediate_size"), c.in_ch = (int)g.u32("v.num_channels"), c.patch = (int)g.u32("v.patch_size");
-        c.merge = (int)g.u32("v.spatial_merge_size"), c.out = (int)g.u32("v.out_hidden_size"), c.eps = g.f32("v.rms_norm_eps");
-        c.edge = (int)g.u32("v.max_image_size") / c.patch, c.hd = c.dim / c.heads;
-        if (g.strs("v.hidden_act").empty() || g.strs("v.hidden_act")[0] != "gelu") throw std::runtime_error("vision tower: hidden_act is not gelu");
-        if (g.strs("v.interpolate_mode").empty() || g.strs("v.interpolate_mode")[0] != "bilinear")
-            throw std::runtime_error("vision tower: interpolate_mode is not bilinear");
-        if (g.kv.count("v.temporal_patch_size") && g.u32("v.temporal_patch_size") != 1) throw std::runtime_error("vision tower: temporal_patch_size is not 1");
-        if (c.dim % c.heads || c.hd % 4 || c.hd > 96 || c.dim % 16 || c.out % 8 || c.inter % 16 || c.merge < 1)
-            throw std::runtime_error("vision tower: sizes this tower is not written for");
+        hv_read_cfg(dir, c);
         std::string e;
         if (!o->f.open(dir, e)) throw std::runtime_error("vision tower: " + e);
         const int pk = c.patch_k(), md = c.dim * c.merge * c.merge;
@@ -329,18 +367,7 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
         t->proj = hv_stack(*o, {"vit.perceive.proj.2"}, c.out, md);    // [out][4 dim][1][1]
         t->newline = hv_bf16_up(*o, "vit.perceive.image_newline", c.out);
         HvSwitch &s = t->sw;
-        const HvSwitch d;
-        s.pos = hv_env_int("STBL_HV_POS", d.pos), s.ln_fma = hv_env_int("STBL_HV_LN_FMA", d.ln_fma);
-        s.ln_threads = hv_env_int("STBL_HV_LN_THREADS", d.ln_threads), s.ln_swap = hv_env_int("STBL_HV_LN_SWAP", d.ln_swap);
-        s.attn = hv_env_int("STBL_HV_ATTN", d.attn), s.attn_pbf = hv_env_int("STBL_HV_ATTN_PBF", d.attn_pbf);
-        s.gemm = hv_env_int("STBL_HV_GEMM", d.gemm), s.times = hv_env_int("STBL_HV_TIMES", d.times);
-        s.fattn = hv_env_int("STBL_HV_FATTN", d.fattn), s.fuse = hv_env_int("STBL_HV_FUSE", d.fuse);
-        if (s.gemm < 0 || s.gemm > 64) throw std::runtime_error("vision tower: STBL_HV_GEMM 0-64");
-        if (s.fattn < 0 || s.fattn > 1 || s.fuse < 0 || s.fuse > 1 || (s.fuse && !s.gemm && hv_env_int("STBL_HV_FUSE", -1) == 1)) throw std::runtime_error("vision tower: STBL_HV_FATTN 0-1, STBL_HV_FUSE 0-1 (with STBL_HV_GEMM >= 1)");
-        if (s.fuse && !s.gemm) s.fuse = 0;  // the default fuse with STBL_HV_GEMM=0: the separate GELU (kinds 3 / 4 are the tiled GEMM's)
-        if (s.fattn && hv_env_int("STBL_HV_FATTN", -1) != 1 && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) s.fattn = 0;  // a head dim it does not take: mode 3
-        if (s.fattn && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) throw std::runtime_error("vision tower: STBL_HV_FATTN takes head dims 49-80 (8 | hd)");
-        if (s.pos < 0 || s.pos > 15 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-15, STBL_HV_ATTN 1-4");
+        hv_switches(s, c);
         hv_ck(cudaStreamCreateWithFlags(&o->st, cudaStreamNonBlocking), "stream");
         g_streams++;
         fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d, grid %d, merge %d -> %d, eps %g; pos %d ln_fma %d ln_threads %d ln_swap %d attn %d\n",
@@ -393,6 +420,8 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
         auto t0 = std::chrono::steady_clock::now();
         const HvPlanT p = hv_plan(c, grid, images);
         const int N = p.n, pk = c.patch_k();
+        long long plan_dev = 0, plan_host = 0;
+        hv_ws_plan(c, t->sw, p, grid, images, plan_dev, plan_host);
         // the position grid of every image (host fp32, BF16 once: .to(embeddings.dtype))
         std::vector<uint16_t> posb((size_t)N * c.dim);
         {
@@ -442,6 +471,11 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
         }
         mark(3, t0);
         hv_merger_fwd(t, p, H, B, out, st);
+        long long got = 0;
+        for (const auto &x : B.own) got += (long long)x.second;
+        o->ws_dev = got - (dump ? (long long)(c.depth + 2) * N * c.dim * 2 : 0), o->ws_host = plan_host;  // the dump's copies are the tests' own
+        if (o->ws_dev != plan_dev)
+            throw std::runtime_error("vision tower: the encode allocated " + std::to_string(o->ws_dev) + " B, its plan " + std::to_string(plan_dev));
         if (dump) memcpy(dump + at, out, (size_t)p.tokens * c.out * 2);
         mark(4, t0);
         if (t->sw.times)
@@ -487,4 +521,38 @@ extern "C" int stbl_hv_merger(HvTower *t, const uint16_t *x, const int *grid, in
         return -1;
     }
     return 0;
+}
+
+extern "C" int stbl_hv_need_bytes(const char *dir, long patches, long long *out, char *err, int errlen) {
+    try {
+        HvCfg c;
+        hv_read_cfg(dir, c);
+        HvSwitch s;
+        hv_switches(s, c);
+        const long long dim = c.dim, pk = c.patch_k(), md = dim * c.merge * c.merge;
+        const long long per = 4 * dim * 2 + (3 * dim * dim + 3 * dim) * 2 + (dim * dim + dim) * 2 + ((long long)c.inter * dim + c.inter) * 2 +
+                              (dim * c.inter + dim) * 2;  // a block as stbl_hv_open uploads it (BF16 as stored, q / k / v stacked)
+        out[0] = (dim * pk + dim) * 2 + c.depth * per + dim * 4 + (md * md + md) * 2 + ((long long)c.out * md + c.out) * 2 + (long long)c.out * 2 +
+                 (long long)c.edge * c.edge * dim * 2;  // + the merger's RMSNorm weight in fp32, its convolutions, the newline, the host position table
+        const int mg = c.merge;
+        long h = std::min<long>(c.edge, std::max<long>(mg, patches / mg)), w = 0;  // the worst grid of patches: the most rows (one newline token each)
+        h -= h % mg;
+        w = h > 0 ? patches / h : 0;
+        w -= w % mg;
+        if (h < mg || w < mg) throw std::runtime_error("vision tower: " + std::to_string(patches) + " patches make no image");
+        const int grid[3] = {1, (int)h, (int)w};
+        const HvPlanT p = hv_plan(c, grid, 1);
+        long long dev = 0, host = 0;
+        hv_ws_plan(c, s, p, grid, 1, dev, host);
+        out[1] = dev + host;
+        return 0;
+    } catch (const std::exception &x) {
+        hv_put_err(err, errlen, x.what());
+        return -1;
+    }
+}
+
+extern "C" void stbl_hv_last_ws(const HvTower *t, long long *out2) {
+    const HvOwned *o = t ? (const HvOwned *)t->owned : nullptr;
+    out2[0] = o ? o->ws_dev : -1, out2[1] = o ? o->ws_host : -1;
 }

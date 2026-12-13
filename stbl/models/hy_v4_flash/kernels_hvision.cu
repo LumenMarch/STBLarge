@@ -320,8 +320,9 @@ __device__ __forceinline__ void hv_cp_wait0() { asm volatile("cp.async.wait_grou
 // kva_mma<kC, 1> per row (the same tiles from the segment's last to its first, the same MMA chains over the kC chunks of q . k and
 // over the 8-wide dims of p . v, the same lane sums, shuffles, exp2f and roundings); o [n][heads hd] fp32 (BF16 values). The p . v
 // chains of dims past hd run on zeros and are not written (kva_mma does not run them: neither reaches an output).
-template <int kC>
-__global__ void __launch_bounds__(32 * kVW) hv_attn(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, int hd, float sl2) {
+// kMinB: the blocks an SM must hold (__launch_bounds__' second argument): 1 the compiler's choice, 2 registers kept to 128
+template <int kC, int kMinB>
+__global__ void __launch_bounds__(32 * kVW, kMinB) hv_attn(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, int hd, float sl2) {
     pdl_wait();
     constexpr int kD = 16 * kC, kS = kD + 8, kChunks = kVK * (kD / 8);
     int j0, j1, q0;
@@ -499,7 +500,7 @@ extern "C" void stbl_hv_linear(float *y, const QvLinear *l, const float *x, cons
 
 extern "C" size_t stbl_hv_attn_pack_count(int n, int heads, int hd) { return (size_t)n * 3 * heads * (16 * ((hd + 15) / 16)); }
 
-extern "C" void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, cudaStream_t st) {
+extern "C" void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int minb, cudaStream_t st) {
     const int kc = (hd + 15) / 16;
     if (hd <= 0 || hd % 8 || kc < 4 || kc > 5) throw std::runtime_error("stbl_hv_attention: head dim " + std::to_string(hd) + " (8 | hd, 49 .. 80)");
     if (n <= 0) return;
@@ -509,6 +510,10 @@ extern "C" void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, co
     const float scale = (float)(1.0 / sqrt((double)hd));               // kv_attention's
     const float sl2 = (float)((double)scale * 1.4426950408889634074);  // kva_mma_launch's
     const dim3 grid((unsigned)(GRID(n, kVQ) + segs), (unsigned)heads);
-    if (kc == 4) launch(hv_attn<4>, grid, 32 * kVW, 0, st, o, (const uint16_t *)pack, cu, segs, n, heads, hd, sl2);
-    else launch(hv_attn<5>, grid, 32 * kVW, 0, st, o, (const uint16_t *)pack, cu, segs, n, heads, hd, sl2);  // 4 x 64 x 88 BF16 shared: 45,056 B
+    const uint16_t *pk = pack;
+    // kC 5: 4 x 64 x 88 BF16 shared, 45,056 B
+    if (kc == 4 && minb == 2) launch(hv_attn<4, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    else if (kc == 4) launch(hv_attn<4, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    else if (minb == 2) launch(hv_attn<5, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    else launch(hv_attn<5, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
 }
