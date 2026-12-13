@@ -109,7 +109,8 @@ __global__ void ik_qk(float *p, const float *q, const float *kc, int Sq, int Sk,
 // Arm 1: a warp a 16 (query rows) x 8 (keys) tile of one head.
 __global__ void ik_qk_mma(float *p, const float *q, const float *kc, int Sq, int Sk, int heads, int kvh, int D, int kpos0, int ring) {
     pdl_wait();
-    const int h = blockIdx.z, r0 = blockIdx.x * 16, c0 = blockIdx.y * 8, kh = h / (heads / kvh);
+    // the keys' tiles along x (up to 2^31 - 1 of them: a grid's y and z stop at 65,535, 524,280 keys), the queries' along y
+    const int h = blockIdx.z, r0 = blockIdx.y * 16, c0 = blockIdx.x * 8, kh = h / (heads / kvh);
     const int lane = threadIdx.x, g = lane / 4, t = lane % 4;
     float c[4];
     ik_tile16x8(
@@ -585,7 +586,7 @@ void stbl_ik_attn(float *o, float *p, const float *q, const float *kc, const flo
             ik_arm(qk_arm, "stbl_ik_attn");
         }
         if (qk_arm == 1 || (qk_arm == 3 && (!qcls || qcls == 6)))
-            launch(ik_qk_mma, dim3((unsigned)((Sq + 15) / 16), (unsigned)((Sk + 7) / 8), (unsigned)heads), 32, 0, st, p, q, kc, Sq, Sk, heads, kv_heads,
+            launch(ik_qk_mma, dim3((unsigned)((Sk + 7) / 8), (unsigned)((Sq + 15) / 16), (unsigned)heads), 32, 0, st, p, q, kc, Sq, Sk, heads, kv_heads,
                    D, kpos0, ring);
         else
             launch(ik_qk, (unsigned)GRID((size_t)heads * Sq * Sk, 256), 256, 0, st, p, q, kc, Sq, Sk, heads, kv_heads, D, kpos0, ring, qk_arm, qcls);
