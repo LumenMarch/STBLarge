@@ -94,8 +94,10 @@ void hy_mm_alloc(stbl_model *m) {
     hy_mm_rows(m, x);
 }
 
-// The close: m's records out of the registry (the device buffers are the model's, as its other dalloc buffers).
+// The close: m's records out of the registry (the device buffers are the model's, as its other dalloc buffers), and its image set,
+// dropped or not, deleted (stbl_qv_mm_forget: a model opened later at the same handle starts without it).
 void hy_mm_close(stbl_model *m) {
+    stbl_qv_mm_forget(m);
     std::lock_guard<std::mutex> g(hy_mm_mu());
     auto it = hy_mm_all().find(m);
     if (it == hy_mm_all().end()) return;

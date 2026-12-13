@@ -49,6 +49,7 @@ class GlmRecipe final : public Recipe {
     void pf_final(stbl_model *m, PfState &p, int j) override;
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override;  // models/glm5_next/mtp.cu
     double load_reserve_gib(const stbl_model *m, const std::string &dir) const override;     // models/glm5_next/load.cu
+    void close(stbl_model *m) override { stbl_qv_mm_forget(m); }  // the model's images (vision_mm.cpp), its forwards over
 };
 
 // ---- linear layers
