@@ -8,7 +8,15 @@
 //   linear      (tiled, STBL_HV_GEMM) the Qwen tower's BF16 GEMM (models/qwen4_exp/kernels_vision.cu kv_gemm: the MMA chain over k
 //               in chunks of 16 in order, one fp32 accumulator an output, its epilogue) by tiles of 128 x 128 through shared memory:
 //               the GLM tower's kg_gemm_tiled text (models/glm5_next/vision_kernels.cu on the glm-images branch, kinds 0 .. 2, fp32
-//               input), with kv_gemm's epilogue; every output the same operands into the same accumulator in the same order
+//               input), with kv_gemm's epilogue; every output the same operands into the same accumulator in the same order;
+//               kinds 3 / 4: kind 1 / 0, then kv_gelu's erf GELU on that value (STBL_HV_FUSE: the GELU pass folded in)
+//   attention   (STBL_HV_FATTN) kva_mma in mode 3 (models/qwen4_exp/kernels_vattn.cu: FlashAttention-2's order and forms, head-dim
+//               chunks of 16 with zeros past hd) per query row, its text; the data's way in is the GLM tower's kg_attn<8, cp.async>
+//               (a block 128 queries, 8 warps of 16 rows, K / V tiles of 64 keys by cp.async into two shared tiles, their MMA
+//               fragments by ldmatrix) over q, k, v packed BF16 [3][heads][n][16 kC] with zeros past hd
+#include <math.h>
+
+#include <stdexcept>
 #include <string>
 
 #include "ops/common.cuh"
@@ -68,11 +76,18 @@ struct HvG {
 };
 
 // kv_gemm's epilogue: kind 0 bf16(bf16(acc) + bias); 1 bf16(acc ws2 + bias); 2 bf16(bf16(acc ws2 + bias) + res)
+// kv_gelu<1, 0>'s arithmetic (the erf GELU) on one value, BF16 once
+__device__ __forceinline__ float hv_gelu1(float v) {
+    return bf16r(__fmul_rn(__fmul_rn(v, 0.5f), __fadd_rn(1.f, erff(__fmul_rn(v, 0.70710678118654752440f)))));
+}
+
 template <int kKind>
 __device__ __forceinline__ float hv_epi(const HvG &g, float acc, int m, int r) {
     const float bias = hv_bfw(g.bias[r]);
     if (kKind == 0) return bf16r(__fadd_rn(bf16r(acc), bias));
+    if (kKind == 4) return hv_gelu1(bf16r(__fadd_rn(bf16r(acc), bias)));
     const float t = bf16r(__fadd_rn(__fmul_rn(acc, g.ws2), bias));
+    if (kKind == 3) return hv_gelu1(t);
     return kKind == 1 ? t : bf16r(__fadd_rn(t, g.res[(size_t)m * g.rows + r]));
 }
 
@@ -252,6 +267,196 @@ void hv_ln_t(float *y, const float *x, const uint16_t *w, const uint16_t *b, int
     else throw std::runtime_error("stbl_hv_layernorm: threads " + std::to_string(threads));
 }
 
+// ---------------------------------------------------------------------------------------------------- attention (STBL_HV_FATTN)
+constexpr int kVW = 8, kVQ = 16 * kVW, kVK = 64;
+
+// q, k, v of qkv [n][3][heads][hd] (fp32, BF16 values) -> pack [3][heads][n][kD] BF16 with zeros past hd: a thread 8 values (hd % 8 == 0)
+__global__ void hv_pack_qkv(uint16_t *pack, const float *qkv, int n, int heads, int hd, int kD) {
+    pdl_wait();
+    const int cpr = kD / 8;
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x, per = (size_t)3 * heads * cpr;
+    if (i >= (size_t)n * per) return;
+    const int r = (int)(i / per), rest = (int)(i % per), part = rest / (heads * cpr), h = rest / cpr % heads, c = rest % cpr;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (8 * c < hd) {
+        const float *x = qkv + (size_t)r * 3 * heads * hd + (size_t)part * heads * hd + (size_t)h * hd + 8 * c;
+        const float4 a = *(const float4 *)x, b = *(const float4 *)(x + 4);
+        v.x = hv_pack(a.x, a.y), v.y = hv_pack(a.z, a.w), v.z = hv_pack(b.x, b.y), v.w = hv_pack(b.z, b.w);
+    }
+    *(uint4 *)(pack + (((size_t)part * heads + h) * n + r) * kD + 8 * c) = v;
+}
+
+// this block's segment [j0, j1) and first query q0, the segments' blocks of per queries counted in segment order (kva_seg's)
+__device__ __forceinline__ bool hv_seg(const int *cu, int segs, int per, int &j0, int &j1, int &q0) {
+    int b = blockIdx.x;
+    for (int s = 0; s < segs; s++) {
+        const int a = cu[s], e = cu[s + 1], nb = (e - a + per - 1) / per;
+        if (b < nb) {
+            j0 = a, j1 = e, q0 = a + b * per;
+            return true;
+        }
+        b -= nb;
+    }
+    return false;
+}
+
+__device__ __forceinline__ void hv_ldm2(uint32_t &r0, uint32_t &r1, const void *row) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(row);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+// each matrix transposed: lane (g, t) gets of matrix j the pair (rows 2t, 2t + 1; column g), row 2t in the low half
+__device__ __forceinline__ void hv_ldm4t(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *row) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(row);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+// cp.async: 16 bytes global -> shared without registers; src-size 0 writes 16 zero bytes (the keys past a segment's end)
+__device__ __forceinline__ void hv_cp16(void *smem, const void *gmem, bool in) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(gmem), "r"(in ? 16 : 0));
+}
+__device__ __forceinline__ void hv_cp_commit() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void hv_cp_wait0() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+
+// kva_mma<kC, 1> per row (the same tiles from the segment's last to its first, the same MMA chains over the kC chunks of q . k and
+// over the 8-wide dims of p . v, the same lane sums, shuffles, exp2f and roundings); o [n][heads hd] fp32 (BF16 values). The p . v
+// chains of dims past hd run on zeros and are not written (kva_mma does not run them: neither reaches an output).
+template <int kC>
+__global__ void __launch_bounds__(32 * kVW) hv_attn(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, int hd, float sl2) {
+    pdl_wait();
+    constexpr int kD = 16 * kC, kS = kD + 8, kChunks = kVK * (kD / 8);
+    int j0, j1, q0;
+    if (!hv_seg(cu, segs, kVQ, j0, j1, q0)) return;
+    __shared__ __align__(16) uint16_t ks[2][kVK * kS];
+    __shared__ __align__(16) uint16_t vs[2][kVK * kS];
+    const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t = lane & 3;
+    const uint16_t *Q = pack + (size_t)h * n * kD, *K = pack + ((size_t)heads + h) * n * kD, *Vv = pack + ((size_t)2 * heads + h) * n * kD;
+    const int r0 = q0 + 16 * warp + gr, r1 = r0 + 8;
+    const bool l0 = r0 < j1, l1 = r1 < j1;
+    uint32_t qa[kC][4];
+    {
+        const uint16_t *x0 = Q + (size_t)(l0 ? r0 : j0) * kD, *x1 = Q + (size_t)(l1 ? r1 : j0) * kD;
+#pragma unroll
+        for (int c = 0; c < kC; c++) {
+            const int ka = 16 * c + 2 * t, kb = ka + 8;
+            qa[c][0] = l0 ? *(const uint32_t *)(x0 + ka) : 0u, qa[c][1] = l1 ? *(const uint32_t *)(x1 + ka) : 0u;
+            qa[c][2] = l0 ? *(const uint32_t *)(x0 + kb) : 0u, qa[c][3] = l1 ? *(const uint32_t *)(x1 + kb) : 0u;
+        }
+    }
+    float acc[2 * kC][4];
+#pragma unroll
+    for (int u = 0; u < 2 * kC; u++) acc[u][0] = acc[u][1] = acc[u][2] = acc[u][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    const int tiles = (j1 - j0 + kVK - 1) / kVK;
+    auto issue = [&](int it, int b) {
+        const int t0 = j0 + kVK * (tiles - 1 - it), nk = min(kVK, j1 - t0);
+        for (int idx = tid; idx < kChunks; idx += 32 * kVW) {
+            const int j = idx / (kD / 8), d0 = (idx % (kD / 8)) * 8;
+            const bool in = j < nk;
+            const size_t row = (size_t)(t0 + (in ? j : 0)) * kD + d0;
+            hv_cp16(&ks[b][j * kS + d0], K + row, in);
+            hv_cp16(&vs[b][j * kS + d0], Vv + row, in);
+        }
+        hv_cp_commit();
+    };
+    const int mi = lane >> 3, mr = lane & 7;
+    issue(0, 0);
+    hv_cp_wait0();
+    __syncthreads();
+    for (int it = 0; it < tiles; it++) {
+        const int cur = it & 1;
+        const int t0 = j0 + kVK * (tiles - 1 - it), nk = min(kVK, j1 - t0);
+        if (it + 1 < tiles) issue(it + 1, cur ^ 1);
+        float s[kVK / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < kVK / 8; nt++) {
+            uint32_t kb[kC + 1][2];
+#pragma unroll
+            for (int c = 0; c < kC; c += 2) {
+                if (c + 1 < kC) hv_ldm4(kb[c][0], kb[c][1], kb[c + 1][0], kb[c + 1][1], &ks[cur][(8 * nt + mr) * kS + 16 * c + 8 * mi]);
+                else hv_ldm2(kb[c][0], kb[c][1], &ks[cur][(8 * nt + mr) * kS + 16 * c + 8 * (mi & 1)]);
+            }
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
+#pragma unroll
+            for (int c = 0; c < kC; c++) hv_mma(s[nt], qa[c][0], qa[c][1], qa[c][2], qa[c][3], kb[c][0], kb[c][1]);
+        }
+        float cf[2];
+        {
+            float mt[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int nt = 0; nt < kVK / 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                    s[nt][e] = in ? s[nt][e] : -INFINITY;
+                    if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[nt][e]);
+                }
+            float mn[2], ms[2];
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
+                mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
+                mn[r] = fmaxf(m[r], mt[r]);
+                cf[r] = it ? exp2f(__fmul_rn(__fsub_rn(m[r], mn[r]), sl2)) : 0.f;
+                ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
+                m[r] = mn[r];
+            }
+#pragma unroll
+            for (int nt = 0; nt < kVK / 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                    const int r = e >> 1;
+                    const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[nt][e], sl2), ms[r])) : 0.f;
+                    s[nt][e] = p;
+                    if (nt == 0 && (e & 1) == 0)
+                        l[r] = !it ? p : __fmaf_rn(l[r], cf[r], p);
+                    else
+                        l[r] = __fadd_rn(l[r], p);
+                }
+            if (it) {
+#pragma unroll
+                for (int u = 0; u < 2 * kC; u++)
+#pragma unroll
+                    for (int e = 0; e < 4; e++) acc[u][e] = __fmul_rn(acc[u][e], cf[e >> 1]);
+            }
+        }
+#pragma unroll
+        for (int kc = 0; kc < kVK / 16; kc++) {
+            const uint32_t a0 = hv_pack(bf16r(s[2 * kc][0]), bf16r(s[2 * kc][1])), a1 = hv_pack(bf16r(s[2 * kc][2]), bf16r(s[2 * kc][3]));
+            const uint32_t a2 = hv_pack(bf16r(s[2 * kc + 1][0]), bf16r(s[2 * kc + 1][1])), a3 = hv_pack(bf16r(s[2 * kc + 1][2]), bf16r(s[2 * kc + 1][3]));
+#pragma unroll
+            for (int u = 0; u < 2 * kC; u += 2) {
+                uint32_t vb[4];
+                hv_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kS + 8 * (u + (mi >> 1))]);
+                hv_mma(acc[u], a0, a1, a2, a3, vb[0], vb[1]);
+                hv_mma(acc[u + 1], a0, a1, a2, a3, vb[2], vb[3]);
+            }
+        }
+        if (it + 1 < tiles) hv_cp_wait0();
+        __syncthreads();
+    }
+    float inv[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 2));
+        l[r] = __fadd_rn(l[r], __shfl_xor_sync(0xffffffffu, l[r], 1));
+        inv[r] = l[r] == 0.f || l[r] != l[r] ? 1.f : __fdiv_rn(1.f, l[r]);
+    }
+#pragma unroll
+    for (int u = 0; u < 2 * kC; u++) {
+        const int d = 8 * u + 2 * t;
+        if (d >= hd) break;
+        if (l0) {
+            float *y = o + (size_t)r0 * heads * hd + (size_t)h * hd + d;
+            y[0] = bf16r(__fmul_rn(acc[u][0], inv[0])), y[1] = bf16r(__fmul_rn(acc[u][1], inv[0]));
+        }
+        if (l1) {
+            float *y = o + (size_t)r1 * heads * hd + (size_t)h * hd + d;
+            y[0] = bf16r(__fmul_rn(acc[u][2], inv[1])), y[1] = bf16r(__fmul_rn(acc[u][3], inv[1]));
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" void stbl_hv_layernorm(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, int fma, int threads,
@@ -278,7 +483,7 @@ extern "C" void stbl_hv_newline(uint16_t *out, const float *o, const uint16_t *n
 }
 
 extern "C" void stbl_hv_linear(float *y, const QvLinear *l, const float *x, const float *res, int n, int kind, int group, cudaStream_t st) {
-    if (l->mx || !l->wd || !l->bias || l->rows <= 0 || l->rows % 8 || l->k <= 0 || l->k % 16 || kind < 0 || kind > 2 || (kind == 2) != (res != nullptr) ||
+    if (l->mx || !l->wd || !l->bias || l->rows <= 0 || l->rows % 8 || l->k <= 0 || l->k % 16 || kind < 0 || kind > 4 || (kind == 2) != (res != nullptr) ||
         group < 1)
         throw std::runtime_error("stbl_hv_linear: shape " + std::to_string(l->rows) + " x " + std::to_string(l->k) + " / kind " + std::to_string(kind));
     if (n <= 0) return;
@@ -287,5 +492,23 @@ extern "C" void stbl_hv_linear(float *y, const QvLinear *l, const float *x, cons
     const dim3 grid((unsigned)GRID(g.rows, kHN), (unsigned)GRID(g.n, kHM));
     if (kind == 0) launch(hv_gemm_tiled<0>, grid, 256, 0, st, g);
     else if (kind == 1) launch(hv_gemm_tiled<1>, grid, 256, 0, st, g);
-    else launch(hv_gemm_tiled<2>, grid, 256, 0, st, g);
+    else if (kind == 2) launch(hv_gemm_tiled<2>, grid, 256, 0, st, g);
+    else if (kind == 3) launch(hv_gemm_tiled<3>, grid, 256, 0, st, g);
+    else launch(hv_gemm_tiled<4>, grid, 256, 0, st, g);
+}
+
+extern "C" size_t stbl_hv_attn_pack_count(int n, int heads, int hd) { return (size_t)n * 3 * heads * (16 * ((hd + 15) / 16)); }
+
+extern "C" void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, cudaStream_t st) {
+    const int kc = (hd + 15) / 16;
+    if (hd <= 0 || hd % 8 || kc < 4 || kc > 5) throw std::runtime_error("stbl_hv_attention: head dim " + std::to_string(hd) + " (8 | hd, 49 .. 80)");
+    if (n <= 0) return;
+    const int kD = 16 * kc;
+    const size_t chunks = (size_t)n * 3 * heads * (kD / 8);
+    launch(hv_pack_qkv, dim3((unsigned)GRID(chunks, 256)), 256, 0, st, pack, qkv, n, heads, hd, kD);
+    const float scale = (float)(1.0 / sqrt((double)hd));               // kv_attention's
+    const float sl2 = (float)((double)scale * 1.4426950408889634074);  // kva_mma_launch's
+    const dim3 grid((unsigned)(GRID(n, kVQ) + segs), (unsigned)heads);
+    if (kc == 4) launch(hv_attn<4>, grid, 32 * kVW, 0, st, o, (const uint16_t *)pack, cu, segs, n, heads, hd, sl2);
+    else launch(hv_attn<5>, grid, 32 * kVW, 0, st, o, (const uint16_t *)pack, cu, segs, n, heads, hd, sl2);  // 4 x 64 x 88 BF16 shared: 45,056 B
 }

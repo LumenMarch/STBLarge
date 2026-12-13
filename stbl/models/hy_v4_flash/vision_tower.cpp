@@ -165,16 +165,22 @@ void hv_lin(const HvTower *t, float *y, const QvLinear *l, const float *x, const
     else stbl_qv_linear(y, l, x, res, n, kind, nullptr, st);
 }
 
-void hv_block_fwd(const HvTower *t, const HvBlock &b, float *H, float *XN, float *QKV, float *A, float *F1, const int *dcu, int segs, int n, cudaStream_t st) {
+void hv_block_fwd(const HvTower *t, const HvBlock &b, float *H, float *XN, float *QKV, float *A, float *F1, uint16_t *PK, const int *dcu, int segs, int n,
+                  cudaStream_t st) {
     const HvCfg &c = t->c;
     const HvSwitch &s = t->sw;
     stbl_hv_layernorm(XN, H, b.n1w, b.n1b, n, c.dim, c.eps, s.ln_fma, s.ln_threads, s.ln_swap, st);
     hv_lin(t, QKV, &b.qkv, XN, nullptr, n, 1, st);
-    stbl_qv_attention_tiled(A, QKV, dcu, segs, n, c.heads, c.hd, s.attn_pbf, s.attn, st);
+    if (s.fattn) stbl_hv_attention(A, PK, QKV, dcu, segs, n, c.heads, c.hd, st);
+    else stbl_qv_attention_tiled(A, QKV, dcu, segs, n, c.heads, c.hd, s.attn_pbf, s.attn, st);
     hv_lin(t, H, &b.o, A, H, n, 2, st);
     stbl_hv_layernorm(XN, H, b.n2w, b.n2b, n, c.dim, c.eps, s.ln_fma, s.ln_threads, s.ln_swap, st);
-    hv_lin(t, F1, &b.fc1, XN, nullptr, n, 1, st);
-    stbl_qv_gelu(F1, (size_t)n * c.inter, 1, 0, st);
+    if (s.fuse) {
+        hv_lin(t, F1, &b.fc1, XN, nullptr, n, 3, st);
+    } else {
+        hv_lin(t, F1, &b.fc1, XN, nullptr, n, 1, st);
+        stbl_qv_gelu(F1, (size_t)n * c.inter, 1, 0, st);
+    }
     hv_lin(t, H, &b.fc2, F1, H, n, 2, st);
 }
 
@@ -189,8 +195,12 @@ void hv_merger_fwd(const HvTower *t, const HvPlanT &p, float *H, HvBufs &B, uint
     hv_ck(cudaMemcpyAsync(dsrc, p.src.data(), p.src.size() * 4, cudaMemcpyHostToDevice, st), "copy");
     stbl_hy_rms_norm(XN, c.dim, H, c.dim, t->rms_w, p.n, c.dim, c.eps, st);
     stbl_hv_im2col(M, XN, drows, p.nm, c.dim, c.merge, st);
-    hv_lin(t, M2, &t->conv, M, nullptr, p.nm, 0, st);
-    stbl_qv_gelu(M2, (size_t)p.nm * md, 1, 0, st);
+    if (t->sw.fuse) {
+        hv_lin(t, M2, &t->conv, M, nullptr, p.nm, 4, st);
+    } else {
+        hv_lin(t, M2, &t->conv, M, nullptr, p.nm, 0, st);
+        stbl_qv_gelu(M2, (size_t)p.nm * md, 1, 0, st);
+    }
     hv_lin(t, O, &t->proj, M2, nullptr, p.nm, 0, st);
     stbl_hv_newline(ob, O, t->newline, dsrc, p.tokens, c.out, st);
     hv_ck(cudaMemcpyAsync(out, ob, (size_t)p.tokens * c.out * 2, cudaMemcpyDeviceToHost, st), "out");
@@ -324,13 +334,16 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
         s.ln_threads = hv_env_int("STBL_HV_LN_THREADS", d.ln_threads), s.ln_swap = hv_env_int("STBL_HV_LN_SWAP", d.ln_swap);
         s.attn = hv_env_int("STBL_HV_ATTN", d.attn), s.attn_pbf = hv_env_int("STBL_HV_ATTN_PBF", d.attn_pbf);
         s.gemm = hv_env_int("STBL_HV_GEMM", d.gemm), s.times = hv_env_int("STBL_HV_TIMES", d.times);
+        s.fattn = hv_env_int("STBL_HV_FATTN", d.fattn), s.fuse = hv_env_int("STBL_HV_FUSE", d.fuse);
         if (s.gemm < 0 || s.gemm > 64) throw std::runtime_error("vision tower: STBL_HV_GEMM 0-64");
+        if (s.fattn < 0 || s.fattn > 1 || s.fuse < 0 || s.fuse > 1 || (s.fuse && !s.gemm)) throw std::runtime_error("vision tower: STBL_HV_FATTN 0-1, STBL_HV_FUSE 0-1 (with STBL_HV_GEMM >= 1)");
+        if (s.fattn && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) throw std::runtime_error("vision tower: STBL_HV_FATTN takes head dims 49-80 (8 | hd)");
         if (s.pos < 0 || s.pos > 15 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-15, STBL_HV_ATTN 1-4");
         hv_ck(cudaStreamCreateWithFlags(&o->st, cudaStreamNonBlocking), "stream");
         g_streams++;
         fprintf(stderr, "stbl: vision tower: %d blocks of %d (%d heads), patch %d, grid %d, merge %d -> %d, eps %g; pos %d ln_fma %d ln_threads %d ln_swap %d attn %d\n",
                 c.depth, c.dim, c.heads, c.patch, c.edge, c.merge, c.out, c.eps, s.pos, s.ln_fma, s.ln_threads, s.ln_swap, s.attn);
-        if (s.gemm || s.times) fprintf(stderr, "stbl: vision tower: gemm %d times %d\n", s.gemm, s.times);
+        fprintf(stderr, "stbl: vision tower: gemm %d fattn %d fuse %d times %d\n", s.gemm, s.fattn, s.fuse, s.times);
     } catch (const std::exception &x) {
         hv_put_err(err, errlen, x.what());
         hv_free(o->dev);
@@ -404,6 +417,7 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
         hv_ck(cudaMemcpyAsync(dcu, p.cu.data(), p.cu.size() * 4, cudaMemcpyHostToDevice, st), "copy");
         float *H = B.f((size_t)N * c.dim), *XN = B.f((size_t)N * c.dim), *QKV = B.f((size_t)N * 3 * c.dim), *A = B.f((size_t)N * c.dim);
         float *F1 = B.f((size_t)N * c.inter);
+        uint16_t *PK = t->sw.fattn ? (uint16_t *)hv_dev(B.own, stbl_hv_attn_pack_count(N, c.heads, c.hd) * 2) : nullptr;
         mark(1, t0);
         size_t at = 0;
         auto rec = [&](const float *src) {
@@ -421,7 +435,7 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
         rec(H);
         mark(2, t0);
         for (int i = 0; i < c.depth; i++) {
-            hv_block_fwd(t, t->blk[i], H, XN, QKV, A, F1, dcu, (int)p.cu.size() - 1, N, st);
+            hv_block_fwd(t, t->blk[i], H, XN, QKV, A, F1, PK, dcu, (int)p.cu.size() - 1, N, st);
             rec(H);
         }
         mark(3, t0);
@@ -449,7 +463,8 @@ extern "C" int stbl_hv_block(HvTower *t, int i, const uint16_t *x, const int *gr
         int *dcu = (int *)hv_dev(B.own, p.cu.size() * 4);
         hv_ck(cudaMemcpyAsync(dcu, p.cu.data(), p.cu.size() * 4, cudaMemcpyHostToDevice, o->st), "copy");
         float *XN = B.f((size_t)p.n * c.dim), *QKV = B.f((size_t)p.n * 3 * c.dim), *A = B.f((size_t)p.n * c.dim), *F1 = B.f((size_t)p.n * c.inter);
-        hv_block_fwd(t, t->blk[i], H, XN, QKV, A, F1, dcu, (int)p.cu.size() - 1, p.n, o->st);
+        uint16_t *PK = t->sw.fattn ? (uint16_t *)hv_dev(B.own, stbl_hv_attn_pack_count(p.n, c.heads, c.hd) * 2) : nullptr;
+        hv_block_fwd(t, t->blk[i], H, XN, QKV, A, F1, PK, dcu, (int)p.cu.size() - 1, p.n, o->st);
         hv_out_bf16(B, y, H, (size_t)p.n * c.dim, o->st);
     } catch (const std::exception &x) {
         hv_put_err(err, errlen, x.what());
