@@ -262,8 +262,9 @@ void gv_block(GvTower *t, int i, const GvPlan &b, const GvSeq &s, cudaEvent_t *e
     lin(b.H, nullptr, &k.down, b.S, b.Sb, b.H, 2, xbf == 2);
 }
 
-// config.json's vision_config into c, with the checks the kernels need (stbl_gv_open, stbl_gv_need_bytes)
-void gv_read_cfg(const char *dir, GvCfg &c) {
+// config.json's vision_config into c, with the checks the kernels need (stbl_gv_open, stbl_gv_need_bytes); true when the file
+// gives rope_theta (false: the config class's default)
+bool gv_read_cfg(const char *dir, GvCfg &c) {
     CkptMeta g;
     g.add_json(std::string(dir) + "/config.json", "vision_config", "v.");
     if (!g.kv.count("v.depth")) throw std::runtime_error("vision tower: config.json has no vision_config");
@@ -284,6 +285,7 @@ void gv_read_cfg(const char *dir, GvCfg &c) {
     // theta 10000 (the official run's rope_parameters: {rope_theta 10000, rope_type axial})
     const bool has_theta = g.kv.count("v.rope_parameters.rope_theta") > 0;
     c.theta = has_theta ? (double)g.f32("v.rope_parameters.rope_theta") : 10000.0;
+    return has_theta;
 }
 
 }  // namespace
@@ -293,7 +295,7 @@ extern "C" GvTower *stbl_gv_open(const char *dir, char *err, int errlen) {
     std::unique_ptr<GvOwned> o(new GvOwned);
     try {
         GvCfg &c = t->c;
-        gv_read_cfg(dir, c);
+        const bool has_theta = gv_read_cfg(dir, c);
         {
             StDir f;
             std::string e;

@@ -246,22 +246,22 @@ __global__ void __launch_bounds__(256) kg_gemm_tiled(KgG g) {
                 }
             }
         }
-        return;
-    }
+    } else {  // kinds 0 .. 2 (as an else: kind 3's instances have no unreachable loop)
 #pragma unroll
-    for (int i = 0; i < 2; i++) {
-        const int ma = m0 + wm * 32 + i * 16 + gr, mb = ma + 8;
+        for (int i = 0; i < 2; i++) {
+            const int ma = m0 + wm * 32 + i * 16 + gr, mb = ma + 8;
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            const int r = n0 + wn * 64 + j * 8 + 2 * t;
-            if (r >= g.rows) continue;
-            if (ma < g.n) {
-                float *o = g.y + (size_t)ma * g.rows + r;
-                o[0] = kg_epi<kKind>(g, c[i][j][0], ma, r), o[1] = kg_epi<kKind>(g, c[i][j][1], ma, r + 1);
-            }
-            if (mb < g.n) {
-                float *o = g.y + (size_t)mb * g.rows + r;
-                o[0] = kg_epi<kKind>(g, c[i][j][2], mb, r), o[1] = kg_epi<kKind>(g, c[i][j][3], mb, r + 1);
+            for (int j = 0; j < 8; j++) {
+                const int r = n0 + wn * 64 + j * 8 + 2 * t;
+                if (r >= g.rows) continue;
+                if (ma < g.n) {
+                    float *o = g.y + (size_t)ma * g.rows + r;
+                    o[0] = kg_epi<kKind>(g, c[i][j][0], ma, r), o[1] = kg_epi<kKind>(g, c[i][j][1], ma, r + 1);
+                }
+                if (mb < g.n) {
+                    float *o = g.y + (size_t)mb * g.rows + r;
+                    o[0] = kg_epi<kKind>(g, c[i][j][2], mb, r), o[1] = kg_epi<kKind>(g, c[i][j][3], mb, r + 1);
+                }
             }
         }
     }
