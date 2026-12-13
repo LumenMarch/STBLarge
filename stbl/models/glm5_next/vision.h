@@ -31,7 +31,7 @@ struct GvBlock {
 };
 
 // Switches (read at the open; vision_tower.cpp gv_switches, which refuses a value outside its range):
-//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 .. 15 (9 the default): vision_kernels.cu's attention for
+//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 .. 15 (10 the default): vision_kernels.cu's attention for
 //                      head dim 64 (stbl_gv_attn_v's variants: 1 8 warps, 2 4 warps of 32 rows, 3 4 warps with cp.async, 4 8 warps
 //                      with cp.async, 5 the same with K and V as two copy groups, 6 5 with the probabilities packed before its wait,
 //                      7 6 with 2 blocks an SM asked of the compiler, 8 4 with the full tiles' softmax unmasked, 9 7 and 8, 10 8 with
@@ -57,9 +57,11 @@ struct GvBlock {
 // images and faster on screen-1280x860 and big-4000x3000 — group 4 0.2003 / 2.6906 s, fast_attn 4 0.1921 / 2.2313 s, xbf 2
 // 0.1909 / 2.6437 s against 0.2079 / 2.7241 s; the fastest of its switch's arms): group 4, fast_attn 4, xbf 2. Then fast_attn 9
 // (measured: bit-equal at every stage of 11 images; 0.1627 / 2.0546 s against variant 4's 0.1740 /
-// 2.4345 s, variant 4 at 152 registers a thread and 1 block an SM there, variant 9 at 128 and 2).
+// 2.4345 s, variant 4 at 152 registers a thread and 1 block an SM there, variant 9 at 128 and 2). Then fast_attn 10
+// (measured: bit-equal at every stage of 11 images; the same minutes as variant 9, 0.1600 / 1.9370 s
+// against 0.1626 / 2.0417 s).
 struct GvSwitch {
-    int attn = 3, gemm = 1, fast_attn = 9, profile = 0, xbf = 2, group = 4, gasync = 0, upload = 0;
+    int attn = 3, gemm = 1, fast_attn = 10, profile = 0, xbf = 2, group = 4, gasync = 0, upload = 0;
 };
 
 struct GvTower {
