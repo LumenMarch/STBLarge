@@ -381,11 +381,13 @@ __global__ void ik_pv(float *o, const float *p, const float *vc, int Sq, int Sk,
 // not read or no closed form (the caller takes arm 1 and counts it). Past the table: odd Sk as the table's last odd, multiples of 8 as
 // its last one, other even Sk as its last even key count that is not a multiple of 8, except where s3o2's trees (every even count
 // 938..1598, then 1602..16,386 sparsely) show another order: q k the tensor-core chain (6) from 940 keys, p v 9 = (8, Sk, 1) past
-// kIkPv1W8 keys (2050 and 4098 read so, 1500 the table's class).
-constexpr int kIkPv1W8 = 2048;
+// kIkPv1W8 keys (2050 and 4098 read so, 1500 the table's class). p v at multiples of 8 past kIkPv1Gemv keys: s3r's cuBLAS logs show
+// the tensor-core GEMM at 16,384 keys and from 24,576 a GEMV kernel (gemvx, no workspace: no split-K), taken as class 9 (s3t checks).
+constexpr int kIkPv1W8 = 2048, kIkPv1Gemv = 16384;
 int ik_attn1_class(const unsigned char *tab, int n, int Sk) {
     if (Sk < 1) return 0;
     if (Sk <= n) return tab[Sk - 1];
+    if (tab == kIkPv1Class && Sk % 8 == 0 && Sk > kIkPv1Gemv) return 9;
     if (Sk % 2 == 0 && Sk % 8) {
         if (tab == kIkQk1Class && Sk >= 940) return 6;
         if (tab == kIkPv1Class && Sk > kIkPv1W8) return 9;
@@ -632,6 +634,12 @@ void stbl_ik_softmax_test(float *out, const float *z, int rows, int n, cudaStrea
     if (rows <= 0 || n <= 0) return;
     if (n <= kMaxSoftmax) launch(ik_softmax_test, (unsigned)((rows + 3) / 4), 128, 0, st, out, z, rows, n, 0);
     else launch(ik_softmax_test, (unsigned)rows, 1024, 34 * sizeof(float), st, out, z, rows, n, n > kMaxSoftmaxBlk ? ik_softmax_smem(n) : 0);
+}
+
+void stbl_ik_pv_tree_test(float *o, const float *p, const float *vc, int Sk, int heads, int kv_heads, int D, int W, int tile, int comb,
+                          cudaStream_t st) {
+    if (Sk <= 0 || W == 0 || W > 32 || W < -4096 || tile <= 0 || kv_heads <= 0 || heads % kv_heads) throw std::runtime_error("stbl_ik_pv_tree_test: bad arguments");
+    launch(ik_pv, (unsigned)GRID((size_t)heads * D, 256), 256, 0, st, o, p, vc, 1, Sk, heads, kv_heads, D, 0, 0, 3, W, tile, comb);
 }
 
 void stbl_ik_gate(float *u, const float *o, const float *g, size_t n, cudaStream_t st) {
