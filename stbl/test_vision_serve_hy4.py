@@ -333,6 +333,11 @@ def main():
     chat(e, [{"role": "user", "content": [img(B), {"type": "text", "text": "again"}]}])
     say("close: the set dropped and the tower closed (its handle empty); the next image opens it again", opened is not None and closed
         and e.vis.tower is not None, (opened, getattr(e.fake, "closes", 0), e.vis.tower))
+    e2 = make_()
+    chat(e2, q)
+    serve.close_images(e2)  # serve.py's exit and the terminal's end call it before stbl_close
+    say("close: serve.close_images (the exit path, no explicit close) closes the tower through Images.close", getattr(e2.fake, "closes", 0) == 1
+        and e2.vis.tower is None and e2.fake.mm == [], (getattr(e2.fake, "closes", 0), e2.vis.tower))
 
     # ---- the image libraries' install command: this model's group
     hint = VM.VP._VD.install_hint(["torchvision"], VM.VP.PIP_GROUP)
