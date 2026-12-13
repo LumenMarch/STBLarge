@@ -993,6 +993,183 @@ __global__ void __launch_bounds__(256, kMinB) kg_attn128(float *o, uint16_t *o16
     }
 }
 
+// kg_attn128w: kg_attn128's rows (128 keys a tile, the official FlashAttention-2's arithmetic: its bits) in the official kernel's layout,
+// flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4>>: 4 warps, a warp 32 rows as two halves of 16 (rows q0 + 32 w + 16 hh +
+// g, + 8), so each K / V fragment read from shared memory feeds both halves' MMAs; Q, K and V in shared memory, 128 B rows with their
+// 16-byte chunks XOR-swizzled by the row (chunk c of row r at c ^ (r & 7): ldmatrix without bank conflicts and no padding, 48 KiB a
+// block, 2 blocks an SM); S by k-step pairs over the 16 key n-tiles (Q's fragments of a pair loaded once a tile, K's once a pair and
+// n-tile), the same MMA chains in the same k order; a full tile's softmax with the mask folded away (variant 8's, the same values).
+__device__ __forceinline__ int kg_sw(int row, int chunk) { return row * kAD + ((chunk ^ (row & 7)) << 3); }
+template <bool kOb>
+__global__ void __launch_bounds__(128, 2) kg_attn128w(float *o, uint16_t *o16, const uint16_t *pack, const int *cu, int segs, int n, int heads, float sl2) {
+    pdl_wait();
+    constexpr int kT = 128, kC = kAD / 16, kCh = kT * (kAD / 8) / 128;
+    int j0, j1, q0;
+    if (!kg_seg(cu, segs, kAQ, j0, j1, q0)) return;
+    __shared__ __align__(128) uint16_t qs[kAQ * kAD];
+    __shared__ __align__(128) uint16_t ks[kT * kAD];
+    __shared__ __align__(128) uint16_t vs[kT * kAD];
+    const int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t = lane & 3;
+    const uint16_t *Q = pack + (size_t)h * n * kAD, *K = pack + ((size_t)heads + h) * n * kAD, *Vv = pack + ((size_t)2 * heads + h) * n * kAD;
+    int r0[2], r1[2];
+    bool l0[2], l1[2];
+#pragma unroll
+    for (int hh = 0; hh < 2; hh++) r0[hh] = q0 + 32 * warp + 16 * hh + gr, r1[hh] = r0[hh] + 8, l0[hh] = r0[hh] < j1, l1[hh] = r1[hh] < j1;
+    float acc[2][2 * kC][4];
+#pragma unroll
+    for (int hh = 0; hh < 2; hh++)
+#pragma unroll
+        for (int u = 0; u < 2 * kC; u++) acc[hh][u][0] = acc[hh][u][1] = acc[hh][u][2] = acc[hh][u][3] = 0.f;
+    float m[2][2] = {{-INFINITY, -INFINITY}, {-INFINITY, -INFINITY}}, l[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+    const int tiles = (j1 - j0 + kT - 1) / kT;
+    auto cp = [&](uint16_t *dst, const uint16_t *src, int r0_, int nr) {  // nr rows from src row r0_ (rows past nr: zeros), one group
+#pragma unroll
+        for (int i = 0; i < kCh; i++) {
+            const int idx = tid + i * 128, j = idx >> 3, c = idx & 7;
+            const bool in = j < nr;
+            kg_cp16(&dst[kg_sw(j, c)], src + (size_t)(r0_ + (in ? j : 0)) * kAD + 8 * c, in);
+        }
+        kg_cp_commit();
+    };
+    auto tile0 = [&](int it) { return j0 + kT * (tiles - 1 - it); };
+    const int mi = lane >> 3, mr = lane & 7;
+    cp(qs, Q, q0, min(kAQ, j1 - q0));
+    cp(ks, K, tile0(0), min(kT, j1 - tile0(0)));
+    cp(vs, Vv, tile0(0), min(kT, j1 - tile0(0)));
+    kg_cp_wait<1>();  // Q and tile 0's K
+    __syncthreads();
+    for (int it = 0; it < tiles; it++) {
+        const int nk = min(kT, j1 - tile0(it));
+        const bool nxt = it + 1 < tiles;
+        float s[2][kT / 8][4];
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++)
+#pragma unroll
+            for (int nt = 0; nt < kT / 8; nt++) s[hh][nt][0] = s[hh][nt][1] = s[hh][nt][2] = s[hh][nt][3] = 0.f;
+#pragma unroll
+        for (int c = 0; c < kC; c += 2) {  // k-steps c, c + 1
+            uint32_t qa[2][2][4];
+#pragma unroll
+            for (int hh = 0; hh < 2; hh++)
+#pragma unroll
+                for (int cc = 0; cc < 2; cc++) {
+                    const int row = 32 * warp + 16 * hh + (lane & 7) + 8 * ((lane >> 3) & 1);
+                    kg_ldm4(qa[hh][cc][0], qa[hh][cc][1], qa[hh][cc][2], qa[hh][cc][3], &qs[kg_sw(row, 2 * (c + cc) + (lane >> 4))]);
+                }
+#pragma unroll
+            for (int nt = 0; nt < kT / 8; nt++) {
+                uint32_t kb[2][2];
+                kg_ldm4(kb[0][0], kb[0][1], kb[1][0], kb[1][1], &ks[kg_sw(8 * nt + mr, 2 * c + mi)]);
+#pragma unroll
+                for (int cc = 0; cc < 2; cc++)
+#pragma unroll
+                    for (int hh = 0; hh < 2; hh++)
+                        kg_mma(s[hh][nt], qa[hh][cc][0], qa[hh][cc][1], qa[hh][cc][2], qa[hh][cc][3], kb[cc][0], kb[cc][1]);
+            }
+        }
+        __syncthreads();  // this tile's K read by every warp
+        if (nxt) cp(ks, K, tile0(it + 1), min(kT, j1 - tile0(it + 1)));
+        uint32_t pk[2][kT / 16][4];
+        auto softmax = [&](auto full) {  // full: a tile of 128 keys, the mask folded away (the same values)
+            constexpr bool F = decltype(full)::value;
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            float mt[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+            for (int nt = 0; nt < kT / 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const bool in = F || 8 * nt + 2 * t + (e & 1) < nk;
+                    s[hh][nt][e] = in ? s[hh][nt][e] : -INFINITY;
+                    if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[hh][nt][e]);
+                }
+            float mn[2], ms[2], cf[2];
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 1));
+                mt[r] = fmaxf(mt[r], __shfl_xor_sync(0xffffffffu, mt[r], 2));
+                mn[r] = fmaxf(m[hh][r], mt[r]);
+                cf[r] = it ? exp2f(__fmul_rn(__fsub_rn(m[hh][r], mn[r]), sl2)) : 0.f;
+                ms[r] = mn[r] == -INFINITY ? 0.f : __fmul_rn(mn[r], sl2);
+                m[hh][r] = mn[r];
+            }
+#pragma unroll
+            for (int nt = 0; nt < kT / 8; nt++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    const bool in = F || 8 * nt + 2 * t + (e & 1) < nk;
+                    const int r = e >> 1;
+                    const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[hh][nt][e], sl2), ms[r])) : 0.f;
+                    s[hh][nt][e] = p;
+                    if (nt == 0 && (e & 1) == 0)
+                        l[hh][r] = !it ? p : __fmaf_rn(l[hh][r], cf[r], p);
+                    else
+                        l[hh][r] = __fadd_rn(l[hh][r], p);
+                }
+            if (it) {
+#pragma unroll
+                for (int u = 0; u < 2 * kC; u++)
+#pragma unroll
+                    for (int e = 0; e < 4; e++) acc[hh][u][e] = __fmul_rn(acc[hh][u][e], cf[e >> 1]);
+            }
+#pragma unroll
+            for (int kc = 0; kc < kT / 16; kc++) {
+                pk[hh][kc][0] = kg_pack(bf16r(s[hh][2 * kc][0]), bf16r(s[hh][2 * kc][1]));
+                pk[hh][kc][1] = kg_pack(bf16r(s[hh][2 * kc][2]), bf16r(s[hh][2 * kc][3]));
+                pk[hh][kc][2] = kg_pack(bf16r(s[hh][2 * kc + 1][0]), bf16r(s[hh][2 * kc + 1][1]));
+                pk[hh][kc][3] = kg_pack(bf16r(s[hh][2 * kc + 1][2]), bf16r(s[hh][2 * kc + 1][3]));
+            }
+        }
+        };
+        if (nk == kT) softmax(std::true_type{});
+        else softmax(std::false_type{});
+        if (nxt) kg_cp_wait<1>();  // this tile's V (the next K behind it)
+        else kg_cp_wait<0>();
+        __syncthreads();
+#pragma unroll
+        for (int kc = 0; kc < kT / 16; kc++)
+#pragma unroll
+            for (int u = 0; u < 2 * kC; u += 2) {
+                uint32_t vb[4];
+                kg_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[kg_sw(16 * kc + (mi & 1) * 8 + mr, u + (mi >> 1))]);
+#pragma unroll
+                for (int hh = 0; hh < 2; hh++) {
+                    kg_mma(acc[hh][u], pk[hh][kc][0], pk[hh][kc][1], pk[hh][kc][2], pk[hh][kc][3], vb[0], vb[1]);
+                    kg_mma(acc[hh][u + 1], pk[hh][kc][0], pk[hh][kc][1], pk[hh][kc][2], pk[hh][kc][3], vb[2], vb[3]);
+                }
+            }
+        if (nxt) {
+            kg_cp_wait<0>();  // the next K
+            __syncthreads();  // this tile's V read by every warp, the next K in
+            cp(vs, Vv, tile0(it + 1), min(kT, j1 - tile0(it + 1)));
+        }
+    }
+#pragma unroll
+    for (int hh = 0; hh < 2; hh++) {
+        float inv[2];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            l[hh][r] = __fadd_rn(l[hh][r], __shfl_xor_sync(0xffffffffu, l[hh][r], 2));
+            l[hh][r] = __fadd_rn(l[hh][r], __shfl_xor_sync(0xffffffffu, l[hh][r], 1));
+            inv[r] = l[hh][r] == 0.f || l[hh][r] != l[hh][r] ? 1.f : __fdiv_rn(1.f, l[hh][r]);
+        }
+#pragma unroll
+        for (int u = 0; u < 2 * kC; u++) {
+            const int d = 8 * u + 2 * t;
+            const float y00 = bf16r(__fmul_rn(acc[hh][u][0], inv[0])), y01 = bf16r(__fmul_rn(acc[hh][u][1], inv[0]));
+            const float y10 = bf16r(__fmul_rn(acc[hh][u][2], inv[1])), y11 = bf16r(__fmul_rn(acc[hh][u][3], inv[1]));
+            const size_t a0 = (size_t)r0[hh] * heads * kAD + (size_t)h * kAD + d, a1 = (size_t)r1[hh] * heads * kAD + (size_t)h * kAD + d;
+            if (kOb) {
+                if (l0[hh]) *(uint32_t *)(o16 + a0) = kg_pack(y00, y01);
+                if (l1[hh]) *(uint32_t *)(o16 + a1) = kg_pack(y10, y11);
+            } else {
+                if (l0[hh]) o[a0] = y00, o[a0 + 1] = y01;
+                if (l1[hh]) o[a1] = y10, o[a1 + 1] = y11;
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ float kg_xor_sum(float v);
 
 // the SwiGLU pairs' reference (the one-warp path of kind 3): gu [n][2 w] with rows interleaved by 8 as the weights are -> y [n][w]
@@ -1272,7 +1449,7 @@ extern "C" void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint1
                                 : launch(kg_attn<8, true, false, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     // 6: 5 with the probabilities packed before the wait; 7: 6 with 2 blocks an SM asked; 8: 4 with the full tiles' softmax; 9: 7 and 8;
     // 10: 8 with 2 blocks an SM and the two groups a phase apart; 11: 9 with the fragments loaded a step ahead; 12: 4 declared with
-    // __launch_bounds__'s first argument only (kg_attn1); 13: kg_attn128 (128 keys a tile: not these bits), 14: 13 with 2 blocks an SM asked, 15: 13 with the row sum's rescale apart
+    // __launch_bounds__'s first argument only (kg_attn1); 13: kg_attn128 (128 keys a tile: not these bits), 14: 13 with 2 blocks an SM asked, 15: 13 with the row sum's rescale apart, 16: kg_attn128w (13's bits in the official kernel's layout)
 #define KG_ATTN_V(V, SPLIT, OPT)                                                                                                  \
     if (variant == V) return ob ? launch(kg_attn<8, true, true, SPLIT, OPT>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2) \
                                 : launch(kg_attn<8, true, false, SPLIT, OPT>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
@@ -1291,8 +1468,10 @@ extern "C" void stbl_gv_attn_v(int variant, float *o, uint16_t *o16, const uint1
                                  : launch(kg_attn128<false, 2>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     if (variant == 15) return ob ? launch(kg_attn128<true, 1, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
                                  : launch(kg_attn128<false, 1, true>, grid, 256, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
+    if (variant == 16) return ob ? launch(kg_attn128w<true>, grid, 128, 0, st, o, o16, pack, cu, segs, n, heads, sl2)
+                                 : launch(kg_attn128w<false>, grid, 128, 0, st, o, o16, pack, cu, segs, n, heads, sl2);
     throw std::runtime_error("stbl_gv_attn_v: variant " + std::to_string(variant) +
-                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart, 6 .. 15 vision.h)");
+                             " (1 8 warps, 2 4 warps, 3 4 warps cp.async, 4 8 warps cp.async, 5 the same with K and V apart, 6 .. 16 vision.h)");
 }
 
 extern "C" void stbl_gv_qkrope_pack(uint16_t *pack, const float *qkv, const uint16_t *qw, const uint16_t *kw, const float *cosv, const float *sinv,
@@ -1551,7 +1730,7 @@ extern "C" int stbl_gv_kernel_info(char *out, int len) {
         kg_info1("kg_attn v8", kg_attn<8, true, true, false, 2>, 256), kg_info1("kg_attn v9", kg_attn<8, true, true, true, 7>, 256),
         kg_info1("kg_attn v10", kg_attn<8, true, true, false, 22>, 256), kg_info1("kg_attn v11", kg_attn<8, true, true, true, 39>, 256),
         kg_info1("kg_attn v12", kg_attn1<8, true, true>, 256), kg_info1("kg_attn v13", kg_attn128<true, 1>, 256),
-        kg_info1("kg_attn v14", kg_attn128<true, 2>, 256),
+        kg_info1("kg_attn v14", kg_attn128<true, 2>, 256), kg_info1("kg_attn v16", kg_attn128w<true>, 128),
         kg_info1("kg_gemm_tiled<1,xb,async>", kg_gemm_tiled<1, true, false, true>, 256),
         kg_info1("kg_gemm_tiled<3,xb,yb,async>", kg_gemm_tiled<3, true, true, true>, 256), kg_info1("kg_qkrope_pack", kg_qkrope_pack, 256),
         kg_info1("kg_rmsnorm", kg_rmsnorm<false>, 256)};
