@@ -20,6 +20,8 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
              conversation the same in both configurations
   size       no pixel bound before decoding (a 9460 x 9460 header passes vision_pre.check); an image whose decode the free
              memory cannot hold a 400 saying what it takes (vision_mem.NoRoom)
+  libs       torch and torchvision hidden: an image request is a 400 naming them and the command that installs the model's group
+             (-m pip install -e '.[glm-images]'); a text request answers
   real       vision_pre's real load and patches (torch, torchvision) when they import: the grid = layout's canvas in patches,
              patches [t h w][3 x 2 x 14 x 14] BF16, image tokens = t h w / 4
   terminal   chat_cli.Pictures on the checkpoint (its settings from vision_serve.image_config): an image file's line gives
@@ -263,6 +265,17 @@ def main():
 
     # ---- real load and patches
     VP.load, VP.patches, VP.libs = REAL["load"], REAL["patches"], REAL["libs"]
+    with TS.special_tokens(GLM_SPECIALS, (1, 2, 4)):
+        TV.VMOD = VMOD
+        back = TV.blocked(("torch", "torchvision", "torchvision.io", "torchvision.transforms.v2"))
+        try:
+            r = run(lambda: chat(make(CK), [{"role": "user", "content": [img(TV.png(20, 20, 9)), {"type": "text", "text": "x"}]}]))
+            t = run(lambda: chat(make(CK), [{"role": "user", "content": "plain text"}]))
+        finally:
+            back()
+    say("libs: torch and torchvision missing: a 400 naming them and the glm-images install command; text answers",
+        isinstance(r, ValueError) and str(r).startswith("images need torch and torchvision") and "-m pip install -e '.[glm-images]'" in str(r)
+        and isinstance(t, tuple), repr(r)[:200])
     try:
         VP.libs()
         have = True

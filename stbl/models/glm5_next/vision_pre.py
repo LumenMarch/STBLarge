@@ -26,6 +26,7 @@ _spec.loader.exec_module(_VD)
 
 check_b64, header_size, structure, backend = _VD.check_b64, _VD.header_size, _VD.structure, _VD.backend
 MAX_B64 = _VD.MAX_B64
+PIP_GROUP = "glm-images"  # pyproject.toml's group with this model's image libraries (the refusal's install command)
 _LIBS = None
 
 
@@ -33,7 +34,7 @@ def libs():
     """the torchvision backend's libraries (vision_decode.make_libs), imported on the first image and kept"""
     global _LIBS
     if _LIBS is None:
-        _LIBS = _VD.make_libs("torchvision")
+        _LIBS = _VD.make_libs("torchvision", PIP_GROUP)
     return _LIBS
 
 
