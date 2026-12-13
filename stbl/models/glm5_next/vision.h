@@ -31,14 +31,15 @@ struct GvBlock {
 };
 
 // Switches (read at the open; vision_tower.cpp gv_switches, which refuses a value outside its range):
-//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 .. 16 (10 the default): vision_kernels.cu's attention for
+//   STBL_GV_FAST_ATTN  0: the Qwen tower's kernels in STBL_GV_ATTN's mode; 1 .. 17 (10 the default): vision_kernels.cu's attention for
 //                      head dim 64 (stbl_gv_attn_v's variants: 1 8 warps, 2 4 warps of 32 rows, 3 4 warps with cp.async, 4 8 warps
 //                      with cp.async, 5 the same with K and V as two copy groups, 6 5 with the probabilities packed before its wait,
 //                      7 6 with 2 blocks an SM asked of the compiler, 8 4 with the full tiles' softmax unmasked, 9 7 and 8, 10 8 with
 //                      2 blocks an SM and two groups of 4 warps a phase apart (named barriers), 11 9 with the ldmatrix fragments a
 //                      step ahead, 12 4 declared with __launch_bounds__'s first argument only; 13 128 keys a tile as the official
 //                      FlashAttention-2's for head dim 64, not the bits of the others, 14 13 with 2 blocks an SM asked, 15 13 with a row sum's rescale rounded apart, 16 13's
-//                      bits in the official kernel's layout: 4 warps of 32 rows, Q, K, V in shared memory, 2 blocks an SM); 1 .. 12
+//                      bits in the official kernel's layout: 4 warps of 32 rows, Q, K, V in shared memory, 2 blocks an SM, 17 10 with its named
+//                      barriers in the .aligned forms bar.sync / bar.arrive, 10's otherwise); 1 .. 12, 17
 //                      per query row the arithmetic of kernels_vattn.cu's mode 3, so its bits
 //   STBL_GV_ATTN       the Qwen tower's mode when not fast, 1 to 4 (1 kv_attention's fp32 arithmetic by tiles; 3 the BF16
 //                      tensor-core form in FlashAttention-2's order, the official sdpa's backend on this GPU:

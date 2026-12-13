@@ -151,7 +151,7 @@ void gv_switches(GvSwitch &s, int hd) {
     if (s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_GV_ATTN 1 to 4");
     if (s.gemm != 0 && s.gemm != 1) throw std::runtime_error("vision tower: STBL_GV_GEMM 0 or 1");
     if (s.group < 0) throw std::runtime_error("vision tower: STBL_GV_GEMM_GROUP >= 0");
-    if (s.fast_attn < 0 || s.fast_attn > 16) throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 to 16");
+    if (s.fast_attn < 0 || s.fast_attn > 17) throw std::runtime_error("vision tower: STBL_GV_FAST_ATTN 0 to 17");
     if (s.gasync != 0 && s.gasync != 1) throw std::runtime_error("vision tower: STBL_GV_GEMM_ASYNC 0 or 1");
     if (s.upload < 0 || s.upload > 2) throw std::runtime_error("vision tower: STBL_GV_UPLOAD 0 to 2");
     if (s.xbf < 0 || s.xbf > 2) throw std::runtime_error("vision tower: STBL_GV_XBF 0 to 2");
