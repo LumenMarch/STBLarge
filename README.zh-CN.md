@@ -128,7 +128,7 @@ stblarge run Qwen/Qwen4-35B-A3B
 
 ### `stblarge run`
 
-`stblarge run 模型` 会下载模型、做好转换后的副本（缺的才做），然后在终端里进入对话。模型后面写了提示词、用了 `-p` 或从管道读入文字时，只打印这一个回答就退出。管道里的文字放在提示词前面。
+`stblarge run 模型` 会下载模型、做好转换后的副本（缺的才做），然后在终端里进入对话。模型后面写了提示词、用了 `-p` 或从管道读入文字时，只打印这一个回答就退出。管道里的文字放在提示词前面。副本做不了或用不上时，就用原始权重运行，较慢，每次启动都会说明原因。设了 `HF_HUB_OFFLINE=1` 时不下载。
 
 - `-p, --prompt TEXT`: 只问这一句，打印回答后退出。
 - `-n, --max-tokens N`: 每次回答最多生成多少 token（默认 4096）。
@@ -142,8 +142,6 @@ stblarge run Qwen/Qwen4-35B-A3B
 - `--reserve GIB`: 给别的程序留多少内存（默认 0，最快）。回答不变。
 - `--prefill-chunk-s S`: 对话里的长提示词按约 S 秒一块分块预填，按 Ctrl+C 约 S 秒内就能停下。回答与一次喂完相同，但每块多一点固定开销，预填会略慢（默认 3；0 表示一次喂完）。用 `-p`、写在模型后面或从管道读入的提示词总是一次喂完。
 - `--revision REV`: Hugging Face 仓库的版本（默认是这一版引擎检查过的版本；本机只有另一个完整版本时，直接用那一份并打一行提示，不下载；上游有新版本时只提示）。
-- `--no-download`: 本机没有这个模型就报错，不下载。
-- `--no-convert`: 缺的副本不做，直接用原始权重运行，较慢。
 - `--state-dir DIR`: 引擎存放本机测量结果的目录（默认 `~/.cache/stblarge`）。
 
 对话里输入 `/?` 列出全部命令。
@@ -201,7 +199,6 @@ stblarge run Qwen/Qwen4-35B-A3B
 - `--responses-store N`: 在内存里保留 `/v1/responses` 最近的 N 个回答，供 `previous_response_id` 与 `GET /v1/responses/{id}` 使用。最久没用的先丢，重启后全部丢失（默认 256；0 表示不留）。
 - `--responses-strict-tools`: 在 `/v1/responses` 上，托管工具返回 400，而不是跳过（默认关）。
 - `--slot-save-path DIR`: `/slots` 存盘与读回文件用的目录（默认不设，此时存盘与读回返回 501）。
-- `--no-download`、`--no-convert`: 同 `stblarge run`。
 - `--revision REV`、`--state-dir DIR`: 同上。
 
 各接口与请求参数：[docs/server.zh-CN.md](docs/server.zh-CN.md)。
@@ -217,8 +214,8 @@ stblarge run Qwen/Qwen4-35B-A3B
 docker build -t stblarge . && mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)" \
   --ulimit memlock=-1 --security-opt seccomp=docker/seccomp-io_uring.json \
-  -p 127.0.0.1:8008:8008 -v "$M:$M:ro" -v ~/.cache/stblarge:/home/stbl/.cache/stblarge \
-  stblarge serve "$M" --host 0.0.0.0 --port 8008 --no-download --no-convert
+  -p 127.0.0.1:8008:8008 -v "$M:$M:ro" -v ~/.cache/stblarge:/home/stbl/.cache/stblarge -e HF_HUB_OFFLINE=1 \
+  stblarge serve "$M" --host 0.0.0.0 --port 8008
 ```
 
 </details>
