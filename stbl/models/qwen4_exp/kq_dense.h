@@ -113,6 +113,8 @@ void stbl_qw_qsa_sdpa_par_pf(float *o, const float *q, const float *gate, const 
                              int pos0, int n, int qh, int epi, int pfb, cudaStream_t st);
 void stbl_qw_qsa_sdpa_par_v(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc, const int *sel, const int *nsel,
                             int pos0, int n, int qh, int epi, int form, int pfb, cudaStream_t st, int lc = -1, int lp = 0);
+// The scratch and the P V buffer of the above freed (when no model is open: load.cu qw_pipes_idle); the bytes freed.
+__attribute__((visibility("hidden"))) size_t stbl_qw_qsa_par_forget();
 // kernels_gate1.cu: STBL_QW_GATE1 (0 / 1, read once; _default sets its value where unset, before the first read) and a one-row BF16
 // matrix of n >= 2 columns with a warp per column, the bits of stbl_gemv_bf16_n(y, w, x, xs, 1, k, round_out, 0, n); 0: not taken
 // (n outside 2 .. 8 or k % 8), nothing queued.
