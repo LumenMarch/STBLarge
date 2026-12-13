@@ -35,7 +35,7 @@ struct HvBlock {
 // the 10 test images, 2.1 / 3.9 x faster on the big / screenshot ones, faster than 8). STBL_HV_TIMES=1:
 // each encode's stages timed (the stream synchronized after each) into one stderr line. STBL_HV_FATTN (2, the default: the kernel kept
 // to two blocks an SM, 128 registers, bit for bit 1 on the 10 test images, big 1.11 -> 1.00 s; 1 the compiler's choice, one block an
-// SM; 0 stbl_qv_attention_tiled by STBL_HV_ATTN): the attention by stbl_hv_attention (mode 3's arithmetic per row, 128 queries a block,
+// SM; 3 as 2 with the full key tiles' softmax free of bounds checks; 0 stbl_qv_attention_tiled by STBL_HV_ATTN): the attention by stbl_hv_attention (mode 3's arithmetic per row, 128 queries a block,
 // packed BF16 inputs). STBL_HV_FUSE (1, the default; with STBL_HV_GEMM >= 1): the GELUs folded into the GEMMs before them (kinds
 // 3 / 4). Both bit for bit the default before them on the 10 test images; together big 2.79 -> 1.12 s, screenshot 0.276 -> 0.188 s.
 struct HvSwitch {
@@ -90,7 +90,7 @@ void stbl_hv_linear(float *y, const QvLinear *l, const float *x, const float *re
 // kinds 3 / 4: kind 1 / 0, then stbl_qv_gelu's erf GELU (stbl_qv_gelu(.., 1, 0, ..)) on the value.
 // stbl_qv_attention_tiled mode 3's output (pbf 1) bit for bit: pack (stbl_hv_attn_pack_count BF16 values) the packed q, k, v
 size_t stbl_hv_attn_pack_count(int n, int heads, int hd);
-// minb 2: the instance kept to two blocks an SM (__launch_bounds__(256, 2)), else the compiler's choice
+// minb 2: the instance kept to two blocks an SM (__launch_bounds__(256, 2)); 3 that with the full tiles' own softmax; else the compiler's choice
 void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int minb, cudaStream_t st);
 void stbl_hv_newline(uint16_t *out, const float *o, const uint16_t *nl, const int *src, int tokens, int dim, cudaStream_t st);
 }

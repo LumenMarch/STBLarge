@@ -17,6 +17,7 @@
 #include <math.h>
 
 #include <stdexcept>
+#include <type_traits>
 #include <string>
 
 #include "ops/common.cuh"
@@ -320,8 +321,9 @@ __device__ __forceinline__ void hv_cp_wait0() { asm volatile("cp.async.wait_grou
 // kva_mma<kC, 1> per row (the same tiles from the segment's last to its first, the same MMA chains over the kC chunks of q . k and
 // over the 8-wide dims of p . v, the same lane sums, shuffles, exp2f and roundings); o [n][heads hd] fp32 (BF16 values). The p . v
 // chains of dims past hd run on zeros and are not written (kva_mma does not run them: neither reaches an output).
-// kMinB: the blocks an SM must hold (__launch_bounds__' second argument): 1 the compiler's choice, 2 registers kept to 128
-template <int kC, int kMinB>
+// kMinB: the blocks an SM must hold (__launch_bounds__' second argument): 1 the compiler's choice, 2 registers kept to 128.
+// kFP: full tiles by a softmax of their own without the bounds checks (the partial tile, the segment's last, as before)
+template <int kC, int kMinB, bool kFP>
 __global__ void __launch_bounds__(32 * kVW, kMinB) hv_attn(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, int hd, float sl2) {
     pdl_wait();
     constexpr int kD = 16 * kC, kS = kD + 8, kChunks = kVK * (kD / 8);
@@ -381,13 +383,15 @@ __global__ void __launch_bounds__(32 * kVW, kMinB) hv_attn(float *o, const uint1
             for (int c = 0; c < kC; c++) hv_mma(s[nt], qa[c][0], qa[c][1], qa[c][2], qa[c][3], kb[c][0], kb[c][1]);
         }
         float cf[2];
-        {
+        // the softmax of this tile; kF: a full tile (64 keys in), its bounds checks known true at compile time (the same values)
+        auto soft = [&](auto full) {
+            constexpr bool kF = decltype(full)::value;
             float mt[2] = {-INFINITY, -INFINITY};
 #pragma unroll
             for (int nt = 0; nt < kVK / 8; nt++)
 #pragma unroll
                 for (int e = 0; e < 4; e++) {
-                    const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                    const bool in = kF || 8 * nt + 2 * t + (e & 1) < nk;
                     s[nt][e] = in ? s[nt][e] : -INFINITY;
                     if (in) mt[e >> 1] = fmaxf(mt[e >> 1], s[nt][e]);
                 }
@@ -405,7 +409,7 @@ __global__ void __launch_bounds__(32 * kVW, kMinB) hv_attn(float *o, const uint1
             for (int nt = 0; nt < kVK / 8; nt++)
 #pragma unroll
                 for (int e = 0; e < 4; e++) {
-                    const bool in = 8 * nt + 2 * t + (e & 1) < nk;
+                    const bool in = kF || 8 * nt + 2 * t + (e & 1) < nk;
                     const int r = e >> 1;
                     const float p = in ? exp2f(__fsub_rn(__fmul_rn(s[nt][e], sl2), ms[r])) : 0.f;
                     s[nt][e] = p;
@@ -420,6 +424,12 @@ __global__ void __launch_bounds__(32 * kVW, kMinB) hv_attn(float *o, const uint1
 #pragma unroll
                     for (int e = 0; e < 4; e++) acc[u][e] = __fmul_rn(acc[u][e], cf[e >> 1]);
             }
+        };
+        if constexpr (kFP) {
+            if (nk == kVK) soft(std::true_type{});
+            else soft(std::false_type{});
+        } else {
+            soft(std::false_type{});
         }
 #pragma unroll
         for (int kc = 0; kc < kVK / 16; kc++) {
@@ -511,9 +521,11 @@ extern "C" void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, co
     const float sl2 = (float)((double)scale * 1.4426950408889634074);  // kva_mma_launch's
     const dim3 grid((unsigned)(GRID(n, kVQ) + segs), (unsigned)heads);
     const uint16_t *pk = pack;
-    // kC 5: 4 x 64 x 88 BF16 shared, 45,056 B
-    if (kc == 4 && minb == 2) launch(hv_attn<4, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-    else if (kc == 4) launch(hv_attn<4, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-    else if (minb == 2) launch(hv_attn<5, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-    else launch(hv_attn<5, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    // kC 5: 4 x 64 x 88 BF16 shared, 45,056 B. minb 3: two blocks an SM and the full tiles' own softmax
+    if (kc == 4 && minb == 3) launch(hv_attn<4, 2, true>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    else if (kc == 4 && minb == 2) launch(hv_attn<4, 2, false>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    else if (kc == 4) launch(hv_attn<4, 1, false>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    else if (minb == 3) launch(hv_attn<5, 2, true>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    else if (minb == 2) launch(hv_attn<5, 2, false>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+    else launch(hv_attn<5, 1, false>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
 }
