@@ -33,13 +33,13 @@ struct HvBlock {
 // FlashAttention-2's order and forms, bit for bit the official sdpa's on the blocks measured). STBL_HV_GEMM: the GEMMs (0:
 // stbl_qv_linear; g >= 1 stbl_hv_linear, the same sums by 128 x 128 tiles, g M tiles a raster group; 1 the default: bit for bit 0 on
 // the 10 test images, 2.1 / 3.9 x faster on the big / screenshot ones, faster than 8). STBL_HV_TIMES=1:
-// each encode's stages timed (the stream synchronized after each) into one stderr line. STBL_HV_FATTN (2, the default: the kernel kept
-// to two blocks an SM, 128 registers, bit for bit 1 on the 10 test images, big 1.11 -> 1.00 s; 1 the compiler's choice, one block an
-// SM; 3 as 2 with the full key tiles' softmax free of bounds checks; 0 stbl_qv_attention_tiled by STBL_HV_ATTN): the attention by stbl_hv_attention (mode 3's arithmetic per row, 128 queries a block,
+// each encode's stages timed (the stream synchronized after each) into one stderr line. STBL_HV_FATTN (3, the default: the kernel kept
+// to two blocks an SM, 128 registers, with the full key tiles' softmax free of bounds checks: bit for bit 2 on the 10 test images, big
+// 1.005 -> 0.988 s; 2 without that; 1 the compiler's choice, one block an SM; 0 stbl_qv_attention_tiled by STBL_HV_ATTN): the attention by stbl_hv_attention (mode 3's arithmetic per row, 128 queries a block,
 // packed BF16 inputs). STBL_HV_FUSE (1, the default; with STBL_HV_GEMM >= 1): the GELUs folded into the GEMMs before them (kinds
 // 3 / 4). Both bit for bit the default before them on the 10 test images; together big 2.79 -> 1.12 s, screenshot 0.276 -> 0.188 s.
 struct HvSwitch {
-    int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 1, times = 0, fattn = 2, fuse = 1;
+    int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 1, times = 0, fattn = 3, fuse = 1;
 };
 
 struct HvTower {
