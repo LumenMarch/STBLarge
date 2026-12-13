@@ -30,11 +30,12 @@ struct HvBlock {
 // default 7 with bit 0: torch 2.14's NHWC kernel on sm_121, bit for bit on every grid measured); bit 3 off: a grid the same size as the table both ways is
 // copied (the CUDA kernel's special case, UpSampleBilinear2d.cu), on: interpolated like the rest. STBL_HV_LN_FMA / _THREADS / _SWAP: the LayerNorm's (as the Qwen
 // tower's STBL_QV_LN_*). STBL_HV_ATTN: stbl_qv_attention_tiled's mode (1: the fp32 online softmax by key tiles; 3, the default:
-// FlashAttention-2's order and forms, bit for bit the official sdpa's on the blocks measured). STBL_HV_GEMM: the GEMMs (0, the
-// default: stbl_qv_linear; g >= 1 stbl_hv_linear, the same sums by 128 x 128 tiles, g M tiles a raster group). STBL_HV_TIMES=1:
+// FlashAttention-2's order and forms, bit for bit the official sdpa's on the blocks measured). STBL_HV_GEMM: the GEMMs (0:
+// stbl_qv_linear; g >= 1 stbl_hv_linear, the same sums by 128 x 128 tiles, g M tiles a raster group; 1 the default: bit for bit 0 on
+// the 10 test images, 2.1 / 3.9 x faster on the big / screenshot ones, faster than 8). STBL_HV_TIMES=1:
 // each encode's stages timed (the stream synchronized after each) into one stderr line.
 struct HvSwitch {
-    int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 0, times = 0;
+    int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 1, times = 0;
 };
 
 struct HvTower {
