@@ -30,9 +30,11 @@ struct HvBlock {
 // default 7 with bit 0: torch 2.14's NHWC kernel on sm_121, bit for bit on every grid measured); bit 3 off: a grid the same size as the table both ways is
 // copied (the CUDA kernel's special case, UpSampleBilinear2d.cu), on: interpolated like the rest. STBL_HV_LN_FMA / _THREADS / _SWAP: the LayerNorm's (as the Qwen
 // tower's STBL_QV_LN_*). STBL_HV_ATTN: stbl_qv_attention_tiled's mode (1: the fp32 online softmax by key tiles; 3, the default:
-// FlashAttention-2's order and forms, bit for bit the official sdpa's on the blocks measured).
+// FlashAttention-2's order and forms, bit for bit the official sdpa's on the blocks measured). STBL_HV_GEMM: the GEMMs (0, the
+// default: stbl_qv_linear; g >= 1 stbl_hv_linear, the same sums by 128 x 128 tiles, g M tiles a raster group). STBL_HV_TIMES=1:
+// each encode's stages timed (the stream synchronized after each) into one stderr line.
 struct HvSwitch {
-    int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1;
+    int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 0, times = 0;
 };
 
 struct HvTower {
@@ -71,5 +73,7 @@ void stbl_hv_layernorm(float *y, const float *x, const uint16_t *w, const uint16
                        int swap, cudaStream_t st);
 void stbl_hv_pos_add(float *h, const uint16_t *pos, size_t count, cudaStream_t st);
 void stbl_hv_im2col(float *m, const float *x, const int *rows, int nm, int dim, int merge, cudaStream_t st);
+// stbl_qv_linear's BF16 path (kinds 0 .. 2, l->wd and l->bias given) by 128 x 128 tiles: its output bit for bit; group >= 1 the raster
+void stbl_hv_linear(float *y, const QvLinear *l, const float *x, const float *res, int n, int kind, int group, cudaStream_t st);
 void stbl_hv_newline(uint16_t *out, const float *o, const uint16_t *nl, const int *src, int tokens, int dim, cudaStream_t st);
 }
