@@ -27,6 +27,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
         stbl_upload_stage_free();  // a load that stopped before its own free
         stbl_ledger_opened(m, 0);
         if (m->cb) cb_close(m);  // STBL_CACHE_BANDS: the cache's bands are not the ledger's
+        delete m->sp;            // STBL_SLOT_POOLS's state
         delete m;
         return nullptr;
     }
@@ -567,6 +568,8 @@ void stbl_close(stbl_model *m) {
         once(sts), once(evs);
     }
     const void *key = m;  // (names its buffers in the ledger)
+    delete m->sp;  // STBL_SLOT_POOLS's state (host objects only; the cache's memory went above)
+    m->sp = nullptr;
     delete m;
     int ns = 0, ne = 0;
     for (cudaEvent_t e : evs) ne += e && cudaEventDestroy(e) == cudaSuccess;
