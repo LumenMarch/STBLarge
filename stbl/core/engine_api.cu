@@ -26,6 +26,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
         if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
         stbl_upload_stage_free();  // a load that stopped before its own free
         stbl_ledger_opened(m, 0);
+        if (m->cb) cb_close(m);  // STBL_CACHE_BANDS: the cache's bands are not the ledger's
         delete m;
         return nullptr;
     }
@@ -525,11 +526,8 @@ void stbl_close(stbl_model *m) {
             // mapping and the bands still mapped (none is lent at a close: pf_return maps them again), then the reserved range
             PfTmp &t = *m->pft;
             bool ok = t.base == (CUdeviceptr)m->ec.mem;
-            if (ok && t.tail_at) {  // its head part: one mapping, or STBL_CACHE_BANDS's bands of it (pft_map)
-                size_t gran = 0;
-                const uint64_t hb = !cband_on() ? t.tail_at
-                                    : cuMemGetAllocationGranularity(&gran, &t.prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) == CUDA_SUCCESS && gran
-                                        ? cband_bytes(gran) : 0;
+            if (ok && t.tail_at) {  // its head part: one mapping, or STBL_CACHE_BANDS's bands of it, as pft_map made them (t.hband)
+                const uint64_t hb = t.hband;
                 ok = hb > 0;
                 for (uint64_t at = 0; ok && at < t.tail_at; at += hb)
                     ok = cuMemUnmap(t.base + at, std::min<uint64_t>(hb, t.tail_at - at)) == CUDA_SUCCESS;

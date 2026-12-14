@@ -17,7 +17,8 @@
 struct KvArr {
     uint64_t row_bytes = 0;  // bytes per row
     int per = 1;             // positions per row
-    int seq = 0;             // its sequence slot (0: the load's; stbl_conc's others)
+    int seq = 0;             // its sequence slot (0: the load's; stbl_conc's others); -1: shared by all (a RoPE table, a
+                             // forward's score rows): grown with whichever sequence asks, never copied, reset or dropped per sequence
     int64_t rows_max = 0;    // rows its range holds (P_max / per + 1)
     std::vector<int> gr;     // the donor granules mapped at its range's start, in order
     void **dst = nullptr;    // where the engine puts its base (the recipe's field)
@@ -41,7 +42,8 @@ struct KvBlock {
     int64_t margin = 1024, step = 1024;             // positions granted ahead of pos; at least this many more per grant
     int64_t cap = 0, pmax = 0;                      // the load's cap (model, --ctx); the longest context now
     double host_bpp = 0;                            // host bytes per position given back to the system as positions grow
-    int64_t host_hw = 0;                            // the highest position the host memory was given for
+    std::vector<int64_t> host_hw;                   // per sequence: the highest position the host memory was given for (each
+                                                    // sequence's host buffers grow with its own positions)
     double host_owed = 0;                           // bytes of it not yet a whole granule
     std::vector<KvArr> a;
     std::vector<int8_t> gst;                        // per donor granule
@@ -104,6 +106,7 @@ struct KvPlan {
     bool wait = false;                            // not ok only because granules touch busy slots: retry once the reads land
     bool pool = false;                            // not ok because the granules are all held (other sequences, the host): the
                                                   // pool is full below this sequence's P_max (several sequences only)
+    int seq = -1;                                 // kvb_grant_batch's refusal: the sequence refused
     std::vector<int> kill;                        // slots newly dead
     std::vector<std::pair<int, int>> moves;       // (granule, array index)
     std::vector<int> gone;                        // granules given to the system
@@ -114,7 +117,7 @@ struct KvPlan {
 inline int64_t kvb_need(const KvBlock &k, int64_t P) {
     int64_t n = 0;
     for (const KvArr &x : k.a)
-        if (x.seq == 0) n += k.gran_for(x, k.rows_for(x, P + k.margin));
+        if (x.seq == 0 || x.seq == -1) n += k.gran_for(x, k.rows_for(x, P + k.margin));
     return n + (int64_t)((k.host_bpp * (double)P + k.G - 1) / k.G);
 }
 
@@ -124,7 +127,7 @@ inline int64_t kvb_need(const KvBlock &k, int64_t P) {
 inline int64_t kvb_pmax(const KvBlock &k) {
     int64_t usable = 0;
     for (int8_t s : k.gst) usable += s != kGranGone;
-    usable += (int64_t)(k.host_hw * k.host_bpp / k.G);  // granules already given for the host count as used, not as gone
+    usable += (int64_t)((k.host_hw.empty() ? 0 : k.host_hw[0]) * k.host_bpp / k.G);  // sequence 0's host granules: used, not gone
     int64_t lo = 0, hi = k.cap;
     if (kvb_need(k, 0) > usable) return 0;
     while (lo < hi) {
@@ -213,17 +216,24 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
         p.ok = false;
         return p;
     }
+    if ((int)k.host_hw.size() <= seq) k.host_hw.resize(seq + 1, 0);
     const KvBlock keep = k;
+    auto mine = [&](const KvArr &x) { return x.seq == seq || x.seq == -1; };  // the sequence's arrays and the shared ones
     bool any = false;
-    for (const KvArr &x : k.a) any |= x.seq == seq && k.granted(x) < k.rows_for(x, pos + k.margin);
-    if (pos > k.host_hw) any = true;
+    int64_t need = 0;  // granules the least grant (pos + margin) takes
+    for (const KvArr &x : k.a)
+        if (mine(x)) {
+            any |= k.granted(x) < k.rows_for(x, pos + k.margin);
+            need += std::max<int64_t>(0, k.gran_for(x, k.rows_for(x, pos + k.margin)) - (int64_t)x.gr.size());
+        }
+    if (pos > k.host_hw[seq]) any = true;
     if (!any) return p;
-    // the arrays up to pos + step (fewer grants later), or, when the granules do not reach that far, up to pos only
+    // every array of it up to pos + step (fewer grants later), or, when the granules do not reach that far, up to pos only
     for (const int64_t ahead : {k.step, (int64_t)0}) {
         bool short_of = false;
         for (size_t i = 0; i < k.a.size() && !short_of; i++) {
             KvArr &x = k.a[i];
-            if (x.seq != seq || k.granted(x) >= k.rows_for(x, pos + k.margin)) continue;
+            if (!mine(x)) continue;
             const int64_t want = k.gran_for(x, k.rows_for(x, std::min(pos + ahead, k.pmax) + k.margin));
             while ((int64_t)x.gr.size() < want) {
                 const int g = kvb_take(k, p);
@@ -235,20 +245,20 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
             }
         }
         if (!short_of) break;
-        // granules left but every one touches a busy slot (a read still landing): not context full; the engine waits for those
-        // reads and asks again. None left: the pool is full (other sequences hold them)
-        bool left = false;
-        for (int8_t st : k.gst) left |= st == kGranHome;
         k = keep;
         p = KvPlan();
         if (ahead == 0) {
-            p.ok = false, p.wait = left, p.pool = !left;
+            // enough granules home but some touch a busy slot (a read still landing): the engine waits for those reads and asks
+            // again; fewer home than the least grant needs: the pool is full (other sequences hold them)
+            int64_t home = 0;
+            for (int8_t st : k.gst) home += st == kGranHome;
+            p.ok = false, p.wait = home >= need, p.pool = home < need;
             return p;
         }
     }
-    if (pos > k.host_hw) {
-        k.host_owed += (pos - k.host_hw) * k.host_bpp;
-        k.host_hw = pos;
+    if (pos > k.host_hw[seq]) {
+        k.host_owed += (pos - k.host_hw[seq]) * k.host_bpp;
+        k.host_hw[seq] = pos;
         while (k.host_owed >= (double)k.G) {
             const int g = kvb_take(k, p);
             if (g < 0) break;  // the host's share is a safety allowance: none left is not an error
@@ -257,6 +267,34 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
         }
     }
     return p;
+}
+
+// A batched step (stbl_conc: every sequence in one forward): all the grants or none. The sequences' arrays up to pos + step,
+// or, when the granules do not reach that far for all of them, every one up to pos only (no sequence's step starving a later
+// one's pos). Not ok: nothing changes; seq is the sequence refused, wait / pool as kvb_grant's.
+inline KvPlan kvb_grant_batch(KvBlock &k, const std::vector<std::pair<int, int64_t>> &req) {
+    const KvBlock keep = k;
+    const int64_t step = k.step;
+    KvPlan bad;
+    for (const int64_t s : {step, (int64_t)0}) {
+        k.step = s;
+        KvPlan all;
+        bool ok = true;
+        for (const auto &[seq, pos] : req) {
+            KvPlan p = kvb_grant(k, seq, pos);
+            if (!p.ok) {
+                bad = p, bad.seq = seq, ok = false;
+                break;
+            }
+            all.kill.insert(all.kill.end(), p.kill.begin(), p.kill.end());
+            all.moves.insert(all.moves.end(), p.moves.begin(), p.moves.end());
+            all.gone.insert(all.gone.end(), p.gone.begin(), p.gone.end());
+        }
+        k.step = step;
+        if (ok) return all;
+        k = keep;
+    }
+    return bad;
 }
 
 // stbl_reset of sequence seq: its arrays keep the margin's granules; the rest go home. Returns the slots that come back.

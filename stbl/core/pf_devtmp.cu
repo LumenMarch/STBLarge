@@ -21,6 +21,7 @@ struct PfTmp {
     int sx = -1, b0 = 0, evicted = 0;
     double ms[2] = {};               // take: unmap, cudaMalloc
     long n = 0, fell = 0;            // prefills by this path, prefills that fell back to borrowing
+    uint64_t hband = 0;              // the head part's mapping size (STBL_CACHE_BANDS: its bands'; else the whole head), for the close
 };
 
 void pft_free(PfTmp *t) { delete t; }
@@ -53,6 +54,7 @@ CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint6
     std::vector<std::pair<uint64_t, uint64_t>> parts;  // (offset, length): the head, then the bands
     if (t.tail_at) {  // STBL_CACHE_BANDS: the head part in bands too
         const uint64_t hb = cband_on() ? cband_bytes(gran) : t.tail_at;
+        t.hband = hb;
         for (uint64_t at = 0; at < t.tail_at; at += hb) parts.push_back({at, std::min<uint64_t>(hb, t.tail_at - at)});
     }
     for (int b = 0; b < t.nb; b++) parts.push_back({pft_band_at(t, b), pft_band_len(t, b)});

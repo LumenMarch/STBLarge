@@ -26,6 +26,7 @@ struct CacheBands {
     std::vector<CbLease> leases;
     int64_t next = 1;
     int64_t moved = 0;  // bytes the leases have unmapped, less those mapped back: the engine's own change to MemAvailable
+    std::vector<char> stuck;  // per band: mapped again but its access could not be set nor the mapping undone (unmapped at close)
 };
 
 // cband_map's record (core/io_uring.cu dslot_alloc, core/engine_load.cu): the cache's range in bands, all mapped.
@@ -36,6 +37,7 @@ void cb_record(stbl_model *m, CUdeviceptr base, size_t sz, size_t band, int slot
     for (int i = 0; i < nad; i++) c->ad[i] = ad[i];
     c->g.band = band, c->g.total = sz, c->g.slots = slots, c->g.slot_bytes = slot_bytes;
     c->mapped.assign(c->g.nb(), 1);
+    c->stuck.assign(c->g.nb(), 0);
     m->cb = c;
 }
 
@@ -111,6 +113,8 @@ uint64_t cb_lendable(stbl_model *m) {
     return sum;
 }
 
+size_t cb_take_back(stbl_model *m, CbLease &l);
+
 int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
     if (!m->cb)
         throw std::runtime_error("stbl_mem_borrow: the expert cache is not mapped in bands (STBL_CACHE_BANDS=1; not with STBL_MEMGUARD "
@@ -170,6 +174,18 @@ int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
     for (int s = 0; s < ec.slots; s++)
         if (gone[s] && mg_usable(c.g, after, s)) m->free_slots.push_back(s);
     c.mapped = after;
+    uint64_t got = 0;
+    for (int b : l.bands) got += c.g.band_len(b);
+    if (got < bytes) {  // the driver kept some bands mapped: what was unmapped goes back (as a return), the caller gets an error
+        l.returning = true;
+        c.leases.push_back(l);
+        cb_take_back(m, c.leases.back());
+        if (c.leases.back().bands.empty()) c.leases.pop_back();
+        char why[160];
+        snprintf(why, sizeof why, "stbl_mem_borrow: unmapping bands failed: lent %.1f MiB of %.1f MiB, taken back", got / 1048576.0,
+                 bytes / 1048576.0);
+        throw std::runtime_error(why);
+    }
     c.leases.push_back(l);
     return l.id;
 }
@@ -192,7 +208,14 @@ size_t cb_take_back(stbl_model *m, CbLease &l) {
         if (ok) {
             ok = cuMemMap(c.base + at, len, 0, h, 0) == CUDA_SUCCESS;
             cuMemRelease(h);  // freed with its mapping
-            if (ok && cuMemSetAccess(c.base + at, len, c.ad, c.nad) != CUDA_SUCCESS) cuMemUnmap(c.base + at, len), ok = false;
+            if (ok && cuMemSetAccess(c.base + at, len, c.ad, c.nad) != CUDA_SUCCESS) {
+                ok = false;
+                if (cuMemUnmap(c.base + at, len) != CUDA_SUCCESS) {  // mapped but unusable: never a slot's, unmapped at close
+                    c.stuck[b] = 1;
+                    c.moved -= (int64_t)len, l.moved_at -= (int64_t)len;
+                    continue;  // out of the lease (it cannot come back), not waiting
+                }
+            }
         }
         if (ok) now[b] = 1, avail -= (int64_t)len, c.moved -= (int64_t)len, l.moved_at -= (int64_t)len;  // its own: not a move of others
         else still.push_back(b);
@@ -243,7 +266,7 @@ bool cb_close(stbl_model *m) {
     CacheBands &c = *m->cb;
     bool ok = true;
     for (int b = 0; b < c.g.nb(); b++)
-        if (c.mapped[b] && cuMemUnmap(c.base + c.g.band_at(b), c.g.band_len(b)) != CUDA_SUCCESS) ok = false;
+        if ((c.mapped[b] || c.stuck[b]) && cuMemUnmap(c.base + c.g.band_at(b), c.g.band_len(b)) != CUDA_SUCCESS) ok = false;
     ok = ok && cuMemAddressFree(c.base, c.g.total) == CUDA_SUCCESS;
     fprintf(stderr, ok ? "stbl: close: freed the expert cache's bands (%.2f GiB)\n"
                        : "stbl: close: the expert cache's bands (%.2f GiB) could not all be unmapped: kept till the process ends\n",
