@@ -27,14 +27,14 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 - 视频与音频部件返回 400。
 - 一张图的 base64 最多 33,554,432 个字符，动图 GIF 或 WebP 返回 400。
 - 比模型图片处理器给模型的尺寸更大的图，照官方处理器的做法先缩小。收图时看当时空闲的内存放不放得下它的解码与缩放；放不下就返回 400，报错写明这张图要多少、现在空着多少。`--reserve` 调大能多留内存。
-- 用 `STBL_IMAGE_BACKEND=pil` 时，超过 178,956,970 像素的图返回 400，与官方 Pillow 加载器一样拒收。
+- 超过 178,956,970 像素的图返回 400：解码用的 Pillow 拒收这么大的图。
 
-**图片库。** 每个模型的图片库是一组可选依赖，组名写在该模型那一节。没装这些库时服务端照样回答文字，带图的请求返回 400，报错里点名缺什么、给出安装命令。
+**图片库。** 每个模型的图片库是一组可选依赖，组名写在该模型那一节。`stblarge run` 与 `stblarge serve` 第一次启动一个收图的模型时自动装上这些库，并说明装了什么、多大。设了 `HF_HUB_OFFLINE=1` 或 `STBL_IMAGE_INSTALL=0`，或装不上时，打一行说明缺什么、给出安装命令。没装这些库时服务端照样回答文字，带图的请求返回 400，报错里点名缺什么、给出安装命令。
 
 `STBL_IMAGE_BACKEND` 选图片的解码与缩放方式，与官方处理器的两种后端相同：
 
-- `torchvision`（默认）用 torch 与 torchvision。
-- `pil` 用 Pillow 与 NumPy。
+- `torchvision`（默认）给出官方处理器 torchvision 后端的像素值，用 Pillow 与 NumPy 算，不用 torch。
+- `pil` 给出官方 Pillow 后端的像素值。
 
 两种后端得到的像素值彼此略有不同，官方处理器的两种后端也是这样，所以同一张图换一种后端，回答可能不同。
 
@@ -46,11 +46,11 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 
 这几个检查点收图：`Qwen/Qwen3.8-Flash-Next`、`local-inference-lab/Qwen3.8-Flash-Next-NVFP4`、`huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated`、`Qwen/Qwen4-35B-A3B`。
 
-它们的图片库是依赖组 `qwen-images`（torch 与 torchvision）。
+它们的图片库是依赖组 `qwen-images`（Pillow）。
 
 ## Hy4-flash
 
-检查点 `tencent/Hy4-flash` 收图。它的图片库是依赖组 `hy4-images`（torch 与 torchvision）。
+检查点 `tencent/Hy4-flash` 收图。它的图片库是依赖组 `hy4-images`（Pillow）。
 
 - 视觉塔在第一张图到来时才打开，所以第一个带图的请求多花约 1.2 秒。
 - 视觉塔要约 2.2 GiB 内存。第一张图到来时空闲的内存不够，这个请求返回 400。可以用更大的 `--reserve` 启动服务，或者在启动时设 `STBL_HY_IMAGES=1`，在载入时就把视觉塔的内存留出来。
@@ -59,7 +59,7 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 
 ## GLM-5.3-Flash
 
-检查点 `zai-org/GLM-5.3-Flash` 收图。它的图片库是依赖组 `glm-images`（torch 与 torchvision）。
+检查点 `zai-org/GLM-5.3-Flash` 收图。它的图片库是依赖组 `glm-images`（Pillow）。
 
 - 视觉塔在第一张图到来时才打开，所以第一个带图的请求多花约 3 秒。
 - 视觉塔要约 4.5 GiB 内存。第一张图到来时空闲的内存不够，这个请求返回 400。可以用更大的 `--reserve` 启动服务，或者在启动时设 `STBL_GLM_IMAGES=1`，在载入时就把视觉塔的内存留出来。

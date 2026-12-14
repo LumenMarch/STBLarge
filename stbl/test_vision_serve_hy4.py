@@ -273,7 +273,8 @@ def main():
     say(f"input bound (pil): {cap + 1:,} pixels is a 400", isinstance(r_over, ValueError) and str(cap) in str(r_over), repr(r_over)[:160])
     os.environ["STBL_IMAGE_BACKEND"] = "torchvision"
     r_tv = run(lambda: VP.check(png_header(cap + 1, 1)))
-    say(f"input bound (torchvision): {cap + 1:,} pixels taken (its loader has no bound; the memory is judged later)", r_tv == (cap + 1, 1), repr(r_tv)[:120])
+    say(f"input bound (torchvision, decoded with Pillow too): {cap + 1:,} pixels is a 400", isinstance(r_tv, ValueError) and str(cap) in str(r_tv),
+        repr(r_tv)[:120])
     if keep_be is None:
         os.environ.pop("STBL_IMAGE_BACKEND", None)
     else:

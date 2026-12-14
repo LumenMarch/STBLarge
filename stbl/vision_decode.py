@@ -229,8 +229,9 @@ PIL_MAX_PX = 2 * (1024 * 1024 * 1024 // 4 // 3)
 
 
 def input_bound(backend):
-    """the most pixels an image may have before decoding on backend: PIL's bound on pil, none on torchvision"""
-    return PIL_MAX_PX if backend == "pil" else None
+    """the most pixels an image may have before decoding: Pillow's bound (both backends decode with Pillow, whose open raises
+    DecompressionBombError past it), said before decoding"""
+    return PIL_MAX_PX
 
 
 def check_input(raw, backend):
@@ -238,7 +239,7 @@ def check_input(raw, backend):
     w, h = check(raw, None)
     bound = input_bound(backend)
     if bound is not None and w * h > bound:
-        raise ValueError(f"image: {w} x {h} = {w * h} pixels, over the {bound} the official Pillow loader takes")
+        raise ValueError(f"image: {w} x {h} = {w * h} pixels, over the {bound} the Pillow decoder takes")
     return w, h
 
 
