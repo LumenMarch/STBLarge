@@ -28,6 +28,60 @@ void add(float *out, const float *a, const float *b, size_t n, int round, cudaSt
     if (n) launch(ik_add, (unsigned)GRID(n, 256), 256, 0, st, out, a, b, n, round);
 }
 
+constexpr int kLensMax = 16;  // block states a lens reads, the stream included
+struct IkLensIn {
+    const float *p[kLensMax];
+};
+
+// The sum of v over the block's 256 threads (every thread gets it).
+__device__ float ik_lens_sum(float *red, float v) {
+    const int t = threadIdx.x;
+    red[t] = v;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) red[t] += red[t + s];
+        __syncthreads();
+    }
+    const float r = red[0];
+    __syncthreads();
+    return r;
+}
+
+// The look-ahead lens (one block of 256 threads, the positions in turn): the block attention residual of the m states
+// in[i] + j dim (each normalized without weight, their logits q . s dim^-0.5, softmax), then the norm with weight gamma.
+// A guess of a router input: fp32 in any order, not the official's.
+__global__ void ik_lens(float *out, IkLensIn in, int m, const float *q, const float *gamma, int n, int dim, float eps) {
+    pdl_wait();
+    __shared__ float red[256], inv[kLensMax], w[kLensMax];
+    const int t = threadIdx.x;
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < m; i++) {
+            const float *x = in.p[i] + (size_t)j * dim;
+            float ss = 0.f, qd = 0.f;
+            for (int d = t; d < dim; d += 256) ss += x[d] * x[d], qd += q[d] * x[d];
+            ss = ik_lens_sum(red, ss);
+            qd = ik_lens_sum(red, qd);
+            if (t == 0) inv[i] = rsqrtf(ss / dim + eps), w[i] = qd * rsqrtf(ss / dim + eps) * rsqrtf((float)dim);
+        }
+        if (t == 0) {
+            float mx = w[0], z = 0.f;
+            for (int i = 1; i < m; i++) mx = fmaxf(mx, w[i]);
+            for (int i = 0; i < m; i++) z += w[i] = expf(w[i] - mx);
+            for (int i = 0; i < m; i++) w[i] = w[i] / z * inv[i];
+        }
+        __syncthreads();
+        float *o = out + (size_t)j * dim, ss = 0.f;
+        for (int d = t; d < dim; d += 256) {
+            float y = 0.f;
+            for (int i = 0; i < m; i++) y += w[i] * in.p[i][(size_t)j * dim + d];
+            o[d] = y, ss += y * y;
+        }
+        const float r = rsqrtf(ik_lens_sum(red, ss) / dim + eps);
+        for (int d = t; d < dim; d += 256) o[d] *= r * gamma[d];
+        __syncthreads();
+    }
+}
+
 void copy(void *dst, const void *src, size_t bytes, cudaStream_t st) {
     if (bytes && dst != src) ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st), "a copy");
 }
@@ -221,6 +275,16 @@ void stbl_ik_back(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float 
     carve(&s, scr, d, w->heads, w->kvh, w->hd, w->dr, 0);
     conv(d, s, ls->conv[3], ls->conv_rows, d->dim, sub, s.a2, n, pos, w->mlp_sconv, nullptr, nullptr, 0, st);
     add(h_out, res, s.a2, (size_t)n * d->dim, 1, st);
+}
+
+void stbl_ik_lens(float *out, const float *blk, int nb, const float *res, const float *q, const float *gamma, const IkDims *d, int n, cudaStream_t st) {
+    if (n <= 0) return;
+    if (nb + 1 > kLensMax) throw std::runtime_error("inkling2: the lens reads up to " + std::to_string(kLensMax) + " states");
+    IkLensIn in{};
+    const size_t BS = (size_t)d->maxpos * d->dim;
+    for (int b = 0; b < nb; b++) in.p[b] = blk + b * BS;
+    in.p[nb] = res;
+    launch(ik_lens, 1, 256, 0, st, out, in, nb + 1, q, gamma, n, d->dim, d->eps);
 }
 
 void stbl_ik_final(const float *oq, const float *norm, const IkDims *d, float *scr, const float *h, const float *blk, int nb, float *xn, int n,

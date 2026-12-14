@@ -92,14 +92,14 @@ void IkRecipe::final_hidden(stbl_model *m, int n) {
 
 // The look-ahead lens (STBL_LENS=1): layer il + 1's router input guessed from res, the stream after layer il's attention, as
 // layer il + 1's MLP input is made (its block attention residual over the block states written so far and the stream, then its
-// MLP norm), with res standing for layer il + 1's own stream. The same two steps as the output head's input (stbl_ik_final) with
-// that layer's MLP query and norm. Queued in moe_front; the core scores layer il + 1's router on it for the prefetch. Only what
-// to read: nothing in the output.
+// MLP norm), with res standing for layer il + 1's own stream, in one launch (stbl_ik_lens; as stbl_ik_final's dozen launches it
+// cost more than it saved, lens-1213). Queued in moe_front; the core scores layer il + 1's router on it for the prefetch. Only
+// what to read: nothing in the output.
 const float *IkRecipe::lookahead_input(stbl_model *m, int il, const float *res, int n) {
     IkState &s = *ik_of(m);
     if (!s.lens || il + 1 >= m->c.layers) return nullptr;
     const IkLayerW &w = s.layer[il + 1].w;
-    stbl_ik_final(w.mlp_q, w.mlp_norm, &s.c.d, s.scr, res, s.blk, ik_blocks_before(s.c, il + 1), s.lens_xn, n, m->st);
+    stbl_ik_lens(s.lens_xn, s.blk, ik_blocks_before(s.c, il + 1), res, w.mlp_q, w.mlp_norm, &s.c.d, n, m->st);
     return s.lens_xn;
 }
 

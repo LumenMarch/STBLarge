@@ -184,6 +184,10 @@ void stbl_ik_front(const IkLayerW *w, const IkDims *d, const IkLayerS *s, float 
 // The back half: the MoE output sub [n][dim] through the post-MLP convolution, h_out = bf16(res + it).
 void stbl_ik_back(const IkLayerW *w, const IkDims *d, const IkLayerS *s, float *scr, const float *sub, const float *res, float *h_out, int n,
                   int pos, cudaStream_t st);
+// The look-ahead lens: a guess of layer il + 1's router input from the stream res after layer il's attention, the block attention
+// residual of the nb block states blk [nb][maxpos][dim] and res with the next layer's MLP query q, then its MLP norm gamma; fp32,
+// one launch, not in the official order (only what to prefetch).
+void stbl_ik_lens(float *out, const float *blk, int nb, const float *res, const float *q, const float *gamma, const IkDims *d, int n, cudaStream_t st);
 // The output head's input: the block attention residual of blk (nb states) and h with the output query oq, then the norm.
 void stbl_ik_final(const float *oq, const float *norm, const IkDims *d, float *scr, const float *h, const float *blk, int nb, float *xn, int n,
                    cudaStream_t st);
