@@ -141,9 +141,16 @@ def pixel_values_pil(img, cfg):
 
 
 def patches(img, cfg):
-    """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16)"""
-    pv, grid = pixel_values_pil(img, cfg) if backend() == "pil" else pixel_values(img, cfg)
-    return VN.bf16_bits(pv), grid
+    """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16); on the
+    torchvision backend computed from the resized uint8 image (vision_np.patches_bf16: pixel_values' values, rounded, laid out
+    as _patchify lays them, row by row)"""
+    if backend() == "pil":
+        pv, grid = pixel_values_pil(img, cfg)
+        return VN.bf16_bits(pv), grid
+    P, M, T = cfg.patch, cfg.merge, cfg.tpatch
+    nh, nw = smart_resize(*img.shape[-2:], P * M, cfg.min_px, cfg.max_px)
+    x = VN.resize_bicubic_aa(img, nh, nw)
+    return VN.patches_bf16(x, cfg.mean, cfg.std, cfg.rescale, P, M, T, rows=True), (1, nh // P, nw // P)
 
 
 def image_tokens(grid, cfg):

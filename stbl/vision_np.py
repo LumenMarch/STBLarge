@@ -20,8 +20,14 @@ on aarch64 for a tensor that is not channels-last, upsample_bicubic2d_aa_kernel_
     then >> p (arithmetic) clamped to [0, 255]
 normalize(img, mean, std, rescale) = img.to(float32) then torchvision's normalize with mean = torch.tensor(mean) x (1 / rescale)
 (a float32 tensor times the float32 of 1 / rescale), std the same: (x - mean) / std, two float32 operations per value.
-bf16_bits(x) = torch's .to(bfloat16) of finite float32 values: round to nearest, ties to even."""
+bf16_bits(x) = torch's .to(bfloat16) of finite float32 values: round to nearest, ties to even.
+norm_bf16(img, ...) = bf16_bits(normalize(img, ...)): a uint8 value has 256 results a plane, computed by normalize and bf16_bits,
+then looked up; patches_bf16 lays them out as the model's patches.
+The passes and the patches run in the engine library's loops (img_resize.cpp: integers only, STBL_IMG_THREADS threads, default 2:
+the preprocessing holds the engine's lock, as torch's resize did with its 2 threads) when libstbl.so (or STBL_IMG_LIB) has them, else in NumPy: the same values either way."""
+import ctypes
 import math
+import os
 
 import numpy as np
 
@@ -74,15 +80,55 @@ def aa_weights(in_size, out_size):
     return xmin, xsize, wi, p
 
 
+_C = None
+
+
+def _clib():
+    """(stbl_img_pass, stbl_img_patches) of STBL_IMG_LIB or the libstbl.so next to this file, or None (NumPy then)"""
+    global _C
+    if _C is None:
+        _C = False
+        path = os.environ.get("STBL_IMG_LIB") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "libstbl.so")
+        try:
+            lib = ctypes.CDLL(path)
+            f, g = lib.stbl_img_pass, lib.stbl_img_patches
+        except (OSError, AttributeError):
+            return None
+        P, I, N = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
+        f.argtypes, f.restype = [P, P, I, I, I, I, N, I, P, P, P, I, N, N], N
+        g.argtypes, g.restype = [P, I, I, I, I, I, I, I, I, P, I, I, I, N, P, N], N
+        _C = (f, g)
+    return _C or None
+
+
+def _threads():
+    t = os.environ.get("STBL_IMG_THREADS")
+    return max(1, int(t)) if t else 2
+
+
 def _pass(x, axis, out_size):
-    """one 1-D pass of uint8 x [C][H][W] along axis (2: width, 1: height) to out_size, a channel at a time (int32 sums: exact)"""
+    """one 1-D pass of uint8 x [C][H][W] along axis (2: width, 1: height) to out_size, a channel at a time (int32 sums: exact); x
+    contiguous, or (the library's loops) a channels-last image's channels-first view, whose result is one too"""
     in_size = x.shape[axis]
     xmin, xsize, w, p = aa_weights(in_size, out_size)
     K = w.shape[1]
     live = np.arange(K)[None, :] < xsize[:, None]
+    c = _clib()
+    if c:
+        hwc = _is_hwc(x)
+        src = np.moveaxis(x, 0, -1) if hwc else np.ascontiguousarray(x)
+        planes, H, W, ch = (1, *src.shape) if hwc else (*src.shape, 1)
+        out = np.empty((H, out_size, 3) if hwc and axis == 2 else (out_size, W, 3) if hwc else
+                       [out_size if a == axis else s for a, s in enumerate(src.shape)], np.uint8)
+        wc = np.ascontiguousarray(np.where(live, w, 0), dtype=np.int32)
+        xm, xs = np.ascontiguousarray(xmin, dtype=np.int64), np.ascontiguousarray(xsize, dtype=np.int64)
+        if c[0](src.ctypes.data, out.ctypes.data, planes, H, W, ch, axis, out_size, xm.ctypes.data, xs.ctypes.data, wc.ctypes.data,
+                K, p, _threads()) != 0:
+            raise ValueError(f"image: a resize pass {in_size} -> {out_size} out of range")
+        return np.moveaxis(out, -1, 0) if hwc else out
+    out = np.empty([out_size if a == axis else s for a, s in enumerate(x.shape)], np.uint8)
     idx = np.minimum(np.where(live, xmin[:, None] + np.arange(K)[None, :], xmin[:, None]), in_size - 1)  # past xsize: weight 0
     w = np.where(live, w, 0).astype(np.int32)
-    out = np.empty([out_size if a == axis else s for a, s in enumerate(x.shape)], np.uint8)
     ax = axis - 1
     shape = [1, 1]
     shape[ax] = out_size
@@ -94,9 +140,21 @@ def _pass(x, axis, out_size):
     return out
 
 
+def _is_hwc(x):
+    """x [3][H][W] is the channels-first view of a contiguous channels-last image"""
+    return x.ndim == 3 and x.shape[0] == 3 and x.strides == (1, 3 * x.shape[2], 3)
+
+
+def _strided(img):
+    """uint8 img as it is for the library's loops when it is a channels-last image's channels-first view (no copy), else
+    contiguous"""
+    x = np.asarray(img, dtype=np.uint8)
+    return x if _clib() and _is_hwc(x) else np.ascontiguousarray(x)
+
+
 def resize_bicubic_aa(img, h, w):
     """uint8 [C][H][W] -> uint8 [C][h][w] (torchvision's antialiased bicubic on the CPU)"""
-    x = np.ascontiguousarray(img, dtype=np.uint8)
+    x = _strided(img)
     if (h, w) == x.shape[1:]:
         return x
     if w != x.shape[2]:
@@ -117,7 +175,52 @@ def normalize(img, mean, std, rescale):
     return x
 
 
+def _lut(C, mean, std, rescale):
+    """[C][256] uint16: bf16_bits(normalize(v)) of each uint8 value v, each channel"""
+    v = np.broadcast_to(np.arange(256, dtype=np.uint8), (C, 1, 256))
+    return np.ascontiguousarray(bf16_bits(normalize(v, mean, std, rescale)).reshape(C, 256))
+
+
+def norm_bf16(img, mean, std, rescale):
+    """uint8 [C][H][W] -> BF16 bits uint16 [C][H][W], bf16_bits(normalize(img, mean, std, rescale)) value for value (a lookup)"""
+    x = np.asarray(img, dtype=np.uint8)
+    lut = _lut(x.shape[0], mean, std, rescale)
+    out = np.empty(x.shape, np.uint16)
+    for i in range(x.shape[0]):
+        np.take(lut[i], x[i], out=out[i])
+    return out
+
+
+def patches_bf16(img, mean, std, rescale, P, M, T, rows, pad_to=None):
+    """uint8 [C][h][w] (the resized image) -> BF16 bits uint16 [n][C T P P]: norm_bf16 of the image zero-padded at the right and
+    bottom to pad_to (H, W) (a padded pixel: the value 0, before the normalization), cut into P x P patches, each repeated T
+    times; the patches row by row (rows: the permute 0 2 3 5 6 1 4 7 of [1][C][H/PM][M][P][W/PM][M][P]) or in M x M blocks (not
+    rows: 0 2 5 3 6 1 4 7)"""
+    x = np.asarray(img, dtype=np.uint8)
+    C, h, w = x.shape
+    H, W = pad_to or (h, w)
+    gh, gw = H // P, W // P
+    lut = _lut(C, mean, std, rescale)
+    c = _clib()
+    if c and min(x.strides) >= 0:
+        out = np.empty((gh * gw, C * T * P * P), np.uint16)
+        if c[1](x.ctypes.data, *x.strides, C, h, w, H, W, lut.ctypes.data, P, M, T, int(bool(rows)), out.ctypes.data, _threads()) != 0:
+            raise ValueError(f"image: patches of {h} x {w} in {H} x {W} out of range")
+        return out
+    if (H, W) != (h, w):
+        x = np.pad(x, ((0, 0), (0, H - h), (0, W - w)))
+    y = norm_bf16(x, mean, std, rescale)
+    y = np.transpose(y.reshape(C, gh // M, M, P, gw // M, M, P), (1, 2, 4, 5, 0, 3, 6) if rows else (1, 4, 2, 5, 0, 3, 6))
+    y = np.broadcast_to(y[:, :, :, :, :, None, :, :], (*y.shape[:5], T, *y.shape[5:]))
+    return y.reshape(gh * gw, C * T * P * P)
+
+
 def bf16_bits(x):
     """float32 -> BF16 bits (uint16), round to nearest, ties to even (torch's .to(bfloat16) of a finite value)"""
     b = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
-    return ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).astype(np.uint16)
+    r = b >> 16  # one temporary, the rest in place (a finite value + 0x8000 stays within 32 bits)
+    r &= 1
+    r += 0x7FFF
+    r += b
+    r >>= 16
+    return r.astype(np.uint16)

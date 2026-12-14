@@ -7,6 +7,7 @@ __pycache__/
 /stbl/entconv
 /stbl/f12conv
 /stbl/ent_decode.o
+/stbl/img_resize.o
 
 # development tools kept on the devtools branch, not published with main
 /sim/

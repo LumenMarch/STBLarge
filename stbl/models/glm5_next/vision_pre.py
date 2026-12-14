@@ -149,9 +149,13 @@ def pixel_values(img, cfg):
 
 
 def patches(img, cfg):
-    """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16)"""
-    pv, grid = pixel_values(img, cfg)
-    return VN.bf16_bits(pv), grid
+    """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16),
+    computed from the resized uint8 image (vision_np.patches_bf16: pixel_values' values, the padding included, rounded, laid out)"""
+    h, w = img.shape[-2:]
+    (th, tw), (ch, cw) = layout(h, w, cfg)
+    x = img if (ch, cw) == (h, w) else VN.resize_bicubic_aa(img, ch, cw)
+    return VN.patches_bf16(x, cfg.mean, cfg.std, cfg.rescale, cfg.patch, cfg.merge, cfg.tpatch, rows=False, pad_to=(th, tw)), \
+        (1, th // cfg.patch, tw // cfg.patch)
 
 
 def image_tokens(grid, cfg):
