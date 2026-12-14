@@ -24,6 +24,16 @@ struct KvArr {
 };
 
 enum : int8_t { kGranHome = 0, kGranArray = 1, kGranGone = 2 };  // in the cache's range; at an array's; given to the system
+enum : int8_t { kBandMapped = 0, kBandLent = 1, kBandGone = 2 };  // in the cache; unmapped for a lease; given back for good
+
+// A lease (stbl_mem_borrow): the bands unmapped for it; once returned, the ones still waiting for the water gate.
+struct KvLease {
+    int64_t id = 0;
+    bool lng = false;                  // held for long (a vision tower open until it closes) or for a request
+    bool returning = false;
+    int64_t avail_before = 0;          // MemAvailable when it was lent: taking a band back never leaves less than this - 64 MiB
+    std::vector<int> bands, pending;
+};
 
 struct KvBlock {
     uint64_t G = 2 << 20, slot_bytes = 0, d0 = 0;  // granule bytes; slot bytes; the donor zone's offset in the cache's range
@@ -37,6 +47,32 @@ struct KvBlock {
     std::vector<int8_t> gst;                        // per donor granule
     std::vector<char> dead;                         // per slot
     std::vector<int> pool;                          // granules at home whose slot is dead: moved first
+    // the bulk [0, d0): bands of B bytes (the last one shorter), lent to the caller for a while (stbl_mem_borrow) or given
+    // back for good (the running memory guard)
+    uint64_t B = 128ull << 20;
+    int nbd = 0;                                    // bands over the bulk
+    std::vector<int8_t> bst;                        // per band: kBandMapped, kBandLent, kBandGone
+    int floor_slots = 0;                            // live slots never below this (design §4.2)
+    int64_t reserve = 0;                            // --reserve (bytes): a band is taken back only above reserve + 1 GiB
+    std::vector<KvLease> leases;
+    int64_t next_lease = 1;
+    std::vector<char> busy;                         // per slot, set by the engine before a grant (empty: none busy)
+
+    uint64_t band_len(int b) const { return std::min<uint64_t>(B, d0 - (uint64_t)b * B); }
+    void bands_of(int s, int &lo, int &hi) const {  // the bulk bands slot s overlaps: [lo, hi)
+        const uint64_t s0 = (uint64_t)s * slot_bytes, s1 = std::min<uint64_t>(s0 + slot_bytes, d0);
+        lo = hi = 0;
+        if (s0 >= d0) return;
+        lo = (int)(s0 / B), hi = (int)std::min<uint64_t>(nbd, (s1 + B - 1) / B);
+    }
+    bool bands_ok(int s) const {
+        int lo, hi;
+        bands_of(s, lo, hi);
+        for (int b = lo; b < hi; b++)
+            if (bst[b] != kBandMapped) return false;
+        return true;
+    }
+    bool usable(int s) const { return !dead[s] && bands_ok(s); }  // can hold an expert now
 
     int64_t rows_for(const KvArr &x, int64_t pos) const { return std::min<int64_t>(x.rows_max, pos / x.per + 1); }
     int64_t gran_for(const KvArr &x, int64_t rows) const { return (int64_t)((rows * x.row_bytes + G - 1) / G); }
@@ -65,6 +101,7 @@ struct KvBlock {
 // them), unmap and release `gone`.
 struct KvPlan {
     bool ok = true;
+    bool wait = false;                            // not ok only because granules touch busy slots: retry once the reads land
     std::vector<int> kill;                        // slots newly dead
     std::vector<std::pair<int, int>> moves;       // (granule, array index)
     std::vector<int> gone;                        // granules given to the system
@@ -97,6 +134,9 @@ inline int64_t kvb_open(KvBlock &k) {
     k.gst.assign(k.ng, kGranHome);
     k.dead.assign(k.slots, 0);
     k.pool.clear();
+    k.nbd = (int)((k.d0 + k.B - 1) / k.B);
+    k.bst.assign(k.nbd, kBandMapped);
+    k.leases.clear();
     for (KvArr &x : k.a) x.rows_max = k.cap / x.per + 1, x.gr.clear();
     return k.pmax = kvb_pmax(k);
 }
@@ -118,21 +158,38 @@ inline void kvb_repool(KvBlock &k) {
 
 // One granule to move or give away: from the pool, else the slot holding the topmost home granule dies and its home granules
 // join the pool. -1: none left.
+// Whether granule g touches a busy slot (k.busy, set by the engine before a grant: slots in no list, as an abandoned prefetch
+// still being read or a failed read's slot, STBL_WAVE's pins, a cluster worker's promised experts; mg_shrink's kSlotBusy).
+inline bool kvb_touches_busy(const KvBlock &k, int g) {
+    if (k.busy.empty()) return false;
+    int lo, hi;
+    k.slots_of(g, lo, hi);
+    for (int s = lo; s < hi; s++)
+        if (k.busy[s]) return true;
+    return false;
+}
+
 inline int kvb_take(KvBlock &k, KvPlan &p) {
-    if (k.pool.empty()) {
+    auto first_free = [&]() {
+        for (size_t i = 0; i < k.pool.size(); i++)
+            if (!kvb_touches_busy(k, k.pool[i])) return (int)i;
+        return -1;
+    };
+    if (first_free() < 0) {
         int g = k.ng - 1;
-        while (g >= 0 && k.gst[g] != kGranHome) g--;
+        while (g >= 0 && (k.gst[g] != kGranHome || kvb_touches_busy(k, g))) g--;
         if (g < 0) return -1;
         int lo, hi;
         k.slots_of(g, lo, hi);
         for (int s = lo; s < hi; s++)
             if (!k.dead[s]) k.dead[s] = 1, p.kill.push_back(s);
         kvb_repool(k);
-        if (k.pool.empty()) {  // a granule past the last slot (the zone's tail): no slot to kill
+        if (std::find(k.pool.begin(), k.pool.end(), g) == k.pool.end())  // a granule past the last slot (the zone's tail)
             k.pool.push_back(g);
-        }
     }
-    const int g = k.pool.front();
+    const int at = first_free();
+    if (at < 0) return -1;
+    const int g = k.pool[at];
     int lo, hi;  // a granule across two slots: the lower one dies too (its other granules join the pool)
     k.slots_of(g, lo, hi);
     bool more = false;
@@ -162,9 +219,13 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
         while ((int64_t)x.gr.size() < want) {
             const int g = kvb_take(k, p);
             if (g < 0) {
+                // granules left but every one touches a busy slot (a read still landing): not context full; the engine
+                // waits for those reads and asks again
+                bool left = false;
+                for (int8_t st : k.gst) left |= st == kGranHome;
                 k = keep;
                 p = KvPlan();
-                p.ok = false;
+                p.ok = false, p.wait = left;
                 return p;
             }
             k.gst[g] = kGranArray, x.gr.push_back(g), p.moves.push_back({g, (int)i});
@@ -192,7 +253,10 @@ inline std::vector<int> kvb_reset(KvBlock &k, int seq) {
     }
     std::vector<int> back;
     for (int s = 0; s < k.slots; s++) {
-        if (k.dead[s] && k.all_home(s)) k.dead[s] = 0, back.push_back(s);
+        if (k.dead[s] && k.all_home(s)) {
+            k.dead[s] = 0;
+            if (k.bands_ok(s)) back.push_back(s);  // a slot still in a lent or given-back band stays out of the free list
+        }
     }
     kvb_repool(k);
     return back;
@@ -208,6 +272,134 @@ inline KvPlan kvb_give_back(KvBlock &k, int n) {
     }
     k.pmax = kvb_pmax(k);
     return p;
+}
+
+// ---- leases of bulk bands (stbl_mem_borrow / stbl_mem_return)
+
+inline int kvb_live(const KvBlock &k) {
+    int n = 0;
+    for (int s = 0; s < k.slots; s++) n += k.usable(s);
+    return n;
+}
+
+// The bands a lease of `bytes` would take, coldest first: mapped bands with no busy slot (busy[s]: pinned, borrowed by the
+// prefill, being read), cost = the warmth of the usable slots it would take; stops at the floor. Returns them (possibly fewer
+// bytes than asked: the caller sees the sum).
+inline std::vector<int> kvb_pick_lend(const KvBlock &k, uint64_t bytes, const std::vector<float> &warm, const std::vector<char> &busy) {
+    std::vector<std::pair<double, int>> c;
+    for (int b = 0; b < k.nbd; b++) {
+        if (k.bst[b] != kBandMapped) continue;
+        const int s0 = (int)((uint64_t)b * k.B / k.slot_bytes);
+        const int s1 = (int)std::min<uint64_t>(k.slots, ((uint64_t)b * k.B + k.band_len(b) + k.slot_bytes - 1) / k.slot_bytes);
+        double cost = 0;
+        bool ok = true;
+        for (int s = s0; s < s1 && ok; s++) {
+            if (busy[s]) ok = false;
+            else if (k.usable(s)) cost += warm[s] + 1e-3;
+        }
+        if (ok) c.push_back({cost, b});
+    }
+    std::sort(c.begin(), c.end());
+    KvBlock t = k;  // to count the live slots as bands go
+    std::vector<int> got;
+    uint64_t sum = 0;
+    int live = kvb_live(t);
+    for (auto [cost, b] : c) {
+        if (sum >= bytes) break;
+        t.bst[b] = kBandLent;
+        const int after = kvb_live(t);
+        if (after < k.floor_slots) {
+            t.bst[b] = kBandMapped;
+            continue;
+        }
+        live = after, got.push_back(b), sum += k.band_len(b);
+    }
+    (void)live;
+    return got;
+}
+
+inline uint64_t kvb_lendable(const KvBlock &k, const std::vector<float> &warm, const std::vector<char> &busy) {
+    uint64_t sum = 0;
+    for (int b : kvb_pick_lend(k, ~0ull, warm, busy)) sum += k.band_len(b);
+    return sum;
+}
+
+// A lease of at least `bytes` (whole bands) or nothing. kill: the slots it takes (their experts evicted before the unmap).
+inline int64_t kvb_borrow(KvBlock &k, uint64_t bytes, bool lng, int64_t avail_now, const std::vector<float> &warm,
+                          const std::vector<char> &busy, std::vector<int> &kill) {
+    kill.clear();
+    const std::vector<int> bands = kvb_pick_lend(k, bytes, warm, busy);
+    uint64_t sum = 0;
+    for (int b : bands) sum += k.band_len(b);
+    if (sum < bytes || bytes == 0) return -1;
+    std::vector<char> was(k.slots);
+    for (int s = 0; s < k.slots; s++) was[s] = k.usable(s);
+    for (int b : bands) k.bst[b] = kBandLent;
+    for (int s = 0; s < k.slots; s++)
+        if (was[s] && !k.usable(s)) kill.push_back(s);
+    KvLease l;
+    l.id = k.next_lease++, l.lng = lng, l.avail_before = avail_now, l.bands = bands;
+    k.leases.push_back(l);
+    return l.id;
+}
+
+// Maps a lease's waiting bands back while the water gate allows (avail: MemAvailable now, lowered by each band mapped).
+// back: the slots usable again (empty). Returns the bands still waiting.
+inline size_t kvb_take_back(KvBlock &k, KvLease &l, int64_t &avail, std::vector<int> &back) {
+    std::vector<char> was(k.slots);
+    for (int s = 0; s < k.slots; s++) was[s] = k.usable(s);
+    const int64_t line = std::max<int64_t>(l.avail_before - (64ll << 20), k.reserve + (1ll << 30));
+    std::vector<int> still;
+    for (int b : l.pending) {
+        if (avail - (int64_t)k.band_len(b) >= line) k.bst[b] = kBandMapped, avail -= (int64_t)k.band_len(b);
+        else still.push_back(b);
+    }
+    l.pending = still;
+    l.bands = still;  // the bands mapped back are the cache's again: a later lease may take them
+    for (int s = 0; s < k.slots; s++)
+        if (!was[s] && k.usable(s)) back.push_back(s);
+    return still.size();
+}
+
+// stbl_mem_return: 0 all back, 1 some bands wait (stbl_mem_poll takes them later), -1 no such lease.
+inline int kvb_return(KvBlock &k, int64_t id, int64_t &avail, std::vector<int> &back) {
+    back.clear();
+    for (size_t i = 0; i < k.leases.size(); i++) {
+        KvLease &l = k.leases[i];
+        if (l.id != id || l.returning) continue;
+        l.returning = true, l.pending = l.bands;
+        if (!kvb_take_back(k, l, avail, back)) {
+            k.leases.erase(k.leases.begin() + i);
+            return 0;
+        }
+        return 1;
+    }
+    return -1;
+}
+
+// At a safe point while some returned lease still waits.
+inline void kvb_poll_returns(KvBlock &k, int64_t &avail, std::vector<int> &back) {
+    back.clear();
+    for (size_t i = 0; i < k.leases.size();) {
+        KvLease &l = k.leases[i];
+        if (l.returning && !kvb_take_back(k, l, avail, back)) k.leases.erase(k.leases.begin() + i);
+        else i++;
+    }
+}
+
+// The running memory guard judged the system short: bands still waiting to be taken back stay with the system for good.
+inline int kvb_guard_cancel(KvBlock &k) {
+    int n = 0;
+    for (size_t i = 0; i < k.leases.size();) {
+        KvLease &l = k.leases[i];
+        if (!l.returning) {
+            i++;
+            continue;
+        }
+        for (int b : l.pending) k.bst[b] = kBandGone, n++;
+        k.leases.erase(k.leases.begin() + i);
+    }
+    return n;
 }
 
 // The invariants (the unit test checks them after every step).
@@ -236,5 +428,23 @@ inline const char *kvb_check(const KvBlock &k) {
     }
     for (const KvArr &x : k.a)
         if ((int64_t)x.gr.size() > k.gran_for(x, x.rows_max)) return "an array past its range";
+    std::vector<int> of(k.nbd, 0);  // leases per band
+    for (const KvLease &l : k.leases) {
+        for (int b : l.bands) of[b]++;
+        if (!l.returning && !l.pending.empty()) return "a lease not returned with bands waiting";
+        for (int b : l.pending) {
+            if (std::find(l.bands.begin(), l.bands.end(), b) == l.bands.end()) return "a waiting band not of its lease";
+            if (k.bst[b] != kBandLent) return "a waiting band not unmapped";
+        }
+        for (int b : l.bands)
+            if (k.bst[b] == kBandLent && l.returning && std::find(l.pending.begin(), l.pending.end(), b) == l.pending.end())
+                return "a returned band left unmapped";
+            else if (!l.returning && k.bst[b] != kBandLent) return "a lent band mapped";
+    }
+    for (int b = 0; b < k.nbd; b++) {
+        if (of[b] > 1) return "a band in two leases";
+        if (k.bst[b] == kBandLent && !of[b]) return "an unmapped band in no lease";
+        if (k.bst[b] == kBandGone && of[b]) return "a band given back still in a lease";
+    }
     return nullptr;
 }
