@@ -88,6 +88,10 @@ int stbl_pos(const stbl_model *m);
 int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap);
 int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n);
 int stbl_cache_free_slots(const stbl_model *m);
+// STBL_SLOT_POOLS (default 1 when the expert groups' experts differ in size): the expert cache's pools, smallest slots first,
+// five numbers each into out (up to cap / 5 pools): slot bytes, expert bytes, slots, experts cached, reads into it (misses and
+// prefetches). Returns the pools (0: one slot size).
+int stbl_slot_pools(const stbl_model *m, int64_t *out, int cap);
 // The draft head (STBL_DSPARK=1 at open; DeepSeek-V4.1: the checkpoint's mtp.* DSpark head): the tokens drafted after `token`,
 // the greedy token that follows the last position, a block of them (DSpark: dspark_block_size, 5); conf[k] is the draft
 // head's confidence logit. Returns their count, or -1. ids / conf need room for 8 (kMaxPos).

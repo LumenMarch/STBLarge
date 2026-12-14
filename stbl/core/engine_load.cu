@@ -226,6 +226,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
     mg_open(m, head_gib);  // STBL_MEMGUARD: dslot_alloc maps the cache in bands
+    {  // STBL_SLOT_POOLS (core/slot_pools.cu): the same bytes in pools of slots by expert size, counted in units
+        uint64_t ub = expert_bytes;
+        const int units = sp_plan(m, slots, ub, fixed_slots);
+        if (m->sp) slots = units, expert_bytes = ub, m->ec.slots = units, m->ec.slot_bytes = ub;
+    }
     if (const char *ds = getenv("STBL_DIRECT_SLOT"); ds && ds[0] && atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;
@@ -254,7 +259,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         delete m->mg;
         m->mg = nullptr;
     }
-    if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
+    if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, (m->sp ? m->sp->p[m->sp->big].n : slots) / 4));  // (pools: the largest slots)
     const char *rt = getenv("STBL_READ_THREADS");
     const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
     m->rstage.resize(readers);

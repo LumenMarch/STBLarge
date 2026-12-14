@@ -369,6 +369,8 @@ struct stbl_model {
     std::string use_path;
     Cluster *cl = nullptr;  // cluster support: the link to the expert worker (head), or this worker's own state
     CacheBands *cb = nullptr;  // STBL_CACHE_BANDS (core/lend.cu): the cache's bands and their leases (stbl_mem_borrow)
+    SlotPools *sp = nullptr;   // STBL_SLOT_POOLS (core/slot_pools.h): the cache's pools by slot size (nullptr: one size)
+    mutable uint64_t sp_key = ~0ull;  // the expert the next take_slot reads (set by resident() and the callers; ~0: unknown)
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.
