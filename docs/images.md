@@ -27,7 +27,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 - Video and audio parts are a 400.
 - An image's base64 is at most 33,554,432 characters, and an animated GIF or WebP is a 400.
 - An image larger than what the model's image processor gives the model is resized down, as the official processor does. The server takes it when the memory free at that moment holds its decoding and resizing; otherwise it is a 400 that says how much the image needs and how much is free. A larger `--reserve` leaves more memory free.
-- An image over 178,956,970 pixels is a 400, as Pillow, which decodes the images, refuses it.
+- With `STBL_IMAGE_BACKEND=pil`, an image over 178,956,970 pixels is a 400, as the official Pillow loader refuses it.
 
 **Image libraries.** Each model's image libraries are an optional dependency group, named in the model's section. `stblarge run` and `stblarge serve` install them the first time they start a model that takes images, and say what they installed and how large. With `HF_HUB_OFFLINE=1` or `STBL_IMAGE_INSTALL=0`, or when they cannot be installed, a line says what is missing and the command that installs it. Without them the server still answers text, and an image request is a 400 that names what is missing and the command.
 

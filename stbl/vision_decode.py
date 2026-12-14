@@ -12,6 +12,7 @@ import base64
 import io
 import os
 import sys
+import zlib
 
 
 BACKENDS = ("torchvision", "pil")  # the official processors' backend names
@@ -229,9 +230,9 @@ PIL_MAX_PX = 2 * (1024 * 1024 * 1024 // 4 // 3)
 
 
 def input_bound(backend):
-    """the most pixels an image may have before decoding: Pillow's bound (both backends decode with Pillow, whose open raises
-    DecompressionBombError past it), said before decoding"""
-    return PIL_MAX_PX
+    """the most pixels an image may have before decoding on backend: PIL's bound on pil, none on torchvision (load_rgb opens the
+    image without Pillow's bound, as decode_image has none)"""
+    return PIL_MAX_PX if backend == "pil" else None
 
 
 def check_input(raw, backend):
@@ -239,7 +240,7 @@ def check_input(raw, backend):
     w, h = check(raw, None)
     bound = input_bound(backend)
     if bound is not None and w * h > bound:
-        raise ValueError(f"image: {w} x {h} = {w * h} pixels, over the {bound} the Pillow decoder takes")
+        raise ValueError(f"image: {w} x {h} = {w * h} pixels, over the {bound} the official Pillow loader takes")
     return w, h
 
 
@@ -273,10 +274,12 @@ def load(src, max_px, libs, backend):
 
 def load_rgb(raw, libs):
     """bytes -> uint8 [3][H][W] as torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True) gives them
-    (image_utils.py load_image_as_tensor, the official default's loader): with Pillow, Image.open; the EXIF orientation applied on
-    a JPEG or a PNG only (decode_image: "Only applies to JPEG and PNG images"); convert("RGB"), which drops an alpha channel or a
-    transparent colour as decode_image's RGB mode does (nothing composited); channels first. A 16-bit PNG is refused with the
-    words torchvision's uint16 result got (Pillow would give it as 8 bits)"""
+    (image_utils.py load_image_as_tensor, the official default's loader): with Pillow, opened without its pixel bound
+    (_open_unbounded), a PNG's ancillary chunks with a bad CRC dropped as libpng drops them; the EXIF orientation read as
+    decode_image reads it (tv_orientation) and applied on a JPEG or a PNG only ("Only applies to JPEG and PNG images");
+    convert("RGB"), which drops an alpha channel or a transparent colour as decode_image's RGB mode does (nothing composited);
+    channels first, a view of the channels-last pixels. A 16-bit PNG is refused with the words torchvision's uint16 result got
+    (Pillow would give it as 8 bits)"""
     Image, ImageOps, np = libs()
     b = raw if isinstance(raw, bytes) else bytes(raw)
     if b[:8] == b"\x89PNG\r\n\x1a\n" and len(b) >= 33 and b[24] == 16:
@@ -284,19 +287,165 @@ def load_rgb(raw, libs):
         raise ValueError(f"image: decodes to torch.uint16 (3, {h}, {w}) (16-bit or animated images are not taken)")
     if b[:3] == b"GIF":
         b = _gif_tables(b)  # an index past a small colour table reads black, as torchvision's padded tables give it
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        b = _png_drop_bad_ancillary(b)
     try:
-        im = Image.open(io.BytesIO(b))
+        im = _open_unbounded(b)
         if im.format == "GIF":
             a = _gif_canvas(b, im, np)
         else:
-            if im.format in ("JPEG", "PNG"):
-                im = ImageOps.exif_transpose(im)
-            a = np.asarray(im.convert("RGB"))
+            m = _TRANSPOSE.get(tv_orientation(b)) if im.format in ("JPEG", "PNG") else None
+            if m is not None:
+                t = im.transpose(getattr(Image.Transpose, m))
+                im.close()
+                im = t
+            a = _rgb_array(im if im.mode == "RGB" else im.convert("RGB"), Image, np)  # convert("RGB") of an RGB image: a copy
+        im.close()  # its pixels freed now (an opened image is kept in reference cycles until the collector runs)
     except Exception as e:
         raise ValueError(f"image: cannot decode ({type(e).__name__}: {str(e)[:120]})") from e
     if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] != 3:
         raise ValueError(f"image: decodes to {a.dtype} {tuple(a.shape)} (16-bit or animated images are not taken)")
-    return np.ascontiguousarray(np.moveaxis(a, -1, 0))
+    return np.moveaxis(a, -1, 0)  # a view: vision_np's loops read it as it is
+
+
+# decode_image's EXIF orientation as Pillow's transposes (torchvision 0.29.0 exif.h exif_orientation_transform: 2 flips the
+# columns, 3 both, 4 the rows; 5 transposes, 6 then flips the columns, 7 both, 8 the rows); another value: the image as it is
+_TRANSPOSE = {2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE", 6: "ROTATE_270", 7: "TRANSVERSE",
+              8: "ROTATE_90"}
+
+
+def tv_orientation(b):
+    """the EXIF orientation decode_image(apply_exif_orientation=True) applies, or -1 (torchvision 0.29.0 csrc/io/image/cpu/exif.h):
+    a JPEG's first APP1 segment before its scan, whatever it holds (an XMP one first: no orientation), read from its 7th byte;
+    a PNG's eXIf chunk that libpng keeps before IDAT (decode_png reads no chunk after the image data): the first one, its byte
+    order II or MM, its CRC right. Pillow's exif_transpose differs: it finds the Exif segment wherever it is, reads an
+    orientation from XMP too, and a PNG's eXIf after IDAT"""
+    if b[:2] == b"\xff\xd8":
+        i, n = 2, len(b)
+        while i + 1 < n:
+            if b[i] != 0xFF:  # libjpeg's next_marker skips other bytes
+                i += 1
+                continue
+            m = b[i + 1]
+            if m == 0xFF:  # fill bytes
+                i += 1
+                continue
+            if m in (0xDA, 0xD9) or i + 3 >= n:  # the scan or the end: the saved markers stop
+                return -1
+            if m == 0x01 or 0xD0 <= m <= 0xD7 or m == 0x00:  # no length
+                i += 2
+                continue
+            ln = (b[i + 2] << 8) | b[i + 3]
+            if m == 0xE1:
+                d = b[i + 4:i + 2 + ln]
+                return _exif_orientation(d[6:]) if len(d) > 6 else -1
+            i += 2 + ln
+        return -1
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        i, n = 8, len(b)
+        while i + 8 <= n:
+            ln = int.from_bytes(b[i:i + 4], "big")
+            t = b[i + 4:i + 8]
+            if t == b"IDAT" or t == b"IEND":
+                return -1
+            if t == b"eXIf":
+                d = b[i + 8:i + 8 + ln]
+                if (len(d) == ln >= 2 and d[0] in b"IM" and d[1] == d[0]
+                        and zlib.crc32(t + d) == int.from_bytes(b[i + 8 + ln:i + 12 + ln], "big")):
+                    return _exif_orientation(d)  # else libpng drops it and keeps reading
+            i += 12 + ln
+        return -1
+    return -1
+
+
+def _exif_orientation(d):
+    """exif.h fetch_exif_orientation on d, its quirks kept: no byte order (II / MM) reads big-endian; a read past the end gives
+    0xFFFF; the offsets are 32-bit; the first IFD only; the orientation read as a 16-bit value whatever its type"""
+    n = len(d)
+    e = 0 if n < 1 or (n > 1 and d[0] != d[1]) else (1 if d[0] == 0x49 else 2 if d[0] == 0x4D else 0)
+
+    def u16(o):
+        if o + 1 >= n:
+            return 0xFFFF
+        return d[o] + (d[o + 1] << 8) if e == 1 else (d[o] << 8) + d[o + 1]
+
+    def u32(o):
+        if o + 3 >= n:
+            return 0xFFFF
+        v = d[o] + (d[o + 1] << 8) + (d[o + 2] << 16) + (d[o + 3] << 24) if e == 1 else \
+            (d[o] << 24) + (d[o + 1] << 16) + (d[o + 2] << 8) + d[o + 3]
+        return v & 0xFFFFFFFF
+
+    if u16(2) != 0x2A:
+        return -1
+    off = u32(4)
+    entries = u16(off)
+    off = (off + 2) & 0xFFFFFFFF
+    for _ in range(entries):
+        tag = u16(off)
+        if tag == 0xFFFF:
+            break
+        if tag == 0x0112:
+            return u16((off + 8) & 0xFFFFFFFF)
+        off = (off + 12) & 0xFFFFFFFF
+    return -1
+
+
+def _png_drop_bad_ancillary(b):
+    """b without its ancillary chunks (a type's first letter lower case) whose CRC is wrong: libpng drops such a chunk and reads
+    on (its default for an ancillary chunk), Pillow refuses the file; a critical chunk's bad CRC fails in both"""
+    i, n, drop, cut = 8, len(b), [], False
+    while i + 12 <= n:
+        ln = int.from_bytes(b[i:i + 4], "big")
+        t = b[i + 4:i + 8]
+        end = i + 12 + ln
+        if end <= n and t[:1].islower() and zlib.crc32(b[i + 4:i + 8 + ln]) != int.from_bytes(b[i + 8 + ln:end], "big"):
+            drop.append((i, end))
+            cut = True
+        if t == b"IEND" or end > n:
+            break
+        i = end
+    if not cut:
+        return b
+    out, at = [], 0
+    for s0, e0 in drop:
+        out.append(b[at:s0])
+        at = e0
+    out.append(b[at:])
+    return b"".join(out)
+
+
+def _rgb_array(im, Image, np):
+    """an RGB image's pixels as uint8 [H][W][3]: Pillow's raw encoder asked for the whole image at once (one copy; tobytes, which
+    np.asarray uses, encodes in 64 KiB pieces and joins them: a second copy)"""
+    w, h = im.size
+    if w * h * 3 >= 1 << 31:  # the encoder's buffer size is an int
+        return np.asarray(im)
+    try:
+        e = Image._getencoder("RGB", "raw", ("RGB", 0, 1))
+        e.setimage(im.im, (0, 0, w, h))
+        _, err, data = e.encode(w * h * 3 + 1)
+    except Exception:  # noqa: BLE001  (another Pillow: its own path)
+        return np.asarray(im)
+    if err <= 0 or len(data) != w * h * 3:
+        return np.asarray(im)
+    return np.frombuffer(data, np.uint8).reshape(h, w, 3)
+
+
+def _open_unbounded(b):
+    """Pillow's image of b, one of the four formats check takes, opened by its plugin's class: Image.open's own path
+    (PIL/Image.py open -> _open_core) runs _decompression_bomb_check(im.size) after the plugin opens the file and raises
+    DecompressionBombError past 2 x Image.MAX_IMAGE_PIXELS pixels; decode_image has no such bound, and the memory an image takes is
+    judged by vision_mem.py. Image.MAX_IMAGE_PIXELS is not touched, so every other caller keeps its bound. A JPEG opens as a JPEG,
+    not as MPO (jpeg_factory's MPO open checks the size too): its first image, the one libjpeg decodes. Still checked inside
+    Pillow: a GIF whose frame has disposal 2 or 3, or reaches past the logical screen (GifImagePlugin _seek), and a WebP's size
+    (WebPImagePlugin _open), which cannot pass the bound (16,383 a side)"""
+    from PIL import GifImagePlugin, JpegImagePlugin, PngImagePlugin, WebPImagePlugin
+    cls = {b"\x89P": PngImagePlugin.PngImageFile, b"\xff\xd8": JpegImagePlugin.JpegImageFile, b"GI": GifImagePlugin.GifImageFile,
+           b"RI": WebPImagePlugin.WebPImageFile}.get(b[:2])
+    if cls is None:
+        raise ValueError("not a PNG, JPEG, GIF or WebP")
+    return cls(io.BytesIO(b))
 
 
 def _gif_canvas(b, im, np):
