@@ -297,7 +297,7 @@ uint64_t mg_make_room(stbl_model *m, uint64_t bytes) {
     return (uint64_t)(before - mg.live.load());
 }
 
-// At close: the sampler stops, the counters.
+// At close: the sampler stops, the counters (the guard and its bands stay till mg_free).
 void mg_close(stbl_model *m) {
     if (!m->mg) return;
     MemGuard &mg = *m->mg;
@@ -312,7 +312,26 @@ void mg_close(stbl_model *m) {
             (unsigned long long)mg.n_shrink, (unsigned long long)mg.n_blocked, (unsigned long long)mg.n_grow,
             (unsigned long long)mg.bands_out, (unsigned long long)mg.bands_in, (unsigned long long)mg.evicted,
             mg.low / (double)(1ull << 30), mg.full / (double)(1ull << 30), mg.ms_wait, mg.ms_unmap, mg.ms_map);
-    if (mg.log) fclose(mg.log);
+    if (mg.log) fclose(mg.log), mg.log = nullptr;
+}
+
+// After mg_close, once nothing reads the cache (stbl_close: the readers stopped, the device synchronized): with unmap, the bands
+// still mapped and the reserved range (every band tried even when one fails; the range only when all are out), then the guard.
+// Returns false when some of it could not be unmapped (left to the process's end).
+bool mg_free(stbl_model *m, bool unmap) {
+    if (!m->mg) return true;
+    MemGuard &mg = *m->mg;
+    bool ok = true;
+    if (unmap && mg.base) {
+        for (int b = 0; b < (int)mg.mapped.size(); b++)
+            if (mg.mapped[b]) {
+                const bool out = cuMemUnmap(mg.base + mg.g.band_at(b), mg.g.band_len(b)) == CUDA_SUCCESS;
+                if (out) mg.mapped[b] = 0;
+                ok = ok && out;
+            }
+        ok = ok && cuMemAddressFree(mg.base, mg.g.total) == CUDA_SUCCESS;
+    }
     delete m->mg;
     m->mg = nullptr;
+    return ok;
 }

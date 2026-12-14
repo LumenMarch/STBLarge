@@ -1920,7 +1920,8 @@ void gdec_close(stbl_model *m) {
     }
     if (g.v4) g.aw.stop.store(1), g.nq.fetch_add(0);  // (fourth version) the awake ones: a store to the line ends their wfe
     g.cv.notify_all();
-    for (int t = 0; t < g.nth; t++) g.th[t].join();
+    for (int t = 0; g.th && t < g.nth; t++)  // (a load that stopped before gdec_bufs started them: none)
+        if (g.th[t].joinable()) g.th[t].join();
     fprintf(stderr, "stbl: STBL_GDEC v2: mode %d; demand pieces GPU %llu, CPU %llu (not to the GPU: busy %llu, not asked %llu, the CPU first %llu, "
             "held full %llu, scales %llu, shape %llu, off %llu); prefetch pieces CPU %llu; GPU decoded %.3f GB; launches %llu (%llu pieces), "
             "launch failed %llu, held at most %d; batches %llu (their pieces %llu, on the GPU %llu), untracked %llu; prefetch slack: routed when "

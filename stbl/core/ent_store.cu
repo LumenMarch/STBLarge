@@ -553,7 +553,8 @@ void ent_close(stbl_model *m) {
         s.stop = true;
     }
     s.cv.notify_all();
-    for (auto &t : s.th) t.join();
+    for (auto &t : s.th)
+        if (t.joinable()) t.join();
     if (s.stats) {  // STBL_ENT_STATS
         static const char *const stage[4] = {"read->start", "start->end", "end->landed", "read->landed"};
         for (int d = 0; d < 2; d++)

@@ -39,6 +39,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     g.dump();
     Cfg &c = m->c;
     m->recipe->load(m, g, LoadStep::kConfig);
+    load_fail_at("files");
     c.router = m->recipe->router(g);
     c.xw = m->recipe->expert_width(m);
     if (!c.xw) c.xw = c.dim;
@@ -262,6 +263,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->rfd = f.fd;
     }
     if (m->f12) f12_fds(m);  // the f12 files' descriptors after the shards'
+    load_fail_at("cache");
     m->recipe->load(m, g, LoadStep::kFiles);
     // the machine's numbers (core/calib.cu: calib.json, or measured once) and the switches derived from them and the model
     // (core/knobs.cu; set in the environment, a switch keeps its value)
@@ -454,6 +456,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
+    load_fail_at("readers");
     m->recipe->load(m, g, LoadStep::kLate);
     m->logits = dalloc(NP * c.vocab);
     m->recipe->load(m, g, LoadStep::kLate2);
@@ -596,4 +599,5 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     bw_probe(m);  // STBL_BW_PROBE (a measurement, default off)
     graph_warm(m);  // STBL_GRAPH_WARM (default off; a recipe may turn it on for its load)
     mg_start(m);  // STBL_MEMGUARD: its sampler, once the load is over
+    load_fail_at("end");
 }
