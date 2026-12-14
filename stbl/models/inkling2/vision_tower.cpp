@@ -6,9 +6,10 @@
 // q / k / v, the pairwise axial RoPE (rows and columns from 1, the class token at (0, 0)), attention within each image (its class
 // token and patches: one segment an image), out_proj, the layer scale's residual, LayerNorm, fc1, erf GELU, fc2, the layer scale's
 // residual; then each image token's M x M patch rows side by side (class tokens left out) through proj_in, erf GELU, proj_out.
-// The GEMMs and the attention are the GLM tower's fast forms (models/glm5_next/vision_kernels.cu: the tiled BF16 GEMM reading BF16
-// inputs, raster group 4; the head-dim-64 attention's default variant 10 writing BF16): every GEMM input is kept as BF16 bits (the
-// LayerNorms, the attention, the GELUs and the patch rows write them), the residual stream fp32. A host compile unit.
+// The GEMMs are the GLM tower's tiled BF16 form reading BF16 inputs (raster group 4), copied with this tower's epilogues
+// (kernels_vision.cu stbl_iv_linear: the RoPE into the attention's pack, the GELU into BF16, the layer scale's residual into the
+// stream: no pass of their own); the attention is the GLM tower's head-dim-64 default variant 10 writing BF16. Every GEMM input is
+// BF16 bits, the residual stream fp32; one encode's buffers are one allocation. A host compile unit.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +37,6 @@ struct IvCfg {
     int cell() const { return merge * patch; }
 };
 
-constexpr int kIvGroup = 4;    // the GEMMs' raster group (the GLM tower's default)
 constexpr int kIvAttnVar = 10;  // the attention's variant (the GLM tower's default, STBL_GV_FAST_ATTN)
 
 struct IvLayer {
@@ -123,12 +123,11 @@ IvPlan iv_plan(const IvCfg &c, const int *grid, int images) {
     p.dev = {T * c.cell() * c.cell() * 3 * b,                     // 0 cells
              P * c.pk() * b,                                      // 1 the patches' values (BF16)
              P * D * f,                                           // 2 pe
-             S * D * f, S * D * b, S * D * f,                     // 3 h, 4 xn (BF16), 5 y
-             S * 3 * D * f, 3 * S * D * b, S * D * b,             // 6 qkv, 7 pack, 8 attention (BF16)
-             S * I * f, S * I * b,                                // 9 fc1, 10 its GELU (BF16)
-             T * c.merge * c.merge * D * b, T * c.proj * f, T * c.proj * b, T * c.out * f,  // 11 patch rows, 12 proj_in, 13 BF16, 14 out
-             std::max({S * D, T * (size_t)c.out, T * (size_t)c.proj}) * b,  // 15 BF16 staging
-             S * 4, P * 16, P * 16, S * 8, p.cu.size() * 4, (size_t)c.hd / 4 * 4};  // 16 src, 17 taps, 18 wts, 19 pos, 20 cu, 21 inv
+             S * D * f, S * D * b, S * D * f,                     // 3 h, 4 xn (BF16), 5 the embedding before pre_layernorm
+             3 * S * D * b, S * D * b, S * I * b,                 // 6 the pack, 7 the attention (BF16), 8 fc1's GELU (BF16)
+             T * c.merge * c.merge * D * b, T * c.proj * b,       // 9 patch rows, 10 proj_in's GELU (BF16)
+             std::max({S * D, T * (size_t)c.out}) * b,            // 11 BF16 staging and the features
+             S * 4, P * 16, P * 16, S * 8, p.cu.size() * 4, (size_t)c.hd / 4 * 4};  // 12 src, 13 taps, 14 wts, 15 pos, 16 cu, 17 inv
     return p;
 }
 
@@ -294,19 +293,21 @@ extern "C" int stbl_iv_encode(IvTower *t, const uint16_t *cells, const int *grid
         const int D = c.dim, S = (int)p.S, P = (int)p.patches, T = (int)p.tokens;
         std::vector<uint8_t *> b;
         long long ws = 0;
-        for (size_t bytes : p.dev) {
-            void *q = nullptr;
-            const size_t r = (bytes + 255) / 256 * 256;
-            iv_ck(cudaMalloc(&q, r), "cudaMalloc");
-            tmp.push_back(q), b.push_back((uint8_t *)q), ws += (long long)r;
+        for (size_t bytes : p.dev) ws += (long long)(bytes + 255) / 256 * 256;
+        void *base = nullptr;
+        iv_ck(cudaMalloc(&base, (size_t)ws), "cudaMalloc");
+        tmp.push_back(base);
+        b.resize(p.dev.size());
+        {  // the buffers' offsets, each rounded up to 256 bytes
+            size_t off = 0;
+            for (size_t i = 0; i < p.dev.size(); i++) b[i] = (uint8_t *)base + off, off += (p.dev[i] + 255) / 256 * 256;
         }
         t->last_ws = ws;
-        uint16_t *dcells = (uint16_t *)b[0], *Xb = (uint16_t *)b[1], *XNb = (uint16_t *)b[4], *pack = (uint16_t *)b[7], *Ab = (uint16_t *)b[8];
-        uint16_t *F1b = (uint16_t *)b[10], *PRb = (uint16_t *)b[11], *M1b = (uint16_t *)b[13], *ob = (uint16_t *)b[15];
-        float *PE = (float *)b[2], *H = (float *)b[3], *Y = (float *)b[5], *QKV = (float *)b[6], *F1 = (float *)b[9], *M1 = (float *)b[12];
-        float *O = (float *)b[14];
-        int *dsrc = (int *)b[16], *dtaps = (int *)b[17], *dpos = (int *)b[19], *dcu = (int *)b[20];
-        float *dwts = (float *)b[18], *dinv = (float *)b[21];
+        uint16_t *dcells = (uint16_t *)b[0], *Xb = (uint16_t *)b[1], *XNb = (uint16_t *)b[4], *pack = (uint16_t *)b[6], *Ab = (uint16_t *)b[7];
+        uint16_t *F1b = (uint16_t *)b[8], *PRb = (uint16_t *)b[9], *M1b = (uint16_t *)b[10], *ob = (uint16_t *)b[11];
+        float *PE = (float *)b[2], *H = (float *)b[3], *E = (float *)b[5];
+        int *dsrc = (int *)b[12], *dtaps = (int *)b[13], *dpos = (int *)b[15], *dcu = (int *)b[16];
+        float *dwts = (float *)b[14], *dinv = (float *)b[17];
         std::vector<float> inv(c.hd / 4);
         const int spatial = c.hd / 2;
         for (int i = 0; i < c.hd / 4; i++) inv[i] = 1.f / powf(c.theta, (float)(2 * i) / (float)spatial);
@@ -315,44 +316,43 @@ extern "C" int stbl_iv_encode(IvTower *t, const uint16_t *cells, const int *grid
         put(dsrc, p.src.data(), p.src.size() * 4), put(dtaps, p.taps.data(), p.taps.size() * 4), put(dwts, p.wts.data(), p.wts.size() * 4);
         put(dpos, p.pos.data(), p.pos.size() * 4), put(dcu, p.cu.data(), p.cu.size() * 4), put(dinv, inv.data(), inv.size() * 4);
         size_t at = 0;
-        auto rec = [&](const float *src, size_t count) {
+        auto rec_b = [&](const uint16_t *bits, size_t count) {
             if (!dump) return;
-            stbl_qv_bf16_out(ob, src, count, st);
-            iv_ck(cudaMemcpyAsync(dump + at, ob, count * 2, cudaMemcpyDeviceToHost, st), "dump");
+            iv_ck(cudaMemcpyAsync(dump + at, bits, count * 2, cudaMemcpyDeviceToHost, st), "dump");
             iv_ck(cudaStreamSynchronize(st), "dump");
             at += count;
         };
-        auto lin = [&](float *y, const GvLinear &l, const uint16_t *xb, int n) { stbl_gv_linear_b(y, nullptr, &l, xb, nullptr, n, 1, kIvGroup, 0, st); };
+        auto rec = [&](const float *src, size_t count) {
+            if (!dump) return;
+            stbl_qv_bf16_out(ob, src, count, st);
+            rec_b(ob, count);
+        };
+        auto lin = [&](int kind, float *y, uint16_t *yb, const GvLinear &l, const uint16_t *xb, int n, const uint16_t *gamma = nullptr) {
+            stbl_iv_linear(kind, y, yb, xb, l.w, l.bias, l.rows, l.k, n, gamma, dpos, dinv, c.heads, c.hd, st);
+        };
         stbl_iv_cells(Xb, dcells, T, c.patch, c.merge, st);
-        lin(PE, t->patch, Xb, P);
+        lin(kIvF32, PE, nullptr, t->patch, Xb, P);
         rec(PE, (size_t)P * D);
-        stbl_iv_embed(H, PE, dsrc, dtaps, dwts, t->pos, t->cls, t->cls_pos, S, D, st);
-        rec(H, (size_t)S * D);
-        stbl_iv_layernorm(Y, nullptr, H, t->pre_w, t->pre_b, S, D, c.eps, st);
-        std::swap(H, Y);
+        stbl_iv_embed(E, PE, dsrc, dtaps, dwts, t->pos, t->cls, t->cls_pos, S, D, st);
+        rec(E, (size_t)S * D);
+        stbl_iv_layernorm(H, nullptr, E, t->pre_w, t->pre_b, S, D, c.eps, st);
         rec(H, (size_t)S * D);
         for (int i = 0; i < c.depth; i++) {
             const IvLayer &l = t->o.layer[i];
             stbl_iv_layernorm(nullptr, XNb, H, l.n1w, l.n1b, S, D, c.eps, st);
-            lin(QKV, l.qkv, XNb, S);
-            stbl_iv_rope_pack(pack, QKV, dpos, dinv, S, c.heads, c.hd, st);
+            lin(kIvQkv, nullptr, pack, l.qkv, XNb, S);
             stbl_gv_attn_v(kIvAttnVar, nullptr, Ab, pack, dcu, images, S, c.heads, st);
-            lin(Y, l.o, Ab, S);
-            stbl_iv_scale_add(H, Y, l.ls1, S, D, st);
+            lin(kIvRes, H, nullptr, l.o, Ab, S, l.ls1);
             stbl_iv_layernorm(nullptr, XNb, H, l.n2w, l.n2b, S, D, c.eps, st);
-            lin(F1, l.fc1, XNb, S);
-            stbl_iv_gelu(F1, F1b, (size_t)S * c.inter, st);
-            lin(Y, l.fc2, F1b, S);
-            stbl_iv_scale_add(H, Y, l.ls2, S, D, st);
+            lin(kIvGelu, nullptr, F1b, l.fc1, XNb, S);
+            lin(kIvRes, H, nullptr, l.fc2, F1b, S, l.ls2);
             rec(H, (size_t)S * D);
         }
         stbl_iv_patch_rows(PRb, H, dsrc, S, D, st);
-        lin(M1, t->m1, PRb, T);
-        stbl_iv_gelu(M1, M1b, (size_t)T * c.proj, st);
-        rec(M1, (size_t)T * c.proj);
-        lin(O, t->m2, M1b, T);
-        rec(O, (size_t)T * c.out);
-        stbl_qv_bf16_out(ob, O, (size_t)T * c.out, st);
+        lin(kIvGelu, nullptr, M1b, t->m1, PRb, T);
+        rec_b(M1b, (size_t)T * c.proj);
+        lin(kIvBits, nullptr, ob, t->m2, M1b, T);
+        rec_b(ob, (size_t)T * c.out);
         iv_ck(cudaMemcpyAsync(out, ob, (size_t)T * c.out * 2, cudaMemcpyDeviceToHost, st), "out");
         iv_ck(cudaStreamSynchronize(st), "encode");
         iv_ck(cudaGetLastError(), "encode");

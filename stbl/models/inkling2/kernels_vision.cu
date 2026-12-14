@@ -1,7 +1,9 @@
-// Inkling 2 Small's own steps of its vision tower (vision.h): those of Inkling2VisionModel that the GLM tower's fast steps do not have
-// (models/glm5_next/vision_kernels.cu: the tiled BF16 GEMM on BF16 inputs and the head-dim-64 attention on its packed BF16 q / k / v
-// are taken from there). Elementwise or a row a block each, in the official BF16 rounding points (an op's output BF16, its arithmetic
-// fp32); the GEMMs' inputs written as BF16 bits. A compile unit.
+// Inkling 2 Small's own steps of its vision tower (vision.h), in the official BF16 rounding points (an op's output BF16, its arithmetic
+// fp32): the cells into patch rows, the class token and the interpolated position grid, the LayerNorm, the patch rows for the
+// projector, and the GEMM (iv_gemm: the GLM tower's tiled BF16 form, models/glm5_next/vision_kernels.cu kg_gemm_tiled on BF16 inputs,
+// copied) with this tower's epilogues, so that what follows a GEMM costs no pass of its own: the RoPE into the attention's pack (q /
+// k / v), the erf GELU into BF16 bits (fc1, proj_in), the layer scale's residual into the stream (out_proj, fc2). The attention is
+// the GLM tower's (stbl_gv_attn_v). A compile unit.
 #include "models/inkling2/vision.h"
 #include "ops/common.cuh"
 
@@ -74,42 +76,7 @@ __global__ void __launch_bounds__(256) iv_layernorm(float *y, uint16_t *yb, cons
     }
 }
 
-// qkv [S][3][heads][hd] fp32 -> pack [3][heads][S][hd] BF16 bits (the GLM attention's layout), q and k rotated on the way
-__global__ void iv_rope_pack(uint16_t *pack, const float *qkv, const int *pos, const float *inv, int S, int heads, int hd) {
-    pdl_wait();
-    const int half = hd / 2, quarter = hd / 4;
-    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x, total = (size_t)S * 3 * heads * half;
-    if (i >= total) return;
-    const int p = (int)(i % half);
-    const size_t r = i / half;
-    const int head = (int)(r % heads), part = (int)((r / heads) % 3), s = (int)(r / heads / 3);
-    const float *v = qkv + (((size_t)s * 3 + part) * heads + head) * hd + 2 * p;
-    float x0 = v[0], x1 = v[1];
-    if (part < 2) {
-        const float ang = p < quarter ? __fmul_rn((float)pos[2 * s + 1], inv[p]) : __fmul_rn((float)pos[2 * s], inv[p - quarter]);
-        const float c = cosf(ang), sn = sinf(ang);
-        const float y0 = bf16r(__fadd_rn(__fmul_rn(x0, c), __fmul_rn(-x1, sn))), y1 = bf16r(__fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, sn)));
-        x0 = y0, x1 = y1;
-    }
-    uint16_t *o = pack + (((size_t)part * heads + head) * S + s) * hd + 2 * p;
-    o[0] = iv_bits(x0), o[1] = iv_bits(x1);
-}
 
-// the erf GELU (ACT2FN "gelu"): x = bf16(0.5 x (1 + erf(x / sqrt 2))) in place, and its BF16 bits into yb
-__global__ void iv_gelu(float *x, uint16_t *yb, size_t n) {
-    pdl_wait();
-    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
-    if (i >= n) return;
-    const float v = x[i], g = bf16r(__fmul_rn(__fmul_rn(0.5f, v), __fadd_rn(1.f, erff(__fmul_rn(v, 0.70710678118654752f)))));
-    x[i] = g, yb[i] = iv_bits(g);
-}
-
-__global__ void iv_scale_add(float *h, const float *y, const uint16_t *gamma, int n, int dim) {
-    pdl_wait();
-    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
-    if (i >= (size_t)n * dim) return;
-    h[i] = bf16r(__fadd_rn(h[i], bf16r(__fmul_rn(iv_bf(gamma[i % dim]), y[i]))));
-}
 
 __global__ void iv_patch_rows(uint16_t *p, const float *h, const int *src, int S, int dim) {
     pdl_wait();
@@ -117,6 +84,143 @@ __global__ void iv_patch_rows(uint16_t *p, const float *h, const int *src, int S
     if (i >= (size_t)S * dim) return;
     const int s = (int)(i / dim), j = src[s];
     if (j >= 0) p[(size_t)j * dim + i % dim] = iv_bits(h[i]);
+}
+
+
+// ---------------------------------------------------------------------------------------------------- the GEMM
+// kg_gemm_tiled<kind, kXb = true> (models/glm5_next/vision_kernels.cu 149-318): a block 128 positions (M) x 128 output rows (N), 8 warps
+// as 4 (M) x 2 (N), a warp 32 positions x 64 rows = 2 x 8 MMA tiles; k in steps of 32 through two shared buffers (the next step's
+// tiles read into registers while this step's MMAs run), each step two chunks of 16 in order; the grouped raster (group M tiles take
+// the N tiles in turn). The epilogue, per output v = bf16(acc + bias) (bf16(acc) without a bias), by kind:
+//   kIvF32   y = v (fp32)                          kIvBits  yb = v's bits
+//   kIvGelu  g = bf16(erf GELU of v): yb = g's bits, y = g when y is given (the dump)
+//   kIvRes   y (the stream, fp32, in place) = bf16(y + bf16(gamma v))
+//   kIvQkv   columns [q | k | v] of heads x hd: q and k rotated (the pairwise axial RoPE at pos, inv), all into the pack
+//            yb [3][heads][n][hd] as bits
+struct IvG {
+    float *y;
+    uint16_t *yb;
+    const uint16_t *xb, *w, *bias, *gamma;
+    const int *pos;
+    const float *inv;
+    int rows, k, n, group, heads, hd;
+};
+constexpr int kTM = 128, kTN = 128, kTK = 32, kTS = kTK + 8;
+
+__device__ __forceinline__ uint32_t iv_pack(float lo, float hi) { return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u); }
+__device__ __forceinline__ void iv_mma(float *c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void iv_ldm4(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *row) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(row);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+__device__ __forceinline__ float iv_gelu1(float v) {
+    return bf16r(__fmul_rn(__fmul_rn(0.5f, v), __fadd_rn(1.f, erff(__fmul_rn(v, 0.70710678118654752f)))));
+}
+
+// the outputs (m, r) and (m, r + 1), r even: the pair of values v0, v1
+template <int kKind>
+__device__ __forceinline__ void iv_epi(const IvG &g, int m, int r, float a0, float a1) {
+    const float v0 = g.bias ? bf16r(__fadd_rn(a0, iv_bf(g.bias[r]))) : bf16r(a0);
+    const float v1 = g.bias ? bf16r(__fadd_rn(a1, iv_bf(g.bias[r + 1]))) : bf16r(a1);
+    const size_t o = (size_t)m * g.rows + r;
+    if (kKind == kIvF32) {
+        g.y[o] = v0, g.y[o + 1] = v1;
+    } else if (kKind == kIvBits) {
+        *(uint32_t *)(g.yb + o) = iv_pack(v0, v1);
+    } else if (kKind == kIvGelu) {
+        const float e0 = iv_gelu1(v0), e1 = iv_gelu1(v1);
+        *(uint32_t *)(g.yb + o) = iv_pack(e0, e1);
+        if (g.y) g.y[o] = e0, g.y[o + 1] = e1;
+    } else if (kKind == kIvRes) {
+        g.y[o] = bf16r(__fadd_rn(g.y[o], bf16r(__fmul_rn(iv_bf(g.gamma[r]), v0))));
+        g.y[o + 1] = bf16r(__fadd_rn(g.y[o + 1], bf16r(__fmul_rn(iv_bf(g.gamma[r + 1]), v1))));
+    } else {  // kIvQkv
+        const int D = g.heads * g.hd, part = r / D, head = (r % D) / g.hd, d = r % g.hd, p = d / 2, quarter = g.hd / 4;
+        float x0 = v0, x1 = v1;
+        if (part < 2) {
+            const int s = m;
+            const float ang = p < quarter ? __fmul_rn((float)g.pos[2 * s + 1], g.inv[p]) : __fmul_rn((float)g.pos[2 * s], g.inv[p - quarter]);
+            const float c = cosf(ang), sn = sinf(ang);
+            const float y0 = bf16r(__fadd_rn(__fmul_rn(x0, c), __fmul_rn(-x1, sn))), y1 = bf16r(__fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, sn)));
+            x0 = y0, x1 = y1;
+        }
+        *(uint32_t *)(g.yb + (((size_t)part * g.heads + head) * g.n + m) * g.hd + d) = iv_pack(x0, x1);
+    }
+}
+
+template <int kKind>
+__global__ void __launch_bounds__(256) iv_gemm(IvG g) {
+    pdl_wait();
+    __shared__ __align__(16) uint16_t As[2][kTM][kTS];
+    __shared__ __align__(16) uint16_t Bs[2][kTN][kTS];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, t = lane & 3;
+    const int wm = warp >> 1, wn = warp & 1;
+    const int nN = gridDim.x, nM = gridDim.y, L = blockIdx.y * nN + blockIdx.x, G = g.group > 1 ? g.group : 1;
+    const int first = L / (G * nN) * G, gs = min(nM - first, G), rr = L % (G * nN);
+    const int m0 = (first + rr % gs) * kTM, n0 = (rr / gs) * kTN;
+    float c[2][8][4];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 8; j++) c[i][j][0] = c[i][j][1] = c[i][j][2] = c[i][j][3] = 0.f;
+    uint4 rab[2], rb[2];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int idx = tid + i * 256, row = idx >> 2, kc = (idx & 3) * 8, m = m0 + row, r = n0 + row, kk = k0 + kc;
+            rab[i] = (m < g.n && kk < g.k) ? *(const uint4 *)(g.xb + (size_t)m * g.k + kk) : make_uint4(0u, 0u, 0u, 0u);
+            rb[i] = (r < g.rows && kk < g.k) ? *(const uint4 *)(g.w + (size_t)r * g.k + kk) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto stash = [&](int buf) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int idx = tid + i * 256, row = idx >> 2, kc = (idx & 3) * 8;
+            *(uint4 *)&As[buf][row][kc] = rab[i];
+            *(uint4 *)&Bs[buf][row][kc] = rb[i];
+        }
+    };
+    const int steps = (g.k + kTK - 1) / kTK;
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    for (int s = 0; s < steps; s++) {
+        const int cur = s & 1;
+        if (s + 1 < steps) fetch((s + 1) * kTK);
+#pragma unroll
+        for (int kk = 0; kk < kTK; kk += 16) {
+            if (s * kTK + kk >= g.k) break;
+            uint32_t a[2][4], b[8][2];
+            const int mi = lane >> 3, mr = lane & 7;
+#pragma unroll
+            for (int i = 0; i < 2; i++)
+                iv_ldm4(a[i][0], a[i][1], a[i][2], a[i][3], &As[cur][wm * 32 + i * 16 + (mi & 1) * 8 + mr][kk + (mi >> 1) * 8]);
+#pragma unroll
+            for (int j = 0; j < 8; j += 2)
+                iv_ldm4(b[j][0], b[j][1], b[j + 1][0], b[j + 1][1], &Bs[cur][wn * 64 + (j + (mi >> 1)) * 8 + mr][kk + (mi & 1) * 8]);
+#pragma unroll
+            for (int i = 0; i < 2; i++)
+#pragma unroll
+                for (int j = 0; j < 8; j++) iv_mma(c[i][j], a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
+        }
+        if (s + 1 < steps) stash(cur ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const int ma = m0 + wm * 32 + i * 16 + gr, mb = ma + 8;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int r = n0 + wn * 64 + j * 8 + 2 * t;
+            if (r >= g.rows) continue;
+            if (ma < g.n) iv_epi<kKind>(g, ma, r, c[i][j][0], c[i][j][1]);
+            if (mb < g.n) iv_epi<kKind>(g, mb, r, c[i][j][2], c[i][j][3]);
+        }
+    }
 }
 
 }  // namespace
@@ -136,21 +240,26 @@ void stbl_iv_layernorm(float *y, uint16_t *yb, const float *x, const uint16_t *w
     if (n > 0) launch(iv_layernorm, dim3((unsigned)n), 256, 0, st, y, yb, x, w, b, dim, eps);
 }
 
-void stbl_iv_rope_pack(uint16_t *pack, const float *qkv, const int *pos, const float *inv, int S, int heads, int hd, cudaStream_t st) {
-    if (hd % 4) throw std::runtime_error("stbl_iv_rope_pack: head dim " + std::to_string(hd));
-    launch(iv_rope_pack, dim3((unsigned)GRID((size_t)S * 3 * heads * (hd / 2), 256)), 256, 0, st, pack, qkv, pos, inv, S, heads, hd);
-}
 
-void stbl_iv_gelu(float *x, uint16_t *yb, size_t n, cudaStream_t st) {
-    launch(iv_gelu, dim3((unsigned)GRID(n, 256)), 256, 0, st, x, yb, n);
-}
-
-void stbl_iv_scale_add(float *h, const float *y, const uint16_t *gamma, int n, int dim, cudaStream_t st) {
-    launch(iv_scale_add, dim3((unsigned)GRID((size_t)n * dim, 256)), 256, 0, st, h, y, gamma, n, dim);
-}
 
 void stbl_iv_patch_rows(uint16_t *p, const float *h, const int *src, int S, int dim, cudaStream_t st) {
     launch(iv_patch_rows, dim3((unsigned)GRID((size_t)S * dim, 256)), 256, 0, st, p, h, src, S, dim);
+}
+
+void stbl_iv_linear(int kind, float *y, uint16_t *yb, const uint16_t *xb, const uint16_t *w, const uint16_t *bias, int rows, int k, int n,
+                    const uint16_t *gamma, const int *pos, const float *inv, int heads, int hd, cudaStream_t st) {
+    if (rows <= 0 || rows % 8 || k <= 0 || k % 8 || kind < kIvF32 || kind > kIvQkv || (kind == kIvQkv && (hd % 4 || rows != 3 * heads * hd)))
+        throw std::runtime_error("stbl_iv_linear: shape " + std::to_string(rows) + " x " + std::to_string(k) + " / kind " + std::to_string(kind));
+    if (n <= 0) return;
+    IvG g = {y, yb, xb, w, bias, gamma, pos, inv, rows, k, n, 4, heads, hd};
+    const dim3 grid((unsigned)GRID(rows, kTN), (unsigned)GRID(n, kTM));
+    switch (kind) {
+        case kIvF32: launch(iv_gemm<kIvF32>, grid, 256, 0, st, g); break;
+        case kIvBits: launch(iv_gemm<kIvBits>, grid, 256, 0, st, g); break;
+        case kIvGelu: launch(iv_gemm<kIvGelu>, grid, 256, 0, st, g); break;
+        case kIvRes: launch(iv_gemm<kIvRes>, grid, 256, 0, st, g); break;
+        default: launch(iv_gemm<kIvQkv>, grid, 256, 0, st, g); break;
+    }
 }
 
 }  // extern "C"

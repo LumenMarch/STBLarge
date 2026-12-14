@@ -1,8 +1,8 @@
 // Inkling 2 Small's vision tower (the checkpoint's model.visual.*): Transformers' Inkling2VisionModel (modeling_inkling2.py
-// 1029-1313, 1577-1647) as an object of its own (vision_tower.cpp), on the GLM tower's fast steps (models/glm5_next/vision.h: the
-// tiled BF16 GEMM reading BF16 inputs, the head-dim-64 attention of its default variant on packed BF16 q / k / v) and this model's own
-// (kernels_vision.cu: the cells into patch rows, the class token and the interpolated position grid, the LayerNorm with the config's
-// eps, the pairwise axial RoPE into the pack, the erf GELU, the layer scale's residual, the patch rows for the projector). Opened on
+// 1029-1313, 1577-1647) as an object of its own (vision_tower.cpp), on the GLM tower's fast steps (its tiled BF16 GEMM, copied into
+// kernels_vision.cu with this tower's epilogues; its head-dim-64 attention of the default variant on packed BF16 q / k / v,
+// models/glm5_next/vision.h) and this model's own (kernels_vision.cu: the cells into patch rows, the class token and the interpolated
+// position grid, the LayerNorm with the config's eps, the patch rows for the projector). Opened on
 // the first image (a text-only run never reads it), closed with everything it allocated given back. No PyTorch.
 #pragma once
 #include <stdint.h>
@@ -23,14 +23,15 @@ void stbl_iv_embed(float *h, const float *pe, const int *src, const int *taps, c
 // bf16(LayerNorm(x) w + b) of rows of dim, mean and variance in fp32 (two passes), eps: into y [n][dim] and / or yb (BF16 bits; null:
 // not written).
 void stbl_iv_layernorm(float *y, uint16_t *yb, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, cudaStream_t st);
-// qkv [S][3][heads][hd] -> pack [3][heads][S][hd] BF16 bits (stbl_gv_attn_v's layout), q and k rotated by the axial RoPE: pair p of a
-// head (values 2p, 2p + 1) at angle fp32(col inv[p]) for p < hd / 4, fp32(row inv[p - hd / 4]) after (pos [S][2] = (row, col));
-// x' = bf16(x cos + rot(x) sin), rot(x0, x1) = (-x1, x0), fp32 products and sum, cosf / sinf.
-void stbl_iv_rope_pack(uint16_t *pack, const float *qkv, const int *pos, const float *inv, int S, int heads, int hd, cudaStream_t st);
-// x [n] = bf16 of the erf GELU of x in place, its BF16 bits into yb.
-void stbl_iv_gelu(float *x, uint16_t *yb, size_t n, cudaStream_t st);
-// h [n][dim] = bf16(h + bf16(gamma y)) (the layer scale's residual).
-void stbl_iv_scale_add(float *h, const float *y, const uint16_t *gamma, int n, int dim, cudaStream_t st);
+// The GEMM (kernels_vision.cu iv_gemm: the GLM tower's tiled BF16 form, raster group 4) of xb [n][k] (BF16 bits) by w [rows][k] (BF16),
+// each output v = bf16(acc + bias) (bf16(acc) when bias is null), then by kind: kIvF32 into y; kIvBits into yb as bits; kIvGelu
+// g = bf16(erf GELU of v) into yb as bits (and y when given); kIvRes y (fp32, in place) = bf16(y + bf16(gamma v)); kIvQkv the columns
+// [q | k | v] of heads x hd into yb as the attention's pack [3][heads][n][hd] (stbl_gv_attn_v's layout), q and k rotated by the axial
+// RoPE: pair p of a head (values 2p, 2p + 1) at angle fp32(col inv[p]) for p < hd / 4, fp32(row inv[p - hd / 4]) after (pos [n][2]
+// = (row, col)); x' = bf16(x cos + rot(x) sin), rot(x0, x1) = (-x1, x0), fp32 products and sum, cosf / sinf.
+enum { kIvF32 = 0, kIvBits = 1, kIvGelu = 2, kIvRes = 3, kIvQkv = 4 };
+void stbl_iv_linear(int kind, float *y, uint16_t *yb, const uint16_t *xb, const uint16_t *w, const uint16_t *bias, int rows, int k, int n,
+                    const uint16_t *gamma, const int *pos, const float *inv, int heads, int hd, cudaStream_t st);
 // The patch rows of h (rows whose src >= 0) into p [patches][dim] as BF16 bits in patch order (src[s] = the patch's index).
 void stbl_iv_patch_rows(uint16_t *p, const float *h, const int *src, int S, int dim, cudaStream_t st);
 
