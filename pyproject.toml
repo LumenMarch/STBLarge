@@ -27,6 +27,9 @@ hy4-images = ["torch>=2.14.0", "torchvision>=0.29.0"]
 # Image preprocessing for GLM-5.3-Flash (stbl/models/glm5_next/vision_pre.py, torchvision only); the serve runs text-only
 # without them.
 glm-images = ["torch>=2.14.0", "torchvision>=0.29.0"]
+# Images on Inkling 2 Small (stbl/models/inkling2/vision_pre.py: Pillow decodes; the tower is the engine's, no PyTorch); the
+# serve runs text-only without it.
+inkling-images = ["pillow>=12.3.0"]
 
 [project.scripts]
 stblarge = "stbl.cli:main"
