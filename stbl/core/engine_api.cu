@@ -529,16 +529,25 @@ void stbl_close(stbl_model *m) {
             // mapped (none is lent at a close: pf_return maps them again), then the reserved range
             PfTmp &t = *m->pft;
             gib = t.sz / (double)(1ull << 30);
-            if (t.tail_at) ok = cuMemUnmap(t.base, t.tail_at) == CUDA_SUCCESS;
-            for (int b = 0; b < t.nb; b++) {
+            const bool mine = t.base == (CUdeviceptr)m->ec.mem;
+            ok = mine;  // a mapping that cannot be undone keeps the range; the others are still unmapped
+            if (mine && t.tail_at) {  // its head part: one mapping, or STBL_CACHE_BANDS's bands of it, as pft_map made them (t.hband)
+                const uint64_t hb = t.hband;
+                if (!hb) ok = false;
+                for (uint64_t at = 0; hb && at < t.tail_at; at += hb)
+                    if (cuMemUnmap(t.base + at, std::min<uint64_t>(hb, t.tail_at - at)) != CUDA_SUCCESS) ok = false;
+            }
+            for (int b = 0; mine && b < t.nb; b++) {
                 const uint64_t at = t.tail_at + (uint64_t)b * t.band, len = t.band < t.sz - at ? t.band : t.sz - at;
-                if (t.mapped[b]) ok = cuMemUnmap(t.base + at, len) == CUDA_SUCCESS && ok;
+                if (t.mapped[b] && cuMemUnmap(t.base + at, len) != CUDA_SUCCESS) ok = false;
             }
             ok = ok && cuMemAddressFree(t.base, t.sz) == CUDA_SUCCESS;
         } else if (m->ec_map == 3) {  // STBL_MEMGUARD's bands
             ok = mg_free(m, true);
+        } else if (m->ec_map == 4) {  // STBL_CACHE_BANDS (core/lend.cu): its bands one by one, then the range; its own line
+            ok = m->cb && cb_close(m);
         }
-        if (m->ec_map)
+        if (m->ec_map && m->ec_map != 4)
             fprintf(stderr, ok ? "stbl: close: freed the expert cache's host NUMA mapping (%.2f GiB)\n"
                                : "stbl: close: the expert cache's host NUMA mapping (%.2f GiB) could not all be unmapped: kept till the process ends\n",
                     gib);

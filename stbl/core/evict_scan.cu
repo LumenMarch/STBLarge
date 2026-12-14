@@ -79,7 +79,7 @@ __attribute__((noinline)) void evs_build(stbl_model *m) {
     const int n = (int)ec.lru.size();
     v.E = (uint64_t)m->c.experts;
     v.npos = m->xg.size() * (size_t)m->c.experts;  // as ev_freq (every expert group's, the draft head's too)
-    v.cap = 4 * (ec.slots > n ? ec.slots : n) + 256;
+    v.cap = 4 * (cache_slots(m) > n ? cache_slots(m) : n) + 256;
     v.ent = (EvEnt *)malloc(sizeof(EvEnt) * v.cap), v.tmp = (EvEnt *)malloc(sizeof(EvEnt) * v.cap);
     v.pos = (int32_t *)malloc(sizeof(int32_t) * (v.npos ? v.npos : 1));
     if (!v.ent || !v.tmp || !v.pos) throw std::runtime_error("evict scan copy: out of memory");
@@ -154,8 +154,10 @@ __attribute__((noinline)) std::list<uint64_t>::iterator evs_ref(stbl_model *m, i
     double best_f = 0;
     int seen = 0;
     uint64_t ds_skip = 0;
+    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool take_slot fills
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
+        if (sp && sp->of_unit(ec.where.find(*it)->second.first) != sp->cur) continue;
         if (!m->wave_pin.empty() && evs_pinned(m, *it)) continue;
         if (m->ds_use[ec.where.find(*it)->second.first] == m->ds_tick) {  // read by the current call's kernels
             ds_skip++;
@@ -227,12 +229,14 @@ __attribute__((noinline)) std::list<uint64_t>::iterator evs_scan(stbl_model *m) 
     int best = -1, seen = 0;
     double best_f = 0;
     uint64_t skip = 0, tomb = 0;
+    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool take_slot fills
     for (int i = v.lo; i < v.hi; i++) {
         const EvEnt &x = v.ent[i];
         if (x.key == kEvTomb) {
             tomb++;
             continue;
         }
+        if (sp && sp->of_unit(x.slot) != sp->cur) continue;
         if (x.mt == t && evs_pinned(m, x.key)) continue;
         if (use[x.slot] == dt) {  // read by the current call's kernels
             skip++;
@@ -373,8 +377,10 @@ __attribute__((noinline)) std::list<uint64_t>::iterator evs_ref_phase(stbl_model
     double best_s = 0;
     int seen = 0;
     uint64_t ds_skip = 0;
+    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool take_slot fills
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
+        if (sp && sp->of_unit(ec.where.find(*it)->second.first) != sp->cur) continue;
         if (!m->wave_pin.empty() && evs_pinned(m, *it)) continue;
         if (m->ds_use[ec.where.find(*it)->second.first] == m->ds_tick) {  // read by the current call's kernels
             ds_skip++;

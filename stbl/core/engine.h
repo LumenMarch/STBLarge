@@ -366,13 +366,16 @@ struct stbl_model {
     PfTmp *pft = nullptr;
     // how dslot_alloc made the expert cache's memory, for stbl_close (not dslot, which a load clears when the reads go through the
     // stage): 0 not (cudaMalloc, the ledger's), 1 one host NUMA mapping of ec_map_bytes, 2 STBL_PF_DEVTMP's (pft), 3 STBL_MEMGUARD's
-    // bands (mg)
+    // bands (mg), 4 STBL_CACHE_BANDS's bands (cb: host NUMA or device memory)
     int ec_map = 0;
     size_t ec_map_bytes = 0;
     uint64_t seq_epoch = 0;  // cluster support: grows whenever the sequence in the engine is replaced (stbl_reset, a state load, a slot switch): a split prefill continues only the sequence the worker followed
     std::vector<uint64_t> use_cnt;  // cluster support, STBL_USAGE_FILE: forwards that routed each main expert [layers][experts]
     std::string use_path;
     Cluster *cl = nullptr;  // cluster support: the link to the expert worker (head), or this worker's own state
+    CacheBands *cb = nullptr;  // STBL_CACHE_BANDS (core/lend.cu): the cache's bands and their leases (stbl_mem_borrow)
+    SlotPools *sp = nullptr;   // STBL_SLOT_POOLS (core/slot_pools.h): the cache's pools by slot size (nullptr: one size)
+    mutable uint64_t sp_key = ~0ull;  // the expert the next take_slot reads (set by resident() and the callers; ~0: unknown)
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.

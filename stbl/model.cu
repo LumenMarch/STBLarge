@@ -286,6 +286,7 @@ namespace {
 #include "core/cluster.h"  // cluster support: the expert worker
 
 namespace {
+#include "core/slot_pools.h"  // STBL_SLOT_POOLS: the pools' state and entry points (the code: core/slot_pools.cu, last)
 #define STBL_MODEL_PART STBL_PART_ACCESS
 #include "build/models.gen.cuh"
 #include "core/cluster.cu"
@@ -336,11 +337,14 @@ namespace {
 #include "core/engine_load.cu"
 #include "core/evict_scan.cu"  // the eviction scan's contiguous copy of the LRU order: last in the unit
 #include "core/pf_devtmp.cu"   // STBL_PF_DEVTMP, STBL_PF_KEYS: after it, so that the code before keeps its place
+#include "core/lend.cu"        // STBL_CACHE_BANDS's leases: last, likewise
+#include "core/slot_pools.cu"  // STBL_SLOT_POOLS: last, likewise
 
 }  // namespace
 
 extern "C" {
 #include "core/engine_api.cu"
+#include "core/lend_api.cu"
 
 }  // extern "C"
 
