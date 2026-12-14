@@ -294,7 +294,17 @@ void conc_forward(stbl_conc &C, ConcBatch &b, float *logits_out, int *next) {
         for (int i = 0; i < b.R; i++) {
             conc_load(C, b.seq[i], false);
             live = b.seq[i];
-            if (m->drafter) m->drafter->on_final_hidden(m, b.n[i]);
+            if (m->drafter) {  // its columns of xn where the hook reads its forward's (core/drafter.h); xn's own pointer back after
+                float *const xn = m->xn;
+                m->xn = xn + (size_t)b.col[i] * c.dim;
+                try {
+                    m->drafter->on_final_hidden(m, b.n[i]);
+                } catch (...) {
+                    m->xn = xn;
+                    throw;
+                }
+                m->xn = xn;
+            }
             m->pos += b.n[i];
             if (m->state.recurrent) m->rec_par ^= 1, m->rec_pend = b.n[i];
             conc_save(C, b.seq[i]);
