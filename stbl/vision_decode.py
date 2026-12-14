@@ -278,7 +278,8 @@ def load_rgb(raw, libs):
     (_open_unbounded), a PNG's ancillary chunks with a bad CRC dropped as libpng drops them; the EXIF orientation read as
     decode_image reads it (tv_orientation) and applied on a JPEG or a PNG only ("Only applies to JPEG and PNG images");
     convert("RGB"), which drops an alpha channel or a transparent colour as decode_image's RGB mode does (nothing composited);
-    channels first, a view of the channels-last pixels. A 16-bit PNG is refused with the words torchvision's uint16 result got
+    channels first, a view of the channels-last pixels (an RGB image without an orientation: decoded straight into an RGBX
+    buffer, _decode_into). A 16-bit PNG is refused with the words torchvision's uint16 result got
     (Pillow would give it as 8 bits)"""
     Image, ImageOps, np = libs()
     b = raw if isinstance(raw, bytes) else bytes(raw)
@@ -295,17 +296,19 @@ def load_rgb(raw, libs):
             a = _gif_canvas(b, im, np)
         else:
             m = _TRANSPOSE.get(tv_orientation(b)) if im.format in ("JPEG", "PNG") else None
-            if m is not None:
-                t = im.transpose(getattr(Image.Transpose, m))
-                im.close()
-                im = t
-            a = _rgb_array(im if im.mode == "RGB" else im.convert("RGB"), Image, np)  # convert("RGB") of an RGB image: a copy
+            a = _decode_into(im, Image, np) if m is None and im.mode == "RGB" else None
+            if a is None:
+                if m is not None:
+                    t = im.transpose(getattr(Image.Transpose, m))
+                    im.close()
+                    im = t
+                a = _rgb_array(im if im.mode == "RGB" else im.convert("RGB"), Image, np)  # convert("RGB") of an RGB image: a copy
         im.close()  # its pixels freed now (an opened image is kept in reference cycles until the collector runs)
     except Exception as e:
         raise ValueError(f"image: cannot decode ({type(e).__name__}: {str(e)[:120]})") from e
-    if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] != 3:
+    if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] not in (3, 4):
         raise ValueError(f"image: decodes to {a.dtype} {tuple(a.shape)} (16-bit or animated images are not taken)")
-    return np.moveaxis(a, -1, 0)  # a view: vision_np's loops read it as it is
+    return np.moveaxis(a[..., :3], -1, 0)  # a view: vision_np's loops read it as it is
 
 
 # decode_image's EXIF orientation as Pillow's transposes (torchvision 0.29.0 exif.h exif_orientation_transform: 2 flips the
@@ -413,6 +416,21 @@ def _png_drop_bad_ancillary(b):
         at = e0
     out.append(b[at:])
     return b"".join(out)
+
+
+def _decode_into(im, Image, np):
+    """an RGB image (not yet loaded) decoded straight into a numpy [H][W][4] buffer, RGBX as Pillow keeps RGB (4 B a pixel), or None
+    when this Pillow will not: the buffer mapped as the image's memory (Image.core.map_buffer, as ImageFile.load maps a raw file),
+    which load_prepare keeps (its mode and size are the image's), so the decoder writes there; no second image and no copy"""
+    w, h = im.size
+    buf = np.empty((h, w, 4), np.uint8)
+    try:
+        core = Image.core.map_buffer(buf, (w, h), "raw", 0, ("RGB", 0, 1))
+        im.im = core
+    except Exception:  # noqa: BLE001  (another Pillow: its own path)
+        return None
+    im.load()
+    return buf if im.im is core else None
 
 
 def _rgb_array(im, Image, np):

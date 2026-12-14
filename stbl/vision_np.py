@@ -108,24 +108,24 @@ def _threads():
 
 def _pass(x, axis, out_size):
     """one 1-D pass of uint8 x [C][H][W] along axis (2: width, 1: height) to out_size, a channel at a time (int32 sums: exact); x
-    contiguous, or (the library's loops) a channels-last image's channels-first view, whose result is one too"""
+    contiguous, or (the library's loops) the channels-first view of a channels-last RGB or RGBX image, whose result is one too"""
     in_size = x.shape[axis]
     xmin, xsize, w, p = aa_weights(in_size, out_size)
     K = w.shape[1]
     live = np.arange(K)[None, :] < xsize[:, None]
     c = _clib()
     if c:
-        hwc = _is_hwc(x)
-        src = np.moveaxis(x, 0, -1) if hwc else np.ascontiguousarray(x)
-        planes, H, W, ch = (1, *src.shape) if hwc else (*src.shape, 1)
-        out = np.empty((H, out_size, 3) if hwc and axis == 2 else (out_size, W, 3) if hwc else
+        k = _hwc(x)
+        src = np.lib.stride_tricks.as_strided(x, (*x.shape[1:], k), (k * x.shape[2], k, 1)) if k else np.ascontiguousarray(x)
+        planes, H, W, ch = (1, *src.shape) if k else (*src.shape, 1)
+        out = np.empty((H, out_size, 3) if k and axis == 2 else (out_size, W, k) if k else
                        [out_size if a == axis else s for a, s in enumerate(src.shape)], np.uint8)
         wc = np.ascontiguousarray(np.where(live, w, 0), dtype=np.int32)
         xm, xs = np.ascontiguousarray(xmin, dtype=np.int64), np.ascontiguousarray(xsize, dtype=np.int64)
         if c[0](src.ctypes.data, out.ctypes.data, planes, H, W, ch, axis, out_size, xm.ctypes.data, xs.ctypes.data, wc.ctypes.data,
                 K, p, _threads()) != 0:
             raise ValueError(f"image: a resize pass {in_size} -> {out_size} out of range")
-        return np.moveaxis(out, -1, 0) if hwc else out
+        return np.moveaxis(out, -1, 0)[:3] if k else out
     out = np.empty([out_size if a == axis else s for a, s in enumerate(x.shape)], np.uint8)
     idx = np.minimum(np.where(live, xmin[:, None] + np.arange(K)[None, :], xmin[:, None]), in_size - 1)  # past xsize: weight 0
     w = np.where(live, w, 0).astype(np.int32)
@@ -140,16 +140,25 @@ def _pass(x, axis, out_size):
     return out
 
 
-def _is_hwc(x):
-    """x [3][H][W] is the channels-first view of a contiguous channels-last image"""
-    return x.ndim == 3 and x.shape[0] == 3 and x.strides == (1, 3 * x.shape[2], 3)
+def _hwc(x):
+    """k when x [3][H][W] is the channels-first view of the first three channels of a contiguous channels-last image of k = 3 (RGB)
+    or 4 (RGBX) channels, the whole of its buffer's memory; else 0"""
+    if x.ndim != 3 or x.shape[0] != 3:
+        return 0
+    k = x.strides[2]
+    if k not in (3, 4) or x.strides != (1, k * x.shape[2], k):
+        return 0
+    b = x
+    while isinstance(b.base, np.ndarray):
+        b = b.base
+    return k if b.ctypes.data == x.ctypes.data and b.nbytes >= x.shape[1] * x.shape[2] * k else 0
 
 
 def _strided(img):
     """uint8 img as it is for the library's loops when it is a channels-last image's channels-first view (no copy), else
     contiguous"""
     x = np.asarray(img, dtype=np.uint8)
-    return x if _clib() and _is_hwc(x) else np.ascontiguousarray(x)
+    return x if _clib() and _hwc(x) else np.ascontiguousarray(x)
 
 
 def resize_bicubic_aa(img, h, w):
