@@ -37,6 +37,49 @@ CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint6
                     const CUmemAccessDesc *ad);
 void pft_free(PfTmp *t);                              // (where PfTmp is complete)
 
+// STBL_CACHE_BANDS=1 (default off): the expert cache's memory in bands of STBL_CACHE_BAND_MIB (default 128, rounded to the
+// allocation granularity), one cuMemCreate each, mapped back to back in one reserved range, so a slot's address is as with one
+// allocation; nothing is unmapped while the engine runs. Device memory in place of the one cudaMalloc, or with
+// STBL_DIRECT_SLOT host NUMA memory (STBL_PF_DEVTMP: its head part; its tail keeps its own bands). The bands are what a lease
+// of memory unmaps; this switch alone measures what mapping in bands costs.
+bool cband_on() {
+    const char *v = getenv("STBL_CACHE_BANDS");
+    return v && v[0] && atoi(v);
+}
+
+size_t cband_bytes(size_t gran) {
+    const char *b = getenv("STBL_CACHE_BAND_MIB");
+    const size_t band = (b && b[0] && atoi(b) > 0 ? (size_t)atoi(b) : 128) << 20;
+    return std::max(gran, band / gran * gran);
+}
+
+// Reserves sz bytes (a multiple of gran) and maps them in bands; 0 (everything undone) when a step fails. *nb: the bands.
+CUdeviceptr cband_map(size_t sz, size_t gran, const CUmemAllocationProp &prop, const CUmemAccessDesc *ad, int nad, int *nb) {
+    const size_t band = cband_bytes(gran);
+    CUdeviceptr ptr = 0;
+    if (cuMemAddressReserve(&ptr, sz, gran, 0, 0) != CUDA_SUCCESS) return 0;
+    size_t at = 0;
+    for (; at < sz; at += band) {
+        const size_t len = std::min(band, sz - at);
+        CUmemGenericAllocationHandle h;
+        if (cuMemCreate(&h, len, &prop, 0) != CUDA_SUCCESS) break;
+        const bool ok = cuMemMap(ptr + at, len, 0, h, 0) == CUDA_SUCCESS;
+        cuMemRelease(h);  // freed with its mapping
+        if (!ok) break;
+        if (cuMemSetAccess(ptr + at, len, ad, nad) != CUDA_SUCCESS) {
+            cuMemUnmap(ptr + at, len);
+            break;
+        }
+    }
+    if (at < sz) {
+        for (size_t u = 0; u < at; u += band) cuMemUnmap(ptr + u, std::min(band, sz - u));
+        cuMemAddressFree(ptr, sz);
+        return 0;
+    }
+    *nb = (int)((sz + band - 1) / band);
+    return ptr;
+}
+
 // STBL_DIRECT_SLOT: the expert cache in host NUMA memory when the checks pass (see dslot), else nullptr; on success the
 // prefill buffers' slots come off *slots and get device memory (pf_dev). STBL_MEMGUARD: mapped in bands (mg_map_bands).
 uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &slots, uint64_t expert_bytes,
@@ -88,6 +131,10 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
         }
     } else if (m->mg) {
         if (!(ptr = mg_map_bands(m, sz, gran, slots - take, expert_bytes, prop, ad))) return no("mapping the host NUMA memory in bands failed");
+    } else if (cband_on()) {
+        int nb = 0;
+        if (!(ptr = cband_map(sz, gran, prop, ad, 2, &nb))) return no("mapping the host NUMA memory in bands failed (STBL_CACHE_BANDS)");
+        fprintf(stderr, "stbl: STBL_CACHE_BANDS: host NUMA expert cache in %d bands of %.0f MiB\n", nb, cband_bytes(gran) / 1048576.0);
     } else {
         CUmemGenericAllocationHandle h;
         if (cuMemCreate(&h, sz, &prop, 0) != CUDA_SUCCESS) return no("cuMemCreate on the host NUMA node failed");

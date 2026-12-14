@@ -229,6 +229,22 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     if (const char *ds = getenv("STBL_DIRECT_SLOT"); ds && ds[0] && atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
     m->ec.slots = slots;
+    if (!m->ec.mem && cband_on()) {  // STBL_CACHE_BANDS (core/io_uring.cu): device memory in bands in place of one cudaMalloc
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE, prop.location.id = 0;
+        CUmemAccessDesc ad = {};
+        ad.location = prop.location, ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        size_t gran = 0;
+        int nb = 0;
+        if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran)
+            throw std::runtime_error("STBL_CACHE_BANDS: no device allocation granularity");
+        const size_t sz = ((size_t)slots * expert_bytes + gran - 1) / gran * gran;
+        if (!(m->ec.mem = (uint8_t *)cband_map(sz, gran, prop, &ad, 1, &nb)))
+            throw std::runtime_error("STBL_CACHE_BANDS: mapping the expert cache in bands of device memory failed");
+        fprintf(stderr, "stbl: STBL_CACHE_BANDS: device expert cache %d slots (%.1f GiB) in %d bands of %.0f MiB\n", slots,
+                sz / (double)(1 << 30), nb, cband_bytes(gran) / 1048576.0);
+    }
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
     m->ds_use.assign(slots, 0);
     if (m->mg && !m->mg->base) {  // the guard unmaps bands of the host NUMA cache only

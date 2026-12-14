@@ -51,7 +51,10 @@ CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint6
     CUdeviceptr ptr = 0;
     if (cuMemAddressReserve(&ptr, sz, gran, 0, 0) != CUDA_SUCCESS) return 0;
     std::vector<std::pair<uint64_t, uint64_t>> parts;  // (offset, length): the head, then the bands
-    if (t.tail_at) parts.push_back({0, t.tail_at});
+    if (t.tail_at) {  // STBL_CACHE_BANDS: the head part in bands too
+        const uint64_t hb = cband_on() ? cband_bytes(gran) : t.tail_at;
+        for (uint64_t at = 0; at < t.tail_at; at += hb) parts.push_back({at, std::min<uint64_t>(hb, t.tail_at - at)});
+    }
     for (int b = 0; b < t.nb; b++) parts.push_back({pft_band_at(t, b), pft_band_len(t, b)});
     size_t i = 0;
     for (; i < parts.size(); i++) {
