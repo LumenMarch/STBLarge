@@ -29,6 +29,8 @@ struct CacheBands {
     int64_t moved = 0;  // bytes the leases have unmapped, less those mapped back: the engine's own change to MemAvailable
     std::vector<char> stuck;  // per band: mapped again but its access could not be set nor the mapping undone (unmapped at close)
     uint64_t pf_bytes = 0;    // the layer-wise prefill's buffers at their largest (the load's count, before the cache was mapped)
+    int64_t nleases = 0;                          // the ledger, for the close line: leases made,
+    uint64_t lent = 0, back = 0, lost = 0;        // bytes unmapped for them, mapped back, stuck (mapped again, unusable)
 };
 
 // cband_map's record (core/io_uring.cu dslot_alloc, core/engine_load.cu): the cache's range in bands, all mapped.
@@ -186,7 +188,9 @@ int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
         }
         l.bands.push_back(b);
         c.moved += (int64_t)c.g.band_len(b);
+        c.lent += c.g.band_len(b);
     }
+    c.nleases++;
     l.moved_at = c.moved;
     for (int s = 0; s < ec.slots; s++)
         if (gone[s] && mg_usable(c.g, after, s)) m->free_slots.push_back(s);
@@ -233,13 +237,13 @@ size_t cb_take_back(stbl_model *m, CbLease &l) {
             if (ok && cuMemSetAccess(c.base + at, len, c.ad, c.nad) != CUDA_SUCCESS) {
                 ok = false;
                 if (cuMemUnmap(c.base + at, len) != CUDA_SUCCESS) {  // mapped but unusable: never a slot's, unmapped at close
-                    c.stuck[b] = 1, l.lost++;
+                    c.stuck[b] = 1, l.lost++, c.lost += len;
                     avail -= (int64_t)len, c.moved -= (int64_t)len, l.moved_at -= (int64_t)len;  // its memory is taken again
                     continue;  // out of the lease (it cannot come back), not waiting
                 }
             }
         }
-        if (ok) now[b] = 1, avail -= (int64_t)len, c.moved -= (int64_t)len, l.moved_at -= (int64_t)len;  // its own: not a move of others
+        if (ok) now[b] = 1, avail -= (int64_t)len, c.moved -= (int64_t)len, l.moved_at -= (int64_t)len, c.back += len;  // its own: not a move of others
         else still.push_back(b);
     }
     for (int s = 0; s < c.g.slots; s++)
@@ -294,6 +298,9 @@ bool cb_close(stbl_model *m) {
     for (int b = 0; b < c.g.nb(); b++)
         if ((c.mapped[b] || c.stuck[b]) && cuMemUnmap(c.base + c.g.band_at(b), c.g.band_len(b)) != CUDA_SUCCESS) ok = false;
     ok = ok && cuMemAddressFree(c.base, c.g.total) == CUDA_SUCCESS;
+    fprintf(stderr, "stbl: STBL_CACHE_BANDS ledger: %lld leases, lent %llu bytes, taken back %llu bytes, stuck %llu bytes, out at close %llu bytes\n",
+            (long long)c.nleases, (unsigned long long)c.lent, (unsigned long long)c.back, (unsigned long long)c.lost,
+            (unsigned long long)(c.lent - c.back - c.lost));
     fprintf(stderr, ok ? "stbl: close: freed the expert cache's bands (%.2f GiB)\n"
                        : "stbl: close: the expert cache's bands (%.2f GiB) could not all be unmapped: kept till the process ends\n",
             c.g.total / (double)(1ull << 30));
