@@ -226,17 +226,25 @@ void stbl_ik_rowq(uint8_t *dst, size_t stride, const float *src, size_t src_stri
 
 // The draft head's kernels (kernels_draft.cu; the DSpark block of mtp.safetensors, fp32, BF16 where the reference rounds):
 // mix_rms: out [n][dim] = rms(sum_i alpha[i] f[j][i]; w) of n positions' nf features f [n][nf][dim] (round: to BF16);
+// add_rms: per row s = res + x (res null: x), out = BF16(rms(s) w), res = BF16(s);
 // head_norm_rope: x [n][heads][hd] in place, each head normed with w (rounded to BF16; w null: no norm), then neox RoPE at
-// positions pos0 ..; attn: o [nq][heads][hd] = softmax over the context rows p0 .. p1 - 1 of kc / vc [row][kvh][hd] (row p % ring)
-// and the block's nb keys kb / vb (bidirectional); silu_mul: BF16(silu(g) u); markov_gate: state = g s + (1 - g) tanh(c),
-// latent = tanh(o) from raw [3r] (rounded to BF16 first).
+// positions pos0 .., rounded to BF16; rows_bf16: fp32 rows [n][width] into BF16 rows of dst, position p0 + j at row (p0 + j) % ring
+// (ring 0: p0 + j); attn: o [nq][heads][hd] = softmax over the context rows p0 .. p1 - 1 of the BF16 kc / vc [row][kvh][hd] (row
+// p % ring) and the block's nb keys kb / vb (fp32; bidirectional); silu_mul: BF16(silu(g) u); markov_gate: from raw + raw2 [3r]
+// (raw2 may be null; rounded to BF16 first) state = g s + (1 - g) tanh(c), latent = tanh(o), each op rounded to BF16; add3:
+// out = a + b + c (c may be null).
 void stbl_ik_draft_mix_rms(float *out, const float *f, const float *alpha, const float *w, int nf, int dim, int n, float eps, int round,
                            cudaStream_t st);
+void stbl_ik_draft_add_rms(float *out, float *res, const float *x, const float *w, int n, int dim, float eps, cudaStream_t st);
 void stbl_ik_draft_head_norm_rope(float *x, const float *w, int n, int heads, int hd, int pos0, double theta, float eps, cudaStream_t st);
-void stbl_ik_draft_attn(float *o, const float *q, const float *kc, const float *vc, int p0, int p1, int ring, const float *kb, const float *vb,
-                        int nb, int nq, int heads, int kvh, int hd, cudaStream_t st);
+void stbl_ik_draft_rows_bf16(uint16_t *dst, const float *src, int n, int width, int p0, int ring, cudaStream_t st);
+void stbl_ik_draft_attn(float *o, const float *q, const uint16_t *kc, const uint16_t *vc, int p0, int p1, int ring, const float *kb,
+                        const float *vb, int nb, int nq, int heads, int kvh, int hd, cudaStream_t st);
 void stbl_ik_draft_silu_mul(float *out, const float *g, const float *u, size_t n, cudaStream_t st);
-void stbl_ik_draft_markov_gate(float *state, float *latent, const float *raw, int r, cudaStream_t st);
+void stbl_ik_draft_markov_gate(float *state, float *latent, const float *raw, const float *raw2, int r, cudaStream_t st);
+void stbl_ik_draft_add3(float *out, const float *a, const float *b, const float *c, size_t n, cudaStream_t st);
+// acc [n][dim] = (first ? 0 : acc) + a[0] f [n][dim] (a on the device)
+void stbl_ik_draft_acc(float *acc, const float *f, const float *a, int first, int n, int dim, cudaStream_t st);
 // The layer-wise prefill (kernels_pf.cu): q pairs' rows src [q][width] (BF16 values) into eo's rows yi[q] as BF16.
 void stbl_ik_scatter_bf16(uint16_t *eo, const float *src, const int *yi, int q, int width, cudaStream_t st);
 // y [n][rows] = x [n][k] W^T of a BF16 matrix, rounded to BF16; w16: the decode path takes it by stbl_ik_proj16. Returns nonzero

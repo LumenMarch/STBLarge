@@ -318,9 +318,28 @@ void ik_weights(stbl_model *m) {
         for (float *&b : g_ik_xdec) b = dalloc((size_t)kMxBatch * 8 * std::max(c.inter, c.dim));
 }
 
+// The eviction's LRU tail at STBL_IK_EVICT_FRAC of the expert cache's slots (core/slot_pools.h cache_slots: with pools by expert
+// size, their slots), rounded, and the long-output tail the same, each unless STBL_EVICT_TAIL / STBL_EVICT_LONG is set (as
+// DeepSeek-V4.1's STBL_DS_EVICT_FRAC, models/deepseek_v41/load.cu). Unset or 0 (default): the core's derived values. At kLate,
+// once the cache's slots are known.
+void ik_evict_switches(stbl_model *m) {
+    const char *f = getenv("STBL_IK_EVICT_FRAC"), *t = getenv("STBL_EVICT_TAIL"), *lg = getenv("STBL_EVICT_LONG");
+    const double frac = f && f[0] ? atof(f) : 0.0;
+    if (!(frac > 0)) return;
+    const int slots = cache_slots(m), tail = std::max(1, (int)std::lround(frac * slots));
+    if (!t || !t[0]) m->ev_tail = m->ev_tail0 = tail;
+    if (m->ev_tail > 0 && (!lg || !lg[0])) m->ev_long_tail = tail;
+    fprintf(stderr, "stbl: inkling2: EVICT_TAIL %d, EVICT_LONG tail %d (%g x %d slots, each unless set)\n", m->ev_tail, m->ev_long_tail,
+            frac, slots);
+}
+
+void ik_mtp_open(stbl_model *m);        // models/inkling2/drafter.cu
+void ik_draft_defaults(stbl_model *m);  // models/inkling2/drafter.cu
+
 void IkRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kConfig) return ik_config(m, g);
     IkState &s = *ik_of(m);
+    if (step == LoadStep::kLate) ik_evict_switches(m);
     if (step == LoadStep::kLookahead) {
         if (s.env_screen) unsetenv("STBL_HEAD_SCREEN"), s.env_screen = false;
         const char *ln = getenv("STBL_LENS");  // the look-ahead lens (default 2): its buffer
@@ -336,8 +355,10 @@ void IkRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         // for the chain: 288 steps round more than 149 times)
         const char *hbd = getenv("STBL_IK_HEAD_BOUND");
         if (m->hs_c && (!hbd || !hbd[0] || atoi(hbd))) stbl_hb_bound(m->head, m->hs_c);
+        ik_draft_defaults(m);
     }
     if (step != LoadStep::kWeights) return;
+    ik_mtp_open(m);
     ik_weights(m);
     fp4.assign(m->c.layers, 0);
     for (int il = 0; il < m->c.layers; il++) fp4[il] = ik_of(m)->layer[il].fp4;

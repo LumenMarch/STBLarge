@@ -39,6 +39,7 @@ struct IkPf {
     float *emb = nullptr;  // [sub][dim] the embedding rows before their norm
     float *gu = nullptr, *dout = nullptr;  // the routed experts' pairs: w13 rows [pairs][2 inter], w2 rows [pairs][dim]
     float *cols = nullptr;  // STBL_PF_FAST=2 or 3 at the load: stbl_ik_front_cols's per-position arrays for a sub-chunk
+    float *dacc = nullptr;  // the draft head's (STBL_DSPARK): its context mixes being summed over the features (IkDrafter::pf_*)
     int ncap = 0;
 };
 

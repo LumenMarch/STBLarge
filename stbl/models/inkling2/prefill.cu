@@ -21,6 +21,7 @@ void IkRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     f.gu = a.dev((size_t)p.pairs_cap * 2 * c.inter), f.dout = a.dev((size_t)p.pairs_cap * c.xw);
     const char *e = getenv("STBL_PF_FAST");  // (read, not pff_mode(): that starts cuBLAS, which a pass does at its first layer)
     f.cols = e && atoi(e) >= 2 ? a.dev(stbl_ik_cols_floats(&s.c.d, s.c.wide_heads, s.c.wide_kvh, s.c.wide_hd, s.c.wide_dr, (int)S)) : nullptr;
+    f.dacc = m->drafter ? a.dev(ik_draft_pf_floats(m, N)) : nullptr;
 }
 
 // The embedding rows of a sub-chunk at a time (as begin, from the table or the rows read for them), embed_norm into the stream.
@@ -161,4 +162,61 @@ void ik_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
         ik_expert_act2<kFp4>(p.mid + (size_t)q0 * I, f.gu + (size_t)q0 * GI, nullptr, std::min(R, b.q - q0), limit, I, true, st);
     cols(xs.mat_at[1], XW, I, [&](int q) { return (const float *)p.mid + (size_t)q * I; }, [&](int q) { return f.dout + (size_t)q * XW; });
     stbl_ik_scatter_bf16(p.eo, f.dout, p.yi, b.q, XW, st);
+}
+
+// The draft head in the layer-wise prefill (STBL_DSPARK; models/inkling2/drafter.cu): at each target layer's input the pass's rows
+// go into the context sums of the draft layers that keep them (IkPf::dacc: a local layer the window's last rows, another every row,
+// the Markov head the last), each weighted by its fuse_weight row; pf_end adds the final norm's rows (stbl_ik_final, as
+// final_hidden, kMaxPos rows at a time), normalizes the sums with each layer's dflare_norm and writes the context rows of the
+// pass's positions, and f_rnn of its last. The mixes are those of the decode path's flush, summed a feature at a time.
+void IkDrafter::pf_layer_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
+    const int t = (int)(std::find(targets.begin(), targets.end(), il) - targets.begin());
+    if (t == (int)targets.size()) return;
+    IkPf &f = ik_of(m)->pf;
+    const int D = m->c.dim;
+    for (int i = 0; i <= (int)L.size(); i++) {
+        int r0, cnt;
+        pf_rows(i, n, &r0, &cnt);
+        const int lo = std::max(j0, r0), hi = std::min(j0 + sn, r0 + cnt);
+        if (lo >= hi) continue;
+        stbl_ik_draft_acc(f.dacc + pf_at(i, f.ncap, D) + (size_t)(lo - r0) * D, f.h + (size_t)lo * D, alpha + (size_t)i * nf + t, t == 0,
+                          hi - lo, D, m->st);
+    }
+}
+
+void IkDrafter::pf_end(stbl_model *m, PfState &p, int n) {
+    IkState &s = *ik_of(m);
+    IkPf &f = s.pf;
+    const int D = m->c.dim, P0 = m->pos, tf = nf - 1, NL = (int)L.size();
+    int first = n;
+    for (int i = 0; i <= NL; i++) {
+        int r0, cnt;
+        pf_rows(i, n, &r0, &cnt);
+        first = std::min(first, r0);
+    }
+    for (int j = first; j < n; j += kMaxPos) {  // the final norm's rows
+        const int cn = std::min(kMaxPos, n - j);
+        ik_pf_blk_in(m, s.c.nblocks, j, cn);
+        stbl_ik_final(s.out_query, m->out_norm, &s.c.d, s.scr, f.h + (size_t)j * D, s.blk, s.c.nblocks, pfin, cn, m->st);
+        for (int i = 0; i <= NL; i++) {
+            int r0, cnt;
+            pf_rows(i, n, &r0, &cnt);
+            const int lo = std::max(j, r0), hi = std::min(j + cn, r0 + cnt);
+            if (lo < hi)
+                stbl_ik_draft_acc(f.dacc + pf_at(i, f.ncap, D) + (size_t)(lo - r0) * D, pfin + (size_t)(lo - j) * D, alpha + (size_t)i * nf + tf,
+                                  0, hi - lo, D, m->st);
+        }
+    }
+    for (int i = 0; i < NL; i++) {  // the context rows
+        int r0, cnt;
+        pf_rows(i, n, &r0, &cnt);
+        for (int a = 0; a < cnt; a += kMaxPos) {
+            const int cn = std::min(kMaxPos, cnt - a);
+            stbl_ik_draft_mix_rms(cx, f.dacc + pf_at(i, f.ncap, D) + (size_t)a * D, one, L[i].dflare, 1, D, cn, eps, 1, m->st);
+            ctx_kv(m, i, cn, P0 + r0 + a);
+        }
+    }
+    stbl_ik_draft_mix_rms(frnn, f.dacc + pf_at(NL, f.ncap, D), one, mk_norm, 1, D, 1, eps, 1, m->st);
+    d_pos = P0 + n, heat.n = 0;
+    CK(cudaStreamSynchronize(m->st));  // the sums are in the pass's borrowed memory
 }

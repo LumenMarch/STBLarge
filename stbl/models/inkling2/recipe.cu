@@ -27,6 +27,8 @@ class IkRecipe final : public Recipe {
     bool guesses() const override { return true; }
     void guess_back(stbl_model *m, int il, const float *sum, int n) override;
     void guess_front(stbl_model *m, int t, int n) override;
+    // the draft head of mtp.safetensors (STBL_DSPARK; models/inkling2/drafter.cu)
+    std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override;
     // the layer-wise prefill (models/inkling2/prefill.cu): each position as a decode step computes it, the routed experts read
     // once a layer for the pass
     void pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) override;
