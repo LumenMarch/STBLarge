@@ -95,6 +95,47 @@ int sp_take(stbl_model *m, int pool) {
                              "prefetches (STBL_PREFETCH, STBL_SPEC_CAP)");
 }
 
+// After STBL_DIRECT_SLOT's map (core/io_uring.cu dslot_alloc): it keeps `units` of the plan's (the prefill buffers' room, its
+// `take`, comes off the top and goes to device memory of their own). The pools are cut to end there (the last ones lose their
+// top slots); a pool left below a forward's need: no pools after all, one slot size over the same bytes (ec as without pools).
+// Returns the slots (units with pools) and sets `bytes` to the slot (unit) size.
+int sp_trim(stbl_model *m, int units, uint64_t &bytes) {
+    SlotPools &s = *m->sp;
+    const int need = 2 * std::min(kMaxPos * m->c.topk, m->c.experts) + 1;
+    int end = 0;
+    for (const SlotPool &x : s.p) end = std::max(end, x.u0 + x.n * x.span);
+    if (units >= end) return units;
+    bool ok = true;
+    for (SlotPool &x : s.p) {
+        x.n = std::max(0, std::min(x.n, (units - x.u0) / x.span));
+        ok = ok && x.n >= need;
+    }
+    if (!ok) {
+        const uint64_t big = (uint64_t)s.p[s.big].span * bytes, total = (uint64_t)units * bytes;
+        fprintf(stderr, "stbl: STBL_SLOT_POOLS off: a pool below a forward's need after the prefill buffers' room; one slot size (%.1f MB)\n",
+                big / 1e6);
+        delete m->sp;
+        m->sp = nullptr;
+        m->free_slots.clear();
+        m->next_slot = 0;
+        bytes = big;
+        return (int)(total / big);
+    }
+    auto cut = [&](std::vector<int> &f) {
+        f.erase(std::remove_if(f.begin(), f.end(), [&](int u) {
+                    const int q = s.of_unit(u);
+                    return q < 0;
+                }),
+                f.end());
+    };
+    cut(m->free_slots);
+    for (std::vector<int> &f : s.free) cut(f);
+    m->next_slot = units;
+    fprintf(stderr, "stbl: STBL_SLOT_POOLS: after the prefill buffers' room (%d units):", end - units);
+    for (size_t p = 0; p < s.p.size(); p++) fprintf(stderr, " %d slots%s", s.p[p].n, p + 1 < s.p.size() ? "," : "\n");
+    return units;
+}
+
 // pf_borrow with pools: the run of whole slots of the pool with the most bytes whose experts are the least used (as pf_borrow).
 void sp_pf_borrow(stbl_model *m, PfState &p, int N) {
     ExpertCache &ec = m->ec;
@@ -149,7 +190,7 @@ int sp_plan(stbl_model *m, int slots, uint64_t &bytes, bool fixed) {
     if (const char *e = getenv("STBL_SLOT_POOLS"); e && e[0] && !atoi(e)) return slots;
     std::vector<uint64_t> sz;  // the sizes, smallest first
     for (const ExpertGroup &g : m->xg)
-        if (!g.resident) sz.push_back(g.xs->slot);
+        if (!g.resident && g.xs->slot) sz.push_back(g.xs->slot);  // (a group of no bytes, as Hy4's 512: nothing to cache, not a size)
     std::sort(sz.begin(), sz.end());
     sz.erase(std::unique(sz.begin(), sz.end()), sz.end());
     if (sz.size() < 2) return slots;
@@ -178,7 +219,7 @@ int sp_plan(stbl_model *m, int slots, uint64_t &bytes, bool fixed) {
     double wsum = 0;
     std::vector<int8_t> of(m->xg.size(), -1);
     for (size_t g = 0; g < m->xg.size(); g++) {
-        if (m->xg[g].resident) continue;
+        if (m->xg[g].resident || !m->xg[g].xs->slot) continue;
         const int p = (int)(std::lower_bound(sz.begin(), sz.end(), m->xg[g].xs->slot) - sz.begin());
         of[g] = (int8_t)p, groups[p]++, experts[p] += m->xg[g].experts, wsum += (double)sz[p];
     }

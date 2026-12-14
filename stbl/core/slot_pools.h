@@ -33,6 +33,7 @@ struct SlotPools {
 };
 
 int sp_plan(stbl_model *m, int slots, uint64_t &bytes, bool fixed);
+int sp_trim(stbl_model *m, int units, uint64_t &bytes);
 int sp_take(stbl_model *m, int pool);
 int sp_free(stbl_model *m, int pool);
 void sp_stock(stbl_model *m, int layer);

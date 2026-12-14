@@ -233,6 +233,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     if (const char *ds = getenv("STBL_DIRECT_SLOT"); ds && ds[0] && atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
+    if (m->sp) slots = sp_trim(m, slots, expert_bytes), m->ec.slot_bytes = expert_bytes;  // STBL_SLOT_POOLS: within what dslot_alloc kept
     m->ec.slots = slots;
     if (!m->ec.mem && cband_on()) {  // STBL_CACHE_BANDS (core/io_uring.cu): device memory in bands in place of one cudaMalloc
         CUmemAllocationProp prop = {};
