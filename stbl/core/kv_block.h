@@ -32,7 +32,8 @@ struct KvLease {
     int64_t id = 0;
     bool lng = false;                  // held for long (a vision tower open until it closes) or for a request
     bool returning = false;
-    int64_t avail_before = 0;          // MemAvailable when it was lent: taking a band back never leaves less than this - 64 MiB
+    int64_t avail_before = 0;          // MemAvailable when it was lent (the water gate's line: kvb_take_back)
+    int64_t moved_at = 0;              // KvBlock::moved then, less its own bands mapped back since
     std::vector<int> bands, pending;
 };
 
@@ -58,6 +59,8 @@ struct KvBlock {
     int64_t reserve = 0;                            // --reserve (bytes): a band is taken back only above reserve + 1 GiB
     std::vector<KvLease> leases;
     int64_t next_lease = 1;
+    int64_t moved = 0;                              // bytes the leases have unmapped, less those mapped back: the engine's own
+                                                    // change to MemAvailable
     std::vector<char> busy;                         // per slot, set by the engine before a grant (empty: none busy)
 
     uint64_t band_len(int b) const { return std::min<uint64_t>(B, d0 - (uint64_t)b * B); }
@@ -414,20 +417,24 @@ inline int64_t kvb_borrow(KvBlock &k, uint64_t bytes, bool lng, int64_t avail_no
     for (int s = 0; s < k.slots; s++)
         if (was[s] && !k.usable(s)) kill.push_back(s);
     KvLease l;
-    l.id = k.next_lease++, l.lng = lng, l.avail_before = avail_now, l.bands = bands;
+    k.moved += (int64_t)sum;
+    l.id = k.next_lease++, l.lng = lng, l.avail_before = avail_now, l.moved_at = k.moved, l.bands = bands;
     k.leases.push_back(l);
     return l.id;
 }
 
 // Maps a lease's waiting bands back while the water gate allows (avail: MemAvailable now, lowered by each band mapped).
-// back: the slots usable again (empty). Returns the bands still waiting.
+// back: the slots usable again (empty). Returns the bands still waiting. The line: MemAvailable at the lease's making, moved by
+// what the engine itself has unmapped or mapped back since (other leases), less 64 MiB, never under reserve + 1 GiB (as
+// core/lend.cu cb_take_back).
 inline size_t kvb_take_back(KvBlock &k, KvLease &l, int64_t &avail, std::vector<int> &back) {
     std::vector<char> was(k.slots);
     for (int s = 0; s < k.slots; s++) was[s] = k.usable(s);
-    const int64_t line = std::max<int64_t>(l.avail_before - (64ll << 20), k.reserve + (1ll << 30));
+    const int64_t line = std::max<int64_t>(l.avail_before + (k.moved - l.moved_at) - (64ll << 20), k.reserve + (1ll << 30));
     std::vector<int> still;
     for (int b : l.pending) {
-        if (avail - (int64_t)k.band_len(b) >= line) k.bst[b] = kBandMapped, avail -= (int64_t)k.band_len(b);
+        const int64_t len = (int64_t)k.band_len(b);
+        if (avail - len >= line) k.bst[b] = kBandMapped, avail -= len, k.moved -= len, l.moved_at -= len;
         else still.push_back(b);
     }
     l.pending = still;
