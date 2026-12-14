@@ -136,5 +136,10 @@ void ik_conc_end(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch &b
 
 void ik_conc_round(stbl_model *m, void *ctx, bool batched) {}
 
+// stbl_close (core/conc.cu conc_free): the host objects seq_own / seq_new / open made; their device buffers are the model's in the
+// ledger (core/close_ledger.h), freed after this.
+void ik_conc_seq_free(void *seq) { delete (IkSeq *)seq; }
+void ik_conc_close(void *ctx) { delete (IkConc *)ctx; }
+
 const ConcOps kIkConcOps = {ik_conc_refuse, ik_conc_open, ik_conc_seq_own, ik_conc_seq_new, ik_conc_bytes, ik_conc_save, ik_conc_load,
-                            ik_conc_begin, ik_conc_layer_input, ik_conc_mid, ik_conc_end, ik_conc_round};
+                            ik_conc_begin, ik_conc_layer_input, ik_conc_mid, ik_conc_end, ik_conc_round, ik_conc_seq_free, ik_conc_close};
