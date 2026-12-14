@@ -12,6 +12,7 @@ struct CbLease {
     int64_t id = 0;
     bool returning = false;
     int64_t avail_before = 0;  // MemAvailable when it was made (bytes)
+    int64_t moved_at = 0;      // CacheBands::moved after its own bands went (less its own taken back since)
     std::vector<int> bands;    // unmapped for it (once returning: those still waiting for the gate)
 };
 
@@ -24,6 +25,7 @@ struct CacheBands {
     std::vector<char> mapped;
     std::vector<CbLease> leases;
     int64_t next = 1;
+    int64_t moved = 0;  // bytes the leases have unmapped, less those mapped back: the engine's own change to MemAvailable
 };
 
 // cband_map's record (core/io_uring.cu dslot_alloc, core/engine_load.cu): the cache's range in bands, all mapped.
@@ -117,24 +119,29 @@ int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
     CacheBands &c = *m->cb;
     ExpertCache &ec = m->ec;
     const int64_t avail0 = cb_avail();
-    pf_settle(m);
-    CK(cudaDeviceSynchronize());
-    for (int s = m->next_slot; s < ec.slots; s++) m->free_slots.push_back(s);  // never used slots join the free list (mg_shrink)
-    m->next_slot = ec.slots;
     std::vector<int8_t> st;
     std::vector<float> warm;
     std::vector<uint64_t> key_of;
-    cb_states(m, st, warm, key_of);
     std::vector<char> after;
-    const std::vector<int> bands = cb_pick(m, bytes, after, st, warm);
-    uint64_t sum = 0;
-    for (int b : bands) sum += c.g.band_len(b);
-    if (sum < bytes || !bytes) {
-        char why[256];
-        snprintf(why, sizeof why, "stbl_mem_borrow: can lend %.1f MiB of %.1f MiB: the rest would take the expert cache below the %d slots a "
-                 "forward needs, or its bands are in use", sum / 1048576.0, bytes / 1048576.0, cb_floor(m));
-        throw std::runtime_error(why);
-    }
+    auto plan = [&]() {  // the bands, from the slots' states now (cb_states counts the never used slots as free)
+        cb_states(m, st, warm, key_of);
+        const std::vector<int> b = cb_pick(m, bytes, after, st, warm);
+        uint64_t sum = 0;
+        for (int x : b) sum += c.g.band_len(x);
+        if (sum < bytes || !bytes) {
+            char why[256];
+            snprintf(why, sizeof why, "stbl_mem_borrow: can lend %.1f MiB of %.1f MiB: the rest would take the expert cache below the %d slots "
+                     "a forward needs, or its bands are in use", sum / 1048576.0, bytes / 1048576.0, cb_floor(m));
+            throw std::runtime_error(why);
+        }
+        return b;
+    };
+    plan();  // nothing changes when it cannot lend enough
+    pf_settle(m);  // then no read lands in a slot it takes (queued prefetches cancelled), and no kernel reads one
+    CK(cudaDeviceSynchronize());
+    const std::vector<int> bands = plan();  // again: the settle only frees slots, so this finds at least as much
+    for (int s = m->next_slot; s < ec.slots; s++) m->free_slots.push_back(s);  // never used slots join the free list (mg_shrink)
+    m->next_slot = ec.slots;
     std::vector<char> gone(ec.slots, 0);
     for (int b : bands)
         for (int s = c.g.slot_lo(b); s <= c.g.slot_hi(b); s++) {
@@ -157,7 +164,9 @@ int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
             continue;
         }
         l.bands.push_back(b);
+        c.moved += (int64_t)c.g.band_len(b);
     }
+    l.moved_at = c.moved;
     for (int s = 0; s < ec.slots; s++)
         if (gone[s] && mg_usable(c.g, after, s)) m->free_slots.push_back(s);
     c.mapped = after;
@@ -166,9 +175,12 @@ int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
 }
 
 // Maps a returning lease's waiting bands while the gate allows; their usable slots join the free list. Returns those still waiting.
+// The gate's line: MemAvailable at the lease's making, moved by what the engine itself has unmapped or mapped back since (other
+// leases), less 64 MiB, and never under 1 GiB: so a band comes back only once the memory the lease freed is free again (its borrower
+// done with it, no other program holding it), not because another lease's bands happen to be out.
 size_t cb_take_back(stbl_model *m, CbLease &l) {
     CacheBands &c = *m->cb;
-    const int64_t line = std::max<int64_t>(l.avail_before - (64ll << 20), 1ll << 30);
+    const int64_t line = std::max<int64_t>(l.avail_before + (c.moved - l.moved_at) - (64ll << 20), 1ll << 30);
     int64_t avail = cb_avail();
     std::vector<char> now = c.mapped;
     std::vector<int> still;
@@ -182,7 +194,7 @@ size_t cb_take_back(stbl_model *m, CbLease &l) {
             cuMemRelease(h);  // freed with its mapping
             if (ok && cuMemSetAccess(c.base + at, len, c.ad, c.nad) != CUDA_SUCCESS) cuMemUnmap(c.base + at, len), ok = false;
         }
-        if (ok) now[b] = 1, avail -= (int64_t)len;
+        if (ok) now[b] = 1, avail -= (int64_t)len, c.moved -= (int64_t)len, l.moved_at -= (int64_t)len;  // its own: not a move of others
         else still.push_back(b);
     }
     for (int s = 0; s < c.g.slots; s++)
