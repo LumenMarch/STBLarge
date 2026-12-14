@@ -3436,11 +3436,13 @@ def check_anthropic_effort(ckpt):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
-    q, g, hy = module("qwen4_exp"), module("glm5_next"), module("hy_v4_flash")
+    q, g, hy, ik = module("qwen4_exp"), module("glm5_next"), module("hy_v4_flash"), module("inkling2")
     glm_ok = all(f"Reasoning Effort: {lv.capitalize()}" in g.encode([{"role": "user", "content": "x"}], effort=lv) for lv in ("low", "high", "max"))
     say("anthropic_effort.table_matches_templates", serve.TEMPLATE_EFFORTS["qwen4_exp"][0] == tuple(sorted(q.EFFORT_TEXT, key=serve.ANTHROPIC_EFFORTS.index))
         and serve.TEMPLATE_EFFORTS["hy_v4_flash"][0] == tuple(x for x in reversed(hy.EFFORTS) if x != "no_think") and glm_ok
-        and serve.TEMPLATE_EFFORTS["glm5_next"][0] == ("low", "high", "max"), f"{serve.TEMPLATE_EFFORTS}")
+        and serve.TEMPLATE_EFFORTS["glm5_next"][0] == ("low", "high", "max")
+        and serve.TEMPLATE_EFFORTS["inkling2"][0] == tuple(x for x in serve.ANTHROPIC_EFFORTS if x in ik.EFFORT_MAP)
+        and all(ik.effort_of(serve.template_effort("inkling2", x)) == x for x in serve.ANTHROPIC_EFFORTS), f"{serve.TEMPLATE_EFFORTS}")
     # counter-example: serve's count_tokens with the earlier rule (the thinking of the request without its effort)
     keep = serve.Handler.count_tokens
 
