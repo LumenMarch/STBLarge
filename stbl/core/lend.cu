@@ -179,11 +179,11 @@ int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
     if (got < bytes) {  // the driver kept some bands mapped: what was unmapped goes back (as a return), the caller gets an error
         l.returning = true;
         c.leases.push_back(l);
-        cb_take_back(m, c.leases.back());
-        if (c.leases.back().bands.empty()) c.leases.pop_back();
-        char why[160];
-        snprintf(why, sizeof why, "stbl_mem_borrow: unmapping bands failed: lent %.1f MiB of %.1f MiB, taken back", got / 1048576.0,
-                 bytes / 1048576.0);
+        const size_t wait = cb_take_back(m, c.leases.back());
+        if (!wait) c.leases.pop_back();
+        char why[200];
+        snprintf(why, sizeof why, "stbl_mem_borrow: unmapping bands failed: lent %.1f MiB of %.1f MiB, %s", got / 1048576.0,
+                 bytes / 1048576.0, wait ? "the rest mapped back by stbl_mem_poll once the memory is free" : "taken back");
         throw std::runtime_error(why);
     }
     c.leases.push_back(l);
