@@ -39,6 +39,9 @@ struct IkState : RecipeState {
     float *embed_norm = nullptr, *out_query = nullptr;
     const void *hook_head = nullptr;  // the output head's entry in ops/head_bf16.cu (order 1, the final softcap)
     bool env_screen = false;          // STBL_HEAD_SCREEN=1 set for the load (ik_config), unset at LoadStep::kLookahead
+    // the look-ahead lens (STBL_LENS=1, default off): layer il + 1's router input from layer il's stream after its attention
+    bool lens = false;
+    float *lens_xn = nullptr;  // [kMaxPos][dim]
     ~IkState() override {
         if (env_screen) unsetenv("STBL_HEAD_SCREEN");  // a load that threw before LoadStep::kLookahead
         if (hook_head) stbl_hb_close(hook_head);

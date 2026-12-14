@@ -22,6 +22,8 @@ class IkRecipe final : public Recipe {
     const ExpertOp &expert_op(int il) const override;  // models/inkling2/experts.cu
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;
+    bool lookahead(const stbl_model *m) const override { return ik_of(m)->lens; }
+    const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
     // no layer-wise prefill: stbl_prefill runs forwards of kMaxPos positions (each position as a decode step computes it)
     bool pf_layerwise() const override { return false; }
     void pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) override { no_pf(); }
@@ -86,6 +88,19 @@ void IkRecipe::back(stbl_model *m, int il, int n) {
 void IkRecipe::final_hidden(stbl_model *m, int n) {
     IkState &s = *ik_of(m);
     stbl_ik_final(s.out_query, m->out_norm, &s.c.d, s.scr, m->h, s.blk, s.c.nblocks, m->xn, n, m->st);
+}
+
+// The look-ahead lens (STBL_LENS=1): layer il + 1's router input guessed from res, the stream after layer il's attention, as
+// layer il + 1's MLP input is made (its block attention residual over the block states written so far and the stream, then its
+// MLP norm), with res standing for layer il + 1's own stream. The same two steps as the output head's input (stbl_ik_final) with
+// that layer's MLP query and norm. Queued in moe_front; the core scores layer il + 1's router on it for the prefetch. Only what
+// to read: nothing in the output.
+const float *IkRecipe::lookahead_input(stbl_model *m, int il, const float *res, int n) {
+    IkState &s = *ik_of(m);
+    if (!s.lens || il + 1 >= m->c.layers) return nullptr;
+    const IkLayerW &w = s.layer[il + 1].w;
+    stbl_ik_final(w.mlp_q, w.mlp_norm, &s.c.d, s.scr, res, s.blk, ik_blocks_before(s.c, il + 1), s.lens_xn, n, m->st);
+    return s.lens_xn;
 }
 
 // Per layer: the keys and values (a sliding layer's ring of window + kMaxPos - 1 rows, a full-attention layer's rows by

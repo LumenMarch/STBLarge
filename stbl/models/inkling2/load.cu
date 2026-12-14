@@ -230,7 +230,12 @@ void ik_weights(stbl_model *m) {
 void IkRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kConfig) return ik_config(m, g);
     IkState &s = *ik_of(m);
-    if (step == LoadStep::kLookahead && s.env_screen) unsetenv("STBL_HEAD_SCREEN"), s.env_screen = false;
+    if (step == LoadStep::kLookahead) {
+        if (s.env_screen) unsetenv("STBL_HEAD_SCREEN"), s.env_screen = false;
+        const char *ln = getenv("STBL_LENS");  // the look-ahead lens (default off): its buffer
+        s.lens = ln && ln[0] && atoi(ln) != 0;
+        if (s.lens) s.lens_xn = dalloc((size_t)kMaxPos * m->c.dim);
+    }
     if (step == LoadStep::kLate2) {  // the output head as torch's BF16 F.linear takes one position, then the final softcap
         stbl_hb_open_order(m->head, m->c.vocab, m->c.dim, 1, s.c.cap_final);
         s.hook_head = m->head;
