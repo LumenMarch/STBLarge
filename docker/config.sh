@@ -55,6 +55,7 @@ load_env() {
   export STBL_CTX="${STBL_CTX:-262144}"
   export STBL_MAX_OUTPUT_TOKENS="${STBL_MAX_OUTPUT_TOKENS:-32768}"
   export STBL_SESSION_BUDGET_GIB="${STBL_SESSION_BUDGET_GIB:-8}"
+  export STBL_SESSION_DISK_GIB="${STBL_SESSION_DISK_GIB:-}"
   export STBL_MAX_PREFIXES="${STBL_MAX_PREFIXES:-8}"
   export STBL_PREFIX_MIN="${STBL_PREFIX_MIN:-64}"
   export STBL_PREFILL_CHUNK_S="${STBL_PREFILL_CHUNK_S:-0}"
@@ -188,6 +189,9 @@ validate_common() {
   fi
   if [[ -n "$STBL_CACHE_MAX_GIB" ]]; then
     is_float "$STBL_CACHE_MAX_GIB" || die "STBL_CACHE_MAX_GIB must be a number (got: $STBL_CACHE_MAX_GIB)"
+  fi
+  if [[ -n "$STBL_SESSION_DISK_GIB" ]]; then
+    is_float "$STBL_SESSION_DISK_GIB" || die "STBL_SESSION_DISK_GIB must be a number (got: $STBL_SESSION_DISK_GIB)"
   fi
 
   [[ "$STBL_CACHE_DIR" == /* ]] || die "STBL_CACHE_DIR must be an absolute path (no ~): $STBL_CACHE_DIR"

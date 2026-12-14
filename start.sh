@@ -90,7 +90,7 @@ print_plan() {
   slot_save_path  : ${STBL_SLOT_SAVE_PATH:-<disabled>}
   listen          : ${STBL_BIND}:${STBL_PORT} (auth=$( [[ -n "$STBL_API_KEY" ]] && echo bearer-key || echo none ))
   ctx / cache     : --ctx $STBL_CTX --reported-max-output-tokens $STBL_MAX_OUTPUT_TOKENS --session-budget-gib $STBL_SESSION_BUDGET_GIB --max-prefixes $STBL_MAX_PREFIXES --prefix-min $STBL_PREFIX_MIN --prefill-chunk-s $STBL_PREFILL_CHUNK_S
-  extra flags     : reserve=${STBL_RESERVE_GIB:-<auto>} cache_max=${STBL_CACHE_MAX_GIB:-<auto>} parallel=$STBL_PARALLEL pf_fast=$STBL_PF_FAST msg_ckpt=$STBL_MESSAGE_CHECKPOINTS ctx_shift=$STBL_CONTEXT_SHIFT
+  extra flags     : reserve=${STBL_RESERVE_GIB:-<auto>} cache_max=${STBL_CACHE_MAX_GIB:-<auto>} session_disk=${STBL_SESSION_DISK_GIB:-<auto>} parallel=$STBL_PARALLEL pf_fast=$STBL_PF_FAST msg_ckpt=$STBL_MESSAGE_CHECKPOINTS ctx_shift=$STBL_CONTEXT_SHIFT
   UMA available   : ${avail_gib} GiB (parked ${parked_gib} GiB; min required ${MEM_NEED_GIB} GiB, check=${MEM_CHECK})
 EOF
 }
@@ -125,8 +125,8 @@ if [[ "$ACTION" == "build" ]]; then
   exit 0
 fi
 
-# Ensure host cache & slot directories exist with user ownership before Docker mounts them.
-mkdir -p "$STBL_CACHE_DIR" "$STBL_CACHE_DIR/slots"
+# Ensure host cache, slot, and session spill directories exist with user ownership before Docker mounts them.
+mkdir -p "$STBL_CACHE_DIR" "$STBL_CACHE_DIR/slots" "$STBL_CACHE_DIR/sessions"
 [[ -w "$STBL_CACHE_DIR" ]] || die "STBL_CACHE_DIR is not writable by $(id -un): $STBL_CACHE_DIR"
 
 # Handle existing container

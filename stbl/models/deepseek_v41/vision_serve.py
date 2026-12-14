@@ -335,3 +335,10 @@ class Images:
 
     def drop(self):
         self._pending = []
+
+    def close(self):
+        """Release staged features and host image caches before stbl_close (matches serve.close_images)."""
+        self._pending = []
+        self.cache.clear()
+        self.prepared.clear()
+        self.cache_bytes = 0
