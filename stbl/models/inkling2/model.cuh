@@ -13,4 +13,6 @@
 #include "experts.cu"
 #elif STBL_MODEL_PART == STBL_PART_REGISTRY
 {"inkling2", "Inkling2ForConditionalGeneration", inkling2_recipe},
+#elif STBL_MODEL_PART == STBL_PART_PREFILL
+#include "prefill.cu"
 #endif

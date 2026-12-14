@@ -50,9 +50,12 @@ void ik_expert_mid(float *mid, int count, cudaStream_t st) {
     stbl_ik_xquant((uint8_t *)mid, (size_t)g_ik_inter * 4, mid, g_ik_inter, count / g_ik_inter, g_ik_inter, kFp4, g_ik_xscr, st);
 }
 
+template <int kFp4>
+void ik_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st);  // prefill.cu
+
 const ExpertOp kIkExpertNv = {2,       WeightAt::kOnOutput, false,   true, ik_expert_in<1>, ik_expert_gemv<1>, nullptr, ik_expert_mid<1>,
-                              ik_expert_act2<1>, nullptr, nullptr, nullptr, SumOrder::kTorchTopk, 4, 0};
+                              ik_expert_act2<1>, nullptr, ik_expert_batch<1>, nullptr, SumOrder::kTorchTopk, 4, 0};
 const ExpertOp kIkExpertMx = {2,       WeightAt::kOnOutput, false,   true, ik_expert_in<0>, ik_expert_gemv<0>, nullptr, ik_expert_mid<0>,
-                              ik_expert_act2<0>, nullptr, nullptr, nullptr, SumOrder::kTorchTopk, 4, 0};
+                              ik_expert_act2<0>, nullptr, ik_expert_batch<0>, nullptr, SumOrder::kTorchTopk, 4, 0};
 
 const ExpertOp &IkRecipe::expert_op(int il) const { return fp4.at(il) ? kIkExpertNv : kIkExpertMx; }

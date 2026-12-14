@@ -226,6 +226,18 @@ void stbl_ik_draft_attn(float *o, const float *q, const float *kc, const float *
                         int nb, int nq, int heads, int kvh, int hd, cudaStream_t st);
 void stbl_ik_draft_silu_mul(float *out, const float *g, const float *u, size_t n, cudaStream_t st);
 void stbl_ik_draft_markov_gate(float *state, float *latent, const float *raw, int r, cudaStream_t st);
+// The layer-wise prefill (kernels_pf.cu): q pairs' rows src [q][width] (BF16 values) into eo's rows yi[q] as BF16.
+void stbl_ik_scatter_bf16(uint16_t *eo, const float *src, const int *yi, int q, int width, cudaStream_t st);
+// y [n][rows] = x [n][k] W^T of a BF16 matrix, rounded to BF16; w16: the decode path takes it by stbl_ik_proj16. Returns nonzero
+// when it took the fast GEMM (the caller's).
+typedef int (*IkProjFn)(void *ctx, float *y, const void *w, const float *x, int rows, int k, int n, int w16);
+// The floats stbl_ik_front_cols's per-position arrays take for n positions (heads / kvh / hd / dr the widest layer's).
+size_t stbl_ik_cols_floats(const IkDims *d, int heads, int kvh, int hd, int dr, int n);
+// stbl_ik_front for n positions at once (any n): the projections through proj, every other step stbl_ik_front's; scr the decode
+// scratch (scr_floats of it), cols the per-position arrays; block state b of position j at blk + b bs + j dim.
+void stbl_ik_front_cols(const IkLayerW *w, const IkDims *d, const IkLayerS *s, float *scr, size_t scr_floats, int sk_cap, float *cols,
+                        const float *h, float *blk, size_t bs, int nb, float *res, float *xn, int n, int pos, IkProjFn proj, void *ctx,
+                        cudaStream_t st);
 
 #ifdef __cplusplus
 }

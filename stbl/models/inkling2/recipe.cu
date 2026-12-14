@@ -24,19 +24,17 @@ class IkRecipe final : public Recipe {
     void final_hidden(stbl_model *m, int n) override;
     bool lookahead(const stbl_model *m) const override { return ik_of(m)->lens; }
     const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
-    // no layer-wise prefill: stbl_prefill runs forwards of kMaxPos positions (each position as a decode step computes it)
-    bool pf_layerwise() const override { return false; }
-    void pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) override { no_pf(); }
-    void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override { no_pf(); }
-    void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) override { no_pf(); }
-    void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override { no_pf(); }
-    void pf_final(stbl_model *m, PfState &p, int j) override { no_pf(); }
+    // the layer-wise prefill (models/inkling2/prefill.cu): each position as a decode step computes it, the routed experts read
+    // once a layer for the pass
+    void pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) override;
+    void pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) override;
+    void pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override;
+    void pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) override;
+    void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override;
+    void pf_final(stbl_model *m, PfState &p, int j) override;
     int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out, float *pre_out,
                    int stage) override;
     std::vector<char> fp4;  // per layer: NVFP4 experts (else MXFP8), from the weights at load
-
-   private:
-    static void no_pf() { throw std::runtime_error("inkling2: no layer-wise prefill"); }
 };
 
 // sigmoid scores in fp32 (the fp32 router), top k of score + gate bias, w = s / (sum + 1e-20) * route_scale on the experts'

@@ -30,6 +30,18 @@ struct IkLayer {
     bool fp4 = false;  // the routed experts are NVFP4 (else MXFP8)
 };
 
+// The layer-wise prefill's buffers (models/inkling2/prefill.cu; PfAlloc: borrowed from the expert cache for a pass): position j
+// of the pass at row j.
+struct IkPf {
+    float *h = nullptr;    // [ncap][dim] the stream (BF16 values)
+    float *res = nullptr;  // [ncap][dim] the attention residual of the layer in hand (fp32)
+    float *blk = nullptr;  // [nblocks][ncap][dim] the block states: state b of position j at (b ncap + j) dim
+    float *emb = nullptr;  // [sub][dim] the embedding rows before their norm
+    float *gu = nullptr, *dout = nullptr;  // the routed experts' pairs: w13 rows [pairs][2 inter], w2 rows [pairs][dim]
+    float *cols = nullptr;  // STBL_PF_FAST=2 or 3 at the load: stbl_ik_front_cols's per-position arrays for a sub-chunk
+    int ncap = 0;
+};
+
 struct IkState : RecipeState {
     IkCfg c;
     std::vector<IkLayer> layer;
@@ -42,6 +54,7 @@ struct IkState : RecipeState {
     // the look-ahead lens (STBL_LENS=1, default off): layer il + 1's router input from layer il's stream after its attention
     bool lens = false;
     float *lens_xn = nullptr;  // [kMaxPos][dim]
+    IkPf pf;  // the layer-wise prefill's (prefill.cu)
     ~IkState() override {
         if (env_screen) unsetenv("STBL_HEAD_SCREEN");  // a load that threw before LoadStep::kLookahead
         if (hook_head) stbl_hb_close(hook_head);
