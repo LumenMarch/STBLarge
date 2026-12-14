@@ -126,6 +126,8 @@ class HyResRecipe final : public Recipe {
     void pf_final(stbl_model *m, PfState &p, int j) override { r.pf_final(m, p, j); }
     void pf_end(stbl_model *m, PfState &p, bool ok) override { r.pf_end(m, p, ok); }
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override { return r.drafter(m, g, slot); }
+    void close(stbl_model *m) override { r.close(m); }
+    double load_reserve_gib(const stbl_model *m, const std::string &dir) const override { return r.load_reserve_gib(m, dir); }
 };
 
 // Copy of HyRecipe::front (recipe.cu): hy_res_attn_pre / hy_res_attn_post for hy_attn_pre / hy_attn_post.

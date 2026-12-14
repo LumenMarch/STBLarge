@@ -187,6 +187,8 @@ class HyRes2Recipe final : public Recipe {
     void pf_final(stbl_model *m, PfState &p, int j) override { r.pf_final(m, p, j); }
     void pf_end(stbl_model *m, PfState &p, bool ok) override { r.pf_end(m, p, ok); }
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override;
+    void close(stbl_model *m) override { r.close(m); }
+    double load_reserve_gib(const stbl_model *m, const std::string &dir) const override { return r.load_reserve_gib(m, dir); }
 };
 
 // Copy of HyResRecipe::guess_front (res_copy.cu): hy_res2_guess_front for hy_res_guess_front.
@@ -319,6 +321,7 @@ void HyRes2Drafter::blocks(stbl_model *m, int token, int n, int shift) {
     stbl_hy_mul_bf16(t1, t1, fgate, 0, c.dim, m->st);
     stbl_hy_add_bf16(h, emb, t1, 0, c.dim, m->st);
     HY_RES_CK(cudaMemcpyAsync(h + D, emb + D, (size_t)(B - 1) * D * 4, cudaMemcpyDeviceToDevice, m->st));
+    hy_mm_tables(m, anchor / hc.ratio * hc.ratio, anchor + B);  // images in the sequence: the block's rows (text after the last image)
     for (size_t i = 0; i < L.size(); i++) {
         const HyDflyLayer &y = L[i];
         const HyLayer &T = s.layer[targets[i]];

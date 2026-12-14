@@ -46,6 +46,7 @@ namespace {
 
 std::mutex g_mu;
 std::unordered_map<const void *, QvMm *> g_sets;
+std::unordered_multimap<const void *, QvMm *> g_dropped;  // stbl_qv_mm_drop's sets, deleted at the model's close (stbl_qv_mm_forget)
 std::atomic<int> g_nsets{0};  // sets in g_sets: a model that never registered an image pays one load of it per forward
 
 void qv_ck(cudaError_t e, const char *what) {
@@ -177,6 +178,17 @@ void stbl_qv_mm_drop(const void *m) {
     free_rows(*mm);
     g_sets.erase(it);
     g_nsets.fetch_sub(1, std::memory_order_release);
+    g_dropped.emplace(m, mm);
+}
+
+void stbl_qv_mm_forget(const void *m) {
+    // at the model's close (QwRecipe::close: its forwards are over): its set, dropped or not, deleted, so that nothing of it stays
+    // and a model opened later at the same handle starts without it
+    stbl_qv_mm_drop(m);
+    std::lock_guard<std::mutex> g(g_mu);
+    auto r = g_dropped.equal_range(m);
+    for (auto it = r.first; it != r.second; ++it) delete it->second;
+    g_dropped.erase(r.first, r.second);
 }
 
 int stbl_qv_mm_stats(const void *m, long long *out) {

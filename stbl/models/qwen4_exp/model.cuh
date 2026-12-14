@@ -25,6 +25,7 @@
 #elif STBL_MODEL_PART == STBL_PART_REGISTRY
 {"qwen4_exp", "Qwen4ExpForConditionalGeneration", qwen4_exp_recipe},
 #elif STBL_MODEL_PART == STBL_PART_PREFILL
+#include "prefill_fast.cu"  // STBL_PF_FAST: the prefill's copies of the forward's steps
 #include "prefill.cu"
 #include "experts_nvfp4_pf.cu"
 #include "experts_bf16_pf.cu"

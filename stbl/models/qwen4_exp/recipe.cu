@@ -18,6 +18,7 @@ class QwRecipe final : public Recipe {
     // the quantization records (quantization_config, top level of config.json) next to text_config's records
     void meta(CkptMeta &g, const std::string &dir) const override;
     void load(stbl_model *m, const CkptMeta &g, LoadStep step) override;  // load.cu
+    void close(stbl_model *m) override { stbl_qv_mm_forget(m); }  // the model's images (vision_mm.cpp), its forwards over
     RouterSpec router(const CkptMeta &g) const override;
     // a forward (layer.cu)
     void begin(stbl_model *m, const int *tokens, int n) override;

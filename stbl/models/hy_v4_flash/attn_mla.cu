@@ -101,12 +101,13 @@ void hy_attn_pre(stbl_model *m, const HyLayer &W, const float *x, int n) {
 }
 
 // hy_attn_rope: RoPE at positions pos0.. on q_rot (in the absorbed query) and on k_rot, the rows as BF16 in s.kvs. RoPE: the
-// indexed layers' table (theta 1e7) or the sliding layers' (1e4).
+// indexed layers' table (theta 1e7) or the sliding layers' (1e4); with images in the sequence its rows of the 3-D positions
+// (images.cu hy_mm_tables, indexed by slot as the text table is).
 void hy_attn_rope(stbl_model *m, const HyLayer &W, int n, int pos0, bool sparse) {
     HyState &s = *hy_of(m);
     const HyCfg &h = s.c;
     const int la = h.kv_rank + h.rope;
-    const float *table = sparse ? s.rope_idx : s.rope_swa;
+    const float *table = hy_table(m, sparse);
     if (m->fuse & 1) {  // STBL_FUSE bit 1: the three in one launch
         stbl_hy_attn_rope(s.qab, s.kv, s.kvs, table, nullptr, pos0, n, W.heads, h.kv_rank, h.rope, m->st);
         return;
@@ -184,11 +185,11 @@ void hy_indexer(stbl_model *m, HyLayer &W, int n, int pos0, bool write = true) {
         stbl_hy_rms_norm(s.itk, h.idx_dim, s.itk, h.idx_dim, W.idx_tknorm, n, h.idx_dim, eps, m->st);
         stbl_hy_to_bf16(W.tk + (size_t)pos0 * h.idx_dim, s.itk, n * h.idx_dim, m->st);
         const int g0 = pos0 / h.ratio, g1 = (pos0 + n) / h.ratio;  // groups whose last position is in this forward
-        stbl_pool4_keys(W.gk, W.tk, g0, g1 - g0, W.idx_kvp, W.idx_kgp, W.idx_ape, W.idx_knorm, eps, s.rope_idx, h.rope, m->st);
+        stbl_pool4_keys(W.gk, W.tk, g0, g1 - g0, W.idx_kvp, W.idx_kgp, W.idx_ape, W.idx_knorm, eps, hy_table(m, true), h.rope, m->st);
     }
     if (!most) return;
     gemv_n(m, W.idx_q, s.iq, s.qr, n, true);
-    stbl_rope_il(s.iq, (size_t)h.idx_heads * h.idx_dim, n, h.idx_heads, h.idx_dim, h.idx_dim - h.rope, h.rope, s.rope_idx, pos0, m->st);
+    stbl_rope_il(s.iq, (size_t)h.idx_heads * h.idx_dim, n, h.idx_heads, h.idx_dim, h.idx_dim - h.rope, h.rope, hy_table(m, true), pos0, m->st);
     if (!pair) gemv_n(m, W.idx_hw, s.ihw, s.x, n, true);
     stbl_hy_scale(s.ihw, (float)(pow((double)h.idx_heads, -0.5) * pow((double)h.idx_dim, -0.5)), n * h.idx_heads, m->st);
     stbl_group_score(s.gscore, s.glds, s.iq, s.ihw, W.gk, ns, most, n, h.idx_heads, m->st);
@@ -220,6 +221,7 @@ void hy_attention_mid(stbl_model *m, int il, int n, int pos0, bool log, bool wri
     const HyCfg &h = s.c;
     HyLayer &W = s.layer[il];
     const int la = h.kv_rank + h.rope;
+    hy_mm_tables(m, pos0 / h.ratio * h.ratio, pos0 + n);  // images: the rows from the first group's start (its pooled key)
     hy_attn_rope(m, W, n, pos0, W.sparse);
     if (!write) {
         int *const picks = W.picks;

@@ -112,6 +112,8 @@ class GlmResRecipe final : public Recipe {
     void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override { r.pf_back(m, p, il, j0, sn); }
     void pf_final(stbl_model *m, PfState &p, int j) override { r.pf_final(m, p, j); }
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override { return r.drafter(m, g, slot); }
+    double load_reserve_gib(const stbl_model *m, const std::string &dir) const override { return r.load_reserve_gib(m, dir); }
+    void close(stbl_model *m) override { r.close(m); }
 };
 
 // Copy of GlmRecipe::front (recipe.cu): glm_res_hc_in / glm_res_attn_pre / glm_res_attn_post for glm_hc_in / glm_attn_pre /

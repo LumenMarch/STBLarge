@@ -5513,13 +5513,275 @@ def check_prefix_disk(ckpt):
     first.state_dir = state
     r = run(lambda: chat(first, dict(req)))
     first.save_prefixes()
-    saved = sorted(os.listdir(os.path.join(state, "prefixes", first.lib_md5[:12])))
+    saved = sorted(f for f in os.listdir(first.prefix_dir()) if f.endswith(".bin"))
     same, another = second(ckpt), second(other)
     say("prefix_disk.same_checkpoint", isinstance(r, tuple) and r[1]["how"] == "fresh, prefix new" and len(saved) == 1
         and same == "fresh, prefix hit", f"saved {saved}; again: {same!r}")
     say("prefix_disk.other_checkpoint", another == "fresh, prefix new", f"another checkpoint directory: {another!r}")
     caught("prefix_disk.other_as_same", second(other, as_path=first.ckpt_path) == "fresh, prefix hit",
            "the other directory's engine told it is the first checkpoint: the snapshot is taken")
+
+
+def check_prefix_fp(ckpt):
+    """A prefix snapshot belongs to the checkpoint's weights and the engine switches it was made with (session_files.fingerprint):
+    another STBL_* switch, or a checkpoint file changed in place, makes a new one; the same again finds it."""
+    import shutil
+    state = tempfile.mkdtemp(prefix="stbl-test-prefix-fp-")
+    copy = os.path.join(tempfile.mkdtemp(prefix="stbl-test-prefix-fp-ckpt-"), "ckpt")
+    shutil.copytree(ckpt, copy)
+    req = {"messages": [SYS, {"role": "user", "content": "hi"}], "max_tokens": 4}
+
+    def once(path, env=None, fp=None):
+        old = {k: os.environ.get(k) for k in (env or {})}
+        os.environ.update(env or {})
+        try:
+            e = make_engine(path)
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+        e.state_dir = state
+        if fp:
+            e.fp = fp
+        e.prefixes.clear()
+        e.load_prefixes()
+        r = run(lambda: chat(e, dict(req)))
+        e.save_prefixes()
+        return (r[1]["how"] if isinstance(r, tuple) else r), e
+    h1, e1 = once(copy)
+    h2, e2 = once(copy)
+    h3, e3 = once(copy, {"STBL_TEST_SWITCH": "1"})
+    h4, _ = once(copy, {"STBL_STATE_DIR": state})  # a variable that does not change a state: the same snapshot
+    st = os.stat(os.path.join(copy, "config.json"))
+    os.utime(os.path.join(copy, "config.json"), ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))  # the config written again
+    h5, e5 = once(copy)
+    own = json.load(open(os.path.join(e1.prefix_dir(), "owner.json")))
+    say("prefix_fp.same_again", h1 == "fresh, prefix new" and h2 == "fresh, prefix hit" and h4 == "fresh, prefix hit", f"{h1!r}, {h2!r}, {h4!r}")
+    say("prefix_fp.switch", h3 == "fresh, prefix new" and e3.prefix_dir() != e1.prefix_dir(), f"another STBL_* switch: {h3!r}")
+    say("prefix_fp.weights", h5 == "fresh, prefix new" and e5.fp != e1.fp, f"config.json rewritten: {h5!r}")
+    say("prefix_fp.owner", own.get("model") == os.path.abspath(copy) and own.get("fp") == e1.fp and "config.json" in own.get("weights", {}),
+        f"owner.json keys {sorted(own)}")
+    h6, _ = once(copy, {"STBL_TEST_SWITCH": "1"}, fp=e5.fp)
+    caught("prefix_fp.switch_as_same", h6 == "fresh, prefix hit", "the switch left out of the fingerprint: the other switch's snapshot is taken")
+
+
+def check_prune(ckpt):
+    """At start the prefix snapshots another engine build of this model and fingerprint saved are removed, with one line; another
+    model's, another fingerprint's and the layout before owner.json are kept; with --keep-old-prefixes all are kept, with one line."""
+    import session_files
+    from unittest import mock
+
+    import serve
+    state = tempfile.mkdtemp(prefix="stbl-test-prune-")
+    other = os.path.join(tempfile.mkdtemp(prefix="stbl-test-prune-other-"), "other-checkpoint")
+    os.symlink(os.path.abspath(ckpt), other)
+    req = {"messages": [SYS, {"role": "user", "content": "hi"}], "max_tokens": 4}
+
+    def saved(path, lib=None, fp=None):
+        e = make_engine(path)
+        e.state_dir = state
+        if lib:
+            e.lib_md5 = lib
+        if fp:
+            e.fp = fp
+        run(lambda: chat(e, dict(req)))
+        e.save_prefixes()
+        return e, os.path.basename(e.prefix_dir())
+    cur, d_cur = saved(ckpt)
+    _, d_old = saved(ckpt, lib="1" * 32)
+    _, d_other = saved(other, lib="1" * 32)
+    _, d_fp = saved(ckpt, lib="1" * 32, fp="2" * 64)
+    legacy = os.path.join(state, "prefixes", "3" * 12)
+    os.makedirs(legacy)
+    open(os.path.join(legacy, "x.bin"), "wb").write(b"x")
+    root = os.path.join(state, "prefixes")
+    keep = make_engine(ckpt)
+    keep.state_dir, keep.keep_old_prefixes = state, True
+    lines = []
+    with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+        keep.load_prefixes()
+    kept_all = sorted(os.listdir(root))
+    said = [x for x in lines if "--keep-old-prefixes" in x]
+    say("prune.keep_flag", d_old in kept_all and len(kept_all) == 5 and len(said) == 1 and said[0].startswith("kept 1 prefix snapshot that another")
+        and root in said[0], f"--keep-old-prefixes: {kept_all}; {said}")
+    new = make_engine(ckpt)
+    new.state_dir = state
+    new.prefixes.clear()
+    lines = []
+    with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+        new.load_prefixes()
+    left = sorted(os.listdir(root))
+    said = [x for x in lines if "--keep-old-prefixes" in x]
+    say("prune.default_line", len(said) == 1 and said[0].startswith("removed 1 prefix snapshot that another engine build of this model saved")
+        and root in said[0], f"{said}")
+    say("prune.old_build", d_old not in left and sorted([d_cur, d_other, d_fp, "3" * 12]) == left and len(new.prefixes) == 1,
+        f"left {left}, {len(new.prefixes)} snapshot read")
+    own = os.path.join(root, d_other, "owner.json")
+    j = json.load(open(own))
+    j["model"] = os.path.abspath(ckpt)
+    json.dump(j, open(own, "w"))
+    gone = session_files.prune_prefixes(root, os.path.abspath(ckpt), cur.fp, cur.lib_md5)
+    caught("prune.owner_decides", gone == [d_other], f"a directory whose owner.json names this model: removed {gone}")
+
+
+def check_spill(ckpt):
+    """--session-disk-gib: a session past the memory budget goes to disk and the conversation goes on from it as if it had stayed
+    (the same ids as a server with room for both); past the disk budget, or with its file gone, it is fed again, the output the same."""
+    import session_files
+    from unittest import mock
+
+    import serve
+    m1 = [SYS, {"role": "user", "content": "first conversation, first question about the weather"}]
+    o1 = [SYS, {"role": "user", "content": "second conversation, a different question entirely"}]
+
+    def go(budget_gib, disk=None, lose=False):
+        e = make_engine(ckpt, budget_gib=budget_gib)
+        if disk is not None:
+            e.store.spill = session_files.Spill(os.path.join(tempfile.mkdtemp(prefix="stbl-test-spill-"), "sessions"), disk)
+        r1 = e.chat({"messages": m1, "max_tokens": 24}, "c1", None)
+        m2 = m1 + [{"role": "assistant", "content": e.tok.decode(r1[0])}, {"role": "user", "content": "and the second question"}]
+        e.chat({"messages": o1, "max_tokens": 24}, "c2", None)
+        s = e.store.get("c1")
+        spilled = bool(s and s.disk)
+        if lose and spilled:
+            os.remove(s.disk[0])
+        r2 = e.chat({"messages": m2, "max_tokens": 24}, "c1", None)
+        return r2[0], r2[1]["how"], spilled, e
+    want, how_ref, _, _ = go(0.5)
+    tiny = 1500 / 2**30  # room for one conversation's state
+    got, how, spilled, e = go(tiny, disk=1 << 20)
+    files = sorted(os.listdir(e.store.spill.dir))  # c1's read back and removed; c2's written when c1 took the room
+    say("spill.resumed", spilled and how == "resumed" and got == want and e.store.spill.counts["spill_loads"] == 1 and len(files) == 1
+        and e.store.get("c2").disk is not None and e.store.spill.used == e.store.get("c2").disk[1],
+        f"spilled {spilled}, then {how!r} (with room: {how_ref!r}), ids equal {got == want}, counts {e.store.spill.counts}, files {files}")
+    got2, how2, sp2, e2 = go(tiny, disk=16)
+    say("spill.past_disk_budget", sp2 is False and how2 != "resumed" and got2 == want and e2.store.spill.used == 0,
+        f"disk budget 16 B: {how2!r}, ids equal {got2 == want}, on disk {e2.store.spill.used} B")
+    got3, how3, sp3, e3 = go(tiny, disk=1 << 20, lose=True)
+    say("spill.file_gone", sp3 and got3 == want and e3.store.spill.counts["spill_lost"] == 1, f"{how3!r}, ids equal {got3 == want}, {e3.store.spill.counts}")
+    got4, how4, _, _ = go(tiny)
+    caught("spill.without", how4 != "resumed", f"without --session-disk-gib the conversation was dropped: {how4!r}")
+    root = os.path.join(tempfile.mkdtemp(prefix="stbl-test-spill-gone-"), "sessions")
+    os.makedirs(os.path.join(root, "999999999"))  # (a process id no process has)
+    open(os.path.join(root, "999999999", "1.state"), "wb").write(b"x" * 3000)
+    sp = session_files.Spill(root, 1 << 20)
+    say("spill.cleared", sp.cleared == [1, 3000] and not os.path.exists(os.path.join(root, "999999999")) and serve.size_text(3000) == "3 KiB",
+        f"a gone process's states removed at start: {sp.cleared}, said as {serve.size_text(3000)}")
+    lines = []
+    with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+        dflt = [serve.session_disk(None, 1), serve.session_disk(None, 4), serve.session_disk(0.0, 1), serve.session_disk(2.0, 4)]
+    say("spill.default", dflt[0] == (16.0, None) and dflt[1] == (0.0, None) and dflt[2] == (0.0, None) and dflt[3][1] is not None
+        and len(lines) == 1 and "--parallel N" in lines[0], f"unset: {dflt[0]}, unset with --parallel 4: {dflt[1]} ({lines}), 0: {dflt[2]}, 2 with --parallel 4: {dflt[3]}")
+
+
+def flip_token_byte(path):
+    """One byte of a saved stand-in state changed, in the middle of its token ids (its header and length unchanged)."""
+    b = bytearray(open(path, "rb").read())
+    k = int.from_bytes(b[8:16], "little")
+    i = 16 + 4 * (k // 2)
+    b[i] ^= 1
+    open(path, "wb").write(bytes(b))
+
+
+def check_checksums(ckpt):
+    """The files kept across restarts carry their sha256: a prefix snapshot whose bytes changed (its header and length as they were)
+    is not used and the prefix is prefilled again, the output as with no snapshot; a /slots save likewise is refused (400, save it
+    again); each says so in a line. A snapshot saved before the checksum is not used (prefilled again, then saved with one); a
+    /slots save from before it is restored as it is, with a line."""
+    import hashlib
+    from unittest import mock
+
+    import serve
+    import session_files
+    req = {"messages": [SYS, {"role": "user", "content": "hi there"}], "max_tokens": 8}
+    want = chat(make_engine(ckpt), dict(req))[0]  # no snapshot anywhere: the output a snapshot must not change
+    state = tempfile.mkdtemp(prefix="stbl-test-sums-")
+
+    def engine(lines):
+        e = make_engine(ckpt)
+        e.state_dir = state
+        e.prefixes.clear()
+        with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+            e.load_prefixes()
+        return e
+    first = make_engine(ckpt)
+    first.state_dir = state
+    chat(first, dict(req))
+    first.save_prefixes()
+    d = first.prefix_dir()
+    own = json.load(open(os.path.join(d, "owner.json")))
+    bins = sorted(f for f in os.listdir(d) if f.endswith(".bin"))
+    ok_saved = len(bins) == 1 and own.get("sha256", {}).get(bins[0][:-4]) == session_files.sha256_of(np.fromfile(os.path.join(d, bins[0]), np.uint8))
+    flip_token_byte(os.path.join(d, bins[0]))
+    sums = own["sha256"]
+    with mock.patch.object(session_files, "sha256_of", lambda buf: sums[bins[0][:-4]]):  # counter-example: the check skipped
+        e2 = engine([])
+        out2, st2 = chat(e2, dict(req))
+    caught("sums.prefix_unchecked", st2["how"] == "fresh, prefix hit" and out2 != want,
+           f"without the check the changed snapshot is used: {st2['how']!r}, ids equal {out2 == want}")
+    lines = []
+    e = engine(lines)
+    n_read = len(e.prefixes)
+    out, st = chat(e, dict(req))
+    said = [x for x in lines if "does not match its checksum" in x and bins[0] in x]
+    gone = not os.path.exists(os.path.join(d, bins[0]))
+    say("sums.prefix_changed", ok_saved and n_read == 0 and len(said) == 1 and "removed" in said[0] and gone and st["how"] == "fresh, prefix new"
+        and out == want, f"saved with its sha256 {ok_saved}; after one byte changed: {n_read} read, file removed {gone}, {said}, {st['how']!r}, "
+        f"ids equal {out == want}")
+    first.save_prefixes()  # (the snapshot written again as it was saved)
+    own = json.load(open(os.path.join(d, "owner.json")))
+    own.pop("sha256")  # a snapshot saved before the checksum
+    json.dump(own, open(os.path.join(d, "owner.json"), "w"))
+    lines = []
+    e3 = engine(lines)
+    out3, st3 = chat(e3, dict(req))
+    e3.save_prefixes()
+    e4 = engine([])
+    out4, st4 = chat(e4, dict(req))
+    said3 = [x for x in lines if "has no checksum" in x and bins[0] in x]
+    say("sums.prefix_old_file", len(said3) == 1 and st3["how"] == "fresh, prefix new" and out3 == want and st4["how"] == "fresh, prefix hit"
+        and out4 == want, f"{said3}; then {st3['how']!r}, saved with its checksum: next start {st4['how']!r}, ids equal {out3 == want and out4 == want}")
+    # /slots saves
+    eng = make_engine(ckpt)
+    h = Http(eng)
+    keep_dir = serve.Handler.slot_dir
+    serve.Handler.slot_dir = os.path.join(tempfile.mkdtemp(prefix="stbl-test-sums-slots-"), "slots")
+    try:
+        m1 = [SYS, {"role": "user", "content": "first question"}]
+        c, r1 = h.post("/v1/chat/completions", {"messages": m1, "max_tokens": 12, "conversation_id": "c1"})
+        m2 = m1 + [r1["choices"][0]["message"], {"role": "user", "content": "second question"}]
+        ref = make_engine(ckpt)
+        ref.chat({"messages": m1, "max_tokens": 12}, "r1", None)
+        want2 = ref.chat({"messages": m2, "max_tokens": 12}, "r1", None)[0]
+        c1, _ = h.post("/slots/c1?action=save", {"filename": "s1"})
+        base = os.path.join(serve.Handler.slot_dir, "s1")
+        rec = json.load(open(base + ".json"))
+        good = open(base + ".state", "rb").read()
+        flip_token_byte(base + ".state")
+        lines = []
+        with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+            c2, e2r = h.post("/slots/c2?action=restore", {"filename": "s1"})
+        said = [x for x in lines if "does not match its checksum" in x and base in x]
+        say("sums.slot_changed", c1 == 200 and rec["session"].get("state_sha256") == hashlib.sha256(good).hexdigest() and c2 == 400
+            and "does not match its checksum: save it again" in e2r["error"]["message"] and len(said) == 1 and eng.store.get("c2") is None,
+            f"save {c1}, sha256 recorded {rec['session'].get('state_sha256', '')[:12]}; after one byte changed: restore {c2} "
+            f"{e2r.get('error', {}).get('message', '')[:90]!r}, {said}")
+        with mock.patch.object(session_files, "sha256_of", lambda buf: rec["session"]["state_sha256"]):  # counter-example: unchecked
+            c3, _ = h.post("/slots/c3?action=restore", {"filename": "s1"})
+            c, r3 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 12, "conversation_id": "c3", "stbl_ids": True})
+        caught("sums.slot_unchecked", c3 == 200 and r3["stbl"]["ids"] != want2, f"without the check: restore {c3}, ids equal {r3['stbl']['ids'] == want2}")
+        open(base + ".state", "wb").write(good)
+        rec["session"].pop("state_sha256")  # a save from before the checksum
+        json.dump(rec, open(base + ".json", "w"))
+        lines = []
+        with mock.patch.object(serve, "log", lambda msg: lines.append(msg)):
+            c4, _ = h.post("/slots/c4?action=restore", {"filename": "s1"})
+        c, r4 = h.post("/v1/chat/completions", {"messages": m2, "max_tokens": 12, "conversation_id": "c4", "stbl_ids": True})
+        said4 = [x for x in lines if "has no checksum" in x and base in x]
+        say("sums.slot_old_file", c4 == 200 and len(said4) == 1 and r4["stbl"]["how"] == "resumed" and r4["stbl"]["ids"] == want2,
+            f"restore {c4}, {said4}, then {r4['stbl']['how']!r}, ids equal {r4['stbl']['ids'] == want2}")
+    finally:
+        serve.Handler.slot_dir = keep_dir
+        h.close()
 
 
 def main():
@@ -5542,7 +5804,8 @@ def main():
               "resume_models": check_resume_models, "session_files": check_session_files,
               "mid_system": check_mid_system,
               "queue": check_queue, "stream_end": check_stream_end, "native_ids": check_native_ids,
-              "prefix_disk": check_prefix_disk}
+              "prefix_disk": check_prefix_disk, "prefix_fp": check_prefix_fp, "prune": check_prune, "spill": check_spill,
+              "sums": check_checksums}
     with contextlib.redirect_stderr(open(os.devnull, "w")):  # serve's log lines
         for name, fn in groups.items():
             if not a.only or name in a.only.split(","):

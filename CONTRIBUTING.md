@@ -115,6 +115,8 @@ python3 stbl/test_serve.py
 python3 stbl/test_serve_conc.py
 python3 stbl/test_cli_run.py
 python3 stbl/test_vision.py
+python3 stbl/test_vision_serve.py
+python3 stbl/test_cli_images.py
 python3 stbl/test_doctor.py
 python3 stbl/test_cluster_key.py
 ```

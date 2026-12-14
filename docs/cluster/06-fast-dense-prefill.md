@@ -103,6 +103,10 @@ tensor cores), and 6.8 s of mHC mixes, RoPE, quantization and conversions around
 | `stbl/core/prefill.h` | `PfState::t2`: the same time by 21 finer parts, printed on a line of its own |
 | `stbl/core/engine_api.cu`, `stbl/stbl.h` | `stbl_prefill_fast` |
 | `stbl/serve.py` | `--prefill exact\|fast` |
+| `stbl/core/pf_fast.cu` (other models) | `pff_bf16`, `pff_wv12`, `pff_f11`, `pff_mx8`; the conversion kernels `k_pff_wv12_f32`, `k_pff_mx8_bf16` |
+| `stbl/models/hy_v4_flash/prefill.cu`, `res_copy_pf.cu`, `res2_copy_pf.cu` | `hy_pff`, `hy_pf_bf16`: the BF16 and wv12 products of the layer-wise prefill ask the fast path first |
+| `stbl/models/glm5_next/prefill.cu`, `res_copy_pf.cu` | `glm_pf_gemv`: the KDA projections' BF16 products, and the wv12 ones, ask the fast path first |
+| `stbl/models/qwen4_exp/prefill_fast.cu` (new), `prefill.cu`, `model.cuh` | the prefill's copies of a sub-chunk's steps, whose products (`qw_pf_lin`, `qw_pf_lin_group`) ask the fast path first; the decode path's functions are unchanged |
 | `stbl/core/optlib.h`, `stbl/core/optlib.cu` (new), `stbl/model.cu`, `stbl/prefill.cuh` | cuBLAS as an optional library: found by its header at build time, opened at run time (see Limits); the includes. The Makefile is unchanged |
 
 ## Limits
@@ -122,8 +126,10 @@ tensor cores), and 6.8 s of mHC mixes, RoPE, quantization and conversions around
   free memory and up to 1.3 GiB of the engine was swapped out without that room. A fast mode switched on later
   (`stbl_prefill_fast`) has no such room unless `STBL_CACHE_RESERVE_GIB` leaves it.
 - **Modes:** `STBL_PF_FAST` takes 0, 1 or 2; another value stops the prefill with an error.
-- **DeepSeek-V4.1-Flash only.** Only its recipe sends linears through `pf_linear` and `pff_grouped_fp8`; on the other
-  models a fast mode changes nothing but sets up cuBLAS and the arena. It was run on DeepSeek-V4.1-Flash-1017 only.
+- **Models.** DeepSeek-V4.1-Flash sends its FP8 and BF16 linears (`pf_linear`, `pff_grouped_fp8`); Hy4-flash and
+  GLM-5.3-Flash their BF16 linears (BF16 or wv12, the wv12 decoded to F32 in the arena); the Qwen recipe its MXFP8
+  projections (mode 1 on, as BF16 GEMMs on the exact BF16 values of the weights and of the inputs quantized by the model's
+  own rule) and its BF16, F11 and wv12 matrices (mode 2). GLM-5.3-Flash's FP8 linears keep their exact tensor-core GEMM.
 - **The routers, the mHC mixes and the direct `stbl_pf_strided` calls** other than `wo_a` still use the exact kernels.
 - **A pass of fewer than 32 positions**, a linear whose converted weights do not fit the arena, and FP8 shapes that are
   not multiples of 32 take the exact kernels.

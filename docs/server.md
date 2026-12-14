@@ -10,6 +10,12 @@
 - `/health` answers 503 while the model loads, then `{"status": "ok", "ok": true}`. When `stblarge serve` runs without some of the model's converted copies (too little free space or a directory that cannot be written to make them, a copy that does not fit the checkpoint, another `stblarge` making them, a copy's switch set to 0, or a conversion stopped part of the way), it is slower than with them, and `/health` adds a `warning` that names those copies and each reason.
 - `/metrics` answers in the Prometheus text format. It adds histograms with the prefix `stblarge:`: time to the first token, time in the queue, end-to-end time, prefill and decode time and speed per turn, prompt and generated tokens per turn, and tokens confirmed per verification. It also counts speculative decoding: drafts, draft tokens, accepted tokens, and acceptances and acceptance rate at each draft position. The older lines keep the prefix `stblarge_`, and with `--parallel`, `stblarge_requests_running` is added.
 
+## Conversations and prefixes kept between requests
+
+- Idle conversations' engine states are kept in host memory, up to `--session-budget-gib` (default 2). Past it, the least recently used state goes to disk in `--state-dir`, up to `--session-disk-gib` (default 16), and is read back when the conversation goes on. With `--session-disk-gib 0`, and with `--parallel` above 1, it is dropped instead, and the conversation is fed whole again when it goes on. With `--parallel` above 1, a `--session-disk-gib` above 0 is refused at start.
+- A new conversation whose first message is a system message (with its tools) restores a saved state of that prefix, kept across restarts in `--state-dir`. A saved state belongs to its engine build, its checkpoint's weights and config, and the `STBL_*` variables it was made with. At start, the prefix snapshots another engine build of the same model and variables saved are removed, with a line that says how many, how large and where; `--keep-old-prefixes` keeps them.
+- Prefix snapshots and `/slots` saves are written with a checksum. A prefix snapshot that does not match its checksum is removed and the prefix is prefilled again. A `/slots` save that does not match its checksum is a 400, and the conversation stays as it was; a save written before checksums is restored as it is, with a line.
+
 ## Parameters in a request
 
 `thinking_mode`, `thinking_budget`, `draft_accept_ratio`, `context_shift`, and `conversation_id` are this engine's own.

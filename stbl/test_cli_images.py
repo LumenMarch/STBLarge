@@ -11,7 +11,7 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
   files      what is sent: an image; a symlink to one; 0 bytes, image extension but not an image, a directory, no read
              permission (refused with why, nothing sent); an image without an image extension, a dangling link, a missing file
              (text, nothing said); a non-UTF-8 name; 1 x 1; 4096 x 4096 (the processor's largest) through a whole turn; 4097 x
-             4096 and a file over 32 MiB of base64 (refused with serve's words, the big one not read); animated GIF (refused
+             4096 (sent, resized as the official processor does); a file over 32 MiB of base64 (refused with serve's words, not read); animated GIF (refused
              before decoding); CMYK, 16-bit, alpha, EXIF-rotated, an APNG (sent: what they decode to is serve's)
   message    the content = [images in order, the text without their paths]; 20 images in one line; the same picture twice
   chat       turns with images and text in one conversation = Engine.chat on the same messages; /save, the picture deleted,
@@ -44,6 +44,7 @@ import sys
 import tempfile
 import time
 import tracemalloc
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 THIS = os.path.abspath(__file__)
@@ -310,6 +311,30 @@ P4 = chat_cli.Pictures(Q4)
 PA = chat_cli.Pictures(ABL)
 say("models: the original, the 4-bit and the abliterated 4-bit checkpoints take images (images_checked)",
     PX.why is None and P4.why is None and PA.why is None, (PX.why, P4.why, PA.why))
+# the processor settings come from the model's vision module (image_config): a model whose file is processor_config.json (Hy4-flash,
+# GLM-5.3-Flash) takes the terminal's images too
+PCK = ckpt_dir("ckpt-processor-config", files=("chat_template.jinja",))
+open(os.path.join(PCK, "processor_config.json"), "w").write(open(os.path.join(CK, "preprocessor_config.json")).read())
+_VM0 = model_registry.vision_module(CK)
+_PVM = types.SimpleNamespace(VP=_VM0.VP, missing=lambda ck: None, image_config=lambda ck: _VM0.VP.Config(json.load(open(os.path.join(ck, "processor_config.json"))),
+                                                                              json.load(open(os.path.join(ck, "config.json")))["image_token_id"]))
+_vm_real = model_registry.vision_module
+with patched(model_registry, "vision_module", lambda ck: _PVM if os.path.realpath(ck) == os.path.realpath(PCK) else _vm_real(ck)):
+    PP = chat_cli.Pictures(PCK)
+    pp_r = run(lambda: PP.message(f"look {P['a.png']}"))
+say("models: a vision module's own settings file (processor_config.json): the terminal takes the image, not the text",
+    PP.why is None and isinstance(pp_r, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in pp_r),
+    (PP.why, repr(pp_r)[:160]))
+# a vision_pre with its own sizes (picture(raw, cfg): GLM-5.3-Flash's canvas) gives the line's numbers; one without: smart_resize's
+_PVP = types.SimpleNamespace(**{k: getattr(_VM0.VP, k) for k in dir(_VM0.VP) if not k.startswith("__")},
+                             picture=lambda raw, c: (*_VM0.VP.check(raw, c.max_px), 112, 56, 8))
+_PVM2 = types.SimpleNamespace(VP=_PVP, missing=_PVM.missing, image_config=_PVM.image_config)
+with patched(model_registry, "vision_module", lambda ck: _PVM2 if os.path.realpath(ck) == os.path.realpath(PCK) else _vm_real(ck)):
+    pq_r = run(lambda: chat_cli.Pictures(PCK).take(P["a.png"]))
+px_r = run(lambda: PX.take(P["a.png"]))
+say("models: a vision_pre's own picture() gives the terminal's sizes; Qwen's smart_resize otherwise",
+    isinstance(pq_r, tuple) and "resized to 112 x 56: 8 image tokens" in pq_r[1] and isinstance(px_r, tuple) and ": 8 image tokens" not in px_r[1],
+    (repr(pq_r)[-80:], repr(px_r)[-80:]))
 
 
 def msg(text, pics=None, extra=()):
@@ -445,9 +470,8 @@ r, said = msg(f"{P['cap.png']} what")
 say("files: 4096 x 4096: sent (16384 image tokens)", isinstance(r, list) and "(4096 x 4096 pixels, resized to 4096 x 4096: 16384 image tokens)" in said, said.strip())
 CAP_CONTENT = r
 r, said = msg(f"{P['over.png']} what")
-serve_err = run(lambda: V.REAL["load"](V.url(open(P["over.png"], "rb").read()), PX.cfg.max_px))
-say("files: 4097 x 4096: refused with serve's words, nothing sent", isinstance(r, ValueError) and str(r) == f"'{P['over.png']}': {serve_err}"
-    and "over the 16777216" in str(r), f"{r} | serve: {serve_err}")
+say("files: 4097 x 4096: sent, resized as the official processor does (4096 x 4096, 16384 image tokens)", isinstance(r, list)
+    and "(4097 x 4096 pixels, resized to 4096 x 4096: 16384 image tokens)" in said, said.strip())
 READ = [0]
 real_open = open
 
@@ -825,8 +849,9 @@ say("--image: with the first message, before the images it names; not with the n
 g = run(lambda: PX.given([P["fake.png"]]))
 g2 = run(lambda: PX.given([os.path.join(IMG, "missing.png")]))
 g3 = run(lambda: PX.given([P["over.png"]]))
-say("--image: not an image / no such file / over the pixels: refused with why", isinstance(g, ValueError) and "not a PNG" in str(g)
-    and isinstance(g2, ValueError) and "no such file" in str(g2) and isinstance(g3, ValueError) and "over the 16777216" in str(g3), f"{g} | {g2} | {g3}")
+say("--image: not an image / no such file: refused with why; 4097 x 4096 taken (resized as the official processor does)",
+    isinstance(g, ValueError) and "not a PNG" in str(g) and isinstance(g2, ValueError) and "no such file" in str(g2)
+    and not isinstance(g3, Exception), f"{g} | {g2} | {g3!r}"[:300])
 
 # ---------------------------------------------------------------- libs: torch missing
 VP = VMOD.VP
@@ -839,7 +864,7 @@ try:
         e = engine()
         c = new_chat(e)
         ok_t, _, err_t = send(c, f"{P['a.png']} what")
-        with patched(chat_cli, "pip_hint", str):
+        with patched(VP, "PIP_GROUP", None):  # a model without its dependency group: no command
             ok_t2, _, err_t2 = send(new_chat(engine()), f"{P['a.png']} what")
         g = run(lambda: PX.given([P["a.png"]]))
 finally:
@@ -851,7 +876,8 @@ finally:
     VP._LIBS = None
 say("libs: torch missing: serve's words and a pip command, nothing sent", not ok_t and "images need torch and torchvision" in err_t
     and "-m pip install -e '.[qwen-images]'" in err_t and c.msgs == [] and isinstance(g, ValueError) and "images need" in str(g), err_t.strip())
-caught("libs counter-example: no pip command", "pip install" not in err_t2, err_t2.strip()[-80:])
+caught("libs counter-example: a model without its dependency group: the refusal names what is missing, no command",
+       "pip install" not in err_t2 and "images need torch and torchvision" in err_t2, err_t2.strip()[-80:])
 os.environ["STBL_IMAGE_BACKEND"] = "pil"
 VP._LIBS = None
 try:
@@ -1013,7 +1039,11 @@ t = term(NV, "--image", P["a.png"], "-p", "describe")
 rc = t.wait(60)
 say("terminal: --image on a model without images: exit 2 before the load, why and which models take images", rc == 2
     and "has no vision part" in t.text and "Models that take images" in t.text and "loaded" not in t.text, f"rc {rc}; {time.monotonic() - t0:.1f} s; {t.text[-240:]!r}")
-for name, words in [("over.png", "over the 16777216"), ("fake.png", "not a PNG, JPEG, GIF or WebP"), ("trunc.png", "image: cannot decode")]:
+t = term(CK, "-p", f"what about {P['over.png']}")
+rc = t.wait(60)
+say("terminal: -p with over.png (4097 x 4096): taken, resized to 4096 x 4096 as the official processor does, answered", rc == 0
+    and "resized to 4096 x 4096: 16384 image tokens" in t.text and " loaded" in t.text, f"rc {rc}; {t.text[-200:]!r}")
+for name, words in [("fake.png", "not a PNG, JPEG, GIF or WebP"), ("trunc.png", "image: cannot decode")]:
     t = term(CK, "-p", f"what about {P[name]}")
     rc = t.wait(60)
     say(f"terminal: -p with {name}: serve's words before the model is loaded, exit 1", rc == 1 and words in t.text and " loaded" not in t.text,

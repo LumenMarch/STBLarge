@@ -24,12 +24,15 @@ QW_ARCHA_OBJS = $(QW_ARCHA_SRCS:.cu=.o)
 # the Qwen vision tower's units: linked after everything else (core/leaf.cu, core/sample.cu, core/conc_rows.cu, core/upload_stage.cpp
 # and DeepSeek-V4.1's VISION_LAST included), so that the code before keeps its place; the tiled attention's (STBL_QV_ATTN) last of them
 QW_VISION_LAST = models/qwen4_exp/vision_tower.cpp models/qwen4_exp/vision_mm.cpp models/qwen4_exp/kernels_vision.o models/qwen4_exp/kernels_vattn.cu
+# Hy4-flash's vision tower (its host unit and kernels) and its images' RoPE rows: after the Qwen tower's units and LEDGER_LAST, before
+# GLM_VISION_LAST
+HY_VISION_LAST = models/hy_v4_flash/vision_tower.cpp models/hy_v4_flash/kernels_hvision.cu models/hy_v4_flash/kernels_mrope.cu
 QW_LINK = $(filter-out $(QW_ARCHA_SRCS) $(QW_VISION_LAST),$(QW_LAST)) $(filter-out $(QW_VISION_LAST),$(QW_ARCHA_OBJS))
-KERNEL_SRCS = $(filter-out $(KERNEL_LAST) $(XSUM_LAST) $(QW_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
+KERNEL_SRCS = $(filter-out $(KERNEL_LAST) $(XSUM_LAST) $(QW_LAST) $(HY_VISION_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
 KERNEL_HDRS = $(wildcard ops/*.cuh)
 # a recipe's host-only compile units (models/<model_type>/*.cpp: load-time state a switch keeps out of model.cu), compiled by the
 # same nvcc command and flags as safetensors.cpp and linked last, after the kernels
-RECIPE_HOST = $(filter-out $(QW_LAST),$(wildcard models/*/*.cpp))
+RECIPE_HOST = $(filter-out $(QW_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST),$(wildcard models/*/*.cpp))
 # STBL_GDEC's GPU side and its x64 layout on the CPU (on by default with an x64 directory, STBL_GDEC_AUTO; core/gdec_store.cu is its engine side): compile units of their own,
 # after everything else
 GDEC_LAST = gdec.cu gdec_cpu.o p7c.cu kc10_gpu.o kc10_engine.o
@@ -62,8 +65,14 @@ CONC_LAST = core/conc_rows.cu
 UPLOAD_LAST = core/upload_stage.cpp
 # DeepSeek-V4.1 pure-CUDA vision encoder (ViT + Aligner; cuBLAS opened lazily via dlopen, nothing linked) and its attention: linked last
 VISION_LAST = models/deepseek_v41/vision_cuda.cu models/deepseek_v41/vision_attn.cu
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LAST) $(QW_ARCHA_OBJS) $(UPLOAD_LAST) $(VISION_LAST)
-	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LINK) $(LEAF_LAST) $(SAMPLE_LAST) $(CONC_LAST) $(UPLOAD_LAST) $(VISION_LAST) $(QW_VISION_LAST) -o $@ -lcuda -Xlinker --no-undefined
+# the ledger of model.cu's device and pinned host buffers that stbl_close frees (core/close_ledger.h; host only): linked after the
+# Qwen tower's units
+LEDGER_LAST = core/close_ledger.cpp
+# GLM-5.3-Flash's vision tower (models/glm5_next/vision.h; its kernels and its host object): linked after every other unit, the
+# Qwen tower's included (it calls that tower's RoPE, attention and GELU), so that the code before keeps its place
+GLM_VISION_LAST = models/glm5_next/vision_kernels.cu models/glm5_next/vision_tower.cpp
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LAST) $(QW_ARCHA_OBJS) $(UPLOAD_LAST) $(VISION_LAST) $(LEDGER_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST) models/glm5_next/vision.h
+	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LINK) $(LEAF_LAST) $(SAMPLE_LAST) $(CONC_LAST) $(UPLOAD_LAST) $(VISION_LAST) $(QW_VISION_LAST) $(LEDGER_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST) -o $@ -lcuda -Xlinker --no-undefined
 
 # STBL_ENT's decode inner loop (the reader's hot path): built by the host compiler at -O3 on its own (through nvcc it would get
 # -O2 and the decode would not inline: 1.13 against 4.02 GB/s a thread, a decode benchmark, 11-24); no -march / -mcpu (no difference)

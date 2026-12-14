@@ -23,6 +23,8 @@ struct PfTmp {
     long n = 0, fell = 0;            // prefills by this path, prefills that fell back to borrowing
 };
 
+void pft_free(PfTmp *t) { delete t; }
+
 uint64_t pft_band_at(const PfTmp &t, int b) { return t.tail_at + (uint64_t)b * t.band; }
 uint64_t pft_band_len(const PfTmp &t, int b) { return std::min<uint64_t>(t.band, t.sz - pft_band_at(t, b)); }
 

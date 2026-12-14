@@ -145,6 +145,10 @@ int stbl_pf_xbatch_dense(int dec, float *y, const void *w, const void *rec, cons
 // (one line on stderr each); a value set is used as is.
 void stbl_pf_hy4_defaults(void);
 
+// ---- images (kernels_mrope.cu): the RoPE rows [rows][rope / 2][cos, sin] of 3-D positions pos3 [rows][3] (device) from a text
+// table cs (stbl_rope_table_il's layout); lh, lw: 3 x mrope_section[1], 3 x mrope_section[2]
+void stbl_hy_mrope_rows(float *dst, const float *cs, const int *pos3, int rows, int rope, int lh, int lw, cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif

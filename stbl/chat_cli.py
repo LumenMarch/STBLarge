@@ -17,7 +17,6 @@ message (Pictures); --image PATH sends one with the first message.
 
 import base64
 import faulthandler
-import json
 import os
 import re
 import signal
@@ -197,15 +196,9 @@ def candidates(text):
 
 
 def pip_hint(e):
-    """A ValueError's words; for missing image libraries ("images need torch and torchvision (...)"), the command that installs them:
-    torch or torchvision through the qwen-images group of pyproject.toml, Pillow alone (STBL_IMAGE_BACKEND=pil) by its name."""
-    s = str(e)
-    if not s.startswith("images need "):
-        return s
-    names = s[len("images need "):].partition(" (")[0].split(" and ")
-    if {"torch", "torchvision"} & set(names):
-        return s + f"; to install them, from the top of the repository: {sys.executable} -m pip install -e '.[qwen-images]'"
-    return s + f"; to install them: {sys.executable} -m pip install " + " ".join(n.lower() for n in names)
+    """A ValueError's words; missing image libraries' refusals carry their install command already (vision_decode.install_hint: the
+    model's dependency group, or Pillow by its name; a model without a group: no command)."""
+    return str(e)
 
 
 class Pictures:
@@ -219,10 +212,9 @@ class Pictures:
         self.why = model_registry.images_refused(ckpt)
         if self.why is None:
             try:
-                self.VP = model_registry.vision_module(ckpt).VP
-                cfg = json.load(open(os.path.join(ckpt, "config.json")))
-                self.cfg = self.VP.Config(json.load(open(os.path.join(ckpt, "preprocessor_config.json"))), cfg["image_token_id"])
-            except (OSError, KeyError, TypeError, ValueError) as e:  # text still goes
+                vm = model_registry.vision_module(ckpt)
+                self.VP, self.cfg = vm.VP, vm.image_config(ckpt)  # the model's image processor settings, from its own file
+            except (OSError, KeyError, TypeError, ValueError, AttributeError) as e:  # text still goes (AttributeError: a vision module without image_config)
                 self.why = f"its image processor's settings do not read ({type(e).__name__}: {e})"
 
     def probe(self, p):
@@ -252,13 +244,16 @@ class Pictures:
             with open(p, "rb") as f:
                 raw = f.read()
             VP.check_b64(4 * ((len(raw) + 2) // 3))
-            w, h = VP.check(raw, c.max_px)
-            rh, rw = VP.smart_resize(h, w, c.patch * c.merge, c.min_px, c.max_px)
+            if hasattr(VP, "picture"):  # the model's own sizes: picture(raw, cfg) -> (w, h, resized w, resized h, image tokens)
+                w, h, rw, rh, n = VP.picture(raw, c)
+            else:
+                w, h = VP.check(raw, c.max_px)
+                rh, rw = VP.smart_resize(h, w, c.patch * c.merge, c.min_px, c.max_px)
+                n = VP.image_tokens((1, rh // c.patch, rw // c.patch), c)
         except OSError as e:
             raise ValueError(f"'{p}': {e.strerror or type(e).__name__}") from None
         except ValueError as e:
             raise ValueError(f"'{p}': {e}") from None
-        n = VP.image_tokens((1, rh // c.patch, rw // c.patch), c)
         kind = "png" if raw[:4] == b"\x89PNG" else "gif" if raw[:3] == b"GIF" else "webp" if raw[:4] == b"RIFF" else "jpeg"
         part = {"type": "image_url", "image_url": {"url": f"data:image/{kind};base64," + base64.b64encode(raw).decode()}}
         return part, f"Added image '{p}' ({w} x {h} pixels, resized to {rw} x {rh}: {n} image tokens)"
@@ -811,6 +806,7 @@ def run(srv, eng, ckpt, a, think, prompt):
     c = Chat(srv, eng, ckpt, a, think)
     if prompt is not None:
         ok = c.answer(prompt, content=getattr(a, "content", None))
+        srv.close_images(eng)
         eng.lib.stbl_close(eng.m)
         if not ok:
             sys.exit(1)
@@ -818,4 +814,5 @@ def run(srv, eng, ckpt, a, think, prompt):
     try:
         c.repl()
     finally:
+        srv.close_images(eng)
         eng.lib.stbl_close(eng.m)

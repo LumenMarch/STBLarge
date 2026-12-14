@@ -22,6 +22,17 @@ struct PfFast {
 };
 PfFast g_pff;
 
+// When no model is open (stbl_ledger_on_idle): the cuBLAS handle, the arena and the converted input freed, the mode kept (the next
+// pass's pff_layer makes them again). They belong to the process, not to a model: allocated around the ledger.
+void pff_idle() {
+    if (g_pff.h) cublasDestroy(g_pff.h);
+    if (g_pff.arena) (cudaFree)(g_pff.arena);
+    if (g_pff.x16) (cudaFree)(g_pff.x16);
+    const int mode = g_pff.mode;
+    g_pff = PfFast();
+    g_pff.mode = mode;
+}
+
 __global__ void k_pff_fp8_bf16(__nv_bfloat16 *d, const uint8_t *w, const uint8_t *s, int rows, int k) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * k) return;
@@ -60,13 +71,14 @@ void pff_set(int mode) {
         const size_t cap = (size_t)((g && g[0] ? atof(g) : 2.0) * (1 << 30));
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS did not start");
-        if (cudaMalloc(&g_pff.arena, cap) != cudaSuccess) {
+        if ((cudaMalloc)(&g_pff.arena, cap) != cudaSuccess) {  // (the process's, not a model's: not the ledger's; pff_idle frees it)
             cudaGetLastError();
             char why[160];
             snprintf(why, sizeof why, "STBL_PF_FAST: no device memory for its %.1f GiB arena (STBL_PF_FAST_GIB)", cap / (double)(1 << 30));
             throw std::runtime_error(why);
         }
         g_pff.h = h, g_pff.cap = cap;
+        stbl_ledger_on_idle(pff_idle);
         fprintf(stderr, "stbl: STBL_PF_FAST=%d: the prefill's dense linears through tensor-core GEMMs (not bit for bit the decode "
                 "path; arena %.1f GiB)\n", mode, g_pff.cap / (double)(1 << 30));
     }
@@ -92,8 +104,10 @@ int pff_mode() {
     return g_pff.mode;
 }
 
-// A layer begins: its predecessor's converted weights go (once the kernels that read them have run).
+// A layer begins: its predecessor's converted weights go (once the kernels that read them have run). A fast mode whose handle and
+// arena pff_idle freed (every model closed since) gets them again here, at a pass's first layer.
 void pff_layer(stbl_model *m) {
+    if (g_pff.mode > 0 && !g_pff.h) pff_set(g_pff.mode);
     if (!pff_mode() || !g_pff.used) return;
     CK(cudaStreamSynchronize(m->st));
     g_pff.used = 0, g_pff.w.clear();
@@ -131,9 +145,9 @@ bool pff_linear(stbl_model *m, const Linear &l, float *y, const float *x, int n,
         const size_t xn = (size_t)n * l.k;
         if (xn > g_pff.x16_cap) {
             CK(cudaStreamSynchronize(st));
-            if (g_pff.x16) CK(cudaFree(g_pff.x16));
+            if (g_pff.x16) CK((cudaFree)(g_pff.x16));
             g_pff.x16_cap = xn * 2;
-            CK(cudaMalloc(&g_pff.x16, g_pff.x16_cap * 2));
+            CK((cudaMalloc)(&g_pff.x16, g_pff.x16_cap * 2));
         }
         k_pff_f32_bf16<<<(unsigned)((xn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)g_pff.x16, x, xn);
         rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, l.rows, n, l.k, &one, w16, CUDA_R_16BF, l.k, g_pff.x16, CUDA_R_16BF, l.k, &zero, y,
@@ -181,9 +195,9 @@ bool pff_grouped_fp8(stbl_model *m, float *y, const void *w, const void *s, cons
     }
     if (xn > g_pff.x16_cap) {
         CK(cudaStreamSynchronize(st));
-        if (g_pff.x16) CK(cudaFree(g_pff.x16));
+        if (g_pff.x16) CK((cudaFree)(g_pff.x16));
         g_pff.x16_cap = xn * 2;
-        CK(cudaMalloc(&g_pff.x16, g_pff.x16_cap * 2));
+        CK((cudaMalloc)(&g_pff.x16, g_pff.x16_cap * 2));
     }
     k_pff_f32_bf16<<<(unsigned)((xn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)g_pff.x16, x, xn);
     const float one = 1.f, zero = 0.f;
@@ -199,6 +213,124 @@ bool pff_grouped_fp8(stbl_model *m, float *y, const void *w, const void *s, cons
     return true;
 }
 
+// ---- The other models' dense linears (their recipes call these from their layer-wise prefill, with the weights in their own
+// forms; DeepSeek-V4.1's go through pf_linear above). Each takes y [n][rows] = W [rows][k] x [n][k] (x's rows ldx >= k floats
+// apart, y packed) and returns true when it took it; false (nothing queued): the caller runs its exact kernels.
+
+// A wv12 block (core/wv12_format.h: dense, then rows 48-byte records, then the escapes esc) back into its values as F32: one
+// thread a (row, lane), in the order of wv12::decode_block (stages in order, the lane's values t = 0..15, an escape its next one).
+__global__ void k_pff_wv12_f32(float *d, const uint8_t *dense, const uint8_t *rec, const uint16_t *esc, int rows, int k) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * 32) return;
+    const int r = i / 32, lane = i % 32, ns = k / 512;
+    const uint8_t *R = rec + (size_t)r * 48;  // wv12::Rec: start (4 bytes, little-endian), base, 11 pad, cnt[32]
+    uint32_t cur = (uint32_t)R[0] | (uint32_t)R[1] << 8 | (uint32_t)R[2] << 16 | (uint32_t)R[3] << 24;
+    for (int l = 0; l < lane; l++) cur += R[16 + l];
+    const uint32_t base = R[4];
+    for (int s = 0; s < ns; s++) {
+        const uint8_t *st = dense + ((size_t)r * ns + s) * 768;
+        float *o = d + (size_t)r * k + s * 512;
+        for (int t = 0; t < 16; t++) {
+            const uint32_t raw = st[lane * 16 + t], nib = (st[512 + lane * 8 + t / 2] >> (4 * (t & 1))) & 15u;
+            const uint32_t b = nib == 15u ? esc[cur++] : ((raw & 0x80u) << 8) | ((base + nib) << 7) | (raw & 0x7fu);
+            o[((t / 8) * 32 + lane) * 8 + t % 8] = __uint_as_float(b << 16);
+        }
+    }
+}
+// An MXFP8 matrix (E4M3 [rows][k], one E8M0 scale per 1 x 32: s [rows][k / 32]) into BF16: exact, as k_pff_fp8_bf16.
+__global__ void k_pff_mx8_bf16(__nv_bfloat16 *d, const uint8_t *w, const uint8_t *s, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint8_t x = w[i];
+    const int ex = (x >> 3) & 15, man = x & 7;
+    float v = ex ? ldexpf(1.f + man / 8.f, ex - 7) : ldexpf(man / 8.f, -6);
+    v = ldexpf(x & 0x80 ? -v : v, (int)s[i / 32] - 127);
+    d[i] = __float2bfloat16_rn(v);
+}
+
+// y = w32 x as STBL_PF_FAST=2's FP32 GEMM, rounded to BF16 when round_out.
+void pff_gemm32(stbl_model *m, const float *w32, int rows, int k, float *y, const float *x, int ldx, int n, bool round_out) {
+    const float one = 1.f, zero = 0.f;
+    cublasSetStream(g_pff.h, m->st);
+    const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &one, w32, CUDA_R_32F, k, x, CUDA_R_32F, ldx, &zero, y,
+                                           CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS GEMM failed (status " + std::to_string((int)rc) + ")");
+    if (round_out) k_pff_round<<<(unsigned)(((size_t)n * rows + 255) / 256), 256, 0, m->st>>>(y, (size_t)n * rows);
+    g_pff.fast++;
+}
+
+// STBL_PF_FAST=2, a matrix of BF16 values: given as BF16 (w16), as a wv12 block (dense, rec, esc), or through dec(stage), which
+// queues its BF16 values into a stage (false: a shape it does not take). Its exact F32 copy goes into the arena once a layer (keyed
+// by key, the recipe's pointer to the matrix; a stage sits past the copy and is given back once the widening is queued: a later
+// stage is written after it ran), then pff_gemm32: the numbers the exact kernels multiply, added in another order.
+template <class Dec>
+bool pff_w16(stbl_model *m, const void *key, const void *w16, const void *dense, const void *rec, const uint16_t *esc, int rows, int k, float *y,
+             const float *x, int ldx, int n, bool round_out, Dec &&dec) {
+    if (pff_mode() < 2 || n < 32 || ldx < k || (dense && (rows % 4 || k % 512))) return false;
+    const size_t wn = (size_t)rows * k;
+    cudaStream_t st = m->st;
+    void *&c = g_pff.w[key];
+    if (!c) {
+        const size_t at = g_pff.used;
+        uint16_t *stage = nullptr;
+        if (!(c = pff_take(wn * 4)) || (!w16 && !dense && (!(stage = (uint16_t *)pff_take(wn * 2)) || !dec(stage)))) {
+            g_pff.used = at, g_pff.w.erase(key), g_pff.exact++;
+            return false;
+        }
+        if (dense) k_pff_wv12_f32<<<(unsigned)((rows * 32 + 255) / 256), 256, 0, st>>>((float *)c, (const uint8_t *)dense, (const uint8_t *)rec, esc, rows, k);
+        else k_pff_bf16_f32<<<(unsigned)((wn + 255) / 256), 256, 0, st>>>((float *)c, (const __nv_bfloat16 *)(w16 ? w16 : stage), wn);
+        g_pff.used = at + ((wn * 4 + 255) & ~(size_t)255);
+    }
+    pff_gemm32(m, (const float *)c, rows, k, y, x, ldx, n, round_out);
+    return true;
+}
+bool pff_bf16(stbl_model *m, const void *w16, int rows, int k, float *y, const float *x, int ldx, int n, bool round_out) {
+    return pff_w16(m, w16, w16, nullptr, nullptr, nullptr, rows, k, y, x, ldx, n, round_out, [](uint16_t *) { return false; });
+}
+bool pff_wv12(stbl_model *m, const void *dense, const void *rec, const uint16_t *esc, int rows, int k, float *y, const float *x, int ldx, int n,
+              bool round_out) {
+    return pff_w16(m, dense, nullptr, dense, rec, esc, rows, k, y, x, ldx, n, round_out, [](uint16_t *) { return false; });
+}
+
+// An F11 block (core/f11_format.h; stbl_f11_decode: its BF16 values, bit for bit).
+bool pff_f11(stbl_model *m, const void *blk, int rows, int k, float *y, const float *x, int ldx, int n, bool round_out) {
+    return pff_w16(m, blk, nullptr, nullptr, nullptr, nullptr, rows, k, y, x, ldx, n, round_out,
+                   [&](uint16_t *d) { return stbl_f11_decode(d, blk, rows, k, nullptr, m->st) != 0; });
+}
+
+// STBL_PF_FAST=1 or 2, an MXFP8 matrix (w, s as k_pff_mx8_bf16) on inputs the caller quantized to MXFP8 by the model's own rule
+// (xq [n][k] E4M3, xsc [n][k / 32] E8M0, queued on the stream): both copied into BF16 exactly (the weights once a layer, in the
+// arena) and a BF16 GEMM with FP32 accumulation, rounded to BF16 when round_out -- as STBL_PF_FAST=1 takes the 32 x 32-block FP8
+// linears.
+bool pff_mx8(stbl_model *m, const void *w, const void *s, int rows, int k, float *y, const uint8_t *xq, const uint8_t *xsc, int n, bool round_out) {
+    if (pff_mode() < 1 || n < 32 || k % 32) return false;
+    const size_t wn = (size_t)rows * k, xn = (size_t)n * k;
+    cudaStream_t st = m->st;
+    void *&w16 = g_pff.w[w];
+    if (!w16) {
+        if (!(w16 = pff_take(wn * 2))) {
+            g_pff.w.erase(w), g_pff.exact++;
+            return false;
+        }
+        k_pff_mx8_bf16<<<(unsigned)((wn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)w16, (const uint8_t *)w, (const uint8_t *)s, wn);
+    }
+    if (xn > g_pff.x16_cap) {
+        CK(cudaStreamSynchronize(st));
+        if (g_pff.x16) CK((cudaFree)(g_pff.x16));
+        g_pff.x16_cap = xn * 2;
+        CK((cudaMalloc)(&g_pff.x16, g_pff.x16_cap * 2));  // (the process's, as pff_linear's: not the ledger's; pff_idle frees it)
+    }
+    k_pff_mx8_bf16<<<(unsigned)((xn + 255) / 256), 256, 0, st>>>((__nv_bfloat16 *)g_pff.x16, xq, xsc, xn);
+    const float one = 1.f, zero = 0.f;
+    cublasSetStream(g_pff.h, st);
+    const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &one, w16, CUDA_R_16BF, k, g_pff.x16, CUDA_R_16BF, k, &zero, y,
+                                           CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS GEMM failed (status " + std::to_string((int)rc) + ")");
+    if (round_out) k_pff_round<<<(unsigned)(((size_t)n * rows + 255) / 256), 256, 0, st>>>(y, (size_t)n * rows);
+    g_pff.fast++;
+    return true;
+}
+
 // STBL_PF_FAST_CHECK=N: the first N linears also run the fast path into scratch after the exact one, and a line gives the
 // largest difference between the two outputs against the largest output (the exact outputs are the ones used).
 void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, int n, bool round_out) {
@@ -208,7 +340,8 @@ void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, i
     if (g_pff.mode < 0) pff_mode();
     if (!g_pff.h) {
         g_pff.cap = (size_t)2 << 30;
-        if (cublasCreate(&g_pff.h) != CUBLAS_STATUS_SUCCESS || cudaMalloc(&g_pff.arena, g_pff.cap) != cudaSuccess) return;
+        if (cublasCreate(&g_pff.h) != CUBLAS_STATUS_SUCCESS || (cudaMalloc)(&g_pff.arena, g_pff.cap) != cudaSuccess) return;
+        stbl_ledger_on_idle(pff_idle);
     }
     g_pff.mode = 2;
     float *t;
@@ -255,5 +388,14 @@ void pff_layer(stbl_model *) { pff_mode(); }  // (each layer of a pass comes her
 void *pff_take(size_t) { return nullptr; }
 bool pff_linear(stbl_model *, const Linear &, float *, const float *, int, bool) { return false; }
 bool pff_grouped_fp8(stbl_model *, float *, const void *, const void *, const float *, int, int, int, int, int, bool, int) { return false; }
+template <class Dec>
+bool pff_w16(stbl_model *, const void *, const void *, const void *, const void *, const uint16_t *, int, int, float *, const float *, int, int, bool,
+             Dec &&) {
+    return false;
+}
+bool pff_bf16(stbl_model *, const void *, int, int, float *, const float *, int, int, bool) { return false; }
+bool pff_wv12(stbl_model *, const void *, const void *, const uint16_t *, int, int, float *, const float *, int, int, bool) { return false; }
+bool pff_f11(stbl_model *, const void *, int, int, float *, const float *, int, int, bool) { return false; }
+bool pff_mx8(stbl_model *, const void *, const void *, int, int, float *, const uint8_t *, const uint8_t *, int, bool) { return false; }
 void pff_check(stbl_model *, const Linear &, const float *, const float *, int, bool) {}
 #endif

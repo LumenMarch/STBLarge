@@ -3,7 +3,10 @@
 // draft head reads, the token history; the draft head's caches and carry) and the steps of a batched verify forward that depend on the
 // sequence: the n-gram rows and the PLE update, GDN and QSA (front part 1) per sequence, each the call the single-sequence forward makes
 // with that sequence's state, its first position and its columns' rows. The front halves' graph segments (parts 0 and 2) read no position
-// (layer.cu), so they run once over every column. Taken only on the 4-bit checkpoint with every expert resident.
+// (layer.cu), so they run once over every column. Taken on the 4-bit checkpoint (every expert resident) and on the BF16 one, its n-gram
+// rows staged as BF16 or gathered from the table in device memory; with its experts read from the drive (Qwen3.8-Flash-Next's, whose fit
+// holds them not) a batched forward reads the union of its columns' experts as a forward of that many positions of one sequence does
+// (core moe: each expert once, its columns' arithmetic unchanged), and makes no stall-time guess (core/conc.cu).
 // Not a compile unit: stbl/model.cu includes it last, inside the anonymous namespace (core/parts.h STBL_PART_CONC).
 
 struct QwSeqLayer {
@@ -36,9 +39,10 @@ QwMtp *qw_conc_mtp(stbl_model *m) { return m->drafter ? static_cast<QwMtp *>(m->
 
 const char *qw_conc_refuse(stbl_model *m) {
     const QwState &s = *qw_of(m);
-    if (s.kind != QwKind::kNvfp4) return "qwen4_exp: batched forwards run on the 4-bit checkpoint (every expert resident) only";
-    if (m->recipe->guesses()) return "qwen4_exp: batched forwards do not go with the stall-time guess (STBL_SPEC_PF)";
+    // (the BF16 checkpoint's stall-time guess is on by default: a batched forward makes none, core/conc.cu)
+    if (s.kind == QwKind::kNvfp4 && m->recipe->guesses()) return "qwen4_exp: batched forwards do not go with the stall-time guess (STBL_SPEC_PF)";
     if (s.lens) return "qwen4_exp: batched forwards do not go with the look-ahead lens (STBL_LENS)";
+    if (s.kind != QwKind::kNvfp4) return nullptr;  // the BF16 checkpoint: experts resident or from the drive alike
     size_t want = 0;
     for (const ExpertGroup &g : m->xg)
         if (!g.resident) want += (size_t)g.experts;
@@ -157,12 +161,15 @@ void qw_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch 
         q.hist.resize(b.pos[i]);
         q.hist.insert(q.hist.end(), t, t + b.n[i]);
         q.tokens.assign(t, t + b.n[i]);
+        if (s.ng_mem) continue;  // the table in device memory: layer_input gathers each sequence's rows (qw_ng_read reads none)
         std::swap(s.hist, q.hist);
         const std::vector<QwNgItem> it = qw_ng_items(s, b.pos[i], b.n[i], s.ng_stage + (size_t)b.col[i] * per * s.ng_row);
         std::swap(s.hist, q.hist);
         items->insert(items->end(), it.begin(), it.end());
     }
-    if (s.ng_ring.ur) {
+    if (s.ng_mem) {
+        // nothing to read here (as qw_ng_read with the table in device memory)
+    } else if (s.ng_ring.ur) {
         RowRing &rr = s.ng_ring;
         row_reap(rr, -1);  // what is still in flight (a draft's early rows, a forward that threw) before the stage is written again
         unsigned tail = *rr.ur->sq_tail, queued = 0;
@@ -186,7 +193,8 @@ void qw_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch 
     s.hfin4 = cc.hfin;  // final_hidden writes every column there; end hands each slot its rows
 }
 
-// The PLE layer (QwRecipe::layer_input, qw_ple): the rows decoded and key_proj / value_proj over every column, then the gated, normed,
+// The PLE layer (QwRecipe::layer_input, qw_ple): the rows decoded (4-bit: NVFP4; BF16 as staged; with the table in device memory,
+// hashed and gathered per sequence from its own history) and key_proj / value_proj over every column, then the gated, normed,
 // convolved update per sequence on its own ring from its first position.
 void qw_conc_layer_input(stbl_model *m, int il, void *ctx, void *const *seqs, const ConcBatch &b) {
     QwState &s = *qw_of(m);
@@ -194,8 +202,19 @@ void qw_conc_layer_input(stbl_model *m, int il, void *ctx, void *const *seqs, co
     if (!W.ple) return;
     qw_ng_wait(m);
     const size_t D = m->c.dim, H = (size_t)m->c.hc * D, per = (size_t)(s.c.ngram - 1) * s.c.ngram_heads;
-    CK(cudaMemcpyAsync(s.ng_dev, s.ng_stage, b.N * per * s.ng_row, cudaMemcpyHostToDevice, m->st));
-    stbl_qw_ngram_nvfp4(s.e, (const uint8_t *)s.ng_dev, W.ng_scale2, b.N, m->st);
+    if (s.ng_mem) {
+        const int nc = s.c.ngram - 1;
+        for (int i = 0; i < b.R; i++) {
+            const QwSeq &q = *(const QwSeq *)seqs[i];
+            std::vector<int64_t> win((size_t)b.n[i] + nc);
+            for (int k = 0; k < b.n[i] + nc; k++) win[k] = b.pos[i] - nc + k < 0 ? KQ_NG_BEFORE : q.hist.at((size_t)(b.pos[i] - nc + k));
+            stbl_qw_ng_gather(s.e + (size_t)b.col[i] * D, nullptr, s.ng_mem, s.c.ngram_hd, &s.ng_hash, win.data(), b.n[i], m->st);
+        }
+    } else {
+        CK(cudaMemcpyAsync(s.ng_dev, s.ng_stage, b.N * per * s.ng_row, cudaMemcpyHostToDevice, m->st));
+        if (s.kind == QwKind::kNvfp4) stbl_qw_ngram_nvfp4(s.e, (const uint8_t *)s.ng_dev, W.ng_scale2, b.N, m->st);
+        else stbl_qw_ngram_bf16(s.e, (const uint16_t *)s.ng_dev, b.N, (int)D, m->st);
+    }
     qw_lin(m, W.key, s.key, s.e, D, b.N, QwRole::kDecode, s.lin_ws);
     qw_lin(m, W.value, s.val, s.e, D, b.N, QwRole::kDecode, s.lin_ws);
     for (int i = 0; i < b.R; i++) {

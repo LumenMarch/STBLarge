@@ -127,6 +127,7 @@ void hy_config(stbl_model *m, const CkptMeta &g) {
     if (h.idx_dim != 128 || h.ratio != 4) throw std::runtime_error("Hy4-flash: the IndexPool kernels take 128-wide keys in groups of 4");
     if (h.kv_rank + h.rope > 576 || h.heads_swa > 64 || h.heads_sparse > 64) throw std::runtime_error("Hy4-flash: attention shape");
     c.scratch = std::max(h.heads_swa, h.heads_sparse) * h.vdim;
+    hy_mm_make(m, g);  // the images' records: the image / video ids, mrope_section (images.cu)
 }
 
 // The routed experts' segment table (core/expert_store.h): each MoE layer's gate_up [experts][2 inter][xw] and down
@@ -508,6 +509,7 @@ void HyRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         s.iq = dalloc(NP * h.idx_heads * h.idx_dim), s.ihw = dalloc(NP * h.idx_heads), s.itk = dalloc(NP * h.idx_dim);
         s.glds = (size_t)m->ctx / h.ratio + 8;
         s.gscore = dalloc(NP * s.glds);
+        hy_mm_alloc(m);  // STBL_HY_IMAGES=1: the images' RoPE rows (images.cu)
         break;
     }
     case LoadStep::kLate: {  // the MoE's latent buffers, the dense FFN's, Engram's; Hy4-flash's eviction switches
@@ -536,4 +538,23 @@ void HyRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     default:
         break;
     }
+}
+
+// STBL_HY_IMAGES=1 at the load (the caller will send images): the vision tower's open (its weights on the device, its position
+// table on the host) and one encode of the largest image (processor_config.json image_processor.max_pixels / patch_size^2 patches)
+// kept out of the expert cache, so that the tower opened at the first image finds its memory (stbl_hv_need_bytes, vision_tower.cpp:
+// under the tower switches the environment gives). Unset or 0: nothing (a text-only load as before).
+double HyRecipe::load_reserve_gib(const stbl_model *m, const std::string &dir) const {
+    const char *e = getenv("STBL_HY_IMAGES");
+    if (!e || !e[0] || !atoi(e)) return 0;
+    CkptMeta g;
+    g.add_json(dir + "/processor_config.json", "image_processor", "p.");
+    const uint64_t ps = g.u32("p.patch_size");
+    const long patches = (long)((uint64_t)g.u32("p.max_pixels") / (ps * ps));
+    long long need[2] = {0, 0};
+    char err[512] = {0};
+    if (stbl_hv_need_bytes(dir.c_str(), patches, need, err, (int)sizeof err))
+        throw std::runtime_error(std::string("STBL_HY_IMAGES: ") + err);
+    fprintf(stderr, "stbl: hy_v4_flash: STBL_HY_IMAGES: the vision tower %lld B, one encode of %ld patches %lld B\n", need[0], patches, need[1]);
+    return (double)(need[0] + need[1]) / (double)(1LL << 30);
 }

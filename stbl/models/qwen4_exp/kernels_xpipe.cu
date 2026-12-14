@@ -1045,4 +1045,16 @@ int stbl_qw_xpipe_vars(int *rt, int *sw, int *sp, int max) {
     return kXpNVar;
 }
 
+// stbl_close, no model open (core/close_ledger.h stbl_ledger_on_idle): the per-stream scratch freed (each load makes new streams).
+// Returns the streams' sets freed.
+__attribute__((visibility("hidden"))) int stbl_qw_xpipe_forget() {
+    std::lock_guard<std::mutex> lk(xp_mu);
+    const int n = (int)xp_scr.size();
+    for (const XpScratch &s : xp_scr)
+        for (void *p : {(void *)s.ctr, (void *)s.q1, (void *)s.q2, (void *)s.gp})
+            if (p) cudaFree(p);
+    xp_scr.clear();
+    return n;
+}
+
 }  // extern "C"

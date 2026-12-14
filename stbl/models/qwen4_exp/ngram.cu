@@ -171,7 +171,10 @@ QwState::~QwState() {
         if (hook_rs) stbl_router_softmax_set(hook_st, 0, 0);  // 0: off (E is not read)
         if (hook_sp) stbl_router_softmax_set(hook_sp, 0, 0);
         if (ng_read.valid()) ng_read.wait();
-        if (ng_ring.ur) row_reap(ng_ring, -1);
+        if (ng_ring.ur) {
+            row_reap(ng_ring, -1);
+            ::close(ng_ring.ur->fd);  // (its mappings go at stbl_close: core/close_ledger.h; the ring with the last of them)
+        }
         if (ng_mem) cudaFree(ng_mem);
     } catch (...) {
     }

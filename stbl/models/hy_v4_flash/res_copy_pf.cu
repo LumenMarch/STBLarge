@@ -36,6 +36,7 @@ bool hy_res_pf_front_xb(stbl_model *m, PfState &p, int il, int j0, int sn) {
     float *const Qr = Qa + (size_t)run * QR, *const Kv = Qr + (size_t)run * QR, *const Pp = Kv + (size_t)run * la;
     float *const UP = X, *const AO = Q;  // o_proj's output over x (read last in (3)); the value side over q (group g's rows end where q's group g ends)
     auto prod = [&](const Linear &l, float *y, const float *x, int n) {
+        if (hy_pff(m, l, y, x, n)) return;  // STBL_PF_FAST=2 (prefill.cu)
         const int fm = form(l);
         const uint16_t *esc = fm == 1 ? (const uint16_t *)((const uint8_t *)l.s + (size_t)l.rows * wv12::kRec) : nullptr;
         if (!stbl_pf_xbatch_dense(fm, y, l.w, fm == 1 ? l.s : nullptr, esc, x, l.k, l.rows, l.rows, l.k, n, 1, m->st))

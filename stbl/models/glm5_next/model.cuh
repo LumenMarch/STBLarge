@@ -2,6 +2,8 @@
 #if STBL_MODEL_PART == STBL_PART_GLOBAL
 #include "kernels.h"
 #include "res_io.h"  // STBL_F12_RES's reading and checks (res_io.cpp, its own compile unit)
+#include "vision.h"                // the vision tower's need at the load (vision_tower.cpp: a unit of its own)
+#include "../qwen4_exp/vision.h"  // the sequence's images: their features in place of the placeholders' embeddings (vision_mm.cpp)
 #elif STBL_MODEL_PART == STBL_PART_TYPES
 #include "state.h"
 #elif STBL_MODEL_PART == STBL_PART_ACCESS

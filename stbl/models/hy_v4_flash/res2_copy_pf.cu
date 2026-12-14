@@ -6,6 +6,7 @@
 // same call; its wv12 form, hy_gemv on kMaxPos columns at a time (the decode path's products: every column as stbl_gemv_bf16
 // computes it, as stbl_pf_strided's). The wv12 form needs the columns packed (ldx = k, ldy = rows), as every caller has them.
 void hy_res2_pf(stbl_model *m, const Linear &l, float *y, const float *x, int ldx, int ldy, int sn) {
+    if (ldx == l.k && ldy == l.rows && hy_pff(m, l, y, x, sn)) return;  // STBL_PF_FAST=2 (prefill.cu)
     if (l.type != kHyWv12) return stbl_pf_strided(y, l.w, 1, nullptr, x, ldx, ldy, l.rows, l.k, sn, 1, 0, m->st);
     if (ldx != l.k || ldy != l.rows) throw std::runtime_error("STBL_F12_RES: a prefill product the wv12 kernel does not cover");
     const uint16_t *esc = (const uint16_t *)((const uint8_t *)l.s + (size_t)l.rows * wv12::kRec);  // STBL_PF_XBATCH (stbl/hy4_xbatch.cu)

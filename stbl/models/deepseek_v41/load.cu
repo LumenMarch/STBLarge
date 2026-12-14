@@ -312,6 +312,7 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.scratch, NP = kMaxPos;
     switch (step) {
     case LoadStep::kConfig:
+        stbl_ledger_on_idle(stbl_pf_topk_forget);  // (kernels_prefill.cu's top-k scratch: freed when the last model closes)
         ds_config(m, g);
         stbl_pf_ds_defaults();  // the prefill's STBL_PF_XSUM_FP8=1, STBL_PF_XSUM=1 and STBL_PF_STRIDED=2 unless set (ops/prefill_xsum.cu)
         break;

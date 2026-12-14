@@ -26,8 +26,8 @@ extern "C" {
 // read of `flush` (flush_bytes, larger than the L2) so that p comes from memory; the median of `reps` reads, each timed alone
 // with events on st (the launch's own cost included: subtract the time of a tiny read).
 double stbl_bw_read_us(const void *p, size_t bytes, const void *flush, size_t flush_bytes, int blocks, int reps, cudaStream_t st) {
-    static unsigned *out = nullptr;
-    if (!out && cudaMalloc(&out, sizeof(unsigned)) != cudaSuccess) return -1;
+    unsigned *out = nullptr;  // (the kernel's never-taken store: this call's own, freed before it returns)
+    if (cudaMalloc(&out, sizeof(unsigned)) != cudaSuccess) return -1;
     if (blocks <= 0) {
         int sms = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
@@ -47,6 +47,7 @@ double stbl_bw_read_us(const void *p, size_t bytes, const void *flush, size_t fl
         ms.push_back(t);
     }
     cudaEventDestroy(a), cudaEventDestroy(b);
+    cudaFree(out);
     if (cudaGetLastError() != cudaSuccess || ms.empty()) return -1;
     std::sort(ms.begin(), ms.end());
     return ms[ms.size() / 2] * 1000.0;

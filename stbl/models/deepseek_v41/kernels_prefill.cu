@@ -523,11 +523,17 @@ static int g_idx_topk_mb = [] {
     return e && e[0] ? atoi(e) : 1;
 }();
 void stbl_pf_index_topk_mode(int v) { g_idx_topk_mb = v; }
+static int *g_pf_cand = nullptr;  // pf_topk's segment picks, kept while models are open (stbl_pf_topk_forget: when the last one closes)
+static size_t g_pf_cand_cap = 0;
+void stbl_pf_topk_forget(void) {
+    if (g_pf_cand) cudaFree(g_pf_cand);
+    g_pf_cand = nullptr, g_pf_cand_cap = 0;
+}
 static void pf_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
                     cudaStream_t st) {
     if (g_idx_topk_mb && lds > (size_t)kTopkMbMin + 8) {
-        static int *cand = nullptr;  // the segments' picks [nq][nseg][min(k, kTopkSeg)], grown outside graph captures
-        static size_t cap = 0;
+        int *&cand = g_pf_cand;  // the segments' picks [nq][nseg][min(k, kTopkSeg)], grown outside graph captures
+        size_t &cap = g_pf_cand_cap;
         const int nseg = (int)((lds + kTopkSeg - 1) / kTopkSeg);
         const size_t need = (size_t)std::max(nq, 64) * nseg * std::min(k, kTopkSeg);
         cudaStreamCaptureStatus cs;

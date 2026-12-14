@@ -2,8 +2,11 @@
 Python for text, so that the engine needs no jinja2 at run time; stbl/test_glm_chat.py renders the official template (with
 jinja2, as transformers' apply_chat_template sets it up) on a set of conversations and checks the two agree to the character.
 
-Differences from the template, on input the engine does not take: images, videos and audio raise (text only); a tool call's
-`arguments` given as a JSON string is parsed first (the template needs a mapping); tool_reference contents raise.
+Images: a part of type image or image_url renders as the template renders it (IMAGE, "<|begin_of_image|><|image|><|end_of_image|>",
+in every message and tool response; serve.py expands the <|image|> and puts the image in, vision_serve.py, which takes the
+images in the order encode(seen=...) renders them). Differences from the template, on input the engine does not take: videos and
+audio raise (text and images only); a tool call's `arguments` given as a JSON string is parsed first (the template needs a
+mapping); tool_reference contents raise.
 
 thinking_mode: "chat" ends the generation prompt with an empty thinking block, <|assistant|><think></think> (Joy's decision
 11-19 for the speed suite, the form the template gives earlier assistant turns without reasoning; the official template has
@@ -23,6 +26,7 @@ ARGKEY_BEGIN, ARGKEY_END = "<arg_key>", "</arg_key>"
 ARGVALUE_BEGIN, ARGVALUE_END = "<arg_value>", "</arg_value>"
 TOOLRESPONSE_BEGIN, TOOLRESPONSE_END = "<tool_response>", "</tool_response>"
 END_TOKENS = (ENDOFTEXT, USER, OBSERVATION)  # generation_config eos_token_id 154820, 154827, 154829
+IMAGE = "<|begin_of_image|><|image|><|end_of_image|>"  # the template's emit_image
 
 
 def tojson(x):
@@ -30,7 +34,8 @@ def tojson(x):
     return json.dumps(x, ensure_ascii=False)
 
 
-def visible_text(content):
+def visible_text(content, seen=None):
+    """The template's visible_text; seen: a list the image parts are appended to, in the order rendered"""
     if isinstance(content, str):
         return content
     if content is None:
@@ -42,9 +47,12 @@ def visible_text(content):
                 out.append(item.get("text", ""))
             elif isinstance(item, str):
                 out.append(item)
-            elif isinstance(item, dict) and item.get("type") in ("image", "image_url", "video", "video_url", "audio", "audio_url",
-                                                                  "input_audio"):
-                raise NotImplementedError("images, videos and audio: the engine runs GLM-5.3-Flash text only")
+            elif isinstance(item, dict) and item.get("type") in ("image", "image_url"):
+                if seen is not None:
+                    seen.append(item)
+                out.append(IMAGE)
+            elif isinstance(item, dict) and item.get("type") in ("video", "video_url", "audio", "audio_url", "input_audio"):
+                raise NotImplementedError("videos and audio: the engine takes text and images")
         return "".join(out)
     return str(content)
 
@@ -73,32 +81,47 @@ def _id(obj):
 
 
 def _response(m):
+    """(texts, ids, the image parts of each text)"""
     c = m.get("content")
     if isinstance(c, list) and c and isinstance(c[0], dict) and c[0].get("type") == "tool_reference":
         raise NotImplementedError("tool_reference contents")
-    if isinstance(c, list) and c and isinstance(c[0], dict) and "output" in c[0]:
-        return [TOOLRESPONSE_BEGIN + visible_text(e.get("output")) + TOOLRESPONSE_END for e in c], [_id(e) for e in c]
-    return [TOOLRESPONSE_BEGIN + visible_text(c) + TOOLRESPONSE_END], [_id(m)]
+    parts = [(e.get("output"), _id(e)) for e in c] if isinstance(c, list) and c and isinstance(c[0], dict) and "output" in c[0] else [(c, _id(m))]
+    texts, ids, imgs = [], [], []
+    for x, i in parts:
+        seen = []
+        texts.append(TOOLRESPONSE_BEGIN + visible_text(x, seen) + TOOLRESPONSE_END)
+        ids.append(i)
+        imgs.append(seen)
+    return texts, ids, imgs
 
 
-def _tool_block(msgs, start, end):
-    """The responses of tool messages start .. end, in their tool calls' order when every id pairs up (the template's sort)."""
-    texts, ids = [], []
+def _tool_block(msgs, start, end, seen=None):
+    """The responses of tool messages start .. end, in their tool calls' order when every id pairs up (the template's sort);
+    seen: as visible_text's, in that order."""
+    texts, ids, imgs = [], [], []
     for k in range(start, end + 1):
-        t, i = _response(msgs[k])
+        t, i, g = _response(msgs[k])
         texts += t
         ids += i
+        imgs += g
+    order = range(len(texts))
     prev = msgs[start - 1] if start > 0 else None
     calls = prev.get("tool_calls") if prev and prev.get("role") == "assistant" else None
     if calls:
         tcs = [_id(tc) for tc in calls]
         if "" not in ids and "" not in tcs and len(set(ids)) == len(ids) and len(set(tcs)) == len(tcs) and all(i in tcs for i in ids):
             at = {i: p for p, i in enumerate(ids)}
-            return "".join(texts[at[t]] for t in tcs if t in at)
-    return "".join(texts)
+            order = [at[t] for t in tcs if t in at]
+    if seen is not None:
+        for k in order:
+            seen += imgs[k]
+    return "".join(texts[k] for k in order)
 
 
-def encode(msgs, tools=None, effort=None, add_generation_prompt=True, clear_thinking=False):
+def encode(msgs, tools=None, effort=None, add_generation_prompt=True, clear_thinking=False, seen=None):
+    """The template's text; seen: a list the image parts are appended to, in the order their IMAGE stands in the text (a
+    ValueError when the template drops one: an image in an assistant turn's text before its <think>)."""
+    n0 = None if seen is None else len(seen)
     eff = effort if effort in ("low", "high") else "max"
     out = GMASK_SOP + SYSTEM + "Reasoning Effort: " + eff.capitalize()
     if tools:
@@ -109,10 +132,10 @@ def encode(msgs, tools=None, effort=None, add_generation_prompt=True, clear_thin
         m = msgs[i]
         role = m.get("role")
         if role == "user":
-            out += USER + visible_text(m.get("content"))
+            out += USER + visible_text(m.get("content"), seen)
         elif role == "assistant":
             out += ASSISTANT
-            content = visible_text(m.get("content"))
+            content = visible_text(m.get("content"), seen)
             reasoning = None
             if isinstance(m.get("reasoning_content"), str):
                 reasoning = m["reasoning_content"]
@@ -139,14 +162,17 @@ def encode(msgs, tools=None, effort=None, add_generation_prompt=True, clear_thin
             end = i
             while end + 1 < len(msgs) and msgs[end + 1].get("role") == "tool":
                 end += 1
-            out += OBSERVATION + _tool_block(msgs, i, end)
+            out += OBSERVATION + _tool_block(msgs, i, end, seen)
             i = end + 1
             continue
         elif role == "system" and not m.get("tools_only"):  # tools_only: serve.py's carrier of the tools, no system message
-            out += SYSTEM + visible_text(m.get("content"))
+            out += SYSTEM + visible_text(m.get("content"), seen)
         i += 1
     if add_generation_prompt:
         out += ASSISTANT + THINK_BEGIN
+    if seen is not None and out.count(IMAGE) != len(seen) - n0:
+        raise ValueError(f"images: {len(seen) - n0} image parts, {out.count(IMAGE)} in the prompt (the template drops an image "
+                         "in an assistant turn's text before its <think>; an image's tokens typed as text)")
     return out
 
 

@@ -20,8 +20,8 @@ size_t cl_cap(const stbl_model *m) {
 void cl_buffers(stbl_model *m, Cluster &c) {
     if (!c.sbuf) {
         c.cap = cl_cap(m);
-        CK(cudaMallocHost(&c.sbuf, c.cap));
-        CK(cudaMallocHost(&c.rbuf, c.cap));
+        CK((cudaMallocHost)(&c.sbuf, c.cap));  // (registered with the NIC: they go with the process, cl_close; core/close_ledger.h)
+        CK((cudaMallocHost)(&c.rbuf, c.cap));
         memset(c.sbuf, 0, c.cap), memset(c.rbuf, 0, c.cap);
         CK(cudaEventCreateWithFlags(&c.ev, cudaEventDisableTiming));
         CK(cudaEventCreate(&c.ev_a));

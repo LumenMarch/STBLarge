@@ -189,4 +189,7 @@ class Recipe {
     virtual size_t pf_split_pack(stbl_model *m, PfState &p, int il, int M, int n, uint8_t *dst) { return 0; }
     virtual void pf_split_unpack(stbl_model *m, PfState &p, int il, int M, int n, const uint8_t *src) {}
     virtual void pf_split_xq(stbl_model *m, PfState &p, int il, int j0, int sn) {}
+    // GiB the load keeps out of the expert cache for what the recipe allocates after it (GLM-5.3-Flash: its vision tower, opened at
+    // the first image, when the caller asks for images at the load). Last of the class, as pf_bias_vl.
+    virtual double load_reserve_gib(const stbl_model *m, const std::string &dir) const { return 0; }
 };

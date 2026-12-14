@@ -155,3 +155,14 @@ void hy_engram(stbl_model *m, int il, int n) {
     hy_engram_on(m, il, n, m->h, s.eng_stage + (size_t)s.layer[il].engram * kMaxPos * per * s.c.eng_hd * 2, s.eng_mask.data());
     mark(m, T_HC);
 }
+
+// The Engram ring's descriptor closed with the state (its mappings go at stbl_close: core/close_ledger.h; the ring with the last of
+// them); the last forward's reads reaped first.
+HyState::~HyState() {
+    if (!eng_ring.ur) return;
+    try {
+        row_reap(eng_ring, -1);
+    } catch (...) {
+    }
+    ::close(eng_ring.ur->fd);
+}

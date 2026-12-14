@@ -4,6 +4,7 @@
   "repo": "tencent/Hy4-flash",
   "revision": "09aa8050d4ad90247ce3885f0dcd9ee347133f8d",
   "download": "about 441 GB",
+  "images_checked": true,
   "expert_tensors": ["model.layers.{L}.mlp.experts.gate_up_proj", "model.layers.{L}.mlp.experts.down_proj"],
   "convert": [
     {"name": "f12", "copy": ".f12", "done": "f12.manifest", "format": "stbl-f12 1", "switch": "STBL_F12", "make": ["f12conv"], "gb": 224.6, "need_gb": 324.5,

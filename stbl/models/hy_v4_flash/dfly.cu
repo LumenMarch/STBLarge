@@ -103,6 +103,7 @@ void HyDrafter::blocks(stbl_model *m, int token, int n, int shift) {
     stbl_hy_mul_bf16(t1, t1, fgate, 0, c.dim, m->st);
     stbl_hy_add_bf16(h, emb, t1, 0, c.dim, m->st);
     CK(cudaMemcpyAsync(h + D, emb + D, (size_t)(B - 1) * D * 4, cudaMemcpyDeviceToDevice, m->st));
+    hy_mm_tables(m, anchor / hc.ratio * hc.ratio, anchor + B);  // images in the sequence: the block's rows (text after the last image)
     for (size_t i = 0; i < L.size(); i++) {
         const HyDflyLayer &y = L[i];
         const HyLayer &T = s.layer[targets[i]];

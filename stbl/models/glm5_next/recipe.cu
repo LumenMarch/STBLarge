@@ -48,6 +48,8 @@ class GlmRecipe final : public Recipe {
     void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) override;
     void pf_final(stbl_model *m, PfState &p, int j) override;
     std::unique_ptr<Drafter> drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) override;  // models/glm5_next/mtp.cu
+    double load_reserve_gib(const stbl_model *m, const std::string &dir) const override;     // models/glm5_next/load.cu
+    void close(stbl_model *m) override { stbl_qv_mm_forget(m); }  // the model's images (vision_mm.cpp), its forwards over
 };
 
 // ---- linear layers
@@ -98,7 +100,8 @@ RouterSpec GlmRecipe::router(const CkptMeta &g) const {
 }
 
 // A sequence's start (position 0) zeroes the KDA states; the embeddings into every copy of the stream (Glm5NextTextModel.forward:
-// inputs_embeds expanded to hc_mult streams); the tokens kept for the draft head.
+// inputs_embeds expanded to hc_mult streams); the tokens kept for the draft head. A leaf hung for this forward (core/leaf.h, its
+// last token): its column and depth for the attention's middle (attn.cu glm_leaf_mid).
 void glm_zero_states(stbl_model *m) {
     GlmState &s = *glm_of(m);
     const GlmCfg &h = s.c;
@@ -113,10 +116,15 @@ void GlmRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const Cfg &c = m->c;
     GlmState &s = *glm_of(m);
     if (m->pos == 0) glm_zero_states(m);
+    s.lf_col = -1, s.lf_dep = 0;
+    if (m->leaf)
+        if (const int d = stbl_leaf_armed(m->leaf, m->pos, n, tokens)) s.lf_col = n - 1, s.lf_dep = d;
     s.tokens.assign(tokens, tokens + n);
     const size_t H = (size_t)c.hc * c.dim;
     embed_rows(m, tokens, n);
     for (int j = 0; j < n; j++) stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
+    s.mm = stbl_qv_mm_find(m);
+    if (s.mm) stbl_qv_mm_embed(s.mm, m->h, m->pos, n, c.dim, c.hc, m->st);  // image tokens: their features (masked_scatter)
 }
 
 // The mHC coefficients of site q (0 attention, 1 ffn) of layer W on the streams S, and the sublayer input: pre-collapse into

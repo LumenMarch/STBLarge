@@ -310,3 +310,13 @@ extern "C" int stbl_qw_shared_pipe(const uint8_t *const *w, const uint8_t *const
     launch(kern, ctas, 256, smem, st, a);
     return 1;
 }
+
+// stbl_close, no model open (core/close_ledger.h stbl_ledger_on_idle): the per-stream counters freed. Returns how many.
+extern "C" __attribute__((visibility("hidden"))) int stbl_qw_shpipe_forget() {
+    std::lock_guard<std::mutex> lk(sh_mu);
+    const int n = (int)sh_scr.size();
+    for (const ShScratch &q : sh_scr)
+        if (q.ctr) cudaFree(q.ctr);
+    sh_scr.clear();
+    return n;
+}

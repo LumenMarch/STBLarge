@@ -26,6 +26,10 @@ int stbl_hr_gemv(float *y, const void *w, const float *x, size_t xs, int rows, i
                  cudaStream_t st);
 // 1: w is the head the hooks take (mode 1: no memory behind it; mode 2: the device copy, each use also run from the drive).
 int stbl_hr_owns(const void *w);
+// The hook of core/sample.cu's stbl_head_screen_fin (sampling's candidates of a verify forward: count [n], cand [n][cap], rows
+// w[cand]): their rows from the drive into the buffer and the same kernels on them, into out and val (mode 2: from the device copy,
+// the drive's compared). 0 (nothing done) unless w is that pointer.
+int stbl_hr_fin(int *out, float *val, const void *w, const float *x, const int *count, const int *cand, int n, int cap, cudaStream_t st);
 // Prints the summary (and mode 2's comparisons) and frees the buffers; nothing when off.
 void stbl_hr_close(void);
 

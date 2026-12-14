@@ -119,7 +119,8 @@ int stbl_qv_mm_add(const void *m, int dim, int hc, int rot, int lh, int lw, int 
                    int errlen);
 void stbl_qv_mm_cut(const void *m, int pos);   // drops the images at slots >= pos (a sequence cut back, a reset: pos 0)
 void stbl_qv_mm_done(const void *m, int pos);  // frees the features of the images that end at or before pos (fed already)
-void stbl_qv_mm_drop(const void *m);           // empties m's set and takes it out of the registry (before stbl_close; not freed)
+void stbl_qv_mm_drop(const void *m);           // empties m's set and takes it out of the registry (before stbl_close; deleted at it)
+void stbl_qv_mm_forget(const void *m);         // QwRecipe::close: m's set, dropped or not, deleted
 int stbl_qv_mm_count(const void *m);           // the images of m's set
 // Counters of m's set into out[8]: [0] rows tables built, [1] shifted tables returned, [2] image rows written, [3] values that
 // differed when read back (STBL_QV_MM_CHECK=1 when the set was made: every image row written is read back and compared with the

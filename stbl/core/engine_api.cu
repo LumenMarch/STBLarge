@@ -3,16 +3,18 @@
 
 stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, int errlen) {
     stbl_model *m = new stbl_model();
+    stbl_ledger_open(m);  // the buffers allocated from here on are m's, for stbl_close (core/close_ledger.h)
     try {
         load(m, path, ctx, expert_slots);
         derived_writeback(true);  // the derived copies' source sha256s their manifests lacked, now that every check passed
+        stbl_ledger_opened(m, 1);
         if (const char *w = getenv("STBL_CLUSTER_WORKER"); w && w[0]) {  // cluster support: this is the head
             try {
                 cl_connect(m, w);
             } catch (const std::exception &e) {  // the model is loaded and its threads run: closed, not deleted
                 if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
                 m->cl = nullptr;  // (a half-made link is left to the process's end)
-                stbl_close(m);
+                stbl_close(m);  // (the link's buffers are not the ledger's: core/cluster.cu cl_buffers)
                 return nullptr;
             }
         }
@@ -23,6 +25,7 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
         derived_writeback(false);
         if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
         stbl_upload_stage_free();  // a load that stopped before its own free
+        stbl_ledger_opened(m, 0);
         delete m;
         return nullptr;
     }
@@ -483,10 +486,81 @@ void stbl_close(stbl_model *m) {
     }
     if (m && m->direct)
         for (int d : m->rfd) close(d);
+    if (m) delete m->lwp, m->lwp = nullptr;  // the layer-wise prefill's state (its buffers are the ledger's or borrowed slots)
     if (m && m->f12) {  // STBL_F12: buffered descriptors are the f12 files' own (the shards' are m->f's)
         if (!m->direct)
             for (size_t i = m->f12->shard0; i < m->rfd.size(); i++) close(m->rfd[i]);
         delete m->f12;
     }
-    delete m;  // device memory is released with the process
+    // The model's device and pinned host buffers are freed (core/close_ledger.h), so that the process can open it again or
+    // another model in the room (STBL_CLOSE_FREE=0: left to the process's end, as before): its threads have stopped above;
+    // nothing of it is in flight past the device synchronization; its CUDA graphs and GPU sampling state go first, the buffers
+    // its objects free themselves when deleted next, the ledger's rest last.
+    const char *cf = getenv("STBL_CLOSE_FREE");
+    const bool rel = m && !(cf && cf[0] && !atoi(cf));
+    if (rel) {
+        cudaDeviceSynchronize();
+        for (const auto &g : m->gexec)
+            if (g.second) cudaGraphExecDestroy(g.second);
+        stbl_sgpu_forget(m);
+        if (m->d_pos) cuMemFree(m->d_pos), m->d_pos = 0;  // STBL_GRAPH's position (cuMemAlloc: not the ledger's)
+        if (m->dslot && !m->pft && !m->mg && m->ec.mem) {  // STBL_DIRECT_SLOT (Hy4-flash's and the BF16 checkpoints' default): the one
+            // mapping dslot_alloc made, of the kept slots rounded up to the granularity; its handle went with cuMemRelease there
+            CUmemAllocationProp prop = {};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, prop.location.id = 0;
+            size_t gran = 0;
+            const CUdeviceptr p = (CUdeviceptr)m->ec.mem;
+            if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) == CUDA_SUCCESS && gran) {
+                const size_t sz = ((size_t)m->ec.slots * m->ec.slot_bytes + gran - 1) / gran * gran;
+                const bool ok = cuMemUnmap(p, sz) == CUDA_SUCCESS && cuMemAddressFree(p, sz) == CUDA_SUCCESS;
+                fprintf(stderr, ok ? "stbl: close: freed the expert cache's host NUMA mapping (%.2f GiB)\n"
+                                   : "stbl: close: the expert cache's host NUMA mapping (%.2f GiB) could not be unmapped: kept till the process ends\n",
+                        sz / (double)(1ull << 30));
+                if (ok) m->ec.mem = nullptr;
+            }
+        } else if (m->dslot && m->pft && !m->mg && m->ec.mem) {  // STBL_PF_DEVTMP (the BF16 Qwen checkpoints' default): pft_map's head
+            // mapping and the bands still mapped (none is lent at a close: pf_return maps them again), then the reserved range
+            PfTmp &t = *m->pft;
+            bool ok = t.base == (CUdeviceptr)m->ec.mem && (!t.tail_at || cuMemUnmap(t.base, t.tail_at) == CUDA_SUCCESS);
+            for (int b = 0; ok && b < t.nb; b++) {
+                const uint64_t at = t.tail_at + (uint64_t)b * t.band, len = t.band < t.sz - at ? t.band : t.sz - at;
+                if (t.mapped[b]) ok = cuMemUnmap(t.base + at, len) == CUDA_SUCCESS;
+            }
+            ok = ok && cuMemAddressFree(t.base, t.sz) == CUDA_SUCCESS;
+            fprintf(stderr, ok ? "stbl: close: freed the expert cache's host NUMA mapping (%.2f GiB)\n"
+                               : "stbl: close: the expert cache's host NUMA mapping (%.2f GiB) could not be unmapped: kept till the process ends\n",
+                    t.sz / (double)(1ull << 30));
+            if (ok) m->ec.mem = nullptr;
+            delete m->pft;
+            m->pft = nullptr;
+        } else if (m->dslot) {
+            fprintf(stderr, "stbl: close: the expert cache's host NUMA mapping in bands (STBL_MEMGUARD) is kept till the process ends\n");
+        }
+    }
+    // its streams and events (each new one takes device memory of its own: ~14 MiB a load was left without this, measured):
+    // destroyed after its objects are deleted, which may still name them (the ops layer's per-stream hooks come off there)
+    std::vector<cudaStream_t> sts;
+    std::vector<cudaEvent_t> evs;
+    if (rel) {
+        sts = {m->st, m->sp_st, m->nur_st};
+        sts.insert(sts.end(), m->rstream.begin(), m->rstream.end());
+        evs = {m->route_ev[0], m->route_ev[1], m->route2_ev[0], m->route2_ev[1], m->wave_ev, m->idle_ev, m->sp_ready, m->sp_t0, m->sp_t1,
+               m->nur_ev, m->nur_cev};
+        evs.insert(evs.end(), m->tev.begin(), m->tev.end());
+        if (m->ur)
+            for (const auto &b : m->ur->b) sts.push_back(b.st), evs.push_back(b.ev);
+        auto once = [](auto &v) {  // each once (a stream may stand in for another, as Hy4's guess does with m->st)
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+        };
+        once(sts), once(evs);
+    }
+    const void *key = m;  // (names its buffers in the ledger)
+    delete m;
+    int ns = 0, ne = 0;
+    for (cudaEvent_t e : evs) ne += e && cudaEventDestroy(e) == cudaSuccess;
+    for (cudaStream_t s : sts) ns += s && cudaStreamDestroy(s) == cudaSuccess;
+    if (rel) fprintf(stderr, "stbl: close: destroyed %d streams and %d events\n", ns, ne);
+    if (key && stbl_ledger_release(key, rel) == 0) g_up_list.clear();  // the list of the closed models' uploads (STBL_BW_PROBE)
 }

@@ -16,6 +16,8 @@ void GlmResRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
 // a layer's sub-chunks one after another) and glm_gemv on that, the same lane-strided GEMM as on the checkpoint's matrix.
 void GlmResRecipe::pf_gemv(stbl_model *m, const GLinear &l, float *y, const float *x, size_t xs, int n, float *qa) {
     if (l.fp8 || !l.ws || (n <= kMaxPos && xs == (size_t)l.k)) return glm_res_gemv(m, l, y, x, xs, n, qa);
+    if (pff_wv12(m, l.w, l.ws, (const uint16_t *)((const uint8_t *)l.ws + (size_t)l.rows * wv12::kRec), l.rows, l.k, y, x, (int)xs, n, true))
+        return;  // STBL_PF_FAST=2 (core/pf_fast.cu)
     int q = 0;
     while (q < 4 && tag_[q] != l.w) q++;
     if (q == 4) {
@@ -180,11 +182,11 @@ void GlmResRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, i
         pf_gemv(m, W.q, f.qkv_raw, f.x, c.dim, sn, nullptr);
         pf_gemv(m, W.k, f.qkv_raw + sn * HD, f.x, c.dim, sn, nullptr);
         pf_gemv(m, W.v, f.qkv_raw + 2 * sn * HD, f.x, c.dim, sn, nullptr);
-        glm_gemv(m, W.fa, f.fa, f.x, c.dim, sn, nullptr);
-        glm_gemv(m, W.fb, f.fb, f.fa, h.kda_hd, sn, nullptr);
-        glm_gemv(m, W.ga, f.ga, f.x, c.dim, sn, nullptr);
-        glm_gemv(m, W.gb, f.gb, f.ga, h.kda_hd, sn, nullptr);
-        glm_gemv(m, W.b, f.bb, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.fa, f.fa, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.fb, f.fb, f.fa, h.kda_hd, sn, nullptr);
+        glm_pf_gemv(m, W.ga, f.ga, f.x, c.dim, sn, nullptr);
+        glm_pf_gemv(m, W.gb, f.gb, f.ga, h.kda_hd, sn, nullptr);
+        glm_pf_gemv(m, W.b, f.bb, f.x, c.dim, sn, nullptr);
         stbl_glm_kda_conv(f.qkv, W.ring, f.qkv_raw, W.conv_w, (int)(3 * HD), h.conv_kw, sn, m->pos + j0, h.ring, 1, m->st);
         stbl_glm_kda_prep(f.rec, f.qn, f.qkv, f.fb, f.bb, W.A_log, W.dt, h.lower, h.kda_heads, h.kda_hd, sn, m->st);
         const float *rec_old = s.rec[m->rec_par] + (size_t)W.kidx * s.rec_layer;

@@ -16,6 +16,8 @@
 
 <p align="center"><sub><a href="README.md">English</a>&ensp;·&ensp;<b>简体中文</b></sub></p>
 
+**单台 NVIDIA DGX Spark • 131 GB 内存 • 单流 • 冷启动**
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.zh-CN.png">

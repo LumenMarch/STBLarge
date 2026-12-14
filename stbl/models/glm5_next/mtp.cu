@@ -202,6 +202,47 @@ void GlmMtp::head_input(stbl_model *m, int k) {
     CK(cudaMemcpyAsync(m->xn + (size_t)k * D, out, D * 4, cudaMemcpyDeviceToDevice, m->st));
 }
 
+// STBL_GLM_LEAF (core/leaf.h): the leaf of the forward from pos0, kept at depth dep (the core's rollback kept dep + 1 positions; the
+// leaf's own rows sit where its column col's go, past the drafts'): every row of its position copied into place from there (each
+// KDA layer's record and convolution input, each MLA layer's latent row, index key and gate score), the k-pool group its position
+// completes pooled again (the next forward pools from the group after it), its token and final hidden state where the draft head's
+// flush reads them.
+void glm_leaf_adopt(void *mv, int pos0, int dep, int col, int tok) {
+    stbl_model *m = (stbl_model *)mv;
+    GlmState &s = *glm_of(m);
+    const GlmCfg &h = s.c;
+    const int pl = pos0 + dep, pc = pos0 + col;
+    const size_t QKV = 3 * (size_t)h.kda_heads * h.kda_hd, rr = (size_t)h.kda_heads * stbl_glm_kda_rec_row(h.kda_hd);
+    const size_t lat = (size_t)h.kv_rank / 2, ik = (size_t)h.idx_dim / 2;  // BF16 rows in floats
+    constexpr int kCap = 128;
+    float *dst[kCap];
+    const float *src[kCap];
+    size_t len[kCap];
+    int cnt = 0;
+    auto add = [&](float *base, size_t row, int to, int from) {
+        if (cnt == kCap) throw std::runtime_error("glm5_next: a kept leaf's rows outgrow their copy list");
+        dst[cnt] = base + (size_t)to * row, src[cnt] = base + (size_t)from * row, len[cnt] = row, cnt++;
+    };
+    for (GlmLayer &W : s.layer) {
+        if (W.kda) {
+            add(s.rec[m->rec_par] + (size_t)W.kidx * s.rec_layer, rr, dep, col);
+            add(W.ring, QKV, pl % h.ring, pc % h.ring);
+        } else {
+            add((float *)W.kv, lat, pl, pc);
+            add((float *)W.tk, ik, pl % h.iring, pc % h.iring);
+            add((float *)W.tg, ik, pl % h.iring, pc % h.iring);
+        }
+    }
+    GlmMtp *d = static_cast<GlmMtp *>(m->drafter.get());
+    add(d->hfin, m->c.dim, dep, col);
+    stbl_leaf_copy(m->leaf, dst, src, len, cnt, m->st);
+    if ((pl + 1) % h.kpool == 0)
+        for (const GlmLayer &W : s.layer)
+            if (!W.kda) stbl_glm_pool4(W.gk, W.tk, W.tg, W.ape, pl / h.kpool, 1, h.idx_dim, h.iring, m->st);
+    if ((int)s.tokens.size() > dep) s.tokens[dep] = tok;
+    if ((int)d->pend_tok.size() > dep) d->pend_tok[dep] = tok;
+}
+
 std::unique_ptr<Drafter> GlmRecipe::drafter(stbl_model *m, const CkptMeta &g, uint64_t slot) {
     const StDir &f = m->f;
     const Cfg &c = m->c;

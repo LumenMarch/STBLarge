@@ -1282,8 +1282,16 @@ void qw_rule_defaults(stbl_model *m, QwState &s) {
 
 void qw_gr_tune(stbl_model *m, QwState &s);  // layer.cu (STBL_QW_GR_SEL)
 
+// stbl_close once no model is open (core/close_ledger.h): the expert pipes' per-stream scratch, which each load's new streams add to.
+void qw_pipes_idle() {
+    const int x = stbl_qw_xpipe_forget(), sh = stbl_qw_shpipe_forget();
+    if (x || sh) fprintf(stderr, "stbl: close: qwen expert pipes' scratch of %d + %d streams freed\n", x, sh);
+    if (const size_t b = stbl_qw_qsa_par_forget()) fprintf(stderr, "stbl: close: qwen attention's scratch freed (%.1f MB)\n", b / 1e6);
+}
+
 void QwRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     if (step == LoadStep::kConfig) {
+        stbl_ledger_on_idle(qw_pipes_idle);
         qw_config(m, g, type, bf16_on);
         kind = qw_of(m)->kind;
         qw_of(m)->mtp_hnorm_def = kind == QwKind::kBf16 ? mtp_hnorm_bf16 : 1;

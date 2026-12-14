@@ -193,6 +193,10 @@ int stbl_qw_mxfp8_w8a8_multi(const uint8_t *const *w, const uint8_t *const *s, f
 // -CTAs in all}. Returns 0 (nothing queued) when it declines (shapes, alignment, a first call on a capturing stream), else 1.
 int stbl_qw_shared_pipe(const uint8_t *const *w, const uint8_t *const *s, const void *wg, const float *x, size_t xs, int D, int I, int n,
                         int act, float *mid, float *sg, float *out, int cls, const int *cfg, cudaStream_t st);
+// stbl_close with no model open (models/qwen4_exp/load.cu qw_pipes_idle): the per-stream scratch of the two pipes freed; each
+// returns the streams' sets it freed.
+__attribute__((visibility("hidden"))) int stbl_qw_xpipe_forget(void);
+__attribute__((visibility("hidden"))) int stbl_qw_shpipe_forget(void);
 
 // STBL_QW_DRAFT_SPECIAL (kernels_vspec.cu): rows ids [n] (ascending) of the draft head's MXFP6 copy q6 (all rows x k) times one
 // FP8-quantized input xq [k] (stbl_gemv_mx6_v's arithmetic) into scratch [n], merged into a draft's pick: *out its id, vals its top

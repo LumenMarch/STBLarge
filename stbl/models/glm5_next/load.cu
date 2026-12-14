@@ -308,6 +308,30 @@ void glm_evict_switches(stbl_model *m) {
     fprintf(stderr, "stbl: glm5_next: EVICT_TAIL %d (%g x %d slots, unless set)\n", m->ev_tail, frac, m->ec.slots);
 }
 
+// STBL_GLM_LEAF (default 0, off; 1 on): the draft head's runner-up as a leaf of the verify forward (core/leaf.h), with this recipe's
+// path state for it (attn.cu glm_leaf_mid, mtp.cu glm_leaf_adopt). It needs the draft head (the rule hangs leaves with its margins
+// only: STBL_CONF_MARGIN, on by default). STBL_LEAF_T (unset: 1, the draft head's own softmax scale): the temperature's prior, which
+// the request's labels move. Leaves are not hung where the leaf's position completes a k-pool group past the indexer's dense range
+// (the leaf would need a pooled key of its own).
+void glm_leaf_adopt(void *m, int pos0, int dep, int col, int tok);  // mtp.cu
+void glm_leaf_open(stbl_model *m, GlmState &s) {
+    const char *e = getenv("STBL_GLM_LEAF");
+    if (!e || !e[0] || !atoi(e)) return;
+    if (!m->drafter) throw std::runtime_error("glm5_next: STBL_GLM_LEAF needs the draft head (STBL_DSPARK)");
+    double t0 = 1;
+    if (const char *t = getenv("STBL_LEAF_T"); t && t[0]) {
+        char *end = nullptr;
+        t0 = strtod(t, &end);
+        if (*end || !(t0 > 0) || !std::isfinite(t0)) throw std::runtime_error(std::string("glm5_next: STBL_LEAF_T=") + t + " is not a number > 0");
+    }
+    const GlmCfg &h = s.c;
+    const size_t NP = kMaxPos, HD = (size_t)h.kda_heads * h.kda_hd;
+    s.lf_x = dalloc(3 * HD), s.lf_rec = dalloc(NP * h.kda_heads * stbl_glm_kda_rec_row(h.kda_hd)), s.lf_qn = dalloc(NP * HD);
+    s.lf_o = dalloc(NP * HD), s.lf_kvs = (uint16_t *)dalloc(NP * h.kv_rank / 2);
+    m->leaf = stbl_leaf_new(t0, h.kpool, h.idx_topk / h.kpool, kMaxPos, glm_leaf_adopt);
+    fprintf(stderr, "stbl: STBL_GLM_LEAF: 1 (the draft head's runner-up as a leaf of the verify forward; temperature prior %g)\n", t0);
+}
+
 extern const ExpertOp kGlmExpertOp;  // experts.cu
 void glm_expert_gemv_p7(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x, float *const *y, int n,
                         int rows, int k);  // experts.cu
@@ -379,7 +403,27 @@ void GlmRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         s.mid = dalloc(NP * std::max(h.dense_inter, c.inter));
         glm_evict_switches(m);
         break;
+    case LoadStep::kLate2:  // STBL_GLM_LEAF: the draft head is made
+        glm_leaf_open(m, s);
+        break;
     default:
         break;
     }
+}
+
+// STBL_GLM_IMAGES=1 at the load (the caller will send images: serve with images on): the vision tower's weights and one encode of
+// the largest image (processor_config.json image_processor.max_image_tokens merged tokens, spatial_merge_size^2 patches each) kept
+// out of the expert cache, so the tower opened at the first image finds its memory. Unset or 0: nothing (a text-only load as before).
+double GlmRecipe::load_reserve_gib(const stbl_model *m, const std::string &dir) const {
+    const char *e = getenv("STBL_GLM_IMAGES");
+    if (!e || !e[0] || !atoi(e)) return 0;
+    CkptMeta g;
+    g.add_json(dir + "/processor_config.json", "image_processor", "p.");
+    g.add_json(dir + "/config.json", "vision_config", "v.");
+    const long patches = (long)g.u32("p.max_image_tokens") * g.u32("v.spatial_merge_size") * g.u32("v.spatial_merge_size");
+    long long need[2] = {0, 0};
+    char err[512] = {0};
+    if (stbl_gv_need_bytes(dir.c_str(), patches, need, err, (int)sizeof err))
+        throw std::runtime_error(std::string("STBL_GLM_IMAGES: ") + err);
+    return (double)(need[0] + need[1]) / (double)(1LL << 30);
 }

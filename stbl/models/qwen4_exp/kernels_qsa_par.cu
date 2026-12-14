@@ -47,12 +47,26 @@ int stbl_qw_qsa_par_pf() {
 // about 18 MB) is allocated at the first call, which must not be inside a stream capture; forms 2 and 3 also hold their blocks' P V
 // (qspar::acc_fit: about 12 KB a position, kv head and key block), grown outside captures; a call inside a capture that would need
 // it grown runs form 1 (the same bits).
+// The scratch the first call allocates and the P V buffer acc_fit grows: kept while models are open, freed by stbl_qw_qsa_par_forget
+// (load.cu qw_pipes_idle: when the last model closes).
+static char *qsp_base = nullptr;
+static float *qsp_acc = nullptr;
+static size_t qsp_cap = 0;
+
+size_t stbl_qw_qsa_par_forget() {
+    const size_t n = (qsp_base ? qspar::ws_bytes() : 0) + qsp_cap * sizeof(float);
+    if (qsp_base) cudaFree(qsp_base);
+    if (qsp_acc) cudaFree(qsp_acc);
+    qsp_base = nullptr, qsp_acc = nullptr, qsp_cap = 0;
+    return n;
+}
+
 void stbl_qw_qsa_sdpa_par_v(float *o, const float *q, const float *gate, const uint16_t *kc, const uint16_t *vc, const int *sel, const int *nsel,
                             int pos0, int n, int qh, int epi, int form, int pfb, cudaStream_t st, int lc, int lp) {
     if (n <= 0) return;
     if (n > qspar::kMaxN) throw std::runtime_error("stbl_qw_qsa_sdpa_par: more positions than kMaxPos");
     if (epi < 0 || epi > 2 || pfb < 0 || form < 1 || form > 3) throw std::runtime_error("stbl_qw_qsa_sdpa_par: bad epi, form or prefetch distance");
-    static char *base = nullptr;
+    char *&base = qsp_base;
     if (!base) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone)
@@ -61,8 +75,8 @@ void stbl_qw_qsa_sdpa_par_v(float *o, const float *q, const float *gate, const u
         fprintf(stderr, "stbl: qwen4_exp: STBL_QW_QSA_PAR: the sdpa attention's key blocks in parallel (chain prefetch %d key blocks, "
                 "scratch %.1f MB)\n", pfb, qspar::ws_bytes() / 1e6);
     }
-    static float *acc = nullptr;
-    static size_t cap = 0;
+    float *&acc = qsp_acc;
+    size_t &cap = qsp_cap;
     if (form > 1) {
         const int fit = qspar::acc_fit(&acc, &cap, pos0, n, st);
         if (fit == 2) throw std::runtime_error("stbl_qw_qsa_sdpa_par: P V scratch allocation failed");

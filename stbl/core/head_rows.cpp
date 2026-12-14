@@ -67,10 +67,12 @@ struct HeadRows {
     std::vector<int> u;
     std::vector<Screen> sc;
     std::vector<FullHead> fu;
+    std::vector<Screen> sf;  // stbl_hr_fin's calls (sampling's candidates)
     // mode 2
     int *ref = nullptr, *out2 = nullptr, *out3 = nullptr;  // device [npos][4]
     float *y2 = nullptr;                                     // device [npos][rows]
     unsigned long long c_scr = 0, c_pos = 0, c_vals = 0, c_bad = 0, c_full = 0, c_logits = 0, c_full_bad = 0;
+    unsigned long long c_fin_vals = 0, c_fin_bad = 0;  // stbl_hr_fin's
 };
 HeadRows g;
 
@@ -387,6 +389,18 @@ void stbl_hr_close(void) {
     if (g.mode == 2)
         fprintf(stderr, "stbl: STBL_HEAD_ROWS check: %llu screens, %llu positions, %llu values compared, %llu differ; full head %llu times, "
                 "%llu logits compared, %llu differ\n", g.c_scr, g.c_pos, g.c_vals, g.c_bad, g.c_full, g.c_logits, g.c_full_bad);
+    if (!g.sf.empty()) {
+        std::vector<int> fr;
+        std::vector<float> frd;
+        unsigned long long fp = 0, ft = 0;
+        double fsum = 0;
+        for (const Screen &s : g.sf) fr.push_back(s.rows), frd.push_back(s.read_us), fp += s.n, ft += s.rows, fsum += s.read_us;
+        fprintf(stderr, "stbl: STBL_HEAD_ROWS: sampling's candidates %zu calls (%llu positions): rows read per call median %d p99 %d max %d "
+                "(%llu in all); read us median %.0f p99 %.0f (%.1f ms in all)\n", g.sf.size(), fp, pct(fr, 0.5), pct(fr, 0.99),
+                *std::max_element(fr.begin(), fr.end()), ft, pct(frd, 0.5), pct(frd, 0.99), fsum / 1e3);
+        if (g.mode == 2)
+            fprintf(stderr, "stbl: STBL_HEAD_ROWS check: sampling's candidates %llu values compared, %llu differ\n", g.c_fin_vals, g.c_fin_bad);
+    }
     if (g.fd >= 0) close(g.fd);
     if (g.dfd >= 0) close(g.dfd);
     if (g.vr) munmap(g.vr, g.vr_bytes);
@@ -523,6 +537,25 @@ int stbl_hr_gemv(float *y, const void *w, const float *x, size_t xs, int rows, i
     }
     f.ms = (float)(us_since(t0) / 1e3);
     g.fu.push_back(f);
+    return 1;
+}
+
+int stbl_hr_fin(int *out, float *val, const void *w, const float *x, const int *count, const int *cand, int n, int cap, cudaStream_t st) {
+    if (!g.mode || w != g.head || g.busy) return 0;
+    if (cap > g.cap || n < 1 || n > g.npos) throw std::runtime_error("STBL_HEAD_ROWS: sampling's candidates of another shape");
+    const auto t0 = Clock::now();
+    Screen s;
+    s.n = n;
+    rows_fin(out, val, x, count, cand, n, cap, st, s, t0);
+    if (g.mode == 2) {  // the drive's (above), then the device copy's into out and val, compared
+        const std::vector<int> hcnt = host(count, (size_t)n, st), b = host(out, (size_t)n * 4, st);
+        const std::vector<float> vb = vals(val, hcnt.data(), n, cap, st);
+        stbl_head_screen_fin(out, val, g.real, x, g.k, cand, cand, count, n, cap, st);
+        const std::vector<int> a = host(out, (size_t)n * 4, st);
+        const std::vector<float> va = vals(val, hcnt.data(), n, cap, st);
+        g.c_fin_vals += a.size() + va.size(), g.c_fin_bad += differ(a, b) + differ(va, vb);
+    }
+    g.sf.push_back(s);
     return 1;
 }
 

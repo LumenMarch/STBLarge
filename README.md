@@ -16,6 +16,8 @@
 
 <p align="center"><sub><b>English</b>&ensp;·&ensp;<a href="README.zh-CN.md">简体中文</a></sub></p>
 
+**Single NVIDIA DGX Spark • 131 GB memory • single stream • cold start**
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-dark.png">
