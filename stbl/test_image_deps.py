@@ -14,7 +14,9 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT):
   text only  a model that takes no images (images_refused not None): nothing done
 usage: test_image_deps.py   (exit 0 when every check passes and every counter-example is caught)"""
 import importlib
+import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -171,7 +173,8 @@ out = Lines()
 r = D.ensure("ck", out)
 say_("none: neither pip nor uv: a line saying so; False", r is False and any("neither pip nor uv" in x for x in out), out)
 D.installer = real_installer
-say_("none: this Python has an installer (pip, else uv)", D.installer() is not None, D.installer())
+has = importlib.util.find_spec("pip") is not None or shutil.which("uv") is not None  # this Python's own, as it is
+say_("none: installer() finds this Python's pip or uv exactly when one is here", (D.installer() is not None) == has, (D.installer(), has))
 
 stand_in(refused="this checkpoint takes text only")
 out = Lines()
