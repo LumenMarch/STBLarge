@@ -75,6 +75,9 @@ CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint6
     }
     t.base = ptr;
     t.mapped.assign(t.nb, 1);
+    if (cband_on() && t.tail_at)
+        fprintf(stderr, "stbl: STBL_CACHE_BANDS: host NUMA expert cache head in %zu bands of %.0f MiB (STBL_PF_DEVTMP's tail apart)\n",
+                parts.size() - t.nb, cband_bytes(gran) / 1048576.0);
     fprintf(stderr, "stbl: STBL_PF_DEVTMP: the cache keeps the prefill buffers' %d slots (%.2f GiB), its last, in %d bands of %.0f MiB; "
             "each prefill takes the room of its own\n", take, take * (double)eb / (1 << 30), t.nb, t.band / 1048576.0);
     return ptr;
