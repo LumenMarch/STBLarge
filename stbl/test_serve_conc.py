@@ -47,6 +47,7 @@ class FakeConcLib(ts.FakeLib):
         self.batch_no, self.windows, self.clobbered, self.conc_reads = 0, {}, False, {"top1": 0, "logit_at": 0, "sample_gpu": 0}
         if rows:
             self.stbl_conc_top1, self.stbl_conc_logit_at, self.stbl_conc_sample_gpu = self._conc_top1, self._conc_logit_at, self._conc_sample_gpu
+        self.head_rows = rows == "head_rows"  # an output head read from the drive by rows (GLM-5.3-Flash): logit_at refused, sample_gpu -2
 
     seq = property(lambda self: self.slots[self.cur]["seq"], lambda self, v: self.slots[self.cur].__setitem__("seq", v))
     batch = property(lambda self: self.slots[self.cur]["batch"], lambda self, v: self.slots[self.cur].__setitem__("batch", v))
@@ -143,6 +144,8 @@ class FakeConcLib(ts.FakeLib):
         rows = self._rows(seq)
         if rows is None:
             return -1
+        if self.head_rows:
+            return self._fail("stbl_conc_logit_at: the head is not screened (STBL_HEAD_SCREEN=1)")
         self.conc_reads["logit_at"] += 1
         for i in range(count):
             r, t = rows_[i], toks[i]
@@ -152,6 +155,8 @@ class FakeConcLib(ts.FakeLib):
         return 0
 
     def _conc_sample_gpu(self, c, seq, n, pos, seed, choice, T, topk, cnt, tok, y, u, info):
+        if self.head_rows:
+            return -2
         if n == 0:
             return self.SG_CAP
         rows = self._rows(seq)
@@ -441,8 +446,8 @@ def caught(name, ok, detail=""):
 
 
 def check_same_as_alone(ckpt, refs):
-    for sgpu, rows in ((False, True), (True, True), (True, False)):
-        tag = ("gpu_pick" if sgpu else "host_pick") + ("" if rows else "_old_lib")
+    for sgpu, rows in ((False, True), (True, True), (True, False), (True, "head_rows")):
+        tag = ("gpu_pick" if sgpu else "host_pick") + {True: "", False: "_old_lib", "head_rows": "_head_rows"}[rows]
         res, ref, ev, logs, eng = scenario(ckpt, 3, sgpu, refs, rows=rows)
         bad = compare(res, ref)
         batches = [e for e in ev if e[0] == "batch"]
@@ -474,9 +479,9 @@ def check_same_as_alone(ckpt, refs):
         reads = eng.fake.conc_reads
         if sgpu:
             gpu_rounds = sum(s.get("sample_gpu", {}).get("rounds", 0) for s in sts)
-            say(f"conc.{tag}.gpu_used", gpu_rounds > 0 and (reads["sample_gpu"] > 0) == rows,
+            say(f"conc.{tag}.gpu_used", gpu_rounds > 0 and (reads["sample_gpu"] > 0) == (rows is True),
                 f"{gpu_rounds} rounds picked on the (stand-in) GPU, {reads['sample_gpu']} of them reading a member's own columns of a batched forward"
-                + ("" if rows else " (a library without them: GPU-picking rounds single)"))
+                + ("" if rows is True else " (no member reads of a batched forward: GPU-picking rounds single)"))
         else:
             say(f"conc.{tag}.light_batched", reads["top1"] > 0 and reads["logit_at"] > 0,
                 f"the lenient request's reads of its own columns of a batched forward: top1 {reads['top1']}, logit_at {reads['logit_at']}")
@@ -911,6 +916,17 @@ def queue_and_errors(ckpt):
     except (SystemExit, Exception) as e:  # noqa: BLE001  (past the check, anything the load itself says is not this test's)
         r = f"{type(e).__name__}: {e}"
     say("conc.qwen4_moe_to_the_load", "has no sequence slots" not in r and bool(opened), r[:200])
+    glm = tempfile.mkdtemp(prefix="stbl-test-conc-glm-")  # GLM-5.3-Flash's type: past the check, to the load
+    json.dump({"model_type": "glm5_next"}, open(os.path.join(glm, "config.json"), "w"))
+    lib = FakeConcLib(ts.Model())
+    opened, real_open = [], lib.stbl_open
+    lib.stbl_open = lambda *x: (opened.append(1), real_open(*x))[1]
+    try:
+        make_conc(glm, 2, lib=lib)
+        r = "opened"
+    except (SystemExit, Exception) as e:  # noqa: BLE001  (past the check, anything the load itself says is not this test's)
+        r = f"{type(e).__name__}: {e}"
+    say("conc.glm5_next_to_the_load", "has no sequence slots" not in r and bool(opened), r[:200])
 
 
 # ---- the server's other endpoints and options with --parallel: each request equal to alone, and the paths they take

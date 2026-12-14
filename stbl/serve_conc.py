@@ -17,7 +17,8 @@ The scheduler:
     tokens per second of batched rounds of R requests against single rounds (each a moving mean, a choice not measured yet tried
     first, the losing one measured again after 4, 8, 16 ... rounds). A batched round has no leaf. What a member reads after the forward
     (stbl_sample_gpu, stbl_top1, stbl_logit_at: sampling on the GPU, the lenient knob) is read from its own columns (stbl_conc_sample_gpu
-    / _top1 / _logit_at), and no member's rollback runs before every member has read; with a library before those, such rounds run single;
+    / _top1 / _logit_at), and no member's rollback runs before every member has read; with a library before those, or on a model whose
+    output head is read from the drive by rows (GLM-5.3-Flash), such rounds run single;
   - prefills go in chunks of `chunk` tokens taking turns with the rounds while others decode, in one call when no one else does;
   - a request whose call finds the engine free and no other request decoding (or that is in its own single round) makes the call
     from its own thread, under the scheduler's lock: no hand-over to the scheduler thread.
@@ -38,9 +39,9 @@ import model_registry
 from run import VerifyCost
 
 ROUND_START = ("stbl_draft_auto", "stbl_draft")
-# the model types whose recipe has sequence slots: Qwen3.8-Flash-Next (both checkpoints; the BF16 one's experts read from the drive) and
-# Qwen4-35B-A3B
-SLOTS_MODELS = ("qwen4_exp", "qwen4_moe")
+# the model types whose recipe has sequence slots: Qwen3.8-Flash-Next (both checkpoints; the BF16 one's experts read from the drive),
+# Qwen4-35B-A3B and GLM-5.3-Flash (its experts read from the drive)
+SLOTS_MODELS = ("qwen4_exp", "qwen4_moe", "glm5_next")
 # the next step for each of the engine's refusals of sequence slots (stbl_conc_open), by a piece of its text
 REFUSAL_NEXT = (("MiB and 1 GiB to spare", "lower N, or --ctx (each slot holds --ctx positions)"),
                 ("not with STBL_TIMING", "unset those variables"),
@@ -111,6 +112,10 @@ class Sched:
             except AttributeError:
                 self.rows = {}
                 break
+        # a model whose output head is read from the drive by rows (GLM-5.3-Flash: stbl_conc_sample_gpu's -2): its members cannot read
+        # their own columns either, such rounds run single (in turn with the batched ones)
+        if self.rows and self.rows["stbl_sample_gpu"](c, 0, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) == -2:
+            self.rows = {}
         self.busy = self.running = False  # a request's thread making its call itself / the scheduler thread making one
         self.thread = threading.Thread(target=self.loop, name="stbl-scheduler", daemon=True)
         self.thread.start()
@@ -575,8 +580,8 @@ def conc_engine(srv):
             except (OSError, ValueError):
                 mt = None
             if mt is not None and mt not in SLOTS_MODELS:
-                raise SystemExit(f"stblarge serve: --parallel {a.parallel}: {mt} has no sequence slots (only Qwen3.8-Flash-Next and "
-                                 "Qwen4-35B-A3B have them); --parallel 1 serves one request at a time on any model")
+                raise SystemExit(f"stblarge serve: --parallel {a.parallel}: {mt} has no sequence slots (only Qwen3.8-Flash-Next, "
+                                 "Qwen4-35B-A3B and GLM-5.3-Flash have them); --parallel 1 serves one request at a time on any model")
             super().__init__(a)
             raw, n = self._raw, a.parallel
             V, I = ctypes.c_void_p, ctypes.c_int
