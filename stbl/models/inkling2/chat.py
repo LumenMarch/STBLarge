@@ -9,8 +9,10 @@ whole string the same way (run.py Tok; tokenizer.json has no post-processor to a
 The templates are told apart by their SHA-256: TEMPLATES maps each known one to its encoder; an unknown template raises (no silent
 fallback).
 
-Differences from the template, on input the engine does not take or that an API hands it in another form: images raise (text
-only); a tool call's `arguments` given as a JSON string is parsed first (the template needs a mapping); a leading system message
+Images: an image part (user and tool messages) renders as the template's <|content_image|><|unused_200054|><|end_message|>; the
+serve expands the one <|unused_200054|> to the image's tokens as Inkling2Processor.replace_image_token does (models/inkling2/
+vision_serve.py). Differences from the template, on input the engine does not take or that an API hands it in another form: a tool
+call's `arguments` given as a JSON string is parsed first (the template needs a mapping); a leading system message
 whose content is "" and that carries the request's tools (serve.py's with_tools when the request has no system message) only
 carries them: it is not rendered as a message.
 
@@ -28,6 +30,8 @@ import types
 MESSAGE_USER, MESSAGE_MODEL, MESSAGE_SYSTEM, MESSAGE_TOOL = "<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>"
 CONTENT_TEXT, CONTENT_THINKING, CONTENT_XML = "<|content_text|>", "<|content_thinking|>", "<|content_xml|>"
 CONTENT_INVOKE_TOOL_JSON, END_MESSAGE = "<|content_invoke_tool_json|>", "<|end_message|>"
+CONTENT_IMAGE, IMAGE_TOKEN = "<|content_image|>", "<|unused_200054|>"  # an image part; IMAGE_TOKEN: Inkling2Processor's image_token
+IMAGE_TYPES = ("image", "input_image", "image_url")
 END_SAMPLING = "<|content_model_end_sampling|>"  # generation_config eos_token_id 200006
 END_TOKENS = (END_SAMPLING,)
 ROLE_TOKEN = {"user": MESSAGE_USER, "assistant": MESSAGE_MODEL, "system": MESSAGE_SYSTEM, "tool": MESSAGE_TOOL}
@@ -62,6 +66,21 @@ def _args(fn):
     return a
 
 
+def image_parts(msgs):
+    """The image parts of msgs in the order the template renders them: each message's content list in order (a string content has
+    none); one in a message that is not a user's or a tool's is the template's error."""
+    out = []
+    for m in msgs:
+        content = m.get("content")
+        if isinstance(content, (list, tuple)):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in IMAGE_TYPES:
+                    if m.get("role") not in ("user", "tool"):
+                        raise ValueError("Image content is only supported for user and tool messages")
+                    out.append(part)
+    return out
+
+
 def _parts(rtok, role, content):
     out = []
     for part in content:
@@ -69,8 +88,10 @@ def _parts(rtok, role, content):
             out.append(rtok + CONTENT_TEXT + part + END_MESSAGE)
         elif "type" not in part or part["type"] in ("text", "input_text"):
             out.append(rtok + CONTENT_TEXT + (part["text"] if isinstance(part.get("text"), str) else "") + END_MESSAGE)
-        elif part["type"] in ("image", "input_image", "image_url"):
-            raise NotImplementedError("images: the engine runs Inkling 2 Small text only")
+        elif part["type"] in IMAGE_TYPES:
+            if role not in ("user", "tool"):
+                raise ValueError("Image content is only supported for user and tool messages")
+            out.append(rtok + CONTENT_IMAGE + IMAGE_TOKEN + END_MESSAGE)
         elif part["type"] in ("audio", "input_audio", "audio_url"):
             raise ValueError("Inkling 2 does not accept audio input")
         else:

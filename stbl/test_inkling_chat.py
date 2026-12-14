@@ -1,7 +1,7 @@
 """Inkling 2 Small's hand-written chat encoder (models/inkling2/chat.py) against the checkpoint's chat_template.jinja, rendered with
 jinja2 the way transformers' apply_chat_template renders it (ImmutableSandboxedEnvironment, trim_blocks, lstrip_blocks,
 loopcontrols, its tojson filter, raise_exception and the {% generation %} tag), on conversations covering the template's text
-branches; then the completion parser (tools.py) on the template's own rendering of assistant turns, and the histories every later
+and image branches; then the completion parser (tools.py) on the template's own rendering of assistant turns, and the histories every later
 prompt of a conversation starts with.
 
 No GPU, no weights. Needs jinja2 (test only; the engine does not).
@@ -125,6 +125,12 @@ CASES = [  # (name, messages, tools, effort)
     ("history only", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}], None, "none"),
     ("empty contents", [{"role": "user", "content": ""}, {"role": "assistant", "content": ""}, {"role": "user", "content": None},
                         {"role": "assistant", "content": []}], None, "none"),
+    ("images in user and tool messages", [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}, {"type": "text", "text": "what?"},
+                                     {"type": "image", "image": "data:image/png;base64,AB=="}, {"type": "input_image", "image_url": "x"}]},
+        {"role": "assistant", "content": "", "tool_calls": [CALLS[1]]},
+        {"role": "tool", "tool_call_id": "c2", "content": [{"type": "text", "text": "shot"}, {"type": "image_url", "image_url": "y"}]},
+    ], TOOLS, None),
     ("special tokens spelled in the text", [{"role": "system", "content": "{{ x }} {% if %} \\ \" ' \t" + SPECIAL},
                                             {"role": "user", "content": SPECIAL + " 😀 é\u0000"}], None, None),
 ]
@@ -147,6 +153,9 @@ for name, msgs, effort in (("unknown role", [{"role": "developer", "content": "s
                            ("unknown effort", [{"role": "user", "content": "u"}], "huge"),
                            ("audio", [{"role": "user", "content": [{"type": "input_audio"}]}], None),
                            ("unknown part", [{"role": "user", "content": [{"type": "file"}]}], None),
+                           ("image in a system message", [{"role": "system", "content": [{"type": "image_url", "image_url": "x"}]}], None),
+                           ("image in an assistant message", [{"role": "user", "content": "u"},
+                                                              {"role": "assistant", "content": [{"type": "image", "image": "x"}]}], None),
                            ("assistant name not its call", [{"role": "user", "content": "u"},
                                                             {"role": "assistant", "name": "x", "content": "", "tool_calls": [CALLS[0]]}], None),
                            ("arguments not an object", [{"role": "user", "content": "u"},
@@ -236,5 +245,13 @@ for i in range(1, len(traj) + 1):
         bad += 1
         print(f"DIFF history: the prompt of {i} messages does not extend the one before")
     prev = full
+# the image parts in the order the template renders them (serve's image sources)
+case = next(m for n, m, _, _ in CASES if n == "images in user and tool messages")
+parts = C.image_parts(case)
+if [p.get("type") for p in parts] != ["image_url", "image", "input_image", "image_url"] or official(case, TOOLS).count(C.IMAGE_TOKEN) != len(parts):
+    bad += 1
+    print("DIFF image_parts:", parts)
+else:
+    print(f"ok   image_parts ({len(parts)} in the template's order)")
 print("errors:", bad)
 sys.exit(1 if bad else 0)
