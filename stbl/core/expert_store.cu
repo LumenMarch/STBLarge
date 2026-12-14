@@ -2,9 +2,8 @@
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
 // A slot to fill: never used, freed by a cancelled prefetch, or the least recently used one that no
-// prefetch is still reading into. STBL_SLOT_POOLS: in the pool of stbl_model::sp_key's expert (sp_take; it comes back here
-// for the eviction, the scan looking at that pool's slots only). Never inlined: the protected moe() calls it.
-int take_slot_one(stbl_model *m) {
+// prefetch is still reading into.
+int take_slot(stbl_model *m) {
     ExpertCache &ec = m->ec;
     if (!m->free_slots.empty()) {
         const int s = m->free_slots.back();
@@ -34,11 +33,6 @@ int take_slot_one(stbl_model *m) {
     ec.where.erase(key);
     ec.lru.erase(best);
     return s;
-}
-
-__attribute__((noinline)) int take_slot(stbl_model *m) {
-    if (m->sp) return sp_take(m);
-    return take_slot_one(m);
 }
 
 // Whether two layers' experts have the same segments (the file offsets aside).
@@ -104,10 +98,7 @@ NurSlot &nur_assign(stbl_model *m, int s, int layer, int e, int uses);
 int nur_take(stbl_model *m);
 
 // An expert is in the cache or (STBL_NURSERY) the nursery.
-// STBL_SLOT_POOLS: also the key the next take_slot sizes its slot for (moe()'s prefetch asks this right before its take).
-// Never inlined: the protected moe() calls it.
-__attribute__((noinline)) bool resident(const stbl_model *m, uint64_t key) {
-    m->sp_key = key;
+bool resident(const stbl_model *m, uint64_t key) {
     if (m->cl && cl_owns(m, (int)(key >> 32), (int)(uint32_t)key)) return true;  // cluster support: the worker's (never read here)
     return m->ec.where.count(key) || m->nur_where.count(key);
 }
@@ -202,6 +193,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
            bool nursery = false) {
     ExpertCache &ec = m->ec;
     const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
+    if (m->sp) sp_stock(m, layer);  // STBL_SLOT_POOLS: the free list moe()'s prefetch takes from holds the next layer's pool only
     auto it = ec.where.find(key);
     NurSlot *ns = nullptr;
     if (it == ec.where.end() && m->nur_n)
@@ -285,8 +277,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         }
         m->nur_stat[6]++;
     }
-    m->sp_key = key;  // STBL_SLOT_POOLS: its pool
-    uint8_t *dst = ec.mem + (uint64_t)take_slot(m) * ec.slot_bytes;
+    uint8_t *dst = ec.mem + (uint64_t)(m->sp ? sp_take(m, sp_pool_of(m, key)) : take_slot(m)) * ec.slot_bytes;  // STBL_SLOT_POOLS: its pool
     expert_pieces(m, layer, e, dst, ps);
     ec.lru.push_front(key);
     ec.where[key] = {(int)((dst - ec.mem) / ec.slot_bytes), ec.lru.begin()};

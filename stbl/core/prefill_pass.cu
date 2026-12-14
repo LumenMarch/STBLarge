@@ -46,7 +46,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::vector<int> pool_free;
     int pool_left = p.lazy ? p.pool_n : 0;  // STBL_PF_LAZY: slots still to take from the cache, one per read that needs it
     if (!p.lazy)
-        for (int i = 0; i < p.pool_n; i++) m->sp_key = ~0ull, pool_free.push_back(take_slot(m));  // (pools: the largest slots)
+        for (int i = 0; i < p.pool_n; i++) pool_free.push_back(m->sp ? sp_take(m, m->sp->big) : take_slot(m));  // (pools: the largest slots)
     // STBL_PF_RETAIN: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
     // after the empty ones, and the ones left at the end join the cache (its least recently used end)
     struct Stale {
@@ -70,8 +70,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             slot = pool_free.back();
             pool_free.pop_back();
         } else if (pool_left > 0) {
-            m->sp_key = ~0ull;  // STBL_SLOT_POOLS: the pool's slots are the largest, any expert of the pass fits
-            slot = take_slot(m);
+            slot = m->sp ? sp_take(m, m->sp->big) : take_slot(m);  // STBL_SLOT_POOLS: the largest slots, any expert of the pass fits
             pool_left--;
         } else {
             slot = stale.front().slot;
@@ -153,7 +152,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         auto it = pooled.find(key);
         int s = p.retain ? spare() : -1;
         if (s < 0 && how == 2) return;  // no room: it goes with the pool
-        if (s < 0) m->sp_key = ~0ull, s = take_slot(m);
+        if (s < 0) s = m->sp ? sp_take(m, m->sp->big) : take_slot(m);
         m->ec.lru.push_front(key);
         m->ec.where[key] = {it->second.first, m->ec.lru.begin()};
         if (m->evs) evs_front(m, key, it->second.first);

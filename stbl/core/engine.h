@@ -370,7 +370,6 @@ struct stbl_model {
     Cluster *cl = nullptr;  // cluster support: the link to the expert worker (head), or this worker's own state
     CacheBands *cb = nullptr;  // STBL_CACHE_BANDS (core/lend.cu): the cache's bands and their leases (stbl_mem_borrow)
     SlotPools *sp = nullptr;   // STBL_SLOT_POOLS (core/slot_pools.h): the cache's pools by slot size (nullptr: one size)
-    mutable uint64_t sp_key = ~0ull;  // the expert the next take_slot reads (set by resident() and the callers; ~0: unknown)
     // --parallel (core/conc.cu): the slot handles stbl_conc_open made on this model (a list through stbl_conc::next) and what deletes
     // them at stbl_close (their device buffers are the ledger's); null: none
     void *concs = nullptr;

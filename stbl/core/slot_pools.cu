@@ -13,50 +13,86 @@ int sp_pool_of(const stbl_model *m, uint64_t key) {
     return g < m->sp->of_group.size() ? m->sp->of_group[g] : -1;
 }
 
-// A free slot of pool `pool` off the free list (the most recently freed first), or -1.
+// A free slot of pool `pool`: off its list held apart, else off stbl_model::free_slots (the stock pool's, and slots freed since
+// the last sp_stock), the most recently freed first; -1 if none.
 int sp_free(stbl_model *m, int pool) {
+    std::vector<int> &h = m->sp->free[pool];
+    if (!h.empty()) {
+        const int u = h.back();
+        h.pop_back();
+        return u;
+    }
     std::vector<int> &f = m->free_slots;
     for (size_t i = f.size(); i-- > 0;)
         if (m->sp->of_unit(f[i]) == pool) {
-            const int s = f[i];
+            const int u = f[i];
             f.erase(f.begin() + i);
-            return s;
+            return u;
         }
     return -1;
 }
 
-int take_slot_one(stbl_model *m);
-
-// take_slot with pools: the pool of sp_key's expert when it is one about to be read (not cached, no prefetch of it), else
-// the largest slots. A free slot of it, else the eviction scan over its slots (take_slot_one with the free list set aside:
-// next_slot is past the end with pools, so it goes to the scan); when every slot of it is busy (being read into, pinned, the
-// current call's), the next larger pool's the same way (a slot larger than the expert is only room lost), and only when
-// none is left the error take_slot_one gives (as with one size: never more often than with the largest pool alone).
-int sp_take(stbl_model *m) {
+// expert() for a layer, before anything is taken: stbl_model::free_slots holds the stock pool's free slots only (the next
+// layer's pool; the largest when two layers ahead may be prefetched), so take_slot in moe()'s prefetch hands out slots that fit.
+void sp_stock(stbl_model *m, int layer) {
     SlotPools &s = *m->sp;
-    const uint64_t key = m->sp_key;
-    m->sp_key = ~0ull;
-    int p0 = s.big;
-    if (key != ~0ull && !m->ec.where.count(key) && !m->pf_jobs.count(key) && sp_pool_of(m, key) >= 0) p0 = sp_pool_of(m, key);
-    else s.unsized++;
-    for (int p = p0; p <= s.big; p++)
-        if (const int u = sp_free(m, p); u >= 0) return s.p[p].reads++, u;
-    struct Scope {  // restored on any way out
-        stbl_model *m;
-        std::vector<int> keep;
-        ~Scope() { m->free_slots.swap(keep), m->sp->cur = -1; }
-    } sc{m, {}};
-    sc.keep.swap(m->free_slots);
-    for (int p = p0;; p++) {
-        s.cur = p;
-        try {
-            const int u = take_slot_one(m);
-            s.p[p].reads++;
-            return u;
-        } catch (const std::runtime_error &) {  // its slots all busy (the scan changed nothing it found)
-            if (p == s.big) throw;
-        }
+    int want = s.big;
+    if (!(m->prefetch2 > 0 || m->guess_log) && layer + 1 < (int)s.of_group.size() && s.of_group[layer + 1] >= 0) want = s.of_group[layer + 1];
+    std::vector<int> &f = m->free_slots;
+    if (want != s.stock) {
+        for (int u : f) s.free[s.of_unit(u)].push_back(u);
+        f.clear();
+        s.stock = want;
+        f.swap(s.free[want]);
+        return;
     }
+    size_t k = 0;
+    for (int u : f) {  // slots of other pools freed since (a cancelled prefetch, the abandoned ones moe() merged): set apart
+        const int q = s.of_unit(u);
+        if (q == want) f[k++] = u;
+        else s.free[q].push_back(u);
+    }
+    f.resize(k);
+}
+
+// The least recently used expert of pool `pool` that may go (as take_slot's eviction, the scan told to look at that pool); -1
+// when every slot of it is busy (being read into, pinned, the current call's).
+int sp_evict(stbl_model *m, int pool) {
+    ExpertCache &ec = m->ec;
+    m->sp->cur = pool;
+    auto best = evs_scan(m);
+    m->sp->cur = -1;
+    if (best == ec.lru.end()) return -1;
+    const uint64_t key = *best;
+    trace_ev(m, 'V', (int)(key >> 32), (int)(uint32_t)key);
+    if (m->pf_adapt && ++m->pa_evn && m->pa_by >= 0) {  // STBL_PF_ADAPT: evicted for a prefetch
+        if (m->pa_evicted.size() >= 8192) m->pa_evicted.clear();
+        m->pa_evicted[key] = {m->pa_by, m->pa_evn};
+    }
+    if (auto job = m->pf_jobs.find(key); job != m->pf_jobs.end()) {
+        pf_fate(m, *job->second, 2);  // evicted before its layer routed it
+        m->pf_jobs.erase(job);
+    }
+    const int u = ec.where[key].first;
+    ec.where.erase(key);
+    ec.lru.erase(best);
+    return u;
+}
+
+// A slot for an expert of pool `pool` (the takes that know their expert; the layer-wise prefill's pool asks for the largest):
+// a free one of it, else an eviction in it; when every slot of it is busy, the next larger pool's the same way (a slot larger
+// than the expert is only room lost); none left: take_slot's error.
+int sp_take(stbl_model *m, int pool) {
+    SlotPools &s = *m->sp;
+    if (pool < 0) pool = s.big;
+    for (int p = pool; p <= s.big; p++)
+        if (const int u = sp_free(m, p); u >= 0) return s.p[p].reads++, u;
+    for (int p = pool; p <= s.big; p++)
+        if (const int u = sp_evict(m, p); u >= 0) return s.p[p].reads++, u;
+    throw std::runtime_error("every expert cache slot is being read into: none of the " + std::to_string(cache_slots(m)) + " slots that "
+                             "fit can be evicted (STBL_SLOT_POOLS; the current call's experts, STBL_WAVE's pinned next-layer experts, "
+                             "prefetches still reading, or lent to the layer-wise prefill); a larger STBL_CACHE_MAX_GIB, or fewer "
+                             "prefetches (STBL_PREFETCH, STBL_SPEC_CAP)");
 }
 
 // pf_borrow with pools: the run of whole slots of the pool with the most bytes whose experts are the least used (as pf_borrow).
@@ -71,6 +107,7 @@ void sp_pf_borrow(stbl_model *m, PfState &p, int N) {
     std::vector<uint64_t> key_of(P.n, ~0ull);
     for (int u : m->free_slots)
         if (S.of_unit(u) == S.main) cost[(u - P.u0) / P.span] = 0;
+    for (int u : S.free[S.main]) cost[(u - P.u0) / P.span] = 0;
     for (auto &kv : ec.where) {
         if (S.of_unit(kv.second.first) != S.main) continue;
         const int i = (kv.second.first - P.u0) / P.span;
@@ -92,8 +129,8 @@ void sp_pf_borrow(stbl_model *m, PfState &p, int N) {
     }
     if (a < 0) throw std::runtime_error("no run of expert cache slots for the prefill buffers");
     const int lo = P.u0 + a * P.span, hi = P.u0 + (a + k) * P.span;
-    m->free_slots.erase(std::remove_if(m->free_slots.begin(), m->free_slots.end(), [&](int u) { return u >= lo && u < hi; }),
-                        m->free_slots.end());
+    auto out = [&](std::vector<int> &f) { f.erase(std::remove_if(f.begin(), f.end(), [&](int u) { return u >= lo && u < hi; }), f.end()); };
+    out(m->free_slots), out(m->sp->free[S.main]);
     for (int i = a; i < a + k; i++)
         if (key_of[i] != ~0ull) {
             auto w = ec.where.find(key_of[i]);
@@ -174,9 +211,12 @@ int sp_plan(stbl_model *m, int slots, uint64_t &bytes, bool fixed) {
     for (size_t p = 1; p < sz.size(); p++)
         if ((uint64_t)s->p[p].n * s->p[p].span > (uint64_t)s->p[s->main].n * s->p[s->main].span) s->main = (int)p;
     m->sp = s;
-    for (int p = (int)sz.size() - 1; p >= 0; p--)  // every slot free; the lowest of each pool taken first
-        for (int i = s->p[p].n - 1; i >= 0; i--) m->free_slots.push_back(s->p[p].u0 + i * s->p[p].span);
-    m->next_slot = u;
+    s->free.resize(sz.size());
+    for (size_t p = 0; p < sz.size(); p++)  // every slot free (the lowest of each pool taken first); the largest slots in stock
+        for (int i = s->p[p].n - 1; i >= 0; i--) s->free[p].push_back(s->p[p].u0 + i * s->p[p].span);
+    s->stock = s->big;
+    m->free_slots.swap(s->free[s->big]);
+    m->next_slot = u;  // take_slot never hands out a unit by next_slot: its free list, then the scan
     bytes = U;
     fprintf(stderr, "stbl: STBL_SLOT_POOLS: expert cache in %zu pools of %.0f KiB units (%d units, %.1f GiB):", sz.size(), U / 1024.0, u,
             (double)u * U / (1ull << 30));

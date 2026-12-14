@@ -1003,8 +1003,7 @@ bool bg_read(stbl_model *m, int g, int e) {
     if (resident(m, key)) return false;
     auto jb = std::make_shared<PfJob>();
     jb->layer = g, jb->e = e, jb->bg = true;
-    m->sp_key = key;  // STBL_SLOT_POOLS: its pool
-    jb->slot = take_slot(m);
+    jb->slot = m->sp ? sp_take(m, sp_pool_of(m, key)) : take_slot(m);  // STBL_SLOT_POOLS: its pool
     expert_pieces(m, g, e, m->ec.mem + (uint64_t)jb->slot * m->ec.slot_bytes, jb->ps);
     m->ec.lru.push_front(key);
     m->ec.where[key] = {jb->slot, m->ec.lru.begin()};

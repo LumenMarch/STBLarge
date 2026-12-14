@@ -154,10 +154,10 @@ __attribute__((noinline)) std::list<uint64_t>::iterator evs_ref(stbl_model *m, i
     double best_f = 0;
     int seen = 0;
     uint64_t ds_skip = 0;
-    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool take_slot fills
+    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool being filled (sp_take's, else the stock pool take_slot fills)
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
-        if (sp && sp->of_unit(ec.where.find(*it)->second.first) != sp->cur) continue;
+        if (sp && sp->of_unit(ec.where.find(*it)->second.first) != (sp->cur >= 0 ? sp->cur : sp->stock)) continue;
         if (!m->wave_pin.empty() && evs_pinned(m, *it)) continue;
         if (m->ds_use[ec.where.find(*it)->second.first] == m->ds_tick) {  // read by the current call's kernels
             ds_skip++;
@@ -229,14 +229,14 @@ __attribute__((noinline)) std::list<uint64_t>::iterator evs_scan(stbl_model *m) 
     int best = -1, seen = 0;
     double best_f = 0;
     uint64_t skip = 0, tomb = 0;
-    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool take_slot fills
+    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool being filled (sp_take's, else the stock pool take_slot fills)
     for (int i = v.lo; i < v.hi; i++) {
         const EvEnt &x = v.ent[i];
         if (x.key == kEvTomb) {
             tomb++;
             continue;
         }
-        if (sp && sp->of_unit(x.slot) != sp->cur) continue;
+        if (sp && sp->of_unit(x.slot) != (sp->cur >= 0 ? sp->cur : sp->stock)) continue;
         if (x.mt == t && evs_pinned(m, x.key)) continue;
         if (use[x.slot] == dt) {  // read by the current call's kernels
             skip++;
@@ -377,10 +377,10 @@ __attribute__((noinline)) std::list<uint64_t>::iterator evs_ref_phase(stbl_model
     double best_s = 0;
     int seen = 0;
     uint64_t ds_skip = 0;
-    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool take_slot fills
+    const SlotPools *sp = m->sp;  // STBL_SLOT_POOLS: only the pool being filled (sp_take's, else the stock pool take_slot fills)
     for (auto it = ec.lru.end(); it != ec.lru.begin();) {
         --it;
-        if (sp && sp->of_unit(ec.where.find(*it)->second.first) != sp->cur) continue;
+        if (sp && sp->of_unit(ec.where.find(*it)->second.first) != (sp->cur >= 0 ? sp->cur : sp->stock)) continue;
         if (!m->wave_pin.empty() && evs_pinned(m, *it)) continue;
         if (m->ds_use[ec.where.find(*it)->second.first] == m->ds_tick) {  // read by the current call's kernels
             ds_skip++;
