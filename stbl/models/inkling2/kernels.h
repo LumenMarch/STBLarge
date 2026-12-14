@@ -201,6 +201,20 @@ void stbl_ik_xquant(uint8_t *dst, size_t dst_stride, const float *x, size_t x_st
 // One column: y [rows] = an expert matrix (codes | scales [| alpha] as a cache slot holds them) times the quantized row x.
 void stbl_ik_xmm(float *y, const uint8_t *w, int rows, int k, const uint8_t *x, int fp4, int arm, cudaStream_t st);
 
+// The draft head's kernels (kernels_draft.cu; the DSpark block of mtp.safetensors, fp32, BF16 where the reference rounds):
+// mix_rms: out [n][dim] = rms(sum_i alpha[i] f[j][i]; w) of n positions' nf features f [n][nf][dim] (round: to BF16);
+// head_norm_rope: x [n][heads][hd] in place, each head normed with w (rounded to BF16; w null: no norm), then neox RoPE at
+// positions pos0 ..; attn: o [nq][heads][hd] = softmax over the context rows p0 .. p1 - 1 of kc / vc [row][kvh][hd] (row p % ring)
+// and the block's nb keys kb / vb (bidirectional); silu_mul: BF16(silu(g) u); markov_gate: state = g s + (1 - g) tanh(c),
+// latent = tanh(o) from raw [3r] (rounded to BF16 first).
+void stbl_ik_draft_mix_rms(float *out, const float *f, const float *alpha, const float *w, int nf, int dim, int n, float eps, int round,
+                           cudaStream_t st);
+void stbl_ik_draft_head_norm_rope(float *x, const float *w, int n, int heads, int hd, int pos0, double theta, float eps, cudaStream_t st);
+void stbl_ik_draft_attn(float *o, const float *q, const float *kc, const float *vc, int p0, int p1, int ring, const float *kb, const float *vb,
+                        int nb, int nq, int heads, int kvh, int hd, cudaStream_t st);
+void stbl_ik_draft_silu_mul(float *out, const float *g, const float *u, size_t n, cudaStream_t st);
+void stbl_ik_draft_markov_gate(float *state, float *latent, const float *raw, int r, cudaStream_t st);
+
 #ifdef __cplusplus
 }
 #endif
