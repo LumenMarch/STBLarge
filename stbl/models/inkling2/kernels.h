@@ -191,6 +191,17 @@ void stbl_ik_back(const IkLayerW *w, const IkDims *d, const IkLayerS *s, float *
 // residual of the nb block states blk [nb][maxpos][dim] and res with the next layer's MLP query q, then its MLP norm gamma; fp32,
 // one launch, not in the official order (only what to prefetch).
 void stbl_ik_lens(float *out, const float *blk, int nb, const float *res, const float *q, const float *gamma, const IkDims *d, int n, cudaStream_t st);
+// The lens with the known parts (STBL_LENS=2): the two short convolutions' terms on the positions before pos (rows already in their
+// rings: ring_mlp the post-MLP one of layer il, ring_attn the post-attention one of layer il + 1, taps [dim][K], scaled as the
+// convolution scales them) added to res, and a block's first layer as it reads its MLP input: the block states, then its input as
+// a new state (res and the post-MLP term), then its restarted stream (the post-attention term). A block of 512 threads per position,
+// a warp per state. pos: dpos's value when dpos (a graph replay's), else hpos. fp32, any order: only what to prefetch.
+void stbl_ik_lens2(float *out, const float *blk, int nb, const float *res, const float *ring_mlp, const float *taps_mlp,
+                   const float *ring_attn, const float *taps_attn, int rows, int first, const unsigned *dpos, int hpos, const float *q,
+                   const float *gamma, const IkDims *d, int n, cudaStream_t st);
+// The back half of a stall-time guess: as stbl_ik_back on the guessed sum, its convolution's ring not written.
+void stbl_ik_back_guess(const IkLayerW *w, const IkDims *d, const IkLayerS *s, float *scr, const float *sub, const float *res, float *h_out,
+                        int n, int pos, cudaStream_t st);
 // The output head's input: the block attention residual of blk (nb states) and h with the output query oq, then the norm.
 void stbl_ik_final(const float *oq, const float *norm, const IkDims *d, float *scr, const float *h, const float *blk, int nb, float *xn, int n,
                    cudaStream_t st);

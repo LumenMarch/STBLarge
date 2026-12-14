@@ -323,10 +323,11 @@ void IkRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     IkState &s = *ik_of(m);
     if (step == LoadStep::kLookahead) {
         if (s.env_screen) unsetenv("STBL_HEAD_SCREEN"), s.env_screen = false;
-        const char *ln = getenv("STBL_LENS");  // the look-ahead lens (default off): its buffer
-        s.lens = ln && ln[0] && atoi(ln) != 0;
+        const char *ln = getenv("STBL_LENS");  // the look-ahead lens (default 2): its buffer
+        s.lens = ln && ln[0] ? std::max(0, std::min(2, atoi(ln))) : 2;
         if (s.lens) s.lens_xn = dalloc((size_t)kMaxPos * m->c.dim);
     }
+    if (step == LoadStep::kGuess0) s.sp_res = dalloc((size_t)kMaxPos * m->c.dim);  // the stall-time guess (STBL_SPEC_PF)
     if (step == LoadStep::kLate2) {  // the output head as torch's BF16 F.linear takes one position, then the final softcap
         stbl_hb_open_order(m->head, m->c.vocab, m->c.dim, 1, s.c.cap_final);
         s.hook_head = m->head;

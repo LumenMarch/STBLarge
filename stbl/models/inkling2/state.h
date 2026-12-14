@@ -51,10 +51,12 @@ struct IkState : RecipeState {
     float *embed_norm = nullptr, *out_query = nullptr;
     const void *hook_head = nullptr;  // the output head's entry in ops/head_bf16.cu (order 1, the final softcap)
     bool env_screen = false;          // STBL_HEAD_SCREEN=1 set for the load (ik_config), unset at LoadStep::kLookahead
-    // the look-ahead lens (STBL_LENS=1, default off): layer il + 1's router input from layer il's stream after its attention
-    bool lens = false;
+    // the look-ahead lens (STBL_LENS: 0 off, 1 the stream after layer il's attention only, 2 (default) with the convolutions' known
+    // terms and a block's first layer): layer il + 1's router input
+    int lens = 0;
     float *lens_xn = nullptr;  // [kMaxPos][dim]
     IkPf pf;  // the layer-wise prefill's (prefill.cu)
+    float *sp_res = nullptr;   // the stall-time guess's attention residual [kMaxPos][dim] (its stream is the core's sp_h)
     ~IkState() override {
         if (env_screen) unsetenv("STBL_HEAD_SCREEN");  // a load that threw before LoadStep::kLookahead
         if (hook_head) stbl_hb_close(hook_head);

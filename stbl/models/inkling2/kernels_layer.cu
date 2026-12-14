@@ -8,6 +8,7 @@
 #include "models/inkling2/kernels.h"
 #include "ops/common.cuh"
 
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -80,6 +81,71 @@ __global__ void ik_lens(float *out, IkLensIn in, int m, const float *q, const fl
         for (int d = t; d < dim; d += 256) o[d] *= r * gamma[d];
         __syncthreads();
     }
+}
+
+constexpr int kLens2Threads = 512;
+
+// The lens with the known parts (stbl_ik_lens2): block j = position pos + j. The stream s (and, at a block's first layer, the new
+// state b) into shared memory from res and the two convolutions' terms on the positions before pos; each state normalized without
+// weight and its logit by a warp; softmax; the weighted sum; the norm with weight gamma.
+__global__ void ik_lens2(float *out, IkLensIn in, int nb, const float *res, const float *ring_mlp, const float *taps_mlp,
+                         const float *ring_attn, const float *taps_attn, int rows, int K, float inv, int first, const unsigned *dpos,
+                         int hpos, const float *q, const float *gamma, int dim, float eps) {
+    pdl_wait();
+    extern __shared__ float ik_sm[];
+    __shared__ float red[kLens2Threads / 32], sinv[kLensMax + 1], sw[kLensMax + 1];
+    float *s = ik_sm, *b = ik_sm + dim;
+    const int t = threadIdx.x, j = blockIdx.x, lane = t & 31, wp = t >> 5;
+    const int pos = dpos ? (int)*dpos : hpos;
+    const long p0 = (long)pos + j;
+    for (int d = t; d < dim; d += kLens2Threads) {
+        float hm = 0.f, ha = 0.f;
+        if (ring_mlp)
+            for (int k = 0; k < K - 1; k++) {
+                const long p = p0 + k - (K - 1);
+                if (p < 0 || p >= pos) continue;  // before position 0, or a row this forward has not written yet
+                const size_t r = (size_t)(p % rows) * dim + d;
+                hm += taps_mlp[(size_t)d * K + k] * ring_mlp[r];
+                ha += taps_attn[(size_t)d * K + k] * ring_attn[r];
+            }
+        const float x = res[(size_t)j * dim + d];
+        if (first) b[d] = x + hm * inv, s[d] = ha * inv;
+        else s[d] = x + (hm + ha) * inv;
+    }
+    __syncthreads();
+    const int m = nb + (first ? 2 : 1);
+    for (int i = wp; i < m; i += kLens2Threads / 32) {
+        const float *x = i < nb ? in.p[i] + (size_t)j * dim : i == m - 1 ? s : b;
+        float ss = 0.f, qd = 0.f;
+        for (int d = lane; d < dim; d += 32) ss += x[d] * x[d], qd += q[d] * x[d];
+        ss = warp_sum(ss), qd = warp_sum(qd);
+        if (lane == 0) sinv[i] = rsqrtf(ss / dim + eps), sw[i] = qd * rsqrtf(ss / dim + eps) * rsqrtf((float)dim);
+    }
+    __syncthreads();
+    if (t == 0) {
+        float mx = sw[0], z = 0.f;
+        for (int i = 1; i < m; i++) mx = fmaxf(mx, sw[i]);
+        for (int i = 0; i < m; i++) z += sw[i] = expf(sw[i] - mx);
+        for (int i = 0; i < m; i++) sw[i] = sw[i] / z * sinv[i];
+    }
+    __syncthreads();
+    float *o = out + (size_t)j * dim, ss = 0.f;
+    for (int d = t; d < dim; d += kLens2Threads) {
+        float y = 0.f;
+        for (int i = 0; i < m; i++) y += sw[i] * (i < nb ? in.p[i][(size_t)j * dim + d] : i == m - 1 ? s[d] : b[d]);
+        o[d] = y, ss += y * y;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[wp] = ss;
+    __syncthreads();
+    if (t < 32) {
+        float v = t < kLens2Threads / 32 ? red[t] : 0.f;
+        v = warp_sum(v);
+        if (t == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float r = rsqrtf(red[0] / dim + eps);
+    for (int d = t; d < dim; d += kLens2Threads) o[d] *= r * gamma[d];
 }
 
 void copy(void *dst, const void *src, size_t bytes, cudaStream_t st) {
@@ -175,10 +241,10 @@ void bar1(const IkDims *d, Scr &s, const float *const *states, int m, const floa
 }
 
 // A causal convolution of positions pos .. pos + n - 1 over C channels, x [n][C]: the K - 1 inputs before pos from the ring
-// (rows before position 0 are zero) into a linear state, the kernel, then x into the ring. Static taps (wd null) [C][K]; dynamic:
-// wd [n][heads K] and static_w [K][C].
+// (rows before position 0 are zero) into a linear state, the kernel, then x into the ring (write 0: not; a stall-time guess's).
+// Static taps (wd null) [C][K]; dynamic: wd [n][heads K] and static_w [K][C].
 void conv(const IkDims *d, Scr &s, float *ring, int rows, int C, const float *x, float *out, int n, int pos, const float *taps,
-          const float *wd, const float *sw, int heads, cudaStream_t st) {
+          const float *wd, const float *sw, int heads, cudaStream_t st, int write = 1) {
     const int K = d->K;
     Copies cp{d, st};
     for (int i = 0; i < K - 1; i++) {
@@ -188,12 +254,12 @@ void conv(const IkDims *d, Scr &s, float *ring, int rows, int C, const float *x,
     // STBL_IK_FUSE: x into the ring with the rows before it (rows pos .. pos + n - 1 and pos - K + 1 .. pos - 1 are distinct ring
     // rows: rows >= K - 1 + n), the kernel reading only cst and x
     if (d->fuse)
-        for (int j = 0; j < n; j++) cp.add(ring + (size_t)((pos + j) % rows) * C, x + (size_t)j * C, (size_t)C);
+        for (int j = 0; j < n && write; j++) cp.add(ring + (size_t)((pos + j) % rows) * C, x + (size_t)j * C, (size_t)C);
     cp.flush();
     if (wd) stbl_ik_dconv(out, s.cst, x, wd, sw, n, C, heads, K, d->dconv_pair, st);
     else stbl_ik_sconv(out, s.cst, x, taps, n, C, K, d->sconv_fma, st);
     if (!d->fuse)
-        for (int j = 0; j < n; j++) copy(ring + (size_t)((pos + j) % rows) * C, x + (size_t)j * C, (size_t)C * 4, st);
+        for (int j = 0; j < n && write; j++) copy(ring + (size_t)((pos + j) % rows) * C, x + (size_t)j * C, (size_t)C * 4, st);
 }
 
 }  // namespace
@@ -339,6 +405,29 @@ void stbl_ik_back(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float 
     carve(&s, scr, d, w->heads, w->kvh, w->hd, w->dr, 0);
     conv(d, s, ls->conv[3], ls->conv_rows, d->dim, sub, s.a2, n, pos, w->mlp_sconv, nullptr, nullptr, 0, st);
     add(h_out, res, s.a2, (size_t)n * d->dim, 1, st);
+}
+
+void stbl_ik_back_guess(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float *scr, const float *sub, const float *res, float *h_out,
+                        int n, int pos, cudaStream_t st) {
+    if (n <= 0) return;
+    Scr s;
+    carve(&s, scr, d, w->heads, w->kvh, w->hd, w->dr, 0);
+    conv(d, s, ls->conv[3], ls->conv_rows, d->dim, sub, s.a2, n, pos, w->mlp_sconv, nullptr, nullptr, 0, st, 0);
+    add(h_out, res, s.a2, (size_t)n * d->dim, 1, st);
+}
+
+void stbl_ik_lens2(float *out, const float *blk, int nb, const float *res, const float *ring_mlp, const float *taps_mlp,
+                   const float *ring_attn, const float *taps_attn, int rows, int first, const unsigned *dpos, int hpos, const float *q,
+                   const float *gamma, const IkDims *d, int n, cudaStream_t st) {
+    if (n <= 0) return;
+    if (nb + 1 > kLensMax) throw std::runtime_error("inkling2: the lens reads up to " + std::to_string(kLensMax) + " states");
+    const size_t smem = 2 * (size_t)d->dim * sizeof(float);
+    if (smem > 48 * 1024) throw std::runtime_error("inkling2: the lens's stream does not fit in shared memory");
+    IkLensIn in{};
+    const size_t BS = (size_t)d->maxpos * d->dim;
+    for (int b = 0; b < nb; b++) in.p[b] = blk + b * BS;
+    launch(ik_lens2, n, kLens2Threads, smem, st, out, in, nb, res, ring_mlp, taps_mlp, ring_attn, taps_attn, rows, d->K,
+           (float)(1.0 / sqrt(d->K + 1.0)), first, dpos, hpos, q, gamma, d->dim, d->eps);
 }
 
 void stbl_ik_lens(float *out, const float *blk, int nb, const float *res, const float *q, const float *gamma, const IkDims *d, int n, cudaStream_t st) {

@@ -22,8 +22,11 @@ class IkRecipe final : public Recipe {
     const ExpertOp &expert_op(int il) const override;  // models/inkling2/experts.cu
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;
-    bool lookahead(const stbl_model *m) const override { return ik_of(m)->lens; }
+    bool lookahead(const stbl_model *m) const override { return ik_of(m)->lens > 0; }
     const float *lookahead_input(stbl_model *m, int il, const float *res, int n) override;
+    bool guesses() const override { return true; }
+    void guess_back(stbl_model *m, int il, const float *sum, int n) override;
+    void guess_front(stbl_model *m, int t, int n) override;
     // the layer-wise prefill (models/inkling2/prefill.cu): each position as a decode step computes it, the routed experts read
     // once a layer for the pass
     void pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) override;
@@ -88,17 +91,46 @@ void IkRecipe::final_hidden(stbl_model *m, int n) {
     stbl_ik_final(s.out_query, m->out_norm, &s.c.d, s.scr, m->h, s.blk, s.c.nblocks, m->xn, n, m->st);
 }
 
-// The look-ahead lens (STBL_LENS=1): layer il + 1's router input guessed from res, the stream after layer il's attention, as
-// layer il + 1's MLP input is made (its block attention residual over the block states written so far and the stream, then its
-// MLP norm), with res standing for layer il + 1's own stream, in one launch (stbl_ik_lens; as stbl_ik_final's dozen launches it
-// cost more than it saved, lens-1213). Queued in moe_front; the core scores layer il + 1's router on it for the prefetch. Only
-// what to read: nothing in the output.
+// The look-ahead lens: layer il + 1's router input guessed from res, the stream after layer il's attention, as layer il + 1's MLP
+// input is made (its block attention residual over the block states written so far and the stream, then its MLP norm), in one
+// launch (as stbl_ik_final's dozen launches it cost more than it saved, lens-1213). STBL_LENS=1: res stands for layer il + 1's
+// stream (stbl_ik_lens). 2 (default, stbl_ik_lens2): res plus the terms of the two short convolutions between them that the
+// positions before this forward give (layer il's post-MLP one, layer il + 1's post-attention one: their rows are in the rings);
+// at a block's first layer, its input (res and the post-MLP term) as a new block state and its restarted stream (the
+// post-attention term), as stbl_ik_front reads them. Queued in moe_front (a graph segment: the position from d_pos when graphs
+// replay); the core scores layer il + 1's router on it for the prefetch. Only what to read: nothing in the output.
 const float *IkRecipe::lookahead_input(stbl_model *m, int il, const float *res, int n) {
     IkState &s = *ik_of(m);
     if (!s.lens || il + 1 >= m->c.layers) return nullptr;
-    const IkLayerW &w = s.layer[il + 1].w;
-    stbl_ik_lens(s.lens_xn, s.blk, ik_blocks_before(s.c, il + 1), res, w.mlp_q, w.mlp_norm, &s.c.d, n, m->st);
+    const IkLayer &y = s.layer[il], &t = s.layer[il + 1];
+    const int nb = ik_blocks_before(s.c, il + 1);
+    if (s.lens == 1) {
+        stbl_ik_lens(s.lens_xn, s.blk, nb, res, t.w.mlp_q, t.w.mlp_norm, &s.c.d, n, m->st);
+    } else {
+        stbl_ik_lens2(s.lens_xn, s.blk, nb, res, y.s.conv[3], y.w.mlp_sconv, t.s.conv[2], t.w.attn_sconv, y.s.conv_rows, t.w.first,
+                      m->graph_now ? (const unsigned *)m->d_pos : nullptr, (int)m->pos, t.w.mlp_q, t.w.mlp_norm, &s.c.d, n, m->st);
+    }
     return s.lens_xn;
+}
+
+// The stall-time guess (core/moe_guess.cu; GLM's, models/glm5_next/recipe.cu, on Inkling's layer): guess_back is back on the guessed
+// sum into sp_h, its convolution's ring not written (the real back writes it); guess_front is layer t's front half on sp_h with
+// the guess's own attention residual sp_res and FFN input sp_xn, the rows it writes in t's state (keys, values, three
+// convolution rings) saved and put back (guess_save). At a block's first layer it also stores sp_h as that block's state, which
+// the real front half of t writes again before anything reads it. Its scratch is the layer kernels' scr: the main stream waits
+// for the guess (sp_t1) before the back half that uses it next.
+void IkRecipe::guess_back(stbl_model *m, int il, const float *sum, int n) {
+    IkState &s = *ik_of(m);
+    IkLayer &y = s.layer[il];
+    stbl_ik_back_guess(&y.w, &s.c.d, &y.s, s.scr, sum, m->res, m->sp_h, n, m->pos, m->st);
+}
+
+void IkRecipe::guess_front(stbl_model *m, int t, int n) {
+    IkState &s = *ik_of(m);
+    IkLayer &y = s.layer[t];
+    guess_save(m, t, m->pos, n);
+    stbl_ik_front(&y.w, &s.c.d, &y.s, s.scr, s.c.sk_cap, m->sp_h, s.blk, ik_blocks_before(s.c, t), s.sp_res, m->sp_xn, n, m->pos, m->st);
+    guess_restore(m);
 }
 
 // Per layer: the keys and values (a sliding layer's ring of window + kMaxPos - 1 rows, a full-attention layer's rows by
