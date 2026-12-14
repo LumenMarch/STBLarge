@@ -15,4 +15,8 @@
 {"inkling2", "Inkling2ForConditionalGeneration", inkling2_recipe},
 #elif STBL_MODEL_PART == STBL_PART_PREFILL
 #include "prefill.cu"
+#elif STBL_MODEL_PART == STBL_PART_CONC
+#include "conc.cu"
+#elif STBL_MODEL_PART == STBL_PART_CONC_TABLE
+{"inkling2", &kIkConcOps},
 #endif

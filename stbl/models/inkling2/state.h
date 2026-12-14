@@ -57,6 +57,9 @@ struct IkState : RecipeState {
     float *lens_xn = nullptr;  // [kMaxPos][dim]
     IkPf pf;  // the layer-wise prefill's (prefill.cu)
     float *sp_res = nullptr;   // the stall-time guess's attention residual [kMaxPos][dim] (its stream is the core's sp_h)
+    // a batched forward running (models/inkling2/conc.cu, from its begin to its end): the back halves per sequence, and its scratch
+    void (*conc_back)(stbl_model *m, int il) = nullptr;
+    void *conc_run = nullptr;
     ~IkState() override {
         if (env_screen) unsetenv("STBL_HEAD_SCREEN");  // a load that threw before LoadStep::kLookahead
         if (hook_head) stbl_hb_close(hook_head);

@@ -58,6 +58,7 @@ int ik_blocks_before(const IkCfg &c, int il) { return (il + c.blk - 1) / c.blk; 
 void IkRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const Cfg &c = m->c;
     IkState &s = *ik_of(m);
+    s.conc_back = nullptr, s.conc_run = nullptr;  // (a batched forward that threw leaves them)
     embed_rows(m, tokens, n);
     for (int j = 0; j < n; j++) stbl_embed(s.emb + (size_t)j * c.dim, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, 1, m->st);
     stbl_ik_embed_norm(m->h, s.emb, s.embed_norm, &s.c.d, n, m->st);
@@ -78,9 +79,10 @@ void IkRecipe::shared_ffn(stbl_model *m, int il, const float *x, int n) {
     CK(cudaMemsetAsync(m->moe_out, 0, (size_t)n * m->c.dim * sizeof(float), m->st));
 }
 
-// The post-MLP convolution of the experts' sum and the layer's output into h.
+// The post-MLP convolution of the experts' sum and the layer's output into h (in a batched forward, per sequence: conc.cu).
 void IkRecipe::back(stbl_model *m, int il, int n) {
     IkState &s = *ik_of(m);
+    if (s.conc_back) return s.conc_back(m, il);
     IkLayer &y = s.layer[il];
     stbl_ik_back(&y.w, &s.c.d, &y.s, s.scr, m->sub, m->res, m->h, n, m->pos, m->st);
 }
@@ -157,6 +159,7 @@ int IkRecipe::block_test(stbl_model *m, int il, int pos, int token, const float 
     IkState &s = *ik_of(m);
     const size_t D = m->c.dim;
     const int nb = ik_blocks_before(s.c, il);
+    s.conc_back = nullptr, s.conc_run = nullptr;
     for (int b = 0; b < nb; b++) CK(cudaMemcpy(s.blk + (size_t)b * kMaxPos * D, h_in + b * D, D * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(m->h, h_in + nb * D, D * 4, cudaMemcpyHostToDevice));
     const int keep = m->pos;
