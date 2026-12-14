@@ -1,4 +1,5 @@
-// The Inkling 2 recipe (core/recipe.h): thinkingmachines/Inkling-2-Small @ 885d78b (NVFP4 main checkpoint), text only, greedy.
+// The Inkling 2 recipe (core/recipe.h): thinkingmachines/Inkling-2-Small @ 885d78b (NVFP4 main checkpoint), greedy; images:
+// their features (the official vision tower in the serve's process, models/inkling2/vision_serve.py) at the image tokens' rows.
 // Reference: Transformers @ cff9901 modeling_inkling2.py (eager attention, the only path), its MoE with the checkpoint's NVFP4
 // (4/6 activations, fouroversix) and MXFP8 experts as the definition of the S2 reference. A layer (kernels_layer.cu, one call
 // each half): the block attention residual over the block states and the stream, the input norms, the q / rel / k / v / sink
@@ -39,6 +40,7 @@ class IkRecipe final : public Recipe {
     void pf_final(stbl_model *m, PfState &p, int j) override;
     int block_test(stbl_model *m, int il, int pos, int token, const float *h_in, const float *pre_in, float *h_out, float *pre_out,
                    int stage) override;
+    void close(stbl_model *m) override { stbl_qv_mm_forget(m); }  // the model's images (models/qwen4_exp/vision_mm.cpp)
     std::vector<char> fp4;  // per layer: NVFP4 experts (else MXFP8), from the weights at load
 };
 
@@ -56,7 +58,8 @@ RouterSpec IkRecipe::router(const CkptMeta &g) const {
 // The block states before layer il (a block's first layer stores its input as the next one).
 int ik_blocks_before(const IkCfg &c, int il) { return (il + c.blk - 1) / c.blk; }
 
-// The embedding rows, then embed_norm into the stream h.
+// The embedding rows, then embed_norm into the stream h; an image's rows then take its features (Inkling2Model.forward: the
+// normed embeddings, masked_scatter of the image features at the image tokens).
 void IkRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const Cfg &c = m->c;
     IkState &s = *ik_of(m);
@@ -64,6 +67,7 @@ void IkRecipe::begin(stbl_model *m, const int *tokens, int n) {
     embed_rows(m, tokens, n);
     for (int j = 0; j < n; j++) stbl_embed(s.emb + (size_t)j * c.dim, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, 1, m->st);
     stbl_ik_embed_norm(m->h, s.emb, s.embed_norm, &s.c.d, n, m->st);
+    if (QvMm *mm = stbl_qv_mm_find(m)) stbl_qv_mm_embed(mm, m->h, m->pos, n, c.dim, 1, m->st);  // image tokens: their features
 }
 
 // Part 1 (plain launches: the key ranges and the convolutions' rows depend on the position): the whole front half into res (the

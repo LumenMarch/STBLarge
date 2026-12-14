@@ -2,6 +2,7 @@
 #if STBL_MODEL_PART == STBL_PART_GLOBAL
 #include "kernels.h"
 #include "../qwen4_exp/res_io.h"  // STBL_F11_RES's reading and checks (the qwen recipe's res_io.cpp, its own compile unit)
+#include "../qwen4_exp/vision.h"  // the sequence's images: their features in place of the placeholders' embeddings (vision_mm.cpp)
 #elif STBL_MODEL_PART == STBL_PART_TYPES
 #include "state.h"
 #elif STBL_MODEL_PART == STBL_PART_ACCESS
