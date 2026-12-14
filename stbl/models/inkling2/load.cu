@@ -6,7 +6,8 @@ const char *const kIkPre = "model.llm.";
 int g_ik_xw = 0, g_ik_inter = 0;  // the routed experts' input and SwiGLU widths, for ExpertOp's functions (one model a process)
 float g_ik_cap_gate = 0, g_ik_cap_up = 0;
 int g_ik_arm = 0;                 // the experts' product arm (IkArms::exp)
-float *g_ik_xscr = nullptr;       // stbl_ik_xquant's scratch for the in-place quantization of the SwiGLU rows
+float *g_ik_xscr[2] = {};         // stbl_ik_xquant's scratch for the in-place quantization of the SwiGLU rows, one a stream
+cudaStream_t g_ik_xscr_st[2] = {};
 int g_ik_xfast = 0;               // STBL_IK_XFAST (experts.cu)
 float *g_ik_xdec[2] = {};         // its MXFP8 decoded columns, one buffer a stream
 cudaStream_t g_ik_xdec_st[2] = {};
@@ -80,6 +81,7 @@ void ik_config(stbl_model *m, const CkptMeta &g) {
     // STBL_IK_XFAST=1 (experts.cu): the experts' launches of a call in one, the same outputs (at the experts' arm 3)
     g_ik_xfast = ik_switch("STBL_IK_XFAST");
     g_ik_xdec[0] = g_ik_xdec[1] = nullptr, g_ik_xdec_st[0] = g_ik_xdec_st[1] = nullptr;
+    g_ik_xscr[0] = g_ik_xscr[1] = nullptr, g_ik_xscr_st[0] = g_ik_xscr_st[1] = nullptr;
     if (g_ik_xfast)
         fprintf(stderr, "stbl: inkling2: STBL_IK_XFAST: 1 (a call's expert matrices in one streaming launch%s; the quantizations a launch each)\n",
                 a.exp == 3 ? "" : ", not at this experts' arm: their launches as before");
@@ -313,7 +315,7 @@ void ik_weights(stbl_model *m) {
     s.scr = dalloc(stbl_ik_scratch_floats(&k.d, k.wide_heads, k.wide_kvh, k.wide_hd, k.wide_dr, k.sk_cap));
     s.blk = dalloc((size_t)k.nblocks * kMaxPos * D);
     s.emb = dalloc((size_t)kMaxPos * D);
-    g_ik_xscr = dalloc((size_t)kMaxPos * c.topk * std::max(c.inter, c.dim));
+    for (float *&b : g_ik_xscr) b = dalloc((size_t)kMaxPos * c.topk * std::max(c.inter, c.dim));
     if (g_ik_xfast)
         for (float *&b : g_ik_xdec) b = dalloc((size_t)kMxBatch * 8 * std::max(c.inter, c.dim));
 }

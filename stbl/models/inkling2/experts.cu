@@ -19,10 +19,19 @@ float *ik_xdec(cudaStream_t st) {
     return nullptr;
 }
 
+// stbl_ik_xquant's scratch, one a stream: the stall stream's early compute (STBL_WAVE) and the main stream's run at once.
+float *ik_xscr(cudaStream_t st) {
+    for (int i = 0; i < 2; i++) {
+        if (g_ik_xscr_st[i] == st) return g_ik_xscr[i];
+        if (!g_ik_xscr_st[i]) return g_ik_xscr_st[i] = st, g_ik_xscr[i];
+    }
+    throw std::runtime_error("inkling2: expert quantization on a third stream");
+}
+
 template <int kFp4>
 void ik_expert_in(float *dst, const float *x, int count, cudaStream_t st) {
     if (g_ik_xfast) return stbl_ik_rowq((uint8_t *)dst, (size_t)g_ik_xw * 4, x, g_ik_xw, count / g_ik_xw, g_ik_xw, kFp4, 0, 0.f, 0.f, st);
-    stbl_ik_xquant((uint8_t *)dst, (size_t)g_ik_xw * 4, x, g_ik_xw, count / g_ik_xw, g_ik_xw, kFp4, g_ik_xscr, st);
+    stbl_ik_xquant((uint8_t *)dst, (size_t)g_ik_xw * 4, x, g_ik_xw, count / g_ik_xw, g_ik_xw, kFp4, ik_xscr(st), st);
 }
 
 template <int kFp4>
@@ -41,13 +50,13 @@ template <int kFp4>
 void ik_expert_act2(float *mid, const float *gu, const float *w, int cnt, float limit, int inter, bool q, cudaStream_t st) {
     if (g_ik_xfast && q) return stbl_ik_rowq((uint8_t *)mid, (size_t)inter * 4, gu, (size_t)2 * inter, cnt, inter, kFp4, 1, g_ik_cap_gate, g_ik_cap_up, st);
     stbl_ik_swiglu(mid, gu, cnt, inter, g_ik_cap_gate, g_ik_cap_up, st);
-    if (q) stbl_ik_xquant((uint8_t *)mid, (size_t)inter * 4, mid, inter, cnt, inter, kFp4, g_ik_xscr, st);
+    if (q) stbl_ik_xquant((uint8_t *)mid, (size_t)inter * 4, mid, inter, cnt, inter, kFp4, ik_xscr(st), st);
 }
 
 template <int kFp4>
 void ik_expert_mid(float *mid, int count, cudaStream_t st) {
     if (g_ik_xfast) return stbl_ik_rowq((uint8_t *)mid, (size_t)g_ik_inter * 4, mid, g_ik_inter, count / g_ik_inter, g_ik_inter, kFp4, 0, 0.f, 0.f, st);
-    stbl_ik_xquant((uint8_t *)mid, (size_t)g_ik_inter * 4, mid, g_ik_inter, count / g_ik_inter, g_ik_inter, kFp4, g_ik_xscr, st);
+    stbl_ik_xquant((uint8_t *)mid, (size_t)g_ik_inter * 4, mid, g_ik_inter, count / g_ik_inter, g_ik_inter, kFp4, ik_xscr(st), st);
 }
 
 template <int kFp4>

@@ -130,7 +130,7 @@ void IkRecipe::pf_final(stbl_model *m, PfState &p, int j) {
 
 // A group of experts over many pairs: each pair's w13, softcapped SwiGLU (quantized for w2) and w2 as the decode path computes its
 // column (ik_expert_gemv, ik_expert_act2), its BF16 output into p.eo row yi (the routing weight goes to the core's sum: kOnOutput).
-// act2 quantizes its rows in place through g_ik_xscr (kMaxPos topk rows): kMaxPos topk pairs a call (a row at a time either way).
+// act2 quantizes its rows in place through ik_xscr(st) (kMaxPos topk rows): kMaxPos topk pairs a call (a row at a time either way).
 template <int kFp4>
 void ik_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
     const Cfg &c = m->c;
