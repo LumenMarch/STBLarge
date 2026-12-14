@@ -150,6 +150,65 @@ __global__ void ik_swiglu(float *h, const float *gu, int n, int inter, float cg,
     h[i] = bf16r(__fmul_rn(__fmul_rn(capg, sg), capu));
 }
 
+// A block a row (STBL_IK_XFAST): the row's k values into shared memory (kSw: ik_swiglu's value from gu row r [2k]; else x row r),
+// then quantized into dst row r (stride bytes apart; 4/6 with its amax as ik_q46, or MXFP8 as ik_mxq): stbl_ik_xquant's bytes for
+// the row. The row is read whole before it is written, so dst may overlap the x rows row for row (in place: stride = 4 src_stride).
+template <bool kFp4, bool kSw>
+__global__ void __launch_bounds__(256) ik_rowq(uint8_t *dst, size_t stride, const float *src, size_t src_stride, int k, float cg, float cu) {
+    pdl_wait();
+    extern __shared__ float ik_sm[];
+    float *v = ik_sm, *red = ik_sm + k;
+    const int r = blockIdx.x;
+    const float *sr = src + (size_t)r * src_stride;
+    float m = 0.f;
+    for (int i = threadIdx.x; i < k; i += 256) {
+        float h;
+        if constexpr (kSw) {
+            const float g = sr[2 * i], u = sr[2 * i + 1];
+            const float capg = __fmul_rn(tanhf(__fmul_rn(g, __fdiv_rn(1.f, cg))), cg);
+            const float capu = __fmul_rn(tanhf(__fmul_rn(u, __fdiv_rn(1.f, cu))), cu);
+            const float sg = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-g)));
+            h = bf16r(__fmul_rn(__fmul_rn(capg, sg), capu));
+        } else {
+            h = sr[i];
+        }
+        v[i] = h;
+        m = fmaxf(m, fabsf(h));
+    }
+    m = warp_max(m);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    uint8_t *o = dst + (size_t)r * stride;
+    if constexpr (kFp4) {
+        float a = red[0];
+        for (int i = 1; i < 8; i++) a = fmaxf(a, red[i]);
+        for (int b = threadIdx.x; b < k / 16; b += 256) {
+            float x[16];
+#pragma unroll
+            for (int q = 0; q < 16; q++) x[q] = v[b * 16 + q];
+            uint32_t lo, hi, sb;
+            int bad = 0;
+            ik_q46_block(x, a, lo, hi, sb, bad);
+            *(uint2 *)(o + b * 8) = make_uint2(lo, hi);
+            o[k / 2 + b] = (uint8_t)sb;
+        }
+        if (threadIdx.x == 0) *(float *)(o + k / 2 + k / 16) = a;
+    } else {
+        for (int b = threadIdx.x; b < k / 32; b += 256) {
+            const float *x = v + b * 32;
+            float am = 0.f;
+            for (int q = 0; q < 32; q++) am = fmaxf(am, fabsf(x[q]));
+            const float raw = __fmul_rn(am, 0x1.24924ap-9f);
+            uint32_t ex = ((__float_as_uint(raw) + 0x7fffffu) & 0x7f800000u) >> 23;
+            if (raw <= 0x1p-127f) ex = 0;
+            else if (ex > 254) ex = 254;
+            const float inv = ex ? __fdiv_rn(1.f, __uint_as_float(ex << 23)) : 0x1p127f;
+            for (int q = 0; q < 32; q++) o[b * 32 + q] = (uint8_t)ik_e4m3(fminf(fmaxf(__fmul_rn(x[q], inv), -448.f), 448.f));
+            o[k + b] = (uint8_t)ex;
+        }
+    }
+}
+
 // out[t][c] = bf16(sum over the k slots of fp32(rows[t][j][c] * w[t][j])).
 __global__ void ik_combine(float *out, const float *rows, const float *w, int n, int k, int width, int order) {
     pdl_wait();
@@ -195,6 +254,21 @@ void stbl_ik_mxq(uint8_t *codes, uint8_t *scales, const float *x, int n, int k, 
 
 void stbl_ik_swiglu(float *h, const float *gu, int n, int inter, float cap_gate, float cap_up, cudaStream_t st) {
     launch(ik_swiglu, dim3(GRID(n * inter, 256)), 256, 0, st, h, gu, n, inter, cap_gate, cap_up);
+}
+
+void stbl_ik_rowq(uint8_t *dst, size_t stride, const float *src, size_t src_stride, int n, int k, int fp4, int swiglu, float cap_gate,
+                  float cap_up, cudaStream_t st) {
+    if (n <= 0) return;
+    if (k <= 0 || k % 32 || (size_t)k * 4 + 32 > 48 * 1024 || ((uintptr_t)dst & 7) || stride % 8)
+        throw std::runtime_error("stbl_ik_rowq: k " + std::to_string(k) + ", stride " + std::to_string(stride));
+    const size_t smem = (size_t)k * 4 + 8 * 4;
+    if (fp4) {
+        if (swiglu) launch(ik_rowq<true, true>, dim3(n), 256, smem, st, dst, stride, src, src_stride, k, cap_gate, cap_up);
+        else launch(ik_rowq<true, false>, dim3(n), 256, smem, st, dst, stride, src, src_stride, k, cap_gate, cap_up);
+    } else {
+        if (swiglu) launch(ik_rowq<false, true>, dim3(n), 256, smem, st, dst, stride, src, src_stride, k, cap_gate, cap_up);
+        else launch(ik_rowq<false, false>, dim3(n), 256, smem, st, dst, stride, src, src_stride, k, cap_gate, cap_up);
+    }
 }
 
 void stbl_ik_combine(float *out, const float *rows, const float *w, int n, int k, int width, int order, cudaStream_t st) {

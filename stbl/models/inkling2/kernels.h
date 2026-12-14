@@ -153,7 +153,9 @@ typedef struct IkLayerW {
     const float *attn_sconv, *mlp_sconv;  // [dim][K]
     const float *attn_q, *mlp_q;     // [nq][dim], [1][dim]
     const float *mlp_norm;
+    int f11;  // STBL_F11_RES: bit i set when matrix i (wq wk wv wr ws wg wo k_wp v_wp) is a resident F11 block (core/f11_format.h)
 } IkLayerW;
+enum { kIkF11Q = 1, kIkF11K = 2, kIkF11V = 4, kIkF11R = 8, kIkF11S = 16, kIkF11G = 32, kIkF11O = 64, kIkF11KP = 128, kIkF11VP = 256 };
 // The model's sizes, constants and the order arms of the kernels (kernels_*.cu).
 typedef struct IkDims {
     int dim, K, window, maxpos, mmax;  // conv taps, sliding window, positions a forward, block states + 2
@@ -162,6 +164,7 @@ typedef struct IkDims {
     int qk, pv, bar_qk, bar_pv, sconv_fma, dconv_pair, relbias, l2_fma, l2_recip;
     int proj;     // 1: the k, v and relative-bias projections by stbl_ik_proj16; 0: all by the shared GEMV
     int bar_pos;  // 1..2: the block residual by stbl_ik_bar_pos_v (that variant); 0: by stbl_ik_bar with bar_qk / bar_pv
+    int fuse;     // STBL_IK_FUSE: a step's copies in one launch (stbl_ik_mcopy)
 } IkDims;
 // A layer's state across positions: keys / values [row][kvh hd] (position p at row p % kv_ring, kv_ring 0: row p); the four
 // convolutions' inputs (k, v, after attention, after the MLP) at row p % conv_rows.
@@ -200,6 +203,15 @@ size_t stbl_ik_xrow_bytes(int k, int fp4);
 void stbl_ik_xquant(uint8_t *dst, size_t dst_stride, const float *x, size_t x_stride, int n, int k, int fp4, float *scr, cudaStream_t st);
 // One column: y [rows] = an expert matrix (codes | scales [| alpha] as a cache slot holds them) times the quantized row x.
 void stbl_ik_xmm(float *y, const uint8_t *w, int rows, int k, const uint8_t *x, int fp4, int arm, cudaStream_t st);
+// STBL_IK_XFAST (kernels_xfast.cu): ExpertOp::gemv's call (n <= 16 matrices as cache slots hold them, matrix j with nc[j] <= 8
+// quantized rows x[j * 8 + c] -> y[j * 8 + c]) in one launch, each output stbl_ik_xmm's at the experts' arm 3. xdec: MXFP8's decoded
+// rows, n 8 k floats (one stream's). 1 = queued, 0 = declined (another shape or alignment, no block-scaled MMA): nothing queued.
+int stbl_ik_xs(const void *const *w, const int *nc, const float *const *x, float *const *y, int n, int rows, int k, int fp4, float *xdec,
+               cudaStream_t st);
+// n rows of k quantized in one launch (STBL_IK_XFAST), stbl_ik_xquant's bytes for each row: from src rows src_stride floats apart, or
+// with swiglu from the stbl_ik_swiglu values of gu rows src [n][2k]; into dst rows stride bytes apart (in place allowed row for row).
+void stbl_ik_rowq(uint8_t *dst, size_t stride, const float *src, size_t src_stride, int n, int k, int fp4, int swiglu, float cap_gate,
+                  float cap_up, cudaStream_t st);
 
 // The draft head's kernels (kernels_draft.cu; the DSpark block of mtp.safetensors, fp32, BF16 where the reference rounds):
 // mix_rms: out [n][dim] = rms(sum_i alpha[i] f[j][i]; w) of n positions' nf features f [n][nf][dim] (round: to BF16);

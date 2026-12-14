@@ -86,6 +86,46 @@ void copy(void *dst, const void *src, size_t bytes, cudaStream_t st) {
     if (bytes && dst != src) ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st), "a copy");
 }
 
+// STBL_IK_FUSE: up to kMcMax independent copies (a null source: zeros) in one launch, 4-byte words as they are.
+constexpr int kMcMax = 16;
+struct McJob {
+    uint32_t *dst[kMcMax];
+    const uint32_t *src[kMcMax];
+    int n[kMcMax];
+};
+__global__ void ik_mcopy(McJob j) {
+    pdl_wait();
+    const int s = blockIdx.y, n = j.n[s];
+    uint32_t *d = j.dst[s];
+    const uint32_t *a = j.src[s];
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) d[i] = a ? a[i] : 0u;
+}
+
+// A step's copies of n floats (src null: zeros): with STBL_IK_FUSE gathered and launched at flush (the caller adds only copies that
+// touch none of each other's bytes), else each queued as it is added, as before.
+struct Copies {
+    const IkDims *d;
+    cudaStream_t st;
+    McJob j{};
+    int cnt = 0, most = 0;
+    void add(float *dst, const float *src, size_t n) {
+        if (!n || dst == src) return;
+        if (!d->fuse) {
+            if (src) copy(dst, src, n * 4, st);
+            else ck(cudaMemsetAsync(dst, 0, n * 4, st), "a memset");
+            return;
+        }
+        if (cnt == kMcMax) flush();
+        j.dst[cnt] = (uint32_t *)dst, j.src[cnt] = (const uint32_t *)src, j.n[cnt] = (int)n, cnt++;
+        most = (int)n > most ? (int)n : most;
+    }
+    void flush() {
+        if (!cnt) return;
+        launch(ik_mcopy, dim3(GRID(most, 256) < 32 ? GRID(most, 256) : 32, cnt), 256, 0, st, j);
+        j = McJob{}, cnt = 0, most = 0;
+    }
+};
+
 // One forward's scratch, carved from the caller's floats.
 struct Scr {
     float *stage, *snorm, *bout, *xin, *qraw, *q, *rraw, *rs, *ks, *vs, *kc, *vc, *wd, *bias, *p, *sink, *o, *g, *u, *a, *a2, *cst;
@@ -108,7 +148,15 @@ size_t carve(Scr *s, float *base, const IkDims *d, int heads, int kvh, int hd, i
 
 // y [n][rows] = x [n][k] W^T, BF16 weights, each column as a one-column call, rounded to BF16: the order (16, k, 1) when w16
 // (stbl_ik_proj16), else the shared GEMV's (32, k, 1) (stbl_gemv_bf16_n).
-void gemv(float *y, const void *w, const float *x, int rows, int k, int n, cudaStream_t st, int w16 = 0) {
+// f11: W is a resident F11 block (STBL_F11_RES), stbl_gemv_f11 8 columns a launch: each output the shared GEMV's on the BF16 matrix.
+void gemv(float *y, const void *w, const float *x, int rows, int k, int n, cudaStream_t st, int w16 = 0, int f11 = 0) {
+    if (f11) {
+        if (w16) throw std::runtime_error("inkling2: an F11 block for the (16, k, 1) order");
+        for (int c0 = 0; c0 < n; c0 += 8)
+            if (!stbl_gemv_f11(y + (size_t)c0 * rows, w, rows, k, x + (size_t)c0 * k, (size_t)k, 1, n - c0 < 8 ? n - c0 : 8, st))
+                throw std::runtime_error("inkling2: STBL_F11_RES: " + std::to_string(rows) + " x " + std::to_string(k) + " not taken by stbl_gemv_f11");
+        return;
+    }
     if (w16) stbl_ik_proj16(y, w, x, rows, k, n, 1, st);
     else stbl_gemv_bf16_n(y, w, x, (size_t)k, rows, k, 1, 0, n, st);
 }
@@ -118,7 +166,9 @@ void gemv(float *y, const void *w, const float *x, int rows, int k, int n, cudaS
 void bar1(const IkDims *d, Scr &s, const float *const *states, int m, const float *Q, int nq, float *out, cudaStream_t st) {
     const size_t D = d->dim;
     if (m > d->mmax) throw std::runtime_error("inkling2: " + std::to_string(m) + " block states, over " + std::to_string(d->mmax));
-    for (int i = 0; i < m; i++) copy(s.stage + i * D, states[i], D * 4, st);
+    Copies cp{d, st};
+    for (int i = 0; i < m; i++) cp.add(s.stage + i * D, states[i], D);
+    cp.flush();
     stbl_ik_rms(s.snorm, s.stage, nullptr, m, d->dim, d->eps, 0, 0, 0, st);
     if (d->bar_pos) stbl_ik_bar_pos_v(out, s.snorm, Q, 1, m, nq, d->dim, d->bar_pos, st);
     else stbl_ik_bar(out, s.snorm, Q, 1, m, nq, d->dim, d->bar_qk, d->bar_pv, st);
@@ -130,14 +180,20 @@ void bar1(const IkDims *d, Scr &s, const float *const *states, int m, const floa
 void conv(const IkDims *d, Scr &s, float *ring, int rows, int C, const float *x, float *out, int n, int pos, const float *taps,
           const float *wd, const float *sw, int heads, cudaStream_t st) {
     const int K = d->K;
+    Copies cp{d, st};
     for (int i = 0; i < K - 1; i++) {
         const long p = (long)pos - (K - 1) + i;
-        if (p < 0) ck(cudaMemsetAsync(s.cst + (size_t)i * C, 0, (size_t)C * 4, st), "a memset");
-        else copy(s.cst + (size_t)i * C, ring + (size_t)(p % rows) * C, (size_t)C * 4, st);
+        cp.add(s.cst + (size_t)i * C, p < 0 ? nullptr : ring + (size_t)(p % rows) * C, (size_t)C);
     }
+    // STBL_IK_FUSE: x into the ring with the rows before it (rows pos .. pos + n - 1 and pos - K + 1 .. pos - 1 are distinct ring
+    // rows: rows >= K - 1 + n), the kernel reading only cst and x
+    if (d->fuse)
+        for (int j = 0; j < n; j++) cp.add(ring + (size_t)((pos + j) % rows) * C, x + (size_t)j * C, (size_t)C);
+    cp.flush();
     if (wd) stbl_ik_dconv(out, s.cst, x, wd, sw, n, C, heads, K, d->dconv_pair, st);
     else stbl_ik_sconv(out, s.cst, x, taps, n, C, K, d->sconv_fma, st);
-    for (int j = 0; j < n; j++) copy(ring + (size_t)((pos + j) % rows) * C, x + (size_t)j * C, (size_t)C * 4, st);
+    if (!d->fuse)
+        for (int j = 0; j < n; j++) copy(ring + (size_t)((pos + j) % rows) * C, x + (size_t)j * C, (size_t)C * 4, st);
 }
 
 }  // namespace
@@ -190,8 +246,11 @@ void stbl_ik_front(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float
     carve(&s, scr, d, w->heads, w->kvh, w->hd, w->dr, sk_cap);
     const int D = d->dim, H = w->heads, KVH = w->kvh, HD = w->hd, KV = KVH * HD, QH = H * HD;
     const size_t BS = (size_t)d->maxpos * D;  // a block state's stride
-    if (w->first)
-        for (int j = 0; j < n; j++) copy(blk + nb * BS + (size_t)j * D, h + (size_t)j * D, (size_t)D * 4, st);
+    if (w->first) {
+        Copies cp{d, st};
+        for (int j = 0; j < n; j++) cp.add(blk + nb * BS + (size_t)j * D, h + (size_t)j * D, (size_t)D);
+        cp.flush();
+    }
     const int nbs = nb + (w->first ? 1 : 0);  // the block states this layer's residuals read
     const float *states[64];
     if (nbs + 1 > 64) throw std::runtime_error("inkling2: too many block states");
@@ -211,11 +270,12 @@ void stbl_ik_front(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float
         for (int i = 0; i < 3; i++) stbl_ik_rms(dst[i], ins[i], w->in_norm[i], 1, D, d->eps, 0, 0, 1, st);
     }
     // projections (each column as a one-column call)
-    gemv(s.qraw, w->wq, xq, QH, D, n, st);
-    gemv(s.rraw, w->wr, xq, H * w->dr, D, n, st, d->proj);
-    gemv(s.ks, w->wk, xk, KV, D, n, st, d->proj);
-    gemv(s.vs, w->wv, xv, KV, D, n, st, d->proj);
-    gemv(s.sink, w->ws, xq, H, D, n, st);
+    const int f = w->f11;
+    gemv(s.qraw, w->wq, xq, QH, D, n, st, 0, f & kIkF11Q);
+    gemv(s.rraw, w->wr, xq, H * w->dr, D, n, st, d->proj, f & kIkF11R);
+    gemv(s.ks, w->wk, xk, KV, D, n, st, d->proj, f & kIkF11K);
+    gemv(s.vs, w->wv, xv, KV, D, n, st, d->proj, f & kIkF11V);
+    gemv(s.sink, w->ws, xq, H, D, n, st, 0, f & kIkF11S);
     for (int j = 0; j < n; j++) {  // the clips a position at a time (the rows a decode step reduces at once)
         float *qj = s.q + (size_t)j * QH, *rj = s.rs + (size_t)j * H * w->dr;
         stbl_ik_l2clip(qj, s.qraw + (size_t)j * QH, w->q_scale, H, H, HD, d->qk_thr, 0, d->l2_fma, d->l2_recip, 1, st);
@@ -227,21 +287,25 @@ void stbl_ik_front(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float
     }
     // short convolutions of k and v (dynamic in full-attention layers), then their clip / norm
     if (w->full) {
-        gemv(s.wd, w->k_wp, xk, KVH * d->K, D, n, st);
+        gemv(s.wd, w->k_wp, xk, KVH * d->K, D, n, st, 0, f & kIkF11KP);
         conv(d, s, ls->conv[0], ls->conv_rows, KV, s.ks, s.kc, n, pos, nullptr, s.wd, w->k_sw, KVH, st);
-        gemv(s.wd, w->v_wp, xv, KVH * d->K, D, n, st);
+        gemv(s.wd, w->v_wp, xv, KVH * d->K, D, n, st, 0, f & kIkF11VP);
         conv(d, s, ls->conv[1], ls->conv_rows, KV, s.vs, s.vc, n, pos, nullptr, s.wd, w->v_sw, KVH, st);
     } else {
         conv(d, s, ls->conv[0], ls->conv_rows, KV, s.ks, s.kc, n, pos, w->k_conv, nullptr, nullptr, 0, st);
         conv(d, s, ls->conv[1], ls->conv_rows, KV, s.vs, s.vc, n, pos, w->v_conv, nullptr, nullptr, 0, st);
     }
-    for (int j = 0; j < n; j++) {  // into ks / vs (the convolutions' inputs are in their rings now)
-        float *kj = s.ks + (size_t)j * KV, *vj = s.vs + (size_t)j * KV;
-        stbl_ik_l2clip(kj, s.kc + (size_t)j * KV, nullptr, KVH, KVH, HD, d->qk_thr, 0, d->l2_fma, d->l2_recip, 1, st);
-        stbl_ik_rms(vj, s.vc + (size_t)j * KV, nullptr, KVH, HD, d->eps, 0, 0, 1, st);
-        const size_t row = ls->kv_ring ? (size_t)((pos + j) % ls->kv_ring) : (size_t)(pos + j);
-        copy(ls->kc + row * KV, kj, (size_t)KV * 4, st);
-        copy(ls->vc + row * KV, vj, (size_t)KV * 4, st);
+    {
+        Copies cp{d, st};  // STBL_IK_FUSE: the rows into the cache after the loop, one launch
+        for (int j = 0; j < n; j++) {  // into ks / vs (the convolutions' inputs are in their rings now)
+            float *kj = s.ks + (size_t)j * KV, *vj = s.vs + (size_t)j * KV;
+            stbl_ik_l2clip(kj, s.kc + (size_t)j * KV, nullptr, KVH, KVH, HD, d->qk_thr, 0, d->l2_fma, d->l2_recip, 1, st);
+            stbl_ik_rms(vj, s.vc + (size_t)j * KV, nullptr, KVH, HD, d->eps, 0, 0, 1, st);
+            const size_t row = ls->kv_ring ? (size_t)((pos + j) % ls->kv_ring) : (size_t)(pos + j);
+            cp.add(ls->kc + row * KV, kj, (size_t)KV);
+            cp.add(ls->vc + row * KV, vj, (size_t)KV);
+        }
+        cp.flush();
     }
     // attention, a query at a time over the keys a decode step at its position sees
     for (int j = 0; j < n; j++) {
@@ -252,9 +316,9 @@ void stbl_ik_front(const IkLayerW *w, const IkDims *d, const IkLayerS *ls, float
                      ls->kv_ring, w->full ? 0 : d->window, d->qk, d->pv, st);
     }
     // the output gate, o_proj, the post-attention convolution, the residual
-    gemv(s.g, w->wg, xq, QH, D, n, st);
+    gemv(s.g, w->wg, xq, QH, D, n, st, 0, f & kIkF11G);
     stbl_ik_gate(s.u, s.o, s.g, (size_t)n * QH, st);
-    gemv(s.a, w->wo, s.u, D, QH, n, st);
+    gemv(s.a, w->wo, s.u, D, QH, n, st, 0, f & kIkF11O);
     conv(d, s, ls->conv[2], ls->conv_rows, D, s.a, s.a2, n, pos, w->attn_sconv, nullptr, nullptr, 0, st);
     if (w->first) copy(res, s.a2, (size_t)n * D * 4, st);  // the residual restarts at a block's first layer
     else add(res, h, s.a2, (size_t)n * D, 0, st);

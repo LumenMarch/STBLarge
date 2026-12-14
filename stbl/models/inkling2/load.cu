@@ -7,6 +7,17 @@ int g_ik_xw = 0, g_ik_inter = 0;  // the routed experts' input and SwiGLU widths
 float g_ik_cap_gate = 0, g_ik_cap_up = 0;
 int g_ik_arm = 0;                 // the experts' product arm (IkArms::exp)
 float *g_ik_xscr = nullptr;       // stbl_ik_xquant's scratch for the in-place quantization of the SwiGLU rows
+int g_ik_xfast = 0;               // STBL_IK_XFAST (experts.cu)
+float *g_ik_xdec[2] = {};         // its MXFP8 decoded columns, one buffer a stream
+cudaStream_t g_ik_xdec_st[2] = {};
+
+// A switch of this recipe, read once at load: unset, empty or "0" off, "1" on; any other value refuses the load.
+int ik_switch(const char *k) {
+    const char *v = getenv(k);
+    if (!v || !v[0] || !strcmp(v, "0")) return 0;
+    if (strcmp(v, "1")) throw std::runtime_error(std::string("inkling2: ") + k + "=" + v + " is not a value it takes (0 or 1; unset or empty: 0)");
+    return 1;
+}
 
 void ik_config(stbl_model *m, const CkptMeta &g) {
     m->rs = std::make_unique<IkState>();
@@ -66,6 +77,75 @@ void ik_config(stbl_model *m, const CkptMeta &g) {
     k.kv_ring = d.window + kMaxPos - 1;
     k.conv_rows = d.K - 1 + kMaxPos;
     g_ik_xw = c.dim, g_ik_inter = c.inter, g_ik_cap_gate = k.cap_gate, g_ik_cap_up = k.cap_up, g_ik_arm = a.exp;
+    // STBL_IK_XFAST=1 (experts.cu): the experts' launches of a call in one, the same outputs (at the experts' arm 3)
+    g_ik_xfast = ik_switch("STBL_IK_XFAST");
+    g_ik_xdec[0] = g_ik_xdec[1] = nullptr, g_ik_xdec_st[0] = g_ik_xdec_st[1] = nullptr;
+    if (g_ik_xfast)
+        fprintf(stderr, "stbl: inkling2: STBL_IK_XFAST: 1 (a call's expert matrices in one streaming launch%s; the quantizations a launch each)\n",
+                a.exp == 3 ? "" : ", not at this experts' arm: their launches as before");
+    // STBL_IK_FUSE=1 (kernels_layer.cu): the front and back halves' copies of a step in one launch each (the same values), and the k,
+    // v and relative-bias projections by the shared GEMV (proj 0: its order, within the official's own error, not its bits)
+    d.fuse = ik_switch("STBL_IK_FUSE");
+    if (d.fuse) {
+        d.proj = 0;
+        fprintf(stderr, "stbl: inkling2: STBL_IK_FUSE: 1 (each step's copies in one launch; k, v and relative-bias projections by the shared GEMV)\n");
+    }
+}
+
+// ---------------------------------------------------------------- STBL_F11_RES
+// STBL_F11_RES (default off; 1: the directory beside the checkpoint, its path + ".f11res", else that directory; written by
+// `f12resconv --format f11 --model-type inkling2 CKPT OUT` with the seven patterns model.llm.layers.{L}.attn.NAME.weight, NAME wq_du,
+// wk_dv, wv_dv, wr_du, attn_sink_proj, gate_attn, wo_ud): those attention matrices resident in their F11 form
+// (core/f11_format.h, 11 bits a value, lossless), computed by stbl_gemv_f11, each output bit for bit the shared GEMV's on the BF16
+// matrix. The k, v and relative-bias projections take it only where they are on the shared GEMV (proj 0, STBL_IK_FUSE); with proj 1
+// they stay BF16 (their manifest lines checked and counted). The manifest's checks, the sample decode and the log line are
+// models/qwen4_exp/res_io.cpp's (the qwen recipe's reader, taken as it is): it must name this checkpoint and exactly these matrices.
+std::vector<std::string> derived_identity(const stbl_model *m, const std::string &ckpt, const std::string &dir, const char *sw,
+                                          const char *file, const char *magic, unsigned version, std::string *tag);  // core/derived_store.cu
+
+std::vector<std::string> ik_f11res_identity(const stbl_model *m, const std::string &ckpt, const std::string &dir, std::string *tag) {
+    return derived_identity(m, ckpt, dir, "STBL_F11_RES", "res.manifest", "stbl-f11res", f11::kVersion, tag);
+}
+
+struct IkResFree {
+    void operator()(QwResIo *r) const { qw_res_io_free(r); }
+};
+using IkRes = std::unique_ptr<QwResIo, IkResFree>;
+
+IkRes ik_res_open(stbl_model *m) {
+    const char *v = getenv("STBL_F11_RES");
+    if (!v || !v[0] || !strcmp(v, "0")) return nullptr;
+    char err[1024];
+    QwResIo *r = qw_res_io_open(v, &m->f, m, ik_f11res_identity, err, sizeof err, 1);
+    if (!r) qw_res_io_error(err);
+    return IkRes(r);
+}
+
+// NAME.weight [rows][k] BF16: its F11 block when r has it and `take` (bit into *f11), else uploaded as stored (a manifest line of it
+// checked and counted as taken); rows from the tensor.
+const void *ik_matrix(const StDir &f, const std::string &name, int k, int *rows);
+const void *ik_matrix_res(const StDir &f, QwResIo *r, const std::string &name, int k, int *rows, bool take, int bit, int *f11) {
+    const StTensor &t = need(f, name + ".weight");
+    if (!r || t.type != DT_BF16 || t.dims.size() != 2) return ik_matrix(f, name + ".weight", k, rows);
+    const int R = (int)t.dims[1];
+    char err[1024];
+    if (!take || !f11::shape_ok(R, k)) {
+        if (qw_res_io_pass(r, &f, name.c_str(), R, k, err, sizeof err) < 0) qw_res_io_error(err);
+        return ik_matrix(f, name + ".weight", k, rows);
+    }
+    QwResMat x;
+    const int got = qw_res_io_find(r, &f, name.c_str(), R, k, &x, err, sizeof err);
+    if (got < 0) qw_res_io_error(err);
+    if (!got) return ik_matrix(f, name + ".weight", k, rows);  // a skip line names it: BF16
+    const void *blk = qw_res_io_read(r, &x, err, sizeof err);
+    if (!blk) qw_res_io_error(err);
+    void *d;
+    CK(cudaMalloc(&d, x.bytes));
+    g_uploaded += x.bytes;
+    g_up_list.emplace_back(d, x.bytes);
+    CK(cudaMemcpy(d, blk, x.bytes, cudaMemcpyHostToDevice));
+    *rows = R, *f11 |= bit;
+    return d;
 }
 
 // A BF16 matrix NAME [rows][k] (as stored), uploaded as is; rows from the tensor, k checked.
@@ -150,6 +230,8 @@ void ik_weights(stbl_model *m) {
     m->out_norm = ik_f32(f, P + "norm.weight", D);
     s.out_query = ik_f32(f, P + "attn_res.output_query", D);
     s.layer.resize(c.layers);
+    IkRes res = ik_res_open(m);
+    const bool kv_gemv = k.d.proj == 0;  // the k, v and relative-bias projections on the shared GEMV: F11 blocks for them too
     for (int il = 0; il < c.layers; il++) {
         Layer &l = m->L[il];
         IkLayer &y = s.layer[il];
@@ -158,15 +240,17 @@ void ik_weights(stbl_model *m) {
         const std::string b = P + "layers." + std::to_string(il) + ".", a = b + "attn.";
         w.full = !k.sliding[il], w.first = il % k.blk == 0;
         int rq, rk, rv, rr, rs, rg, ro, rx;
-        w.wq = ik_matrix(f, a + "wq_du.weight", (int)D, &rq);
-        w.wk = ik_matrix(f, a + "wk_dv.weight", (int)D, &rk);
-        w.wv = ik_matrix(f, a + "wv_dv.weight", (int)D, &rv);
-        w.wr = ik_matrix(f, a + "wr_du.weight", (int)D, &rr);
-        w.ws = ik_matrix(f, a + "attn_sink_proj.weight", (int)D, &rs);
-        w.wg = ik_matrix(f, a + "gate_attn.weight", (int)D, &rg);
+        QwResIo *r = res.get();
+        w.f11 = 0;
+        w.wq = ik_matrix_res(f, r, a + "wq_du", (int)D, &rq, true, kIkF11Q, &w.f11);
+        w.wk = ik_matrix_res(f, r, a + "wk_dv", (int)D, &rk, kv_gemv, kIkF11K, &w.f11);
+        w.wv = ik_matrix_res(f, r, a + "wv_dv", (int)D, &rv, kv_gemv, kIkF11V, &w.f11);
+        w.wr = ik_matrix_res(f, r, a + "wr_du", (int)D, &rr, kv_gemv, kIkF11R, &w.f11);
+        w.ws = ik_matrix_res(f, r, a + "attn_sink_proj", (int)D, &rs, true, kIkF11S, &w.f11);
+        w.wg = ik_matrix_res(f, r, a + "gate_attn", (int)D, &rg, true, kIkF11G, &w.f11);
         const StTensor &wo = need(f, a + "wo_ud.weight");
         if (wo.type != DT_BF16 || wo.dims.size() != 2 || wo.dims[1] != D) throw std::runtime_error(a + "wo_ud.weight: unexpected");
-        w.wo = upload(f, wo);
+        w.wo = ik_matrix_res(f, r, a + "wo_ud", (int)wo.dims[0], &ro, true, kIkF11O, &w.f11);
         w.heads = rs;
         w.hd = w.heads ? rq / w.heads : 0;
         w.dr = w.heads ? rr / w.heads : 0;
@@ -220,11 +304,18 @@ void ik_weights(stbl_model *m) {
         k.wide_heads = std::max(k.wide_heads, w.heads), k.wide_kvh = std::max(k.wide_kvh, w.kvh);
         k.wide_hd = std::max(k.wide_hd, w.hd), k.wide_dr = std::max(k.wide_dr, w.dr);
     }
+    if (res) {  // every manifest matrix taken, the sample decode, the log line
+        char err[1024];
+        if (!qw_res_io_close(res.get(), &m->f, err, sizeof err)) qw_res_io_error(err);
+    }
+    res.reset();
     k.sk_cap = m->ctx;
     s.scr = dalloc(stbl_ik_scratch_floats(&k.d, k.wide_heads, k.wide_kvh, k.wide_hd, k.wide_dr, k.sk_cap));
     s.blk = dalloc((size_t)k.nblocks * kMaxPos * D);
     s.emb = dalloc((size_t)kMaxPos * D);
     g_ik_xscr = dalloc((size_t)kMaxPos * c.topk * std::max(c.inter, c.dim));
+    if (g_ik_xfast)
+        for (float *&b : g_ik_xdec) b = dalloc((size_t)kMxBatch * 8 * std::max(c.inter, c.dim));
 }
 
 void IkRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {

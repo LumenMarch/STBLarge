@@ -1,11 +1,13 @@
 // Inkling 2's entry header (core/parts.h).
 #if STBL_MODEL_PART == STBL_PART_GLOBAL
 #include "kernels.h"
+#include "../qwen4_exp/res_io.h"  // STBL_F11_RES's reading and checks (the qwen recipe's res_io.cpp, its own compile unit)
 #elif STBL_MODEL_PART == STBL_PART_TYPES
 #include "state.h"
 #elif STBL_MODEL_PART == STBL_PART_ACCESS
 #include "access.h"
 #elif STBL_MODEL_PART == STBL_PART_RECIPE
+#include "../../core/f11_format.h"
 #include "recipe.cu"
 #include "load.cu"
 #include "experts.cu"
