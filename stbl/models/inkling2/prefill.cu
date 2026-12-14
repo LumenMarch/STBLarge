@@ -44,6 +44,7 @@ void IkRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
         }
         for (int j = 0; j < sn; j++) stbl_embed(f.emb + (size_t)j * D, tab, rows ? j : tokens[j0 + j], c.dim, 1, m->st);
         stbl_ik_embed_norm(f.h + (size_t)j0 * D, f.emb, s.embed_norm, &s.c.d, sn, m->st);
+        if (QvMm *mm = stbl_qv_mm_find(m)) stbl_qv_mm_embed(mm, f.h + (size_t)j0 * D, m->pos + j0, sn, c.dim, 1, m->st);  // image tokens
     }
 }
 
