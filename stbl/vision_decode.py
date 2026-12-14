@@ -1,8 +1,13 @@
 """Images' bytes before a model's preprocessing, shared by the models' vision_pre.py: the backend choice (STBL_IMAGE_BACKEND), the image
 libraries' import, the checks before decoding (a data URL or base64 source, its size, the file's structure: format, size, frames,
-the bytes the decoder would allocate) and the decoding as the official processors' loaders do it (torchvision decode_image with
-EXIF orientation, RGB; or Pillow's load_image with convert_to_rgb). Nothing here is model specific: each model's vision_pre.py keeps
-its resize, patches and token layout, and its own cache of the libraries (libs())."""
+the bytes the decoder would allocate) and the decoding. No torch: both backends decode with Pillow.
+  torchvision  (the default) the pixels the official default (torchvision's decode_image(bytes, mode=RGB,
+               apply_exif_orientation=True)) gives, with Pillow: open, the EXIF orientation applied on a JPEG or a PNG (torchvision
+               applies it on those two only), convert("RGB") (an alpha channel or a transparent colour dropped, not composited); a
+               GIF drawn as decode_gif draws it (_gif_canvas); a 16-bit PNG refused as torchvision's uint16 result was
+  pil          Pillow's load_image with convert_to_rgb (the official Pillow backend: a transparent colour composited onto white)
+Nothing here is model specific: each model's vision_pre.py keeps its resize, patches and token layout (stbl/vision_np.py for the
+torchvision backend's values), and its own cache of the libraries (libs())."""
 import base64
 import io
 import os
@@ -21,39 +26,22 @@ def backend():
 
 
 def install_hint(missing, group=None):
-    """the command that installs the missing image libraries, as words to append to the refusal: torch or torchvision through the
-    model's dependency group of pyproject.toml (group: its name, from the model's vision_pre.py PIP_GROUP; none: no command, the
-    refusal only says what is missing), Pillow alone by its name"""
-    if {"torch", "torchvision"} & set(missing):
-        return f"; to install them, from the top of the repository: {sys.executable} -m pip install -e '.[{group}]'" if group else ""
+    """the command that installs the missing image libraries, as words to append to the refusal: the model's dependency group of
+    pyproject.toml (group: its name, from the model's vision_pre.py PIP_GROUP), else the packages by name"""
+    if group:
+        return f"; to install them, from the top of the repository: {sys.executable} -m pip install -e '.[{group}]'"
     return f"; to install them: {sys.executable} -m pip install " + " ".join(n.lower() for n in missing)
 
 
 def make_libs(b, group=None):
-    """backend b's libraries, imported (ValueError naming what is missing and, with the model's dependency group, the command that
-    installs it: install_hint): torchvision -> torch, torchvision's decode_image / ImageReadMode / functional; pil -> PIL.Image,
-    PIL.ImageOps, numpy. A model's vision_pre.py keeps them per backend (its libs())."""
-    missing = []
-    if b == "pil":
-        try:
-            import numpy as np
-            from PIL import Image, ImageOps
-        except ImportError:
-            raise ValueError("images need Pillow (the serve runs text-only without them)" + install_hint(["Pillow"], group)) from None
-        return (Image, ImageOps, np)
+    """the image libraries, imported (ValueError naming what is missing and the command that installs it: install_hint):
+    PIL.Image, PIL.ImageOps, numpy, for either backend. A model's vision_pre.py keeps them (its libs())."""
     try:
-        import torch
+        import numpy as np
+        from PIL import Image, ImageOps
     except ImportError:
-        missing.append("torch")
-    try:
-        from torchvision.io import ImageReadMode, decode_image
-        from torchvision.transforms.v2 import functional as tvF
-    except ImportError:
-        missing.append("torchvision")
-    if missing:
-        raise ValueError("images need " + " and ".join(missing) + " (the serve runs text-only without them)" + install_hint(missing, group))
-    torch.set_num_threads(2)  # the CPU ops of a resize hold the engine's lock: not every core (each output value on its own: the same values)
-    return (torch, decode_image, ImageReadMode, tvF)
+        raise ValueError("images need Pillow (the serve runs text-only without it)" + install_hint(["Pillow"], group)) from None
+    return (Image, ImageOps, np)
 
 
 MAX_B64 = 32 << 20  # characters of one image's base64
@@ -274,22 +262,66 @@ def raw_of(src, max_px=None):
 
 
 def load(src, max_px, libs, backend):
-    """a data URL or bare base64 string -> uint8 [3][H][W] as the backend's official loader decodes it, after raw_of's checks:
-    torchvision load_image_as_tensor (a torch tensor), pil load_pil (a numpy array); libs, backend: the caller's (its libs() and
-    backend())"""
+    """a data URL or bare base64 string -> uint8 [3][H][W] (numpy) as the backend's official loader decodes it, after raw_of's
+    checks: torchvision load_rgb, pil load_pil; libs, backend: the caller's (its libs() and backend())"""
     raw = raw_of(src, max_px)
     if backend() == "pil":
         return load_pil(raw, libs)
-    if raw[:3] == b"GIF":
-        raw = _gif_tables(raw)
-    torch, decode_image, ImageReadMode, _ = libs()
+    return load_rgb(raw, libs)
+
+
+def load_rgb(raw, libs):
+    """bytes -> uint8 [3][H][W] as torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True) gives them
+    (image_utils.py load_image_as_tensor, the official default's loader): with Pillow, Image.open; the EXIF orientation applied on
+    a JPEG or a PNG only (decode_image: "Only applies to JPEG and PNG images"); convert("RGB"), which drops an alpha channel or a
+    transparent colour as decode_image's RGB mode does (nothing composited); channels first. A 16-bit PNG is refused with the
+    words torchvision's uint16 result got (Pillow would give it as 8 bits)"""
+    Image, ImageOps, np = libs()
+    b = raw if isinstance(raw, bytes) else bytes(raw)
+    if b[:8] == b"\x89PNG\r\n\x1a\n" and len(b) >= 33 and b[24] == 16:
+        w, h = int.from_bytes(b[16:20], "big"), int.from_bytes(b[20:24], "big")
+        raise ValueError(f"image: decodes to torch.uint16 (3, {h}, {w}) (16-bit or animated images are not taken)")
+    if b[:3] == b"GIF":
+        b = _gif_tables(b)  # an index past a small colour table reads black, as torchvision's padded tables give it
     try:
-        img = decode_image(torch.frombuffer(bytearray(raw), dtype=torch.uint8), mode=ImageReadMode.RGB, apply_exif_orientation=True)
+        im = Image.open(io.BytesIO(b))
+        if im.format == "GIF":
+            a = _gif_canvas(b, im, np)
+        else:
+            if im.format in ("JPEG", "PNG"):
+                im = ImageOps.exif_transpose(im)
+            a = np.asarray(im.convert("RGB"))
     except Exception as e:
         raise ValueError(f"image: cannot decode ({type(e).__name__}: {str(e)[:120]})") from e
-    if img.dtype != torch.uint8 or img.dim() != 3 or img.shape[0] != 3:
-        raise ValueError(f"image: decodes to {img.dtype} {tuple(img.shape)} (16-bit or animated images are not taken)")
-    return img
+    if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] != 3:
+        raise ValueError(f"image: decodes to {a.dtype} {tuple(a.shape)} (16-bit or animated images are not taken)")
+    return np.ascontiguousarray(np.moveaxis(a, -1, 0))
+
+
+def _gif_canvas(b, im, np):
+    """a one-frame GIF as torchvision's decode_gif draws it (torchvision 0.29.0 csrc/io/image/cpu/decode_gif.cpp): a canvas of the
+    logical screen filled with the global table's background colour (black without a global table), then the frame at its offset,
+    each pixel its table's colour except the transparent index, which leaves the background (Pillow's own RGB would give the
+    transparent index its table colour). b: the bytes after _gif_tables (tables of 256 entries); im: Pillow's image of them"""
+    sw, sh = int.from_bytes(b[6:8], "little"), int.from_bytes(b[8:10], "little")
+    bg = tuple(b[13 + 3 * b[11]:16 + 3 * b[11]]) if b[10] & 0x80 else (0, 0, 0)
+    im.load()
+    x0, y0, x1, y1 = im.dispose_extent
+    idx = np.asarray(im)
+    if im.mode == "P":
+        pal = np.frombuffer(bytes(im.getpalette("RGB")), np.uint8).reshape(-1, 3)
+    elif im.mode == "L":  # Pillow keeps a grey identity table as L: the value is the index
+        pal = np.repeat(np.arange(256, dtype=np.uint8)[:, None], 3, 1)
+    else:
+        raise ValueError(f"a GIF frame in mode {im.mode}")
+    out = np.empty((sh, sw, 3), np.uint8)
+    out[:] = bg
+    fr = idx[y0:y1, x0:x1]
+    t = im.info.get("transparency")
+    keep = np.ones(fr.shape, bool) if t is None else fr != t
+    region = out[y0:y1, x0:x1]
+    region[keep] = pal[fr[keep]]
+    return out
 
 
 def load_pil(raw, libs):
