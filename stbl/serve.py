@@ -874,6 +874,8 @@ class Engine:
         return max(self.PF_PROBE, int(self.pf_rate * self.chunk_s) // 8 * 8)
 
     def prefill_call(self, ids, logits):
+        if self.vis is not None and hasattr(self.vis, "prefill"):
+            return self.check(self.vis.prefill(ids, self.logits.ctypes.data if logits else None, self.pos()))
         arr = (ctypes.c_int * len(ids))(*ids)
         return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
 
@@ -2132,6 +2134,8 @@ def think_mode(req, default_kwargs):
         raise ValueError(f"reasoning_effort must be a string, got {effort!r}")
     if et is False or (et is None and effort is None):
         return "chat"
+    if effort is not None and effort.lower() == "none":
+        return "thinking" if et is True else "chat"
     return "thinking" + (f":{effort}" if effort else "")
 
 
@@ -2358,6 +2362,8 @@ class Handler(BaseHTTPRequestHandler):
             params.append("reasoning")
             if efforts:
                 params.append("reasoning_effort")
+        has_vision = model_registry.images_refused(CKPT) is None
+        in_mods = ["text", "image"] if has_vision else ["text"]
         card = {
             "id": mid,
             "object": "model",
@@ -2372,21 +2378,25 @@ class Handler(BaseHTTPRequestHandler):
                 "max_completion_tokens": max_out,
                 "is_moderated": False,
             },
-            "modalities": {"input": ["text"], "output": ["text"]},
-            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            "modalities": {"input": in_mods, "output": ["text"]},
+            "architecture": {"input_modalities": in_mods, "output_modalities": ["text"]},
             "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
             "tool_call": True,
+            **({"vision": True} if has_vision else {}),
             "supported_parameters": params,
         }
         if has_thinking:
-            card["supported_features"] = ["reasoning"]
+            all_efforts = ["none", *efforts] if efforts else []
+            card["supported_features"] = ["reasoning", *(["vision"] if has_vision else [])]
             card["reasoning"] = {
                 "default_enabled": default_thinking,
-                **({"supported_efforts": efforts} if efforts else {}),
+                **({"supported_efforts": all_efforts} if all_efforts else {}),
             }
-            if efforts:
-                card["reasoning_levels"] = efforts
-                card["supported_reasoning_levels"] = [{"effort": e} for e in efforts]
+            if all_efforts:
+                card["reasoning_levels"] = all_efforts
+                card["supported_reasoning_levels"] = [{"effort": e} for e in all_efforts]
+        elif has_vision:
+            card["supported_features"] = ["vision"]
         return card
 
     def do_GET(self):
