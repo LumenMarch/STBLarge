@@ -33,7 +33,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 
 `STBL_IMAGE_BACKEND` 选图片的解码与缩放方式，与官方处理器的两种后端相同：
 
-- `torchvision`（默认）给出官方处理器 torchvision 后端的像素值，用 Pillow 与 NumPy 算，不用 torch。
+- `torchvision`（默认）给出官方处理器 torchvision 后端的像素值，用 Pillow、NumPy 与引擎自己的库算，不用 torch。
 - `pil` 给出官方 Pillow 后端的像素值。
 
 两种后端得到的像素值彼此略有不同，官方处理器的两种后端也是这样，所以同一张图换一种后端，回答可能不同。

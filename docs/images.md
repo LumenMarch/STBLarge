@@ -33,7 +33,7 @@ curl -s http://127.0.0.1:8008/v1/chat/completions -H 'Content-Type: application/
 
 `STBL_IMAGE_BACKEND` chooses how images are decoded and resized, as the official processors' two backends do:
 
-- `torchvision` (the default) gives the pixel values of the official processor's torchvision backend. It computes them with Pillow and NumPy, without torch.
+- `torchvision` (the default) gives the pixel values of the official processor's torchvision backend. It computes them with Pillow, NumPy and the engine library, without torch.
 - `pil` gives those of its Pillow backend.
 
 The two backends' pixel values differ slightly from each other, as the official processor's two backends do, so the same image can get a different answer on the other backend.
