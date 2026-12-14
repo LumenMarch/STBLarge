@@ -770,6 +770,7 @@ class Engine:
         self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
         os.environ.setdefault("STBL_DSPARK", "1")
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
+        os.environ.setdefault("STBL_IMG_LIB", os.path.abspath(a.lib))  # the image loops (vision_np.py) from this same library
         lib = self.lib = ctypes.CDLL(a.lib)
         V, I, P, U64 = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER, ctypes.c_uint64
         sig = {"stbl_open": ([ctypes.c_char_p, I, I, ctypes.c_char_p, I], V), "stbl_vocab": ([V], I),

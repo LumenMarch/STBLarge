@@ -27,15 +27,18 @@ GIB = 1 << 30
 GUARD = int(1.5 * GIB)  # core/memguard.h MgCfg::oom: MemAvailable + SwapFree below this is "about to run out"
 HOST_PER_POS = 4096  # core/engine_types.h kHostPerPos
 # One image's decode, resize and patches, peak host bytes per image backend: the largest of its stages, each a x input pixels + c x
-# output pixels (the resized image) + d, times 1.15 (the margin). Measured on a DGX Spark with these libraries
-# (2026-12-13: torch 2.14.0+cu130, torchvision 0.29.0+cu130, the vision site's Pillow; 4 inputs from 4,194,304 to 178,944,129
-# pixels x output bounds 4,194,304 and 16,777,216; mac/pre_mem.py, one process a run):
-#   torchvision  one stage: 3.032 x in + 23.65 x out + 15.1 MB (least squares, residuals within 5.7 MB): the decoded uint8 image
-#                (3 B a pixel) is resized as it is, the output side (float32, normalized, patches, BF16) 23.65 B an output pixel
-#   pil          the decode: 11.04 x in (PIL's RGB image 4 B a pixel, convert("RGB")'s copy, numpy's 3 B, measured 11.03-11.04 at
+# output pixels (the resized image) + d, times 1.15 (the margin).
+#   torchvision  (Pillow, NumPy and img_resize.cpp; 2026-12-14 on a Mac, Pillow 13.0, 15 runs: inputs 2048 x 2048 to 8192 x 8192,
+#                output bounds 1,048,576 to 16,777,216, PNG and JPEG; scripts/vision/np-1213/mem_default.py, one process a run):
+#                4.7 x in + 21 x out + 10 MB, at or above every run (4.6 to 5.1 B an input pixel when the output is small: the
+#                RGBX pixels Pillow decodes into, 4 B; up to 20 B an output pixel: the width pass's image, the resized one, the
+#                BF16 patches 12 B)
+#   pil          (measured on a DGX Spark, 2026-12-13: torch 2.14.0+cu130, the vision site's Pillow; 4 inputs from 4,194,304 to
+#                178,944,129 pixels x output bounds 4,194,304 and 16,777,216; mac/pre_mem.py, one process a run)
+#                the decode: 11.04 x in (PIL's RGB image 4 B a pixel, convert("RGB")'s copy, numpy's 3 B, measured 11.03-11.04 at
 #                89 and 179 megapixels); the output side: 3.02 x in + 48.0 x out + 2.5 MB (the float64 rescale); the larger one
 #                is the peak (residuals within 13.1 MB, the smallest input's)
-PEAK = {"torchvision": ((3.032 * 1.15, 23.65 * 1.15, 15.1e6 * 1.15),),
+PEAK = {"torchvision": ((4.7 * 1.15, 21.0 * 1.15, 10e6 * 1.15),),
         "pil": ((11.04 * 1.15, 0.0, 0.0), (3.02 * 1.15, 48.0 * 1.15, 2.5e6 * 1.15))}
 
 

@@ -1,29 +1,27 @@
-"""Qwen4Exp's image preprocessing and image-token layout for the serve's image requests. The preprocessing calls the very library
-functions the official processor calls (Transformers 5.26.0.dev0), with its arguments, so the pixels are the official ones by
-construction. The official processor has two backends; STBL_IMAGE_BACKEND picks one (backend()):
-  torchvision  (the default) Qwen2VLImageProcessor, the official default with torchvision installed: the steps below
+"""Qwen4Exp's image preprocessing and image-token layout for the serve's image requests, with Pillow and NumPy only (no torch). The
+official processor (Transformers 5.26.0.dev0) has two backends; STBL_IMAGE_BACKEND picks which one's pixel values these are
+(backend()), bit for bit:
+  torchvision  (the default) Qwen2VLImageProcessor, the official default with torchvision installed: the steps below, each the
+               value torch / torchvision computes, in NumPy (stbl/vision_np.py)
   pil          Qwen2VLImageProcessorPil, the official one without torchvision: Pillow and NumPy (load_pil, pixel_values_pil)
-The checks before decoding (raw_of, check) are the same for both. Each backend gives the official processor's pixel values on
-that backend, bit for bit. The two backends' values differ from each other: the bicubic resize (torch's int16 weights, Pillow's
-22-bit ones) and transparent colors (the Pillow backend composites them on white).
-  load         a data URL / base64 string -> torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True), uint8 [3][H][W]
-               (image_utils.py load_image_as_tensor 520-575; torchcodec is not used: the official environment has none);
-               refused (ValueError, a 400): what the decoder rejects, and what it returns as something other than one uint8
-               RGB image (16-bit PNG -> uint16, animated GIF -> several frames: the official pipeline would not give an ordinary image);
-               before decoding (check), from the file's structure: its size, its frames (an animation is refused there, before the
-               decoder allocates every frame) and the bytes the decoder would allocate
+The checks before decoding (raw_of, check) are the same for both. The two backends' values differ from each other: the bicubic
+resize (torch's int16 weights, Pillow's 22-bit ones) and transparent colors (the Pillow backend composites them on white).
+  load         a data URL / base64 string -> uint8 [3][H][W] as torchvision.io.decode_image(bytes, mode=RGB,
+               apply_exif_orientation=True) gives it (stbl/vision_decode.py load_rgb, with Pillow; image_utils.py
+               load_image_as_tensor 520-575); refused (ValueError, a 400): what the decoder rejects, a 16-bit PNG, and before
+               decoding (check), from the file's structure: its size, its frames (an animation is refused there) and the bytes
+               the decoder would allocate
   smart_resize the target size (image_processing_qwen2_vl.py smart_resize 63-88; an integer / float formula of the sizes)
-  resize       torchvision.transforms.v2.functional.resize(uint8, [h, w], BICUBIC, antialias=True) on the CPU
-               (image_processing_backends.py resize 234-287 with PILImageResampling.BICUBIC through pil_torch_interpolation_mapping)
-  normalize    x.to(float32), then tvF.normalize with mean = std = torch.tensor([0.5] * 3) * (1.0 / (1 / 255))
-               (image_processing_backends.py 317-367: the rescale fused into the normalization)
-  patches      patchify's reshape / permute / expand (image_processing_qwen2_vl.py 177-210), then .to(BF16) as the model's
-               pixel_values.type(BF16); returned as BF16 bits
+  resize       torchvision's resize(uint8, [h, w], BICUBIC, antialias=True) on the CPU (image_processing_backends.py resize 234-287):
+               vision_np.resize_bicubic_aa
+  normalize    x.to(float32), then normalize with mean = std = torch.tensor([0.5] * 3) * (1.0 / (1 / 255)) (image_processing_backends.py
+               317-367: the rescale fused into the normalization): vision_np.normalize
+  patches      patchify's reshape / permute / expand (image_processing_qwen2_vl.py 177-210), then BF16 as the model's
+               pixel_values.type(BF16) (vision_np.bf16_bits); returned as BF16 bits
   tokens       <|image_pad|> expanded to t h w / m^2 ids (processing_qwen3_vl.py replace_image_token), mm_token_type_ids 1 there
   rope_index   the 3-axis positions of the language model and the delta after the last image (modeling_qwen4_exp.py get_rope_index)
-The image libraries (torch and torchvision, or Pillow) are needed only here and only for images: they are imported on the first
-image request (a text-only serve never imports them), and only CPU tensors are made, so no CUDA context is created (decode_image
-and resize run their CPU ops for CPU inputs: torchvision io/image.py 416-470, transforms/v2/functional/_geometry.py 285-362)."""
+The image libraries (Pillow) are needed only here and only for images: they are imported on the first image request (a text-only
+serve never imports them)."""
 import importlib.util
 import math
 import os
@@ -47,6 +45,9 @@ _spec.loader.exec_module(_VD)
 BACKENDS, backend, MAX_B64, MAX_FRAMES = _VD.BACKENDS, _VD.backend, _VD.MAX_B64, _VD.MAX_FRAMES  # stbl/vision_decode.py
 _gif, _gif_tables, _png, _webp, _jpeg, structure, header_size = _VD._gif, _VD._gif_tables, _VD._png, _VD._webp, _VD._jpeg, _VD.structure, _VD.header_size
 check_b64 = _VD.check_b64
+_spec = importlib.util.spec_from_file_location("stbl_vision_np", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "vision_np.py"))
+VN = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(VN)  # stbl/vision_np.py: torch's resize, normalize and BF16 in NumPy
 _LIBS = None
 PIP_GROUP = "qwen-images"  # pyproject.toml's group with this model's image libraries (the refusal's install command)
 
@@ -132,29 +133,28 @@ def smart_resize(height, width, factor, min_px, max_px):
 
 def pixel_values(img, cfg):
     """uint8 [3][H][W] -> (pixel_values fp32 [n][C T P P] exactly as the official processor gives them, (t, h, w) in patches)"""
-    torch, _, _, tvF = libs()
+    np = libs()[2]
     P, M, T = cfg.patch, cfg.merge, cfg.tpatch
     h, w = img.shape[-2:]
     nh, nw = smart_resize(h, w, P * M, cfg.min_px, cfg.max_px)
-    img = tvF.resize(img[None], [nh, nw], interpolation=tvF.InterpolationMode.BICUBIC, antialias=True)
-    mean = torch.tensor(cfg.mean) * (1.0 / cfg.rescale)
-    std = torch.tensor(cfg.std) * (1.0 / cfg.rescale)
-    x = tvF.normalize(img.to(torch.float32), mean, std, inplace=True)
-    B, C, H, W = x.shape
+    x = VN.normalize(VN.resize_bicubic_aa(img, nh, nw), cfg.mean, cfg.std, cfg.rescale)
+    C, H, W = x.shape
     gh, gw = H // P, W // P
-    x = x.reshape(B, C, gh // M, M, P, gw // M, M, P).permute(0, 2, 5, 3, 6, 1, 4, 7)
-    x = x.unsqueeze(6).expand(-1, -1, -1, -1, -1, -1, T, -1, -1).reshape(B, gh * gw, C * T * P * P)
-    return x[0], (1, gh, gw)
+    x = np.transpose(x.reshape(C, gh // M, M, P, gw // M, M, P), (1, 4, 2, 5, 0, 3, 6))
+    x = np.broadcast_to(x[:, :, :, :, :, None, :, :], (*x.shape[:5], T, *x.shape[5:]))
+    return x.reshape(gh * gw, C * T * P * P), (1, gh, gw)
 
 
 def patches(img, cfg):
-    """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16)"""
+    """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16); on the
+    torchvision backend computed from the resized uint8 image (vision_np.patches_bf16: pixel_values' values, rounded, laid out)"""
     if backend() == "pil":
         pv, grid = pixel_values_pil(img, cfg)
-        return bf16_bits(pv, libs()[2]), grid
-    torch = libs()[0]
-    pv, grid = pixel_values(img, cfg)
-    return pv.to(torch.bfloat16).view(torch.int16).numpy().view("uint16"), grid
+        return VN.bf16_bits(pv), grid
+    P, M, T = cfg.patch, cfg.merge, cfg.tpatch
+    nh, nw = smart_resize(*img.shape[-2:], P * M, cfg.min_px, cfg.max_px)
+    x = VN.resize_bicubic_aa(img, nh, nw)
+    return VN.patches_bf16(x, cfg.mean, cfg.std, cfg.rescale, P, M, T, rows=False), (1, nh // P, nw // P)
 
 
 def image_tokens(grid, cfg):

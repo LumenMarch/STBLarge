@@ -18,15 +18,14 @@ ds-images = ["pillow>=12.3.0"]
 # imports torch, sympy and PIL (image_processor.py). On ARM64 Linux the PyPI torch wheels are CUDA builds (2.15.0+cu132
 # runs on GB10).
 dev = ["torch>=2.14.0", "transformers>=4.57.6", "sympy>=1.14.0", "safetensors>=0.8.0", "pillow>=12.3.0"]
-# Image preprocessing for Qwen3.8-Flash-Next (stbl/models/qwen4_exp/vision_pre.py, the default image backend); the serve runs
-# text-only without them.
-qwen-images = ["torch>=2.14.0", "torchvision>=0.29.0"]
-# Image preprocessing for Hy4-flash (stbl/models/hy_v4_flash/vision_pre.py, the default image backend); the serve runs
-# text-only without them.
-hy4-images = ["torch>=2.14.0", "torchvision>=0.29.0"]
-# Image preprocessing for GLM-5.3-Flash (stbl/models/glm5_next/vision_pre.py, torchvision only); the serve runs text-only
-# without them.
-glm-images = ["torch>=2.14.0", "torchvision>=0.29.0"]
+# Image preprocessing for Qwen3.8-Flash-Next and Qwen4-35B-A3B (stbl/models/qwen4_exp/vision_pre.py: Pillow and NumPy, the
+# default backend's values as torchvision's); stblarge run / serve install it the first time they start the model
+# (stbl/image_deps.py); the serve runs text-only without it.
+qwen-images = ["pillow>=12.3.0"]
+# The same for Hy4-flash (stbl/models/hy_v4_flash/vision_pre.py).
+hy4-images = ["pillow>=12.3.0"]
+# The same for GLM-5.3-Flash (stbl/models/glm5_next/vision_pre.py).
+glm-images = ["pillow>=12.3.0"]
 # Images on Inkling 2 Small (stbl/models/inkling2/vision_pre.py: Pillow decodes; the tower is the engine's, no PyTorch); the
 # serve runs text-only without it.
 inkling-images = ["pillow>=12.3.0"]
