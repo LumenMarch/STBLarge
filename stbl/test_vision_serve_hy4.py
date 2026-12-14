@@ -340,8 +340,8 @@ def main():
         and e2.vis.tower is None and e2.fake.mm == [], (getattr(e2.fake, "closes", 0), e2.vis.tower))
 
     # ---- the image libraries' install command: this model's group
-    hint = VM.VP._VD.install_hint(["torchvision"], VM.VP.PIP_GROUP)
-    say("libraries: a missing torchvision's refusal gives pip install -e '.[hy4-images]'", VM.VP.PIP_GROUP == "hy4-images" and "-m pip install -e '.[hy4-images]'" in hint, hint)
+    hint = VM.VP._VD.install_hint(["Pillow"], VM.VP.PIP_GROUP)
+    say("libraries: a missing Pillow's refusal gives pip install -e '.[hy4-images]'", VM.VP.PIP_GROUP == "hy4-images" and "-m pip install -e '.[hy4-images]'" in hint, hint)
 
     # ---- the terminal (stblarge run / chat): an image path in the prompt goes as an image (processor_config.json read)
     import chat_cli

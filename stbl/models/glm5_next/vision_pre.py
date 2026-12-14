@@ -1,7 +1,8 @@
-"""GLM-5.3-Flash's image preprocessing and image-token layout for the serve's image requests. The steps are the official
-Glm5NextImageProcessor's (Transformers, image_processing_glm5_next.py, torchvision backend) with its arguments, so the pixels are
-the official ones by construction. Decoding and the checks before it are stbl/vision_decode.py's (the official loader,
-load_image_as_tensor: torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True)).
+"""GLM-5.3-Flash's image preprocessing and image-token layout for the serve's image requests, with Pillow and NumPy only (no torch).
+The steps are the official Glm5NextImageProcessor's (Transformers, image_processing_glm5_next.py, torchvision backend) with its
+arguments; each value is the one torch / torchvision computes, bit for bit (stbl/vision_np.py). Decoding and the checks before it
+are stbl/vision_decode.py's (the official loader's pixels, load_image_as_tensor: torchvision.io.decode_image(bytes, mode=RGB,
+apply_exif_orientation=True), with Pillow).
   smart_resize the aligned canvas (smart_resize 59-120): both sides multiples of factor = patch x merge, two frames' pixels within
                [min_image_tokens, max_image_tokens] x temporal x factor^2; over the budget a binary search on the height
   resize       the content inside the canvas (Glm5NextImageProcessor.resize 148-183): scaled by min(canvas / size), never up
@@ -14,7 +15,7 @@ load_image_as_tensor: torchvision.io.decode_image(bytes, mode=RGB, apply_exif_or
                pixel_values.type(BF16)
   tokens       each <|image|> id expanded to t h w / merge^2 of them (Glm5NextProcessor.replace_image_token); the language
                model's positions are one per token (Glm5NextTextModel: position_ids = arange), so there is no position index here
-torch and torchvision are imported on the first image only (libs: vision_decode.make_libs), CPU tensors only."""
+Pillow is imported on the first image only (libs: vision_decode.make_libs)."""
 import importlib.util
 import math
 import os
@@ -26,6 +27,9 @@ _spec.loader.exec_module(_VD)
 
 check_b64, header_size, structure, backend = _VD.check_b64, _VD.header_size, _VD.structure, _VD.backend
 MAX_B64 = _VD.MAX_B64
+_spec = importlib.util.spec_from_file_location("stbl_vision_np", os.path.join(_HERE, os.pardir, os.pardir, "vision_np.py"))
+VN = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(VN)  # stbl/vision_np.py: torch's resize, normalize and BF16 in NumPy
 PIP_GROUP = "glm-images"  # pyproject.toml's group with this model's image libraries (the refusal's install command)
 _LIBS = None
 
@@ -130,29 +134,24 @@ def picture(raw, cfg):
 
 def pixel_values(img, cfg):
     """uint8 [3][H][W] -> (pixel_values fp32 [n][C T P P] exactly as the official processor gives them, (t, h, w) in patches)"""
-    torch, _, _, tvF = libs()
+    np = libs()[2]
     P, M, T = cfg.patch, cfg.merge, cfg.tpatch
     h, w = img.shape[-2:]
     (th, tw), (ch, cw) = layout(h, w, cfg)
-    x = img[None]
-    if (ch, cw) != (h, w):
-        x = tvF.resize(x, [ch, cw], interpolation=tvF.InterpolationMode.BICUBIC, antialias=True)
-    x = tvF.pad(x, [0, 0, tw - cw, th - ch], fill=0)
-    mean = torch.tensor(cfg.mean) * (1.0 / cfg.rescale)
-    std = torch.tensor(cfg.std) * (1.0 / cfg.rescale)
-    x = tvF.normalize(x.to(torch.float32), mean, std, inplace=True)
-    B, C, H, W = x.shape
+    x = img if (ch, cw) == (h, w) else VN.resize_bicubic_aa(img, ch, cw)
+    x = np.pad(x, ((0, 0), (0, th - ch), (0, tw - cw)))  # tvF.pad(fill=0) on the uint8 image: right and bottom
+    x = VN.normalize(x, cfg.mean, cfg.std, cfg.rescale)
+    C, H, W = x.shape
     gh, gw = H // P, W // P
-    x = x.reshape(B, C, gh // M, M, P, gw // M, M, P).permute(0, 2, 5, 3, 6, 1, 4, 7)
-    x = x.unsqueeze(6).expand(-1, -1, -1, -1, -1, -1, T, -1, -1).reshape(B, gh * gw, C * T * P * P)
-    return x[0], (1, gh, gw)
+    x = np.transpose(x.reshape(C, gh // M, M, P, gw // M, M, P), (1, 4, 2, 5, 0, 3, 6))
+    x = np.broadcast_to(x[:, :, :, :, :, None, :, :], (*x.shape[:5], T, *x.shape[5:]))
+    return x.reshape(gh * gw, C * T * P * P), (1, gh, gw)
 
 
 def patches(img, cfg):
     """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16)"""
-    torch = libs()[0]
     pv, grid = pixel_values(img, cfg)
-    return pv.to(torch.bfloat16).view(torch.int16).numpy().view("uint16"), grid
+    return VN.bf16_bits(pv), grid
 
 
 def image_tokens(grid, cfg):
