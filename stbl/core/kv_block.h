@@ -102,19 +102,25 @@ struct KvBlock {
 struct KvPlan {
     bool ok = true;
     bool wait = false;                            // not ok only because granules touch busy slots: retry once the reads land
+    bool pool = false;                            // not ok because the granules are all held (other sequences, the host): the
+                                                  // pool is full below this sequence's P_max (several sequences only)
     std::vector<int> kill;                        // slots newly dead
     std::vector<std::pair<int, int>> moves;       // (granule, array index)
     std::vector<int> gone;                        // granules given to the system
 };
 
-// Granules needed for P positions of every sequence's arrays and the host memory for P.
+// Granules needed for P positions of one sequence's arrays (sequence 0's: every sequence has the same arrays) and the host memory
+// for P.
 inline int64_t kvb_need(const KvBlock &k, int64_t P) {
     int64_t n = 0;
-    for (const KvArr &x : k.a) n += k.gran_for(x, k.rows_for(x, P + k.margin));
+    for (const KvArr &x : k.a)
+        if (x.seq == 0) n += k.gran_for(x, k.rows_for(x, P + k.margin));
     return n + (int64_t)((k.host_bpp * (double)P + k.G - 1) / k.G);
 }
 
-// The longest context every sequence can reach with the donor granules not given away: min(cap, the largest P that fits).
+// The longest context one sequence can reach alone with the donor granules not given away: min(cap, the largest P that fits).
+// With several sequences (stbl_conc) they share the granules: a sequence may be refused below it (KvPlan::pool) while the others
+// hold them.
 inline int64_t kvb_pmax(const KvBlock &k) {
     int64_t usable = 0;
     for (int8_t s : k.gst) usable += s != kGranGone;
@@ -212,23 +218,32 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
     for (const KvArr &x : k.a) any |= x.seq == seq && k.granted(x) < k.rows_for(x, pos + k.margin);
     if (pos > k.host_hw) any = true;
     if (!any) return p;
-    for (size_t i = 0; i < k.a.size(); i++) {
-        KvArr &x = k.a[i];
-        if (x.seq != seq || k.granted(x) >= k.rows_for(x, pos + k.margin)) continue;
-        const int64_t want = k.gran_for(x, k.rows_for(x, std::min(pos + k.step, k.pmax) + k.margin));
-        while ((int64_t)x.gr.size() < want) {
-            const int g = kvb_take(k, p);
-            if (g < 0) {
-                // granules left but every one touches a busy slot (a read still landing): not context full; the engine
-                // waits for those reads and asks again
-                bool left = false;
-                for (int8_t st : k.gst) left |= st == kGranHome;
-                k = keep;
-                p = KvPlan();
-                p.ok = false, p.wait = left;
-                return p;
+    // the arrays up to pos + step (fewer grants later), or, when the granules do not reach that far, up to pos only
+    for (const int64_t ahead : {k.step, (int64_t)0}) {
+        bool short_of = false;
+        for (size_t i = 0; i < k.a.size() && !short_of; i++) {
+            KvArr &x = k.a[i];
+            if (x.seq != seq || k.granted(x) >= k.rows_for(x, pos + k.margin)) continue;
+            const int64_t want = k.gran_for(x, k.rows_for(x, std::min(pos + ahead, k.pmax) + k.margin));
+            while ((int64_t)x.gr.size() < want) {
+                const int g = kvb_take(k, p);
+                if (g < 0) {
+                    short_of = true;
+                    break;
+                }
+                k.gst[g] = kGranArray, x.gr.push_back(g), p.moves.push_back({g, (int)i});
             }
-            k.gst[g] = kGranArray, x.gr.push_back(g), p.moves.push_back({g, (int)i});
+        }
+        if (!short_of) break;
+        // granules left but every one touches a busy slot (a read still landing): not context full; the engine waits for those
+        // reads and asks again. None left: the pool is full (other sequences hold them)
+        bool left = false;
+        for (int8_t st : k.gst) left |= st == kGranHome;
+        k = keep;
+        p = KvPlan();
+        if (ahead == 0) {
+            p.ok = false, p.wait = left, p.pool = !left;
+            return p;
         }
     }
     if (pos > k.host_hw) {
@@ -245,6 +260,29 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
 }
 
 // stbl_reset of sequence seq: its arrays keep the margin's granules; the rest go home. Returns the slots that come back.
+// stbl_conc opens sequence `seq`: its arrays, the same as sequence 0's, with no granules yet (each its own reserved range).
+inline void kvb_add_seq(KvBlock &k, int seq) {
+    std::vector<KvArr> add;
+    for (const KvArr &x : k.a)
+        if (x.seq == 0) {
+            KvArr y = x;
+            y.seq = seq, y.gr.clear(), y.dst = nullptr;
+            add.push_back(y);
+        }
+    k.a.insert(k.a.end(), add.begin(), add.end());
+}
+
+inline std::vector<int> kvb_reset(KvBlock &k, int seq);
+
+// A sequence closed (stbl_conc's slot given up): its granules go home, its arrays go. Returns the slots that come back.
+inline std::vector<int> kvb_drop_seq(KvBlock &k, int seq) {
+    for (KvArr &x : k.a)
+        if (x.seq == seq)
+            while (!x.gr.empty()) k.gst[x.gr.back()] = kGranHome, x.gr.pop_back();
+    k.a.erase(std::remove_if(k.a.begin(), k.a.end(), [&](const KvArr &x) { return x.seq == seq; }), k.a.end());
+    return kvb_reset(k, seq);  // (no arrays of it left: only revives the slots and refills the pool)
+}
+
 inline std::vector<int> kvb_reset(KvBlock &k, int seq) {
     for (KvArr &x : k.a) {
         if (x.seq != seq) continue;
