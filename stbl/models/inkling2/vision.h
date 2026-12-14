@@ -1,9 +1,9 @@
 // Inkling 2 Small's vision tower (the checkpoint's model.visual.*): Transformers' Inkling2VisionModel (modeling_inkling2.py
-// 1029-1313, 1577-1647) as an object of its own (vision_tower.cpp), on Qwen4Exp's vision steps (models/qwen4_exp/vision.h: the BF16
-// GEMM with its epilogues, the erf GELU, the segmented non-causal attention, BF16 in / out) and this model's own (kernels_vision.cu:
-// the cells into patches, the class token and the interpolated position grid, the LayerNorm with the config's eps, the pairwise axial
-// RoPE, the layer scale's residual, the patch rows for the projector). Opened on the first image (a text-only run never reads it),
-// closed with everything it allocated given back. No PyTorch.
+// 1029-1313, 1577-1647) as an object of its own (vision_tower.cpp), on the GLM tower's fast steps (models/glm5_next/vision.h: the
+// tiled BF16 GEMM reading BF16 inputs, the head-dim-64 attention of its default variant on packed BF16 q / k / v) and this model's own
+// (kernels_vision.cu: the cells into patch rows, the class token and the interpolated position grid, the LayerNorm with the config's
+// eps, the pairwise axial RoPE into the pack, the erf GELU, the layer scale's residual, the patch rows for the projector). Opened on
+// the first image (a text-only run never reads it), closed with everything it allocated given back. No PyTorch.
 #pragma once
 #include <stdint.h>
 
@@ -13,23 +13,26 @@ struct IvTower;
 
 extern "C" {
 // ---- kernels_vision.cu (buffers hold BF16 values in fp32 unless named otherwise)
-// cells BF16 [tokens][M P][M P][3] (the processor's pixel_values) -> x [tokens M M][3 P P]: Inkling2VisionEmbeddings' reshape
+// cells BF16 [tokens][M P][M P][3] (the processor's pixel_values) -> x BF16 [tokens M M][3 P P]: Inkling2VisionEmbeddings' reshape
 // (-1, M, P, M, P, 3).transpose(2, 3): patch row token M M + my M + mx, its values (py, px, channel).
-void stbl_iv_cells(float *x, const uint16_t *cells, int tokens, int P, int M, cudaStream_t st);
+void stbl_iv_cells(uint16_t *x, const uint16_t *cells, int tokens, int P, int M, cudaStream_t st);
 // h [S][dim]: row s with src[s] < 0 the class token bf16(cls + cls_pos); else patch j = src[s]: bf16(pe[j] + bf16(sum over its 4 taps
 // of pos[taps[j][t]] w[j][t], fp32, taps in order)).
 void stbl_iv_embed(float *h, const float *pe, const int *src, const int *taps, const float *wts, const uint16_t *pos, const uint16_t *cls,
                    const uint16_t *cls_pos, int S, int dim, cudaStream_t st);
-// y [n][dim] = bf16(LayerNorm(x) w + b), mean and variance in fp32 (two passes), eps.
-void stbl_iv_layernorm(float *y, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, cudaStream_t st);
-// The axial RoPE on the q and k parts of qkv [S][3][heads][hd] in place: pair p of a head (values 2p, 2p + 1) at angle
-// fp32(col inv[p]) for p < hd / 4, fp32(row inv[p - hd / 4]) after (pos [S][2] = (row, col)); x' = bf16(x cos + rot(x) sin),
-// rot(x0, x1) = (-x1, x0), fp32 products and sum, cosf / sinf.
-void stbl_iv_rope(float *qkv, const int *pos, const float *inv, int S, int heads, int hd, cudaStream_t st);
+// bf16(LayerNorm(x) w + b) of rows of dim, mean and variance in fp32 (two passes), eps: into y [n][dim] and / or yb (BF16 bits; null:
+// not written).
+void stbl_iv_layernorm(float *y, uint16_t *yb, const float *x, const uint16_t *w, const uint16_t *b, int n, int dim, float eps, cudaStream_t st);
+// qkv [S][3][heads][hd] -> pack [3][heads][S][hd] BF16 bits (stbl_gv_attn_v's layout), q and k rotated by the axial RoPE: pair p of a
+// head (values 2p, 2p + 1) at angle fp32(col inv[p]) for p < hd / 4, fp32(row inv[p - hd / 4]) after (pos [S][2] = (row, col));
+// x' = bf16(x cos + rot(x) sin), rot(x0, x1) = (-x1, x0), fp32 products and sum, cosf / sinf.
+void stbl_iv_rope_pack(uint16_t *pack, const float *qkv, const int *pos, const float *inv, int S, int heads, int hd, cudaStream_t st);
+// x [n] = bf16 of the erf GELU of x in place, its BF16 bits into yb.
+void stbl_iv_gelu(float *x, uint16_t *yb, size_t n, cudaStream_t st);
 // h [n][dim] = bf16(h + bf16(gamma y)) (the layer scale's residual).
 void stbl_iv_scale_add(float *h, const float *y, const uint16_t *gamma, int n, int dim, cudaStream_t st);
-// The patch rows of h (rows whose src >= 0) into p [patches][dim] in patch order (src[s] = the patch's index).
-void stbl_iv_patch_rows(float *p, const float *h, const int *src, int S, int dim, cudaStream_t st);
+// The patch rows of h (rows whose src >= 0) into p [patches][dim] as BF16 bits in patch order (src[s] = the patch's index).
+void stbl_iv_patch_rows(uint16_t *p, const float *h, const int *src, int S, int dim, cudaStream_t st);
 
 // ---- vision_tower.cpp
 // Opens the tower of the checkpoint directory dir (config.json's vision_config, model.visual.* uploaded; STBL_IV_* not read): null

@@ -6,8 +6,9 @@
 // q / k / v, the pairwise axial RoPE (rows and columns from 1, the class token at (0, 0)), attention within each image (its class
 // token and patches: one segment an image), out_proj, the layer scale's residual, LayerNorm, fc1, erf GELU, fc2, the layer scale's
 // residual; then each image token's M x M patch rows side by side (class tokens left out) through proj_in, erf GELU, proj_out.
-// The BF16 GEMM, GELU and attention are models/qwen4_exp/kernels_vision.cu's (a zero bias where Inkling's layer has none: acc + 0 is
-// acc). A host compile unit.
+// The GEMMs and the attention are the GLM tower's fast forms (models/glm5_next/vision_kernels.cu: the tiled BF16 GEMM reading BF16
+// inputs, raster group 4; the head-dim-64 attention's default variant 10 writing BF16): every GEMM input is kept as BF16 bits (the
+// LayerNorms, the attention, the GELUs and the patch rows write them), the residual stream fp32. A host compile unit.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "models/glm5_next/vision.h"
 #include "models/inkling2/vision.h"
 #include "models/qwen4_exp/vision.h"
 #include "safetensors.h"
@@ -34,9 +36,12 @@ struct IvCfg {
     int cell() const { return merge * patch; }
 };
 
+constexpr int kIvGroup = 4;    // the GEMMs' raster group (the GLM tower's default)
+constexpr int kIvAttnVar = 10;  // the attention's variant (the GLM tower's default, STBL_GV_FAST_ATTN)
+
 struct IvLayer {
     const uint16_t *n1w, *n1b, *n2w, *n2b, *ls1, *ls2;
-    QvLinear qkv, o, fc1, fc2;
+    GvLinear qkv, o, fc1, fc2;
 };
 
 void iv_ck(cudaError_t e, const char *what) {
@@ -63,7 +68,7 @@ void iv_cfg(const char *dir, IvCfg &c) {
     if (g.kv.count("v.projector_bias") && g.strs("v.projector_bias").size() && g.strs("v.projector_bias")[0] == "1")  // JSON true is "1" (CkptMeta)
         throw std::runtime_error("vision tower: projector_bias true (this tower is written for none)");
     if (g.kv.count("v.num_channels") && u("num_channels", 3) != 3) throw std::runtime_error("vision tower: num_channels is not 3");
-    if (!c.heads || c.dim % c.heads || c.hd % 4 || c.hd > 80 || c.dim % 16 || c.inter % 16 || c.pk() % 16 || c.proj % 16 || c.out % 8 ||
+    if (!c.heads || c.dim % c.heads || c.hd != 64 || c.dim % 16 || c.inter % 16 || c.pk() % 8 || c.proj % 16 || c.out % 8 ||
         c.merge < 1 || c.side < 2 || (c.merge * c.merge * c.dim) % 16)
         throw std::runtime_error("vision tower: sizes this tower is not written for");
 }
@@ -114,14 +119,16 @@ IvPlan iv_plan(const IvCfg &c, const int *grid, int images) {
     p.S = p.patches + images;
     if (p.S > 65535L * 16 || p.tokens <= 0) throw std::runtime_error("vision tower: " + std::to_string(p.S) + " rows in one encode");
     const size_t S = p.S, P = p.patches, T = p.tokens, D = c.dim, f = 4;
-    p.dev = {T * c.cell() * c.cell() * 3 * 2,                     // cells (BF16)
-             P * c.pk() * f,                                      // x: the patches' values
-             P * D * f,                                           // pe
-             S * D * f, S * D * f, S * D * f,                     // h, xn, y
-             S * 3 * D * f, S * D * f, S * (size_t)c.inter * f,   // qkv, attention, fc1
-             T * c.merge * c.merge * D * f, T * c.proj * f, T * c.out * f,  // patch rows, proj_in, out
-             std::max(S * D, T * c.out) * 2,                      // BF16 staging
-             S * 4, P * 16, P * 16, S * 8, p.cu.size() * 4, (size_t)c.hd / 4 * 4};  // src, taps, wts, pos, cu, inv
+    const size_t b = 2, I = c.inter;
+    p.dev = {T * c.cell() * c.cell() * 3 * b,                     // 0 cells
+             P * c.pk() * b,                                      // 1 the patches' values (BF16)
+             P * D * f,                                           // 2 pe
+             S * D * f, S * D * b, S * D * f,                     // 3 h, 4 xn (BF16), 5 y
+             S * 3 * D * f, 3 * S * D * b, S * D * b,             // 6 qkv, 7 pack, 8 attention (BF16)
+             S * I * f, S * I * b,                                // 9 fc1, 10 its GELU (BF16)
+             T * c.merge * c.merge * D * b, T * c.proj * f, T * c.proj * b, T * c.out * f,  // 11 patch rows, 12 proj_in, 13 BF16, 14 out
+             std::max({S * D, T * (size_t)c.out, T * (size_t)c.proj}) * b,  // 15 BF16 staging
+             S * 4, P * 16, P * 16, S * 8, p.cu.size() * 4, (size_t)c.hd / 4 * 4};  // 16 src, 17 taps, 18 wts, 19 pos, 20 cu, 21 inv
     return p;
 }
 
@@ -129,7 +136,7 @@ long long iv_weight_bytes(const IvCfg &c) {
     const long long D = c.dim, md = (long long)c.merge * c.merge * D;
     long long b = D * c.pk() + (long long)c.side * c.side * D + 2 * D + 2 * D;  // patch, table, cls x 2, ln_pre
     b += c.depth * (6 * D + 3 * D * D + 3 * D + D * D + D + (long long)c.inter * D + c.inter + D * c.inter + D);
-    b += (long long)c.proj * md + (long long)c.out * c.proj + std::max<long long>({c.proj, c.out, 3 * D, c.inter, D});  // + the zero bias
+    b += (long long)c.proj * md + (long long)c.out * c.proj;
     return 2 * b;
 }
 
@@ -145,8 +152,8 @@ struct IvOwned {
 struct IvTower {
     IvCfg c;
     IvOwned o;
-    const uint16_t *pos = nullptr, *cls = nullptr, *cls_pos = nullptr, *pre_w = nullptr, *pre_b = nullptr, *zero = nullptr;
-    QvLinear patch, m1, m2;
+    const uint16_t *pos = nullptr, *cls = nullptr, *cls_pos = nullptr, *pre_w = nullptr, *pre_b = nullptr;
+    GvLinear patch, m1, m2;
     long long last_ws = 0;
 };
 
@@ -174,16 +181,16 @@ const uint16_t *iv_bf16(IvTower &t, const std::string &name, size_t count) {
     return (const uint16_t *)iv_up(t, t.o.f.data(x), x.nbytes);
 }
 
-QvLinear iv_lin(IvTower &t, const std::string &name, int rows, int k, bool bias) {
-    QvLinear l;
+GvLinear iv_lin(IvTower &t, const std::string &name, int rows, int k, bool bias) {
+    GvLinear l;
     l.rows = rows, l.k = k;
-    l.wd = iv_bf16(t, name + ".weight", (size_t)rows * k);
-    l.bias = bias ? iv_bf16(t, name + ".bias", rows) : t.zero;
+    l.w = iv_bf16(t, name + ".weight", (size_t)rows * k);
+    l.bias = bias ? iv_bf16(t, name + ".bias", rows) : nullptr;
     return l;
 }
 
 // q, k and v stacked: rows [q; k; v] of [dim][dim] each, their biases likewise (each output row the same products as its own layer's)
-QvLinear iv_qkv(IvTower &t, const std::string &b, int dim) {
+GvLinear iv_qkv(IvTower &t, const std::string &b, int dim) {
     std::vector<uint16_t> w((size_t)3 * dim * dim), bias((size_t)3 * dim);
     const char *nm[3] = {"q_proj", "k_proj", "v_proj"};
     for (int i = 0; i < 3; i++) {
@@ -193,9 +200,9 @@ QvLinear iv_qkv(IvTower &t, const std::string &b, int dim) {
         memcpy(w.data() + (size_t)i * dim * dim, t.o.f.data(x), x.nbytes);
         memcpy(bias.data() + (size_t)i * dim, t.o.f.data(y), y.nbytes);
     }
-    QvLinear l;
+    GvLinear l;
     l.rows = 3 * dim, l.k = dim;
-    l.wd = (const uint16_t *)iv_up(t, w.data(), w.size() * 2);
+    l.w = (const uint16_t *)iv_up(t, w.data(), w.size() * 2);
     l.bias = (const uint16_t *)iv_up(t, bias.data(), bias.size() * 2);
     return l;
 }
@@ -220,8 +227,6 @@ extern "C" IvTower *stbl_iv_open(const char *dir, char *err, int errlen) {
         std::string e;
         if (!t->o.f.open(dir, e)) throw std::runtime_error("vision tower: " + e);
         const int D = c.dim, md = c.merge * c.merge * D;
-        const std::vector<uint16_t> zeros((size_t)std::max({c.proj, c.out, 3 * D, c.inter, D}), 0);
-        t->zero = (const uint16_t *)iv_up(*t, zeros.data(), zeros.size() * 2);
         t->patch = iv_lin(*t, "backbone.embeddings.patch_embedding", D, c.pk(), false);
         t->pos = iv_bf16(*t, "backbone.embeddings.position_embedding", (size_t)c.side * c.side * D);
         t->cls = iv_bf16(*t, "backbone.embeddings.class_embedding", D);
@@ -296,11 +301,12 @@ extern "C" int stbl_iv_encode(IvTower *t, const uint16_t *cells, const int *grid
             tmp.push_back(q), b.push_back((uint8_t *)q), ws += (long long)r;
         }
         t->last_ws = ws;
-        uint16_t *dcells = (uint16_t *)b[0], *ob = (uint16_t *)b[12];
-        float *X = (float *)b[1], *PE = (float *)b[2], *H = (float *)b[3], *XN = (float *)b[4], *Y = (float *)b[5];
-        float *QKV = (float *)b[6], *A = (float *)b[7], *F1 = (float *)b[8], *PR = (float *)b[9], *M1 = (float *)b[10], *O = (float *)b[11];
-        int *dsrc = (int *)b[13], *dtaps = (int *)b[14], *dpos = (int *)b[16], *dcu = (int *)b[17];
-        float *dwts = (float *)b[15], *dinv = (float *)b[18];
+        uint16_t *dcells = (uint16_t *)b[0], *Xb = (uint16_t *)b[1], *XNb = (uint16_t *)b[4], *pack = (uint16_t *)b[7], *Ab = (uint16_t *)b[8];
+        uint16_t *F1b = (uint16_t *)b[10], *PRb = (uint16_t *)b[11], *M1b = (uint16_t *)b[13], *ob = (uint16_t *)b[15];
+        float *PE = (float *)b[2], *H = (float *)b[3], *Y = (float *)b[5], *QKV = (float *)b[6], *F1 = (float *)b[9], *M1 = (float *)b[12];
+        float *O = (float *)b[14];
+        int *dsrc = (int *)b[16], *dtaps = (int *)b[17], *dpos = (int *)b[19], *dcu = (int *)b[20];
+        float *dwts = (float *)b[18], *dinv = (float *)b[21];
         std::vector<float> inv(c.hd / 4);
         const int spatial = c.hd / 2;
         for (int i = 0; i < c.hd / 4; i++) inv[i] = 1.f / powf(c.theta, (float)(2 * i) / (float)spatial);
@@ -316,34 +322,35 @@ extern "C" int stbl_iv_encode(IvTower *t, const uint16_t *cells, const int *grid
             iv_ck(cudaStreamSynchronize(st), "dump");
             at += count;
         };
-        stbl_iv_cells(X, dcells, T, c.patch, c.merge, st);
-        stbl_qv_linear(PE, &t->patch, X, nullptr, P, 1, nullptr, st);
+        auto lin = [&](float *y, const GvLinear &l, const uint16_t *xb, int n) { stbl_gv_linear_b(y, nullptr, &l, xb, nullptr, n, 1, kIvGroup, 0, st); };
+        stbl_iv_cells(Xb, dcells, T, c.patch, c.merge, st);
+        lin(PE, t->patch, Xb, P);
         rec(PE, (size_t)P * D);
         stbl_iv_embed(H, PE, dsrc, dtaps, dwts, t->pos, t->cls, t->cls_pos, S, D, st);
         rec(H, (size_t)S * D);
-        stbl_iv_layernorm(XN, H, t->pre_w, t->pre_b, S, D, c.eps, st);
-        std::swap(H, XN);
+        stbl_iv_layernorm(Y, nullptr, H, t->pre_w, t->pre_b, S, D, c.eps, st);
+        std::swap(H, Y);
         rec(H, (size_t)S * D);
         for (int i = 0; i < c.depth; i++) {
             const IvLayer &l = t->o.layer[i];
-            stbl_iv_layernorm(XN, H, l.n1w, l.n1b, S, D, c.eps, st);
-            stbl_qv_linear(QKV, &l.qkv, XN, nullptr, S, 1, nullptr, st);
-            stbl_iv_rope(QKV, dpos, dinv, S, c.heads, c.hd, st);
-            stbl_qv_attention_tiled(A, QKV, dcu, images, S, c.heads, c.hd, 1, 1, st);
-            stbl_qv_linear(Y, &l.o, A, nullptr, S, 1, nullptr, st);
+            stbl_iv_layernorm(nullptr, XNb, H, l.n1w, l.n1b, S, D, c.eps, st);
+            lin(QKV, l.qkv, XNb, S);
+            stbl_iv_rope_pack(pack, QKV, dpos, dinv, S, c.heads, c.hd, st);
+            stbl_gv_attn_v(kIvAttnVar, nullptr, Ab, pack, dcu, images, S, c.heads, st);
+            lin(Y, l.o, Ab, S);
             stbl_iv_scale_add(H, Y, l.ls1, S, D, st);
-            stbl_iv_layernorm(XN, H, l.n2w, l.n2b, S, D, c.eps, st);
-            stbl_qv_linear(F1, &l.fc1, XN, nullptr, S, 1, nullptr, st);
-            stbl_qv_gelu(F1, (size_t)S * c.inter, 1, 0, st);
-            stbl_qv_linear(Y, &l.fc2, F1, nullptr, S, 1, nullptr, st);
+            stbl_iv_layernorm(nullptr, XNb, H, l.n2w, l.n2b, S, D, c.eps, st);
+            lin(F1, l.fc1, XNb, S);
+            stbl_iv_gelu(F1, F1b, (size_t)S * c.inter, st);
+            lin(Y, l.fc2, F1b, S);
             stbl_iv_scale_add(H, Y, l.ls2, S, D, st);
             rec(H, (size_t)S * D);
         }
-        stbl_iv_patch_rows(PR, H, dsrc, S, D, st);
-        stbl_qv_linear(M1, &t->m1, PR, nullptr, T, 1, nullptr, st);
-        stbl_qv_gelu(M1, (size_t)T * c.proj, 1, 0, st);
+        stbl_iv_patch_rows(PRb, H, dsrc, S, D, st);
+        lin(M1, t->m1, PRb, T);
+        stbl_iv_gelu(M1, M1b, (size_t)T * c.proj, st);
         rec(M1, (size_t)T * c.proj);
-        stbl_qv_linear(O, &t->m2, M1, nullptr, T, 1, nullptr, st);
+        lin(O, t->m2, M1b, T);
         rec(O, (size_t)T * c.out);
         stbl_qv_bf16_out(ob, O, (size_t)T * c.out, st);
         iv_ck(cudaMemcpyAsync(out, ob, (size_t)T * c.out * 2, cudaMemcpyDeviceToHost, st), "out");
