@@ -24,6 +24,7 @@ int stbl_mem_return(stbl_model *m, int64_t lease) {
     try {
         const int r = cb_return(m, lease);
         if (r < 0) m->err = "stbl_mem_return: no such lease";
+        if (r == 2) m->err = "stbl_mem_return: some bands could be neither used nor unmapped: the expert cache is smaller till the close";
         return r;
     } catch (const std::exception &e) {
         m->err = e.what();

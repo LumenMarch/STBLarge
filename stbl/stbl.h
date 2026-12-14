@@ -57,11 +57,14 @@ void stbl_reset(stbl_model *m);
 int stbl_memguard_poll(stbl_model *m);
 // STBL_CACHE_BANDS=1 (default off): lending memory the expert cache holds to the caller for a while (a large image's decode, a
 // vision tower opened on the first image). Between two forwards, on the thread that runs them. stbl_mem_lendable: bytes a borrow
-// could take now (whole bands, the coldest first, never below the slots a forward needs); 0 without the bands; -1 on error.
-// stbl_mem_borrow: evicts the coldest bands' experts and unmaps the bands, so their memory is the system's at once; returns the
-// lease (>= 1), or -1 (nothing changed; stbl_error says how much it could lend). stbl_mem_return: maps the lease's bands back, each
-// while MemAvailable stays at or above max(its value at the borrow less 64 MiB, 1 GiB): 0 all back, 1 some still wait (taken
-// later by stbl_mem_poll or the next return), -1 no such lease. stbl_mem_poll: takes back what waits; returns the bands still waiting.
+// could take now (whole bands, the coldest first, never the lowest slots a forward and the largest prefill need); 0 without the
+// bands or with cluster support; -1 on error. stbl_mem_borrow: evicts the coldest bands' experts and unmaps the bands, so their
+// memory is the system's at once; returns the lease (>= 1), or -1 with stbl_error saying why: too little to lend (no expert is
+// evicted; queued prefetches may have been cancelled), or the driver refused unmaps (what was unmapped is mapped back or waits
+// for stbl_mem_poll). stbl_mem_return: maps the lease's bands back, each while MemAvailable stays at or above max(its value at the
+// borrow, moved by the engine's own unmaps since, less 64 MiB; 1 GiB): 0 all back, 1 some still wait (taken later by
+// stbl_mem_poll or the next return), 2 back but some bands could be neither used nor unmapped (the cache is smaller till the
+// close), -1 no such lease (nothing changes). stbl_mem_poll: takes back what waits; returns the bands still waiting.
 int64_t stbl_mem_lendable(stbl_model *m);
 int64_t stbl_mem_borrow(stbl_model *m, int64_t bytes);
 int stbl_mem_return(stbl_model *m, int64_t lease);

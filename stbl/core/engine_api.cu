@@ -525,16 +525,17 @@ void stbl_close(stbl_model *m) {
         } else if (m->dslot && m->pft && !m->mg && m->ec.mem) {  // STBL_PF_DEVTMP (the BF16 Qwen checkpoints' default): pft_map's head
             // mapping and the bands still mapped (none is lent at a close: pf_return maps them again), then the reserved range
             PfTmp &t = *m->pft;
-            bool ok = t.base == (CUdeviceptr)m->ec.mem;
-            if (ok && t.tail_at) {  // its head part: one mapping, or STBL_CACHE_BANDS's bands of it, as pft_map made them (t.hband)
+            const bool mine = t.base == (CUdeviceptr)m->ec.mem;
+            bool ok = mine;  // a mapping that cannot be undone keeps the range; the others are still unmapped
+            if (mine && t.tail_at) {  // its head part: one mapping, or STBL_CACHE_BANDS's bands of it, as pft_map made them (t.hband)
                 const uint64_t hb = t.hband;
-                ok = hb > 0;
-                for (uint64_t at = 0; ok && at < t.tail_at; at += hb)
-                    ok = cuMemUnmap(t.base + at, std::min<uint64_t>(hb, t.tail_at - at)) == CUDA_SUCCESS;
+                if (!hb) ok = false;
+                for (uint64_t at = 0; hb && at < t.tail_at; at += hb)
+                    if (cuMemUnmap(t.base + at, std::min<uint64_t>(hb, t.tail_at - at)) != CUDA_SUCCESS) ok = false;
             }
-            for (int b = 0; ok && b < t.nb; b++) {
+            for (int b = 0; mine && b < t.nb; b++) {
                 const uint64_t at = t.tail_at + (uint64_t)b * t.band, len = t.band < t.sz - at ? t.band : t.sz - at;
-                if (t.mapped[b]) ok = cuMemUnmap(t.base + at, len) == CUDA_SUCCESS;
+                if (t.mapped[b] && cuMemUnmap(t.base + at, len) != CUDA_SUCCESS) ok = false;
             }
             ok = ok && cuMemAddressFree(t.base, t.sz) == CUDA_SUCCESS;
             fprintf(stderr, ok ? "stbl: close: freed the expert cache's host NUMA mapping (%.2f GiB)\n"

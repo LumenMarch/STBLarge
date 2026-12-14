@@ -14,6 +14,7 @@ struct CbLease {
     int64_t avail_before = 0;  // MemAvailable when it was made (bytes)
     int64_t moved_at = 0;      // CacheBands::moved after its own bands went (less its own taken back since)
     std::vector<int> bands;    // unmapped for it (once returning: those still waiting for the gate)
+    int lost = 0;              // its bands mapped again but neither usable nor unmappable (CacheBands::stuck)
 };
 
 struct CacheBands {
@@ -27,6 +28,7 @@ struct CacheBands {
     int64_t next = 1;
     int64_t moved = 0;  // bytes the leases have unmapped, less those mapped back: the engine's own change to MemAvailable
     std::vector<char> stuck;  // per band: mapped again but its access could not be set nor the mapping undone (unmapped at close)
+    uint64_t pf_bytes = 0;    // the layer-wise prefill's buffers at their largest (the load's count, before the cache was mapped)
 };
 
 // cband_map's record (core/io_uring.cu dslot_alloc, core/engine_load.cu): the cache's range in bands, all mapped.
@@ -38,6 +40,7 @@ void cb_record(stbl_model *m, CUdeviceptr base, size_t sz, size_t band, int slot
     c->g.band = band, c->g.total = sz, c->g.slots = slots, c->g.slot_bytes = slot_bytes;
     c->mapped.assign(c->g.nb(), 1);
     c->stuck.assign(c->g.nb(), 0);
+    c->pf_bytes = m->lwp ? m->lwp->bytes : 0;  // pf_alloc's count for STBL_PREFILL_MAX positions (core/engine_load.cu)
     m->cb = c;
 }
 
@@ -47,10 +50,15 @@ int64_t cb_avail() {
     return s.mem_avail;
 }
 
-// The fewest usable slots a forward needs (the load's check, core/engine_load.cu) plus what the layer-wise prefill borrows.
+// The fewest usable slots a forward needs (the load's check, core/engine_load.cu) plus what the layer-wise prefill borrows at
+// its largest (not with buffers of their own: STBL_DIRECT_SLOT's pf_dev). The cache's lowest slots, this many, are never lent:
+// a contiguous run, so the prefill's run of slots (pf_borrow) is always there.
 int cb_floor(const stbl_model *m) {
     int n = (m->wave ? 2 : 1) * std::min(kMaxPos * m->c.topk, m->c.experts) + 1;
-    if (m->lwp) n += (int)((m->lwp->bytes + m->ec.slot_bytes - 1) / m->ec.slot_bytes) + m->lwp->pool_n;
+    if (m->lwp && !m->pf_dev) {
+        const uint64_t pb = m->cb ? std::max<uint64_t>(m->cb->pf_bytes, m->lwp->bytes) : m->lwp->bytes;
+        n += (int)((pb + m->ec.slot_bytes - 1) / m->ec.slot_bytes) + m->lwp->pool_n;
+    }
     return n;
 }
 
@@ -87,10 +95,12 @@ std::vector<int> cb_pick(stbl_model *m, uint64_t bytes, std::vector<char> &after
     std::vector<char> trial = c.mapped;
     const std::vector<int> all = mg_pick_shrink(c.g, trial, st, warm, ~0ull);
     const int floor = cb_floor(m);
+    const uint64_t kept = (uint64_t)floor * c.g.slot_bytes;  // the lowest `floor` slots: never lent
     std::vector<int> got;
     uint64_t sum = 0;
     for (int b : all) {
         if (sum >= bytes) break;
+        if (c.g.band_at(b) < kept) continue;
         after[b] = 0;
         if (cb_live(c, after) < floor) {
             after[b] = 1;
@@ -102,7 +112,7 @@ std::vector<int> cb_pick(stbl_model *m, uint64_t bytes, std::vector<char> &after
 }
 
 uint64_t cb_lendable(stbl_model *m) {
-    if (!m->cb) return 0;
+    if (!m->cb || m->cl) return 0;
     std::vector<int8_t> st;
     std::vector<float> warm;
     std::vector<uint64_t> key_of;
@@ -143,7 +153,13 @@ int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
     plan();  // nothing changes when it cannot lend enough
     pf_settle(m);  // then no read lands in a slot it takes (queued prefetches cancelled), and no kernel reads one
     CK(cudaDeviceSynchronize());
-    const std::vector<int> bands = plan();  // again: the settle only frees slots, so this finds at least as much
+    const std::vector<int> bands = plan();  // again (the settle may change the warmth: a refusal here leaves the cache's experts alone)
+    {  // the containers' room before anything changes: no allocation between the first unmap and the lease's record
+        size_t add = (size_t)(ec.slots - m->next_slot);
+        for (int b : bands) add += (size_t)(c.g.slot_hi(b) - c.g.slot_lo(b) + 1);
+        m->free_slots.reserve(m->free_slots.size() + 2 * add);
+        c.leases.reserve(c.leases.size() + 1);
+    }
     for (int s = m->next_slot; s < ec.slots; s++) m->free_slots.push_back(s);  // never used slots join the free list (mg_shrink)
     m->next_slot = ec.slots;
     std::vector<char> gone(ec.slots, 0);
@@ -162,6 +178,7 @@ int64_t cb_borrow(stbl_model *m, uint64_t bytes) {
     m->free_slots.erase(std::remove_if(m->free_slots.begin(), m->free_slots.end(), [&](int s) { return gone[s] != 0; }), m->free_slots.end());
     CbLease l;
     l.id = c.next++, l.avail_before = avail0;
+    l.bands.reserve(bands.size());
     for (int b : bands) {
         if (cuMemUnmap(c.base + c.g.band_at(b), c.g.band_len(b)) != CUDA_SUCCESS) {
             after[b] = 1;  // stays mapped: its slots come back below
@@ -200,8 +217,13 @@ size_t cb_take_back(stbl_model *m, CbLease &l) {
     int64_t avail = cb_avail();
     std::vector<char> now = c.mapped;
     std::vector<int> still;
+    still.reserve(l.bands.size());
+    m->free_slots.reserve(m->free_slots.size() + c.g.slots / std::max(1, c.g.nb()) * (l.bands.size() + 2) + 2);
+    bool first = true;
     for (int b : l.bands) {
         const uint64_t at = c.g.band_at(b), len = c.g.band_len(b);
+        if (!first) avail = std::min(avail, cb_avail());  // sampled again: mapping a host NUMA band takes up to 27 ms (probe 3)
+        first = false;
         bool ok = avail - (int64_t)len >= line;
         CUmemGenericAllocationHandle h;
         if (ok) ok = cuMemCreate(&h, len, &c.prop, 0) == CUDA_SUCCESS;
@@ -211,8 +233,8 @@ size_t cb_take_back(stbl_model *m, CbLease &l) {
             if (ok && cuMemSetAccess(c.base + at, len, c.ad, c.nad) != CUDA_SUCCESS) {
                 ok = false;
                 if (cuMemUnmap(c.base + at, len) != CUDA_SUCCESS) {  // mapped but unusable: never a slot's, unmapped at close
-                    c.stuck[b] = 1;
-                    c.moved -= (int64_t)len, l.moved_at -= (int64_t)len;
+                    c.stuck[b] = 1, l.lost++;
+                    avail -= (int64_t)len, c.moved -= (int64_t)len, l.moved_at -= (int64_t)len;  // its memory is taken again
                     continue;  // out of the lease (it cannot come back), not waiting
                 }
             }
@@ -229,16 +251,20 @@ size_t cb_take_back(stbl_model *m, CbLease &l) {
 
 int cb_poll(stbl_model *m);
 
+// 0: all back; 1: some bands wait for the gate (stbl_mem_poll); 2: back, but some bands could be neither used nor unmapped
+// (the cache is smaller till the close); -1: no such lease (nothing changes).
 int cb_return(stbl_model *m, int64_t id) {
     if (!m->cb) return -1;
-    cb_poll(m);  // the earlier returns still waiting first (a caller that never polls still gets them back)
     std::vector<CbLease> &L = m->cb->leases;
+    if (std::none_of(L.begin(), L.end(), [&](const CbLease &l) { return l.id == id && !l.returning; })) return -1;
+    cb_poll(m);  // the earlier returns still waiting first (a caller that never polls still gets them back)
     for (size_t i = 0; i < L.size(); i++) {
-        if (L[i].id != id || L[i].returning) continue;
+        if (L[i].id != id) continue;
         L[i].returning = true;
         if (!cb_take_back(m, L[i])) {
+            const int lost = L[i].lost;
             L.erase(L.begin() + i);
-            return 0;
+            return lost ? 2 : 0;
         }
         return 1;
     }

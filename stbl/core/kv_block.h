@@ -86,6 +86,11 @@ struct KvBlock {
         const uint64_t b0 = d0 + (uint64_t)g * G, b1 = b0 + G;
         lo = (int)std::min<uint64_t>(slots, b0 / slot_bytes), hi = (int)std::min<uint64_t>(slots, (b1 + slot_bytes - 1) / slot_bytes);
     }
+    bool floor_gran(int g) const {  // granule g overlaps one of the lowest floor_slots slots (never moved nor given away)
+        int lo, hi;
+        slots_of(g, lo, hi);
+        return lo < floor_slots;
+    }
     void grans_of(int s, int &lo, int &hi) const {  // the donor granules slot s overlaps: [lo, hi)
         const uint64_t s0 = (uint64_t)s * slot_bytes, s1 = s0 + slot_bytes;
         lo = hi = 0;
@@ -129,7 +134,7 @@ inline int64_t kvb_need(const KvBlock &k, int64_t P) {
 // hold them.
 inline int64_t kvb_pmax(const KvBlock &k) {
     int64_t usable = 0;
-    for (int8_t s : k.gst) usable += s != kGranGone;
+    for (int g = 0; g < k.ng; g++) usable += k.gst[g] != kGranGone && !k.floor_gran(g);
     usable += (int64_t)((k.host_hw.empty() ? 0 : k.host_hw[0]) * k.host_bpp / k.G);  // sequence 0's host granules: used, not gone
     int64_t lo = 0, hi = k.cap;
     if (kvb_need(k, 0) > usable) return 0;
@@ -184,12 +189,12 @@ inline bool kvb_touches_busy(const KvBlock &k, int g) {
 inline int kvb_take(KvBlock &k, KvPlan &p) {
     auto first_free = [&]() {
         for (size_t i = 0; i < k.pool.size(); i++)
-            if (!kvb_touches_busy(k, k.pool[i])) return (int)i;
+            if (!kvb_touches_busy(k, k.pool[i]) && !k.floor_gran(k.pool[i])) return (int)i;
         return -1;
     };
     if (first_free() < 0) {
         int g = k.ng - 1;
-        while (g >= 0 && (k.gst[g] != kGranHome || kvb_touches_busy(k, g))) g--;
+        while (g >= 0 && (k.gst[g] != kGranHome || kvb_touches_busy(k, g) || k.floor_gran(g))) g--;
         if (g < 0) return -1;
         int lo, hi;
         k.slots_of(g, lo, hi);
@@ -230,6 +235,7 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
             need += std::max<int64_t>(0, k.gran_for(x, k.rows_for(x, pos + k.margin)) - (int64_t)x.gr.size());
         }
     if (pos > k.host_hw[seq]) any = true;
+    need += (int64_t)((k.host_owed + (double)std::max<int64_t>(0, pos - k.host_hw[seq]) * k.host_bpp) / (double)k.G);  // the host's
     if (!any) return p;
     // every array of it up to pos + step (fewer grants later), or, when the granules do not reach that far, up to pos only
     for (const int64_t ahead : {k.step, (int64_t)0}) {
@@ -247,6 +253,19 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
                 k.gst[g] = kGranArray, x.gr.push_back(g), p.moves.push_back({g, (int)i});
             }
         }
+        if (!short_of && pos > k.host_hw[seq]) {  // the host memory for the new positions: given to the system, as owed
+            k.host_owed += (pos - k.host_hw[seq]) * k.host_bpp;
+            k.host_hw[seq] = pos;
+            while (k.host_owed >= (double)k.G) {
+                const int g = kvb_take(k, p);
+                if (g < 0) {  // counted in P_max like the arrays: not skipped (a batch's outcome would hang on its order)
+                    short_of = true;
+                    break;
+                }
+                k.gst[g] = kGranGone, p.gone.push_back(g);
+                k.host_owed -= (double)k.G;
+            }
+        }
         if (!short_of) break;
         k = keep;
         p = KvPlan();
@@ -254,19 +273,9 @@ inline KvPlan kvb_grant(KvBlock &k, int seq, int64_t pos) {
             // enough granules home but some touch a busy slot (a read still landing): the engine waits for those reads and asks
             // again; fewer home than the least grant needs: the pool is full (other sequences hold them)
             int64_t home = 0;
-            for (int8_t st : k.gst) home += st == kGranHome;
+            for (int g = 0; g < k.ng; g++) home += k.gst[g] == kGranHome && !k.floor_gran(g);
             p.ok = false, p.wait = home >= need, p.pool = home < need;
             return p;
-        }
-    }
-    if (pos > k.host_hw[seq]) {
-        k.host_owed += (pos - k.host_hw[seq]) * k.host_bpp;
-        k.host_hw[seq] = pos;
-        while (k.host_owed >= (double)k.G) {
-            const int g = kvb_take(k, p);
-            if (g < 0) break;  // the host's share is a safety allowance: none left is not an error
-            k.gst[g] = kGranGone, p.gone.push_back(g);
-            k.host_owed -= (double)k.G;
         }
     }
     return p;
@@ -373,7 +382,7 @@ inline std::vector<int> kvb_pick_lend(const KvBlock &k, uint64_t bytes, const st
         double cost = 0;
         bool ok = true;
         for (int s = s0; s < s1 && ok; s++) {
-            if (busy[s]) ok = false;
+            if (s < k.floor_slots || (!busy.empty() && busy[s])) ok = false;  // the lowest floor_slots slots are never lent
             else if (k.usable(s)) cost += warm[s] + 1e-3;
         }
         if (ok) c.push_back({cost, b});
@@ -487,6 +496,9 @@ inline int kvb_guard_cancel(KvBlock &k) {
 
 // The invariants (the unit test checks them after every step).
 inline const char *kvb_check(const KvBlock &k) {
+    for (int s = 0; s < std::min(k.floor_slots, k.slots); s++)
+        if (!k.usable(s)) return "one of the lowest floor_slots slots not usable (lent, dead or given back)";
+    if (k.host_owed >= (double)k.G) return "host memory owed for a whole granule not given (a grant skipped it)";
     std::vector<int> own(k.ng, -1);
     for (size_t i = 0; i < k.a.size(); i++)
         for (int g : k.a[i].gr) {
