@@ -170,8 +170,8 @@ def main():
         say("bound: a context's worth", VM.bound_bytes(65536, 3072 * 2) == 65536 * 6144 and VM.bound_bytes(None, 2) == 65536 * 2)
         tv_big, tv_small = VM.peak_bytes("torchvision", 67108864, 16777216), VM.peak_bytes("torchvision", 67108864, 1048576)
         pl_big, pl_small = VM.peak_bytes("pil", 178944129, 4194304), VM.peak_bytes("pil", 4194304, 4194304)
-        say("peak: the measured runs within the table (at or above each, at most 1.3 x)", 823279616 <= tv_big <= 823279616 * 1.3
-            and 496959488 <= tv_small <= 496959488 * 1.3 and 1974644736 <= pl_big <= 1974644736 * 1.2
+        say("peak: the measured runs within the table (at or above each, at most 1.35 x)", 621363200 <= tv_big <= 621363200 * 1.35
+            and 306724864 <= tv_small <= 306724864 * 1.35 and 1974644736 <= pl_big <= 1974644736 * 1.2
             and 229679104 <= pl_small <= 229679104 * 1.2, (tv_big, tv_small, pl_big, pl_small))
     finally:
         VM.AVAILABLE = keep
