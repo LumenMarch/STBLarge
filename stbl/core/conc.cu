@@ -51,6 +51,7 @@ struct stbl_conc {
     uint64_t batch = 0, batch_fwd = 0;
     int batch_full = 1;
     float top1[kMaxPos] = {};
+    stbl_conc *next = nullptr;  // the model's next handle (stbl_model::concs)
 };
 
 namespace {
@@ -100,6 +101,47 @@ size_t conc_mem_available() {
     return kb * 1024;
 }
 
+// A handle and its host objects (the slots' and the model part's; their device buffers stay the ledger's).
+void conc_free(stbl_conc *c) {
+    for (int k = 0; k < c->nseq; k++)
+        if (c->seq[k].rs) c->ops->seq_free(c->seq[k].rs);
+    c->ops->close(c->ctx);
+    delete c;
+}
+
+// stbl_close (core/engine_api.cu): every handle stbl_conc_open made on m, before m goes.
+void conc_free_all(stbl_model *m) {
+    for (stbl_conc *c = (stbl_conc *)m->concs, *n; c; c = n) {
+        n = c->next;
+        conc_free(c);
+    }
+    m->concs = nullptr, m->concs_free = nullptr;
+}
+
+// conc_open's slots: the model part's scratch, slot 0 the load's own sequence, the others new and empty.
+void conc_slots(stbl_conc &C, int ctx_each) {
+    stbl_model *m = C.m;
+    const ConcOps *ops = C.ops;
+    const int seqs = C.nseq;
+    C.ctx = ops->open(m);
+    C.seq[0].rs = ops->seq_own(m);
+    conc_save(C, 0);
+    // a new slot starts as after stbl_reset: the rule's priors (taken here and put back), the draft head with nothing pending
+    std::unique_ptr<double[]> prior(new double[std::max<size_t>(C.words, 1)]);
+    rule_reset(m);
+    rule_save(m, prior.get());
+    rule_load(m, C.seq[0].rule.get());
+    for (int k = 1; k < seqs; k++) {
+        ConcSeq &q = C.seq[k];
+        q.ctx = ctx_each;
+        q.rs = ops->seq_new(m, ctx_each);
+        CK(cudaMalloc(&q.ids, kMaxPos * sizeof(int)));
+        q.top2 = dalloc(2 * kMaxPos);
+        CK(cudaMemset(q.ids, 0, kMaxPos * sizeof(int)));
+        std::copy(prior.get(), prior.get() + C.words, q.rule.get());
+    }
+}
+
 stbl_conc *conc_open(stbl_model *m, int seqs, int ctx_each) {
     const ConcOps *ops = nullptr;
     for (const ConcEntry *e = kConc; e->model_type; e++)
@@ -120,23 +162,15 @@ stbl_conc *conc_open(stbl_model *m, int seqs, int ctx_each) {
     C->seq.reset(new ConcSeq[seqs]);
     C->rows.reset(new ConcRowsAt[seqs]);
     for (int k = 0; k < seqs; k++) C->seq[k].rule.reset(new double[std::max<size_t>(C->words, 1)]);
-    C->ctx = ops->open(m);
-    C->seq[0].rs = ops->seq_own(m);
-    conc_save(*C, 0);
-    // a new slot starts as after stbl_reset: the rule's priors (taken here and put back), the draft head with nothing pending
-    std::unique_ptr<double[]> prior(new double[std::max<size_t>(C->words, 1)]);
-    rule_reset(m);
-    rule_save(m, prior.get());
-    rule_load(m, C->seq[0].rule.get());
-    for (int k = 1; k < seqs; k++) {
-        ConcSeq &q = C->seq[k];
-        q.ctx = ctx_each;
-        q.rs = ops->seq_new(m, ctx_each);
-        CK(cudaMalloc(&q.ids, kMaxPos * sizeof(int)));
-        q.top2 = dalloc(2 * kMaxPos);
-        CK(cudaMemset(q.ids, 0, kMaxPos * sizeof(int)));
-        std::copy(prior.get(), prior.get() + C->words, q.rule.get());
+    try {
+        conc_slots(*C, ctx_each);
+    } catch (...) {  // the load's own sequence back in place, then the host objects made so far (their device buffers: the ledger's)
+        if (C->seq[0].rs) conc_load(*C, 0);
+        conc_free(C.release());
+        throw;
     }
+    C->next = (stbl_conc *)m->concs;
+    m->concs = C.get(), m->concs_free = conc_free_all;
     fprintf(stderr, "stbl: STBL_CONC: %d sequence slots (slot 0 the load's, %d positions; %d more of %d positions, %.2f GB)\n", seqs, m->ctx,
             seqs - 1, ctx_each, need / 1e9);
     return C.release();

@@ -208,7 +208,8 @@ void stbl_close(stbl_model *m);
 // stbl_conc_step runs R slots' positions in one verify forward (R distinct slots, ns[i] positions each from the slot's position, at
 // most 8 in all, each slot prefilled first): next[j] the greedy token after column j's position, logits [N][vocab] when not null; each
 // slot's logits are bit for bit those of its own stbl_step_n. stbl_conc_draft / stbl_conc_rollback: a batched round's draft (at most cap
-// drafts, no leaf) and rollback of one slot. The slots live as long as the model.
+// drafts, no leaf) and rollback of one slot. The slots live as long as the model: stbl_close frees them with it (the handle is not
+// used after).
 typedef struct stbl_conc stbl_conc;
 stbl_conc *stbl_conc_open(stbl_model *m, int seqs, int ctx_each);
 int stbl_conc_bind(stbl_conc *c, int seq);

@@ -567,6 +567,7 @@ void stbl_close(stbl_model *m) {
         };
         once(sts), once(evs);
     }
+    if (m && m->concs_free) m->concs_free(m);  // --parallel: its slot handles' host objects (core/conc.cu)
     const void *key = m;  // (names its buffers in the ledger)
     delete m->sp;  // STBL_SLOT_POOLS's state (host objects only; the cache's memory went above)
     m->sp = nullptr;
