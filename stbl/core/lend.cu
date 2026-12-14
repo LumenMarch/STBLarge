@@ -192,8 +192,11 @@ size_t cb_take_back(stbl_model *m, CbLease &l) {
     return still.size();
 }
 
+int cb_poll(stbl_model *m);
+
 int cb_return(stbl_model *m, int64_t id) {
     if (!m->cb) return -1;
+    cb_poll(m);  // the earlier returns still waiting first (a caller that never polls still gets them back)
     std::vector<CbLease> &L = m->cb->leases;
     for (size_t i = 0; i < L.size(); i++) {
         if (L[i].id != id || L[i].returning) continue;
