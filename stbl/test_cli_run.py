@@ -1360,7 +1360,7 @@ def check_trace(ckpt, root, base):
 
 
 MODEL_PINS = {  # each checkpoint's revision on Hugging Face that the engine was checked with (model.json "revision")
-    "deepseek-ai/DeepSeek-V4.1-Flash-1017": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": "1589ebaad349c28fa53ee02584ff0b48c1728522",
     "tencent/Hy4-flash": "09aa8050d4ad90247ce3885f0dcd9ee347133f8d",
     "zai-org/GLM-5.3-Flash": "2e28dddabe14c6e4a89807fba567e656bb434517",
     "local-inference-lab/Qwen3.8-Flash-Next-NVFP4": "7c4f1bc1a2d6847e0cbc01ac6b823f00251de8dd",

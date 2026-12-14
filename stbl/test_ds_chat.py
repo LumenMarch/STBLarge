@@ -6,7 +6,7 @@ output_config.effort, a conversation resumed at its history checkpoints and at a
 
 No GPU, no weights, no port. Each check prints PASS / FAIL; a counter-example (the earlier code or a broken variant) must make its
 check fail ("caught"). Exit status 0 only when every check passes and every counter-example is caught.
-usage: test_ds_chat.py [CHECKPOINT_DIR]   (encoding/encoding.py, tokenizer.json; default STBL_DS or ~/models/DeepSeek-V4.1-Flash-1017)
+usage: test_ds_chat.py [CHECKPOINT_DIR]   (encoding/encoding.py, tokenizer.json; default STBL_DS or ~/models/DeepSeek-V4.1-Flash-1214)
 """
 
 import contextlib
@@ -22,7 +22,7 @@ sys.path.insert(0, HERE)
 import test_serve as T  # noqa: E402  (its stand-in library, say / caught)
 
 say, caught = T.say, T.caught
-CKPT = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.environ.get("STBL_DS", "~/models/DeepSeek-V4.1-Flash-1017"))
+CKPT = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(os.environ.get("STBL_DS", "~/models/DeepSeek-V4.1-Flash-1214"))
 
 
 def load(name):

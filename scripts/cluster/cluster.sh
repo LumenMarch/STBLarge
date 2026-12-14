@@ -13,7 +13,7 @@
 #   WORKER_ADDR       this machine's address on the fast link
 #   HEAD_MODEL_DIR    the checkpoint's directory on the head
 #   WORKER_MODEL_DIR  the checkpoint here: a full copy, or a skeleton (make_skeleton.py) when the experts come over the link
-# Optional: MODEL (the id the server answers to, deepseek-ai/DeepSeek-V4.1-Flash-1017), HEAD_REPO (this checkout's path, on
+# Optional: MODEL (the id the server answers to, deepseek-ai/DeepSeek-V4.1-Flash-1214), HEAD_REPO (this checkout's path, on
 # the head), HEAD_STATE (~/.stblarge-cluster on the head), WORK (~/.stblarge-cluster here: the split's lists), CTX (262144),
 # PORT (8008), API_HOST (127.0.0.1: the address the server listens on; 0.0.0.0 opens it to every network the head is on, so
 # set API_KEY with it), API_KEY (none: the key every request must carry), SESSION_GIB (6), WORKER_HEADROOM (20 GiB left free here), SHARE (0.45: the worker's share of expert uses, for
@@ -27,7 +27,7 @@ for v in HEAD HEAD_ADDR WORKER_ADDR HEAD_MODEL_DIR WORKER_MODEL_DIR; do [ -n "${
 HEAD_REPO=${HEAD_REPO:-$REPO}; HEAD_STATE=${HEAD_STATE:-'$HOME/.stblarge-cluster'}; WORK=${WORK:-$HOME/.stblarge-cluster}
 CTX=${CTX:-262144}; PORT=${PORT:-8008}; SESSION_GIB=${SESSION_GIB:-6}; API_HOST=${API_HOST:-127.0.0.1}
 PREFILL_MAX=${PREFILL_MAX:-32768}; PF_SLOTS=$((260 * PREFILL_MAX / 16384))  # both machines must agree; the worker frees slots for the pass's buffers
-MODEL=${MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1017}
+MODEL=${MODEL:-deepseek-ai/DeepSeek-V4.1-Flash-1214}
 KEYENV=${KEY_FILE:+--setenv=STBL_CLUSTER_KEY_FILE=$KEY_FILE}  # (the file's path, not the key: the key is in no command line)
 NET=$(echo "$HEAD_ADDR" | sed 's/,/:18800,/g'):18800
 head() { ssh -o BatchMode=yes -o ConnectTimeout=10 $HEAD "$@"; }

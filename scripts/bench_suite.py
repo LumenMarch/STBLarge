@@ -4,7 +4,7 @@
 （专家缓存冷启动，同 run.py）。速度指标：每样本 decode tok/s =（生成 token 数 - 每轮 1）/ 解码秒数（不含预填）；
 合并平均 = 全部样本 decode tok/s 的算术平均（每样本一票）。
 
-用法（DIR 默认 STBL_BENCH，否则仓库内 bench/；模型目录 --model DIR，默认 STBL_OFFICIAL，否则 ~/models/DeepSeek-V4.1-Flash-1017）：
+用法（DIR 默认 STBL_BENCH，否则仓库内 bench/；模型目录 --model DIR，默认 STBL_OFFICIAL，否则 ~/models/DeepSeek-V4.1-Flash-1214）：
   bench_suite.py fetch [--bench DIR]                       下载钉死版本的基准文件（只取用到的样本）
   bench_suite.py build [--bench DIR]                       编码成 token id：DIR/inputs/<样本>.json
   bench_suite.py run OUT NAME [--bench DIR] [--lib SO] [--tokens N]  跑一个样本（N：每轮生成上限）：OUT/NAME.ids.json（逐轮 token id 与文本）、

@@ -12,7 +12,7 @@
   stblarge entx-convert [MODEL] [--src DIR] [--out DIR] [--threads N] [--min-free-gb G]
 
 MODEL is a local checkpoint directory or a Hugging Face repo id; without it, STBL_OFFICIAL or the default model's directory
-(model_registry.py: ~/models/DeepSeek-V4.1-Flash-1017). A repo id is looked for first where it already is: the model's own
+(model_registry.py: ~/models/DeepSeek-V4.1-Flash-1214). A repo id is looked for first where it already is: the model's own
 directory (its model.json "dir"), then the Hugging Face cache (at the revision its model.json pins, else any whole snapshot of
 it), without the network; a copy there that lacks only files its chat format reads besides the weights (model.json "files")
 gets those files alone; otherwise the model is downloaded (a rerun resumes). `run` and `serve` then make the
