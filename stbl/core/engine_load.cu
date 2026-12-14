@@ -242,6 +242,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const size_t sz = ((size_t)slots * expert_bytes + gran - 1) / gran * gran;
         if (!(m->ec.mem = (uint8_t *)cband_map(sz, gran, prop, &ad, 1, &nb)))
             throw std::runtime_error("STBL_CACHE_BANDS: mapping the expert cache in bands of device memory failed");
+        cb_record(m, (CUdeviceptr)m->ec.mem, sz, cband_bytes(gran), slots, expert_bytes, prop, &ad, 1);
         fprintf(stderr, "stbl: STBL_CACHE_BANDS: device expert cache %d slots (%.1f GiB) in %d bands of %.0f MiB\n", slots,
                 sz / (double)(1 << 30), nb, cband_bytes(gran) / 1048576.0);
     }

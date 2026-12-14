@@ -55,6 +55,17 @@ void stbl_reset(stbl_model *m);
 // otherwise done at the start of stbl_step / stbl_step_n / stbl_prefill); for a caller's idle loop. Returns the cache slots
 // that can hold an expert now; -1 with the guard off, -2 on error (see stbl_error).
 int stbl_memguard_poll(stbl_model *m);
+// STBL_CACHE_BANDS=1 (default off): lending memory the expert cache holds to the caller for a while (a large image's decode, a
+// vision tower opened on the first image). Between two forwards, on the thread that runs them. stbl_mem_lendable: bytes a borrow
+// could take now (whole bands, the coldest first, never below the slots a forward needs); 0 without the bands; -1 on error.
+// stbl_mem_borrow: evicts the coldest bands' experts and unmaps the bands, so their memory is the system's at once; returns the
+// lease (>= 1), or -1 (nothing changed; stbl_error says how much it could lend). stbl_mem_return: maps the lease's bands back, each
+// while MemAvailable stays at or above max(its value at the borrow less 64 MiB, 1 GiB): 0 all back, 1 some still wait (taken
+// later by stbl_mem_poll or the next return), -1 no such lease. stbl_mem_poll: takes back what waits; returns the bands still waiting.
+int64_t stbl_mem_lendable(stbl_model *m);
+int64_t stbl_mem_borrow(stbl_model *m, int64_t bytes);
+int stbl_mem_return(stbl_model *m, int64_t lease);
+int stbl_mem_poll(stbl_model *m);
 // Session state (session.cuh): the sequence so far, positions 0 .. pos - 1, as bytes in host memory: the model's state list
 // (DeepSeek-V4.1: Engram history, window KV rings, compressed KV and index keys, compressor state, the draft windows; 6,400
 // bytes per position + about 11 MiB) and what the draft rule learned so far (its prices, the draft head's online calibration).

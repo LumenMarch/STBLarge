@@ -15,6 +15,7 @@
 #pragma once
 
 struct MemGuard;  // core/memguard.cu (stbl_model::mg)
+struct CacheBands;  // core/lend.cu (stbl_model::cb): STBL_CACHE_BANDS's bands and leases
 
 // The thresholds (defaults set from measured runs on a DGX Spark, 2026-11-19).
 struct MgCfg {

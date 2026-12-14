@@ -336,11 +336,13 @@ namespace {
 #include "core/engine_load.cu"
 #include "core/evict_scan.cu"  // the eviction scan's contiguous copy of the LRU order: last in the unit
 #include "core/pf_devtmp.cu"   // STBL_PF_DEVTMP, STBL_PF_KEYS: after it, so that the code before keeps its place
+#include "core/lend.cu"        // STBL_CACHE_BANDS's leases: last, likewise
 
 }  // namespace
 
 extern "C" {
 #include "core/engine_api.cu"
+#include "core/lend_api.cu"
 
 }  // extern "C"
 

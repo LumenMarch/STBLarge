@@ -33,6 +33,8 @@ void io_piece(const stbl_model *m, const UrReq &rq, uint64_t n) {
 CUdeviceptr mg_map_bands(stbl_model *m, size_t sz, size_t gran, int slots, uint64_t slot_bytes, const CUmemAllocationProp &prop,
                          const CUmemAccessDesc *ad);  // STBL_MEMGUARD (core/memguard.cu)
 PfTmp *pft_want(stbl_model *m);                       // STBL_PF_DEVTMP (core/pf_devtmp.cu)
+void cb_record(stbl_model *m, CUdeviceptr base, size_t sz, size_t band, int slots, uint64_t slot_bytes, const CUmemAllocationProp &prop,
+               const CUmemAccessDesc *ad, int nad);  // STBL_CACHE_BANDS's leases (core/lend.cu)
 CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint64_t eb, const CUmemAllocationProp &prop,
                     const CUmemAccessDesc *ad);
 void pft_free(PfTmp *t);                              // (where PfTmp is complete)
@@ -134,6 +136,7 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     } else if (cband_on()) {
         int nb = 0;
         if (!(ptr = cband_map(sz, gran, prop, ad, 2, &nb))) return no("mapping the host NUMA memory in bands failed (STBL_CACHE_BANDS)");
+        cb_record(m, ptr, sz, cband_bytes(gran), slots - take, expert_bytes, prop, ad, 2);
         fprintf(stderr, "stbl: STBL_CACHE_BANDS: host NUMA expert cache in %d bands of %.0f MiB\n", nb, cband_bytes(gran) / 1048576.0);
     } else {
         CUmemGenericAllocationHandle h;

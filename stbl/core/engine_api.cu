@@ -504,7 +504,9 @@ void stbl_close(stbl_model *m) {
             if (g.second) cudaGraphExecDestroy(g.second);
         stbl_sgpu_forget(m);
         if (m->d_pos) cuMemFree(m->d_pos), m->d_pos = 0;  // STBL_GRAPH's position (cuMemAlloc: not the ledger's)
-        if (m->dslot && !m->pft && !m->mg && m->ec.mem) {  // STBL_DIRECT_SLOT (Hy4-flash's and the BF16 checkpoints' default): the one
+        if (m->cb) {  // STBL_CACHE_BANDS (core/lend.cu): its bands one by one (not the ledger's: no cudaMalloc), then the range
+            if (cb_close(m)) m->ec.mem = nullptr;
+        } else if (m->dslot && !m->pft && !m->mg && m->ec.mem) {  // STBL_DIRECT_SLOT (Hy4-flash's and the BF16 checkpoints' default): the one
             // mapping dslot_alloc made, of the kept slots rounded up to the granularity; its handle went with cuMemRelease there
             CUmemAllocationProp prop = {};
             prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -522,7 +524,16 @@ void stbl_close(stbl_model *m) {
         } else if (m->dslot && m->pft && !m->mg && m->ec.mem) {  // STBL_PF_DEVTMP (the BF16 Qwen checkpoints' default): pft_map's head
             // mapping and the bands still mapped (none is lent at a close: pf_return maps them again), then the reserved range
             PfTmp &t = *m->pft;
-            bool ok = t.base == (CUdeviceptr)m->ec.mem && (!t.tail_at || cuMemUnmap(t.base, t.tail_at) == CUDA_SUCCESS);
+            bool ok = t.base == (CUdeviceptr)m->ec.mem;
+            if (ok && t.tail_at) {  // its head part: one mapping, or STBL_CACHE_BANDS's bands of it (pft_map)
+                size_t gran = 0;
+                const uint64_t hb = !cband_on() ? t.tail_at
+                                    : cuMemGetAllocationGranularity(&gran, &t.prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) == CUDA_SUCCESS && gran
+                                        ? cband_bytes(gran) : 0;
+                ok = hb > 0;
+                for (uint64_t at = 0; ok && at < t.tail_at; at += hb)
+                    ok = cuMemUnmap(t.base + at, std::min<uint64_t>(hb, t.tail_at - at)) == CUDA_SUCCESS;
+            }
             for (int b = 0; ok && b < t.nb; b++) {
                 const uint64_t at = t.tail_at + (uint64_t)b * t.band, len = t.band < t.sz - at ? t.band : t.sz - at;
                 if (t.mapped[b]) ok = cuMemUnmap(t.base + at, len) == CUDA_SUCCESS;

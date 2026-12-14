@@ -368,6 +368,7 @@ struct stbl_model {
     std::vector<uint64_t> use_cnt;  // cluster support, STBL_USAGE_FILE: forwards that routed each main expert [layers][experts]
     std::string use_path;
     Cluster *cl = nullptr;  // cluster support: the link to the expert worker (head), or this worker's own state
+    CacheBands *cb = nullptr;  // STBL_CACHE_BANDS (core/lend.cu): the cache's bands and their leases (stbl_mem_borrow)
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.
