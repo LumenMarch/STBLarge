@@ -364,16 +364,21 @@ struct stbl_model {
     // STBL_PF_DEVTMP=1 (default off; core/pf_devtmp.cu): with STBL_DIRECT_SLOT, the prefill buffers in device memory a prefill,
     // in the room of the cache's last slots (unmapped meanwhile), instead of pf_dev for the whole run
     PfTmp *pft = nullptr;
+    // how dslot_alloc made the expert cache's memory, for stbl_close (not dslot, which a load clears when the reads go through the
+    // stage): 0 not (cudaMalloc, the ledger's), 1 one host NUMA mapping of ec_map_bytes, 2 STBL_PF_DEVTMP's (pft), 3 STBL_MEMGUARD's
+    // bands (mg), 4 STBL_CACHE_BANDS's bands (cb: host NUMA or device memory)
+    int ec_map = 0;
+    size_t ec_map_bytes = 0;
     uint64_t seq_epoch = 0;  // cluster support: grows whenever the sequence in the engine is replaced (stbl_reset, a state load, a slot switch): a split prefill continues only the sequence the worker followed
     std::vector<uint64_t> use_cnt;  // cluster support, STBL_USAGE_FILE: forwards that routed each main expert [layers][experts]
     std::string use_path;
     Cluster *cl = nullptr;  // cluster support: the link to the expert worker (head), or this worker's own state
-    CacheBands *cb = nullptr;  // STBL_CACHE_BANDS (core/lend.cu): the cache's bands and their leases (stbl_mem_borrow)
-    SlotPools *sp = nullptr;   // STBL_SLOT_POOLS (core/slot_pools.h): the cache's pools by slot size (nullptr: one size)
     // --parallel (core/conc.cu): the slot handles stbl_conc_open made on this model (a list through stbl_conc::next) and what deletes
     // them at stbl_close (their device buffers are the ledger's); null: none
     void *concs = nullptr;
     void (*concs_free)(stbl_model *m) = nullptr;
+    CacheBands *cb = nullptr;  // STBL_CACHE_BANDS (core/lend.cu): the cache's bands and their leases (stbl_mem_borrow)
+    SlotPools *sp = nullptr;   // STBL_SLOT_POOLS (core/slot_pools.h): the cache's pools by slot size (nullptr: one size)
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.
@@ -415,6 +420,15 @@ void ev_long_set(stbl_model *m, bool on) {
     m->ev_tail = on ? m->ev_long_tail : m->ev_tail0;
     m->ev_half = on ? m->ev_long_half : m->ev_half0;
     m->ev_long_switches += on;
+}
+
+// STBL_LOAD_FAIL=<point> (a test of the load's error path, default off): the load throws at that point as a failed step there
+// would: files (the checkpoint's files open, the recipe's config read), cache (the expert cache made, the readers' stages and
+// descriptors), uring (the io_uring reader made, its thread not started), readers (the reader threads started), end (the whole
+// load, the memory guard's sampler started). alloc:K: the load's K-th device or pinned buffer is refused (core/close_ledger.cpp).
+inline void load_fail_at(const char *point) {
+    const char *v = getenv("STBL_LOAD_FAIL");
+    if (v && !strcmp(v, point)) throw std::runtime_error(std::string("STBL_LOAD_FAIL: the load stopped at ") + point);
 }
 
 // Private extension entry points used by load, open and close (declarations only).

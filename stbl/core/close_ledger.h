@@ -24,10 +24,11 @@ STBL_LEDGER_FN void stbl_ledger_mapped(void *p, size_t bytes);
 // A process-wide cache of another compile unit that grows with each model opened (e.g. per stream, and every load makes new
 // streams): fn frees it; called by stbl_ledger_release when no model is open any more. Registered at each load (kept once).
 STBL_LEDGER_FN void stbl_ledger_on_idle(void (*fn)(void));
-// stbl_open: m's allocations start (any thread) ...
+// stbl_open: m's allocations start (any thread; STBL_LOAD_FAIL=alloc:K, a test of the load's error path: its K-th device or
+// pinned buffer is refused as out of memory) ...
 STBL_LEDGER_FN void stbl_ledger_open(const void *m);
-// ... and end; ok: m is open (it owns what is allocated while it is the only open model), else its buffers are noted for none
-// (a failed load's threads may still hold them: kept till the process ends, as before).
+// ... and end; ok: m is open (it owns what is allocated while it is the only open model; a failed load is opened too and then
+// closed, stbl_close freeing what it took), else its buffers are noted for none.
 STBL_LEDGER_FN void stbl_ledger_opened(const void *m, int ok);
 // stbl_close, once nothing of m runs (its threads joined, the device synchronized, m deleted): with free_them, frees m's buffers
 // and prints one line; without, they are noted for none (left to the process's end). Either way the STBL_* variables m's load

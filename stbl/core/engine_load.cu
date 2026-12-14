@@ -39,6 +39,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     g.dump();
     Cfg &c = m->c;
     m->recipe->load(m, g, LoadStep::kConfig);
+    load_fail_at("files");
     c.router = m->recipe->router(g);
     c.xw = m->recipe->expert_width(m);
     if (!c.xw) c.xw = c.dim;
@@ -248,6 +249,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const size_t sz = ((size_t)slots * expert_bytes + gran - 1) / gran * gran;
         if (!(m->ec.mem = (uint8_t *)cband_map(sz, gran, prop, &ad, 1, &nb)))
             throw std::runtime_error("STBL_CACHE_BANDS: mapping the expert cache in bands of device memory failed");
+        m->ec_map = 4, m->ec_map_bytes = sz;  // (stbl_close frees it by this, also when the load stops below)
         cb_record(m, (CUdeviceptr)m->ec.mem, sz, cband_bytes(gran), slots, expert_bytes, prop, &ad, 1);
         fprintf(stderr, "stbl: STBL_CACHE_BANDS: device expert cache %d slots (%.1f GiB) in %d bands of %.0f MiB\n", slots,
                 sz / (double)(1 << 30), nb, cband_bytes(gran) / 1048576.0);
@@ -285,6 +287,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->rfd = f.fd;
     }
     if (m->f12) f12_fds(m);  // the f12 files' descriptors after the shards'
+    load_fail_at("cache");
     m->recipe->load(m, g, LoadStep::kFiles);
     // the machine's numbers (core/calib.cu: calib.json, or measured once) and the switches derived from them and the model
     // (core/knobs.cu; set in the environment, a switch keeps its value)
@@ -477,6 +480,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
+    load_fail_at("readers");
     m->recipe->load(m, g, LoadStep::kLate);
     m->logits = dalloc(NP * c.vocab);
     m->recipe->load(m, g, LoadStep::kLate2);
@@ -619,4 +623,5 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     bw_probe(m);  // STBL_BW_PROBE (a measurement, default off)
     graph_warm(m);  // STBL_GRAPH_WARM (default off; a recipe may turn it on for its load)
     mg_start(m);  // STBL_MEMGUARD: its sampler, once the load is over
+    load_fail_at("end");
 }

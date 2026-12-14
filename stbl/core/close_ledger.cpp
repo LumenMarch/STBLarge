@@ -50,6 +50,7 @@ struct Ledger {
     std::vector<EnvVar> env0;        // the STBL_* variables when that load started
     std::vector<EnvChange> env;      // what each open model's load changed of them
     std::vector<void (*)(void)> idle;  // stbl_ledger_on_idle
+    long fail_k = 0, made = 0;         // STBL_LOAD_FAIL=alloc:K: the opening load's K-th buffer is refused; its buffers so far
 };
 
 std::vector<EnvVar> stbl_env() {
@@ -99,6 +100,13 @@ const void *owner_now(const Ledger &l) {
     return l.opening ? l.opening : l.open.size() == 1 ? l.open[0] : nullptr;
 }
 
+// STBL_LOAD_FAIL=alloc:K (a test of the load's error path): true for the opening load's K-th device or pinned buffer.
+bool refuse() {
+    Ledger &l = ledger();
+    std::lock_guard<std::mutex> lk(l.mu);
+    return l.opening && l.fail_k > 0 && ++l.made == l.fail_k;
+}
+
 void note(void *p, size_t bytes, bool host, bool map = false) {
     Ledger &l = ledger();
     std::lock_guard<std::mutex> lk(l.mu);
@@ -121,12 +129,14 @@ void drop(void *p) {
 extern "C" {
 
 cudaError_t stbl_ledger_malloc(void **p, size_t bytes) {
+    if (refuse()) return cudaErrorMemoryAllocation;
     const cudaError_t e = cudaMalloc(p, bytes);
     if (e == cudaSuccess && *p) note(*p, bytes, false);
     return e;
 }
 
 cudaError_t stbl_ledger_malloc_host(void **p, size_t bytes) {
+    if (refuse()) return cudaErrorMemoryAllocation;
     const cudaError_t e = cudaMallocHost(p, bytes);
     if (e == cudaSuccess && *p) note(*p, bytes, true);
     return e;
@@ -159,6 +169,8 @@ void stbl_ledger_open(const void *m) {
     std::lock_guard<std::mutex> lk(l.mu);
     l.opening = m;
     l.env0 = stbl_env();
+    const char *f = getenv("STBL_LOAD_FAIL");
+    l.fail_k = f && !strncmp(f, "alloc:", 6) ? atol(f + 6) : 0, l.made = 0;
 }
 
 void stbl_ledger_opened(const void *m, int ok) {

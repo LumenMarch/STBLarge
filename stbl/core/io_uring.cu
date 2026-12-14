@@ -119,8 +119,10 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, prop.location.id = 0;
     size_t gran = 0;
-    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran)
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran) {
+        pft_free(tmp);
         return no("no host NUMA allocation granularity");
+    }
     const size_t sz = ((size_t)kept * expert_bytes + gran - 1) / gran * gran;
     CUdeviceptr ptr = 0;
     CUmemAccessDesc ad[2] = {};
@@ -149,6 +151,9 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
         }
         cuMemRelease(h);  // freed with the mapping
     }
+    // the mapping is the model's from here (stbl_close frees it by ec_map, also when the load stops below or later)
+    m->ec.mem = (uint8_t *)ptr, m->pft = tmp;
+    m->ec_map = tmp ? 2 : m->mg ? 3 : m->cb ? 4 : 1, m->ec_map_bytes = sz;
     const auto t1 = std::chrono::steady_clock::now();
     if (pf_bytes && !tmp) {
         m->pf_dev_bytes = pf_bytes;
@@ -157,7 +162,6 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     const auto t2 = std::chrono::steady_clock::now();
     slots = kept;
     m->dslot = true, m->dio_align = A;
-    m->pft = tmp;
     fprintf(stderr, "stbl: direct slots: expert cache %d slots (%.1f GiB) in host NUMA memory, reads land in place (%llu-byte "
             "alignment), prefill buffers %.2f GiB in device memory (%d slots)\n",
             slots, slots * (double)expert_bytes / (1 << 30), (unsigned long long)A, m->pf_dev_bytes / (double)(1 << 30), tmp ? 0 : take);
@@ -667,7 +671,8 @@ void ring_setup(Uring &u, unsigned entries) {
 }
 
 void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
-    auto u = std::make_unique<Uring>();
+    auto made = std::make_unique<Uring>();
+    Uring *u = made.get();
     u->pf_max = pf_max;
     u->depth = depth;
     const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
@@ -677,6 +682,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     u->cpu = ic && ic[0] ? atoi(ic) : -1;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     if (const char *v = getenv("STBL_PF_NOPRIO"); v && v[0]) u->noprio = atoi(v) != 0;
+    m->ur = std::move(made);  // the model's from here: stbl_close closes what is made below when the load stops on the way
     ring_setup(*u, (m->dslot ? 6 : 2) * depth);  // two reads per piece (STBL_DIRECT_SLOT: up to six)
     const int nb = depth + extra;
     u->b.resize(nb);
@@ -710,7 +716,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
                 "restarts after systemctl daemon-reload\n",
                 strerror(e), e, kib(rl.rlim_cur).c_str(), kib(rl.rlim_max).c_str());
     }
-    m->ur = std::move(u);
+    load_fail_at("uring");  // STBL_LOAD_FAIL (a test): the reader made but its thread not started
     m->ur->th = std::thread(m->gdec ? gdec_reader_for(m) : m->ent ? uring_loop_ent : uring_loop, m);  // STBL_ENT: the reader with the decode (an x64 directory's: STBL_GDEC)
 }
 
