@@ -612,6 +612,44 @@ def m_atomic(stack, eng):
     setattr_ctx(stack, s, "run_single", run_single)
 
 
+def nodraft(ckpt, patch=None):
+    """The first wave (GPU picks on) on 3 slots of a library opened without the draft head (STBL_DSPARK=0; its draft calls
+    refused): (requests that differ from alone, the scheduler's events)."""
+    reqs = with_ids(requests_set())
+    lib = FakeConcLib(ts.Model())
+    no = lambda *x: lib._fail("no draft head loaded (STBL_DSPARK)")  # noqa: E731
+    lib.stbl_draft_lazy, lib.stbl_draft_auto, lib.stbl_draft, lib.stbl_conc_draft = (lambda m: 0), no, no, no
+    dsp = os.environ.get("STBL_DSPARK")
+    os.environ["STBL_DSPARK"] = "0"
+    try:
+        eng = make_conc(ckpt, 3, True, lib=lib)
+    finally:
+        os.environ.pop("STBL_DSPARK")
+        if dsp is not None:
+            os.environ["STBL_DSPARK"] = dsp
+    eng.fake.step_delay, eng.fake.prefill_delay = 0.004, 0.01
+    stack = contextlib.ExitStack()
+    if patch:
+        patch(stack, eng)
+    srv = Server(eng)
+    try:
+        res = run_reqs(srv.port, reqs)
+    finally:
+        stack.close()
+        srv.close()
+    return compare(res, reference(ckpt, reqs, True)), eng.events
+
+
+def check_nodraft(ckpt):
+    bad, ev = nodraft(ckpt)
+    singles, batches = sum(1 for e in ev if e[0] == "single"), sum(1 for e in ev if e[0] == "batch")
+    say("conc.nodraft.same_as_alone", not bad and singles > 0 and not batches,
+        f"no draft head: requests that differ from alone {bad[:6]}; single rounds {singles}, batched {batches}")
+    # counter-example: a round without a draft head that opens no round (another request's forward between its step and its reads)
+    bad, _ = nodraft(ckpt, lambda stack, eng: setattr_ctx(stack, eng, "round_start", lambda: 0))
+    caught("conc.nodraft.no_round", bool(bad), f"{len(bad)} requests differ from alone, e.g. {bad[:4]}")
+
+
 def check_mutants(ckpt, refs):
     global TIMEOUT
     TIMEOUT = 20.0  # a broken variant may hang a request: it counts as failed after this long
@@ -1437,6 +1475,8 @@ def main():
         check_disconnect(a.ckpt)
     if a.only in ("", "race"):
         check_race(a.ckpt)
+    if a.only in ("", "nodraft"):
+        check_nodraft(a.ckpt)
     if a.only in ("", "features"):
         check_features(a.ckpt, mutants=a.only == "features" or not a.only)
     if a.only in ("", "mutants"):

@@ -834,6 +834,8 @@ class Engine:
             sys.exit(f"stbl: {err.value.decode()}")
         self.load_s = time.time() - t0
         self.vocab = lib.stbl_vocab(self.m)
+        dsp = os.environ.get("STBL_DSPARK", "")
+        self.draft = dsp not in ("", "0")  # the draft head loaded (core/engine_load.cu: STBL_DSPARK set and not 0)
         self.lazy = bool(lib.stbl_draft_lazy(self.m))
         self.screen = lib.stbl_head_screen_mode(self.m) == 1
         self.sg_cap = self.sgpu(self.m, 0, None, 0, 0, 1.0, 0, None, None, None, None, None) if self.sgpu else -2
@@ -926,6 +928,10 @@ class Engine:
     def prefill_call(self, ids, logits):
         arr = (ctypes.c_int * len(ids))(*ids)
         return self.check(self.lib.stbl_prefill(self.m, arr, len(ids), self.logits.ctypes.data if logits else None))
+
+    def round_start(self):
+        """A round without a draft head: no drafts (serve_conc.py's engine opens its round here)."""
+        return 0
 
     def step_n(self, toks):
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
@@ -1333,6 +1339,8 @@ class Engine:
                 n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
                 t2 = time.time()
                 draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+            elif not self.draft:  # no draft head: one token a forward
+                n_d, t2 = self.round_start(), time.time()
             else:
                 nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
                 t2 = time.time()

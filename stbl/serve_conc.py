@@ -676,6 +676,10 @@ def conc_engine(srv):
         def lane(self):
             return getattr(self.tl, "lane", None)
 
+        def round_start(self):
+            """A round without a draft head opens as a single round (no other request's call until its rollback)."""
+            return self.sched.call(self.lane(), "stbl_draft", lambda *x: 0, ())
+
         # ---- admission
         def busy(self):
             return bool(self.max_queue) and len(self.queue) >= self.max_queue
