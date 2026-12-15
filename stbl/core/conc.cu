@@ -27,6 +27,7 @@ struct ConcSeq {
     int *ids = nullptr;
     float *top2 = nullptr;
     std::unique_ptr<double[]> rule;  // spec.cu rule_save's words
+    bool seq_bad = false;            // stbl_model::seq_bad: a forward of it failed past its input checks
     void *rs = nullptr;
 };
 
@@ -63,7 +64,7 @@ void conc_save(stbl_conc &C, int k) {
     if (!m->undo.empty()) throw std::runtime_error("stbl_conc: a rollback log is pending (a recipe that logs overwrites)");
     q.pos = m->pos, q.ctx = m->ctx, q.batch_pos0 = m->batch_pos0, q.batch_n = m->batch_n, q.rec_pend = m->rec_pend, q.rec_par = m->rec_par;
     q.ext_nv = m->ext_nv, q.draft_vocab = m->draft_vocab, q.round_open = m->round_open, q.ext_next = m->ext_next;
-    q.round_t0 = m->round_t0, q.fit_a = m->fit_a, q.fit_s = m->fit_s, q.ids = m->dh.ids, q.top2 = m->dh.top2;
+    q.round_t0 = m->round_t0, q.fit_a = m->fit_a, q.fit_s = m->fit_s, q.ids = m->dh.ids, q.top2 = m->dh.top2, q.seq_bad = m->seq_bad;
     rule_save(m, q.rule.get());
     C.ops->save(m, q.rs);
 }
@@ -74,7 +75,7 @@ void conc_load(stbl_conc &C, int k, bool list = true) {
     m->seq_epoch++;  // cluster support: another slot's sequence
     m->pos = q.pos, m->ctx = q.ctx, m->batch_pos0 = q.batch_pos0, m->batch_n = q.batch_n, m->rec_pend = q.rec_pend, m->rec_par = q.rec_par;
     m->ext_nv = q.ext_nv, m->draft_vocab = q.draft_vocab, m->round_open = q.round_open, m->ext_next = q.ext_next;
-    m->round_t0 = q.round_t0, m->fit_a = q.fit_a, m->fit_s = q.fit_s, m->dh.ids = q.ids, m->dh.top2 = q.top2;
+    m->round_t0 = q.round_t0, m->fit_a = q.fit_a, m->fit_s = q.fit_s, m->dh.ids = q.ids, m->dh.top2 = q.top2, m->seq_bad = q.seq_bad;
     m->top1_n = -1;
     rule_load(m, q.rule.get());
     C.ops->load(m, q.rs);
@@ -205,6 +206,7 @@ void conc_forward(stbl_conc &C, ConcBatch &b, float *logits_out, int *next) {
     void *rs[kMaxPos];
     C.cur = -1;     // the live fields hold no slot until the end
     int live = -1;  // a slot loaded below, until it is saved again
+    bool touched = false;  // the slots' state written from the forward's start on: a failure then leaves each half written
     // no stall-time guess in a batched forward (core/moe_guess.cu: its front half writes and puts back the bound slot's state list, not
     // the members'); a slot's own forwards keep it
     const int spec_pf = m->spec_pf;
@@ -229,6 +231,7 @@ void conc_forward(stbl_conc &C, ConcBatch &b, float *logits_out, int *next) {
         m->pos = b.pos[0];
         m->batch_pos0 = b.pos[0], m->batch_n = N;  // the forward's width (a recipe's per-forward counts read it: STBL_QW_X_SCHED's pairs)
         trace_ev(m, 'F', N, m->pos);
+        touched = true;
         C.ops->begin(m, C.ctx, rs, b);
         m->graph_now = m->graphs && !m->timing && !m->dump_attn;
         m->fuse_xq = (m->fuse & 2) && c.dim % 256 == 0;
@@ -314,6 +317,8 @@ void conc_forward(stbl_conc &C, ConcBatch &b, float *logits_out, int *next) {
         m->graph_now = false, m->fuse_xq = false;
         m->spec_pf = spec_pf;
         if (live >= 0) conc_save(C, live);
+        if (touched)
+            for (int i = 0; i < b.R; i++) C.seq[b.seq[i]].seq_bad = true;
         conc_load(C, bound);
         C.cur = bound;
         throw;
