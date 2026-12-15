@@ -29,6 +29,11 @@ struct ConcSeq {
     std::unique_ptr<double[]> rule;  // spec.cu rule_save's words
     bool seq_bad = false;            // stbl_model::seq_bad: a forward of it failed past its input checks
     void *rs = nullptr;
+    // its rollback log (stbl_model::undo / undo_mem / undo_used: a recipe that logs overwrites, core/engine_multipos.cu undo_save):
+    // a buffer of undo_cap floats per slot (slot 0's the load's)
+    std::vector<stbl_model::UndoRec> undo;
+    float *undo_mem = nullptr;
+    size_t undo_used = 0;
 };
 
 // A slot's rows of the last batched forward it was in (stbl_conc_top1 / _logit_at / _sample_gpu read them): that forward's number,
@@ -61,7 +66,8 @@ namespace {
 void conc_save(stbl_conc &C, int k) {
     stbl_model *m = C.m;
     ConcSeq &q = C.seq[k];
-    if (!m->undo.empty()) throw std::runtime_error("stbl_conc: a rollback log is pending (a recipe that logs overwrites)");
+    q.undo.swap(m->undo), m->undo.clear();  // (the live log empty while no slot is loaded)
+    q.undo_mem = m->undo_mem, q.undo_used = m->undo_used;
     q.pos = m->pos, q.ctx = m->ctx, q.batch_pos0 = m->batch_pos0, q.batch_n = m->batch_n, q.rec_pend = m->rec_pend, q.rec_par = m->rec_par;
     q.ext_nv = m->ext_nv, q.draft_vocab = m->draft_vocab, q.round_open = m->round_open, q.ext_next = m->ext_next;
     q.round_t0 = m->round_t0, q.fit_a = m->fit_a, q.fit_s = m->fit_s, q.ids = m->dh.ids, q.top2 = m->dh.top2, q.seq_bad = m->seq_bad;
@@ -71,8 +77,10 @@ void conc_save(stbl_conc &C, int k) {
 
 void conc_load(stbl_conc &C, int k, bool list = true) {
     stbl_model *m = C.m;
-    const ConcSeq &q = C.seq[k];
+    ConcSeq &q = C.seq[k];
     m->seq_epoch++;  // cluster support: another slot's sequence
+    m->undo.swap(q.undo), q.undo.clear();
+    m->undo_mem = q.undo_mem, m->undo_used = q.undo_used;
     m->pos = q.pos, m->ctx = q.ctx, m->batch_pos0 = q.batch_pos0, m->batch_n = q.batch_n, m->rec_pend = q.rec_pend, m->rec_par = q.rec_par;
     m->ext_nv = q.ext_nv, m->draft_vocab = q.draft_vocab, m->round_open = q.round_open, m->ext_next = q.ext_next;
     m->round_t0 = q.round_t0, m->fit_a = q.fit_a, m->fit_s = q.fit_s, m->dh.ids = q.ids, m->dh.top2 = q.top2, m->seq_bad = q.seq_bad;
@@ -138,6 +146,7 @@ void conc_slots(stbl_conc &C, int ctx_each) {
         q.rs = ops->seq_new(m, ctx_each);
         CK(cudaMalloc(&q.ids, kMaxPos * sizeof(int)));
         q.top2 = dalloc(2 * kMaxPos);
+        if (m->undo_cap) q.undo_mem = dalloc(m->undo_cap);
         CK(cudaMemset(q.ids, 0, kMaxPos * sizeof(int)));
         std::copy(prior.get(), prior.get() + C.words, q.rule.get());
     }
@@ -175,6 +184,12 @@ stbl_conc *conc_open(stbl_model *m, int seqs, int ctx_each) {
     fprintf(stderr, "stbl: STBL_CONC: %d sequence slots (slot 0 the load's, %d positions; %d more of %d positions, %.2f GB)\n", seqs, m->ctx,
             seqs - 1, ctx_each, need / 1e9);
     return C.release();
+}
+
+void conc_undo_swap(stbl_model *m, const ConcBatch &b, int i) {
+    ConcSeq &q = *(ConcSeq *)b.core[i];
+    m->undo.swap(q.undo);
+    std::swap(m->undo_mem, q.undo_mem), std::swap(m->undo_used, q.undo_used);
 }
 
 // A batched forward's front half of layer il (core/engine_graph.cu block_front with the recipe's part 1 per sequence).
@@ -218,10 +233,11 @@ void conc_forward(stbl_conc &C, ConcBatch &b, float *logits_out, int *next) {
             live = b.seq[i];
             if (m->drafter) m->drafter->flush(m);
             m->batch_pos0 = m->pos, m->batch_n = b.n[i];
+            m->undo.clear(), m->undo_used = 0;  // (a forward's start: core/engine_forward.cu)
             conc_save(C, b.seq[i]);
             live = -1;
             const ConcSeq &q = C.seq[b.seq[i]];
-            b.pos[i] = q.pos, b.rec_par[i] = q.rec_par, b.rec_pend[i] = q.rec_pend, rs[i] = q.rs;
+            b.pos[i] = q.pos, b.rec_par[i] = q.rec_par, b.rec_pend[i] = q.rec_pend, rs[i] = q.rs, b.core[i] = &C.seq[b.seq[i]];
             if (b.pos[i] < 1 || b.pos[i] + b.n[i] > q.ctx)
                 throw std::runtime_error("stbl_conc_step: slot " + std::to_string(b.seq[i]) + " at position " + std::to_string(b.pos[i]) +
                                          " with " + std::to_string(b.n[i]) + " positions (a slot is prefilled first; its context " +
@@ -248,6 +264,8 @@ void conc_forward(stbl_conc &C, ConcBatch &b, float *logits_out, int *next) {
         }
         m->graph_now = false;
         m->fuse_xq = false;
+        if (!m->undo.empty())  // (each sequence's records go to its own log: conc_undo_swap)
+            throw std::runtime_error("stbl_conc_step: the recipe logged overwrites outside its sequences' rollback logs");
         r.final_hidden(m, N);
         C.ops->end(m, C.ctx, rs, b);
         // the output head (forward's): screened unless logits are asked for, the full head where a position has too many candidates
