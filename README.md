@@ -25,6 +25,17 @@
   </picture>
 </p>
 
+<details>
+<summary>GLM-5.3-Flash</summary>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-glm-dark.png">
+    <img src=".github/assets/speed-glm.png" alt="Speed of each sample and the average, for GLM-5.3-Flash on one DGX Spark" width="880">
+  </picture>
+</p>
+</details>
+
 <p align="center">If you find STBLarge useful, a star helps more people find it. ⭐️</p>
 
 ## Beyond the Single DGX Spark
@@ -81,10 +92,10 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 
 `stblarge run MODEL` does everything in one step. The first time, it downloads the model and converts it if the model needs that, and then it opens a chat. Later runs start from what is already on the machine, and a download or a conversion that was stopped goes on from where it stopped.
 
-**[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)** (510 GB download)
+**[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (510 GB download)
 
 ```bash
-stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
+stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214
 ```
 
 **[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)** (441 GB download; the one-time conversion takes about 4 minutes; about 776 GB of free space in all)
