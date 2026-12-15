@@ -226,6 +226,12 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 The weights are repacked, not quantized. The converted files decode to the exact bits of the released weights. Because they are packed smaller, less is read from the SSD and more experts fit in memory. The output is the same as with the original files.
 
+## Does it wear out the SSD?
+
+No, because streaming only **reads** the weights, and reading wears an SSD very little; writing is what wears it.
+
+The internal SSD of my DGX Spark has read more than **8.8 PB**, over 2,000 times its capacity. Its own log shows **0%** of its life used, no media errors, and no time at its warning temperature.
+
 ## In Progress
 
 - Image input for Qwen3.8-Flash-Next and the server API

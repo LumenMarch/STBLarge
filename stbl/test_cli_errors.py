@@ -239,6 +239,7 @@ def main():
     print(f"{TMP}; huggingface_hub installed: {real_hub}")
     missing = os.path.join(TMP, "no-such", "Hy4-flash")
     off = {"HF_HUB_OFFLINE": "1"}
+    closed = {"HF_ENDPOINT": f"http://127.0.0.1:{free_port()}"}  # a port nothing listens on: the Hub cannot be reached
     hub = None if real_hub else "notfound"  # without the package the offline cases cannot run as they would
     ds_dir = model_dir("DeepSeek-V4.1-Flash-1017", "deepseek_v41")
     sock, port = busy_port()
@@ -258,7 +259,7 @@ def main():
                  has=[r"HF_HUB_OFFLINE is set", r"not one of the models here", r"check the name"], lacks=[r"fetching"])
         case("2 run known repo, HF_HUB_OFFLINE=1, not cached", ["run", HY], env=off,
              has=[r"is not here \(.*\), and HF_HUB_OFFLINE is set: without it, it is downloaded"], lacks=[r"not one of the models"])
-        case("2 run known repo, Hub unreachable, not cached", ["run", HY], env={"HF_ENDPOINT": "http://127.0.0.1:9"},
+        case("2 run known repo, Hub unreachable, not cached", ["run", HY], env=closed,
              has=[r"Hugging Face cannot be reached"], timeout=180)
     # 2: what only the Hub answers (the stand-in package)
     case("2 run repo that does not exist (Hub)", ["run", "tencent/Hy4-flsh"], stub="notfound", has=[r"is not a repo on Hugging Face"])
@@ -279,7 +280,7 @@ def main():
     nolib = ["--lib", os.path.join(TMP, "no-libstbl.so")]
     cache = os.path.join(TMP, "hub-ds")
     snap = fake_cache(cache, DS, "deepseek_v41")
-    for extra, name in (({}, "online"), (off, "HF_HUB_OFFLINE=1"), ({"HF_ENDPOINT": "http://127.0.0.1:9"}, "Hub unreachable")):
+    for extra, name in (({}, "online"), (off, "HF_HUB_OFFLINE=1"), (closed, "Hub unreachable")):
         case(f"6 serve cached repo ({name}): local copy, no fetching", ["serve", DS, "--port", str(free_port()), *nolib],
              env={"HF_HUB_CACHE": cache, **extra}, stub="notfound",
              has=[re.escape(f"using the local copy of {DS} at {snap}"), r"nothing to download"], lacks=[r"fetching", r"not a repo"], timeout=180)
@@ -328,18 +329,19 @@ def main():
     case("list: nothing here", ["list"], want_rc=0, env={"HOME": os.path.join(TMP, "home-empty")}, has=[r"No models here"])
     case("list: a whole snapshot in the cache", ["list"], want_rc=0, env={"HOME": os.path.join(TMP, "home-empty"), "HF_HUB_CACHE": cache},
          has=[re.escape(DS), r"ready   yes", r"copies  none needed"])
-    # the engine library: not built, or built but not loading: said before any download, with what to do
-    no_cuda = {"STUB_LIB": "", "PATH": "/usr/bin:/bin", "CUDA_HOME": os.path.join(TMP, "no-cuda")}
+    # the engine library: not built, or built but not loading: said before any download, with what to do (a library path that
+    # is not there, and a PATH with no nvcc in it, whatever this machine has built or installed)
+    no_cuda = {"STUB_LIB": "", "PATH": os.path.join(TMP, "no-tools"), "CUDA_HOME": os.path.join(TMP, "no-cuda")}
     nolib_says = [r"the engine library .*libstbl\.so is not built", r"make -C ", r"nothing was downloaded", r"nvcc is neither on PATH"]
-    case("lib: run REPO, no library", ["run", HY, "-p", "x"], stub="download", env={"STUB_HF_DIR": ds_dir, **no_cuda}, has=nolib_says,
+    case("lib: run REPO, no library", ["run", HY, "-p", "x", *nolib], stub="download", env={"STUB_HF_DIR": ds_dir, **no_cuda}, has=nolib_says,
          lacks=[r"fetching"])
-    case("lib: serve REPO, no library", ["serve", HY, "--port", str(free_port())], stub="download", env={"STUB_HF_DIR": ds_dir, **no_cuda},
+    case("lib: serve REPO, no library", ["serve", HY, "--port", str(free_port()), *nolib], stub="download", env={"STUB_HF_DIR": ds_dir, **no_cuda},
          has=nolib_says, lacks=[r"fetching", r"port .* open"])
     bad = os.path.join(TMP, "badlib", "libstbl.so")
     write(bad, "not a library")
     case("lib: run with a library that does not load", ["run", HY, "-p", "x", "--lib", bad], stub="download",
          env={"STUB_HF_DIR": ds_dir, "STUB_LIB": ""}, has=[r"does not load", r"build it again on this machine"], lacks=[r"fetching"])
-    counter("lib: counter-example, no check (the download starts)", ["run", HY, "-p", "x"], stub="download",
+    counter("lib: counter-example, no check (the download starts)", ["run", HY, "-p", "x", *nolib], stub="download",
             env={"STUB_HF_DIR": ds_dir, **no_cuda, "STUB_BROKEN": "lib_check"}, has=nolib_says, lacks=[r"fetching"])
 
     # a checkpoint without a file its chat format reads besides the weights (DeepSeek-V4.1's encoding/encoding.py)

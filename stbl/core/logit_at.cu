@@ -17,7 +17,8 @@ float bf16_round_host(float v) {  // __float2bfloat16_rn then back (round to nea
 
 // count (row, token) pairs, rows < the last forward's positions, at most kLogitAtCap tokens a row: out[i] = token tokens[i]'s logit
 // at row rows[i], computed with stbl_head_screen_fin's rows (k_screen_rows, bit for bit the full head's value; rounded to BF16
-// when the head is the BF16 one, ops/head_bf16.cu, as the full head then rounds). Needs the last forward screened (stbl_top1 >= 0)
+// when the head is the BF16 one, ops/head_bf16.cu, as the full head then rounds; a head read from the drive, STBL_HEAD_ROWS: its
+// rows from there, stbl_hr_fin, as core/sample.cu takes them). Needs the last forward screened (stbl_top1 >= 0)
 // and nothing run since. Returns 0, or -1 (stbl_error).
 int stbl_logit_at(stbl_model *m, int count, const int *rows, const int *tokens, float *out) {
     try {
@@ -37,7 +38,8 @@ int stbl_logit_at(stbl_model *m, int count, const int *rows, const int *tokens, 
         float *val_d = (float *)(cnt_d + kMaxPos);
         CK(cudaMemcpyAsync(cand_d, cand, sizeof(cand), cudaMemcpyHostToDevice, m->st));
         CK(cudaMemcpyAsync(cnt_d, cnt, sizeof(cnt), cudaMemcpyHostToDevice, m->st));
-        stbl_head_screen_fin(m->hs_dev, val_d, m->head, m->xn, c.dim, cand_d, cand_d, cnt_d, n, kLogitAtCap, m->st);
+        if (!stbl_hr_fin(m->hs_dev, val_d, m->head, m->xn, cnt_d, cand_d, n, kLogitAtCap, m->st))  // STBL_HEAD_ROWS: rows from the drive
+            stbl_head_screen_fin(m->hs_dev, val_d, m->head, m->xn, c.dim, cand_d, cand_d, cnt_d, n, kLogitAtCap, m->st);
         float val[kMaxPos * kLogitAtCap];
         CK(cudaMemcpyAsync(val, val_d, sizeof(float) * n * kLogitAtCap, cudaMemcpyDeviceToHost, m->st));
         CK(cudaStreamSynchronize(m->st));
