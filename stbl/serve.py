@@ -120,6 +120,7 @@ import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
 import session_files  # noqa: E402
 import metrics_hist  # noqa: E402
+import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
@@ -770,7 +771,7 @@ class Engine:
         self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
         os.environ.setdefault("STBL_DSPARK", "1")
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
-        os.environ.setdefault("STBL_IMG_LIB", os.path.abspath(a.lib))  # the image loops (vision_np.py) from this same library
+        vision_np.LIB = os.path.abspath(a.lib)  # the image loops from this same library (not an STBL_* variable: those are the state's fingerprint)
         lib = self.lib = ctypes.CDLL(a.lib)
         V, I, P, U64 = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER, ctypes.c_uint64
         sig = {"stbl_open": ([ctypes.c_char_p, I, I, ctypes.c_char_p, I], V), "stbl_vocab": ([V], I),

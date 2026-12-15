@@ -5526,7 +5526,8 @@ def check_prefix_disk(ckpt):
 
 def check_prefix_fp(ckpt):
     """A prefix snapshot belongs to the checkpoint's weights and the engine switches it was made with (session_files.fingerprint):
-    another STBL_* switch, or a checkpoint file changed in place, makes a new one; the same again finds it."""
+    another STBL_* switch, or a checkpoint file changed in place, makes a new one; the same again finds it, the engine library at
+    another path too."""
     import shutil
     state = tempfile.mkdtemp(prefix="stbl-test-prefix-fp-")
     copy = os.path.join(tempfile.mkdtemp(prefix="stbl-test-prefix-fp-ckpt-"), "ckpt")
@@ -5564,6 +5565,17 @@ def check_prefix_fp(ckpt):
         f"owner.json keys {sorted(own)}")
     h6, _ = once(copy, {"STBL_TEST_SWITCH": "1"}, fp=e5.fp)
     caught("prefix_fp.switch_as_same", h6 == "fresh, prefix hit", "the switch left out of the fingerprint: the other switch's snapshot is taken")
+    lib_env = os.environ.pop("STBL_IMG_LIB", None)  # each engine as a new process opens it: the library at a path of its own, no
+    try:                                            # STBL_IMG_LIB set (make_engine writes each library in a new directory)
+        h7, e7 = once(copy)
+        os.environ.pop("STBL_IMG_LIB", None)
+        h8, e8 = once(copy)
+    finally:
+        os.environ.pop("STBL_IMG_LIB", None)
+        if lib_env is not None:
+            os.environ["STBL_IMG_LIB"] = lib_env
+    say("prefix_fp.library_path", h8 == "fresh, prefix hit" and e7.fp == e8.fp,
+        f"the engine library at another path: {h7!r}, then {h8!r}; switches {sorted(e8.fp_detail['switches'])}")
 
 
 def check_prune(ckpt):

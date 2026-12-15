@@ -24,10 +24,12 @@ bf16_bits(x) = torch's .to(bfloat16) of finite float32 values: round to nearest,
 norm_bf16(img, ...) = bf16_bits(normalize(img, ...)): a uint8 value has 256 results a plane, computed by normalize and bf16_bits,
 then looked up; patches_bf16 lays them out as the model's patches.
 The passes and the patches run in the engine library's loops (img_resize.cpp: integers only, STBL_IMG_THREADS threads, default 2:
-the preprocessing holds the engine's lock, as torch's resize did with its 2 threads) when libstbl.so (or STBL_IMG_LIB) has them, else in NumPy: the same values either way."""
+the preprocessing holds the engine's lock, as torch's resize did with its 2 threads) when the engine library (STBL_IMG_LIB, else the one
+serve.py loads, else libstbl.so) has them, else in NumPy: the same values either way."""
 import ctypes
 import math
 import os
+import sys
 
 import numpy as np
 
@@ -81,14 +83,17 @@ def aa_weights(in_size, out_size):
 
 
 _C = None
+LIB = None  # the engine library serve.py loads (it sets this), read by every copy of this file through sys.modules["vision_np"]
 
 
 def _clib():
-    """(stbl_img_pass, stbl_img_patches) of STBL_IMG_LIB or the libstbl.so next to this file, or None (NumPy then)"""
+    """(stbl_img_pass, stbl_img_patches) of STBL_IMG_LIB, else of the library serve.py loads (vision_np.LIB: the models' vision_pre.py
+    each run a copy of this file of their own), else of the libstbl.so next to this file; or None (NumPy then)"""
     global _C
     if _C is None:
         _C = False
-        path = os.environ.get("STBL_IMG_LIB") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "libstbl.so")
+        path = (os.environ.get("STBL_IMG_LIB") or getattr(sys.modules.get("vision_np"), "LIB", None)
+                or os.path.join(os.path.dirname(os.path.abspath(__file__)), "libstbl.so"))
         try:
             lib = ctypes.CDLL(path)
             f, g = lib.stbl_img_pass, lib.stbl_img_patches
