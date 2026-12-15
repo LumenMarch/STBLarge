@@ -235,9 +235,14 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     // sparse attention (part 2)
     const int rs = ratio ? pick_ratio(c, il) : 0, last = pos0 + sn - 1;
     const int nmax = std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(ds_of(c)->index_topk, (last + 1) / rs) : 0);
-    stbl_pf_sparse_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window,
-                        ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv, d.kvs, d.picks, ds_of(c)->index_topk, ds_of(c)->index_topk,
-                        rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, (float)(1.0 / sqrt((double)hd)), d.attn_sc, m->st);
+    const float *kv2 = ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv;
+    const float scale = (float)(1.0 / sqrt((double)hd));
+    if (!(pff_tc() && stbl_pf_tc_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks,
+                                      ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale,
+                                      d.attn_sc, m->st)))  // STBL_PF_FAST=4: BF16 MMAs (ops/pf_tc.cu)
+        stbl_pf_sparse_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks,
+                            ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale, d.attn_sc,
+                            m->st);
     pf_mark(m, p, 3);
     stbl_rope_n(d.o, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 1, m->st);
     stbl_act_quant_fp8(d.o, sn * (int)qd, m->st);
