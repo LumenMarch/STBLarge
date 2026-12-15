@@ -6,7 +6,7 @@ usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens, temperature / top_k / top_p / seed),
 one request at a time (the others wait); --parallel N: N at once on a model with sequence slots (serve_conc.py: Qwen3.8-Flash-Next,
-Qwen4-35B-A3B, GLM-5.3-Flash), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
+Qwen4-35B-A3B, GLM-5.3-Flash, Hy4-flash), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
 max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This model's maximum context length is ...");
 --repetition-stop ends a generation that keeps repeating itself. --context-shift (off by default; a request's "context_shift"
 too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from

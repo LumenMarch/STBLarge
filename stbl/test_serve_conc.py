@@ -965,6 +965,17 @@ def queue_and_errors(ckpt):
     except (SystemExit, Exception) as e:  # noqa: BLE001  (past the check, anything the load itself says is not this test's)
         r = f"{type(e).__name__}: {e}"
     say("conc.glm5_next_to_the_load", "has no sequence slots" not in r and bool(opened), r[:200])
+    hy4 = tempfile.mkdtemp(prefix="stbl-test-conc-hy4-")  # Hy4-flash's type: past the check, to the load
+    json.dump({"model_type": "hy_v4_flash"}, open(os.path.join(hy4, "config.json"), "w"))
+    lib = FakeConcLib(ts.Model())
+    opened, real_open = [], lib.stbl_open
+    lib.stbl_open = lambda *x: (opened.append(1), real_open(*x))[1]
+    try:
+        make_conc(hy4, 2, lib=lib)
+        r = "opened"
+    except (SystemExit, Exception) as e:  # noqa: BLE001  (past the check, anything the load itself says is not this test's)
+        r = f"{type(e).__name__}: {e}"
+    say("conc.hy_v4_flash_to_the_load", "has no sequence slots" not in r and bool(opened), r[:200])
 
 
 # ---- the server's other endpoints and options with --parallel: each request equal to alone, and the paths they take
