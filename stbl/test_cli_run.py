@@ -1361,6 +1361,7 @@ def check_trace(ckpt, root, base):
 
 MODEL_PINS = {  # each checkpoint's revision on Hugging Face that the engine was checked with (model.json "revision")
     "deepseek-ai/DeepSeek-V4.1-Flash-1214": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": "1bae0e1088993b9b82de08f59de5be5a34e42170",
     "tencent/Hy4-flash": "09aa8050d4ad90247ce3885f0dcd9ee347133f8d",
     "zai-org/GLM-5.3-Flash": "2e28dddabe14c6e4a89807fba567e656bb434517",
     "local-inference-lab/Qwen3.8-Flash-Next-NVFP4": "7c4f1bc1a2d6847e0cbc01ac6b823f00251de8dd",
@@ -1380,7 +1381,8 @@ def check_pins():
     got = model_pins(model_registry.MODELS)
     say("pins: every model pins the revision it was checked with", got == MODEL_PINS,
         "; ".join(f"{r} {str(got.get(r))[:7]} (want {p[:7]})" for r, p in MODEL_PINS.items() if got.get(r) != p) or f"{len(got)} models")
-    bad = {k: {**v, "revision": None} if k == "deepseek_v41" else v for k, v in model_registry.MODELS.items()}
+    unpin = lambda v: {**v, "variants": [{**x, "revision": None} for x in v["variants"]]} if "variants" in v else {**v, "revision": None}  # noqa: E731
+    bad = {k: unpin(v) if k == "deepseek_v41" else v for k, v in model_registry.MODELS.items()}
     caught("pins: a model.json without its revision", model_pins(bad) != MODEL_PINS, "deepseek_v41 unpinned")
 
 

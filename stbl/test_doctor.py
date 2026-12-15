@@ -112,7 +112,7 @@ def checkpoint(name, model_type, extra_files=(), shards=2, cut=False):
     d = os.path.join(TMP, "models", name)
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "config.json"), "w") as f:
-        json.dump({"model_type": model_type}, f)
+        json.dump({"model_type": model_type, **({"quantization_config": {"quant_method": "fp8"}} if model_type == "deepseek_v41" else {})}, f)
     for p in ["tokenizer.json", *extra_files]:
         os.makedirs(os.path.dirname(os.path.join(d, p)), exist_ok=True)
         open(os.path.join(d, p), "w").close()

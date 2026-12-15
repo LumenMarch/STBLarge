@@ -92,7 +92,7 @@ def variants_part(root):
     hub.errors.LocalEntryNotFoundError = type("LocalEntryNotFoundError", (hub.errors.EntryNotFoundError,), {})
     fetched = {}
     hub.snapshot_download = lambda model, revision=None: fetched.setdefault(model, os.path.join(root, "hf-" + model.replace("/", "--")))
-    cfg = ckpt_dir(root, "hf-config", {"model_type": "deepseek_v41"})  # another repo's config.json: a model this engine runs
+    cfg = ckpt_dir(root, "hf-config", {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fp8"}})  # another repo's config.json: a model this engine runs
     hub.hf_hub_download = lambda model, name, revision=None: os.path.join(cfg, name)
     e = hub.errors = types.ModuleType("huggingface_hub.errors")  # the classes resolve tells apart, as huggingface_hub has them
     e.HfHubHTTPError = type("HfHubHTTPError", (OSError,), {})
@@ -105,7 +105,7 @@ def variants_part(root):
     sys.modules["huggingface_hub"], sys.modules["huggingface_hub.errors"] = hub, hub.errors
     cli.free_gb = lambda path: 1e9  # the sizes here are the real models': the free space is not what is tested
     others = [t for t in R.MODELS if "variants" not in R.MODELS[t]]
-    check("four model.json without variants", sorted(others) == ["deepseek_v41", "glm5_next", "hy_v4_flash", "qwen4_moe"], str(sorted(R.MODELS)))
+    check("three model.json without variants", sorted(others) == ["glm5_next", "hy_v4_flash", "qwen4_moe"], str(sorted(R.MODELS)))
     for t in others:
         v = R.MODELS[t]
         d = ckpt_dir(root, t, {"model_type": t, "architectures": [v["architecture"]], "quantization_config": {"quant_method": "fp8"}})

@@ -102,9 +102,14 @@ def model_files(d, model_type):
         write(os.path.join(d, f), "# a stand-in\n")
 
 
+def config(model_type):
+    """a stand-in config.json: the model_type (DeepSeek-V4.1: with its checkpoints' quantization_config, which picks the variant)"""
+    return json.dumps({"model_type": model_type, **({"quantization_config": {"quant_method": "fp8"}} if model_type == "deepseek_v41" else {})})
+
+
 def model_dir(name, model_type, files=True):
     d = os.path.join(TMP, "models", name)
-    write(os.path.join(d, "config.json"), json.dumps({"model_type": model_type}))
+    write(os.path.join(d, "config.json"), config(model_type))
     if files:
         model_files(d, model_type)
     return d
@@ -116,7 +121,7 @@ def fake_cache(root, repo, model_type, files=True):
     rev = "0123456789abcdef0123456789abcdef01234567"
     base = os.path.join(root, "models--" + repo.replace("/", "--"))
     write(os.path.join(base, "refs", "main"), rev)
-    for f, text in (("config.json", json.dumps({"model_type": model_type})), ("tokenizer.json", "{}"), ("model.safetensors", "x")):
+    for f, text in (("config.json", config(model_type)), ("tokenizer.json", "{}"), ("model.safetensors", "x")):
         write(os.path.join(base, "snapshots", rev, f), text)
     if files:
         model_files(os.path.join(base, "snapshots", rev), model_type)
@@ -366,7 +371,7 @@ def main():
         home, whole = os.path.join(TMP, "home-" + tag), os.path.join(TMP, f"whole-{tag}.txt")
         d = os.path.join(home, "models", "DeepSeek-V4.1-Flash-1214")
         if not cache:
-            for f, text in (("config.json", json.dumps({"model_type": "deepseek_v41"})), ("tokenizer.json", "{}"), ("model.safetensors", "x")):
+            for f, text in (("config.json", config("deepseek_v41")), ("tokenizer.json", "{}"), ("model.safetensors", "x")):
                 write(os.path.join(d, f), text)
         n = len(FAILED)
         case(name, ["run", DS], env={"HOME": home, "HF_HUB_CACHE": cache or os.path.join(TMP, "hub-empty"),

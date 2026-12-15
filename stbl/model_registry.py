@@ -42,8 +42,9 @@ DEFAULT = next((t for t, v in MODELS.items() if v.get("default")), next(iter(MOD
 
 
 def default_dir():
-    """The checkpoint directory without --model: STBL_OFFICIAL, else the default model's."""
-    return os.path.expanduser(os.environ.get("STBL_OFFICIAL", MODELS[DEFAULT]["dir"]))
+    """The checkpoint directory without --model: STBL_OFFICIAL, else the default model's (of several checkpoints, its first)."""
+    m = MODELS[DEFAULT]
+    return os.path.expanduser(os.environ.get("STBL_OFFICIAL", m["variants"][0]["dir"] if "variants" in m else m["dir"]))
 
 
 def model_type(ckpt):
