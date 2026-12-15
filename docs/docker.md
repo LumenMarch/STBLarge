@@ -17,7 +17,7 @@ Two stages: `nvidia/cuda:13.0.3-devel-ubuntu24.04` builds `stbl/libstbl.so`, the
 For a model directory already on the host:
 
 ```sh
-M=/path/to/DeepSeek-V4.1-Flash-1017
+M=/path/to/DeepSeek-V4.1-Flash-1214
 mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge \
   --user "$(id -u):$(id -g)" --ulimit memlock=-1 \
