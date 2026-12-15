@@ -438,6 +438,36 @@ bool pff_mx8(stbl_model *m, const void *w, const void *s, int rows, int k, float
     return true;
 }
 
+// STBL_PF_FAST=4, grouped BF16 GEMMs (a recipe's routed experts): rows q0[g] .. q0[g] + cnt[g] - 1 of y [q][rows] = the BF16 matrix
+// [rows][k] at slot[g] + at times those rows of the inputs (row r of x at xi[r], xi null: at r; rows ldx floats apart), for g < ne;
+// the items' rows together are 0 .. q - 1. The inputs rounded to BF16 into g_pff.x16 (stbl_pf_gather16), one GEMM an item (BF16
+// operands, FP32 accumulation and output), y rounded to BF16 when round_out. False (nothing queued): no cuBLAS handle, or q < 1.
+bool pff_tc_items(stbl_model *m, int ne, const uint8_t *const *slot, uint64_t at, const int *q0, const int *cnt, const float *x, const int *xi,
+                  int ldx, int rows, int k, float *y, int q, bool round_out) {
+    if (!g_pff.h || q < 1) return false;
+    cudaStream_t st = m->st;
+    const size_t xn = (size_t)q * k;
+    if (xn > g_pff.x16_cap) {
+        CK(cudaStreamSynchronize(st));
+        if (g_pff.x16) CK((cudaFree)(g_pff.x16));
+        g_pff.x16_cap = xn * 2;
+        CK((cudaMalloc)(&g_pff.x16, g_pff.x16_cap * 2));  // (the process's, as pff_linear's: not the ledger's; pff_idle frees it)
+    }
+    stbl_pf_gather16(g_pff.x16, x, xi, ldx, k, q, st);
+    const float one = 1.f, zero = 0.f;
+    cublasSetStream(g_pff.h, st);
+    for (int g = 0; g < ne; g++) {
+        if (cnt[g] < 1) continue;
+        const cublasStatus_t rc = cublasGemmEx(g_pff.h, CUBLAS_OP_T, CUBLAS_OP_N, rows, cnt[g], k, &one, slot[g] + at, CUDA_R_16BF, k,
+                                               g_pff.x16 + (size_t)q0[g] * k, CUDA_R_16BF, k, &zero, y + (size_t)q0[g] * rows, CUDA_R_32F, rows,
+                                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (rc != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("STBL_PF_FAST: cuBLAS GEMM failed (status " + std::to_string((int)rc) + ")");
+    }
+    if (round_out) k_pff_round<<<(unsigned)(((size_t)q * rows + 255) / 256), 256, 0, st>>>(y, (size_t)q * rows);
+    g_pff.fast++;
+    return true;
+}
+
 // STBL_PF_FAST_CHECK=N: the first N linears also run the fast path into scratch after the exact one, and a line gives the
 // largest difference between the two outputs against the largest output (the exact outputs are the ones used).
 void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, int n, bool round_out) {
@@ -506,5 +536,9 @@ bool pff_bf16(stbl_model *, const void *, int, int, float *, const float *, int,
 bool pff_wv12(stbl_model *, const void *, const void *, const uint16_t *, int, int, float *, const float *, int, int, bool) { return false; }
 bool pff_f11(stbl_model *, const void *, int, int, float *, const float *, int, int, bool) { return false; }
 bool pff_mx8(stbl_model *, const void *, const void *, int, int, float *, const uint8_t *, const uint8_t *, int, bool) { return false; }
+bool pff_tc_items(stbl_model *, int, const uint8_t *const *, uint64_t, const int *, const int *, const float *, const int *, int, int, int, float *,
+                  int, bool) {
+    return false;
+}
 void pff_check(stbl_model *, const Linear &, const float *, const float *, int, bool) {}
 #endif

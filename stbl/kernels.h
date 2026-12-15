@@ -520,6 +520,8 @@ void stbl_qw_q4_open(const void *w, const void *s, int rows, int k);
 int stbl_qw_q4_take(const void *w, const void *s, const float *x, float *y, int rows, int k, cudaStream_t st);
 // The probe's entry: cfg null derived, else {P blocks a stage (4 or 8), stages (2 .. 6), CTAs a SM (> 0) or -CTAs in all}; 0 if declined.
 int stbl_qw_q4_pipe(const void *w, const void *s, const float *x, float *y, int rows, int k, const int *cfg, cudaStream_t st);
+// STBL_PF_FAST=4 (pf_gather16.cu, linked last): d [q][k] BF16 = x's rows xi[r] (xi null: row r; rows ldx floats apart) rounded to BF16.
+void stbl_pf_gather16(uint16_t *d, const float *x, const int *xi, int ldx, int k, int q, cudaStream_t st);
 
 #ifdef __cplusplus
 }
