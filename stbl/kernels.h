@@ -480,11 +480,34 @@ void stbl_pf_sm121_gu(const void *mats, int nmats, int max_cols, int rows, int k
 void stbl_pf_sm121_mid(float *mid, int count, int max_cols, cudaStream_t st);
 void stbl_pf_sm121_swiglu_mid(float *mid, const float *g, const float *u, const float *weights,
                               float limit, int inter, int rows, int max_cols, cudaStream_t st);
-void stbl_pf_sm121_dn(const void *mats, int nmats, int max_cols, int rows, int k, int tr, const float *mid, cudaStream_t st);
+void stbl_pf_sm121_dn(const void *mats, int nmats, int max_cols, int rows, int k, int tr, const float *mid,
+                      cudaStream_t st);
+int stbl_pf_sm121_moe_batch(int ne, const uint8_t *const *slot,
+                            size_t w0_at, size_t s0_at, size_t w1_at, size_t s1_at, size_t w2_at, size_t s2_at,
+                            const int *q0, const int *cnt, const int *xi, const int *yi, const float *wts,
+                            void *eo, const float *mid_base, float limit, int dim, int inter, cudaStream_t st);
 int stbl_pf_sm121_fp8_linear(float *y, const void *w, const void *s, const float *x, float *p_xqs,
                              int rows, int k, int n, int round_out, int xq_ready, cudaStream_t st);
 int stbl_pf_sm121_fp8_grouped(float *y, const void *w, const void *s, const float *x,
                               int ldx, int ldy, int rows, int k, int n, int round_out, int group_rows, cudaStream_t st);
+int stbl_pf_sm121_engram_fp8(float *y, const void *w, const void *s, const void *eng_raw,
+                             int rows, int erows, int n, int round_out, cudaStream_t st);
+int stbl_pf_sm121_swiglu_fp8(float *y, const void *w, const void *s, const float *g, const float *u,
+                             float limit, int rows, int k, int n, int round_out, cudaStream_t st);
+int stbl_pf_sm121_hc_pre_norm_bf16(float *out, float *pre_out, const void *hb, const float *pre,
+                                   const float *weight, int hc, int dim, float eps, int n_pos, cudaStream_t st);
+int stbl_pf_sm121_hc_post_bf16(void *hb, const float *x, const float *post, const float *comb,
+                               int hc, int dim, int n_pos, cudaStream_t st);
+int stbl_pf_sm121_moe_sum_hc_post_bf16(void *hb, const void *eo, const float *shared, const float *post,
+                                       const float *comb, int hc, int dim, int K, int n_pos, cudaStream_t st);
+int stbl_pf_sm121_hc_mixes_bf16(float *pre, float *post, float *comb, const void *hb, const float *fn,
+                                const float *scale, const float *base, int hc, int dim, int iters,
+                                float norm_eps, float hc_eps, int n_pos, float *part, cudaStream_t st);
+int stbl_pf_sm121_bf16_gemm(float *y, const void *w_bf16, const float *x_f32, int rows, int k, int n, cudaStream_t st);
+int stbl_pf_sm121_bf16_gemm2(float *y0, const void *w0_bf16, float *y1, const void *w1_bf16,
+                             const float *x_f32, int rows, int k, int n, cudaStream_t st);
+int stbl_pf_sm121_index_score(float *score, size_t lds, const float *q, const float *k, const float *w,
+                              const int *n, int maxn, int heads, int gn, cudaStream_t st);
 int stbl_pf_sm121_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                               const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq,
                               const float *sink, int heads, int d, float scale, int win_floor, cudaStream_t st);

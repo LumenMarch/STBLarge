@@ -95,44 +95,319 @@ void row_reap(RowRing &rr, int g) {
     if (rr.bad) throw std::runtime_error("engram row read failed");
 }
 
-// Starts reading batch b (core/row_table.h) in the background, groups first to last, positions in order; the future throws
-// once its threads are done if a read failed.
+// Lightweight RAII io_uring for a short-lived worker thread in row_batch_read (not registered in close_ledger).
+struct BatchUring {
+    int fd = -1;
+    uint8_t *sq = nullptr, *cq = nullptr;
+    size_t sq_len = 0, cq_len = 0, sqes_len = 0;
+    io_uring_sqe *sqes = nullptr;
+    unsigned *sq_tail = nullptr, *sq_mask = nullptr, *sq_arr = nullptr;
+    unsigned *cq_head = nullptr, *cq_tail = nullptr, *cq_mask = nullptr;
+    io_uring_cqe *cqes = nullptr;
+
+    bool init(unsigned entries) {
+        io_uring_params p{};
+        fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+        if (fd < 0) return false;
+        sq_len = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+        cq_len = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
+        sqes_len = p.sq_entries * sizeof(io_uring_sqe);
+        sq = (uint8_t *)mmap(nullptr, sq_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        cq = (uint8_t *)mmap(nullptr, cq_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+        sqes = (io_uring_sqe *)mmap(nullptr, sqes_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+        if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED) {
+            cleanup();
+            return false;
+        }
+        sq_tail = (unsigned *)(sq + p.sq_off.tail);
+        sq_mask = (unsigned *)(sq + p.sq_off.ring_mask);
+        sq_arr = (unsigned *)(sq + p.sq_off.array);
+        cq_head = (unsigned *)(cq + p.cq_off.head);
+        cq_tail = (unsigned *)(cq + p.cq_off.tail);
+        cq_mask = (unsigned *)(cq + p.cq_off.ring_mask);
+        cqes = (io_uring_cqe *)(cq + p.cq_off.cqes);
+        return true;
+    }
+
+    void cleanup() {
+        if (sqes && sqes != MAP_FAILED) munmap(sqes, sqes_len);
+        if (cq && cq != MAP_FAILED) munmap(cq, cq_len);
+        if (sq && sq != MAP_FAILED) munmap(sq, sq_len);
+        if (fd >= 0) close(fd);
+        sqes = nullptr; cq = nullptr; sq = nullptr; fd = -1;
+    }
+
+    ~BatchUring() { cleanup(); }
+};
+
+// Starts reading batch b (core/row_table.h) in the background, groups first to last (finishing each group before the next
+// so layer 1's Engram rows land first), deduplicating identical row IDs within each group and sorting unique reads by file
+// offset across multi-ring io_uring workers (falling back to deduplicated pread if io_uring is disabled/unavailable).
 std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) {
     return std::async(std::launch::async, [b, done] {
-        std::atomic<int> next{0};
-        std::atomic<bool> ok{true};
-        const int items = (int)b.tab.size() * b.n;
-        auto work = [&] {
-            // direct: a row (part 0) or its companion (part 1) is read as the align-aligned blocks around it (no page cache:
-            // a pass's reads land on pages of their own, which filled the headroom and pushed this process into swap); a
-            // failed direct read is read again through the page cache
-            uint8_t *bounce = b.direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
-            for (int t; ok && (t = next++) < items;) {
-                const int g = t / b.n, j = t % b.n;
-                const RowTable &tb = *b.tab[g];
-                const size_t stride = (size_t)tb.bytes[0] + tb.bytes[1];
-                if (b.skip && b.skip[j]) {
-                    memset(b.stage + ((size_t)g * b.ncap + j) * b.rows * stride, 0, (size_t)b.rows * stride);
-                    done[t].store(1);
+        const char *eu = getenv("STBL_ENGRAM_URING");
+        const bool use_uring = (!eu || !eu[0] || atoi(eu) != 0);
+        const int G = (int)b.tab.size(), N = b.n, R = b.rows;
+        const size_t total = (size_t)N * (size_t)R;
+
+        // Probe io_uring availability once per batch (seccomp or disabled kernel falls back cleanly).
+        bool uring_ok = false;
+        if (use_uring && total > 0) {
+            BatchUring probe;
+            uring_ok = probe.init(64);
+        }
+
+        std::vector<int64_t> all_rows(total);
+        std::vector<int32_t> occ_of(total);
+        size_t ht_cap = 16;
+        while (ht_cap < total * 2) ht_cap <<= 1;
+        std::vector<int64_t> ht_key(ht_cap);
+        std::vector<int32_t> ht_val(ht_cap);
+        std::vector<int64_t> uniq_ids;
+        uniq_ids.reserve(total);
+        std::vector<uint32_t> order;
+        order.reserve(total);
+        std::vector<uint8_t> uniq_buf;
+
+        for (int g = 0; g < G; g++) {
+            const RowTable &tb = *b.tab[g];
+            const size_t stride = (size_t)tb.bytes[0] + tb.bytes[1];
+            const int nparts = tb.bytes[1] ? 2 : 1;
+
+            // 1. Compute row IDs for every position in group g across 8 threads.
+            {
+                const int nthr = std::min(8, std::max(1, (N + 255) / 256));
+                std::vector<std::thread> th;
+                th.reserve(nthr);
+                for (int t = 0; t < nthr; t++) {
+                    const int j0 = (int)((size_t)t * N / nthr), j1 = (int)((size_t)(t + 1) * N / nthr);
+                    th.emplace_back([&, j0, j1] {
+                        for (int j = j0; j < j1; j++) {
+                            int64_t *dst = all_rows.data() + (size_t)j * R;
+                            if (b.skip && b.skip[j]) {
+                                for (int r = 0; r < R; r++) dst[r] = -1;
+                            } else {
+                                const std::vector<int64_t> rows = b.rows_of(b.ctx, g, b.first + j);
+                                for (int r = 0; r < R; r++) dst[r] = rows[r];
+                            }
+                        }
+                    });
+                }
+                for (auto &t : th) t.join();
+            }
+
+            // 2. Deduplicate row IDs in a flat open-addressing table and sort unique rows by ID (ascending file offset).
+            std::fill(ht_key.begin(), ht_key.end(), (int64_t)-1);
+            uniq_ids.clear();
+            const size_t mask = ht_cap - 1;
+            for (size_t i = 0; i < total; i++) {
+                const int64_t rid = all_rows[i];
+                if (rid < 0) {
+                    occ_of[i] = -1;
                     continue;
                 }
-                const std::vector<int64_t> rows = b.rows_of(b.ctx, g, b.first + j);
-                bool good = true;
-                for (int r = 0; r < b.rows; r++) {
-                    uint8_t *dst = b.stage + (((size_t)g * b.ncap + j) * b.rows + r) * stride;
-                    if (!row_part_read(tb, 0, (uint64_t)rows[r], dst, bounce, b.align) ||
-                        (tb.bytes[1] && !row_part_read(tb, 1, (uint64_t)rows[r], dst + tb.bytes[0], bounce, b.align)))
-                        good = false;
+                size_t h = ((uint64_t)rid * 0x9e3779b97f4a7c15ULL) >> 12;
+                for (;; h++) {
+                    size_t idx = h & mask;
+                    if (ht_key[idx] == rid) {
+                        occ_of[i] = ht_val[idx];
+                        break;
+                    }
+                    if (ht_key[idx] < 0) {
+                        const int32_t uid = (int32_t)uniq_ids.size();
+                        ht_key[idx] = rid;
+                        ht_val[idx] = uid;
+                        uniq_ids.push_back(rid);
+                        occ_of[i] = uid;
+                        break;
+                    }
                 }
-                if (!good) ok = false;
-                done[t].store(good ? 1 : 2);
             }
-            free(bounce);
-        };
-        std::vector<std::thread> pool;
-        for (int t = 0; t < b.threads; t++) pool.emplace_back(work);
-        for (auto &t : pool) t.join();
-        if (!ok) throw std::runtime_error("row read failed");
+
+            const size_t U = uniq_ids.size();
+            uniq_buf.resize(U * stride);
+            order.resize(U);
+            for (size_t u = 0; u < U; u++) order[u] = (uint32_t)u;
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t c) { return uniq_ids[a] < uniq_ids[c]; });
+
+            // 3. Read all U unique rows into uniq_buf (multi-ring io_uring, or deduplicated pread fallback).
+            std::atomic<bool> ok{true};
+            if (U > 0 && uring_ok) {
+                const int nthr = std::min(8, std::max(1, (int)((U + 255) / 256)));
+                constexpr int kDepth = 128;
+                const uint64_t A = b.align ? b.align : 512;
+                const size_t slot_bytes = std::max<size_t>(4096, (size_t)(2 * A));
+                std::vector<std::thread> pool;
+                pool.reserve(nthr);
+                for (int t = 0; t < nthr; t++) {
+                    const size_t beg = (size_t)t * U / nthr, end = (size_t)(t + 1) * U / nthr;
+                    pool.emplace_back([&, beg, end] {
+                        BatchUring ur;
+                        if (!ur.init(kDepth * 2)) {
+                            uint8_t *bounce = b.direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
+                            for (size_t k = beg; k < end && ok.load(std::memory_order_relaxed); k++) {
+                                const uint32_t u = order[k];
+                                uint8_t *dst = uniq_buf.data() + (size_t)u * stride;
+                                if (!row_part_read(tb, 0, (uint64_t)uniq_ids[u], dst, bounce, A) ||
+                                    (tb.bytes[1] && !row_part_read(tb, 1, (uint64_t)uniq_ids[u], dst + tb.bytes[0], bounce, A)))
+                                    ok.store(false, std::memory_order_relaxed);
+                            }
+                            free(bounce);
+                            return;
+                        }
+                        struct SlotMeta {
+                            uint8_t *dst;
+                            uint32_t off_in_buf;
+                            uint32_t len;
+                            uint32_t need;
+                            int bfd;
+                            uint64_t boff;
+                            bool is_dir;
+                        };
+                        uint8_t *dio_buf = b.direct ? (uint8_t *)aligned_alloc(4096, (size_t)kDepth * slot_bytes) : nullptr;
+                        SlotMeta meta[kDepth];
+                        int free_slots[kDepth];
+                        int nfree = kDepth;
+                        for (int s = 0; s < kDepth; s++) free_slots[s] = s;
+                        const size_t total_ops = (end - beg) * (size_t)nparts;
+                        size_t op = 0;
+                        int inflight = 0;
+                        unsigned tail = *ur.sq_tail;
+                        while ((op < total_ops && ok.load(std::memory_order_relaxed)) || inflight > 0) {
+                            unsigned submitted = 0;
+                            while (op < total_ops && nfree > 0 && ok.load(std::memory_order_relaxed)) {
+                                const size_t k = beg + op / (size_t)nparts;
+                                const int part = (int)(op % (size_t)nparts);
+                                op++;
+                                const uint32_t u = order[k];
+                                const uint64_t row = (uint64_t)uniq_ids[u];
+                                const uint64_t off = tb.at(part, row);
+                                const uint32_t len = tb.bytes[part];
+                                uint8_t *dst = uniq_buf.data() + (size_t)u * stride + (part ? tb.bytes[0] : 0);
+                                const int slot = free_slots[--nfree];
+                                io_uring_sqe *e = &ur.sqes[tail & *ur.sq_mask];
+                                memset(e, 0, sizeof *e);
+                                e->opcode = IORING_OP_READ;
+                                bool use_dir = false;
+                                if (dio_buf && tb.dfd[part] >= 0) {
+                                    const uint64_t a0 = off / A * A;
+                                    const uint64_t a1 = (off + len + A - 1) / A * A;
+                                    if (a1 - a0 <= slot_bytes) {
+                                        use_dir = true;
+                                        e->fd = tb.dfd[part];
+                                        e->off = a0;
+                                        e->addr = (uint64_t)(dio_buf + (size_t)slot * slot_bytes);
+                                        e->len = (uint32_t)(a1 - a0);
+                                        meta[slot] = {dst, (uint32_t)(off - a0), len, (uint32_t)(off + len - a0), tb.fd[part], off, true};
+                                    }
+                                }
+                                if (!use_dir) {
+                                    e->fd = tb.fd[part];
+                                    e->off = off;
+                                    e->addr = (uint64_t)dst;
+                                    e->len = len;
+                                    meta[slot] = {dst, 0, len, len, tb.fd[part], off, false};
+                                }
+                                e->user_data = (uint64_t)slot;
+                                ur.sq_arr[tail & *ur.sq_mask] = tail & *ur.sq_mask;
+                                tail++;
+                                submitted++;
+                                inflight++;
+                            }
+                            if (submitted) __atomic_store_n(ur.sq_tail, tail, __ATOMIC_RELEASE);
+                            unsigned min_comp = (op >= total_ops || !ok.load(std::memory_order_relaxed))
+                                                    ? (unsigned)inflight
+                                                    : (unsigned)std::min(inflight, 16);
+                            for (unsigned left = submitted;;) {
+                                const int r = (int)syscall(__NR_io_uring_enter, ur.fd, left, min_comp,
+                                                           min_comp ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
+                                if (r < 0) {
+                                    if (errno == EINTR || errno == EAGAIN || errno == EBUSY) continue;
+                                    ok.store(false, std::memory_order_relaxed);
+                                    break;
+                                }
+                                if ((unsigned)r >= left) break;
+                                left -= (unsigned)r;
+                            }
+                            unsigned head = *ur.cq_head;
+                            while (head != __atomic_load_n(ur.cq_tail, __ATOMIC_ACQUIRE)) {
+                                const io_uring_cqe &c = ur.cqes[head & *ur.cq_mask];
+                                const int slot = (int)c.user_data;
+                                const SlotMeta &m = meta[slot];
+                                if (c.res > 0) g_io.read(kIoRows, (uint64_t)c.res);
+                                if (m.is_dir) {
+                                    if (c.res >= (int)m.need) {
+                                        memcpy(m.dst, dio_buf + (size_t)slot * slot_bytes + m.off_in_buf, m.len);
+                                    } else if (pread(m.bfd, m.dst, m.len, (off_t)m.boff) == (ssize_t)m.len) {
+                                        g_io.read(kIoRows, m.len);
+                                    } else {
+                                        ok.store(false, std::memory_order_relaxed);
+                                    }
+                                } else if (c.res != (int)m.len) {
+                                    ok.store(false, std::memory_order_relaxed);
+                                }
+                                free_slots[nfree++] = slot;
+                                inflight--;
+                                head++;
+                            }
+                            __atomic_store_n(ur.cq_head, head, __ATOMIC_RELEASE);
+                        }
+                        free(dio_buf);
+                    });
+                }
+                for (auto &th : pool) th.join();
+            } else if (U > 0) {
+                std::atomic<size_t> next{0};
+                const int nthr = std::min(std::max(1, b.threads), (int)((U + 15) / 16));
+                std::vector<std::thread> pool;
+                pool.reserve(nthr);
+                for (int t = 0; t < nthr; t++) {
+                    pool.emplace_back([&] {
+                        uint8_t *bounce = b.direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
+                        for (size_t k; ok.load(std::memory_order_relaxed) && (k = next.fetch_add(16, std::memory_order_relaxed)) < U;) {
+                            const size_t kend = std::min(U, k + 16);
+                            for (size_t i = k; i < kend; i++) {
+                                const uint32_t u = order[i];
+                                uint8_t *dst = uniq_buf.data() + (size_t)u * stride;
+                                if (!row_part_read(tb, 0, (uint64_t)uniq_ids[u], dst, bounce, b.align) ||
+                                    (tb.bytes[1] && !row_part_read(tb, 1, (uint64_t)uniq_ids[u], dst + tb.bytes[0], bounce, b.align)))
+                                    ok.store(false, std::memory_order_relaxed);
+                            }
+                        }
+                        free(bounce);
+                    });
+                }
+                for (auto &th : pool) th.join();
+            }
+
+            // 4. Parallel scatter from uniq_buf into b.stage and publish done[g * N + j].
+            const uint8_t flag = ok.load(std::memory_order_relaxed) ? 1 : 2;
+            {
+                const int nthr = std::min(8, std::max(1, (N + 255) / 256));
+                std::vector<std::thread> th;
+                th.reserve(nthr);
+                for (int t = 0; t < nthr; t++) {
+                    const int j0 = (int)((size_t)t * N / nthr), j1 = (int)((size_t)(t + 1) * N / nthr);
+                    th.emplace_back([&, j0, j1] {
+                        for (int j = j0; j < j1; j++) {
+                            uint8_t *pos_dst = b.stage + ((size_t)g * b.ncap + j) * R * stride;
+                            if (flag == 1) {
+                                if (b.skip && b.skip[j]) {
+                                    memset(pos_dst, 0, (size_t)R * stride);
+                                } else {
+                                    const int32_t *occ = occ_of.data() + (size_t)j * R;
+                                    for (int r = 0; r < R; r++)
+                                        memcpy(pos_dst + (size_t)r * stride, uniq_buf.data() + (size_t)occ[r] * stride, stride);
+                                }
+                            }
+                            done[(size_t)g * N + j].store(flag, std::memory_order_release);
+                        }
+                    });
+                }
+                for (auto &t : th) t.join();
+            }
+            if (flag != 1) throw std::runtime_error("row read failed");
+        }
     });
 }
 

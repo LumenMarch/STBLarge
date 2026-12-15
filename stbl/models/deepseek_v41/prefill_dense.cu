@@ -137,13 +137,30 @@ void DsRecipe::pf_layer(stbl_model *m, PfState &p, int il, int n) {
 }
 
 // Rows j0 .. j0 + sn - 1 of layer il's input: the stream from hb into h (where the drafter reads it), Engram.
+static inline bool ds_hb_fast(const stbl_model *m) {
+    return stbl_pf_sm121_dense() && !m->cl && m->c.hc == 4 && (m->c.dim & 3) == 0 && m->c.dim <= 8192;
+}
+
 void DsRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
     const Layer &l = m->L[il];
     const size_t H = (size_t)c.hc * c.dim;
     const int erows = (ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads;
-    stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
+    const bool hb_fast = ds_hb_fast(m);
+    if (!hb_fast || ds_of(l)->engram >= 0) {
+        stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
+    } else if (m->drafter) {
+        // DSpark's pf_layer_input reads d.h for the last 128 positions on its target layers only.
+        const auto &tg = ds_of(m)->dc.targets;
+        if (std::find(tg.begin(), tg.end(), il) != tg.end()) {
+            const int j_from = std::max(j0, n - std::min(n, 128));
+            if (j_from < j0 + sn) {
+                const int cnt = (j0 + sn) - j_from;
+                stbl_bf16_to_f32_async(d.h + (size_t)(j_from - j0) * H, d.hb + (size_t)j_from * H, (size_t)cnt * H, m->st);
+            }
+        }
+    }
     pf_mark(m, p, 12);
     if (ds_of(l)->engram >= 0) {
         const int li = ds_of(l)->engram;
@@ -154,13 +171,18 @@ void DsRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n
         }
         CK(cudaMemcpyAsync(d.eng_raw, d.eng_stage + ((size_t)li * p.ncap + j0) * erows * 264, (size_t)sn * erows * 264,
                            cudaMemcpyHostToDevice, m->st));
-        stbl_engram_rows(d.eng_vals, d.eng_raw, sn * erows, m->st);
-        pf_linear(m, p, ds_of(l)->eng_kv, d.eng_kv, d.eng_vals, sn, true);
+        if (!(ds_of(l)->eng_kv.type == DT_F8_E4M3 &&
+              stbl_pf_sm121_engram_fp8(d.eng_kv, ds_of(l)->eng_kv.w, ds_of(l)->eng_kv.s, d.eng_raw,
+                                       ds_of(l)->eng_kv.rows, erows, sn, 1, m->st))) {
+            stbl_engram_rows(d.eng_vals, d.eng_raw, sn * erows, m->st);
+            pf_linear(m, p, ds_of(l)->eng_kv, d.eng_kv, d.eng_vals, sn, true);
+        }
         if (p.vl_mask_d)
             stbl_pf_engram_gate_masked(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn,
                                        p.vl_mask_d + j0, m->st);
         else
             stbl_pf_engram_gate(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn, m->st);
+        if (hb_fast) stbl_f32_to_bf16_async(d.hb + (size_t)j0 * H, d.h, (size_t)sn * H, m->st);
         pf_mark(m, p, 13);
     }
 }
@@ -173,14 +195,22 @@ void DsRecipe::pf_ced_kv(stbl_model *m, PfState &p, int il, int j_skip, int n) {
     const Layer &l = m->L[il];
     const int P0 = m->pos, hd = ds_of(c)->head_dim, S = p.sub;
     const size_t H = (size_t)c.hc * c.dim;
+    const bool hb_fast = ds_hb_fast(m);
     float *compk = d.compk + (size_t)8 * hd;
     for (int j0 = 0; j0 < j_skip; j0 += S) {
         const int sn = std::min(S, j_skip - j0), pos0 = P0 + j0;
-        stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
-        pf_mark(m, p, 12);
-        stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
-        stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[0], sn, c.dim, c.eps, m->st);
-        pf_mark(m, p, 0);
+        if (hb_fast) {
+            pf_mark(m, p, 12);
+            stbl_pf_sm121_hc_pre_norm_bf16(p.xn, nullptr, d.hb + (size_t)j0 * H, d.pre_mix + (size_t)j0 * c.hc,
+                                           ds_of(l)->norm[0], c.hc, c.dim, c.eps, sn, m->st);
+            pf_mark(m, p, 0);
+        } else {
+            stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
+            pf_mark(m, p, 12);
+            stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
+            stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[0], sn, c.dim, c.eps, m->st);
+            pf_mark(m, p, 0);
+        }
         pf_linear(m, p, ds_of(l)->comp_wkv, compk + (size_t)j0 * hd, p.xn, sn, true);
         pf_mark(m, p, 1);
         float *lat = ds_of(l)->comp_kv + (size_t)pos0 * hd;
@@ -208,13 +238,24 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     const size_t H = (size_t)c.hc * c.dim, qd = (size_t)ds_of(c)->heads * ds_of(c)->head_dim;
     const float *rope_t = ratio ? ds_of(m)->rope_comp : ds_of(m)->rope_plain;
     float *compk = d.compk + (size_t)8 * hd, *compg = d.compg + (size_t)8 * hd;  // row j: position P0 + j
-    stbl_pf_hc_mixes(d.pre_attn, d.post, d.comb, d.h, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], c.hc, c.dim,
-                     ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, sn, d.part, m->st);
-    pf_mark(m, p, 14);
-    stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
-    if (m->dump_attn) pf_dump_bf16(m, m->dump_attn, il, sn, pos0, d.t0, nullptr, 0);
-    stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[0], sn, c.dim, c.eps, m->st);
-    pf_mark(m, p, 0);
+    const bool hb_fast = ds_hb_fast(m);
+    if (hb_fast) {
+        stbl_pf_sm121_hc_mixes_bf16(d.pre_attn, d.post, d.comb, d.hb + (size_t)j0 * H, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0],
+                                    ds_of(l)->hc_base[0], c.hc, c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, sn, d.part, m->st);
+        pf_mark(m, p, 14);
+        stbl_pf_sm121_hc_pre_norm_bf16(p.xn, m->dump_attn ? d.t0 : nullptr, d.hb + (size_t)j0 * H, d.pre_mix + (size_t)j0 * c.hc,
+                                       ds_of(l)->norm[0], c.hc, c.dim, c.eps, sn, m->st);
+        if (m->dump_attn) pf_dump_bf16(m, m->dump_attn, il, sn, pos0, d.t0, nullptr, 0);
+        pf_mark(m, p, 0);
+    } else {
+        stbl_pf_hc_mixes(d.pre_attn, d.post, d.comb, d.h, ds_of(l)->hc_fn[0], ds_of(l)->hc_scale[0], ds_of(l)->hc_base[0], c.hc, c.dim,
+                         ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, sn, d.part, m->st);
+        pf_mark(m, p, 14);
+        stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
+        if (m->dump_attn) pf_dump_bf16(m, m->dump_attn, il, sn, pos0, d.t0, nullptr, 0);
+        stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[0], sn, c.dim, c.eps, m->st);
+        pf_mark(m, p, 0);
+    }
     // attention products (attention() part 0)
     float *kvs = d.kvs + (size_t)j0 * hd;
     pf_linear(m, p, ds_of(l)->wq_a, d.t0, p.xn, sn, true);
@@ -297,17 +338,29 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     pf_linear(m, p, ds_of(l)->wo_b, p.sub_out, d.low, sn, true);
     pf_mark(m, p, 17);
     // the FFN input
-    stbl_hc_post_n(d.res, p.sub_out, d.h, d.post, d.comb, c.hc, c.dim, sn, m->st);
-    pf_mark(m, p, 18);
-    stbl_pf_hc_mixes(d.pre_ffn + (size_t)j0 * c.hc, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc,
-                     d.res, ds_of(l)->hc_fn[1], ds_of(l)->hc_scale[1], ds_of(l)->hc_base[1], c.hc, c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, sn,
-                     d.part, m->st);
-    pf_mark(m, p, 19);
-    stbl_hc_pre_n(d.t0, d.res, d.pre_attn, c.hc, c.dim, sn, m->st);
-    stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[1], sn, c.dim, c.eps, m->st);
-    pf_mark(m, p, 20);
-    stbl_f32_to_bf16_async(d.hb + (size_t)j0 * H, d.res, (size_t)sn * H, m->st);  // hb now holds res
-    pf_mark(m, p, 8);
+    if (hb_fast) {
+        stbl_pf_sm121_hc_post_bf16(d.hb + (size_t)j0 * H, p.sub_out, d.post, d.comb, c.hc, c.dim, sn, m->st);
+        pf_mark(m, p, 18);
+        stbl_pf_sm121_hc_mixes_bf16(d.pre_ffn + (size_t)j0 * c.hc, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc,
+                                    d.hb + (size_t)j0 * H, ds_of(l)->hc_fn[1], ds_of(l)->hc_scale[1], ds_of(l)->hc_base[1], c.hc, c.dim,
+                                    ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, sn, d.part, m->st);
+        pf_mark(m, p, 19);
+        stbl_pf_sm121_hc_pre_norm_bf16(p.xn, nullptr, d.hb + (size_t)j0 * H, d.pre_attn, ds_of(l)->norm[1], c.hc, c.dim, c.eps, sn, m->st);
+        pf_mark(m, p, 20);
+        pf_mark(m, p, 8);
+    } else {
+        stbl_hc_post_n(d.res, p.sub_out, d.h, d.post, d.comb, c.hc, c.dim, sn, m->st);
+        pf_mark(m, p, 18);
+        stbl_pf_hc_mixes(d.pre_ffn + (size_t)j0 * c.hc, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc,
+                         d.res, ds_of(l)->hc_fn[1], ds_of(l)->hc_scale[1], ds_of(l)->hc_base[1], c.hc, c.dim, ds_of(c)->sinkhorn, c.eps, ds_of(c)->hc_eps, sn,
+                         d.part, m->st);
+        pf_mark(m, p, 19);
+        stbl_hc_pre_n(d.t0, d.res, d.pre_attn, c.hc, c.dim, sn, m->st);
+        stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[1], sn, c.dim, c.eps, m->st);
+        pf_mark(m, p, 20);
+        stbl_f32_to_bf16_async(d.hb + (size_t)j0 * H, d.res, (size_t)sn * H, m->st);  // hb now holds res
+        pf_mark(m, p, 8);
+    }
 }
 
 // The routed experts' input (FP8 per 32) into p.xq, which the shared expert (FP8 w1, w3, w2) reads too.
@@ -325,8 +378,12 @@ void DsRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     }
     pf_linear(m, p, l.sh_w1, d.moe_g_s, xq, sn, true, true);
     pf_linear(m, p, l.sh_w3, d.moe_u_s, xq, sn, true, true);
-    stbl_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, 1.f, c.swiglu_limit, sn * c.inter, m->st);
-    pf_linear(m, p, l.sh_w2, p.shared + (size_t)j0 * c.dim, d.moe_mid_s, sn, true);
+    if (!(l.sh_w2.type == DT_F8_E4M3 &&
+          stbl_pf_sm121_swiglu_fp8(p.shared + (size_t)j0 * c.dim, l.sh_w2.w, l.sh_w2.s, d.moe_g_s, d.moe_u_s,
+                                   c.swiglu_limit, l.sh_w2.rows, c.inter, sn, 1, m->st))) {
+        stbl_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, 1.f, c.swiglu_limit, sn * c.inter, m->st);
+        pf_linear(m, p, l.sh_w2, p.shared + (size_t)j0 * c.dim, d.moe_mid_s, sn, true);
+    }
     pf_mark(m, p, 10);
 }
 
@@ -346,6 +403,11 @@ void DsRecipe::pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
     const size_t H = (size_t)c.hc * c.dim;
+    if (ds_hb_fast(m) && !p.dump) {
+        stbl_pf_sm121_hc_post_bf16(d.hb + (size_t)j0 * H, p.sub_out, d.post2 + (size_t)j0 * c.hc,
+                                   d.comb2 + (size_t)j0 * c.hc * c.hc, c.hc, c.dim, sn, m->st);
+        return;
+    }
     stbl_bf16_to_f32_async(d.res, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
     stbl_hc_post_n(d.h, p.sub_out, d.res, d.post2 + (size_t)j0 * c.hc, d.comb2 + (size_t)j0 * c.hc * c.hc, c.hc,
                    c.dim, sn, m->st);
@@ -354,6 +416,15 @@ void DsRecipe::pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) {
         std::vector<float> hv = to_host(m, d.h, (int)(sn * H));
         fwrite(hv.data(), 4, hv.size(), p.dump);
     }
+}
+
+bool DsRecipe::pf_moe_back(stbl_model *m, PfState &p, int il, int j0, int sn, const void *eo, const float *shared, int K) {
+    const Cfg &c = m->c;
+    if (!ds_hb_fast(m) || p.dump) return false;
+    DsPf &d = ds_of(m)->pf;
+    const size_t H = (size_t)c.hc * c.dim;
+    return stbl_pf_sm121_moe_sum_hc_post_bf16(d.hb + (size_t)j0 * H, eo, shared, d.post2 + (size_t)j0 * c.hc,
+                                              d.comb2 + (size_t)j0 * c.hc * c.hc, c.hc, c.dim, K, sn, m->st) != 0;
 }
 
 void DsRecipe::pf_layer_end(stbl_model *m, PfState &p, int il) {
@@ -388,6 +459,14 @@ void DsRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
 // (MXFP4 codes with their E8M0 scales, as in the slot), SwiGLU times the routing weights, FP8 quantization, down into p.eo.
 void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
     const Cfg &c = m->c;
+    if (stbl_pf_sm121_moe() &&
+        stbl_pf_sm121_moe_batch(b.ne, b.slot,
+                                xs.seg[0].at, xs.seg[0].scale_at,
+                                xs.seg[1].at, xs.seg[1].scale_at,
+                                xs.seg[2].at, xs.seg[2].scale_at,
+                                b.q0, b.cnt, p.xi, p.yi, p.wts, p.eo, p.mid, limit, c.dim, c.inter, st)) {
+        return;
+    }
     std::vector<PfMatH> gu, dn;
     for (int g = 0; g < b.ne; g++) {
         const uint8_t *w = b.slot[g];

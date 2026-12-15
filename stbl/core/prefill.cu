@@ -26,9 +26,9 @@ void pf_alloc(stbl_model *m, PfState &p, int N_, uint8_t *base) {
     p.wts = a.dev(p.pairs_cap);
     p.xi = a.devi(p.pairs_cap);
     p.yi = a.devi(p.pairs_cap);
-    a.host(p.wts_h, p.pairs_cap * sizeof(float));
-    a.host(p.xi_h, p.pairs_cap * sizeof(int));
-    a.host(p.yi_h, p.pairs_cap * sizeof(int));
+    a.host(p.wts_h, 2 * (size_t)p.pairs_cap * sizeof(float));
+    a.host(p.xi_h, 2 * (size_t)p.pairs_cap * sizeof(int));
+    a.host(p.yi_h, 2 * (size_t)p.pairs_cap * sizeof(int));
     const size_t mb = (size_t)stbl_pf_mat_bytes() * p.mats_cap;
     a.host(p.mats_h, mb);
     p.mats_d = (uint8_t *)a.raw(mb);

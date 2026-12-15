@@ -140,6 +140,10 @@ class Recipe {
     // pass); the core writes the last positions' rows into the entry after the layer (pf_write_state).
     virtual const float *pf_rows(stbl_model *m, PfState &p, int il, const StateEntry &s) { return nullptr; }
     virtual void pf_back(stbl_model *m, PfState &p, int il, int j0, int sn) = 0;
+    // Optional fused moe_sum + pf_back (when c.xw == c.dim, no per-output weights/ids): returns true if handled.
+    virtual bool pf_moe_back(stbl_model *m, PfState &p, int il, int j0, int sn, const void *eo, const float *shared, int K) {
+        return false;
+    }
     // A dense layer (layer_kind kDense) in the layer-wise prefill, when pf_dense_layers(): per sub-chunk after pf_front, its FFN
     // on p.xn [sn][dim] into p.shared rows j0.. (bit for bit dense_ffn's); no routers, no routed experts; the core copies the
     // rows into p.sub_out for pf_back. Without pf_dense_layers() the load refuses the prefill for a model with dense layers.

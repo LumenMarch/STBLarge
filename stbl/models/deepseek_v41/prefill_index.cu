@@ -33,9 +33,14 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
                                ds_of(c)->index_topk, ds_of(c)->window, m->st);
             continue;
         }
-        if (maxn > ds_of(c)->index_topk)
-            stbl_pf_index_score(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih,
-                                nd, maxn, ds_of(c)->ih, gn, m->st);
+        if (maxn > ds_of(c)->index_topk) {
+            if (!(ds_of(c)->idim == 128 &&
+                  stbl_pf_sm121_index_score(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim,
+                                            ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn,
+                                            ds_of(c)->ih, gn, m->st)))
+                stbl_pf_index_score(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k,
+                                    d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn, ds_of(c)->ih, gn, m->st);
+        }
         if (maxm > 0) {
             if (!d.ckeep) throw std::runtime_error("prefill: no candidate buffers");
             CK(cudaMemcpyAsync(md, mh, gn * sizeof(int), cudaMemcpyHostToDevice, m->st));

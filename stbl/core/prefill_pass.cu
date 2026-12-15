@@ -211,15 +211,31 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     const std::vector<float> xh = to_host(m, p.xn, sn * c.dim);
                     dbg_x.insert(dbg_x.end(), xh.begin(), xh.end());
                 }
-                if (l.gate16) stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
-                else stbl_pf_strided(p.router, l.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
-                route_scores(c.router, p.router, sn * E, m->st);
-                CK(cudaMemcpyAsync(p.scores_h + (size_t)j0 * E, p.router, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
-                if (il + 1 < c.layers && j0 + sn > nx_j0) {  // the next layer's router on this input: which of its experts to read ahead
-                    const Layer &nx = m->L[il + 1];
-                    if (nx.gate16) stbl_pf_strided(p.router2, nx.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
-                    else stbl_pf_strided(p.router2, nx.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
+                const bool want_nx = (il + 1 < c.layers && j0 + sn > nx_j0);
+                if (want_nx && l.gate16 && m->L[il + 1].gate16 &&
+                    stbl_pf_sm121_bf16_gemm2(p.router, l.gate16, p.router2, m->L[il + 1].gate16, p.xn, E, c.dim, sn, m->st)) {
+                    route_scores(c.router, p.router, sn * E, m->st);
+                    CK(cudaMemcpyAsync(p.scores_h + (size_t)j0 * E, p.router, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
                     CK(cudaMemcpyAsync(p.scores2_h + (size_t)j0 * E, p.router2, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
+                } else {
+                    if (l.gate16) {
+                        if (!stbl_pf_sm121_bf16_gemm(p.router, l.gate16, p.xn, E, c.dim, sn, m->st))
+                            stbl_pf_strided(p.router, l.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
+                    } else {
+                        stbl_pf_strided(p.router, l.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
+                    }
+                    route_scores(c.router, p.router, sn * E, m->st);
+                    CK(cudaMemcpyAsync(p.scores_h + (size_t)j0 * E, p.router, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
+                    if (want_nx) {  // the next layer's router on this input: which of its experts to read ahead
+                        const Layer &nx = m->L[il + 1];
+                        if (nx.gate16) {
+                            if (!stbl_pf_sm121_bf16_gemm(p.router2, nx.gate16, p.xn, E, c.dim, sn, m->st))
+                                stbl_pf_strided(p.router2, nx.gate16, 1, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
+                        } else {
+                            stbl_pf_strided(p.router2, nx.gate_w, 0, nullptr, p.xn, c.dim, E, E, c.dim, sn, 0, 0, m->st);
+                        }
+                        CK(cudaMemcpyAsync(p.scores2_h + (size_t)j0 * E, p.router2, (size_t)sn * E * 4, cudaMemcpyDeviceToHost, m->st));
+                    }
                 }
                 pf_mark(m, p, 9);
                 m->recipe->pf_shared(m, p, il, j0, sn);
@@ -315,6 +331,20 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             std::vector<char> ran(E, 0);  // a short pool's batches: experts already run (and their pool slots freed)
             const ExpertOp &xo = *L.xop;
             // work items: an expert's (position, rank) pairs in slices of at most 2048, so no item outgrows the pair buffers
+            const bool async_pipe = stbl_pf_sm121_moe() && strcmp(m->recipe->name(), "deepseek_v41") == 0 && !p.dump;
+            cudaEvent_t ev_copy[2] = {nullptr, nullptr};
+            if (async_pipe) {
+                CK(cudaEventCreateWithFlags(&ev_copy[0], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&ev_copy[1], cudaEventDisableTiming));
+            }
+            struct EvGuard {
+                cudaEvent_t *ev;
+                ~EvGuard() {
+                    if (ev[0]) cudaEventDestroy(ev[0]);
+                    if (ev[1]) cudaEventDestroy(ev[1]);
+                }
+            } ev_guard{ev_copy};
+            int pipe_no = 0;
             auto run = [&](const std::vector<int> &es) {
                 std::vector<std::tuple<int, int, int>> items;  // expert, first pair, pairs
                 for (int e : es)
@@ -336,8 +366,17 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         }
                     }
                     if (p.timing) p.read_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
-                    CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
-                    p.mats_used = 0;
+                    int slot = 0;
+                    if (async_pipe) {
+                        slot = pipe_no & 1;
+                        if (pipe_no >= 2) CK(cudaEventSynchronize(ev_copy[slot]));
+                    } else {
+                        CK(cudaStreamSynchronize(m->st));  // the pinned pair arrays are rewritten
+                        p.mats_used = 0;
+                    }
+                    int *xi_h = p.xi_h + (size_t)slot * p.pairs_cap;
+                    int *yi_h = p.yi_h + (size_t)slot * p.pairs_cap;
+                    float *wts_h = p.wts_h + (size_t)slot * p.pairs_cap;
                     // the pairs: input row (position), output row (position * K + rank), routing weight; the ExpertOp's batch
                     std::vector<const uint8_t *> gslot;
                     std::vector<int> gq0, gcnt;
@@ -346,13 +385,17 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         gslot.push_back(wslot[e]), gq0.push_back(q), gcnt.push_back(cnt);
                         for (int t = a0; t < a0 + cnt; t++) {
                             const auto [j, i] = by[e][t];
-                            p.xi_h[q] = j, p.yi_h[q] = j * K + i, p.wts_h[q] = wpair[(size_t)j * K + i];
+                            xi_h[q] = j, yi_h[q] = j * K + i, wts_h[q] = wpair[(size_t)j * K + i];
                             q++;
                         }
                     }
-                    CK(cudaMemcpyAsync(p.xi, p.xi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
-                    CK(cudaMemcpyAsync(p.yi, p.yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
-                    CK(cudaMemcpyAsync(p.wts, p.wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
+                    CK(cudaMemcpyAsync(p.xi, xi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
+                    CK(cudaMemcpyAsync(p.yi, yi_h, q * sizeof(int), cudaMemcpyHostToDevice, m->st));
+                    CK(cudaMemcpyAsync(p.wts, wts_h, q * sizeof(float), cudaMemcpyHostToDevice, m->st));
+                    if (async_pipe) {
+                        CK(cudaEventRecord(ev_copy[slot], m->st));
+                        pipe_no++;
+                    }
                     const ExpertBatch b{(int)grp.size(), widest, q, gslot.data(), gq0.data(), gcnt.data()};
                     xo.batch(m, p, L.xs, b, c.swiglu_limit, m->st);
                 }
@@ -531,6 +574,10 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 const int sn = std::min(S, n - j0);
                 const float *wo = L.xop->at == WeightAt::kOnOutput ? wpair.data() + (size_t)j0 * K : nullptr;  // kOnOutput
                 const int *ids = pids.empty() ? nullptr : pids.data() + (size_t)j0 * K;
+                if (c.xw == c.dim && !wo && !ids &&
+                    m->recipe->pf_moe_back(m, p, il, j0, sn, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, K)) {
+                    continue;
+                }
                 if (c.xw == c.dim) {
                     op_sum(*l.xop, p.sub_out, nullptr, p.eo + (size_t)j0 * K * c.xw, p.shared + (size_t)j0 * c.dim, wo, ids, sn, K, c.xw, m->st);
                 } else {  // LatentMoE: the sum at the experts' width, then the recipe's combine (as moe_sum and expert_combine)
