@@ -333,7 +333,8 @@ def main():
         parts.append({"type": "text", "text": a.prompt})
         messages = ([{"role": "system", "content": a.system}] if a.system else []) + [{"role": "user", "content": parts}]
         prompt_text, media = fmt.chat.E.encode_messages(messages, thinking_mode="chat", return_multi_modal_data=True)
-        base_ids = tok.encode(prompt_text)
+        # an encoder that tokenizes its own prompts (chat.py prompt_ids: control tokens only where the template writes them)
+        base_ids = fmt.chat.prompt_ids(prompt_text) if fmt.native_ids else tok.encode(prompt_text)
         images_rec = (media or {}).get("images") or []
         ids, img_iter = [], iter(images_rec)
         for t_id in base_ids:
