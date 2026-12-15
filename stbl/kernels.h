@@ -244,6 +244,15 @@ size_t stbl_pf_attn_scores_per_query(void);
 int stbl_pf_tc_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs, const int *picks, int pstride,
                     int ktop, int ratio, int first, int z0, int nq, int n_idx_max, const float *sink, int heads, int d, float scale, float *sc,
                     cudaStream_t st);
+// STBL_PF_FAST=4, DeepSeek-V4.1's routed experts on block-scaled FP8 MMAs (models/deepseek_v41/kernels_pftcx.cu): the buffers' bytes for
+// passes of N positions and `pairs` pairs, and where they are (pf_alloc; base null: nothing); the experts' input rows j0 .. j0 + sn - 1
+// (xq: p.xq + j0 * dim) into its codes; a group (ExpertBatch, at: the slot offsets of gate, up, down codes and scales) into eo, or 0
+// (nothing queued) for a shape it does not take.
+size_t stbl_pf_tcx_bytes(int N, int pairs, int dim, int inter);
+void stbl_pf_tcx_bufs(void *base, int N, int pairs, int dim, int inter);
+void stbl_pf_tcx_in(const float *xq, int j0, int sn, int dim, cudaStream_t st);
+int stbl_pf_tcx_experts(const uint8_t *const *slot, const int *q0, const int *cnt, int ne, int widest, int q, const uint64_t *at, const int *xi,
+                        const int *yi, const float *wts, void *eo, int dim, int inter, float limit, cudaStream_t st);
 // stbl_rope_n with row y at table position p0 + y * pstep.
 void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,
                   int inverse, cudaStream_t st);
