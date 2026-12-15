@@ -788,6 +788,14 @@ class Engine:
         for name, (args, res) in sig.items():
             f = getattr(lib, name)
             f.argtypes, f.restype = args, res
+        if hasattr(lib, "stbl_prefill_progress") and hasattr(lib, "stbl_prefill_progress_reset"):
+            lib.stbl_prefill_progress.argtypes, lib.stbl_prefill_progress.restype = [V], ctypes.c_int64
+            lib.stbl_prefill_progress_reset.argtypes, lib.stbl_prefill_progress_reset.restype = [V], None
+            self._pf_prog_get = lambda: int(lib.stbl_prefill_progress(self.m))
+            self._pf_prog_reset = lambda: lib.stbl_prefill_progress_reset(self.m)
+        else:
+            self._pf_prog_get = lambda: 0
+            self._pf_prog_reset = lambda: None
         try:  # a library from before stbl_logit_at / stbl_top1 has none: the lenient knob then takes the full logits
             self.logit_at, self.top1 = lib.stbl_logit_at, lib.stbl_top1
             self.logit_at.argtypes, self.logit_at.restype = [V, I, V, V, V], I
@@ -856,6 +864,7 @@ class Engine:
         self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
         self.vis = None  # the model's images (models/<model_type>/vision_serve.py Images), made by the first image request
         self.gen_running, self.prefill_active, self.stored_bytes_snap = 0, False, 0  # lock-free /metrics gauges
+        self.pf_t0 = 0.0
         self.disk_budget = self.store.spill.budget if self.store.spill else 0
         self.disk_bytes_snap, self.disk_sessions_snap = 0, 0
         self.meta_info = self._build_meta_info(a)
@@ -1327,7 +1336,11 @@ class Engine:
             self.vis.feed(todo, imgs)
         ck_s = 0.0
         self.pf_alive, self.pf_stream = alive, stream  # a long prefill goes in pieces, alive() asked between them
-        self.prefill_active = True
+        with self.mets.lock:
+            self._pf_prog_reset()
+            self.pf_t0 = t0
+            self.prefill_active = True
+        prefill_committed = False
         try:
             if marks:
                 prev = 0
@@ -1365,11 +1378,27 @@ class Engine:
             sess.imgs = all_imgs  # those not wholly fed: their features again with the next turn (todo)
             if todo:
                 self.vis.done(self.pos())
+            prefill_committed = True
             return self.prefill_stopped(sess, feed, ids, pos0, fed_before, time.time() - t0, ck_s)
         finally:
-            self.prefill_active = False
             self.pf_alive, self.pf_stream = None, False
-        pre_s = time.time() - t0
+            if not prefill_committed:
+                pre_s_fin = time.time() - t0
+                if "out" in locals():
+                    with self.mets.lock:
+                        self.counters["prompt_tokens"] += len(feed)
+                        self.counters["cached_tokens"] += max(0, pos0 - fed_before)
+                        self.counters["prefill_s"] += pre_s_fin
+                        self.prefill_active = False
+                        self.pf_t0 = 0.0
+                        self._pf_prog_reset()
+                    prefill_committed = True
+                else:
+                    with self.mets.lock:
+                        self.prefill_active = False
+                        self.pf_t0 = 0.0
+                        self._pf_prog_reset()
+        pre_s = pre_s_fin
         if self.req_t0 is not None:  # the request's first token
             self.mets.observe("time_to_first_token_seconds", time.time() - self.req_t0)
             self.req_t0 = None
@@ -1445,12 +1474,9 @@ class Engine:
                 if v is not None:
                     self.mets.observe(name, v)
             h1, m1 = self.misses()
-            c = self.counters  # for /metrics
+            c = self.counters  # for /metrics (prompt_tokens/cached_tokens/prefill_s were already committed when prefill finished)
             with self.mets.lock:
-                c["prompt_tokens"] += len(feed)
-                c["cached_tokens"] += max(0, pos0 - fed_before)
                 c["gen_tokens"] += len(out)
-                c["prefill_s"] += pre_s
                 c["decode_s"] += dec_s
                 self.gen_running = 0
                 committed = True
@@ -1493,6 +1519,9 @@ class Engine:
             c["prompt_tokens"] += k
             c["cached_tokens"] += max(0, pos0 - fed_before)
             c["prefill_s"] += pre_s
+            self.prefill_active = False
+            self.pf_t0 = 0.0
+            self._pf_prog_reset()
         self._snap_store()
         log(f"{sess.sid}: stopped in the prefill after {k} of {len(feed)} tokens")
         st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before, "prefill_tokens": k, "prefill_s": round(pre_s, 3),
@@ -2623,6 +2652,10 @@ class Handler(BaseHTTPRequestHandler):
             cached_tok = c["cached_tokens"]
             gen_tok = c["gen_tokens"]
             gen_run = e.gen_running
+            prefill_act = e.prefill_active
+            pf_run = getattr(e, "_pf_prog_get", lambda: 0)() if prefill_act else 0
+            pf_t0 = getattr(e, "pf_t0", 0.0)
+            pf_run_s = max(0.0, time.time() - pf_t0) if (prefill_act and pf_t0 > 0.0) else 0.0
             prefill_s = c["prefill_s"]
             decode_s = c["decode_s"]
         rows = [("requests_total", "counter", "POST requests taken", c["requests"]),
@@ -2630,7 +2663,9 @@ class Handler(BaseHTTPRequestHandler):
                 ("prompt_tokens_cached_total", "counter", "prompt tokens reused from saved sessions and prefixes", cached_tok),
                 ("generation_tokens_total", "counter", "tokens generated", gen_tok),
                 ("generation_tokens_running", "gauge", "tokens generated so far in the in-flight request", gen_run),
-                ("prefill_active", "gauge", "1 while a request is prefilling, else 0", 1 if e.prefill_active else 0),
+                ("prefill_active", "gauge", "1 while a request is prefilling, else 0", 1 if prefill_act else 0),
+                ("prefill_tokens_running", "gauge", "prompt tokens prefilled so far in the in-flight request", pf_run),
+                ("prefill_seconds_running", "gauge", "elapsed seconds of the in-flight prefill", round(pf_run_s, 3)),
                 ("prefill_seconds_total", "counter", "seconds spent prefilling", round(prefill_s, 3)),
                 ("decode_seconds_total", "counter", "seconds spent decoding", round(decode_s, 3)),
                 ("last_decode_tokens_per_second", "gauge", "decode speed of the last request", round(e.last_tok_s, 3)),

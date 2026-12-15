@@ -68,6 +68,9 @@ int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap);
 int stbl_state_load(stbl_model *m, const void *src, size_t len);
 // The next position (the sequence length).
 int stbl_pos(const stbl_model *m);
+// Live in-flight prefill progress (tokens completed across layers/passes) and reset (lock-free, relaxed atomic).
+int64_t stbl_prefill_progress(const stbl_model *m);
+void stbl_prefill_progress_reset(stbl_model *m);
 // Expert cache manifest: keys (layer << 32 | expert; draft blocks after the layers) of the cached experts, the most used
 // first; writes up to cap and returns the count. stbl_cache_warm reads the listed experts that are not cached into free slots
 // (it never evicts) and returns how many it read (0 when the cache is full), or -1; the output does not depend on it.

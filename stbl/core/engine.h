@@ -72,6 +72,7 @@ struct stbl_model {
     int ev_long = 0, ev_long_tail = 4096, ev_tail0 = 0;
     double ev_long_half = 256, ev_half0 = 128;
     int64_t ev_long_from = 0;
+    std::atomic<int64_t> pf_prog{0};  // live in-flight prefill progress (tokens completed across layers/passes)
     bool ev_long_on = false;
     uint64_t ev_long_switches = 0;
     double ev_scan_ms = 0;               // take_slot: host time in the tail scan, scans, slots looked at

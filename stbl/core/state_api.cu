@@ -26,6 +26,10 @@ int stbl_state_load(stbl_model *m, const void *src, size_t len) {
 
 int stbl_pos(const stbl_model *m) { return m->pos; }
 
+int64_t stbl_prefill_progress(const stbl_model *m) { return m->pf_prog.load(std::memory_order_relaxed); }
+
+void stbl_prefill_progress_reset(stbl_model *m) { m->pf_prog.store(0, std::memory_order_relaxed); }
+
 int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap) {
     const std::vector<uint64_t> k = cache_keys(m);
     if (keys) std::copy(k.begin(), k.begin() + std::min<size_t>(k.size(), (size_t)std::max(cap, 0)), keys);

@@ -29,7 +29,8 @@ __attribute__((noinline)) int pf_screened(stbl_model *m, const float *x) {
 
 // One pass: positions m->pos .. m->pos + n - 1. Returns the greedy token after the last; logits (if given) its logits.
 // rem_after / done_before: tokens of the enclosing prefill() call after / before this pass (for CED tail anchoring).
-int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_out, int rem_after = 0, int done_before = 0) {
+int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_out, int rem_after = 0, int done_before = 0,
+            int64_t prog_base = 0) {
     const Cfg &c = m->c;
     const int P0 = m->pos, S = p.sub, E = c.experts, K = c.topk;
     p.t_last = std::chrono::steady_clock::now();
@@ -540,6 +541,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             }
             m->recipe->pf_layer_end(m, p, il);
             pf_mark(m, p, 11);
+            m->pf_prog.store(prog_base + (int64_t)done_before + (int64_t)n * (il + 1) / c.layers, std::memory_order_relaxed);
         }
         p.ced_win_floor = 0;
     } catch (...) {
@@ -622,12 +624,14 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     if (m->pos + n > m->ctx) throw std::runtime_error("context full");
     for (int j = 0; j < n; j++)
         if (tokens[j] < 0 || tokens[j] >= m->c.vocab) throw std::runtime_error("token out of range");
+    const int64_t prog0 = m->pf_prog.load(std::memory_order_relaxed);
     if (!p || n < p->min_n) {  // the decode path, eight positions per forward
         std::vector<float> lg((size_t)kMaxPos * m->c.vocab);
         int next[kMaxPos], last = -1;
         for (int a = 0; a < n; a += kMaxPos) {
             const int cnt = std::min(kMaxPos, n - a);
             forward(m, tokens + a, cnt, a + cnt == n && logits ? lg.data() : nullptr, next);
+            m->pf_prog.store(prog0 + a + cnt, std::memory_order_relaxed);
             last = next[cnt - 1];
             if (a + cnt == n && logits) memcpy(logits, lg.data() + (size_t)(cnt - 1) * m->c.vocab, (size_t)m->c.vocab * 4);
         }
@@ -640,7 +644,7 @@ int prefill(stbl_model *m, const int *tokens, int n, float *logits) {
     try {
         for (int a = 0; a < n; a += p->cap) {
             const int cnt = std::min(p->cap, n - a);
-            last = pf_pass(m, *p, tokens + a, cnt, a + cnt == n ? logits : nullptr, n - (a + cnt), a);
+            last = pf_pass(m, *p, tokens + a, cnt, a + cnt == n ? logits : nullptr, n - (a + cnt), a, prog0);
         }
     } catch (...) {
         pf_return(m, *p);
@@ -680,6 +684,7 @@ int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embe
     if (m->drafter) m->drafter->flush(m);
     pf_settle(m);
     pf_borrow(m, *p, std::min(p->cap, n));
+    const int64_t prog0 = m->pf_prog.load(std::memory_order_relaxed);
     int last = -1;
     uint8_t *d_mask = nullptr;
     auto clear_vl = [&] {
@@ -720,7 +725,7 @@ int prefill_vl(stbl_model *m, const int *tokens, int n, const uint16_t *img_embe
                 p->vl_mask.clear();
                 p->vl_mask_d = nullptr;
             }
-            last = pf_pass(m, *p, tokens + a, cnt, a + cnt == n ? logits : nullptr, n - (a + cnt), a);
+            last = pf_pass(m, *p, tokens + a, cnt, a + cnt == n ? logits : nullptr, n - (a + cnt), a, prog0);
         }
         clear_vl();
     } catch (...) {
