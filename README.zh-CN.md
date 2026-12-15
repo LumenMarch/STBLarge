@@ -98,6 +98,12 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214
 ```
 
+**[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**（下载 510 GB）
+
+```bash
+stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1017
+```
+
 **[Hy4-flash](https://huggingface.co/tencent/Hy4-flash)**（下载 441 GB；转换只做一次，约 4 分钟；盘上一共要有约 776 GB 空闲）
 
 ```bash
