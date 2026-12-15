@@ -12,12 +12,12 @@ KERNEL_LAST = ops/expert_f12.cu ops/gemv_wv_f12.cu
 XSUM_LAST = ops/prefill_xsum.cu
 # Qwen4Exp's compile units (the router softmax and the BF16 output head behind ops hooks, the recipe's kernels and host-only units):
 # linked last of all, so that the code before keeps its place in the library
-QW_LAST = $(wildcard ops/router_softmax.cu ops/head_bf16.cu models/qwen4_exp/kernels_*.cu models/qwen4_exp/*.cpp)
+QW_LAST = $(wildcard ops/router_softmax.cu ops/head_bf16.cu ops/prefill_sm121.cu models/qwen4_exp/kernels_*.cu models/qwen4_exp/*.cpp)
 # those of them with arch-specific instructions (block-scaled FP4 / FP8 MMA, e2m1 conversion): compiled one by one for the arch of
 # FLAGS' -arch= (else ARCH) with the a suffix (sm_121 -> sm_121a) into objects that take their place on the link line; every other
 # unit keeps FLAGS as it is
 QW_ARCH = $(patsubst %a,%,$(or $(patsubst -arch=%,%,$(lastword $(filter -arch=%,$(FLAGS)))),$(ARCH)))a
-QW_ARCHA_SRCS = $(wildcard models/qwen4_exp/kernels_nvfp4.cu models/qwen4_exp/kernels_mxfp8.cu models/qwen4_exp/kernels_w4a16.cu \
+QW_ARCHA_SRCS = $(wildcard ops/prefill_sm121.cu models/qwen4_exp/kernels_nvfp4.cu models/qwen4_exp/kernels_mxfp8.cu models/qwen4_exp/kernels_w4a16.cu \
                            models/qwen4_exp/kernels_xpipe.cu models/qwen4_exp/kernels_mxpipe.cu models/qwen4_exp/kernels_w4pipe.cu \
                            models/qwen4_exp/kernels_shpipe.cu models/qwen4_exp/kernels_vision.cu)
 QW_ARCHA_OBJS = $(QW_ARCHA_SRCS:.cu=.o)

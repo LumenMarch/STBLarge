@@ -182,6 +182,7 @@ void pf_sync(stbl_model *m, PfState &p) {
 void pf_linear(stbl_model *m, PfState &p, const Linear &l, float *y, const float *x, int n, bool round_out,
                bool xq_ready = false) {
     if (l.type == DT_F8_E4M3) {
+        if (stbl_pf_sm121_fp8_linear(y, l.w, l.s, x, p.xqs, l.rows, l.k, n, round_out, xq_ready, m->st)) return;
         const float *xq = x;
         if (!xq_ready) {
             stbl_act_quant_fp8_to(p.xqs, x, n * l.k, m->st);

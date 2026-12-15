@@ -465,6 +465,30 @@ int stbl_pf_xsum_order(int set);
 // DeepSeek-V4.1-Flash's recipe defaults (ops/prefill_xsum.cu; DsRecipe::load at kConfig): STBL_PF_XSUM_FP8=1, STBL_PF_XSUM=1 and
 // STBL_PF_STRIDED=2 when not set (into the environment and the switches, a line each); a value set is used as is.
 void stbl_pf_ds_defaults(void);
+// STBL_PF_SM121 (ops/prefill_sm121.cu; default 0 off): hand-written Blackwell sm_121a native Tensor Core kernels
+// for DeepSeek-V4.1 layer-wise prefill: routed MXFP4 MoE (e2m1 x e4m3, UE8M0), dense/grouped FP8 linears (e4m3 x e4m3, 32x32 UE8M0),
+// and fused Flash-MQA sparse attention (BF16 MMA, H=64, D=512).
+// Mode: 0 off, 1 all (MoE + dense FP8 + sparse attn), 2 MoE only, 3 dense FP8 only, 4 sparse attn only.
+int stbl_pf_sm121_mode(void);
+int stbl_pf_sm121_moe(void);
+int stbl_pf_sm121_dense(void);
+int stbl_pf_sm121_attn(void);
+size_t stbl_pf_sm121_bytes(int N, int pairs, int dim, int inter);
+void stbl_pf_sm121_bufs(void *base, int N, int pairs, int dim, int inter, const float *xq_base);
+void stbl_pf_sm121_in(float *xq, const float *xn, int j0, int sn, int dim, cudaStream_t st);
+void stbl_pf_sm121_gu(const void *mats, int nmats, int max_cols, int rows, int k, int tr, const float *xq, cudaStream_t st);
+void stbl_pf_sm121_mid(float *mid, int count, int max_cols, cudaStream_t st);
+void stbl_pf_sm121_swiglu_mid(float *mid, const float *g, const float *u, const float *weights,
+                              float limit, int inter, int rows, int max_cols, cudaStream_t st);
+void stbl_pf_sm121_dn(const void *mats, int nmats, int max_cols, int rows, int k, int tr, const float *mid, cudaStream_t st);
+int stbl_pf_sm121_fp8_linear(float *y, const void *w, const void *s, const float *x, float *p_xqs,
+                             int rows, int k, int n, int round_out, int xq_ready, cudaStream_t st);
+int stbl_pf_sm121_fp8_grouped(float *y, const void *w, const void *s, const float *x,
+                              int ldx, int ldy, int rows, int k, int n, int round_out, int group_rows, cudaStream_t st);
+int stbl_pf_sm121_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                              const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq,
+                              const float *sink, int heads, int d, float scale, int win_floor, cudaStream_t st);
+void stbl_pf_sm121_end(void);
 // STBL_PF_FP8GEMM (pf_fp8gemm.cu; default off): the layer-wise prefill's FP8 128-block linear layers (dot 1) on a tiled tensor-core
 // GEMM. The mode (read once; 0 off, 1 on, 2 check against the current kernel); y + c * ys = W x QA128 column xq + c * xs (floats), n
 // columns, each output bit for bit stbl_gemv_fp8b_n's (dot 1): 1 when this call's outputs are in y, 0 when the caller is to run

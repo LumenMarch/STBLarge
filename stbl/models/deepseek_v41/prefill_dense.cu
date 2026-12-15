@@ -38,7 +38,9 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
         d.cpicks = a.devi((size_t)64 * ds_of(c)->cand_blocks);
     }
     d.mh = a.dev((size_t)128 * std::max<size_t>(ds_of(m)->dc.targets.size(), 1) * c.dim);
-    if (stbl_pf_xsum_mode())  // STBL_PF_XSUM: its buffers (ops/prefill_xsum.cu) in the prefill's borrowed memory
+    if (stbl_pf_sm121_moe())  // STBL_PF_SM121: native sm_121a block-scaled MMA buffers (~1/3 the size of xsum)
+        stbl_pf_sm121_bufs(a.raw(stbl_pf_sm121_bytes((int)N, p.pairs_cap, c.dim, c.inter)), (int)N, p.pairs_cap, c.dim, c.inter, p.xq);
+    else if (stbl_pf_xsum_mode())  // STBL_PF_XSUM: its buffers (ops/prefill_xsum.cu) in the prefill's borrowed memory
         stbl_pf_xsum_bufs(a.raw(stbl_pf_xsum_bytes((int)N, (int)S, p.pairs_cap, c.dim, c.inter)), (int)N, (int)S, p.pairs_cap, c.dim, c.inter, p.g, p.u);
 }
 
@@ -274,17 +276,23 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
                               p.ced_win_floor, m->st);
     pf_mark(m, p, 3);
     stbl_rope_n(d.o, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 1, m->st);
-    stbl_act_quant_fp8(d.o, sn * (int)qd, m->st);
+    const int wo_rows = ds_of(c)->o_groups * ds_of(c)->o_rank, wo_k = (int)qd / ds_of(c)->o_groups;
+    const bool sm121_wo = ds_of(l)->wo_a8 && stbl_pf_sm121_dense() && sn >= 16 &&
+                          ds_of(c)->o_rank % 64 == 0 && wo_k % 64 == 0 && (int)qd % 64 == 0;
+    if (!sm121_wo) stbl_act_quant_fp8(d.o, sn * (int)qd, m->st);
     pf_mark(m, p, 15);
-    if (ds_of(l)->wo_a8 && pff_grouped_fp8(m, d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, d.o, (int)qd, ds_of(c)->o_groups * ds_of(c)->o_rank,
-                                            ds_of(c)->o_groups * ds_of(c)->o_rank, (int)qd / ds_of(c)->o_groups, sn, true, ds_of(c)->o_rank)) {
+    if (sm121_wo && stbl_pf_sm121_fp8_grouped(d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, d.o, (int)qd, wo_rows,
+                                              wo_rows, wo_k, sn, 1, ds_of(c)->o_rank, m->st)) {
+        // STBL_PF_SM121 took it (quantized d.o in place into E4M3 + UE8M0 scratch)
+    } else if (ds_of(l)->wo_a8 && pff_grouped_fp8(m, d.low, ds_of(l)->wo_a8, ds_of(l)->wo_a8s, d.o, (int)qd, wo_rows,
+                                                  wo_rows, wo_k, sn, true, ds_of(c)->o_rank)) {
         // STBL_PF_FAST took it
     } else if (ds_of(l)->wo_a8)
-        stbl_pf_strided(d.low, ds_of(l)->wo_a8, 2, ds_of(l)->wo_a8s, d.o, (int)qd, ds_of(c)->o_groups * ds_of(c)->o_rank, ds_of(c)->o_groups * ds_of(c)->o_rank,
-                        (int)qd / ds_of(c)->o_groups, sn, 1, ds_of(c)->o_rank, m->st);
+        stbl_pf_strided(d.low, ds_of(l)->wo_a8, 2, ds_of(l)->wo_a8s, d.o, (int)qd, wo_rows, wo_rows,
+                        wo_k, sn, 1, ds_of(c)->o_rank, m->st);
     else
-        stbl_pf_strided(d.low, ds_of(l)->wo_a.w, 1, nullptr, d.o, (int)qd, ds_of(c)->o_groups * ds_of(c)->o_rank, ds_of(c)->o_groups * ds_of(c)->o_rank,
-                        (int)qd / ds_of(c)->o_groups, sn, 1, ds_of(c)->o_rank, m->st);
+        stbl_pf_strided(d.low, ds_of(l)->wo_a.w, 1, nullptr, d.o, (int)qd, wo_rows, wo_rows,
+                        wo_k, sn, 1, ds_of(c)->o_rank, m->st);
     pf_mark(m, p, 16);
     pf_linear(m, p, ds_of(l)->wo_b, p.sub_out, d.low, sn, true);
     pf_mark(m, p, 17);
@@ -308,9 +316,13 @@ void DsRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
     DsPf &d = ds_of(m)->pf;
     const Layer &l = m->L[il];
     float *xq = p.xq + (size_t)j0 * c.dim;
-    const int xm = stbl_pf_xsum_mode();  // STBL_PF_XSUM: =1 the same quantization, with the limbs; =2 both, compared
-    if (xm != 1) stbl_act_quant_fp8_to(xq, p.xn, sn * c.dim, m->st);
-    if (xm) stbl_pf_xsum_in(xq, p.xn, j0, sn, c.dim, m->st);
+    if (stbl_pf_sm121_moe()) {
+        stbl_pf_sm121_in(xq, p.xn, j0, sn, c.dim, m->st);
+    } else {
+        const int xm = stbl_pf_xsum_mode();  // STBL_PF_XSUM: =1 the same quantization, with the limbs; =2 both, compared
+        if (xm != 1) stbl_act_quant_fp8_to(xq, p.xn, sn * c.dim, m->st);
+        if (xm) stbl_pf_xsum_in(xq, p.xn, j0, sn, c.dim, m->st);
+    }
     pf_linear(m, p, l.sh_w1, d.moe_g_s, xq, sn, true, true);
     pf_linear(m, p, l.sh_w3, d.moe_u_s, xq, sn, true, true);
     stbl_swiglu(d.moe_mid_s, d.moe_g_s, d.moe_u_s, 1.f, c.swiglu_limit, sn * c.inter, m->st);
@@ -362,7 +374,8 @@ void DsRecipe::pf_final(stbl_model *m, PfState &p, int j) {
 // The Engram reads are over (ok: a failed one throws here).
 void DsRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
     DsPf &d = ds_of(m)->pf;
-    if (stbl_pf_xsum_mode()) stbl_pf_xsum_report(m->st);  // STBL_PF_XSUM: the pass's line
+    if (stbl_pf_sm121_mode()) stbl_pf_sm121_end();
+    if (!stbl_pf_sm121_moe() && stbl_pf_xsum_mode()) stbl_pf_xsum_report(m->st);  // STBL_PF_XSUM: the pass's line
     if (!d.eng_read.valid()) return;
     if (ok) return d.eng_read.get();
     try {
@@ -388,6 +401,13 @@ void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
         gu.push_back(x);
     }
     const void *mg = pf_mats(m, p, gu);
+    if (stbl_pf_sm121_moe()) {
+        stbl_pf_sm121_gu(mg, (int)gu.size(), b.widest, c.inter, c.dim, p.tr, p.xq, st);
+        stbl_pf_sm121_swiglu_mid(p.mid, p.g, p.u, p.wts, limit, c.inter, b.q, b.widest, st);
+        const void *md = pf_mats(m, p, dn);
+        stbl_pf_sm121_dn(md, (int)dn.size(), b.widest, c.dim, c.inter, p.tr, p.mid, st);
+        return;
+    }
     const int fmt = 2, xm = stbl_pf_xsum_mode();  // STBL_PF_XSUM: =1 the GEMMs on the tensor cores (the same outputs); =2 both, compared
     if (xm != 1) stbl_pf_tree(mg, (int)gu.size(), b.widest, fmt, p.tr, c.inter, c.dim, c.dim, c.inter, 1, 0, st);
     if (xm) stbl_pf_xsum_gu(mg, (int)gu.size(), b.widest, c.inter, c.dim, p.tr, p.xq, b.q, st);

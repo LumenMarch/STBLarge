@@ -237,6 +237,8 @@ void stbl_pf_scores_mode(int v) { g_pf_scores2 = v; }
 void stbl_pf_sparse_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                                const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
                                const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st) {
+    if (stbl_pf_sm121_sparse_attn(out, q, win, w, kv2, kvs, picks, pstride, ktop, ratio, first, z0, nq, sink, heads, d, scale, win_floor, st))
+        return;
     const AttnPf rows{win, kv2, kvs, picks, sc, w, first, z0, ktop, ratio, pstride, d, win_floor, 0, 0, 0, nullptr};
     const size_t qd = (size_t)heads * d;
     constexpr int PB = 64;  // picks per score block
