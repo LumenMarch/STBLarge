@@ -856,8 +856,11 @@ class Engine:
         self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
         self.vis = None  # the model's images (models/<model_type>/vision_serve.py Images), made by the first image request
         self.gen_running, self.prefill_active, self.stored_bytes_snap = 0, False, 0  # lock-free /metrics gauges
+        self.disk_budget = self.store.spill.budget if self.store.spill else 0
+        self.disk_bytes_snap, self.disk_sessions_snap = 0, 0
+        self.meta_info = self._build_meta_info(a)
         self.load_prefixes()
-        self.stored_bytes_snap = self.stored_bytes()
+        self._snap_store()
         # --message-checkpoints: saved states at message boundaries (mark_cuts); a state's bytes are s0 + s1 * positions, s0
         # measured here (the engine is empty after load_prefixes), s1 from each state saved at a mark
         self.mark_on, self.mark_s, self.mark_n = bool(getattr(a, "message_checkpoints", False)), None, [0, 0]  # mark_n: saved, used
@@ -1067,20 +1070,73 @@ class Engine:
         return [("requests_running", "gauge", "requests currently running in the engine", 1 if self.running else 0),
                 ("slots_total", "gauge", "total concurrent request slots", 1)]
 
+    def _build_meta_info(self, a):
+        rev_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "REVISION")
+        git_commit = None
+        try:
+            with open(rev_p, encoding="utf-8") as f:
+                git_commit = f.read().strip() or None
+        except OSError:
+            pass
+        cfg = {}
+        try:
+            with open(os.path.join(CKPT, "config.json"), encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            pass
+        mtype = model_registry.model_type(CKPT)
+        qcfg = cfg.get("quantization_config") if isinstance(cfg.get("quantization_config"), dict) else None
+        quant = None
+        if qcfg:
+            qm, ed = qcfg.get("quant_method"), qcfg.get("expert_dtype")
+            quant = {k: v for k, v in (
+                ("quant_method", f"{qm}+{ed}" if qm and ed else (qm or ed)),
+                ("weight_block_size", qcfg.get("weight_block_size")),
+                ("scale_fmt", qcfg.get("scale_fmt")),
+            ) if v is not None} or None
+        raw_tcfg = cfg.get("text_config")
+        tcfg = raw_tcfg if isinstance(raw_tcfg, dict) else {}
+        compute_dtype = cfg.get("dtype") or cfg.get("torch_dtype") or tcfg.get("dtype") or tcfg.get("torch_dtype")
+        dspark_on = os.environ.get("STBL_DSPARK", "0") not in ("", "0")
+        spec_enabled = bool(self.lazy or (mtype == "deepseek_v41" and dspark_on))
+        spec = {"enabled": spec_enabled, **({"kind": "DSpark" if mtype == "deepseek_v41" else "draft"} if spec_enabled else {})}
+        flags = [f"{tag}={os.environ[k]}" for k, tag in (("STBL_PF_SM121", "sm121"), ("STBL_DS_CED", "ced"), ("STBL_PF_FAST", "pf_fast"))
+                 if os.environ.get(k, "") not in ("", "0")]
+        tok_name = type(getattr(self.tok, "t", self.tok)).__name__
+        return {k: v for k, v in (
+            ("lib_md5", self.lib_md5[:8]),
+            ("git_commit", git_commit),
+            ("flags", ",".join(flags) if flags else None),
+            ("model_type", mtype),
+            ("checkpoint", os.path.basename(os.path.abspath(CKPT).rstrip("/"))),
+            ("quantization", quant),
+            ("compute_dtype", compute_dtype),
+            ("context", self.ctx),
+            ("parallel", getattr(a, "parallel", 1) or 1),
+            ("speculative", spec),
+            ("tokenizer_name", tok_name),
+        ) if v is not None}
+
+    def _snap_store(self):
+        self.stored_bytes_snap = self.stored_bytes()
+        sp = self.store.spill
+        self.disk_bytes_snap = sp.used if sp else 0
+        self.disk_sessions_snap = sum(1 for s in self.sessions.values() if s.disk) if sp else 0
+
     # ---- sessions
     def stored_bytes(self):
         return self.store.stored_bytes()
 
     def trim(self):
         self.counters["dropped"] += self.store.trim(self.cur)
-        self.stored_bytes_snap = self.stored_bytes()
+        self._snap_store()
 
     def drop(self, sid):
         """Forgets session sid (its state too); True when there was one."""
         s = self.store.pop(sid)
         if s is not None and s is self.cur:
             self.cur = None
-        self.stored_bytes_snap = self.stored_bytes()
+        self._snap_store()
         return s is not None
 
     def switch_to(self, sess, at_checkpoint=False):
@@ -1403,7 +1459,7 @@ class Engine:
                 with self.mets.lock:
                     self.gen_running = 0
         self.hits_misses, self.last_tok_s = (h1, m1), (len(out) - 1) / dec_s if dec_s > 0 else 0.0
-        self.stored_bytes_snap = self.stored_bytes()
+        self._snap_store()
         sess.pending = [out[-1]] + ([] if out[-1] in self.eos_ids or stopped == "think_budget" else [self.eos])  # as bench_suite.py:
         # a cut turn ends with EOS; one stopped at its thinking budget goes on (chat feeds the end of the thinking next)
         sess.hist.extend(ids)
@@ -1437,7 +1493,7 @@ class Engine:
             c["prompt_tokens"] += k
             c["cached_tokens"] += max(0, pos0 - fed_before)
             c["prefill_s"] += pre_s
-        self.stored_bytes_snap = self.stored_bytes()
+        self._snap_store()
         log(f"{sess.sid}: stopped in the prefill after {k} of {len(feed)} tokens")
         st = {"prompt_tokens": pos0 + len(feed), "cached_tokens": pos0 - fed_before, "prefill_tokens": k, "prefill_s": round(pre_s, 3),
               "checkpoint_s": round(ck_s, 3), "gen_tokens": 0, "decode_s": 0.0, "decode_tok_s": None, "passes": 0, "misses_per_token": 0.0,
@@ -2524,6 +2580,9 @@ class Handler(BaseHTTPRequestHandler):
                 card["supported_reasoning_levels"] = [{"effort": e} for e in all_efforts]
         elif has_vision:
             card["supported_features"] = ["vision"]
+        meta = getattr(self.eng, "meta_info", None)
+        if meta:
+            card["stblarge"] = meta
         return card
 
     def do_GET(self):
@@ -2583,6 +2642,9 @@ class Handler(BaseHTTPRequestHandler):
                 ("sessions", "gauge", "conversations kept in host memory", len(e.sessions)),
                 ("session_memory_bytes", "gauge", "host memory held by saved sessions and prefixes", e.stored_bytes_snap),
                 ("session_budget_bytes", "gauge", "configured host memory budget for saved sessions and prefixes", e.budget),
+                ("session_disk_bytes", "gauge", "disk bytes held by sessions spilled past the host memory budget", getattr(e, "disk_bytes_snap", 0)),
+                ("session_disk_budget_bytes", "gauge", "configured disk budget for spilled sessions", getattr(e, "disk_budget", 0)),
+                ("sessions_on_disk", "gauge", "saved sessions currently spilled to disk", getattr(e, "disk_sessions_snap", 0)),
                 ("load_seconds", "gauge", "model load time", round(e.load_s, 1)),
                 ("resident_memory_bytes", "gauge", "resident memory of the server", rss())] + e.extra_metrics()
         return "".join(f"# HELP stblarge_{n} {h}\n# TYPE stblarge_{n} {t}\nstblarge_{n}{{model=\"{MODEL}\"}} {v}\n"
