@@ -102,7 +102,9 @@ void HyRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n
 // Rows j0 .. j0 + sn - 1 of layer il up to the FFN input, kMaxPos positions at a time as a forward of them: attn_hc, the attention
 // (its rows written into the cache in position order: the sliding ring's oldest row is overwritten only after every query that
 // reads it), attn_hc's post into the stream (res), ffn_hc (its post kept for pf_back) and the norm into p.xn.
+bool hy_pf_front_tc(stbl_model *m, PfState &p, int il, int j0, int sn);  // STBL_PF_FAST=4 (models/hy_v4_flash/prefill_tc.cu)
 void HyRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
+    if (pff_tc() && hy_pf_front_tc(m, p, il, j0, sn)) return;  // STBL_PF_FAST=4 (models/hy_v4_flash/prefill_tc.cu)
     const Cfg &c = m->c;
     HyState &s = *hy_of(m);
     HyPf &f = s.pf;

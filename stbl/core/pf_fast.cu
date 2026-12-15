@@ -25,6 +25,8 @@ struct PfFast {
     std::unordered_map<const void *, void *> w;
     uint64_t fast = 0, exact = 0;
     unsigned long long *nz = nullptr;  // STBL_PF_FAST_XCHECK's count
+    uint8_t *scr = nullptr;  // pff_scratch
+    size_t scr_cap = 0;
 };
 PfFast g_pff;
 
@@ -35,6 +37,7 @@ void pff_idle() {
     if (g_pff.arena) (cudaFree)(g_pff.arena);
     if (g_pff.x16) (cudaFree)(g_pff.x16);
     if (g_pff.nz) (cudaFree)(g_pff.nz);
+    if (g_pff.scr) (cudaFree)(g_pff.scr);
     const int mode = g_pff.mode;
     g_pff = PfFast();
     g_pff.mode = mode;
@@ -468,6 +471,24 @@ bool pff_tc_items(stbl_model *m, int ne, const uint8_t *const *slot, uint64_t at
     return true;
 }
 
+// STBL_PF_FAST=4: device scratch of at least bytes (its contents not kept from call to call; the process's, as x16: pff_idle frees
+// it), grown as needed once the stream's work before is done. nullptr: no cuBLAS handle or no device memory for it.
+void *pff_scratch(stbl_model *m, size_t bytes) {
+    if (!g_pff.h) return nullptr;
+    if (bytes > g_pff.scr_cap) {
+        CK(cudaStreamSynchronize(m->st));
+        if (g_pff.scr) CK((cudaFree)(g_pff.scr));
+        g_pff.scr = nullptr, g_pff.scr_cap = 0;
+        if ((cudaMalloc)(&g_pff.scr, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            g_pff.scr = nullptr;
+            return nullptr;
+        }
+        g_pff.scr_cap = bytes;
+    }
+    return g_pff.scr;
+}
+
 // STBL_PF_FAST_CHECK=N: the first N linears also run the fast path into scratch after the exact one, and a line gives the
 // largest difference between the two outputs against the largest output (the exact outputs are the ones used).
 void pff_check(stbl_model *m, const Linear &l, const float *y, const float *x, int n, bool round_out) {
@@ -540,5 +561,6 @@ bool pff_tc_items(stbl_model *, int, const uint8_t *const *, uint64_t, const int
                   int, bool) {
     return false;
 }
+void *pff_scratch(stbl_model *, size_t) { return nullptr; }
 void pff_check(stbl_model *, const Linear &, const float *, const float *, int, bool) {}
 #endif
