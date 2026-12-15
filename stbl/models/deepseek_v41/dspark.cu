@@ -231,16 +231,22 @@ class DsDrafter : public Drafter {
                 for (int j = std::max(j0, n - ds_n); j < j0 + sn; j++)
                     stbl_hc_mean(d.mh + ((size_t)(j - (n - ds_n)) * tg.size() + t) * c.dim, d.h + (size_t)(j - j0) * H, c.hc, c.dim, m->st);
     }
-    // the draft windows of the pass's last positions (ds_flush, eight at a time)
-    void pf_end(stbl_model *m, PfState &p, int n) override {
+    // the draft windows of the pass's last positions (ds_flush, eight at a time); n_act < n when CED skipped earlier rows
+    void pf_end(stbl_model *m, PfState &p, int n) override { pf_end_act(m, p, n, n); }
+    void pf_end_act(stbl_model *m, PfState &p, int n, int n_act) override {
         const Cfg &c = m->c;
-        const int P0 = m->pos, ds_n = std::min(n, 128);
-        ds_->ds_pos = std::max(ds_->ds_pos, P0 + n - ds_n);
-        for (int a = 0; a < ds_n; a += kMaxPos) {
-            const int cnt = std::min(kMaxPos, ds_n - a);
+        const int P0 = m->pos, ds_n = std::min(n, 128), ds_act = std::min(n_act, ds_n);
+        if (ds_act <= 0) {
+            ds_->ds_pos = P0 + n;
+            return;
+        }
+        const int a0 = ds_n - ds_act;
+        ds_->ds_pos = std::max(ds_->ds_pos, P0 + n - ds_act);
+        for (int a = 0; a < ds_act; a += kMaxPos) {
+            const int cnt = std::min(kMaxPos, ds_act - a);
             const size_t T = ds_->dc.targets.size();
-            CK(cudaMemcpyAsync(ds_->mh, ds_->pf.mh + (size_t)a * T * c.dim, (size_t)cnt * T * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
-            m->batch_pos0 = ds_->ds_pos = P0 + n - ds_n + a;
+            CK(cudaMemcpyAsync(ds_->mh, ds_->pf.mh + (size_t)(a0 + a) * T * c.dim, (size_t)cnt * T * c.dim * 4, cudaMemcpyDeviceToDevice, m->st));
+            m->batch_pos0 = ds_->ds_pos = P0 + n - ds_act + a;
             m->pos = m->batch_pos0 + cnt;
             ds_flush(m);
         }

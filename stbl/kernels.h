@@ -236,9 +236,13 @@ void stbl_pf_index_cand(int *picks, int pstride, float *score, size_t lds, const
                         int block, int blocks, int heads, int topk, int offset, cudaStream_t st);
 // stbl_sparse_attn_n for queries z0 .. z0 + nq - 1 of a chunk at positions first, ...: kvs holds the window rows of the
 // whole chunk, win the rows from before it; sc: nq * stbl_pf_attn_scores_per_query() floats of scratch.
+// _floor masks out sliding-window positions < win_floor (CED decoder tail; 0 = full window).
 void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                          const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
                          const float *sink, int heads, int d, float scale, float *sc, cudaStream_t st);
+void stbl_pf_sparse_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                               const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                               const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st);
 size_t stbl_pf_attn_scores_per_query(void);
 // stbl_rope_n with row y at table position p0 + y * pstep.
 void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,

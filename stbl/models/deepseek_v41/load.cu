@@ -373,6 +373,38 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         }
         ds_of(m)->xq2 = dalloc(NP * ds_of(c)->q_rank);
         ds_of(m)->pre_mix0 = ds_of(m)->pre_mix, ds_of(m)->h0 = m->h;
+        // STBL_DS_CED: Context Encoder-Decoder non-final row skip for layer-wise prefill (0: off; 1 -> window; >= window: replay width)
+        {
+            int dec = -1;
+            for (int il = 1; il < c.layers; il++) {
+                if (!ds_of(m->L[il])->kv_source || ds_of(c)->ratio[il] != 1) continue;
+                bool has_comp = false;
+                for (int k = 0; k < il; k++)
+                    if (ds_of(c)->ratio[k] > 1) { has_comp = true; break; }
+                bool tail_clean = true;
+                for (int k = il + 1; k < c.layers; k++)
+                    if (ds_of(m->L[k])->kv_source) { tail_clean = false; break; }
+                for (int k = il; k < c.layers; k++)
+                    if (ds_of(m->L[k])->engram >= 0) { tail_clean = false; break; }
+                if (has_comp && tail_clean) { dec = il; break; }
+            }
+            ds_of(m)->ced_layer = dec;
+            if (const char *ce = getenv("STBL_DS_CED"); ce && ce[0]) {
+                const int v = atoi(ce);
+                if (v > 0) {
+                    if (dec < 0) {
+                        fprintf(stderr, "stbl: deepseek_v41: STBL_DS_CED=%d ignored (no CED decoder boundary)\n", v);
+                    } else {
+                        const int w = ds_of(c)->window;
+                        ds_of(m)->ced_w = v == 1 ? w : std::max(v, w);
+                        if (v > 1 && v < w)
+                            fprintf(stderr, "stbl: deepseek_v41: STBL_DS_CED=%d raised to window=%d\n", v, w);
+                        fprintf(stderr, "stbl: deepseek_v41: STBL_DS_CED=%d (decoder start layer %d, replay window %d)\n",
+                                v, dec, ds_of(m)->ced_w);
+                    }
+                }
+            }
+        }
         break;
     case LoadStep::kLookahead:  // STBL_LENS (default on): the lens's buffers
         if (const char *ln = getenv("STBL_LENS"); ln && ln[0]) ds_of(m)->lens = atoi(ln) != 0;

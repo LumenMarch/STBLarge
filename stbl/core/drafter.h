@@ -88,6 +88,7 @@ class Drafter {
     // (Recipe::pf_input done), and after the pass (m->pos still at its first position) its state of the pass's positions.
     virtual void pf_layer_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {}
     virtual void pf_end(stbl_model *m, PfState &p, int n) {}
+    virtual void pf_end_act(stbl_model *m, PfState &p, int n, int n_act) { pf_end(m, p, n); }
     // A draft round: blocks of n positions for the drafts after `token` (shift > 0: a relay, `token` taken to sit shift
     // positions after the last position's successor), each position's output-head input into m->xn [n][dim]; features:
     // what confidence reads of them, to the host (syncs the stream, so also completes the blocks).

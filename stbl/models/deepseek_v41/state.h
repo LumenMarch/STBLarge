@@ -150,6 +150,8 @@ struct DsState : RecipeState {
     int *sp_picks = nullptr;
     std::vector<std::vector<char>> cand = std::vector<std::vector<char>>(kMaxPos);  // per position
     DsPf pf;  // the layer-wise prefill's buffers of the dense part
+    int ced_w = 0;      // STBL_DS_CED: 0 off, 1 -> window (128), or >= window (e.g. 128, 2668)
+    int ced_layer = -1; // first full-resolution KV source layer after compressed encoder (20 for V4.1-Flash)
     DsVisionCfg vis_cfg;          // vision_config from config.json (enabled when present and STBL_VISION != 0)
     DsVision *vision = nullptr;   // lazily created on first stbl_dsv_encode (or eager if STBL_VISION=1)
 };

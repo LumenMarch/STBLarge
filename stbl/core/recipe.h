@@ -192,4 +192,11 @@ class Recipe {
     // GiB the load keeps out of the expert cache for what the recipe allocates after it (GLM-5.3-Flash: its vision tower, opened at
     // the first image, when the caller asks for images at the load). Last of the class, as pf_bias_vl.
     virtual double load_reserve_gib(const stbl_model *m, const std::string &dir) const { return 0; }
+    // Optional CED (Context Encoder-Decoder) non-final row skip for layer-wise prefill (DeepSeek-V4.1 STBL_DS_CED):
+    // pf_ced_layer: first decoder layer where rows before the replay tail may be skipped (-1: disabled).
+    // pf_ced_window: replay window width W (positions kept at the end of the whole prefill() call).
+    // pf_ced_kv: at il == pf_ced_layer, compute only global KV / index keys for skipped rows [0, j_skip).
+    virtual int pf_ced_layer(const stbl_model *m) const { return -1; }
+    virtual int pf_ced_window(const stbl_model *m) const { return 0; }
+    virtual void pf_ced_kv(stbl_model *m, PfState &p, int il, int j_skip, int n) {}
 };

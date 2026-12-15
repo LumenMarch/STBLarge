@@ -11,7 +11,7 @@ struct AttnPf {
     const float *win, *kv2, *kvs;
     const int *picks;
     float *sc;
-    int w, first, z0, ktop, ratio, pstride, d;
+    int w, first, z0, ktop, ratio, pstride, d, win_floor;
     int pos, nwin, npick;
     const int *pk;
     __device__ void at(int z) {
@@ -23,6 +23,7 @@ struct AttnPf {
     __device__ int count() const { return nwin + npick; }
     __device__ const float *slot(int s) const {
         const int p = pos - (pos - s) % w;
+        if (p < win_floor) return nullptr;
         return p >= first ? kvs + (size_t)(p - first) * d : win + (size_t)s * d;
     }
     __device__ const float *row(int t) const {
@@ -233,10 +234,10 @@ static int g_pf_scores2 = [] {
     return e && e[0] ? atoi(e) : 2;
 }();
 void stbl_pf_scores_mode(int v) { g_pf_scores2 = v; }
-void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
-                         const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
-                         const float *sink, int heads, int d, float scale, float *sc, cudaStream_t st) {
-    const AttnPf rows{win, kv2, kvs, picks, sc, w, first, z0, ktop, ratio, pstride, d};
+void stbl_pf_sparse_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                               const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                               const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st) {
+    const AttnPf rows{win, kv2, kvs, picks, sc, w, first, z0, ktop, ratio, pstride, d, win_floor, 0, 0, 0, nullptr};
     const size_t qd = (size_t)heads * d;
     constexpr int PB = 64;  // picks per score block
     static const int hb = [] {  // STBL_PF_HB=16: 16 heads per output block (A/B only; default 8; pf9: its logits differ)
@@ -261,6 +262,11 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
         pf_attn_grant(k_pf_attn_out<AttnPf, 8>, smem, granted[2]);
         k_pf_attn_out<AttnPf, 8><<<dim3(heads / 8, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
     }
+}
+void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                         const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                         const float *sink, int heads, int d, float scale, float *sc, cudaStream_t st) {
+    stbl_pf_sparse_attn_floor(out, q, win, w, kv2, kvs, picks, pstride, ktop, ratio, first, z0, nq, n_idx_max, sink, heads, d, scale, sc, 0, st);
 }
 size_t stbl_pf_attn_scores_per_query(void) { return kAttnMax; }
 void stbl_pf_rope(float *x, size_t xstride, const float *table, int p0, int pstep, int n, int heads, int width, int rope,

@@ -163,6 +163,39 @@ void DsRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     }
 }
 
+// CED (STBL_DS_CED): at the first full-resolution KV source layer (layer 20), compute only the global KV latents and
+// index keys for skipped rows [0, j_skip), leaving their decoder attention, FFN, and routed MoE uncomputed.
+void DsRecipe::pf_ced_kv(stbl_model *m, PfState &p, int il, int j_skip, int n) {
+    const Cfg &c = m->c;
+    DsPf &d = ds_of(m)->pf;
+    const Layer &l = m->L[il];
+    const int P0 = m->pos, hd = ds_of(c)->head_dim, S = p.sub;
+    const size_t H = (size_t)c.hc * c.dim;
+    float *compk = d.compk + (size_t)8 * hd;
+    for (int j0 = 0; j0 < j_skip; j0 += S) {
+        const int sn = std::min(S, j_skip - j0), pos0 = P0 + j0;
+        stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
+        pf_mark(m, p, 12);
+        stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
+        stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[0], sn, c.dim, c.eps, m->st);
+        pf_mark(m, p, 0);
+        pf_linear(m, p, ds_of(l)->comp_wkv, compk + (size_t)j0 * hd, p.xn, sn, true);
+        pf_mark(m, p, 1);
+        float *lat = ds_of(l)->comp_kv + (size_t)pos0 * hd;
+        stbl_rms_norm(lat, compk + (size_t)j0 * hd, ds_of(l)->comp_norm, sn, hd, c.eps, m->st);
+        if (ds_of(l)->index_source) {
+            float *key = ds_of(l)->idx_k + (size_t)pos0 * ds_of(c)->idim;
+            pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, sn, true);
+            stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, sn, ds_of(c)->idim, c.eps, m->st);
+            stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, pos0, 1, sn, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+            stbl_act_quant_fp4(key, sn * ds_of(c)->idim, 32, 0, m->st);
+        }
+        stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, pos0, 1, sn, 1, hd, ds_of(c)->rope, 0, m->st);
+        stbl_act_quant_fp4(lat, sn * hd, 16, 1, m->st);
+        pf_mark(m, p, 2);
+    }
+}
+
 // Rows j0 .. j0 + sn - 1 from h: mHC, the attention (its products, the compressor's latents and index keys of the groups
 // completing here, the picks, the sparse attention, the output), hc_post into hb, the FFN side's mHC and norm into p.xn.
 void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n) {
@@ -235,9 +268,10 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     // sparse attention (part 2)
     const int rs = ratio ? pick_ratio(c, il) : 0, last = pos0 + sn - 1;
     const int nmax = std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(ds_of(c)->index_topk, (last + 1) / rs) : 0);
-    stbl_pf_sparse_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window,
-                        ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv, d.kvs, d.picks, ds_of(c)->index_topk, ds_of(c)->index_topk,
-                        rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, (float)(1.0 / sqrt((double)hd)), d.attn_sc, m->st);
+    stbl_pf_sparse_attn_floor(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window,
+                              ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv, d.kvs, d.picks, ds_of(c)->index_topk, ds_of(c)->index_topk,
+                              rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, (float)(1.0 / sqrt((double)hd)), d.attn_sc,
+                              p.ced_win_floor, m->st);
     pf_mark(m, p, 3);
     stbl_rope_n(d.o, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 1, m->st);
     stbl_act_quant_fp8(d.o, sn * (int)qd, m->st);

@@ -47,6 +47,7 @@ struct PfState {
     std::vector<uint8_t> vl_mask;         // [n] 1 at image positions, 0 at text (empty when vl_n == 0)
     uint8_t *vl_mask_d = nullptr;         // device copy of vl_mask for this pass (null when vl_n == 0)
     double t2[21] = {};  // STBL_PF_TIMING: the same time by finer parts (pf_mark; pf_pass prints them on a line of their own)
+    int ced_win_floor = 0;  // transient per-layer CED sliding-window position floor (0: full window)
 };
 
 // The prefill buffers' allocator (pf_alloc): device buffers bump-allocated (256-byte aligned) from base (null: only counted

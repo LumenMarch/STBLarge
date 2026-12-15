@@ -45,6 +45,9 @@ class DsRecipe final : public Recipe {
     void pf_layer_end(stbl_model *m, PfState &p, int il) override;
     void pf_final(stbl_model *m, PfState &p, int j) override;
     void pf_end(stbl_model *m, PfState &p, bool ok) override;
+    int pf_ced_layer(const stbl_model *m) const override { return ds_of(m)->ced_w > 0 ? ds_of(m)->ced_layer : -1; }
+    int pf_ced_window(const stbl_model *m) const override { return ds_of(m)->ced_w; }
+    void pf_ced_kv(stbl_model *m, PfState &p, int il, int j_skip, int n) override;
     bool pf_split() const override { return true; }  // cluster support: prefill_cluster.cu
     size_t pf_split_export(stbl_model *m, PfState &p, int il, int n, uint8_t *dst, int *f32) override;
     size_t pf_split_load(stbl_model *m, PfState &p, int il, const uint8_t *src, int n) override;
