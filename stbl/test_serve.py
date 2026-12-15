@@ -528,6 +528,35 @@ def check_p2(ckpt):
     # a named conversation keeps its own rule (conversation_id: the session of that id only)
     o, s = eng.chat({"messages": a2, "max_tokens": 5}, "named-1", None, given=True)
     say("p2.named_not_by_tokens", s["how"].startswith("fresh") and s["conversation_id"] == "named-1", f"how {s['how']!r}")
+    # previous-turn tail snapshot protection: short side-calls (e.g. title/summary) branching off the conversation tail
+    # must not wipe the main session's cached tail for the next real turn (even without --message-checkpoints)
+    ep = make_engine(ckpt)
+    m_main = [SYS, {"role": "user", "content": "long main question about architecture and implementation details"}]
+    o_m1, _ = ep.chat({"messages": m_main, "max_tokens": 20}, "p-1", None, given=False)
+    m_after = m_main + [answer(ep, o_m1)]
+    tail_len = len(ep.store.get("p-1").hist)
+    # Two consecutive side-calls branching off the live tail
+    ep.chat({"messages": m_after + [{"role": "user", "content": "summarize in 3 words"}], "max_tokens": 10}, "p-side1", None, given=False)
+    ep.chat({"messages": m_after + [{"role": "user", "content": "suggest a title"}], "max_tokens": 10}, "p-side2", None, given=False)
+    m_next = m_after + [{"role": "user", "content": "continue the main conversation"}]
+    o_m2, s_m2 = ep.chat({"messages": m_next, "max_tokens": 20}, "p-2", None, given=False)
+    want_m2 = fresh_ids(ckpt, {"messages": m_next, "max_tokens": 20})
+    say("p2.prev_ckpt_side_call",
+        s_m2["how"] == "resumed at checkpoint" and o_m2 == want_m2 and s_m2["cached_tokens"] >= tail_len - 2,
+        f"how {s_m2['how']!r}, cached {s_m2['cached_tokens']} of tail {tail_len}, ids equal {o_m2 == want_m2}")
+    # Also when the client strips/edits the last assistant turn so a side-call hits sess.ckpt and overwrites it:
+    # the old sess.ckpt is demoted to prev_ckpt for free and still saves the real follow-up turn.
+    ep2 = make_engine(ckpt)
+    o_c1, _ = ep2.chat({"messages": m_main, "max_tokens": 20}, "c-1", None, given=False)
+    ckpt_len = len(ep2.store.get("c-1").ckpt_ids)
+    ep2.chat({"messages": m_main + [{"role": "assistant", "content": "stripped"}, {"role": "user", "content": "side query"}],
+              "max_tokens": 10}, "c-side", None, given=False)
+    m_real = m_main + [{"role": "assistant", "content": "stripped"}, {"role": "user", "content": "real next turn"}]
+    o_c2, s_c2 = ep2.chat({"messages": m_real, "max_tokens": 20}, "c-2", None, given=False)
+    want_c2 = fresh_ids(ckpt, {"messages": m_real, "max_tokens": 20})
+    say("p2.prev_ckpt_after_ckpt_side_call",
+        s_c2["how"] == "resumed at checkpoint" and o_c2 == want_c2 and s_c2["cached_tokens"] >= ckpt_len,
+        f"how {s_c2['how']!r}, cached {s_c2['cached_tokens']} of ckpt {ckpt_len}, ids equal {o_c2 == want_c2}")
     # counter-examples: feeding one token too few; matching a session without comparing its tokens
     import serve
     keep = serve.Engine.resume_feed

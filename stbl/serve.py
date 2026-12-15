@@ -201,6 +201,7 @@ class Session:
         self.sid, self.msgs, self.tools, self.think = sid, None, None, "chat"
         self.pending, self.state, self.turns, self.hist = [], None, 0, array("i")
         self.ckpt, self.ckpt_ids, self.marks = None, array("i"), []
+        self.prev_ckpt, self.prev_ckpt_ids, self.prev_ckpt_imgs = None, array("i"), []
         self.imgs, self.ckpt_imgs = [], []
         self.disk = None
 
@@ -248,6 +249,9 @@ class Sessions:
             n = len(s.ckpt_ids)
             if s.ckpt is not None and n_best < n < len(ids) and ids[:n] == s.ckpt_ids and same(s.ckpt_imgs, n):
                 best, n_best, at = s, n, True
+            n = len(s.prev_ckpt_ids)
+            if s.prev_ckpt is not None and n_best < n < len(ids) and ids[:n] == s.prev_ckpt_ids and same(s.prev_ckpt_imgs, n):
+                best, n_best, at = s, n, "prev"
             for mk in s.marks:
                 n = len(mk[0])
                 if n_best < n < len(ids) and ids[:n] == mk[0] and same(mk[2], n):
@@ -256,13 +260,15 @@ class Sessions:
 
     def stored_bytes(self):
         return (sum(s.state.nbytes for s in self.items.values() if s.state is not None)
-                + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None) + sum(p.nbytes for p in self.prefixes.values())
+                + sum(s.ckpt.nbytes for s in self.items.values() if s.ckpt is not None)
+                + sum(s.prev_ckpt.nbytes for s in self.items.values() if s.prev_ckpt is not None)
+                + sum(p.nbytes for p in self.prefixes.values())
                 + sum(mk[1].nbytes for s in self.items.values() for mk in s.marks))
 
     def trim(self, keep):
         """Drops the least recently used snapshots past max_prefixes; then, past the budget: message checkpoints (all of the least
-        recently used session's that has any, `keep`'s last, its earliest first), then sessions (never `keep`) and snapshots;
-        returns how many sessions it dropped."""
+        recently used session's that has any, `keep`'s last, its earliest first), previous-turn tail checkpoints, then sessions
+        (never `keep`) and snapshots; returns how many sessions it dropped."""
         dropped = 0
         while len(self.prefixes) > self.max_prefixes:
             self.prefixes.popitem(last=False)
@@ -274,10 +280,18 @@ class Sessions:
             if keep is not None and keep.marks:
                 keep.marks.pop(0)
                 continue
+            pv = next((s for s in self.items.values() if s.prev_ckpt is not None and s is not keep), None)
+            if pv is not None:
+                pv.prev_ckpt, pv.prev_ckpt_ids, pv.prev_ckpt_imgs = None, array("i"), []
+                continue
+            if keep is not None and keep.prev_ckpt is not None:
+                keep.prev_ckpt, keep.prev_ckpt_ids, keep.prev_ckpt_imgs = None, array("i"), []
+                continue
             if self.spill:  # the least recently used session holding memory goes to disk, the one past the disk budget is dropped
                 old = next((s for s in self.items.values() if s is not keep and (s.state is not None or s.ckpt is not None)), None)
                 if old is not None and old.state is not None and self.spill.put(old):
                     old.state, old.ckpt, old.ckpt_ids, old.ckpt_imgs = None, None, array("i"), []
+                    old.prev_ckpt, old.prev_ckpt_ids, old.prev_ckpt_imgs = None, array("i"), []
                     while self.spill.used > self.spill.budget:
                         far = next((s for s in self.items.values() if s.disk and s is not keep), None)
                         if far is None:
@@ -1160,6 +1174,10 @@ class Engine:
             self.load_state(at_checkpoint[1])
             sess.state, sess.hist, sess.pending = None, array("i", at_checkpoint[0]), []
             sess.imgs = list(at_checkpoint[2])
+        elif at_checkpoint == "prev":
+            self.load_state(sess.prev_ckpt)
+            sess.state, sess.hist, sess.pending = None, array("i", sess.prev_ckpt_ids), []
+            sess.imgs = list(sess.prev_ckpt_imgs)
         elif at_checkpoint:
             self.load_state(sess.ckpt)
             sess.state, sess.hist, sess.pending = None, array("i", sess.ckpt_ids), []
@@ -1349,6 +1367,10 @@ class Engine:
                     prev, t1, ids_c = c, time.time(), sess.hist[:pos0] + array("i", feed[:c])
                     imgs_c = [x for x in all_imgs if x[0] + x[1] <= len(ids_c)]
                     if c == ckpt_at:
+                        if (sess.ckpt is not None and len(sess.ckpt_ids) >= self.prefix_min
+                                and len(sess.ckpt_ids) < len(ids_c) and ids_c[:len(sess.ckpt_ids)] == sess.ckpt_ids
+                                and (sess.prev_ckpt is None or len(sess.ckpt_ids) > len(sess.prev_ckpt_ids))):
+                            sess.prev_ckpt, sess.prev_ckpt_ids, sess.prev_ckpt_imgs = sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs
                         sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs = None, ids_c, imgs_c
                         sess.ckpt = self.save_state()
                     else:
@@ -1366,7 +1388,12 @@ class Engine:
             elif 0 < ckpt_at < len(feed):
                 self.prefill(feed[:ckpt_at])
                 t1 = time.time()
-                sess.ckpt, sess.ckpt_ids = None, sess.hist[:pos0] + array("i", feed[:ckpt_at])
+                ids_c = sess.hist[:pos0] + array("i", feed[:ckpt_at])
+                if (sess.ckpt is not None and len(sess.ckpt_ids) >= self.prefix_min
+                        and len(sess.ckpt_ids) < len(ids_c) and ids_c[:len(sess.ckpt_ids)] == sess.ckpt_ids
+                        and (sess.prev_ckpt is None or len(sess.ckpt_ids) > len(sess.prev_ckpt_ids))):
+                    sess.prev_ckpt, sess.prev_ckpt_ids, sess.prev_ckpt_imgs = sess.ckpt, sess.ckpt_ids, sess.ckpt_imgs
+                sess.ckpt, sess.ckpt_ids = None, ids_c
                 sess.ckpt_imgs = [x for x in all_imgs if x[0] + x[1] <= len(sess.ckpt_ids)]
                 sess.ckpt = self.save_state()
                 self.trim()
@@ -1739,6 +1766,18 @@ class Engine:
             if hit is not None:
                 sess = self.store.put(hit)
                 self.switch_to(sess, at)
+                # Preserve the pre-advance live tail in prev_ckpt so a short side-call branching off the
+                # conversation tail (e.g. title/summary/compaction) does not wipe out the main session's cache.
+                if not at and self.prompt_ckpt:
+                    pos0 = len(sess.hist) - len(sess.pending)
+                    if pos0 >= self.prefix_min:
+                        ids_pre = array("i", sess.hist[:pos0])
+                        if sess.prev_ckpt is None or sess.prev_ckpt_ids != ids_pre:
+                            sess.prev_ckpt = None
+                            sess.prev_ckpt_ids = ids_pre
+                            sess.prev_ckpt_imgs = [x for x in sess.imgs if x[0] + x[1] <= pos0]
+                            sess.prev_ckpt = self.save_state()
+                            self.trim()
                 ids, how = self.resume_feed(sess, full), ("resumed at message checkpoint" if isinstance(at, tuple) else
                                                           "resumed at checkpoint" if at else "resumed" if given else "resumed by tokens")
                 self.mark_n[1] += isinstance(at, tuple)
