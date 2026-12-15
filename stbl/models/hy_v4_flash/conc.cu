@@ -1,8 +1,9 @@
 // Hy4-flash's part of concurrency (core/conc.cu, core/conc_types.h ConcOps): a sequence slot's buffers (every sliding layer's ring and
 // its kernel undo area, every indexed layer's latent rows, index keys and pooled group keys and the indexer's picks of the last forward,
 // the token history Engram hashes; the DFly draft head's final hidden states) and the steps of a batched verify forward that depend on
-// the sequence. While it runs (HyState::conc) every attention is plain launches in front part 1 (no graph segment holds one: graph
-// variant 3), so the graph segments of parts 0 and 2 read no position and run once over every column, as the embedding, the iHC mixes,
+// the sequence. While slots are open (HyState::slots) every attention is plain launches in front part 1, in each slot's own forwards
+// too (no graph segment holds one, so none holds a slot's cache addresses: graph variant 3), and a batched forward's graph segments of
+// parts 0 and 2 read no position and run once over every column, as the embedding, the iHC mixes,
 // Engram's projections, the FFNs and the head do; part 1 (attn_mla.cu hy_attention_mid) runs per sequence with that sequence's caches,
 // picks, first position and rollback log (a sliding layer's ring rows logged before they are overwritten, as a multi-position forward
 // of the sequence alone logs them), the scratch buffers taken from its first column. A batch's Engram rows are hashed from each
@@ -65,7 +66,17 @@ const char *hy_conc_refuse(stbl_model *m) {
     return nullptr;
 }
 
-void *hy_conc_open(stbl_model *m) { return nullptr; }
+// The part's own: the model, whose slot mode (HyState::slots) the slots' close ends.
+struct HyConc {
+    stbl_model *m = nullptr;
+};
+
+void *hy_conc_open(stbl_model *m) {
+    auto c = std::make_unique<HyConc>();
+    c->m = m;
+    hy_of(m)->slots = true;
+    return c.release();
+}
 
 size_t hy_conc_bytes(const stbl_model *m, int ctx) {
     HySeq q;
@@ -177,12 +188,15 @@ void hy_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch 
     const int img = mx ? mx->img : -1, vid = mx ? mx->vid : -1;
     s.conc = true;
     s.eng_mask.assign(b.N, 1);
-    for (int i = 0; i < b.R; i++)
+    for (int i = 0; i < b.R; i++) {
+        std::vector<int64_t> &hist = ((HySeq *)seqs[i])->history;
+        if (hist.size() > (size_t)b.pos[i]) hist.resize(b.pos[i]);  // a forward that threw left it ahead (core/engine_forward.cu)
         for (int j = 0; j < b.n[i]; j++) {
             const int t = b.tokens[b.col[i] + j];
-            ((HySeq *)seqs[i])->history.push_back(t);
+            hist.push_back(t);
             s.eng_mask[b.col[i] + j] = t != s.c.eng_pad && t != img && t != vid;
         }
+    }
     s.n_last = b.N;
     s.post_def = false;
     if (!s.c.eng_layers.empty()) hy_conc_engram_read(m, seqs, b);
@@ -191,10 +205,9 @@ void hy_conc_begin(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch 
     for (int j = 0; j < b.N; j++) stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : b.tokens[j], c.dim, c.hc, m->st);
 }
 
-// Before layer il's front half (HyRecipe::layer_input): Engram on every column (its rows by column; its projections column-wise).
-void hy_conc_layer_input(stbl_model *m, int il, void *ctx, void *const *seqs, const ConcBatch &b) {
-    if (hy_of(m)->layer[il].engram >= 0) hy_engram(m, il, b.N);
-}
+// Before layer il's front half: the recipe's own layer_input (Engram, or the packed copy's: res2_copy.cu) on every column (its rows by
+// column; its projections column-wise).
+void hy_conc_layer_input(stbl_model *m, int il, void *ctx, void *const *seqs, const ConcBatch &b) { m->recipe->layer_input(m, il, b.N); }
 
 // Front part 1 (HyRecipe::front, hy_attention_mid) per sequence: its layer state, picks, rollback log and first position; the scratch
 // buffers from its first column (each [n][width] as load.cu allocates them, a layer's heads its own: W.heads); the buffers put back after
@@ -246,7 +259,11 @@ void hy_conc_round(stbl_model *m, void *ctx, bool batched) {}
 
 // stbl_close: the host objects (the device buffers are the ledger's).
 void hy_conc_seq_free(void *seq) { delete (HySeq *)seq; }
-void hy_conc_close(void *ctx) {}
+void hy_conc_close(void *ctx) {
+    if (!ctx) return;
+    hy_of(((HyConc *)ctx)->m)->slots = false;  // (a failed open; at stbl_close the state goes next)
+    delete (HyConc *)ctx;
+}
 
 const ConcOps kHyConcOps = {hy_conc_refuse, hy_conc_open, hy_conc_seq_own, hy_conc_seq_new, hy_conc_bytes, hy_conc_save, hy_conc_load,
                             hy_conc_begin, hy_conc_layer_input, hy_conc_mid, hy_conc_end, hy_conc_round, hy_conc_seq_free, hy_conc_close};
