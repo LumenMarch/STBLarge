@@ -17,18 +17,24 @@ QW_LAST = $(wildcard ops/router_softmax.cu ops/head_bf16.cu ops/prefill_sm121.cu
 # FLAGS' -arch= (else ARCH) with the a suffix (sm_121 -> sm_121a) into objects that take their place on the link line; every other
 # unit keeps FLAGS as it is
 QW_ARCH = $(patsubst %a,%,$(or $(patsubst -arch=%,%,$(lastword $(filter -arch=%,$(FLAGS)))),$(ARCH)))a
-QW_ARCHA_SRCS = $(wildcard ops/prefill_sm121.cu models/qwen4_exp/kernels_nvfp4.cu models/qwen4_exp/kernels_mxfp8.cu models/qwen4_exp/kernels_w4a16.cu \
-                           models/qwen4_exp/kernels_xpipe.cu models/qwen4_exp/kernels_mxpipe.cu models/qwen4_exp/kernels_w4pipe.cu \
-                           models/qwen4_exp/kernels_shpipe.cu models/qwen4_exp/kernels_vision.cu)
-QW_ARCHA_OBJS = $(QW_ARCHA_SRCS:.cu=.o)
+#
+# A model names its own such units in models/<model_type>/arch_a.mk (ARCHA_SRCS += <its files>). The qwen units keep their place
+# on the link line; any other model's are linked after everything else (ARCHA_LAST). QW_ARCHA_OBJS is every such object (one rule).
+ARCHA_SRCS := ops/prefill_sm121.cu
+include $(sort $(wildcard models/*/arch_a.mk))
+QW_ARCHA_SRCS = $(wildcard $(filter $(QW_LAST),$(ARCHA_SRCS)))
+ARCHA_LAST = $(wildcard $(filter-out $(QW_LAST),$(ARCHA_SRCS)))
+ARCHA_LAST_OBJS = $(ARCHA_LAST:.cu=.o)
+$(foreach o,$(ARCHA_LAST_OBJS),$(eval $(o): $(wildcard $(dir $(o))*.h $(dir $(o))*.cuh)))
+QW_ARCHA_OBJS = $(QW_ARCHA_SRCS:.cu=.o) $(ARCHA_LAST_OBJS)
 # the Qwen vision tower's units: linked after everything else (core/leaf.cu, core/sample.cu, core/conc_rows.cu, core/upload_stage.cpp
 # and DeepSeek-V4.1's VISION_LAST included), so that the code before keeps its place; the tiled attention's (STBL_QV_ATTN) last of them
 QW_VISION_LAST = models/qwen4_exp/vision_tower.cpp models/qwen4_exp/vision_mm.cpp models/qwen4_exp/kernels_vision.o models/qwen4_exp/kernels_vattn.cu
 # Hy4-flash's vision tower (its host unit and kernels) and its images' RoPE rows: after the Qwen tower's units and LEDGER_LAST, before
 # GLM_VISION_LAST
 HY_VISION_LAST = models/hy_v4_flash/vision_tower.cpp models/hy_v4_flash/kernels_hvision.cu models/hy_v4_flash/kernels_mrope.cu
-QW_LINK = $(filter-out $(QW_ARCHA_SRCS) $(QW_VISION_LAST),$(QW_LAST)) $(filter-out $(QW_VISION_LAST),$(QW_ARCHA_OBJS))
-KERNEL_SRCS = $(filter-out $(KERNEL_LAST) $(XSUM_LAST) $(QW_LAST) $(HY_VISION_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
+QW_LINK = $(filter-out $(QW_ARCHA_SRCS) $(QW_VISION_LAST),$(QW_LAST)) $(filter-out $(QW_VISION_LAST),$(QW_ARCHA_SRCS:.cu=.o))
+KERNEL_SRCS = $(filter-out $(KERNEL_LAST) $(XSUM_LAST) $(QW_LAST) $(HY_VISION_LAST) $(ARCHA_LAST),$(wildcard ops/*.cu models/*/kernels_*.cu))
 KERNEL_HDRS = $(wildcard ops/*.cuh)
 # a recipe's host-only compile units (models/<model_type>/*.cpp: load-time state a switch keeps out of model.cu), compiled by the
 # same nvcc command and flags as safetensors.cpp and linked last, after the kernels
@@ -71,13 +77,18 @@ LEDGER_LAST = core/close_ledger.cpp
 # GLM-5.3-Flash's vision tower (models/glm5_next/vision.h; its kernels and its host object): linked after every other unit, the
 # Qwen tower's included (it calls that tower's RoPE, attention and GELU), so that the code before keeps its place
 GLM_VISION_LAST = models/glm5_next/vision_kernels.cu models/glm5_next/vision_tower.cpp
-libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LAST) $(QW_ARCHA_OBJS) $(UPLOAD_LAST) $(VISION_LAST) $(LEDGER_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST) models/glm5_next/vision.h
-	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LINK) $(LEAF_LAST) $(SAMPLE_LAST) $(CONC_LAST) $(UPLOAD_LAST) $(VISION_LAST) $(QW_VISION_LAST) $(LEDGER_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST) -o $@ -lcuda -Xlinker --no-undefined
+libstbl.so: $(KERNEL_SRCS) $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) $(KERNEL_HDRS) model.cu safetensors.cpp ent_decode.o kernels.h prefill.cuh session.cuh safetensors.h stbl.h $(SPLIT_SRCS) $(MODELS_GEN) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LAST) $(QW_ARCHA_OBJS) $(UPLOAD_LAST) $(VISION_LAST) $(LEDGER_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST) models/glm5_next/vision.h img_resize.o
+	$(NVCC) $(FLAGS) -shared $(KERNEL_SRCS) model.cu safetensors.cpp ent_decode.o $(KERNEL_LAST) $(RECIPE_HOST) $(GDEC_LAST) core/head_rows.cpp $(XBATCH_LAST) $(HY4XB_LAST) $(XSUM_LAST) $(PFFP8_LAST) $(QW_LINK) $(LEAF_LAST) $(SAMPLE_LAST) $(CONC_LAST) $(UPLOAD_LAST) $(VISION_LAST) $(QW_VISION_LAST) $(LEDGER_LAST) $(HY_VISION_LAST) $(GLM_VISION_LAST)$(if $(ARCHA_LAST_OBJS), $(ARCHA_LAST_OBJS)) img_resize.o -o $@ -lcuda -Xlinker --no-undefined
 
 # STBL_ENT's decode inner loop (the reader's hot path): built by the host compiler at -O3 on its own (through nvcc it would get
 # -O2 and the decode would not inline: 1.13 against 4.02 GB/s a thread, a decode benchmark, 11-24); no -march / -mcpu (no difference)
 ent_decode.o: ent_decode.cpp core/ent_format.h
 	$(CXX) -O3 -std=c++17 -fPIC -I. -c ent_decode.cpp -o $@
+
+# the default image backend's resize and lookup loops (stbl/vision_np.py through ctypes): integers only, built as ent_decode.o is,
+# linked last
+img_resize.o: img_resize.cpp
+	$(CXX) -O3 -std=c++17 -fPIC -pthread -c img_resize.cpp -o $@
 
 # STBL_GDEC's x64 layout on the CPU (its decode threads' inner loop): built as ent_decode.o is
 gdec_cpu.o: gdec_cpu.cpp core/entx_format.h core/entx_fast.h core/gdec_api.h core/ent_format.h core/p7_format.h core/crc32c.h
@@ -100,7 +111,7 @@ f12resconv: f12resconv.cpp safetensors.cpp safetensors.h convert_common.h core/w
 	$(CXX) -O2 -std=c++17 -pthread $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. f12resconv.cpp safetensors.cpp -o $@
 
 clean:
-	rm -f libstbl.so ent_decode.o kc10_gpu.o kc10_engine.o
+	rm -f libstbl.so ent_decode.o img_resize.o kc10_gpu.o kc10_engine.o
 
 $(QW_ARCHA_OBJS): %.o: %.cu $(KERNEL_HDRS) kernels.h $(wildcard models/qwen4_exp/*.h models/qwen4_exp/*.cuh)
 	$(NVCC) $(patsubst -arch=%,-arch=$(QW_ARCH),$(FLAGS)) -c $< -o $@

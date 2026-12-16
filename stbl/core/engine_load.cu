@@ -39,6 +39,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     g.dump();
     Cfg &c = m->c;
     m->recipe->load(m, g, LoadStep::kConfig);
+    load_fail_at("files");
     c.router = m->recipe->router(g);
     c.xw = m->recipe->expert_width(m);
     if (!c.xw) c.xw = c.dim;
@@ -226,9 +227,33 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
             posix_fadvise(f.fd[i], 0, 0, POSIX_FADV_DONTNEED);
         }
     mg_open(m, head_gib);  // STBL_MEMGUARD: dslot_alloc maps the cache in bands
+    {  // STBL_SLOT_POOLS (core/slot_pools.cu): the same bytes in pools of slots by expert size, counted in units
+        uint64_t ub = expert_bytes;
+        const int units = sp_plan(m, slots, ub, fixed_slots);
+        if (m->sp) slots = units, expert_bytes = ub, m->ec.slots = units, m->ec.slot_bytes = ub;
+    }
     if (const char *ds = getenv("STBL_DIRECT_SLOT"); ds && ds[0] && atoi(ds)) m->ec.mem = dslot_alloc(m, f.paths, slots, expert_bytes,
                                                                                         m->lwp ? m->lwp->bytes : 0);
+    if (m->sp) slots = sp_trim(m, slots, expert_bytes), m->ec.slot_bytes = expert_bytes;  // STBL_SLOT_POOLS: within what dslot_alloc kept
     m->ec.slots = slots;
+    if (!m->ec.mem && cband_on()) {  // STBL_CACHE_BANDS (core/io_uring.cu): device memory in bands in place of one cudaMalloc
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE, prop.location.id = 0;
+        CUmemAccessDesc ad = {};
+        ad.location = prop.location, ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        size_t gran = 0;
+        int nb = 0;
+        if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran)
+            throw std::runtime_error("STBL_CACHE_BANDS: no device allocation granularity");
+        const size_t sz = ((size_t)slots * expert_bytes + gran - 1) / gran * gran;
+        if (!(m->ec.mem = (uint8_t *)cband_map(sz, gran, prop, &ad, 1, &nb)))
+            throw std::runtime_error("STBL_CACHE_BANDS: mapping the expert cache in bands of device memory failed");
+        m->ec_map = 4, m->ec_map_bytes = sz;  // (stbl_close frees it by this, also when the load stops below)
+        cb_record(m, (CUdeviceptr)m->ec.mem, sz, cband_bytes(gran), slots, expert_bytes, prop, &ad, 1);
+        fprintf(stderr, "stbl: STBL_CACHE_BANDS: device expert cache %d slots (%.1f GiB) in %d bands of %.0f MiB\n", slots,
+                sz / (double)(1 << 30), nb, cband_bytes(gran) / 1048576.0);
+    }
     if (!m->ec.mem) CK(cudaMalloc(&m->ec.mem, (size_t)slots * expert_bytes));
     m->ds_use.assign(slots, 0);
     if (m->mg && !m->mg->base) {  // the guard unmaps bands of the host NUMA cache only
@@ -237,7 +262,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         delete m->mg;
         m->mg = nullptr;
     }
-    if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, slots / 4));
+    if (m->lwp) m->lwp->pool_n = std::max(0, std::min(m->lwp->pool_n, (m->sp ? m->sp->p[m->sp->big].n : slots) / 4));  // (pools: the largest slots)
     const char *rt = getenv("STBL_READ_THREADS");
     const int readers = std::max(1, std::min(rt && rt[0] ? atoi(rt) : 4, 16));
     m->rstage.resize(readers);
@@ -262,6 +287,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         m->rfd = f.fd;
     }
     if (m->f12) f12_fds(m);  // the f12 files' descriptors after the shards'
+    load_fail_at("cache");
     m->recipe->load(m, g, LoadStep::kFiles);
     // the machine's numbers (core/calib.cu: calib.json, or measured once) and the switches derived from them and the model
     // (core/knobs.cu; set in the environment, a switch keeps its value)
@@ -454,6 +480,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     }
     const int pf_readers = m->prefetch > 0 && !m->ur ? std::max(1, std::min(pt && pt[0] ? atoi(pt) : 8, 16)) : 0;
     for (int t = 0; t < pf_readers; t++) m->pf_threads.emplace_back(prefetch_worker, m);
+    load_fail_at("readers");
     m->recipe->load(m, g, LoadStep::kLate);
     m->logits = dalloc(NP * c.vocab);
     m->recipe->load(m, g, LoadStep::kLate2);
@@ -596,4 +623,5 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
     bw_probe(m);  // STBL_BW_PROBE (a measurement, default off)
     graph_warm(m);  // STBL_GRAPH_WARM (default off; a recipe may turn it on for its load)
     mg_start(m);  // STBL_MEMGUARD: its sampler, once the load is over
+    load_fail_at("end");
 }

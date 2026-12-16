@@ -112,7 +112,7 @@ def checkpoint(name, model_type, extra_files=(), shards=2, cut=False):
     d = os.path.join(TMP, "models", name)
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "config.json"), "w") as f:
-        json.dump({"model_type": model_type}, f)
+        json.dump({"model_type": model_type, **({"quantization_config": {"quant_method": "fp8"}} if model_type == "deepseek_v41" else {})}, f)
     for p in ["tokenizer.json", *extra_files]:
         os.makedirs(os.path.dirname(os.path.join(d, p)), exist_ok=True)
         open(os.path.join(d, p), "w").close()
@@ -262,7 +262,7 @@ check(f"this machine ({os.uname().sysname}): " + ("not Linux, exit 2" if os.unam
       c == 2 if os.uname().sysname != "Linux" else c in (0, 1, 2), text)
 
 # ---- a model's files
-ds = checkpoint("DeepSeek-V4.1-Flash-1017", "deepseek_v41", ["encoding/encoding.py"])
+ds = checkpoint("DeepSeek-V4.1-Flash-1214", "deepseek_v41", ["encoding/encoding.py"])
 h = Fake("dsok")
 calib(h, "spark-test", drive=f"{os.major(os.stat(ds).st_dev)}:{os.minor(os.stat(ds).st_dev)} SOME DRIVE")
 c, r, _ = rows(h, ds)
@@ -292,7 +292,7 @@ check("a shard cut short: FAIL", c == 2 and "end early" in r["model"]["now"], r[
 unk = checkpoint("unknown", "llama")
 c, r, _ = rows(Fake("unk"), unk)
 check("a model this engine does not run: FAIL", c == 2 and "has no chat format here" in r["model"]["now"], r["model"])
-c, r, _ = rows(Fake("repo"), "deepseek-ai/DeepSeek-V4.1-Flash-1017")
+c, r, _ = rows(Fake("repo"), "deepseek-ai/DeepSeek-V4.1-Flash-1214")
 check("a repo id not here: FAIL, stblarge run downloads it", c == 2 and "stblarge run deepseek-ai" in r["model"]["fix"], r["model"])
 c, r, _ = rows(Fake("nodir"), os.path.join(TMP, "models", "none"))
 check("a directory without config.json: FAIL", c == 2 and "no config.json" in r["model"]["now"], r["model"])
@@ -340,7 +340,7 @@ calib(h, "spark-test")
 DIRS = (h.root, h.state, os.path.join(TMP, "models"), os.environ["HF_HUB_CACHE"])
 os.makedirs(os.environ["HF_HUB_CACHE"], exist_ok=True)
 before = tree_digest(*DIRS)
-for argv in ((), ("--json",), (ds,), (q,), (cut,), ("deepseek-ai/DeepSeek-V4.1-Flash-1017",)):
+for argv in ((), ("--json",), (ds,), (q,), (cut,), ("deepseek-ai/DeepSeek-V4.1-Flash-1214",)):
     run(h, *argv)
 after = tree_digest(*DIRS)
 check("no file written or changed (machine, state directory, checkpoints, cache)", before == after)

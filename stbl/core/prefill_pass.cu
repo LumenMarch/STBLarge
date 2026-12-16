@@ -48,7 +48,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::vector<int> pool_free;
     int pool_left = p.lazy ? p.pool_n : 0;  // STBL_PF_LAZY: slots still to take from the cache, one per read that needs it
     if (!p.lazy)
-        for (int i = 0; i < p.pool_n; i++) pool_free.push_back(take_slot(m));
+        for (int i = 0; i < p.pool_n; i++) pool_free.push_back(m->sp ? sp_take(m, m->sp->big) : take_slot(m));  // (pools: the largest slots)
     // STBL_PF_RETAIN: released pool slots whose expert is still intact (key, slot), the oldest first; reads take them
     // after the empty ones, and the ones left at the end join the cache (its least recently used end)
     struct Stale {
@@ -72,7 +72,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             slot = pool_free.back();
             pool_free.pop_back();
         } else if (pool_left > 0) {
-            slot = take_slot(m);
+            slot = m->sp ? sp_take(m, m->sp->big) : take_slot(m);  // STBL_SLOT_POOLS: the largest slots, any expert of the pass fits
             pool_left--;
         } else {
             slot = stale.front().slot;
@@ -126,7 +126,9 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::vector<std::pair<int, uint64_t>> last_use;  // (last position, key)
     // a slot without displacing a used expert: free, never used, or a cold expert's (dropped); -1 if none
     auto spare = [&]() -> int {
-        if (!m->free_slots.empty()) {
+        if (m->sp) {  // STBL_SLOT_POOLS: the largest slots only (the pool's), free or a cold expert's
+            if (const int s = sp_free(m, m->sp->big); s >= 0) return s;
+        } else if (!m->free_slots.empty()) {
             const int s = m->free_slots.back();
             m->free_slots.pop_back();
             return s;
@@ -136,6 +138,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             const uint64_t key = cold[cold_next++].second;
             auto w = m->ec.where.find(key);
             if (w == m->ec.where.end() || m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] >= thr) continue;  // gone or used
+            if (m->sp && m->sp->of_unit(w->second.first) != m->sp->big) continue;  // STBL_SLOT_POOLS: not of the largest slots
             trace_ev(m, 'V', (int)(key >> 32), (int)(uint32_t)key);
             const int s = w->second.first;
             m->ec.lru.erase(w->second.second);
@@ -151,7 +154,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         auto it = pooled.find(key);
         int s = p.retain ? spare() : -1;
         if (s < 0 && how == 2) return;  // no room: it goes with the pool
-        if (s < 0) s = take_slot(m);
+        if (s < 0) s = m->sp ? sp_take(m, m->sp->big) : take_slot(m);
         m->ec.lru.push_front(key);
         m->ec.where[key] = {it->second.first, m->ec.lru.begin()};
         if (m->evs) evs_front(m, key, it->second.first);

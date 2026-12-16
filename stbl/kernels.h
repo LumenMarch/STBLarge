@@ -543,8 +543,18 @@ int stbl_rs_take(float *h, const float *s, int n, cudaStream_t st);
 // From now on head (rows x k BF16) has its logits rounded to BF16 before the argmax, ties to the lowest row; throws with
 // STBL_HEAD_ROWS (stbl_hr_owns(head)). Each head its own entry; stbl_hb_close(head): that head's off again.
 void stbl_hb_open(const void *head, int rows, int k);
+// The same with order 1 (every value as torch's BF16 F.linear takes one position: ops/head_mma.cuh; k a multiple of 16) and,
+// with order 1, softcap > 0: the logits softcap tanh(bf16(value) / softcap) (ops/head_bf16.cu). Order 0, softcap 0: stbl_hb_open.
+void stbl_hb_open_order(const void *head, int rows, int k, int order, float softcap);
+// On a head of order 1: from now on its screen certifies with its own copy of cb (the caller's, per row) whose row part is widened
+// to the tensor-core chain's bound (ops/head_bf16.cu); the screen then takes that cb only. Freed at stbl_hb_close.
+void stbl_hb_bound(const void *head, const float *cb);
 void stbl_hb_close(const void *head);
 int stbl_hb_owns(const void *w);
+// The opened head's order (0 when w is not opened). stbl_hb_rows: on a head of order 1, val [n][cap] = the logits of rows
+// cand [n][cap] (count [n] each) as its full head gives them, returns 1; otherwise 0, nothing queued.
+int stbl_hb_order(const void *w);
+int stbl_hb_rows(float *val, const void *w, const float *x, int k, const int *cand, const int *count, int n, int cap, cudaStream_t st);
 // The hooks of stbl_head_screen and stbl_gemv_bf16_n (same arguments): 0 unless w is the opened head.
 int stbl_hb_screen(int *out, const float *z, const float *cb, const void *w, const float *x, int rows, int k, int n, int cap,
                    void *scratch, cudaStream_t st);

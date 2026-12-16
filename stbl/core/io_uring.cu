@@ -33,9 +33,54 @@ void io_piece(const stbl_model *m, const UrReq &rq, uint64_t n) {
 CUdeviceptr mg_map_bands(stbl_model *m, size_t sz, size_t gran, int slots, uint64_t slot_bytes, const CUmemAllocationProp &prop,
                          const CUmemAccessDesc *ad);  // STBL_MEMGUARD (core/memguard.cu)
 PfTmp *pft_want(stbl_model *m);                       // STBL_PF_DEVTMP (core/pf_devtmp.cu)
+void cb_record(stbl_model *m, CUdeviceptr base, size_t sz, size_t band, int slots, uint64_t slot_bytes, const CUmemAllocationProp &prop,
+               const CUmemAccessDesc *ad, int nad);  // STBL_CACHE_BANDS's leases (core/lend.cu)
 CUdeviceptr pft_map(PfTmp &t, size_t sz, size_t gran, int slots, int take, uint64_t eb, const CUmemAllocationProp &prop,
                     const CUmemAccessDesc *ad);
 void pft_free(PfTmp *t);                              // (where PfTmp is complete)
+
+// STBL_CACHE_BANDS=1 (default off): the expert cache's memory in bands of STBL_CACHE_BAND_MIB (default 128, rounded to the
+// allocation granularity), one cuMemCreate each, mapped back to back in one reserved range, so a slot's address is as with one
+// allocation; nothing is unmapped while the engine runs. Device memory in place of the one cudaMalloc, or with
+// STBL_DIRECT_SLOT host NUMA memory (STBL_PF_DEVTMP: its head part; its tail keeps its own bands). The bands are what a lease
+// of memory unmaps; this switch alone measures what mapping in bands costs.
+bool cband_on() {
+    const char *v = getenv("STBL_CACHE_BANDS");
+    return v && v[0] && atoi(v);
+}
+
+size_t cband_bytes(size_t gran) {
+    const char *b = getenv("STBL_CACHE_BAND_MIB");
+    const size_t band = (b && b[0] && atoi(b) > 0 ? (size_t)atoi(b) : 128) << 20;
+    return std::max(gran, band / gran * gran);
+}
+
+// Reserves sz bytes (a multiple of gran) and maps them in bands; 0 (everything undone) when a step fails. *nb: the bands.
+CUdeviceptr cband_map(size_t sz, size_t gran, const CUmemAllocationProp &prop, const CUmemAccessDesc *ad, int nad, int *nb) {
+    const size_t band = cband_bytes(gran);
+    CUdeviceptr ptr = 0;
+    if (cuMemAddressReserve(&ptr, sz, gran, 0, 0) != CUDA_SUCCESS) return 0;
+    size_t at = 0;
+    for (; at < sz; at += band) {
+        const size_t len = std::min(band, sz - at);
+        CUmemGenericAllocationHandle h;
+        if (cuMemCreate(&h, len, &prop, 0) != CUDA_SUCCESS) break;
+        const bool ok = cuMemMap(ptr + at, len, 0, h, 0) == CUDA_SUCCESS;
+        cuMemRelease(h);  // freed with its mapping
+        if (!ok) break;
+        if (cuMemSetAccess(ptr + at, len, ad, nad) != CUDA_SUCCESS) {
+            cuMemUnmap(ptr + at, len);
+            break;
+        }
+    }
+    if (at < sz) {
+        for (size_t u = 0; u < at; u += band) cuMemUnmap(ptr + u, std::min(band, sz - u));
+        cuMemAddressFree(ptr, sz);
+        return 0;
+    }
+    *nb = (int)((sz + band - 1) / band);
+    return ptr;
+}
 
 // STBL_DIRECT_SLOT: the expert cache in host NUMA memory when the checks pass (see dslot), else nullptr; on success the
 // prefill buffers' slots come off *slots and get device memory (pf_dev). STBL_MEMGUARD: mapped in bands (mg_map_bands).
@@ -74,8 +119,10 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, prop.location.id = 0;
     size_t gran = 0;
-    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran)
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran) {
+        pft_free(tmp);
         return no("no host NUMA allocation granularity");
+    }
     const size_t sz = ((size_t)kept * expert_bytes + gran - 1) / gran * gran;
     CUdeviceptr ptr = 0;
     CUmemAccessDesc ad[2] = {};
@@ -88,6 +135,11 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
         }
     } else if (m->mg) {
         if (!(ptr = mg_map_bands(m, sz, gran, slots - take, expert_bytes, prop, ad))) return no("mapping the host NUMA memory in bands failed");
+    } else if (cband_on()) {
+        int nb = 0;
+        if (!(ptr = cband_map(sz, gran, prop, ad, 2, &nb))) return no("mapping the host NUMA memory in bands failed (STBL_CACHE_BANDS)");
+        cb_record(m, ptr, sz, cband_bytes(gran), slots - take, expert_bytes, prop, ad, 2);
+        fprintf(stderr, "stbl: STBL_CACHE_BANDS: host NUMA expert cache in %d bands of %.0f MiB\n", nb, cband_bytes(gran) / 1048576.0);
     } else {
         CUmemGenericAllocationHandle h;
         if (cuMemCreate(&h, sz, &prop, 0) != CUDA_SUCCESS) return no("cuMemCreate on the host NUMA node failed");
@@ -99,6 +151,9 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
         }
         cuMemRelease(h);  // freed with the mapping
     }
+    // the mapping is the model's from here (stbl_close frees it by ec_map, also when the load stops below or later)
+    m->ec.mem = (uint8_t *)ptr, m->pft = tmp;
+    m->ec_map = tmp ? 2 : m->mg ? 3 : m->cb ? 4 : 1, m->ec_map_bytes = sz;
     const auto t1 = std::chrono::steady_clock::now();
     if (pf_bytes && !tmp) {
         m->pf_dev_bytes = pf_bytes;
@@ -107,7 +162,6 @@ uint8_t *dslot_alloc(stbl_model *m, const std::vector<std::string> &paths, int &
     const auto t2 = std::chrono::steady_clock::now();
     slots = kept;
     m->dslot = true, m->dio_align = A;
-    m->pft = tmp;
     fprintf(stderr, "stbl: direct slots: expert cache %d slots (%.1f GiB) in host NUMA memory, reads land in place (%llu-byte "
             "alignment), prefill buffers %.2f GiB in device memory (%d slots)\n",
             slots, slots * (double)expert_bytes / (1 << 30), (unsigned long long)A, m->pf_dev_bytes / (double)(1 << 30), tmp ? 0 : take);
@@ -617,7 +671,8 @@ void ring_setup(Uring &u, unsigned entries) {
 }
 
 void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
-    auto u = std::make_unique<Uring>();
+    auto made = std::make_unique<Uring>();
+    Uring *u = made.get();
     u->pf_max = pf_max;
     u->depth = depth;
     const char *wd = getenv("STBL_PF_WITH_DEMAND"), *bi = getenv("STBL_PF_BG_INFLIGHT");
@@ -627,6 +682,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     u->cpu = ic && ic[0] ? atoi(ic) : -1;
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     if (const char *v = getenv("STBL_PF_NOPRIO"); v && v[0]) u->noprio = atoi(v) != 0;
+    m->ur = std::move(made);  // the model's from here: stbl_close closes what is made below when the load stops on the way
     ring_setup(*u, (m->dslot ? 6 : 2) * depth);  // two reads per piece (STBL_DIRECT_SLOT: up to six)
     const int nb = depth + extra;
     u->b.resize(nb);
@@ -660,7 +716,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
                 "restarts after systemctl daemon-reload\n",
                 strerror(e), e, kib(rl.rlim_cur).c_str(), kib(rl.rlim_max).c_str());
     }
-    m->ur = std::move(u);
+    load_fail_at("uring");  // STBL_LOAD_FAIL (a test): the reader made but its thread not started
     m->ur->th = std::thread(m->gdec ? gdec_reader_for(m) : m->ent ? uring_loop_ent : uring_loop, m);  // STBL_ENT: the reader with the decode (an x64 directory's: STBL_GDEC)
 }
 

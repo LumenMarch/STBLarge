@@ -26,6 +26,9 @@ struct StDir {
     std::map<std::string, StTensor> tensors;
 
     bool open(const std::string &dir, std::string &err);
+    // One more safetensors file the index does not name (Inkling 2's mtp.safetensors beside the shards), as the next shard: its
+    // tensors join `tensors` (a name already there is an error). Throws when it cannot be read.
+    void add_file(const std::string &path);
     ~StDir();
 
     const StTensor *tensor(const std::string &name) const;

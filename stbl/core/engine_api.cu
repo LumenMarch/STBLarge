@@ -24,9 +24,16 @@ stbl_model *stbl_open(const char *path, int ctx, int expert_slots, char *err, in
     } catch (const std::exception &e) {
         derived_writeback(false);
         if (err && errlen > 0) snprintf(err, errlen, "%s", e.what());
+        fprintf(stderr, "stbl: open failed (%s): what the load took is given back\n", e.what());
         stbl_upload_stage_free();  // a load that stopped before its own free
-        stbl_ledger_opened(m, 0);
-        delete m;
+        // the close of an open model, on what the load made so far: its threads stopped, then its buffers, mappings, streams and
+        // descriptors freed (each part is closed only when it was made)
+        stbl_ledger_opened(m, 1);
+        try {
+            stbl_close(m);
+        } catch (const std::exception &e2) {
+            fprintf(stderr, "stbl: open failed, and its close too (%s)\n", e2.what());
+        }
         return nullptr;
     }
 }
@@ -285,7 +292,8 @@ void stbl_draft_stats(const stbl_model *m, uint64_t *hits, uint64_t *misses) {
 }
 
 // Fast prefill (core/pf_fast.cu): the layer-wise prefill's dense linears. mode 0: the exact kernels (bit for bit the decode
-// path); 1: the FP8 linears through tensor-core GEMMs; 2: every dense linear; < 0: no change. Returns the mode now in use, or
+// path); 1: the FP8 linears through tensor-core GEMMs; 2: every dense linear; 3: as 2, BF16 matrices as BF16 GEMMs (core/pf_fast.cu);
+// < 0: no change. Returns the mode now in use, or
 // -1 (stbl_error says why: another value, no cuBLAS, no memory for the arena). STBL_PF_FAST at the first prefill sets it when
 // this was not called. Between prefills only.
 int stbl_prefill_fast(stbl_model *m, int mode) {
@@ -477,8 +485,8 @@ void stbl_close(stbl_model *m) {
                 m->ur->stop = true;
             }
             m->ur->cv.notify_all();
-            m->ur->th.join();
-            close(m->ur->fd);
+            if (m->ur->th.joinable()) m->ur->th.join();  // (a load that stopped before starting it: not)
+            if (m->ur->fd >= 0) close(m->ur->fd);
         }
         if (m->gdec) gdec_close(m);  // STBL_GDEC: an x64 directory's decode threads and counts, after the reader
         if (m->ent) ent_close(m);  // STBL_ENT: its decode threads, after the reader
@@ -486,6 +494,12 @@ void stbl_close(stbl_model *m) {
     }
     if (m && m->direct)
         for (int d : m->rfd) close(d);
+    if (m)
+        for (const auto &kv : m->cc_fd)  // STBL_CACHE_CHECK's buffered descriptors
+            if (kv.second >= 0) close(kv.second);
+    if (m && m->hd_draft) fclose(m->hd_draft);  // STBL_HEAD_DUMP
+    if (m && m->hd_main) fclose(m->hd_main);
+    if (m && m->lwp && m->lwp->dump) fclose(m->lwp->dump), m->lwp->dump = nullptr;  // STBL_PF_DUMP
     if (m) delete m->lwp, m->lwp = nullptr;  // the layer-wise prefill's state (its buffers are the ledger's or borrowed slots)
     if (m && m->f12) {  // STBL_F12: buffered descriptors are the f12 files' own (the shards' are m->f's)
         if (!m->direct)
@@ -504,40 +518,44 @@ void stbl_close(stbl_model *m) {
             if (g.second) cudaGraphExecDestroy(g.second);
         stbl_sgpu_forget(m);
         if (m->d_pos) cuMemFree(m->d_pos), m->d_pos = 0;  // STBL_GRAPH's position (cuMemAlloc: not the ledger's)
-        if (m->dslot && !m->pft && !m->mg && m->ec.mem) {  // STBL_DIRECT_SLOT (Hy4-flash's and the BF16 checkpoints' default): the one
-            // mapping dslot_alloc made, of the kept slots rounded up to the granularity; its handle went with cuMemRelease there
-            CUmemAllocationProp prop = {};
-            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-            prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, prop.location.id = 0;
-            size_t gran = 0;
+        // the expert cache's host NUMA memory, as dslot_alloc made it (m->ec_map; dslot itself may have been cleared since): each
+        // part tried even when one fails; the reserved range only when all are out
+        bool ok = true;
+        double gib = m->ec_map_bytes / (double)(1ull << 30);
+        if (m->ec_map == 1) {  // STBL_DIRECT_SLOT (Hy4-flash's and the BF16 checkpoints' default): one mapping; its handle went with cuMemRelease there
             const CUdeviceptr p = (CUdeviceptr)m->ec.mem;
-            if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) == CUDA_SUCCESS && gran) {
-                const size_t sz = ((size_t)m->ec.slots * m->ec.slot_bytes + gran - 1) / gran * gran;
-                const bool ok = cuMemUnmap(p, sz) == CUDA_SUCCESS && cuMemAddressFree(p, sz) == CUDA_SUCCESS;
-                fprintf(stderr, ok ? "stbl: close: freed the expert cache's host NUMA mapping (%.2f GiB)\n"
-                                   : "stbl: close: the expert cache's host NUMA mapping (%.2f GiB) could not be unmapped: kept till the process ends\n",
-                        sz / (double)(1ull << 30));
-                if (ok) m->ec.mem = nullptr;
-            }
-        } else if (m->dslot && m->pft && !m->mg && m->ec.mem) {  // STBL_PF_DEVTMP (the BF16 Qwen checkpoints' default): pft_map's head
-            // mapping and the bands still mapped (none is lent at a close: pf_return maps them again), then the reserved range
+            ok = cuMemUnmap(p, m->ec_map_bytes) == CUDA_SUCCESS;
+            ok = ok && cuMemAddressFree(p, m->ec_map_bytes) == CUDA_SUCCESS;
+        } else if (m->ec_map == 2) {  // STBL_PF_DEVTMP (the BF16 Qwen checkpoints' default): pft_map's head mapping and the bands still
+            // mapped (none is lent at a close: pf_return maps them again), then the reserved range
             PfTmp &t = *m->pft;
-            bool ok = t.base == (CUdeviceptr)m->ec.mem && (!t.tail_at || cuMemUnmap(t.base, t.tail_at) == CUDA_SUCCESS);
-            for (int b = 0; ok && b < t.nb; b++) {
+            gib = t.sz / (double)(1ull << 30);
+            const bool mine = t.base == (CUdeviceptr)m->ec.mem;
+            ok = mine;  // a mapping that cannot be undone keeps the range; the others are still unmapped
+            if (mine && t.tail_at) {  // its head part: one mapping, or STBL_CACHE_BANDS's bands of it, as pft_map made them (t.hband)
+                const uint64_t hb = t.hband;
+                if (!hb) ok = false;
+                for (uint64_t at = 0; hb && at < t.tail_at; at += hb)
+                    if (cuMemUnmap(t.base + at, std::min<uint64_t>(hb, t.tail_at - at)) != CUDA_SUCCESS) ok = false;
+            }
+            for (int b = 0; mine && b < t.nb; b++) {
                 const uint64_t at = t.tail_at + (uint64_t)b * t.band, len = t.band < t.sz - at ? t.band : t.sz - at;
-                if (t.mapped[b]) ok = cuMemUnmap(t.base + at, len) == CUDA_SUCCESS;
+                if (t.mapped[b] && cuMemUnmap(t.base + at, len) != CUDA_SUCCESS) ok = false;
             }
             ok = ok && cuMemAddressFree(t.base, t.sz) == CUDA_SUCCESS;
-            fprintf(stderr, ok ? "stbl: close: freed the expert cache's host NUMA mapping (%.2f GiB)\n"
-                               : "stbl: close: the expert cache's host NUMA mapping (%.2f GiB) could not be unmapped: kept till the process ends\n",
-                    t.sz / (double)(1ull << 30));
-            if (ok) m->ec.mem = nullptr;
-            delete m->pft;
-            m->pft = nullptr;
-        } else if (m->dslot) {
-            fprintf(stderr, "stbl: close: the expert cache's host NUMA mapping in bands (STBL_MEMGUARD) is kept till the process ends\n");
+        } else if (m->ec_map == 3) {  // STBL_MEMGUARD's bands
+            ok = mg_free(m, true);
+        } else if (m->ec_map == 4) {  // STBL_CACHE_BANDS (core/lend.cu): its bands one by one, then the range; its own line
+            ok = m->cb && cb_close(m);
         }
+        if (m->ec_map && m->ec_map != 4)
+            fprintf(stderr, ok ? "stbl: close: freed the expert cache's host NUMA mapping (%.2f GiB)\n"
+                               : "stbl: close: the expert cache's host NUMA mapping (%.2f GiB) could not all be unmapped: kept till the process ends\n",
+                    gib);
+        if (m->ec_map && ok) m->ec.mem = nullptr, m->ec_map = 0;
     }
+    if (m) mg_free(m, false);  // the guard (its bands are gone above, or kept: STBL_CLOSE_FREE=0)
+    if (m) pft_free(m->pft), m->pft = nullptr;
     // its streams and events (each new one takes device memory of its own: ~14 MiB a load was left without this, measured):
     // destroyed after its objects are deleted, which may still name them (the ops layer's per-stream hooks come off there)
     std::vector<cudaStream_t> sts;
@@ -556,7 +574,12 @@ void stbl_close(stbl_model *m) {
         };
         once(sts), once(evs);
     }
+    if (m && m->concs_free) m->concs_free(m);  // --parallel: its slot handles' host objects (core/conc.cu)
     const void *key = m;  // (names its buffers in the ledger)
+    if (m) {
+        delete m->sp;  // STBL_SLOT_POOLS's state (host objects only; the cache's memory went above)
+        m->sp = nullptr;
+    }
     delete m;
     int ns = 0, ne = 0;
     for (cudaEvent_t e : evs) ne += e && cudaEventDestroy(e) == cudaSuccess;

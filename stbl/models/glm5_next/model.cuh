@@ -21,4 +21,8 @@
 #include "prefill.cu"
 #include "mtp.cu"
 #include "res_copy_pf.cu"  // STBL_F12_RES: GlmResRecipe::pf_alloc / pf_gemv / pf_front
+#elif STBL_MODEL_PART == STBL_PART_CONC
+#include "conc.cu"  // --parallel: the sequence slots and the batched forward's per-sequence steps
+#elif STBL_MODEL_PART == STBL_PART_CONC_TABLE
+{"glm5_next", &kGlmConcOps},
 #endif

@@ -25,6 +25,17 @@
   </picture>
 </p>
 
+<details>
+<summary>GLM-5.3-Flash</summary>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-glm-dark.zh-CN.png">
+    <img src=".github/assets/speed-glm.zh-CN.png" alt="GLM-5.3-Flash 在一台 DGX Spark 上每个样本的速度与平均" width="880">
+  </picture>
+</p>
+</details>
+
 <p align="center">如果 STBLarge 对你有用，点个 star 能让更多人看到它。⭐️</p>
 
 ## 单台 DGX Spark 之外
@@ -80,6 +91,12 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 `stblarge doctor` 检查这台机器有没有引擎要的东西（[docs/doctor.md](docs/doctor.md)）。
 
 `stblarge run 模型` 一步到位。第一次运行时，它先下载模型，需要转换的就转换，然后进入对话。以后再运行，直接用本机已有的；下载或转换中途停下，再运行会接着做。
+
+**[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**（下载 510 GB）
+
+```bash
+stblarge run deepseek-ai/DeepSeek-V4.1-Flash-1214
+```
 
 **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**（下载 510 GB）
 

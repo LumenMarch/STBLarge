@@ -160,7 +160,9 @@ int cache_warm(stbl_model *m, const uint64_t *keys, int n) {
         if (resident(m, key) || m->pf_jobs.count(key)) continue;
         if (std::any_of(got.begin(), got.end(), [&](const auto &g) { return g.first == key; })) continue;
         int s;
-        if (!m->free_slots.empty()) s = m->free_slots.back(), m->free_slots.pop_back();
+        if (m->sp) {  // STBL_SLOT_POOLS: a free slot of its pool
+            if ((s = sp_free(m, sp_pool_of(m, key))) < 0) continue;  // that pool is full: the others' experts still come
+        } else if (!m->free_slots.empty()) s = m->free_slots.back(), m->free_slots.pop_back();
         else if (m->next_slot < ec.slots) s = m->next_slot++;
         else break;
         expert_pieces(m, il, e, ec.mem + (uint64_t)s * ec.slot_bytes, ps);

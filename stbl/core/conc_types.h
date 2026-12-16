@@ -35,6 +35,10 @@ struct ConcOps {
     void (*mid)(stbl_model *m, int il, void *ctx, void *const *seqs, const ConcBatch &b);
     void (*end)(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch &b);
     void (*round)(stbl_model *m, void *ctx, bool batched);
+    // stbl_close (core/conc.cu conc_free): a slot's and the part's host objects deleted, given what seq_own / seq_new / open returned
+    // (or null); their device buffers are the model's in the ledger (core/close_ledger.h), freed after this
+    void (*seq_free)(void *seq);
+    void (*close)(void *ctx);
 };
 
 struct ConcEntry {

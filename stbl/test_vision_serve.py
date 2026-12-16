@@ -3,7 +3,7 @@ vision_serve.py and vision_pre.py's checks, sizes and token layout, on test_serv
 extended here:
   - the decoder: vision_pre.load's own checks before decoding (raw_of: the source rules, the size, the frames), then Pillow's
     decode; vision_pre.patches: smart_resize's grid, the "pixel values" a hash of the decoded pixels. The real load and patches
-    (torch and torchvision) are not run here: these tests need neither.
+    run in the backends section (Pillow and NumPy; their values against torchvision's are checked on the machine).
   - the tokenizer: one id per character, the template's special strings one id each, <|image_pad|> the config's image_token_id
   - FakeLibV: the vision entries (a stand-in tower whose features are a hash of each image's pixel values; the image set kept as
     the engine keeps it); a prefill feeds the registered features in place of the placeholders (the stand-in model sees them: a
@@ -45,7 +45,7 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
                in a tool message refused with the user message's words; the next request resumed; large requests
   backends     STBL_IMAGE_BACKEND: pil runs the real vision_pre (Pillow and NumPy) end to end: its BF16 pixel values = Pillow's
                bicubic resize, (x / 255 - 0.5) / 0.5 and the patch order worked out here pixel by pixel; torchvision (the default)
-               the same way when torch and torchvision import; a backend's libraries missing -> a 400 naming them; another value
+               through a request with no torch imported; Pillow missing -> a 400 naming it and the qwen-images group; another value
                -> a 400 naming the variable; a source prepared on one backend is decoded again on the other
 Exit status 0 only when every check passes and every counter-example is caught. Work files go to a new temporary directory.
 """
@@ -1166,24 +1166,15 @@ def backends(make_, chat, img):
         finally:
             VP.pixel_values_pil = real_pv
         caught("backends counter-example: the merge axes swapped in the pil patch order", not np.array_equal(bad, want))
-        try:
-            import torch  # noqa: F401
-            import torchvision  # noqa: F401
-            have_tv = True
-        except ImportError:
-            have_tv = False
-        if have_tv:
-            use(None)
-            e = make_()
-            o_tv, st_tv = chat(e, q)
-            g_tv = e.vis.prepare([url(pic)])[0]
-            say("backends: torchvision (the default; torch and torchvision import here) through a request: one image, the grid the pil one's",
-                st_tv["images"] == 1 and g_tv.grid == wgrid and g_tv.patches.dtype == np.uint16 and not e.fake.bad, f"{g_tv.grid}")
-        else:
-            print("note backends: torch / torchvision do not import here: the torchvision backend is not run (its pixels are checked on the machine)",
-                  flush=True)
-        for b, names, want_t, cmd in ((None, ("torch", "torchvision", "torchvision.io", "torchvision.transforms.v2"), "images need torch and torchvision",
-                                       "-m pip install -e '.[qwen-images]'"), ("pil", ("PIL", "PIL.Image", "PIL.ImageOps"), "images need Pillow", "-m pip install pillow")):
+        use(None)
+        e = make_()
+        o_tv, st_tv = chat(e, q)
+        g_tv = e.vis.prepare([url(pic)])[0]
+        say("backends: torchvision (the default; Pillow and NumPy, no torch) through a request: one image, the grid the pil one's",
+            st_tv["images"] == 1 and g_tv.grid == wgrid and g_tv.patches.dtype == np.uint16 and not e.fake.bad and "torch" not in sys.modules,
+            f"{g_tv.grid}, torch imported {'torch' in sys.modules}")
+        for b, names, want_t, cmd in ((None, ("PIL", "PIL.Image", "PIL.ImageOps"), "images need Pillow", "-m pip install -e '.[qwen-images]'"),
+                                      ("pil", ("PIL", "PIL.Image", "PIL.ImageOps"), "images need Pillow", "-m pip install -e '.[qwen-images]'")):
             back = blocked(names)
             try:
                 use(b)

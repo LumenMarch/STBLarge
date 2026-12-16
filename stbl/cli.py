@@ -12,12 +12,15 @@
   stblarge entx-convert [MODEL] [--src DIR] [--out DIR] [--threads N] [--min-free-gb G]
 
 MODEL is a local checkpoint directory or a Hugging Face repo id; without it, STBL_OFFICIAL or the default model's directory
-(model_registry.py: ~/models/DeepSeek-V4.1-Flash-1017). A repo id is looked for first where it already is: the model's own
+(model_registry.py: ~/models/DeepSeek-V4.1-Flash-1214). A repo id is looked for first where it already is: the model's own
 directory (its model.json "dir"), then the Hugging Face cache (at the revision its model.json pins, else any whole snapshot of
 it), without the network; a copy there that lacks only files its chat format reads besides the weights (model.json "files")
 gets those files alone; otherwise the model is downloaded (a rerun resumes). `run` and `serve` then make the
 copies the model's recipe lists (model.json "convert", beside the checkpoint) that are not made yet; a stopped conversion goes
 on from where it stopped. Both check the free space first and say what they found. HF_HUB_OFFLINE=1: nothing is downloaded.
+A model that takes images gets its image libraries (Pillow) the first time `run` or `serve` starts it, with a line saying what
+was installed and how large (image_deps.py); offline or when they cannot be installed, a line says what is missing and how to
+install it, and text works as before.
 Copies that are not read this time (too little free space or a directory that cannot be written to make them, a stale copy,
 another stblarge making them, a switch set to 0) leave the model running from its checkpoint's own weights, more slowly, and a
 notice at each start says so, each reason with what lets it read them (slow_reasons). `run` with a prompt answers it and exits;
@@ -535,6 +538,8 @@ class Prepare:
         path, _ = resolve(a.model, a.revision, sub="serve")
         path = run.use_model(path)
         self.slow = ensure_copies(path, a.model, a.revision, "serve")
+        import image_deps
+        image_deps.ensure(path, say)  # the model's image libraries, the first time it runs (image_deps.py)
         return path
 
     @staticmethod
@@ -680,6 +685,8 @@ def chat(argv):
     import serve as srv
     srv.CKPT = run.use_model(path)
     ensure_copies(srv.CKPT, a.model, a.revision, "run")
+    import image_deps
+    image_deps.ensure(srv.CKPT, say)  # the model's image libraries, the first time it runs (image_deps.py)
     if prompt == "":
         say(f"no prompt (stdin was empty, and no PROMPT or -p): the model is ready; {again('run', a.model, a.revision)} \"PROMPT\" answers one")
         sys.exit(2)

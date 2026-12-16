@@ -45,4 +45,23 @@ int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n) {
     }
 }
 
-int stbl_cache_free_slots(const stbl_model *m) { return (int)m->free_slots.size() + (m->ec.slots - m->next_slot); }
+int stbl_cache_free_slots(const stbl_model *m) {
+    int n = (int)m->free_slots.size() + (m->ec.slots - m->next_slot);
+    if (m->sp)  // STBL_SLOT_POOLS: the other pools' free slots, held apart from the list take_slot reads
+        for (const std::vector<int> &f : m->sp->free) n += (int)f.size();
+    return n;
+}
+
+int stbl_slot_pools(const stbl_model *m, int64_t *out, int cap) {
+    if (!m->sp) return 0;
+    const SlotPools &s = *m->sp;
+    std::vector<int64_t> cached(s.p.size(), 0);
+    for (const auto &kv : m->ec.where)
+        if (const int i = s.of_unit(kv.second.first); i >= 0) cached[i]++;
+    for (size_t i = 0; i < s.p.size() && (int)(5 * i + 4) < cap; i++) {
+        const SlotPool &x = s.p[i];
+        int64_t *o = out + 5 * i;
+        o[0] = (int64_t)x.span * (int64_t)m->ec.slot_bytes, o[1] = (int64_t)x.bytes, o[2] = x.n, o[3] = cached[i], o[4] = x.reads;
+    }
+    return (int)s.p.size();
+}

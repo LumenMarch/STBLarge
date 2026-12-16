@@ -15,7 +15,7 @@ starting from STBLarge commit `6608257` (2026-12-08). One document per fix or fe
 | 9 | [What limits prefill speed on two machines](09-prefill-limits.md) | Measurements | 13 samples in four configurations, the I/O and GPU-work limits, what was tried |
 
 Every figure in these documents was measured on 2026-12-09 and 2026-12-10 on the setup described in each, with
-DeepSeek-V4.1-Flash-1017 at the pinned revision `1bae0e1`. Nothing here was tested on Hy4-flash, GLM-5.3-Flash or
+DeepSeek-V4.1-Flash-1017 at revision `1bae0e1`. Nothing here was tested on Hy4-flash, GLM-5.3-Flash or
 Qwen3.8-Flash-Next; where the code is written for DeepSeek's expert layout only, the document says so.
 
 ## Trust

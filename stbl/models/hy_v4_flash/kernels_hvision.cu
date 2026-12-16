@@ -74,6 +74,8 @@ struct HvG {
     float ws2;
     int rows, k, n;
     int group;  // the raster: 1 the N tiles of an M tile one after another; g > 1 g M tiles over every N tile in turn
+    uint16_t *pk;          // kind 5: kind 1's values as BF16 into the attention's pack [3][heads][n][kD] (rows = 3 heads hd: q, k, v)
+    int heads, hd, kD;
 };
 
 // kv_gemm's epilogue: kind 0 bf16(bf16(acc) + bias); 1 bf16(acc ws2 + bias); 2 bf16(bf16(acc ws2 + bias) + res)
@@ -178,6 +180,19 @@ __global__ void __launch_bounds__(256) hv_gemm_tiled(HvG g) {
         for (int j = 0; j < 8; j++) {
             const int r = n0 + wn * 64 + j * 8 + 2 * t;
             if (r >= g.rows) continue;
+            if constexpr (kKind == 5) {  // r, r + 1 in one head (hd even, r even): their pack row of q, k or v
+                const int dimq = g.heads * g.hd, part = r / dimq, h = r % dimq / g.hd, d = r % g.hd;
+                const size_t base = ((size_t)part * g.heads + h) * g.n;
+                if (ma < g.n) {
+                    uint16_t *q = g.pk + (base + ma) * g.kD + d;
+                    q[0] = (uint16_t)(__float_as_uint(hv_epi<1>(g, c[i][j][0], ma, r)) >> 16), q[1] = (uint16_t)(__float_as_uint(hv_epi<1>(g, c[i][j][1], ma, r + 1)) >> 16);
+                }
+                if (mb < g.n) {
+                    uint16_t *q = g.pk + (base + mb) * g.kD + d;
+                    q[0] = (uint16_t)(__float_as_uint(hv_epi<1>(g, c[i][j][2], mb, r)) >> 16), q[1] = (uint16_t)(__float_as_uint(hv_epi<1>(g, c[i][j][3], mb, r + 1)) >> 16);
+                }
+                continue;
+            }
             if (ma < g.n) {
                 float *o = g.y + (size_t)ma * g.rows + r;
                 o[0] = hv_epi<kKind>(g, c[i][j][0], ma, r), o[1] = hv_epi<kKind>(g, c[i][j][1], ma, r + 1);
@@ -309,6 +324,10 @@ __device__ __forceinline__ void hv_ldm2(uint32_t &r0, uint32_t &r1, const void *
 __device__ __forceinline__ void hv_ldm4t(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, const void *row) {
     const unsigned a = (unsigned)__cvta_generic_to_shared(row);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+}
+__device__ __forceinline__ void hv_ldm2t(uint32_t &r0, uint32_t &r1, const void *row) {
+    const unsigned a = (unsigned)__cvta_generic_to_shared(row);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(a));
 }
 // cp.async: 16 bytes global -> shared without registers; src-size 0 writes 16 zero bytes (the keys past a segment's end)
 __device__ __forceinline__ void hv_cp16(void *smem, const void *gmem, bool in) {
@@ -483,11 +502,20 @@ __device__ __forceinline__ void hv_bar_arrive(int id, int n) { asm volatile("bar
 //   2  q . k by pairs of head-dim chunks outer and the 8-key columns inner: each s[nt] still sums chunks 0 .. kC - 1 in order (the same
 //      chain), and only one pair's K fragments are live
 //   4  (with 2) q's fragments of a pair read from global memory each tile in place of kC x 4 registers held from the start
+//   8  the last 8-wide p . v group left out when it lies wholly past hd (hd = 16 kC - 8: Hy4's 72): mode 3 runs it on zeros and never
+//      writes it; every other group's chain is the same
+//   16 the first tile (the only one that can be partial) run apart with the masked softmax, the rest with the full tiles' one only
+// kForm's bits as constants a lambda may use (nvcc takes a kernel's own constexpr locals inside a lambda for run-time storage)
+template <int kC, int kForm>
+struct HvAx {
+    static constexpr bool pp = (kForm & 1) != 0, ro = (kForm & 2) != 0, qg = (kForm & 4) != 0, pv = (kForm & 8) != 0, peel = (kForm & 16) != 0;
+    static constexpr int groups = 2 * kC - (pv ? 1 : 0);  // the 8-wide p . v groups run (pv: the last, wholly past hd, left out)
+};
 template <int kC, int kForm>
 __global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_t *pack, const int *cu, int segs, int n, int heads, int hd, float sl2) {
     pdl_wait();
-    constexpr bool kPP = (kForm & 1) != 0, kRO = (kForm & 2) != 0, kQG = (kForm & 4) != 0;
-    static_assert(!kQG || kRO, "q from global memory goes with the pair order");
+    using F = HvAx<kC, kForm>;
+    static_assert(!F::qg || F::ro, "q from global memory goes with the pair order");
     constexpr int kD = 16 * kC, kS = kD + 8, kChunks = kVK * (kD / 8);
     int j0, j1, q0;
     if (!hv_seg(cu, segs, kVQ, j0, j1, q0)) return;
@@ -504,7 +532,7 @@ __global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_
         q[2] = l0 ? *(const uint32_t *)(x0 + kb) : 0u, q[3] = l1 ? *(const uint32_t *)(x1 + kb) : 0u;
     };
     uint32_t qa[kC][4];
-    if constexpr (!kQG) {
+    if constexpr (!F::qg) {
 #pragma unroll
         for (int c = 0; c < kC; c++) qload(c, qa[c]);
     }
@@ -540,11 +568,12 @@ __global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_
     issue(0, 0);
     hv_cp_wait0();
     __syncthreads();
-    for (int it = 0; it < tiles; it++) {
+    // one tile; mode 0 its softmax with the key mask, 1 without (a full tile), 2 by nk at run time
+    auto body = [&](int it, auto mode) {
         const int cur = it & 1;
         const int t0 = j0 + kVK * (tiles - 1 - it), nk = min(kVK, j1 - t0);
         const bool nxt = it + 1 < tiles;
-        if constexpr (kPP) {
+        if constexpr (F::pp) {
             if (grp == 0) {
                 if (it) hv_bar_sync(1, 256);  // group 1's half of this tile is in
             } else {
@@ -555,13 +584,13 @@ __global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_
             issue(it + 1, cur ^ 1);
         }
         float s[kVK / 8][4];
-        if constexpr (kRO) {
+        if constexpr (F::ro) {
 #pragma unroll
             for (int nt = 0; nt < kVK / 8; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
 #pragma unroll
             for (int c = 0; c < kC; c += 2) {
                 uint32_t qp[2][4];
-                if constexpr (kQG) {
+                if constexpr (F::qg) {
                     qload(c, qp[0]);
                     if (c + 1 < kC) qload(c + 1, qp[1]);
                 } else {
@@ -591,7 +620,7 @@ __global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_
                 for (int c = 0; c < kC; c++) hv_mma(s[nt], qa[c][0], qa[c][1], qa[c][2], qa[c][3], kb[c][0], kb[c][1]);
             }
         }
-        if constexpr (kPP) {
+        if constexpr (F::pp) {
             if (grp == 0) {
                 hv_bar_arrive(4, 256);  // this tile's S done: group 1 may start its own
                 if (nxt) {
@@ -640,26 +669,35 @@ __global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_
                 }
             if (it) {
 #pragma unroll
-                for (int u = 0; u < 2 * kC; u++)
+                for (int u = 0; u < F::groups; u++)
 #pragma unroll
                     for (int e = 0; e < 4; e++) acc[u][e] = __fmul_rn(acc[u][e], cf[e >> 1]);
             }
         };
-        if (nk == kVK) soft(std::true_type{});
-        else soft(std::false_type{});
+        if constexpr (decltype(mode)::value == 2) {
+            if (nk == kVK) soft(std::true_type{});
+            else soft(std::false_type{});
+        } else {
+            soft(std::integral_constant<bool, decltype(mode)::value == 1>{});
+        }
 #pragma unroll
         for (int kc = 0; kc < kVK / 16; kc++) {
             const uint32_t a0 = hv_pack(bf16r(s[2 * kc][0]), bf16r(s[2 * kc][1])), a1 = hv_pack(bf16r(s[2 * kc][2]), bf16r(s[2 * kc][3]));
             const uint32_t a2 = hv_pack(bf16r(s[2 * kc + 1][0]), bf16r(s[2 * kc + 1][1])), a3 = hv_pack(bf16r(s[2 * kc + 1][2]), bf16r(s[2 * kc + 1][3]));
 #pragma unroll
-            for (int u = 0; u < 2 * kC; u += 2) {
+            for (int u = 0; u < F::groups; u += 2) {
                 uint32_t vb[4];
-                hv_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kS + 8 * (u + (mi >> 1))]);
-                hv_mma(acc[u], a0, a1, a2, a3, vb[0], vb[1]);
-                hv_mma(acc[u + 1], a0, a1, a2, a3, vb[2], vb[3]);
+                if (u + 1 < F::groups) {
+                    hv_ldm4t(vb[0], vb[1], vb[2], vb[3], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kS + 8 * (u + (mi >> 1))]);
+                    hv_mma(acc[u], a0, a1, a2, a3, vb[0], vb[1]);
+                    hv_mma(acc[u + 1], a0, a1, a2, a3, vb[2], vb[3]);
+                } else {  // pv: group u alone (lanes 0-15 give the rows of its two 8 x 8 matrices)
+                    hv_ldm2t(vb[0], vb[1], &vs[cur][(16 * kc + (mi & 1) * 8 + mr) * kS + 8 * u]);
+                    hv_mma(acc[u], a0, a1, a2, a3, vb[0], vb[1]);
+                }
             }
         }
-        if constexpr (kPP) {
+        if constexpr (F::pp) {
             if (grp == 0) {
                 if (nxt) {
                     hv_cp_wait0();
@@ -669,10 +707,16 @@ __global__ void __launch_bounds__(32 * kVW, 2) hv_attn_x(float *o, const uint16_
                 if (nxt) hv_bar_sync(2, 256);  // group 0's half of the next tile is in (before barrier 3: a barrier's arrivals one round apart)
                 if (it + 2 < tiles) hv_bar_arrive(3, 256);  // this tile read: group 0 may write tile it + 2 into it
             }
-            continue;
+            return;
         }
         if (nxt) hv_cp_wait0();
         __syncthreads();
+    };
+    if constexpr (F::peel) {  // only the first tile (the segment's last keys) can be partial: it alone takes the masked softmax
+        body(0, std::integral_constant<int, 0>{});
+        for (int it = 1; it < tiles; it++) body(it, std::integral_constant<int, 1>{});
+    } else {
+        for (int it = 0; it < tiles; it++) body(it, std::integral_constant<int, 2>{});
     }
     float inv[2];
 #pragma unroll
@@ -773,6 +817,17 @@ extern "C" void stbl_hv_linear(float *y, const QvLinear *l, const float *x, cons
     else launch(hv_gemm_tiled<4>, grid, 256, 0, st, g);
 }
 
+extern "C" void stbl_hv_linear_pack(uint16_t *pack, const QvLinear *l, const float *x, int n, int heads, int hd, int group, cudaStream_t st) {
+    const int kD = 16 * ((hd + 15) / 16);
+    if (l->mx || !l->wd || !l->bias || l->rows != 3 * heads * hd || l->k <= 0 || l->k % 16 || hd % 2 || group < 1)
+        throw std::runtime_error("stbl_hv_linear_pack: shape " + std::to_string(l->rows) + " x " + std::to_string(l->k) + " for " + std::to_string(heads) + " x " + std::to_string(hd));
+    if (n <= 0) return;
+    HvG g = {};
+    g.x = x, g.w = l->wd, g.bias = l->bias, g.ws2 = l->ws2, g.rows = l->rows, g.k = l->k, g.n = n, g.group = group;
+    g.pk = pack, g.heads = heads, g.hd = hd, g.kD = kD;
+    launch(hv_gemm_tiled<5>, dim3((unsigned)GRID(g.rows, kHN), (unsigned)GRID(g.n, kHM)), 256, 0, st, g);
+}
+
 extern "C" size_t stbl_hv_attn_pack_count(int n, int heads, int hd) { return (size_t)n * 3 * heads * (16 * ((hd + 15) / 16)); }
 
 extern "C" void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int minb, cudaStream_t st) {
@@ -796,28 +851,35 @@ extern "C" void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, co
 }
 
 extern "C" void stbl_hv_attention_x(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int form, cudaStream_t st) {
-    const int kc = (hd + 15) / 16;
+    const int kc = (hd + 15) / 16, f = form & 31;
     if (hd <= 0 || hd % 8 || kc < 4 || kc > 5) throw std::runtime_error("stbl_hv_attention_x: head dim " + std::to_string(hd) + " (8 | hd, 49 .. 80)");
-    if (form != 1 && form != 2 && form != 3 && form != 6) throw std::runtime_error("stbl_hv_attention_x: form " + std::to_string(form) + " (1, 2, 3, 6)");
+    if ((f != 0 && f != 1 && f != 2 && f != 3 && f != 6 && f != 8 && f != 24) || (f == 0 && !(form & 32)) || (form & ~63))
+        throw std::runtime_error("stbl_hv_attention_x: form " + std::to_string(form) + " (1, 2, 3, 6, 8, 24; + 32: q, k, v packed already)");
+    if ((f & 8) && hd != 16 * kc - 8) throw std::runtime_error("stbl_hv_attention_x: form 8 / 24 take hd = 16 kC - 8, not " + std::to_string(hd));
     if (n <= 0) return;
     const int kD = 16 * kc;
-    const size_t chunks = (size_t)n * 3 * heads * (kD / 8);
-    launch(hv_pack_qkv, dim3((unsigned)GRID(chunks, 256)), 256, 0, st, pack, qkv, n, heads, hd, kD);
+    if (!(form & 32)) {  // + 32: the q . k . v GEMM wrote the pack (stbl_hv_linear_pack)
+        const size_t chunks = (size_t)n * 3 * heads * (kD / 8);
+        launch(hv_pack_qkv, dim3((unsigned)GRID(chunks, 256)), 256, 0, st, pack, qkv, n, heads, hd, kD);
+    }
     const float scale = (float)(1.0 / sqrt((double)hd));               // stbl_hv_attention's
     const float sl2 = (float)((double)scale * 1.4426950408889634074);
     const dim3 grid((unsigned)(GRID(n, kVQ) + segs), (unsigned)heads);
     const uint16_t *pk = pack;
+#define HV_AX(C)                                                                                                    \
+    if (f == 0) launch(hv_attn<C, 2, true>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);             \
+    else if (f == 1) launch(hv_attn_x<C, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);           \
+    else if (f == 2) launch(hv_attn_x<C, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);           \
+    else if (f == 3) launch(hv_attn_x<C, 3>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);           \
+    else if (f == 6) launch(hv_attn_x<C, 6>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);           \
+    else if (f == 8) launch(hv_attn_x<C, 8>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);           \
+    else launch(hv_attn_x<C, 24>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
     if (kc == 4) {
-        if (form == 1) launch(hv_attn_x<4, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-        else if (form == 2) launch(hv_attn_x<4, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-        else if (form == 3) launch(hv_attn_x<4, 3>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-        else launch(hv_attn_x<4, 6>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+        HV_AX(4)
     } else {
-        if (form == 1) launch(hv_attn_x<5, 1>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-        else if (form == 2) launch(hv_attn_x<5, 2>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-        else if (form == 3) launch(hv_attn_x<5, 3>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
-        else launch(hv_attn_x<5, 6>, grid, 32 * kVW, 0, st, o, pk, cu, segs, n, heads, hd, sl2);
+        HV_AX(5)
     }
+#undef HV_AX
 }
 
 extern "C" void stbl_hv_pos_grid_add(float *h, const uint16_t *table, int edge, int dim, int hh, int ww, float rh, float rw, int mode, cudaStream_t st) {

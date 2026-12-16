@@ -1,21 +1,22 @@
-"""Hy4-flash's image preprocessing and image-token layout for the serve's image requests. The steps are the official
-HYV4FlashImageProcessor's (Transformers 5.24.0.dev0, image_processing_hy_v4_flash.py; the Pillow backend
-image_processing_pil_hy_v4_flash.py) with its arguments, so the pixels are the official ones by construction. Decoding, the
-checks before it and the backend switch (STBL_IMAGE_BACKEND) are stbl/vision_decode.py's: the official loaders
-(load_image_as_tensor: torchvision.io.decode_image(bytes, mode=RGB, apply_exif_orientation=True); the Pillow backend's
-load_image).
+"""Hy4-flash's image preprocessing and image-token layout for the serve's image requests, with Pillow and NumPy only (no torch).
+The steps are the official HYV4FlashImageProcessor's (Transformers 5.24.0.dev0, image_processing_hy_v4_flash.py; the Pillow
+backend image_processing_pil_hy_v4_flash.py) with its arguments; each value is the one the official backend computes, bit for bit.
+Decoding, the checks before it and the backend switch (STBL_IMAGE_BACKEND) are stbl/vision_decode.py's: the official loaders'
+pixels (torchvision's decode_image(bytes, mode=RGB, apply_exif_orientation=True), with Pillow; the Pillow backend's load_image).
   smart_resize the target size (smart_resize 58-84: Qwen2-VL's formula, factor = patch x merge; Python's round, half to even)
   resize       always BICUBIC, whatever processor_config.json's resample says (HYV4FlashImageProcessor.resize 147-174: the
-               reference processor never used it); torchvision: tvF.resize(uint8, [h, w], BICUBIC, antialias=True) on the CPU
+               reference processor never used it); torchvision: tvF.resize(uint8, [h, w], BICUBIC, antialias=True) on the CPU, as
+               stbl/vision_np.py resize_bicubic_aa computes it
   normalize    torchvision: x.to(float32), tvF.normalize with mean = torch.tensor(image_mean) * (1 / rescale_factor), std the same
-               (image_processing_backends.py rescale_and_normalize: the rescale fused); Pillow: as qwen4_exp's pixel_values_pil
+               (image_processing_backends.py rescale_and_normalize: the rescale fused; vision_np.normalize); Pillow: as qwen4_exp's
+               pixel_values_pil
   patches      patchify 176-209: the patches in plain row-major order (rows of the grid, then columns: permute 0 2 3 5 6 1 4 7,
                unlike Qwen's merge-block order), then .to(BF16) as the model's pixel_values.type(BF16)
   tokens       each image's <|hy_image pad|> id (the chat template's image_start pad end) expanded to (h / merge)(w / merge + 1)
                of them: one more per merged row, the tower's row-end feature (HYV4FlashProcessor.replace_image_token and
                _num_frame_tokens); the language model's 3-D positions are the engine's (stbl_qv_mm_add with lh, lw from
                mrope_section), so there is no position index here
-torch and torchvision are imported on the first image only (libs()), CPU tensors only."""
+Pillow is imported on the first image only (libs())."""
 import importlib.util
 import math
 import os
@@ -25,6 +26,10 @@ _VD = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_VD)
 
 backend, MAX_B64, check_b64, header_size, structure = _VD.backend, _VD.MAX_B64, _VD.check_b64, _VD.header_size, _VD.structure  # stbl/vision_decode.py (raw_of, check: this file's)
+
+_spec = importlib.util.spec_from_file_location("stbl_vision_np", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "vision_np.py"))
+VN = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(VN)  # stbl/vision_np.py: torch's resize, normalize and BF16 in NumPy
 
 _LIBS = None
 PIP_GROUP = "hy4-images"  # pyproject.toml's group with this model's image libraries (the refusal's install command)
@@ -97,32 +102,24 @@ def load(src, max_px=None):
     return _VD.load(src, None, libs, backend)
 
 
-def _patchify(x, P, M, T, np_or_torch):
-    """[C][H][W] -> ([gh gw][C T P P], gh, gw): rows of the grid, then columns, each patch C, T, P, P (patchify 176-209)"""
+def _patchify(x, P, M, T):
+    """[C][H][W] -> ([gh gw][C T P P], gh, gw): rows of the grid, then columns, each patch C, T, P, P (patchify 176-209: permute
+    0 2 3 5 6 1 4 7 of [1][C][gh / M][M][P][gw / M][M][P])"""
+    np = libs()[2]
     C, H, W = x.shape
     gh, gw = H // P, W // P
-    if np_or_torch == "np":
-        np = libs()[2]
-        y = np.transpose(np.asarray(x, dtype=np.float32).reshape(C, gh // M, M, P, gw // M, M, P), (1, 2, 4, 5, 0, 3, 6))
-        y = np.broadcast_to(y[:, :, :, :, :, None, :, :], (*y.shape[:5], T, *y.shape[5:]))
-        return y.reshape(gh * gw, C * T * P * P), gh, gw
-    y = x[None].reshape(1, C, gh // M, M, P, gw // M, M, P).permute(0, 2, 3, 5, 6, 1, 4, 7)
-    y = y.unsqueeze(6).expand(-1, -1, -1, -1, -1, -1, T, -1, -1).reshape(1, gh * gw, C * T * P * P)
-    return y[0], gh, gw
+    y = np.transpose(np.asarray(x, dtype=np.float32).reshape(C, gh // M, M, P, gw // M, M, P), (1, 2, 4, 5, 0, 3, 6))
+    y = np.broadcast_to(y[:, :, :, :, :, None, :, :], (*y.shape[:5], T, *y.shape[5:]))
+    return y.reshape(gh * gw, C * T * P * P), gh, gw
 
 
 def pixel_values(img, cfg):
-    """uint8 [3][H][W] (a torch tensor) -> (pixel_values fp32 [n][C T P P] exactly as the official processor gives them,
-    (t, h, w) in patches)"""
-    torch, _, _, tvF = libs()
+    """uint8 [3][H][W] -> (pixel_values fp32 [n][C T P P] exactly as the official processor gives them, (t, h, w) in patches)"""
     P, M, T = cfg.patch, cfg.merge, cfg.tpatch
     h, w = img.shape[-2:]
     nh, nw = smart_resize(h, w, P * M, cfg.min_px, cfg.max_px)
-    x = tvF.resize(img[None], [nh, nw], interpolation=tvF.InterpolationMode.BICUBIC, antialias=True)
-    mean = torch.tensor(cfg.mean) * (1.0 / cfg.rescale)
-    std = torch.tensor(cfg.std) * (1.0 / cfg.rescale)
-    x = tvF.normalize(x.to(torch.float32), mean, std, inplace=True)
-    pv, gh, gw = _patchify(x[0], P, M, T, "torch")
+    x = VN.normalize(VN.resize_bicubic_aa(img, nh, nw), cfg.mean, cfg.std, cfg.rescale)
+    pv, gh, gw = _patchify(x, P, M, T)
     return pv, (1, gh, gw)
 
 
@@ -139,18 +136,21 @@ def pixel_values_pil(img, cfg):
     x = (np.moveaxis(x, -1, 0).astype(np.float64) * cfg.rescale).astype(np.float32)
     mean, std = np.array(cfg.mean, dtype=np.float32), np.array(cfg.std, dtype=np.float32)
     x = ((x.T - mean) / std).T
-    pv, gh, gw = _patchify(x, P, M, T, "np")
+    pv, gh, gw = _patchify(x, P, M, T)
     return pv, (1, gh, gw)
 
 
 def patches(img, cfg):
-    """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16)"""
+    """uint8 [3][H][W] -> (BF16 bits [n][C T P P] as a numpy uint16 array, (t, h, w)): the model's pixel_values.type(BF16); on the
+    torchvision backend computed from the resized uint8 image (vision_np.patches_bf16: pixel_values' values, rounded, laid out
+    as _patchify lays them, row by row)"""
     if backend() == "pil":
         pv, grid = pixel_values_pil(img, cfg)
-        return bf16_bits(pv, libs()[2]), grid
-    torch = libs()[0]
-    pv, grid = pixel_values(img, cfg)
-    return pv.contiguous().to(torch.bfloat16).view(torch.int16).numpy().view("uint16"), grid
+        return VN.bf16_bits(pv), grid
+    P, M, T = cfg.patch, cfg.merge, cfg.tpatch
+    nh, nw = smart_resize(*img.shape[-2:], P * M, cfg.min_px, cfg.max_px)
+    x = VN.resize_bicubic_aa(img, nh, nw)
+    return VN.patches_bf16(x, cfg.mean, cfg.std, cfg.rescale, P, M, T, rows=True), (1, nh // P, nw // P)
 
 
 def image_tokens(grid, cfg):

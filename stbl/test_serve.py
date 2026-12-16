@@ -3465,11 +3465,13 @@ def check_anthropic_effort(ckpt):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
-    q, g, hy = module("qwen4_exp"), module("glm5_next"), module("hy_v4_flash")
+    q, g, hy, ik = module("qwen4_exp"), module("glm5_next"), module("hy_v4_flash"), module("inkling2")
     glm_ok = all(f"Reasoning Effort: {lv.capitalize()}" in g.encode([{"role": "user", "content": "x"}], effort=lv) for lv in ("low", "high", "max"))
     say("anthropic_effort.table_matches_templates", serve.TEMPLATE_EFFORTS["qwen4_exp"][0] == tuple(sorted(q.EFFORT_TEXT, key=serve.ANTHROPIC_EFFORTS.index))
         and serve.TEMPLATE_EFFORTS["hy_v4_flash"][0] == tuple(x for x in reversed(hy.EFFORTS) if x != "no_think") and glm_ok
-        and serve.TEMPLATE_EFFORTS["glm5_next"][0] == ("low", "high", "max"), f"{serve.TEMPLATE_EFFORTS}")
+        and serve.TEMPLATE_EFFORTS["glm5_next"][0] == ("low", "high", "max")
+        and serve.TEMPLATE_EFFORTS["inkling2"][0] == tuple(x for x in serve.ANTHROPIC_EFFORTS if x in ik.EFFORT_MAP)
+        and all(ik.effort_of(serve.template_effort("inkling2", x)) == x for x in serve.ANTHROPIC_EFFORTS), f"{serve.TEMPLATE_EFFORTS}")
     # counter-example: serve's count_tokens with the earlier rule (the thinking of the request without its effort)
     keep = serve.Handler.count_tokens
 
@@ -5553,7 +5555,8 @@ def check_prefix_disk(ckpt):
 
 def check_prefix_fp(ckpt):
     """A prefix snapshot belongs to the checkpoint's weights and the engine switches it was made with (session_files.fingerprint):
-    another STBL_* switch, or a checkpoint file changed in place, makes a new one; the same again finds it."""
+    another STBL_* switch, or a checkpoint file changed in place, makes a new one; the same again finds it, the engine library at
+    another path too."""
     import shutil
     state = tempfile.mkdtemp(prefix="stbl-test-prefix-fp-")
     copy = os.path.join(tempfile.mkdtemp(prefix="stbl-test-prefix-fp-ckpt-"), "ckpt")
@@ -5591,6 +5594,17 @@ def check_prefix_fp(ckpt):
         f"owner.json keys {sorted(own)}")
     h6, _ = once(copy, {"STBL_TEST_SWITCH": "1"}, fp=e5.fp)
     caught("prefix_fp.switch_as_same", h6 == "fresh, prefix hit", "the switch left out of the fingerprint: the other switch's snapshot is taken")
+    lib_env = os.environ.pop("STBL_IMG_LIB", None)  # each engine as a new process opens it: the library at a path of its own, no
+    try:                                            # STBL_IMG_LIB set (make_engine writes each library in a new directory)
+        h7, e7 = once(copy)
+        os.environ.pop("STBL_IMG_LIB", None)
+        h8, e8 = once(copy)
+    finally:
+        os.environ.pop("STBL_IMG_LIB", None)
+        if lib_env is not None:
+            os.environ["STBL_IMG_LIB"] = lib_env
+    say("prefix_fp.library_path", h8 == "fresh, prefix hit" and e7.fp == e8.fp,
+        f"the engine library at another path: {h7!r}, then {h8!r}; switches {sorted(e8.fp_detail['switches'])}")
 
 
 def check_prune(ckpt):

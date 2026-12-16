@@ -42,8 +42,9 @@ DEFAULT = next((t for t, v in MODELS.items() if v.get("default")), next(iter(MOD
 
 
 def default_dir():
-    """The checkpoint directory without --model: STBL_OFFICIAL, else the default model's."""
-    return os.path.expanduser(os.environ.get("STBL_OFFICIAL", MODELS[DEFAULT]["dir"]))
+    """The checkpoint directory without --model: STBL_OFFICIAL, else the default model's (of several checkpoints, its first)."""
+    m = MODELS[DEFAULT]
+    return os.path.expanduser(os.environ.get("STBL_OFFICIAL", m["variants"][0]["dir"] if "variants" in m else m["dir"]))
 
 
 def model_type(ckpt):
@@ -211,6 +212,11 @@ class Format:
         if tools is not None and "tools" in inspect.signature(self.tools.parse).parameters:
             return self.tools.parse(text, thinking_mode, tools=tools)
         return self.tools.parse(text, thinking_mode)
+
+    def stream_parts(self, text, thinking_mode):
+        """The reasoning and content a client sees of a growing completion, when tools.py tells them (stream_parts: for turns
+        written with protocol markers); else None (the stream splits the text at thinking_end)."""
+        return self.tools.stream_parts(text, thinking_mode) if hasattr(self.tools, "stream_parts") else None
 
     def stream_calls(self, text, tools=None):
         """The tool calls of a growing completion so far, when tools.py can tell them (stream_calls); else None."""

@@ -21,8 +21,8 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
              model.json entry does not set images_checked: the path goes as text, one line says why; serve's 400 with the same
              reason; --image refused with the models that take images; images_checked must be JSON true; a preprocessor_config.json
              that does not read leaves text working
-  libs       torch missing (the default backend): serve's words and a pip command; nothing sent. STBL_IMAGE_BACKEND=pil: the real
-             vision_pre (Pillow and NumPy) sends the picture; Pillow missing there: serve's words and its pip command
+  libs       Pillow missing (the default backend needs nothing else): serve's words and the qwen-images command; nothing sent.
+             STBL_IMAGE_BACKEND=pil: the real vision_pre (Pillow and NumPy) sends the picture; Pillow missing there: the same words
   stress     200 turns with an image each in one conversation, and 200 with /clear every 10: open files and Python memory
   terminal   real stblarge processes on a pseudo-terminal: a file dropped (escaped path) at the start of a line, two (one
              quoted), -p with a path, --image, --image on a model without images (exit 2), -p with an over-size image, a .png
@@ -853,9 +853,9 @@ say("--image: not an image / no such file: refused with why; 4097 x 4096 taken (
     isinstance(g, ValueError) and "not a PNG" in str(g) and isinstance(g2, ValueError) and "no such file" in str(g2)
     and not isinstance(g3, Exception), f"{g} | {g2} | {g3!r}"[:300])
 
-# ---------------------------------------------------------------- libs: torch missing
+# ---------------------------------------------------------------- libs: Pillow missing
 VP = VMOD.VP
-saved = {k: sys.modules.get(k) for k in ("torch", "torchvision", "torchvision.io", "torchvision.transforms.v2")}
+saved = {k: sys.modules.get(k) for k in ("PIL", "PIL.Image", "PIL.ImageOps")}
 for k in saved:
     sys.modules[k] = None  # import raises ImportError
 VP._LIBS = None
@@ -874,10 +874,10 @@ finally:
         else:
             sys.modules[k] = v
     VP._LIBS = None
-say("libs: torch missing: serve's words and a pip command, nothing sent", not ok_t and "images need torch and torchvision" in err_t
+say("libs: Pillow missing: serve's words and the model's group command, nothing sent", not ok_t and "images need Pillow" in err_t
     and "-m pip install -e '.[qwen-images]'" in err_t and c.msgs == [] and isinstance(g, ValueError) and "images need" in str(g), err_t.strip())
-caught("libs counter-example: a model without its dependency group: the refusal names what is missing, no command",
-       "pip install" not in err_t2 and "images need torch and torchvision" in err_t2, err_t2.strip()[-80:])
+caught("libs counter-example: a model without its dependency group: the refusal names what is missing, no group command",
+       "pip install -e" not in err_t2 and "images need Pillow" in err_t2, err_t2.strip()[-80:])
 os.environ["STBL_IMAGE_BACKEND"] = "pil"
 VP._LIBS = None
 try:
@@ -905,7 +905,7 @@ finally:
 say("libs: STBL_IMAGE_BACKEND=pil (the real vision_pre, Pillow and NumPy): the picture sent and answered", ok_p and len(sent_p) == 1
     and isinstance(sent_p[0].get("content"), list) and e.fake.encodes == 1, err_p.strip()[-120:])
 say("libs: pil without Pillow: serve's words and its pip command, nothing sent", not ok_n and "images need Pillow" in err_n
-    and "-m pip install pillow" in err_n and c2.msgs == [], err_n.strip())
+    and "-m pip install -e '.[qwen-images]'" in err_n and c2.msgs == [], err_n.strip())
 
 
 # ---------------------------------------------------------------- stress: 200 turns

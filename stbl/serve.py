@@ -6,7 +6,7 @@ usage: serve.py [--reserve GIB] [--port 8008] [--ctx 65536] [--headroom GIB] [--
 
 OpenAI-compatible POST /v1/chat/completions (stream or not; messages, tools, max_tokens, temperature / top_k / top_p / seed),
 one request at a time (the others wait); --parallel N: N at once on a model with sequence slots (serve_conc.py: Qwen3.8-Flash-Next,
-Qwen4-35B-A3B), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
+Qwen4-35B-A3B, GLM-5.3-Flash), each request's output the same as alone (draft_accept_ratio 1), the others wait (--max-queue N: a 503 past N waiting). Without max_tokens a completion may take what the context leaves (/v1/models
 max_model_len: --ctx less 8); a request that does not fit gets vLLM's 400 ("This model's maximum context length is ...");
 --repetition-stop ends a generation that keeps repeating itself. --context-shift (off by default; a request's "context_shift"
 too): a conversation that does not fit drops its earliest turns (usage.context_shift says how many) and is prefilled again from
@@ -120,6 +120,7 @@ import json_constraint  # noqa: E402
 import responses_api  # noqa: E402
 import session_files  # noqa: E402
 import metrics_hist  # noqa: E402
+import vision_np  # noqa: E402
 import model_registry  # noqa: E402
 import run  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
@@ -784,6 +785,7 @@ class Engine:
         self.eos, self.eos_ids = self.tok.eos_token_id, self.tok.eos_ids  # closes a cut turn; any of them ends a generation
         os.environ.setdefault("STBL_DSPARK", "1")
         self.lib_md5 = hashlib.md5(open(a.lib, "rb").read()).hexdigest()
+        vision_np.LIB = os.path.abspath(a.lib)  # the image loops from this same library (not an STBL_* variable: those are the state's fingerprint)
         lib = self.lib = ctypes.CDLL(a.lib)
         V, I, P, U64 = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER, ctypes.c_uint64
         sig = {"stbl_open": ([ctypes.c_char_p, I, I, ctypes.c_char_p, I], V), "stbl_vocab": ([V], I),
@@ -2270,11 +2272,13 @@ ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.e
 # that asks for one. Anthropic's output_config.effort becomes the template's level of the same name, else the next higher one it
 # has, else its highest: Qwen3.8-Flash-Next high, xhigh, max -> xhigh (its default), GLM-5.3-Flash medium -> high, xhigh -> max,
 # Hunyuan low, medium -> high, xhigh -> max, DeepSeek-V4.1 medium -> high, xhigh -> max (its encoding's named levels; it also takes
-# 1 to 100), Qwen4-35B-A3B medium -> high, max -> xhigh. A model not here has no levels: the effort changes nothing there.
+# 1 to 100), Qwen4-35B-A3B medium -> high, max -> xhigh, Inkling 2 Small each to its own (its template has all five). A model not
+# here has no levels: the effort changes nothing there.
 # Whether the turn then thinks is the model's chat.py's to say (Format.thinks), as for every thinking_mode.
 TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
                     "hy_v4_flash": (("high", "max"), "thinking:{}"), "deepseek_v41": (("low", "high", "max"), "thinking:{}"),
-                    "qwen4_moe": (("low", "high", "xhigh"), "thinking:{}")}
+                    "qwen4_moe": (("low", "high", "xhigh"), "thinking:{}"),
+                    "inkling2": (("low", "medium", "high", "xhigh", "max"), "thinking:{}")}
 
 
 def template_effort(model_type, effort):
@@ -2541,13 +2545,16 @@ class Streamer:
         # not streamed
         ends, eos = set(self.eng.eos_ids), self.eng.eos
         text = self.eng.tok.decode([eos if t in ends else t for t in out if t not in self.stop_ids])
-        parts = {"content": text}
-        if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
-            end, (before, after, _) = self.eng.E.thinking_end, self.edges
-            r, sep, c = text.partition(end)
-            if sep:
-                c = "" if len(c) < len(after) and after.startswith(c) else c.removeprefix(after)
-            parts = {"reasoning_content": self.hold(r, [before + end]) if not sep else r.removesuffix(before), "content": c if sep else ""}
+        sp = getattr(self.eng.E, "stream_parts", None)
+        parts = sp(text, self.think) if sp else None  # the model's tools.py, for turns written with protocol markers
+        if parts is None:
+            parts = {"content": text}
+            if self.eng.E.thinks(self.think):  # the model's chat.py says which thinking_modes think
+                end, (before, after, _) = self.eng.E.thinking_end, self.edges
+                r, sep, c = text.partition(end)
+                if sep:
+                    c = "" if len(c) < len(after) and after.startswith(c) else c.removeprefix(after)
+                parts = {"reasoning_content": self.hold(r, [before + end]) if not sep else r.removesuffix(before), "content": c if sep else ""}
         res = []
         for k, v in parts.items():
             v = self.hold(v, self.stops)

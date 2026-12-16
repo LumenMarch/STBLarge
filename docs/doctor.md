@@ -4,7 +4,7 @@
 
 ```sh
 stblarge doctor                                         # the machine
-stblarge doctor deepseek-ai/DeepSeek-V4.1-Flash-1017    # the machine and a model (a directory or a repo id)
+stblarge doctor deepseek-ai/DeepSeek-V4.1-Flash-1214    # the machine and a model (a directory or a repo id)
 stblarge doctor --json                                  # the same checks as JSON
 ```
 

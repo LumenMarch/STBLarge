@@ -22,8 +22,8 @@ def run(a):
         opt[a[i]] = a[i + 1]
     repo = os.environ.get("STBL_REPO", os.path.dirname(os.path.dirname(HERE)))
     lib_path = opt["--lib"] or os.path.join(repo, "stbl", "libstbl.so")
-    model = opt["--model"] or os.path.expanduser("~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/"
-                                                 "1bae0e1088993b9b82de08f59de5be5a34e42170")
+    model = opt["--model"] or os.path.expanduser("~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/"
+                                                 "1589ebaad349c28fa53ee02584ff0b48c1728522")
     d = json.load(open(os.path.join(repo, "bench", "inputs", sample + ".json")))
     t = d["turns"][0]
     ids = t.get("ids") or t.get("tokens") or t.get("input") or next(v for v in t.values() if isinstance(v, list))

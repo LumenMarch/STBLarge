@@ -189,8 +189,10 @@ void hv_block_fwd(const HvTower *t, const HvBlock &b, float *H, float *XN, float
     const HvCfg &c = t->c;
     const HvSwitch &s = t->sw;
     stbl_hv_layernorm(XN, H, b.n1w, b.n1b, n, c.dim, c.eps, s.ln_fma, s.ln_threads, s.ln_swap, st);
-    hv_lin(t, QKV, &b.qkv, XN, nullptr, n, 1, st);
-    if (s.attnx) stbl_hv_attention_x(A, PK, QKV, dcu, segs, n, c.heads, c.hd, s.attnx, st);
+    if (s.qkvpack) stbl_hv_linear_pack(PK, &b.qkv, XN, n, c.heads, c.hd, s.gemm, st);
+    else hv_lin(t, QKV, &b.qkv, XN, nullptr, n, 1, st);
+    if (s.qkvpack) stbl_hv_attention_x(A, PK, nullptr, dcu, segs, n, c.heads, c.hd, s.attnx | 32, st);  // the GEMM above packed them
+    else if (s.attnx) stbl_hv_attention_x(A, PK, QKV, dcu, segs, n, c.heads, c.hd, s.attnx, st);
     else if (s.fattn) stbl_hv_attention(A, PK, QKV, dcu, segs, n, c.heads, c.hd, s.fattn, st);
     else stbl_qv_attention_tiled(A, QKV, dcu, segs, n, c.heads, c.hd, s.attn_pbf, s.attn, st);
     hv_lin(t, H, &b.o, A, H, n, 2, st);
@@ -289,11 +291,18 @@ void hv_switches(HvSwitch &s, const HvCfg &c) {
     if (s.fattn && (c.hd % 8 || (c.hd + 15) / 16 < 4 || (c.hd + 15) / 16 > 5)) throw std::runtime_error("vision tower: STBL_HV_FATTN takes head dims 49-80 (8 | hd)");
     if (s.pos < 0 || s.pos > 15 || s.attn < 1 || s.attn > 4) throw std::runtime_error("vision tower: STBL_HV_POS 0-15, STBL_HV_ATTN 1-4");
     s.attnx = hv_env_int("STBL_HV_ATTNX", d.attnx), s.posgpu = hv_env_int("STBL_HV_POSGPU", d.posgpu);
+    if (hv_env_int("STBL_HV_ATTNX", -1) < 0 && (!s.fattn || ((s.attnx & 8) && c.hd != 16 * ((c.hd + 15) / 16) - 8))) s.attnx = 0;  // the default where it does not apply
     s.wskeep = hv_env_int("STBL_HV_WSKEEP", d.wskeep), s.pinout = hv_env_int("STBL_HV_PINOUT", d.pinout);
-    if ((s.attnx != 0 && s.attnx != 1 && s.attnx != 2 && s.attnx != 3 && s.attnx != 6) || (s.attnx && !s.fattn))
-        throw std::runtime_error("vision tower: STBL_HV_ATTNX 0, 1, 2, 3 or 6 (with STBL_HV_FATTN >= 1)");
+    if ((s.attnx != 0 && s.attnx != 1 && s.attnx != 2 && s.attnx != 3 && s.attnx != 6 && s.attnx != 8 && s.attnx != 24) || (s.attnx && !s.fattn))
+        throw std::runtime_error("vision tower: STBL_HV_ATTNX 0, 1, 2, 3, 6, 8 or 24 (with STBL_HV_FATTN >= 1)");
     if (s.posgpu < 0 || s.posgpu > 1 || s.wskeep < 0 || s.wskeep > 1 || s.pinout < 0 || s.pinout > 1)
         throw std::runtime_error("vision tower: STBL_HV_POSGPU, STBL_HV_WSKEEP, STBL_HV_PINOUT 0-1");
+    s.qkvpack = hv_env_int("STBL_HV_QKVPACK", d.qkvpack);
+    if (hv_env_int("STBL_HV_QKVPACK", -1) < 0 && (!s.gemm || !s.fattn)) s.qkvpack = 0;  // the default where it does not apply
+    if (s.qkvpack < 0 || s.qkvpack > 1 || (s.qkvpack && (!s.gemm || !s.fattn)))
+        throw std::runtime_error("vision tower: STBL_HV_QKVPACK 0-1 (with STBL_HV_GEMM >= 1 and STBL_HV_FATTN >= 1)");
+    if ((s.attnx == 8 || s.attnx == 24) && c.hd != 16 * ((c.hd + 15) / 16) - 8)
+        throw std::runtime_error("vision tower: STBL_HV_ATTNX 8 / 24 take a head dim of 16 k - 8");
 }
 
 // What one encode of images (grid [images][3]) allocates: dev the device bytes (HvBufs, in encode's order; each rounded up to 256 B
@@ -310,7 +319,9 @@ void hv_ws_plan(const HvCfg &c, const HvSwitch &s, const HvPlanT &p, const int *
     add(N * pk * 2), add(N * pk * 4);  // the patches: BF16 in, fp32
     if (!s.posgpu) add(N * c.dim * 2);  // the position rows
     add((long long)p.cu.size() * 4);   // the segments
-    add(N * c.dim * 4), add(N * c.dim * 4), add(N * 3 * c.dim * 4), add(N * c.dim * 4), add(N * c.inter * 4);  // H, XN, QKV, A, F1
+    add(N * c.dim * 4), add(N * c.dim * 4);  // H, XN
+    if (!s.qkvpack) add(N * 3 * c.dim * 4);  // QKV (none when the GEMM writes the pack)
+    add(N * c.dim * 4), add(N * c.inter * 4);  // A, F1
     if (s.fattn) add((long long)stbl_hv_attn_pack_count(p.n, c.heads, c.hd) * 2);
     add(N * c.dim * 4), add((long long)p.nm * md * 4), add((long long)p.nm * md * 4), add((long long)p.nm * c.out * 4);  // the merger: XN, M, M2, O
     add((long long)p.rows.size() * 4), add((long long)p.src.size() * 4), add((long long)p.tokens * c.out * 2);  // rows, src, out
@@ -376,10 +387,13 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
     std::unique_ptr<HvTower> t(new HvTower);
     std::unique_ptr<HvOwned> o(new HvOwned);
     try {
+        const auto t0 = std::chrono::steady_clock::now();
+        const long long b0 = g_blocks.load(), d0 = g_dev.load();
         HvCfg &c = t->c;
         hv_read_cfg(dir, c);
         std::string e;
         if (!o->f.open(dir, e)) throw std::runtime_error("vision tower: " + e);
+        const auto t1 = std::chrono::steady_clock::now();
         const int pk = c.patch_k(), md = c.dim * c.merge * c.merge;
         t->patch_w = hv_bf16_up(*o, "vit.embeddings.patch_embedding.weight", (size_t)c.dim * pk);
         t->patch_b = hv_bf16_up(*o, "vit.embeddings.patch_embedding.bias", c.dim);
@@ -409,6 +423,7 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
         t->conv = hv_stack(*o, {"vit.perceive.proj.0"}, md, md);       // [4 dim][dim][2][2] = [4 dim][dim x 4]
         t->proj = hv_stack(*o, {"vit.perceive.proj.2"}, c.out, md);    // [out][4 dim][1][1]
         t->newline = hv_bf16_up(*o, "vit.perceive.image_newline", c.out);
+        const auto t2 = std::chrono::steady_clock::now();
         HvSwitch &s = t->sw;
         hv_switches(s, c);
         if (s.posgpu) t->pos_dev = (const uint16_t *)hv_up(*o, o->pos.data(), o->pos.size() * 2);
@@ -418,7 +433,13 @@ extern "C" HvTower *stbl_hv_open(const char *dir, char *err, int errlen) {
                 c.depth, c.dim, c.heads, c.patch, c.edge, c.merge, c.out, c.eps, s.pos, s.ln_fma, s.ln_threads, s.ln_swap, s.attn);
         fprintf(stderr, "stbl: vision tower: gemm %d fattn %d fuse %d times %d\n", s.gemm, s.fattn, s.fuse, s.times);
         if (s.attnx || s.posgpu || s.wskeep || s.pinout)
-            fprintf(stderr, "stbl: vision tower: attnx %d posgpu %d wskeep %d pinout %d\n", s.attnx, s.posgpu, s.wskeep, s.pinout);
+            fprintf(stderr, "stbl: vision tower: attnx %d posgpu %d wskeep %d pinout %d qkvpack %d\n", s.attnx, s.posgpu, s.wskeep, s.pinout, s.qkvpack);
+        if (s.times) {  // where the open's time goes (the tower is opened on the first image, with the engine already running)
+            const auto t3 = std::chrono::steady_clock::now();
+            auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            fprintf(stderr, "stbl: vision tower open ms: config and maps %.2f, weights %.2f (%lld blocks, %lld B), the rest %.2f\n", ms(t0, t1), ms(t1, t2),
+                    g_blocks.load() - b0, g_dev.load() - d0, ms(t2, t3));
+        }
     } catch (const std::exception &x) {
         hv_put_err(err, errlen, x.what());
         hv_free(o->dev);
@@ -508,9 +529,12 @@ extern "C" int stbl_hv_encode(HvTower *t, const uint16_t *patches, const int *gr
         }
         int *dcu = (int *)B.get(p.cu.size() * 4);
         hv_ck(cudaMemcpyAsync(dcu, p.cu.data(), p.cu.size() * 4, cudaMemcpyHostToDevice, st), "copy");
-        float *H = B.f((size_t)N * c.dim), *XN = B.f((size_t)N * c.dim), *QKV = B.f((size_t)N * 3 * c.dim), *A = B.f((size_t)N * c.dim);
+        float *H = B.f((size_t)N * c.dim), *XN = B.f((size_t)N * c.dim);
+        float *QKV = t->sw.qkvpack ? nullptr : B.f((size_t)N * 3 * c.dim), *A = B.f((size_t)N * c.dim);
         float *F1 = B.f((size_t)N * c.inter);
         uint16_t *PK = t->sw.fattn ? (uint16_t *)B.get(stbl_hv_attn_pack_count(N, c.heads, c.hd) * 2) : nullptr;
+        if (t->sw.qkvpack)  // the dims past hd: zero once (the GEMM writes only the first hd of each row)
+            hv_ck(cudaMemsetAsync(PK, 0, stbl_hv_attn_pack_count(N, c.heads, c.hd) * 2, st), "memset");
         mark(1, t0);
         size_t at = 0;
         auto rec = [&](const float *src) {
@@ -570,6 +594,7 @@ extern "C" int stbl_hv_block(HvTower *t, int i, const uint16_t *x, const int *gr
         hv_ck(cudaMemcpyAsync(dcu, p.cu.data(), p.cu.size() * 4, cudaMemcpyHostToDevice, o->st), "copy");
         float *XN = B.f((size_t)p.n * c.dim), *QKV = B.f((size_t)p.n * 3 * c.dim), *A = B.f((size_t)p.n * c.dim), *F1 = B.f((size_t)p.n * c.inter);
         uint16_t *PK = t->sw.fattn ? (uint16_t *)hv_dev(B.own, stbl_hv_attn_pack_count(p.n, c.heads, c.hd) * 2) : nullptr;
+        if (t->sw.qkvpack) hv_ck(cudaMemsetAsync(PK, 0, stbl_hv_attn_pack_count(p.n, c.heads, c.hd) * 2, o->st), "memset");
         hv_block_fwd(t, t->blk[i], H, XN, QKV, A, F1, PK, dcu, (int)p.cu.size() - 1, p.n, o->st);
         hv_out_bf16(B, y, H, (size_t)p.n * c.dim, o->st);
     } catch (const std::exception &x) {

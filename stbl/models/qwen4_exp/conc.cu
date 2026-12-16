@@ -51,10 +51,10 @@ const char *qw_conc_refuse(stbl_model *m) {
 }
 
 void *qw_conc_open(stbl_model *m) {
-    QwConc *c = new QwConc();
+    auto c = std::make_unique<QwConc>();  // (an allocation that throws leaves no host object behind; the device's: the ledger's)
     c->hfin = dalloc((size_t)kMaxPos * m->c.hc * m->c.dim);
     c->ng_early = qw_of(m)->ng_early;
-    return c;
+    return c.release();
 }
 
 size_t qw_conc_bytes(const stbl_model *m, int ctx) {
@@ -84,7 +84,7 @@ void *qw_conc_seq_new(stbl_model *m, int ctx) {
     const QwCfg &h = s.c;
     const size_t QKV = 2 * h.lk_heads * h.lhd + h.lv_heads * h.lhd, H = (size_t)m->c.hc * m->c.dim;
     const size_t kvb = (size_t)h.kv_heads * h.hd * (s.round->kv_fp8 ? 1 : 2), ikb = (size_t)h.idx_dim * (s.round->idx_key ? 1 : 2);
-    QwSeq *q = new QwSeq();
+    auto q = std::make_unique<QwSeq>();  // (as qw_conc_open)
     q->L.reset(new QwSeqLayer[m->c.layers]);
     for (int il = 0; il < m->c.layers; il++) {
         const QwLayer &W = s.layer[il];
@@ -107,7 +107,7 @@ void *qw_conc_seq_new(stbl_model *m, int ctx) {
         q->dgk = dalloc(((size_t)ctx / h.idx_ratio + 1) * h.idx_dim);
         q->carry = dalloc(H);
     }
-    return q;
+    return q.release();
 }
 
 // The live fields (QwState, QwLayer, QwMtp) and a slot's, exchanged: save keeps the live values in the slot, load puts the slot's in place.
@@ -262,5 +262,9 @@ void qw_conc_end(stbl_model *m, void *ctx, void *const *seqs, const ConcBatch &b
 
 void qw_conc_round(stbl_model *m, void *ctx, bool batched) { qw_of(m)->ng_early = batched ? 0 : ((const QwConc *)ctx)->ng_early; }
 
+// stbl_close: the host objects (the device buffers are the ledger's).
+void qw_conc_seq_free(void *seq) { delete (QwSeq *)seq; }
+void qw_conc_close(void *ctx) { delete (QwConc *)ctx; }
+
 const ConcOps kQwConcOps = {qw_conc_refuse, qw_conc_open, qw_conc_seq_own, qw_conc_seq_new, qw_conc_bytes, qw_conc_save, qw_conc_load,
-                            qw_conc_begin, qw_conc_layer_input, qw_conc_mid, qw_conc_end, qw_conc_round};
+                            qw_conc_begin, qw_conc_layer_input, qw_conc_mid, qw_conc_end, qw_conc_round, qw_conc_seq_free, qw_conc_close};

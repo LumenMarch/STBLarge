@@ -271,6 +271,53 @@ bool StDir::open(const std::string &dir, std::string &err) {
     }
 }
 
+void StDir::add_file(const std::string &path) {
+    const int sh = (int)paths.size();
+    const int d = ::open(path.c_str(), O_RDONLY);
+    if (d < 0) throw std::runtime_error("cannot open " + path);
+    struct stat st;
+    if (fstat(d, &st) != 0 || st.st_size < 8) {
+        close(d);
+        throw std::runtime_error("short safetensors file " + path);
+    }
+    void *mp = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, d, 0);
+    if (mp == MAP_FAILED) {
+        close(d);
+        throw std::runtime_error("mmap failed: " + path);
+    }
+    paths.push_back(path), fd.push_back(d), size.push_back((uint64_t)st.st_size), map.push_back((const uint8_t *)mp);
+    uint64_t hlen;
+    memcpy(&hlen, map[sh], 8);
+    if (8 + hlen > size[sh]) throw std::runtime_error("bad header length in " + path);
+    std::map<std::string, StTensor> add;
+    Json h{(const char *)map[sh] + 8, (const char *)map[sh] + 8 + hlen};
+    h.object([&](const std::string &name) {
+        if (name == "__metadata__") return h.skip();
+        std::string dtype;
+        std::vector<uint64_t> shape, offs;
+        h.object([&](const std::string &k) {
+            if (k == "dtype") dtype = h.str();
+            else if (k == "shape") shape = h.nums();
+            else if (k == "data_offsets") offs = h.nums();
+            else h.skip();
+        });
+        StTensor t;
+        t.type = dtype_id(dtype);
+        t.dims.assign(shape.rbegin(), shape.rend());
+        t.shard = sh;
+        if (offs.size() != 2 || offs[1] < offs[0]) throw std::runtime_error("bad data_offsets for " + name);
+        t.offset = 8 + hlen + offs[0];
+        t.nbytes = offs[1] - offs[0];
+        if (t.offset + t.nbytes > size[sh]) throw std::runtime_error("tensor " + name + " past end of file");
+        uint64_t n = 1;
+        for (uint64_t x : shape) n *= x;
+        if (t.type != ~0u && n * elem_bytes(t.type) != t.nbytes) throw std::runtime_error("size mismatch for " + name);
+        if (tensors.count(name)) throw std::runtime_error(path + ": tensor " + name + " already in the checkpoint");
+        add[name] = t;
+    });
+    tensors.insert(add.begin(), add.end());
+}
+
 StDir::~StDir() {
     for (size_t i = 0; i < map.size(); i++) munmap((void *)map[i], size[i]);
     for (int d : fd) close(d);

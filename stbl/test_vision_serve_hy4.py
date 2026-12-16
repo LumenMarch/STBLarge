@@ -29,6 +29,7 @@ Checks (PASS / FAIL) and counter-examples (caught / NOT CAUGHT; each turns one r
 Exit status 0 only when every check passes and every counter-example is caught."""
 import argparse
 import ctypes
+import io
 import json
 import os
 import shutil
@@ -274,6 +275,13 @@ def main():
     os.environ["STBL_IMAGE_BACKEND"] = "torchvision"
     r_tv = run(lambda: VP.check(png_header(cap + 1, 1)))
     say(f"input bound (torchvision): {cap + 1:,} pixels taken (its loader has no bound; the memory is judged later)", r_tv == (cap + 1, 1), repr(r_tv)[:120])
+    from PIL import Image as PImage
+    keep_max = PImage.MAX_IMAGE_PIXELS
+    r_open = run(lambda: VP._VD._open_unbounded(png_header(cap + 1, 1)).size)
+    say(f"Pillow opens {cap + 1:,} pixels for the torchvision backend, Image.MAX_IMAGE_PIXELS left as it was",
+        r_open == (cap + 1, 1) and PImage.MAX_IMAGE_PIXELS == keep_max, repr(r_open)[:120])
+    r_lib = run(lambda: PImage.open(io.BytesIO(png_header(cap + 1, 1))))
+    say("counter-example: Image.open refuses the same header", type(r_lib).__name__ == "DecompressionBombError", repr(r_lib)[:120])
     if keep_be is None:
         os.environ.pop("STBL_IMAGE_BACKEND", None)
     else:
@@ -340,8 +348,8 @@ def main():
         and e2.vis.tower is None and e2.fake.mm == [], (getattr(e2.fake, "closes", 0), e2.vis.tower))
 
     # ---- the image libraries' install command: this model's group
-    hint = VM.VP._VD.install_hint(["torchvision"], VM.VP.PIP_GROUP)
-    say("libraries: a missing torchvision's refusal gives pip install -e '.[hy4-images]'", VM.VP.PIP_GROUP == "hy4-images" and "-m pip install -e '.[hy4-images]'" in hint, hint)
+    hint = VM.VP._VD.install_hint(["Pillow"], VM.VP.PIP_GROUP)
+    say("libraries: a missing Pillow's refusal gives pip install -e '.[hy4-images]'", VM.VP.PIP_GROUP == "hy4-images" and "-m pip install -e '.[hy4-images]'" in hint, hint)
 
     # ---- the terminal (stblarge run / chat): an image path in the prompt goes as an image (processor_config.json read)
     import chat_cli

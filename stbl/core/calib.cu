@@ -321,9 +321,9 @@ void calibrate(stbl_model *m, const std::vector<uint64_t> &ckpt_seg, const std::
 void print_bound(const stbl_model *m, int moe_layers) {
     const Cfg &c = m->c;
     const Calib &k = m->calib;
-    const double E = (double)m->ec.slot_bytes, W = m->resident, all = (double)moe_layers * c.experts;
+    const double E = (double)(m->sp ? m->sp->p[m->sp->big].bytes : m->ec.slot_bytes), W = m->resident, all = (double)moe_layers * c.experts;
     fprintf(stderr, "stbl: %s | E %.1f MB x %d x %d | resident %.1f GB | cache %d slots (%.0f%%) | D %.2f GB/s%s t0 %.2f ms B %.0f GB/s "
-            "(%s)\n", m->recipe->name(), E / 1e6, moe_layers, c.experts, W / 1e9, m->ec.slots, all > 0 ? 100.0 * m->ec.slots / all : 0.0,
+            "(%s)\n", m->recipe->name(), E / 1e6, moe_layers, c.experts, W / 1e9, cache_slots(m), all > 0 ? 100.0 * cache_slots(m) / all : 0.0,
             k.disk_gbps, k.forced ? " (STBL_DISK_GBPS)" : "", k.t0_ms, k.b_dev_gbps, k.from.c_str());
     const double B = k.b_dev_gbps * 1e9, one = W + (double)moe_layers * c.topk * E, two = W + (double)moe_layers * 1.62 * c.topk * E;
     fprintf(stderr, "stbl: bound (estimate): no drafts <= B / (resident + L topk E) = %.1f tok/s; 2 positions a round, k 1.64, "

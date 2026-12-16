@@ -193,6 +193,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
            bool nursery = false) {
     ExpertCache &ec = m->ec;
     const uint64_t key = (uint64_t)layer << 32 | (uint32_t)e;
+    if (m->sp) sp_stock(m, layer);  // STBL_SLOT_POOLS: the free list moe()'s prefetch takes from holds the next layer's pool only
     auto it = ec.where.find(key);
     NurSlot *ns = nullptr;
     if (it == ec.where.end() && m->nur_n)
@@ -276,7 +277,7 @@ int expert(stbl_model *m, int layer, int e, std::vector<Piece> &ps, const uint8_
         }
         m->nur_stat[6]++;
     }
-    uint8_t *dst = ec.mem + (uint64_t)take_slot(m) * ec.slot_bytes;
+    uint8_t *dst = ec.mem + (uint64_t)(m->sp ? sp_take(m, sp_pool_of(m, key)) : take_slot(m)) * ec.slot_bytes;  // STBL_SLOT_POOLS: its pool
     expert_pieces(m, layer, e, dst, ps);
     ec.lru.push_front(key);
     ec.where[key] = {(int)((dst - ec.mem) / ec.slot_bytes), ec.lru.begin()};

@@ -1,12 +1,7 @@
 """DeepSeek-V4.1's chat encoding: the checkpoint's own encoding/encoding.py (encode_messages; the chat or thinking mode).
 
 thinking_mode: "chat"; "thinking" (the encoder's default reasoning effort, high); "thinking:<effort>" that reasoning_effort, as
-encode_messages takes it: low, high, max, or an integer from 1 to 100 (written in digits).
-
-When the checkpoint's encoding.py defines tokenize_prompt / _Prompt (DeepSeek-V4.1-Flash-1214+) and tokenizer.json is present,
-Chat exposes encode_ids / history_ids / prefix_ids so STBLarge tokenizes prompts with control-token boundary protection
-(literal control-token spellings in user text and tool results stay ordinary text; grounding markers stay special in assistant
-content). Earlier checkpoints without tokenize_prompt (e.g. 1017) keep text-based tokenization unchanged."""
+encode_messages takes it: low, high, max, or an integer from 1 to 100 (written in digits)."""
 
 import os
 import sys
@@ -23,29 +18,60 @@ def mode_of(thinking_mode):
 
 class Chat:
     def __init__(self, ckpt):
-        self.ckpt = ckpt
-        self._tok = None
         sys.path.insert(0, os.path.join(ckpt, "encoding"))
         import encoding
         self.E = encoding
         self.eos_token, self.thinking_end_token = encoding.eos_token, encoding.thinking_end_token
-        if (
-            hasattr(encoding, "tokenize_prompt")
-            and hasattr(encoding, "_Prompt")
-            and os.path.isfile(os.path.join(ckpt, "tokenizer.json"))
-        ):
-            self.encode_ids = self._encode_ids
-            self.history_ids = self._history_ids
-            self.prefix_ids = self._prefix_ids
+        self.ckpt, self._fast = ckpt, None
+        # An encoder that tokenizes its own prompts (encoding.tokenize_prompt, the official way from DeepSeek-V4.1-Flash-1214 on):
+        # control tokens only where the template writes them; the same text in the caller's messages (user, system, tool results,
+        # tool definitions, response_format) is plain text. The prompt's ids then come from it (model_registry.Format.native_ids),
+        # not from the rendered text tokenized whole; an encoder without it keeps the text's tokens, as its own checkpoint does.
+        if hasattr(encoding, "tokenize_prompt") and os.path.isfile(os.path.join(ckpt, "tokenizer.json")):
+            self.encode_ids, self.history_ids, self.prefix_ids = self._encode_ids, self._history_ids, self._prefix_ids
 
-    @property
-    def _hf_tok(self):
-        if self._tok is None:
+    def prompt_ids(self, prompt):
+        """The ids of an intact prompt of the encoder (encode_messages' result) by its own tokenize_prompt, on the checkpoint's
+        tokenizer.json (what it reads of a fast tokenizer: its backend_tokenizer, the tokenizers library's)."""
+        if self._fast is None:
             from tokenizers import Tokenizer
-            self._tok = types.SimpleNamespace(
-                backend_tokenizer=Tokenizer.from_file(os.path.join(self.ckpt, "tokenizer.json"))
-            )
-        return self._tok
+            self._fast = types.SimpleNamespace(backend_tokenizer=Tokenizer.from_file(os.path.join(self.ckpt, "tokenizer.json")))
+        return self.E.tokenize_prompt(prompt, self._fast)
+
+    def _encode_ids(self, msgs, thinking_mode="chat"):
+        return self.prompt_ids(self.encode(msgs, thinking_mode))
+
+    def _history_ids(self, msgs, thinking_mode="chat"):
+        """history()'s ids: the prompt's ids without the template markers history() cuts off its text, each one id (the text
+        before them is tokenized up to there on its own, so the ids are those of every later prompt's start). None where
+        history() has none."""
+        E = self.E
+        user, asst = getattr(E, "USER_SP_TOKEN", None), getattr(E, "ASSISTANT_SP_TOKEN", None)
+        if not (msgs and user and asst):
+            return None
+        if msgs[-1].get("role") == "assistant":
+            p, head = self.encode(list(msgs) + [{"role": "user", "content": ""}], thinking_mode), (user, asst)
+        else:
+            p, head = self.encode(msgs, thinking_mode), (asst,)
+        for end in (E.thinking_start_token, E.thinking_end_token):
+            tail = head + (end,)
+            cut = len(p) - len("".join(tail))
+            if p.endswith("".join(tail)):
+                spans = [s for s in getattr(p, "special_spans", ()) if s[1] > cut]
+                if [p[a:b] for a, b in spans] != list(tail) or spans[0][0] != cut:
+                    return None  # not the template's own markers
+                return self.prompt_ids(p)[:-len(tail)]
+        return None
+
+    def _prefix_ids(self, msgs, thinking_mode="chat"):
+        """The ids of the leading system message's prompt alone (model_registry.Format.prefix's text, as this encoder tokenizes
+        it); None without one."""
+        return self._encode_ids(msgs[:1], thinking_mode) if msgs and msgs[0].get("role") == "system" else None
+
+    def segment_ids(self, prev, full):
+        """The multi-turn replay's new ids (scripts/bench_suite.py build) after a history's ids `prev` in a prompt's ids `full`,
+        which begin with them: the rest of `full`."""
+        return full[len(prev):]
 
     def _mode(self, thinking_mode):
         mode, eff = mode_of(thinking_mode)
@@ -57,13 +83,6 @@ class Chat:
     def encode(self, msgs, thinking_mode="chat"):
         mode, eff = self._mode(thinking_mode)
         return self.E.encode_messages(msgs, thinking_mode=mode, **({"reasoning_effort": eff} if eff is not None else {}))
-
-    def _trim_prompt(self, text, cut):
-        Prompt = getattr(self.E, "_Prompt", None)
-        if Prompt is not None and isinstance(text, Prompt):
-            if all(e <= cut or s >= cut for s, e in text.special_spans):
-                return Prompt(str(text)[:cut], tuple((s, e) for s, e in text.special_spans if e <= cut))
-        return text[:cut]
 
     def history(self, msgs, thinking_mode="chat"):
         """The text every later prompt of the conversation starts with: the prompt for msgs without its generation prompt (the
@@ -81,18 +100,5 @@ class Chat:
             text, head = self.encode(msgs, thinking_mode), asst
         for end in (E.thinking_start_token, E.thinking_end_token):
             if text.endswith(head + end):
-                return self._trim_prompt(text, len(text) - len(head + end))
+                return text[:-len(head + end)]
         return None
-
-    def _encode_ids(self, msgs, thinking_mode="chat"):
-        return self.E.tokenize_prompt(self.encode(msgs, thinking_mode), self._hf_tok)
-
-    def _history_ids(self, msgs, thinking_mode="chat"):
-        h = self.history(msgs, thinking_mode)
-        return self.E.tokenize_prompt(h, self._hf_tok) if h and isinstance(h, self.E._Prompt) else None
-
-    def _prefix_ids(self, msgs, thinking_mode="chat"):
-        if not (msgs and msgs[0].get("role") == "system"):
-            return None
-        p = self.encode(msgs[:1], thinking_mode)
-        return self.E.tokenize_prompt(p, self._hf_tok) if p and isinstance(p, self.E._Prompt) else None

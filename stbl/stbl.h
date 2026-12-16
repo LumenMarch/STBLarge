@@ -55,6 +55,20 @@ void stbl_reset(stbl_model *m);
 // otherwise done at the start of stbl_step / stbl_step_n / stbl_prefill); for a caller's idle loop. Returns the cache slots
 // that can hold an expert now; -1 with the guard off, -2 on error (see stbl_error).
 int stbl_memguard_poll(stbl_model *m);
+// STBL_CACHE_BANDS=1 (default off): lending memory the expert cache holds to the caller for a while (a large image's decode, a
+// vision tower opened on the first image). Between two forwards, on the thread that runs them. stbl_mem_lendable: bytes a borrow
+// could take now (whole bands, the coldest first, never the lowest slots a forward and the largest prefill need); 0 without the
+// bands or with cluster support; -1 on error. stbl_mem_borrow: evicts the coldest bands' experts and unmaps the bands, so their
+// memory is the system's at once; returns the lease (>= 1), or -1 with stbl_error saying why: too little to lend (no expert is
+// evicted; queued prefetches may have been cancelled), or the driver refused unmaps (what was unmapped is mapped back or waits
+// for stbl_mem_poll). stbl_mem_return: maps the lease's bands back, each while MemAvailable stays at or above max(its value at the
+// borrow, moved by the engine's own unmaps since, less 64 MiB; 1 GiB): 0 all back, 1 some still wait (taken later by
+// stbl_mem_poll or the next return), 2 back but some bands could be neither used nor unmapped (the cache is smaller till the
+// close), -1 no such lease (nothing changes). stbl_mem_poll: takes back what waits; returns the bands still waiting.
+int64_t stbl_mem_lendable(stbl_model *m);
+int64_t stbl_mem_borrow(stbl_model *m, int64_t bytes);
+int stbl_mem_return(stbl_model *m, int64_t lease);
+int stbl_mem_poll(stbl_model *m);
 // Session state (session.cuh): the sequence so far, positions 0 .. pos - 1, as bytes in host memory: the model's state list
 // (DeepSeek-V4.1: Engram history, window KV rings, compressed KV and index keys, compressor state, the draft windows; 6,400
 // bytes per position + about 11 MiB) and what the draft rule learned so far (its prices, the draft head's online calibration).
@@ -77,6 +91,10 @@ void stbl_prefill_progress_reset(stbl_model *m);
 int stbl_cache_keys(const stbl_model *m, uint64_t *keys, int cap);
 int stbl_cache_warm(stbl_model *m, const uint64_t *keys, int n);
 int stbl_cache_free_slots(const stbl_model *m);
+// STBL_SLOT_POOLS (default 1 when the expert groups' experts differ in size): the expert cache's pools, smallest slots first,
+// five numbers each into out (up to cap / 5 pools): slot bytes, expert bytes, slots, experts cached, reads into it (misses and
+// prefetches). Returns the pools (0: one slot size).
+int stbl_slot_pools(const stbl_model *m, int64_t *out, int cap);
 // The draft head (STBL_DSPARK=1 at open; DeepSeek-V4.1: the checkpoint's mtp.* DSpark head): the tokens drafted after `token`,
 // the greedy token that follows the last position, a block of them (DSpark: dspark_block_size, 5); conf[k] is the draft
 // head's confidence logit. Returns their count, or -1. ids / conf need room for 8 (kMaxPos).
@@ -174,7 +192,7 @@ int stbl_block_test(stbl_model *m, int il, int pos, int token, const float *h_in
 int stbl_timing(const stbl_model *m, double *sec, int n);
 // Routed expert ids of the last MoE call, top-k order; returns top-k.
 int stbl_last_route(const stbl_model *m, int *ids);
-// STBL_PF_FAST at run time (docs/cluster/06-fast-dense-prefill.md): 0 exact, 1 / 2 fast (not bit for bit), < 0 no change;
+// STBL_PF_FAST at run time (docs/cluster/06-fast-dense-prefill.md): 0 exact, 1 / 2 / 3 fast (not bit for bit), < 0 no change;
 // returns the mode in use, or -1 (stbl_error says why).
 int stbl_prefill_fast(stbl_model *m, int mode);
 // Cluster support (core/cluster.h): a worker's cache filled from another machine's drive, and an expert worker's loop.
@@ -193,7 +211,8 @@ void stbl_close(stbl_model *m);
 // stbl_conc_step runs R slots' positions in one verify forward (R distinct slots, ns[i] positions each from the slot's position, at
 // most 8 in all, each slot prefilled first): next[j] the greedy token after column j's position, logits [N][vocab] when not null; each
 // slot's logits are bit for bit those of its own stbl_step_n. stbl_conc_draft / stbl_conc_rollback: a batched round's draft (at most cap
-// drafts, no leaf) and rollback of one slot. The slots live as long as the model.
+// drafts, no leaf) and rollback of one slot. The slots live as long as the model: stbl_close frees them with it (the handle is not
+// used after).
 typedef struct stbl_conc stbl_conc;
 stbl_conc *stbl_conc_open(stbl_model *m, int seqs, int ctx_each);
 int stbl_conc_bind(stbl_conc *c, int seq);

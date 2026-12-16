@@ -184,7 +184,9 @@ def check_rows(e, s, prompts, a):
     """rows: what a member reads of a batched forward afterwards (stbl_conc_top1 / _logit_at / _sample_gpu) against what the same slot
     reads after its own forward of the same positions (stbl_top1 / stbl_logit_at / stbl_sample_gpu), from the same saved state: top
     logits and chosen tokens' logits bit for bit; each row's sampled token (serve.Sampler.pick_from on the candidates) the same, and the
-    candidates themselves (as sets) when both took the same path. Random make-ups (2 .. 4 slots in random order, 1 .. 4 positions
+    candidates themselves (as sets) when both took the same path. A model whose members cannot sample on the GPU after a batched
+    forward (stbl_conc_sample_gpu -2: an output head read from the drive; stbl_conc_logit_at refuses there too, and serve takes such
+    requests in rotation) counted in sample_batched_cannot, its rows' top logits still compared. Random make-ups (2 .. 4 slots in random order, 1 .. 4 positions
     each), three sampling settings."""
     import serve
     lib, m, c, V = e.lib, e.m, s.c, e.V
@@ -221,11 +223,15 @@ def check_rows(e, s, prompts, a):
         cnt, tok, y, u, info = (np.zeros(8, np.int32), np.zeros(8 * cap, np.int32), np.zeros(8 * cap, np.float32), np.zeros(8 * cap, np.float64),
                                 np.zeros(4, np.int32))
         args = (n, pos.ctypes.data, seed, 0, T, topk, cnt.ctypes.data, tok.ctypes.data, y.ctypes.data, u.ctypes.data, info.ctypes.data)
-        e.ok(lib.stbl_sample_gpu(m, *args) if conc_seq is None else lib.stbl_conc_sample_gpu(c, conc_seq, *args), "sample_gpu")
-        sm = serve.Sampler(T, topk or None, None, seed, 0)
-        picks = [sm.pick_from(tok[j * cap:j * cap + cnt[j]], y[j * cap:j * cap + cnt[j]], u[j * cap:j * cap + cnt[j]]) for j in range(n)]
-        cands = [sorted(zip(tok[j * cap:j * cap + cnt[j]].tolist(), y[j * cap:j * cap + cnt[j]].view(np.uint32).tolist(),
-                            u[j * cap:j * cap + cnt[j]].tolist())) for j in range(n)]
+        r = lib.stbl_sample_gpu(m, *args) if conc_seq is None else lib.stbl_conc_sample_gpu(c, conc_seq, *args)
+        if conc_seq is not None and r == -2:  # an output head read from the drive: a member reads only its top logits (serve rotates the rest)
+            return top, None, None, None, -2
+        else:
+            e.ok(r, "sample_gpu")
+            sm = serve.Sampler(T, topk or None, None, seed, 0)
+            picks = [sm.pick_from(tok[j * cap:j * cap + cnt[j]], y[j * cap:j * cap + cnt[j]], u[j * cap:j * cap + cnt[j]]) for j in range(n)]
+            cands = [sorted(zip(tok[j * cap:j * cap + cnt[j]].tolist(), y[j * cap:j * cap + cnt[j]].view(np.uint32).tolist(),
+                                u[j * cap:j * cap + cnt[j]].tolist())) for j in range(n)]
         pairs = [(j, toks[j + 1] if j + 1 < n else toks[0]) for j in range(n)] + [(j, (toks[0] * 7 + j) % V) for j in range(n)]
         vals = np.empty(len(pairs), np.float32)
         rows_, tk = (ctypes.c_int * len(pairs))(*[q for q, _ in pairs]), (ctypes.c_int * len(pairs))(*[t for _, t in pairs])
@@ -264,9 +270,13 @@ def check_rows(e, s, prompts, a):
                     st["first_bad"].append({"trial": trial, "slot": k, "batch": list(zip(live, ns)), "error": str(x)})
                 continue
             al = alone[k]
-            bad = {"top1": not same(al[0], b[0]), "logit_at": not same(al[3], b[3]), "pick": al[1] != b[1]}
+            bad = {"top1": not same(al[0], b[0])}
+            if b[1] is None:
+                st["sample_batched_cannot"] = st.get("sample_batched_cannot", 0) + 1
+            else:
+                bad["logit_at"], bad["pick"] = not same(al[3], b[3]), al[1] != b[1]
             st["modes"][f"{al[4]}/{b[4]}"] = st["modes"].get(f"{al[4]}/{b[4]}", 0) + 1
-            if al[4] == b[4]:
+            if al[4] == b[4] and b[1] is not None:
                 st["same_path"] += 1
                 bad["cands"] = al[2] != b[2]
             for x, v in bad.items():

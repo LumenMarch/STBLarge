@@ -29,7 +29,7 @@ static bool sample_args(stbl_model *m, int n, StblSgpu *q) {
 int stbl_sample_gpu(stbl_model *m, int n, const int64_t *pos, uint64_t seed, uint64_t choice, double T, int top_k, int *cnt, int *tok,
                     float *y, double *u, int *info) {
     try {
-        if (!m->head || !m->c.vocab) return -2;
+        if (!m->head || !m->c.vocab || stbl_hb_order(m->head)) return -2;  // a head of order 1: core/sample.cu's rows are not its own
         if (n == 0) return kScreenCap;
         StblSgpu q{};
         if (!sample_args(m, n, &q)) throw std::runtime_error("stbl_sample_gpu: not right after a verify forward of n positions");

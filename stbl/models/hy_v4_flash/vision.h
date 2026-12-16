@@ -48,7 +48,11 @@ struct HvBlock {
 // allocations, the copy into the caller's array.
 struct HvSwitch {
     int pos = 7, ln_fma = 1, ln_threads = 128, ln_swap = 1, attn = 3, attn_pbf = 1, gemm = 1, times = 0, fattn = 3, fuse = 1;
-    int attnx = 0, posgpu = 1, wskeep = 1, pinout = 1;
+    int attnx = 24, posgpu = 1, wskeep = 1, pinout = 1;
+    int qkvpack = 1;  // STBL_HV_QKVPACK=1 (with STBL_HV_GEMM >= 1 and STBL_HV_FATTN >= 1): the q / k / v GEMM writes the attention's
+                      // BF16 pack itself (stbl_hv_linear_pack: kind 1's values), no fp32 QKV and no packing pass
+    // the defaults attnx 24 and qkvpack 1 (together bit for bit the defaults before them on the 10 test images, big 0.873 -> 0.786 s,
+    // screenshot 0.147 -> 0.134 s) fall back to 0 where they do not apply (a head dim not 16 k - 8; STBL_HV_GEMM=0 or STBL_HV_FATTN=0)
 };
 
 struct HvTower {
@@ -103,8 +107,12 @@ size_t stbl_hv_attn_pack_count(int n, int heads, int hd);
 // minb 2: the instance kept to two blocks an SM (__launch_bounds__(256, 2)); 3 that with the full tiles' own softmax; else the compiler's choice
 void stbl_hv_attention(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int minb, cudaStream_t st);
 void stbl_hv_newline(uint16_t *out, const float *o, const uint16_t *nl, const int *src, int tokens, int dim, cudaStream_t st);
-// stbl_hv_attention with minb 3's bits by hv_attn_x<kC, form> (STBL_HV_ATTNX: form 1, 2, 3 or 6)
+// stbl_hv_attention with minb 3's bits by hv_attn_x<kC, form> (STBL_HV_ATTNX: form 1, 2, 3, 6, 8 or 24), or by that kernel itself (form
+// 0); + 32: pack holds q, k, v already (qkv unused)
 void stbl_hv_attention_x(float *o, uint16_t *pack, const float *qkv, const int *cu, int segs, int n, int heads, int hd, int form, cudaStream_t st);
+// the q / k / v GEMM (l: rows 3 heads hd) with kind 1's values written as BF16 into pack [3][heads][n][16 ceil(hd / 16)] (the dims past hd
+// left as they are: zero them once)
+void stbl_hv_linear_pack(uint16_t *pack, const QvLinear *l, const float *x, int n, int heads, int hd, int group, cudaStream_t st);
 // h [hh ww][dim] += one image's position grid (stbl_hv_pos_table's values in mode, rh / rw its (float)(1 / scale)), BF16 as encode's
 void stbl_hv_pos_grid_add(float *h, const uint16_t *table, int edge, int dim, int hh, int ww, float rh, float rw, int mode, cudaStream_t st);
 }
