@@ -92,6 +92,8 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 
 `stblarge run 模型` 一步到位。第一次运行时，它先下载模型，需要转换的就转换，然后进入对话。以后再运行，直接用本机已有的；下载或转换中途停下，再运行会接着做。
 
+`stblarge serve 模型` 起一个 HTTP 接口服务，端口 8008。接口有 `/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/messages`，支持流式输出和工具调用。参数见下面的「服务参数」。
+
 **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**（下载 510 GB）
 
 ```bash

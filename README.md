@@ -92,6 +92,8 @@ python3 -m venv .venv && . .venv/bin/activate && pip install -e . && make -C stb
 
 `stblarge run MODEL` does everything in one step. The first time, it downloads the model and converts it if the model needs that, and then it opens a chat. Later runs start from what is already on the machine, and a download or a conversion that was stopped goes on from where it stopped.
 
+`stblarge serve MODEL` starts an HTTP API server on port 8008. It has `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`, with streaming and tools. Its options are under "Server parameters" below.
+
 **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (510 GB download)
 
 ```bash
