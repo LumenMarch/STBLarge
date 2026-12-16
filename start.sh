@@ -90,7 +90,7 @@ print_plan() {
   slot_save_path  : ${STBL_SLOT_SAVE_PATH:-<disabled>}
   listen          : ${STBL_BIND}:${STBL_PORT} (auth=$( [[ -n "$STBL_API_KEY" ]] && echo bearer-key || echo none ))
   ctx / cache     : --ctx $STBL_CTX --reported-max-output-tokens $STBL_MAX_OUTPUT_TOKENS --session-budget-gib $STBL_SESSION_BUDGET_GIB --max-prefixes $STBL_MAX_PREFIXES --prefix-min $STBL_PREFIX_MIN --prefill-chunk-s $STBL_PREFILL_CHUNK_S
-  extra flags     : reserve=${STBL_RESERVE_GIB:-<auto>} cache_max=${STBL_CACHE_MAX_GIB:-<auto>} session_disk=${STBL_SESSION_DISK_GIB:-<auto>} parallel=$STBL_PARALLEL pf_fast=$STBL_PF_FAST pf_sm121=$STBL_PF_SM121 ds_ced=$STBL_DS_CED accept_heat=$STBL_ACCEPT_HEAT evict_phase=$STBL_EVICT_PHASE draft_res=$STBL_DRAFT_RESIDENT msg_ckpt=$STBL_MESSAGE_CHECKPOINTS ctx_shift=$STBL_CONTEXT_SHIFT
+  extra flags     : reserve=${STBL_RESERVE_GIB:-<auto>} cache_max=${STBL_CACHE_MAX_GIB:-<auto>} session_disk=${STBL_SESSION_DISK_GIB:-<auto>} parallel=$STBL_PARALLEL pf_fast=$STBL_PF_FAST pf_sm121=$STBL_PF_SM121 ds_ced=$STBL_DS_CED accept_heat=$STBL_ACCEPT_HEAT evict_phase=$STBL_EVICT_PHASE draft_res=$STBL_DRAFT_RESIDENT pf_protect=$STBL_PF_PROTECT msg_ckpt=$STBL_MESSAGE_CHECKPOINTS ctx_shift=$STBL_CONTEXT_SHIFT
   UMA available   : ${avail_gib} GiB (parked ${parked_gib} GiB; min required ${MEM_NEED_GIB} GiB, check=${MEM_CHECK})
 EOF
 }

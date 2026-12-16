@@ -5,7 +5,7 @@
 // routed experts' inputs, pairs and outputs, the embedding rows, the tree GEMM records. The recipe keeps the buffers of its
 // dense part itself (DeepSeek-V4.1: DsPf in models/deepseek_v41/state.h), allocated through PfAlloc (Recipe::pf_alloc).
 struct PfState {
-    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 1, ahead = 512;
+    int cap = 0, sub = 256, pool_n = 1024, tr = 2, min_n = 64, keep = 64, all_n = 0, retain = 1, lazy = 1, ahead = 512, protect = 0;
     int timing = 0;
     uint64_t short_free = 0, short_batch = 0;  // pf_pass's make_room: the pool short for a layer (room made / experts run in batches)
     int par = 8;                   // STBL_PF_PAR: threads for the routing on the host

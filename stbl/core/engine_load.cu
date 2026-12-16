@@ -165,6 +165,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         p.keep = env("STBL_PF_KEEP", 64);
         p.all_n = env("STBL_PF_ALL", 0);
         p.retain = env("STBL_PF_RETAIN", 1);
+        p.protect = std::max(0, env("STBL_PF_PROTECT", 0));
         p.par = std::max(1, env("STBL_PF_PAR", 8));
         p.timing = env("STBL_PF_TIMING", 0);
         p.keys = env("STBL_PF_KEYS", 0);
@@ -176,6 +177,9 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         pf_alloc(m, p, p.cap, nullptr);  // counts only
         fprintf(stderr, "stbl: layer-wise prefill: %d positions per pass, up to %.2f GiB borrowed from the expert cache\n", p.cap,
                 p.bytes / (double)(1 << 30));
+        if (p.protect > 0)
+            fprintf(stderr, "stbl: STBL_PF_PROTECT=%d: short incremental prefills (<= %d positions) on a warm cache skip forced keep/retain\n",
+                    p.protect, p.protect);
     }
     slots = nursery_open(m, slots, expert_bytes);  // STBL_NURSERY (experimental): before the cache takes the rest
     if (m->f12 && m->nur_n) throw std::runtime_error("STBL_F12 with STBL_NURSERY is not supported");

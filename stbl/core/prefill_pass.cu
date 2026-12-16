@@ -97,7 +97,13 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         rd.cv.notify_one();
         if (rd.th.joinable()) rd.th.join();
     };
-    // experts that stay cached (previous / this layer): 1 the last p.keep positions route it, 2 STBL_PF_RETAIN picked it
+    // STBL_PF_PROTECT: short incremental prefills on a warm cache skip forced keep/retain so tool-result bursts do not
+    // evict hot decode experts or overwrite their decayed frequencies.
+    const int64_t resident_n = (int64_t)m->ec.where.size();
+    const bool pf_prot = p.protect > 0 && n <= p.protect && resident_n >= (int64_t)m->ec.slots * 3 / 4;
+    const int eff_keep = pf_prot ? 0 : p.keep;
+    const int eff_retain = pf_prot ? 0 : p.retain;
+    // experts that stay cached (previous / this layer): 1 the last eff_keep positions route it, 2 STBL_PF_RETAIN picked it
     std::vector<char> keep_prev(E, 0), keep_cur(E, 0);
     std::vector<uint64_t> convert;                     // pooled experts of the previous layer that join the cache
     // STBL_PF_RETAIN: decayed use counts in ev_freq's units (each use weighted exp((pos - ev_pos0) / ev_half)), by expert of
@@ -113,14 +119,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     std::vector<std::pair<double, uint64_t>> cold;
     size_t cold_next = 0;
     const double thr = exp((C0 - m->ev_pos0) / m->ev_half);
-    if (p.retain && m->ev_tail > 0) {
+    if (eff_retain && m->ev_tail > 0) {
         for (auto &kv : m->ec.where) {
             const double f = m->ev_freq[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first];
             if (f < thr) cold.push_back({f, kv.first});
         }
         std::sort(cold.begin(), cold.end());
     }
-    int64_t share = p.retain ? (int64_t)m->free_slots.size() + (m->ec.slots - m->next_slot) + (int64_t)cold.size() : 0;
+    int64_t share = eff_retain ? (int64_t)m->free_slots.size() + (m->ec.slots - m->next_slot) + (int64_t)cold.size() : 0;
     int64_t share0 = share, read_all = 0, kept_all = 0;  // the slots at the start; for the log: the pooled experts, those kept
     std::vector<int> lu_all;  // STBL_PF_RETAIN=2: last positions of the layers' read experts so far
     std::vector<std::pair<int, uint64_t>> last_use;  // (last position, key)
@@ -152,14 +158,14 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
     // p.keep positions, one from the cache's least recently used end); `use`: its decayed use count over the pass
     auto adopt = [&](uint64_t key, int how, double use) {
         auto it = pooled.find(key);
-        int s = p.retain ? spare() : -1;
+        int s = eff_retain ? spare() : -1;
         if (s < 0 && how == 2) return;  // no room: it goes with the pool
         if (s < 0) s = m->sp ? sp_take(m, m->sp->big) : take_slot(m);
         m->ec.lru.push_front(key);
         m->ec.where[key] = {it->second.first, m->ec.lru.begin()};
         if (m->evs) evs_front(m, key, it->second.first);
         if (m->ev_tail > 0)
-            m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] += p.retain ? use : exp((ev_clock(m) + n - m->ev_pos0) / m->ev_half);
+            m->ev_freq[(size_t)(key >> 32) * E + (uint32_t)key] += eff_retain ? use : exp((ev_clock(m) + n - m->ev_pos0) / m->ev_half);
         pooled.erase(it);
         pool_free.push_back(s);
     };
@@ -285,7 +291,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 const std::vector<int> order = p.par > 1 && n_act >= 256
                                                    ? std::vector<int>(tops.begin() + (size_t)(j - j_begin) * K, tops.begin() + (size_t)(j - j_begin + 1) * K)
                                                    : route_topk(c.router, sc, bh, E, K);
-                if (j >= n - p.keep)
+                if (j >= n - eff_keep)
                     for (int e : order) keep_cur[e] = 1;
                 const float sum = route_sum(c.router, sc, order.data(), K);
                 if (m->dump_moe) routes.insert(routes.end(), order.begin(), order.end());
@@ -307,7 +313,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                         f = by[e][t].first / kMaxPos;
                         use_cur[e] += exp((C0 + (double)f * kMaxPos - m->ev_pos0) / m->ev_half);
                     }
-                if (p.retain && !by[e].empty()) last_use.push_back({by[e].back().first, (uint64_t)il << 32 | (uint32_t)e});
+                if (eff_retain && !by[e].empty()) last_use.push_back({by[e].back().first, (uint64_t)il << 32 | (uint32_t)e});
             }
             // the previous layer's pool slots are free (its kernels ran before the sync above), except reads in flight
             convert.clear();
@@ -317,7 +323,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     convert.push_back(it->first);
                     ++it;
                 } else if (layer < il && it->second.second->done.load() != 0) {
-                    if (p.retain && it->second.second->done.load() == 1)
+                    if (eff_retain && it->second.second->done.load() == 1)
                         stale.push_back({it->first, it->second.first, layer == il - 1 ? use_prev[(uint32_t)it->first] : 0.0});
                     else pool_free.push_back(it->second.first);
                     it = pooled.erase(it);
@@ -418,7 +424,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 for (uint64_t key : convert) {
                     adopt(key, keep_prev[(uint32_t)key], use_prev[(uint32_t)key]);
                     if (auto it = pooled.find(key); it != pooled.end()) {  // no room in the cache: back to the pool (its kernels ran)
-                        if (p.retain) stale.push_back({key, it->second.first, use_prev[(uint32_t)key]});
+                        if (eff_retain) stale.push_back({key, it->second.first, use_prev[(uint32_t)key]});
                         else pool_free.push_back(it->second.first);
                         pooled.erase(it);
                     }
@@ -475,7 +481,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                     m->ds_use[it->second.first] = m->ds_tick;  // read by this layer's kernels: take_slot skips it (pool, adopt)
                     wslot[e] = m->ec.mem + (uint64_t)it->second.first * m->ec.slot_bytes;
                     m->ec.hits++;
-                    if (p.retain && m->ev_tail > 0) m->ev_freq[(size_t)il * E + e] += use_cur[e];  // (now not cold)
+                    if (eff_retain && m->ev_tail > 0) m->ev_freq[(size_t)il * E + e] += use_cur[e];  // (now not cold)
                     continue;
                 }
                 auto pq = pooled.find(key);  // read ahead and still queued: now a demand read
@@ -492,7 +498,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             }
             // after this layer's cached experts were touched: none is evicted
             for (uint64_t key : convert) adopt(key, keep_prev[(uint32_t)key], use_prev[(uint32_t)key]);
-            if (p.retain) {  // this layer's share of the spare slots: its read experts with the highest use counts
+            if (eff_retain) {  // this layer's share of the spare slots: its read experts with the highest use counts
                 std::vector<int> cand;
                 int kept = 0;
                 for (int e : need) {
@@ -503,7 +509,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 const int rest = c.layers - il;  // this layer and the later ones
                 read_all += kept + (int64_t)cand.size();
                 int64_t take;
-                if (p.retain == 2) {  // by last use over all layers: the newest last uses that the slots hold
+                if (eff_retain == 2) {  // by last use over all layers: the newest last uses that the slots hold
                     for (int e : need)
                         if (wjob[e]) lu_all.push_back(by[e].back().first);
                     std::sort(lu_all.begin(), lu_all.end(), std::greater<int>());
@@ -616,7 +622,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
             m->ec.lru.push_back(kv.first);
             m->ec.where[kv.first] = {kv.second.first, std::prev(m->ec.lru.end())};
             if (m->evs) evs_back(m, kv.first, kv.second.first);
-            if (p.retain && m->ev_tail > 0 && (int)(kv.first >> 32) == last_moe_layer)  // the last layer's: its use counts
+            if (eff_retain && m->ev_tail > 0 && (int)(kv.first >> 32) == last_moe_layer)  // the last layer's: its use counts
                 m->ev_freq[(size_t)(kv.first >> 32) * E + (uint32_t)kv.first] += use_cur[(uint32_t)kv.first];
         } else {
             m->free_slots.push_back(kv.second.first);
@@ -628,7 +634,7 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
         if (m->evs) evs_back(m, it->key, it->slot);
         if (m->ev_tail > 0) m->ev_freq[(size_t)(it->key >> 32) * E + (uint32_t)it->key] += it->use;
     }
-    if (p.retain) {  // the pass's cached experts in the LRU order of their last use (the newest at the front), as the decode path
+    if (eff_retain) {  // the pass's cached experts in the LRU order of their last use (the newest at the front), as the decode path
         std::stable_sort(last_use.begin(), last_use.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         for (auto &[pos, key] : last_use)
             if (auto w = m->ec.where.find(key); w != m->ec.where.end()) {
@@ -642,9 +648,12 @@ int pf_pass(stbl_model *m, PfState &p, const int *tokens, int n, float *logits_o
                 rd.reads * (double)m->ec.slot_bytes / 1e9, p.read_wait);
         p.read_wait = 0;
     }
-    if (p.retain)
+    if (eff_retain)
         fprintf(stderr, "stbl: prefill of %d positions keeps %ld of the %ld experts it read (%ld spare slots, %zu of them cold), "
                 "%zu more left in the pool\n", n, (long)kept_all, (long)read_all, (long)share0, cold.size(), stale.size());
+    else if (pf_prot)
+        fprintf(stderr, "stbl: prefill of %d positions: hot cache protected (STBL_PF_PROTECT=%d, %lld resident)\n", n, p.protect,
+                (long long)resident_n);
     const int final_n_act = n - layer_j0(c.layers - 1);
     int ret_tok = -1;
     if (final_n_act > 0) {
