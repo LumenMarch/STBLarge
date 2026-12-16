@@ -251,8 +251,10 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 ## 进行中
 
-- Qwen3.8-Flash-Next 的图片输入，以及服务接口收图片
 - Inkling 2 Small，官方权重，单台 DGX Spark
+- GLM-5.3-Flash，NVFP4 权重
+- 更多模型上的快速预填
+- AMD 与 macOS 端的适配，社区在做
 - Kimi K3.1 Pro，四台 DGX Spark，社区在做
 
 ## 许可证
