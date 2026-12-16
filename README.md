@@ -230,7 +230,7 @@ Endpoints and request parameters: [docs/server.md](docs/server.md).
 To run the server in Docker, with a model directory `M` already on the machine ([docs/docker.md](docs/docker.md) explains each flag):
 
 ```bash
-docker build -t stblarge . && mkdir -p ~/.cache/stblarge
+docker build -f docker/Dockerfile -t stblarge . && mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)" \
   --ulimit memlock=-1 --security-opt seccomp=docker/seccomp-io_uring.json \
   -p 127.0.0.1:8008:8008 -v "$M:$M:ro" -v ~/.cache/stblarge:/home/stbl/.cache/stblarge -e HF_HUB_OFFLINE=1 \

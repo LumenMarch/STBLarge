@@ -230,7 +230,7 @@ stblarge run Qwen/Qwen4-35B-A3B
 要在 Docker 里起服务：模型目录 `M` 已在本机时（每个参数的作用见 [docs/docker.md](docs/docker.md)）：
 
 ```bash
-docker build -t stblarge . && mkdir -p ~/.cache/stblarge
+docker build -f docker/Dockerfile -t stblarge . && mkdir -p ~/.cache/stblarge
 docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)" \
   --ulimit memlock=-1 --security-opt seccomp=docker/seccomp-io_uring.json \
   -p 127.0.0.1:8008:8008 -v "$M:$M:ro" -v ~/.cache/stblarge:/home/stbl/.cache/stblarge -e HF_HUB_OFFLINE=1 \
