@@ -33,7 +33,7 @@ load_env() {
   fi
 
   # Defaults (exported so docker compose sees exact same values)
-  export STBL_MODEL="${STBL_MODEL:-$HOME/models/DeepSeek-V4.1-Flash-1017}"
+  export STBL_MODEL="${STBL_MODEL:-$HOME/models/DeepSeek-V4.1-Flash-1214}"
   export STBL_CACHE_DIR="${STBL_CACHE_DIR:-$HOME/.cache/stblarge}"
   export STBL_SLOT_SAVE_PATH="${STBL_SLOT_SAVE_PATH:-/home/stbl/.cache/stblarge/slots}"
 
