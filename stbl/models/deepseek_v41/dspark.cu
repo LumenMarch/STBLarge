@@ -1,6 +1,8 @@
 // split_engine.py: stbl/model.cu lines 3681-3882, moved verbatim (S1 of the generic-engine migration).
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
+#include "../../core/accept_heat.h"
+
 // ---- DSpark draft head ------------------------------------------------------------------------------
 // The official forward_spec (model.py DSparkBlock / DSparkAttention / forward_head). The draft only
 // steers which tokens get verified, so it follows the official arithmetic without the bit-for-bit care
@@ -209,6 +211,7 @@ class DsDrafter : public Drafter {
     }
     // the draft head reads the attention input of its target layers (the mean of the stream's copies)
     void layer_input(stbl_model *m, int il, int n) override {
+        if (il > 0) heat.note(m, il - 1, n);
         const Cfg &c = m->c;
         const size_t H = (size_t)c.hc * c.dim;
         const std::vector<int> &tg = ds_->dc.targets;
@@ -216,8 +219,12 @@ class DsDrafter : public Drafter {
             if (il == tg[t])
                 for (int j = 0; j < n; j++) stbl_hc_mean(ds_->mh + ((size_t)j * tg.size() + t) * c.dim, m->h + j * H, c.hc, c.dim, m->st);
     }
-    void flush(stbl_model *m) override { ds_flush(m); }
-    void sync(stbl_model *m) override { ds_->ds_pos = m->pos; }
+    void on_final_hidden(stbl_model *m, int n) override { heat.note(m, m->c.layers - 1, n); }
+    void flush(stbl_model *m) override {
+        heat.fix(m);
+        ds_flush(m);
+    }
+    void sync(stbl_model *m) override { ds_->ds_pos = m->pos, heat.n = 0; }
     // the prefill's: the last 128 positions' target-layer inputs (DsPf::mh), their windows written after the pass
     int pf_first_row(int n) const override { return std::max(0, n - 128); }  // cluster support: what pf_layer_input reads
     void pf_layer_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n) override {
@@ -234,6 +241,7 @@ class DsDrafter : public Drafter {
     // the draft windows of the pass's last positions (ds_flush, eight at a time); n_act < n when CED skipped earlier rows
     void pf_end(stbl_model *m, PfState &p, int n) override { pf_end_act(m, p, n, n); }
     void pf_end_act(stbl_model *m, PfState &p, int n, int n_act) override {
+        heat.n = 0;
         const Cfg &c = m->c;
         const int P0 = m->pos, ds_n = std::min(n, 128), ds_act = std::min(n_act, ds_n);
         if (ds_act <= 0) {
@@ -294,6 +302,9 @@ class DsDrafter : public Drafter {
     }
     void probe(stbl_model *m, int n) override;
     void close(stbl_model *m) override {
+        if (heat.on)
+            fprintf(stderr, "stbl: STBL_ACCEPT_HEAT: %llu verifies fixed, %llu use counts taken back\n", (unsigned long long)heat.fixes,
+                    (unsigned long long)heat.taken);
         if (!m->nowait) return;
         auto f = [&](int k) {
             return std::to_string(ds_->ds_nw[0][k]) + "/" + std::to_string(ds_->ds_nw[1][k]) + "/" + std::to_string(ds_->ds_nw[2][k]);
@@ -305,6 +316,8 @@ class DsDrafter : public Drafter {
     void lookups(const stbl_model *m, uint64_t *hits, uint64_t *misses) const override {
         *hits = ds_->ds_hits, *misses = ds_->ds_misses;
     }
+
+    AcceptHeat heat;  // STBL_ACCEPT_HEAT (core/accept_heat.h)
 
    protected:
     DsState *ds_;

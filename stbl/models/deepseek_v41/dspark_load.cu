@@ -91,12 +91,16 @@ std::unique_ptr<Drafter> load_dspark(stbl_model *m, const CkptMeta &g, uint64_t 
         setenv("STBL_DS_MK_CACHE", "1", 1);
         fprintf(stderr, "stbl: STBL_DS_MK_CACHE: 1 (DeepSeek-V4.1-Flash's recipe default, not set; a value set is used as is)\n");
     }
+    std::unique_ptr<DsDrafter> d;
     if (const char *mc = getenv("STBL_DS_MK_CACHE"); mc && mc[0] && atoi(mc)) {  // the bias vectors of recent context tokens kept
         const int cap = (int)std::max<size_t>(1, (size_t)c.vocab * dc.rank * 2 / ((size_t)c.vocab * 4));  // the markov head's bytes
         fprintf(stderr, "stbl: STBL_DS_MK_CACHE=%d: the markov bias of the last %d draft-context tokens kept on the device (%.1f MiB), "
                 "a kept token's bias not recomputed%s\n", atoi(mc), cap, (double)cap * c.vocab * 4 / (1 << 20),
                 atoi(mc) == 2 ? "; every hit also recomputed and compared" : "");
-        return std::make_unique<DsDrafterMk>(ds_of(m), cap, c.vocab, atoi(mc) == 2);
+        d = std::make_unique<DsDrafterMk>(ds_of(m), cap, c.vocab, atoi(mc) == 2);
+    } else {
+        d = std::make_unique<DsDrafter>(ds_of(m));
     }
-    return std::make_unique<DsDrafter>(ds_of(m));
+    d->heat.open(m);
+    return d;
 }

@@ -1,8 +1,10 @@
+#pragma once
 // STBL_ACCEPT_HEAT (default 0, off; 1 on): the eviction's use counts (stbl_model::ev_freq, which moe() raises for every expert a
 // forward's positions route to) keep a verify forward's experts only for the positions the verify keeps and the first one it
 // rejects. A draft's later positions are thrown away with it, and an expert only they routed to was not used by the output: its
 // count is taken back, so that it does not stay warm in the cache in place of one the accepted path needs. Only what the cache
-// keeps changes; the tokens are the verify's. Hosted by a drafter (Inkling 2's: models/inkling2/drafter.cu), with nothing in moe():
+// keeps changes; the tokens are the verify's. Hosted by a drafter (Inkling 2's: models/inkling2/drafter.cu; DeepSeek-V4.1's:
+// models/deepseek_v41/dspark.cu), with nothing in moe():
 // note(il, n) records layer il's routing of the forward's n positions from the host scores moe() routed it by (stbl_model::route_h
 // holds them until the next layer's routers are queued, so the drafter notes layer il at the next layer's input and the last at the
 // final hidden state); fix() runs at the drafter's flush after the verify (m->batch_n is then the kept count) and takes back, per

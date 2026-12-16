@@ -126,9 +126,13 @@ void index_batch(stbl_model *m, int il, int n) {
                            m->st);
         return;
     }
-    if (maxn > ds_of(c)->index_topk)
-        (ds_of(m)->idx_share && n > 1 ? stbl_pf_index_score_q : stbl_pf_index_score)(ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd,
-                                                                              maxn, ds_of(c)->ih, n, m->st);
+    if (maxn > ds_of(c)->index_topk) {
+        if (!(!m->dump_attn && ds_of(c)->idim == 128 &&
+              stbl_pf_sm121_index_score(ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd,
+                                        maxn, ds_of(c)->ih, n, m->st)))
+            (ds_of(m)->idx_share && n > 1 ? stbl_pf_index_score_q : stbl_pf_index_score)(ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd,
+                                                                                  maxn, ds_of(c)->ih, n, m->st);
+    }
     if (maxm > 0) {
         if (!ds_of(m)->ib_keep) throw std::runtime_error("no candidate buffers");
         if (il == ds_of(c)->cand_layer)
