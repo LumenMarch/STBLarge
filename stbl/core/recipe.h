@@ -207,4 +207,7 @@ class Recipe {
     // draft_engram_prefetch(m, offset, token) starts NVMe reads for token at position m->pos + offset during drafting.
     virtual void draft_engram_prefetch(stbl_model *m, int offset, int token) {}
     virtual void draft_engram_invalidate(stbl_model *m) {}
+    // Optional Engram hot-ID manifest export & sorted-LBA sequential prewarm (STBL_ENGRAM_CACHE_MIB > 0).
+    virtual int engram_hot_keys(const stbl_model *m, uint64_t *keys, int cap) const { return 0; }
+    virtual int engram_prewarm(stbl_model *m, const uint64_t *keys, int n) { return 0; }
 };

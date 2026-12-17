@@ -224,3 +224,94 @@ void engram(stbl_model *m, int il, int n) {
     // eng_stage is rewritten only by the next forward's read_engram, after this forward's final sync
     mark(m, T_HC);
 }
+
+int engram_hot_keys_ds(const stbl_model *m, uint64_t *keys, int cap) {
+    const DsState *ds = ds_of(m);
+    if (!ds || !ds->eng_cache.enabled()) return 0;
+    return ds->eng_cache.export_hot_keys(keys, cap);
+}
+
+// Sorted-LBA parallel coalesced prewarm into EngramCache: groups & sorts by ascending row_id (LBA),
+// coalesces gaps <= 4 KiB (16 rows, up to 256 KiB spans), and drives 16 parallel pread workers so
+// NVMe queue depth stays saturated (~1-2s for 68K rows instead of QD=1 serial stalls).
+int engram_prewarm_ds(stbl_model *m, const uint64_t *keys, int n) {
+    DsState *ds = ds_of(m);
+    if (!ds || !ds->eng_cache.enabled() || !keys || n <= 0 || ds->eng_layers.empty()) return 0;
+    const int nl = (int)ds->eng_layers.size();
+    const int per_layer = (ds->eng_ngram - 1) * ds->eng_heads;
+    std::vector<uint64_t> max_rows(nl, 0);
+    for (int li = 0; li < nl; li++) {
+        uint64_t sum = 0;
+        for (int j = 0; j < per_layer; j++) sum += ds->primes[(size_t)li * per_layer + j];
+        max_rows[li] = sum;
+    }
+    std::vector<std::vector<uint64_t>> by_layer(nl);
+    for (int i = 0; i < n; i++) {
+        const uint64_t k = keys[i];
+        const int li = (int)(k >> 48);
+        const uint64_t rid = k & 0x0000ffffffffffffULL;
+        if (li >= 0 && li < nl && rid < max_rows[li]) by_layer[li].push_back(rid);
+    }
+    struct Span {
+        int li;
+        size_t i0, i1;
+    };
+    constexpr size_t kMaxSpanBytes = 256ULL * 1024ULL;
+    constexpr uint64_t kMaxGapRows = 16;  // 16 * 256 B = 4 KiB (same/adjacent NVMe block)
+    std::vector<Span> spans;
+    for (int li = 0; li < nl; li++) {
+        auto &rids = by_layer[li];
+        if (rids.empty()) continue;
+        std::sort(rids.begin(), rids.end());
+        rids.erase(std::unique(rids.begin(), rids.end()), rids.end());
+        const RowTable &t = ds_of(m->L[ds->eng_layers[li]])->eng_rows;
+        if (t.fd[0] < 0 || t.fd[1] < 0 || t.bytes[0] != 256 || t.bytes[1] != 8) continue;
+        size_t i = 0;
+        while (i < rids.size()) {
+            const uint64_t r0 = rids[i];
+            size_t j = i + 1;
+            while (j < rids.size()) {
+                const uint64_t r = rids[j];
+                if (r - rids[j - 1] > kMaxGapRows) break;
+                if ((r - r0 + 1) * 256ULL > kMaxSpanBytes) break;
+                j++;
+            }
+            spans.push_back({li, i, j});
+            i = j;
+        }
+    }
+    if (spans.empty()) return 0;
+    std::atomic<size_t> next{0};
+    std::atomic<int> loaded{0};
+    const int nthreads = std::min<int>(16, (int)spans.size());
+    auto work = [&] {
+        std::vector<uint8_t> wbuf(kMaxSpanBytes), sbuf((kMaxSpanBytes / 256) * 8 + 64);
+        uint8_t raw[264];
+        int local_loaded = 0;
+        for (size_t si; (si = next.fetch_add(1, std::memory_order_relaxed)) < spans.size();) {
+            const Span &sp = spans[si];
+            const auto &rids = by_layer[sp.li];
+            const RowTable &t = ds_of(m->L[ds->eng_layers[sp.li]])->eng_rows;
+            const uint64_t r0 = rids[sp.i0];
+            const uint64_t span_rows = rids[sp.i1 - 1] - r0 + 1;
+            const size_t wlen = (size_t)(span_rows * 256ULL);
+            const size_t slen = (size_t)(span_rows * 8ULL);
+            const ssize_t wr = pread(t.fd[0], wbuf.data(), wlen, (off_t)(t.off[0] + r0 * 256ULL));
+            const ssize_t sr = pread(t.fd[1], sbuf.data(), slen, (off_t)(t.off[1] + r0 * 8ULL));
+            if (wr == (ssize_t)wlen && sr == (ssize_t)slen) {
+                for (size_t q = sp.i0; q < sp.i1; q++) {
+                    const size_t rel = (size_t)(rids[q] - r0);
+                    memcpy(raw, wbuf.data() + rel * 256, 256);
+                    memcpy(raw + 256, sbuf.data() + rel * 8, 8);
+                    if (ds->eng_cache.put_prewarm(sp.li, rids[q], raw)) local_loaded++;
+                }
+            }
+        }
+        loaded.fetch_add(local_loaded, std::memory_order_relaxed);
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(nthreads);
+    for (int t = 0; t < nthreads; t++) pool.emplace_back(work);
+    for (auto &t : pool) t.join();
+    return loaded.load(std::memory_order_relaxed);
+}

@@ -111,6 +111,12 @@ int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, d
 // Draft k (0..n-1) adds gcouple * Gumbel(Philox4x64(v/4+1, pos0 + k, seed, choice)) to (draft_logit + bias) / T.
 // Pass gcouple < 0 to use STBL_DRAFT_GCOUPLE default (0 = disabled); T <= 0 or effective gcouple <= 0 clears coupling.
 void stbl_draft_sample_ctx(stbl_model *m, uint64_t seed, uint64_t choice, double T, int64_t pos0, double gcouple);
+// Flush drafter KV window & fire Engram io_uring prefetch when bypassing neural drafting (e.g. exact SAM / SpecMemory hit).
+// `tokens[0..n)` are the verify forward's [current_tok, draft_0, ...]; returns 0 on success or -1 on error.
+int stbl_draft_skip(stbl_model *m, const int *tokens, int n);
+// Engram RAM hot cache manifest export (hottest keys first; keys may be NULL to query count) and sorted-LBA sequential prewarm.
+int stbl_engram_hot_keys(const stbl_model *m, uint64_t *keys, int cap);
+int stbl_engram_prewarm(stbl_model *m, const uint64_t *keys, int n);
 // The draft head's runner-up as a leaf (core/leaf.h; a recipe's switch, e.g. STBL_QW_LEAF): 1 when the last stbl_draft_auto hung one
 // for the forward at the current position, with its depth (1: the runner-up of the first draft) and token, and the caller verifies
 // [token, drafts, leaf]; 0: none. Then stbl_rollback_path in place of stbl_rollback: leaf 1 when the leaf is kept (the drafts before

@@ -196,6 +196,39 @@ void stbl_draft_sample_ctx(stbl_model *m, uint64_t seed, uint64_t choice, double
     }
 }
 
+int stbl_draft_skip(stbl_model *m, const int *tokens, int n) {
+    if (!m) return -1;
+    try {
+        if (m->drafter) m->drafter->flush(m);
+        if (m->leaf) stbl_leaf_round(m->leaf, -1);
+        m->round_open = false;
+        m->ext_nv = 0;
+        if (m->recipe && tokens && n > 0) {
+            const int cnt = std::min(n, kMaxPos);
+            for (int j = 0; j < cnt; j++) m->recipe->draft_engram_prefetch(m, j, tokens[j]);
+        }
+        return 0;
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
+int stbl_engram_hot_keys(const stbl_model *m, uint64_t *keys, int cap) {
+    if (!m || !m->recipe) return 0;
+    return m->recipe->engram_hot_keys(m, keys, cap);
+}
+
+int stbl_engram_prewarm(stbl_model *m, const uint64_t *keys, int n) {
+    if (!m || !m->recipe || !keys || n <= 0) return 0;
+    try {
+        return m->recipe->engram_prewarm(m, keys, n);
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
 void stbl_draft_alt(const stbl_model *m, int *alt) {
     std::copy(m->alt, m->alt + (m->drafter ? m->drafter->block() : 0), alt);
 }

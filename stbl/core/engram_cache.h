@@ -13,9 +13,10 @@ struct EngramCache {
     size_t row_bytes = kRowBytes;
     std::vector<uint64_t> tags;   // [num_sets * 4]
     std::vector<uint8_t> lru;     // [num_sets]: packed 4 x 2-bit way order (bits 0..1 = MRU, bits 6..7 = LRU)
+    std::vector<uint16_t> freq;   // [num_sets * 4]: saturating hit count per slot for hot-ID manifest export
     std::vector<uint8_t> data;    // [num_sets * 4 * row_bytes]
     std::mutex stripes[kStripes];
-    std::atomic<uint64_t> hits{0}, misses{0}, inserts{0};
+    std::atomic<uint64_t> hits{0}, misses{0}, inserts{0}, prewarmed{0};
 
     bool enabled() const { return num_sets > 0; }
 
@@ -25,18 +26,21 @@ struct EngramCache {
             num_sets = 0;
             tags.clear();
             lru.clear();
+            freq.clear();
             data.clear();
             return;
         }
-        const size_t set_bytes = kWays * (rb + sizeof(uint64_t)) + 1;
+        const size_t set_bytes = kWays * (rb + sizeof(uint64_t) + sizeof(uint16_t)) + 1;
         const size_t budget_bytes = budget_mib * (1024ULL * 1024ULL);
         num_sets = std::max<size_t>(1, budget_bytes / set_bytes);
         tags.assign(num_sets * kWays, kEmpty);
         lru.assign(num_sets, 0xE4u);  // [3, 2, 1, 0]: way 0 MRU .. way 3 LRU
+        freq.assign(num_sets * kWays, 0);
         data.resize(num_sets * kWays * rb);
         hits.store(0, std::memory_order_relaxed);
         misses.store(0, std::memory_order_relaxed);
         inserts.store(0, std::memory_order_relaxed);
+        prewarmed.store(0, std::memory_order_relaxed);
     }
 
     static inline uint64_t make_key(int li, uint64_t row_id) {
@@ -79,6 +83,8 @@ struct EngramCache {
             if (st[w] == key) {
                 memcpy(dst, &data[(s * kWays + w) * row_bytes], row_bytes);
                 lru[s] = lru_touch(lru[s], w);
+                uint16_t &f = freq[s * kWays + w];
+                if (f < 65535u) f++;
                 hits.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
@@ -96,6 +102,8 @@ struct EngramCache {
         for (unsigned w = 0; w < kWays; w++) {
             if (st[w] == key) {
                 lru[s] = lru_touch(lru[s], w);
+                uint16_t &f = freq[s * kWays + w];
+                if (f < 65535u) f++;
                 return;
             }
         }
@@ -107,9 +115,66 @@ struct EngramCache {
             }
         }
         st[victim] = key;
+        freq[s * kWays + victim] = 1;
         memcpy(&data[(s * kWays + victim) * row_bytes], src, row_bytes);
         lru[s] = lru_touch(lru[s], victim);
         inserts.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Prewarm insertion: fills empty slots (or LRU slot if none empty) without overwriting already-present live rows.
+    bool put_prewarm(int li, uint64_t row_id, const uint8_t *src) {
+        if (!num_sets) return false;
+        const uint64_t key = make_key(li, row_id);
+        const size_t s = set_of(key);
+        std::lock_guard<std::mutex> lk(stripes[s & (kStripes - 1)]);
+        uint64_t *st = &tags[s * kWays];
+        for (unsigned w = 0; w < kWays; w++) {
+            if (st[w] == key) return false;
+        }
+        unsigned victim = (lru[s] >> 6) & 3u;
+        for (unsigned w = 0; w < kWays; w++) {
+            if (st[w] == kEmpty) {
+                victim = w;
+                break;
+            }
+        }
+        st[victim] = key;
+        freq[s * kWays + victim] = 1;
+        memcpy(&data[(s * kWays + victim) * row_bytes], src, row_bytes);
+        lru[s] = lru_touch(lru[s], victim);
+        prewarmed.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Export occupied cache keys ordered hottest-first (descending freq, then MRU order, then ascending key).
+    // Returns total occupied count; writes up to `cap` keys if `out != nullptr`.
+    int export_hot_keys(uint64_t *out, int cap) const {
+        if (!num_sets) return 0;
+        struct Entry { uint32_t score; uint64_t key; };
+        std::vector<Entry> all;
+        all.reserve(std::min<size_t>(num_sets * kWays, 1048576));
+        for (size_t s = 0; s < num_sets; s++) {
+            std::lock_guard<std::mutex> lk(const_cast<std::mutex &>(stripes[s & (kStripes - 1)]));
+            const uint8_t ord = lru[s];
+            uint8_t rank[4] = {};
+            for (unsigned pos = 0; pos < 4; pos++) rank[(ord >> (pos * 2)) & 3u] = (uint8_t)(3u - pos);
+            for (unsigned w = 0; w < kWays; w++) {
+                const uint64_t k = tags[s * kWays + w];
+                if (k == kEmpty) continue;
+                const uint32_t sc = ((uint32_t)freq[s * kWays + w] << 2) | (uint32_t)rank[w];
+                all.push_back({sc, k});
+            }
+        }
+        if (out && cap > 0 && !all.empty()) {
+            const size_t n = std::min<size_t>(all.size(), (size_t)cap);
+            auto cmp = [](const Entry &a, const Entry &b) {
+                return a.score != b.score ? a.score > b.score : a.key < b.key;
+            };
+            if (n < all.size()) std::partial_sort(all.begin(), all.begin() + n, all.end(), cmp);
+            else std::sort(all.begin(), all.end(), cmp);
+            for (size_t i = 0; i < n; i++) out[i] = all[i].key;
+        }
+        return (int)all.size();
     }
 
     void log_stats() const {
@@ -117,10 +182,11 @@ struct EngramCache {
         const uint64_t h = hits.load(std::memory_order_relaxed);
         const uint64_t m = misses.load(std::memory_order_relaxed);
         const uint64_t ins = inserts.load(std::memory_order_relaxed);
-        if (h + m > 0) {
-            fprintf(stderr, "stbl: engram RAM cache (%zu sets x 4 ways = %zu rows): hits=%llu misses=%llu (%.2f%% hit) inserts=%llu\n",
+        const uint64_t pw = prewarmed.load(std::memory_order_relaxed);
+        if (h + m > 0 || pw > 0) {
+            fprintf(stderr, "stbl: engram RAM cache (%zu sets x 4 ways = %zu rows): hits=%llu misses=%llu (%.2f%% hit) inserts=%llu prewarmed=%llu\n",
                     num_sets, num_sets * kWays, (unsigned long long)h, (unsigned long long)m,
-                    100.0 * (double)h / (double)(h + m), (unsigned long long)ins);
+                    (h + m) ? 100.0 * (double)h / (double)(h + m) : 0.0, (unsigned long long)ins, (unsigned long long)pw);
         }
     }
 };

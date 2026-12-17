@@ -101,6 +101,7 @@ import os
 import select
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -122,6 +123,7 @@ import session_files  # noqa: E402
 import metrics_hist  # noqa: E402
 import vision_np  # noqa: E402
 import model_registry  # noqa: E402
+import spec_sam  # noqa: E402
 import run  # noqa: E402
 from run import CKPT, Tok, VerifyCost, apply_reserve, drafts_to_verify, reserve_arg, use_model  # noqa: E402
 
@@ -828,6 +830,18 @@ class Engine:
             self.draft_sctx.argtypes, self.draft_sctx.restype = [V, U64, U64, ctypes.c_double, ctypes.c_int64, ctypes.c_double], None
         except AttributeError:
             self.draft_sctx = None
+        try:  # SAM / SpecMemory bypass hook (flushes drafter window + fires Engram prefetch)
+            self.draft_skip = lib.stbl_draft_skip
+            self.draft_skip.argtypes, self.draft_skip.restype = [V, V, I], I
+        except AttributeError:
+            self.draft_skip = None
+        try:  # Engram RAM hot cache manifest export & sorted-LBA sequential prewarm
+            self.eng_hot_keys = lib.stbl_engram_hot_keys
+            self.eng_hot_keys.argtypes, self.eng_hot_keys.restype = [V, V, I], I
+            self.eng_prewarm = lib.stbl_engram_prewarm
+            self.eng_prewarm.argtypes, self.eng_prewarm.restype = [V, V, I], I
+        except AttributeError:
+            self.eng_hot_keys = self.eng_prewarm = None
         self.ctx, self.state_dir = a.ctx, a.state_dir
         self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
         disk = int(getattr(a, "session_disk_gib", 0) * GiB)
@@ -883,7 +897,17 @@ class Engine:
         self.mets, self.req_t0 = metrics_hist.Metrics(), None  # /metrics' histograms; the current request's arrival time
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
                          "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0, "not_saved": 0,
-                         "prompt_tokens": 0, "cached_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0}
+                         "prompt_tokens": 0, "cached_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0,
+                         "sam_skip_rounds": 0, "sam_skip_acc": 0, "sam_ext_tokens": 0, "sam_ext_acc": 0, "engram_prewarmed": 0}
+        self.spec_sam_on = os.environ.get("STBL_SPEC_SAM", "1") not in ("", "0") and self.draft_skip is not None
+        self.spec_mem_on = os.environ.get("STBL_SPEC_MEM", "1") not in ("", "0") and self.draft_skip is not None
+        self.eng_prewarm_on = os.environ.get("STBL_ENGRAM_PREWARM", "1") not in ("", "0") and self.eng_prewarm is not None
+        self.model_fp16 = hashlib.sha256(os.path.abspath(self.ckpt_path).encode()).digest()[:16]
+        self.spec_mem = spec_sam.SpecMemory() if self.spec_mem_on else None
+        if self.spec_mem is not None:
+            loaded_sm = self.spec_mem.load(self.spec_mem_path(), self.model_fp16)
+            if loaded_sm:
+                log(f"spec memory: loaded {loaded_sm} n-gram entries from {self.spec_mem_path()}")
         self.hits_misses, self.last_tok_s = self.misses(), 0.0  # as of the last turn, read by /metrics without the lock
         self.vis = None  # the model's images (models/<model_type>/vision_serve.py Images), made by the first image request
         self.gen_running, self.prefill_active, self.stored_bytes_snap = 0, False, 0  # lock-free /metrics gauges
@@ -1455,6 +1479,13 @@ class Engine:
             emit(out)
         t0 = time.time()
         stopped = "stop" if stopper and stopper.cut([], out) else None
+        sam = spec_sam.ContextSAM() if self.spec_sam_on else None
+        if sam is not None:
+            hist_tail = list(sess.hist[max(0, pos0 - 8192):pos0])
+            sam.feed(hist_tail)
+            sam.feed(feed)
+            sam.feed(out)
+        sam_cool = 0
         with self.mets.lock:
             self.gen_running = len(out)
         committed = False
@@ -1465,31 +1496,92 @@ class Engine:
                     break
                 d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # 8: the most a round gives (STBL_DRAFT_EXT)
                 t1 = time.time()
-                if self.draft_sctx is not None:
-                    s = ch.s if ch is not None else None
-                    if s is not None and s.T > 0 and not s.miro:
-                        self.draft_sctx(self.m, s.seed, s.choice, s.T, self.pos() + 1, -1.0)
+                s = ch.s if ch is not None else None
+                T_cur = s.T if (s is not None and not s.miro) else 0.0
+                rem_d = min(7, self.ctx - self.pos() - 1, max(0, cap - len(out) - 1))
+                sam_used = False
+                ext_base = -1
+                # Mode A (zero-cost DSpark skip): high-confidence exact context SAM or cross-session SpecMemory match.
+                if (sam is not None or self.spec_mem is not None) and rem_d >= 2 and sam_cool == 0 and (ch is None or ch.cons is None):
+                    cands = []
+                    if sam is not None:
+                        min_l = 5 if T_cur == 0.0 else (6 if T_cur <= 0.8 else 8)
+                        min_c = 2 if T_cur == 0.0 else 3
+                        sc, ml = sam.query(max_k=rem_d, min_len=min_l)
+                        if len(sc) >= min_c and ml >= min_l:
+                            cands = sc
+                    if not cands and self.spec_mem is not None and T_cur <= 0.8:
+                        tail_m = sam.toks[-8:] if sam is not None else (list(sess.hist[max(0, pos0 - 8):pos0]) + feed[-8:] + out[-8:])[-8:]
+                        mh = 3 if T_cur == 0.0 else 4
+                        mp = 0.85 if T_cur == 0.0 else 0.90
+                        mc, mo, _ = self.spec_mem.propose(tail_m, max_k=rem_d, min_order=5, min_hits=mh, min_prob=mp)
+                        if len(mc) >= 3 and mo >= 5:
+                            cands = mc
+                    if cands and self.draft_skip is not None:
+                        n_d = len(cands)
+                        for qi, tok_c in enumerate(cands):
+                            d[qi] = tok_c
+                        toks_skip = [out[-1]] + cands
+                        self.check(self.draft_skip(self.m, (ctypes.c_int * len(toks_skip))(*toks_skip), len(toks_skip)))
+                        t2 = time.time()
+                        sam_used = True
+                        leaf = False
+                        ld, lt = ctypes.c_int(0), ctypes.c_int(-1)
+                if not sam_used:
+                    if sam_cool > 0:
+                        sam_cool -= 1
+                    if self.draft_sctx is not None:
+                        if s is not None and s.T > 0 and not s.miro:
+                            self.draft_sctx(self.m, s.seed, s.choice, s.T, self.pos() + 1, -1.0)
+                        else:
+                            self.draft_sctx(self.m, 0, 0, 0.0, 0, 0.0)
+                    if self.lazy:
+                        n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
+                        t2 = time.time()
+                        draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+                    elif not self.draft:  # no draft head: one token a forward
+                        n_d, t2 = self.round_start(), time.time()
                     else:
-                        self.draft_sctx(self.m, 0, 0, 0.0, 0, 0.0)
-                if self.lazy:
-                    n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
-                    t2 = time.time()
-                    draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-                elif not self.draft:  # no draft head: one token a forward
-                    n_d, t2 = self.round_start(), time.time()
-                else:
-                    nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
-                    t2 = time.time()
-                    draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
-                    n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
-                ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
-                leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+                        nb = self.check(self.lib.stbl_draft(self.m, out[-1], d, conf))  # the drafter's block
+                        t2 = time.time()
+                        draft_avg = 0.9 * draft_avg + 0.1 * (t2 - t1)
+                        n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
+                    ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
+                    leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
+                    # Mode B (free tail extension): extend confident neural draft chains up to kMaxPos - 1 using SAM / SpecMemory.
+                    if not leaf and n_d >= 3 and n_d < rem_d and T_cur <= 0.8 and (ch is None or ch.cons is None):
+                        ext = []
+                        extra_cap = rem_d - n_d
+                        cur_d = list(d)[:n_d]
+                        if sam is not None:
+                            ec, ml = sam.query(max_k=extra_cap, min_len=4, extra=cur_d)
+                            if ec and ml >= 4:
+                                ext = ec
+                        if not ext and self.spec_mem is not None:
+                            base_tail = sam.toks[-8:] if sam is not None else (list(sess.hist[max(0, pos0 - 8):pos0]) + feed[-8:] + out[-8:])[-8:]
+                            ec, mo, _ = self.spec_mem.propose((base_tail + cur_d)[-8:], max_k=extra_cap, min_order=5, min_hits=3, min_prob=0.85)
+                            if ec and mo >= 5:
+                                ext = ec
+                        if ext:
+                            ext_base = n_d
+                            for qi, tok_c in enumerate(ext):
+                                d[n_d + qi] = tok_c
+                            n_d += len(ext)
                 toks = [out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else [])
                 g = self.step_n(toks) if ch is None else step_ch(toks, ch, n_d, leaf, ld.value)
                 cost.add(n_d + 1 + leaf, time.time() - t2)
                 k = 0
                 while k < n_d and d[k] == g[k]:
                     k += 1
+                if sam_used:
+                    self.counters["sam_skip_rounds"] += 1
+                    self.counters["sam_skip_acc"] += k
+                    if k == 0:
+                        sam_cool = 2
+                elif ext_base >= 0:
+                    self.counters["sam_ext_tokens"] += n_d - ext_base
+                    if k > ext_base:
+                        self.counters["sam_ext_acc"] += k - ext_base
                 kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
                 gk = g[:ld.value] + [g[n_d + 1]] if kept else g[:k + 1]
                 keep = min(next((q + 1 for q in range(len(gk)) if gk[q] in self.eos_ids), len(gk)), cap - len(out))
@@ -1506,6 +1598,8 @@ class Engine:
                 passes += 1
                 self.mets.verify(n_d, k, keep)
                 out += gk[:keep]
+                if sam is not None:
+                    sam.feed(gk[:keep])
                 with self.mets.lock:
                     self.gen_running = len(out)
                 if emit:
@@ -1533,6 +1627,8 @@ class Engine:
                 with self.mets.lock:
                     self.gen_running = 0
         self.hits_misses, self.last_tok_s = (h1, m1), (len(out) - 1) / dec_s if dec_s > 0 else 0.0
+        if self.spec_mem is not None and len(out) >= 4:
+            self.spec_mem.learn(out)
         self._snap_store()
         sess.pending = [out[-1]] + ([] if out[-1] in self.eos_ids or stopped == "think_budget" else [self.eos])  # as bench_suite.py:
         # a cut turn ends with EOS; one stopped at its thinking budget goes on (chat feeds the end of the thinking next)
@@ -1892,12 +1988,90 @@ class Engine:
     def manifest_path(self):
         return os.path.join(self.state_dir, "cache-manifest.json")
 
+    def engram_manifest_path(self):
+        return os.path.join(self.state_dir, "engram-manifest.bin")
+
+    def spec_mem_path(self):
+        return os.path.join(self.state_dir, "spec-memory.bin")
+
     def save_manifest(self):
         n = self.lib.stbl_cache_keys(self.m, None, 0)
         keys = (ctypes.c_uint64 * n)()
         n = self.lib.stbl_cache_keys(self.m, keys, n)
         write_json(self.manifest_path(), {"model": MODEL, "time": time.time(), "keys": list(keys[:n])})
+        self.save_engram_manifest()
+        if self.spec_mem is not None and self.spec_mem.dirty:
+            try:
+                nsm = self.spec_mem.save(self.spec_mem_path(), self.model_fp16)
+                log(f"exit: spec memory saved {nsm} n-gram entries to {self.spec_mem_path()}")
+            except OSError as e:
+                log(f"exit: spec memory save failed: {e}")
         return n
+
+    def save_engram_manifest(self):
+        if self.eng_hot_keys is None or not self.eng_prewarm_on:
+            return 0
+        cnt = self.eng_hot_keys(self.m, None, 0)
+        if cnt <= 0:
+            return 0
+        cap = min(cnt, 1048576)
+        arr = (ctypes.c_uint64 * cap)()
+        got = self.eng_hot_keys(self.m, arr, cap)
+        if got <= 0:
+            return 0
+        body = struct.pack("<4sI16sI", b"STEG", 1, self.model_fp16, got) + ctypes.string_at(arr, got * 8)
+        digest = hashlib.sha256(body).digest()
+        p = self.engram_manifest_path()
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+            tmp = p + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(body)
+                f.write(digest)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+            log(f"exit: engram hot manifest saved {got} rows to {p}")
+            return got
+        except OSError as e:
+            log(f"exit: engram hot manifest save failed: {e}")
+            return 0
+
+    def warm_engram(self, stop):
+        if not self.eng_prewarm_on or self.eng_prewarm is None:
+            return
+        p = self.engram_manifest_path()
+        try:
+            with open(p, "rb") as f:
+                raw = f.read()
+        except OSError:
+            return
+        hdr_sz = 28
+        if len(raw) < hdr_sz + 32:
+            return
+        body, digest = raw[:-32], raw[-32:]
+        if hashlib.sha256(body).digest() != digest:
+            log(f"warm: engram manifest checksum mismatch, ignored ({p})")
+            return
+        magic, ver, fp16, cnt = struct.unpack("<4sI16sI", body[:hdr_sz])
+        if magic != b"STEG" or ver != 1 or fp16 != self.model_fp16 or len(body) != hdr_sz + cnt * 8:
+            return
+        keys = np.frombuffer(body, dtype=np.uint64, offset=hdr_sz, count=cnt)
+        t0, done, i, step = time.time(), 0, 0, 8192
+        while i < cnt and not stop.is_set():
+            if self.waiting:
+                time.sleep(0.05)
+                continue
+            chunk = np.ascontiguousarray(keys[i:i + step])
+            with self.exclusive(request=False):
+                got = self.eng_prewarm(self.m, chunk.ctypes.data, len(chunk))
+            if got < 0:
+                log(f"warm: engram prewarm error: {self.lib.stbl_error(self.m).decode()}")
+                break
+            done += got
+            i += step
+        self.counters["engram_prewarmed"] = done
+        log(f"warm: engram sequential prewarm loaded {done} of {cnt} hot rows in {time.time() - t0:.2f}s")
 
     def prefix_dir(self):
         """The prefix snapshots' directory: one per engine build, checkpoint directory and fingerprint (session_files.fingerprint)."""
@@ -1956,27 +2130,29 @@ class Engine:
         self.lib.stbl_reset(self.m)
 
     def warm(self, stop):
-        """Reads the manifest's experts into free cache slots, 32 at a time, yielding to requests."""
+        """Reads the manifest's experts first, then Engram hot rows (parallel sorted-LBA), yielding to requests."""
         try:
             keys = json.load(open(self.manifest_path()))["keys"]
         except (OSError, ValueError, KeyError):
-            return
-        t0, done, i = time.time(), 0, 0
-        while i < len(keys) and not stop.is_set():
-            if self.waiting:
-                time.sleep(0.05)
-                continue
-            with self.exclusive(request=False):
-                if self.lib.stbl_cache_free_slots(self.m) <= 0:
+            keys = []
+        if keys:
+            t0, done, i = time.time(), 0, 0
+            while i < len(keys) and not stop.is_set():
+                if self.waiting:
+                    time.sleep(0.05)
+                    continue
+                with self.exclusive(request=False):
+                    if self.lib.stbl_cache_free_slots(self.m) <= 0:
+                        break
+                    chunk = keys[i:i + 32]
+                    n = self.lib.stbl_cache_warm(self.m, (ctypes.c_uint64 * len(chunk))(*chunk), len(chunk))
+                if n < 0:
+                    log(f"warm: {self.lib.stbl_error(self.m).decode()}")
                     break
-                chunk = keys[i:i + 32]
-                n = self.lib.stbl_cache_warm(self.m, (ctypes.c_uint64 * len(chunk))(*chunk), len(chunk))
-            if n < 0:
-                log(f"warm: {self.lib.stbl_error(self.m).decode()}")
-                break
-            done, i = done + n, i + 32
-        self.counters["warmed"] = done
-        log(f"warm: read {done} experts of the manifest's {len(keys)} in {time.time() - t0:.1f}s")
+                done, i = done + n, i + 32
+            self.counters["warmed"] = done
+            log(f"warm: read {done} experts of the manifest's {len(keys)} in {time.time() - t0:.1f}s")
+        self.warm_engram(stop)
 
     def stats(self):
         h, mi = self.misses()

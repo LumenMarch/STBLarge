@@ -1333,14 +1333,14 @@ k_sm121_hc_mixes_part_bf16(float *__restrict__ part, const __nv_bfloat16 *__rest
         __syncthreads();
     }
 
-    // Reduce sq0 / sq1 across the 4 threads sharing each row and atomicAdd to part[row][24]
+    // Reduce sq0 / sq1 across the 4 threads sharing each row and store deterministically to part[(row * SK + sk) * 25 + MIX]
     sq0 += __shfl_xor_sync(0xffffffffu, sq0, 2);
     sq0 += __shfl_xor_sync(0xffffffffu, sq0, 1);
     sq1 += __shfl_xor_sync(0xffffffffu, sq1, 2);
     sq1 += __shfl_xor_sync(0xffffffffu, sq1, 1);
     if ((tid & 3) == 0) {
-        if (v0) atomicAdd(part + (size_t)(m0 + ar0) * 65 + MIX, sq0);
-        if (v1) atomicAdd(part + (size_t)(m0 + ar1) * 65 + MIX, sq1);
+        if (v0) part[((size_t)(m0 + ar0) * SK + sk) * 25 + MIX] = sq0;
+        if (v1) part[((size_t)(m0 + ar1) * SK + sk) * 25 + MIX] = sq1;
     }
 
     const int r0 = m0 + wm + g;
@@ -1349,35 +1349,44 @@ k_sm121_hc_mixes_part_bf16(float *__restrict__ part, const __nv_bfloat16 *__rest
     for (int nt = 0; nt < 3; nt++) {
         const int c0 = nt * 8 + 2 * t;
         if (r0 < n_pos) {
-            atomicAdd(part + (size_t)r0 * 65 + c0,     acc[nt][0] + acc_lo[nt][0]);
-            atomicAdd(part + (size_t)r0 * 65 + c0 + 1, acc[nt][1] + acc_lo[nt][1]);
+            part[((size_t)r0 * SK + sk) * 25 + c0]     = acc[nt][0] + acc_lo[nt][0];
+            part[((size_t)r0 * SK + sk) * 25 + c0 + 1] = acc[nt][1] + acc_lo[nt][1];
         }
         if (r1 < n_pos) {
-            atomicAdd(part + (size_t)r1 * 65 + c0,     acc[nt][2] + acc_lo[nt][2]);
-            atomicAdd(part + (size_t)r1 * 65 + c0 + 1, acc[nt][3] + acc_lo[nt][3]);
+            part[((size_t)r1 * SK + sk) * 25 + c0]     = acc[nt][2] + acc_lo[nt][2];
+            part[((size_t)r1 * SK + sk) * 25 + c0 + 1] = acc[nt][3] + acc_lo[nt][3];
         }
     }
 }
 
-// Part 2: Warp-per-position Sinkhorn from part [n_pos][65] -> pre, post, comb (8 warps = 8 positions per block).
+// Part 2: Warp-per-position deterministic split-K reduction + Sinkhorn from part [n_pos][8][25] -> pre, post, comb.
 __global__ void __launch_bounds__(256)
 k_sm121_hc_sinkhorn(float *__restrict__ pre, float *__restrict__ post, float *__restrict__ comb,
                     const float *__restrict__ part, const float *__restrict__ scale, const float *__restrict__ base,
                     int dim, int iters, float norm_eps, float hc_eps, int n_pos) {
-    constexpr int HC = 4, MIX = 24;
+    constexpr int HC = 4, MIX = 24, SK = 8;
     const int K = HC * dim;
     const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
     const int p = (int)blockIdx.x * 8 + warp;
     if (p >= n_pos) return;
-    const float *pr = part + (size_t)p * 65;
-    const float sq = rsqrtf(pr[MIX] / (float)K + norm_eps);
+    const float *pr = part + (size_t)p * (SK * 25);
+    float val = 0.f;
+    if (lane <= MIX) {
+#pragma unroll
+        for (int sk = 0; sk < SK; sk++) val += pr[sk * 25 + lane];
+    }
+    const float sq_sum = __shfl_sync(0xffffffffu, val, MIX);
+    const float v_pre  = __shfl_sync(0xffffffffu, val, lane & 3);
+    const float v_post = __shfl_sync(0xffffffffu, val, HC + (lane & 3));
+    const float v_comb = __shfl_sync(0xffffffffu, val, 2 * HC + (lane & 15));
+    const float sq = rsqrtf(sq_sum / (float)K + norm_eps);
     const int j = lane >> 2, k = lane & 3;
     if (lane < HC) {
-        pre[(size_t)p * HC + lane] = 1.f / (1.f + expf(-__fadd_rn(__fmul_rn(pr[lane] * sq, scale[0]), base[lane]))) + hc_eps;
-        post[(size_t)p * HC + lane] = 2.f / (1.f + expf(-__fadd_rn(__fmul_rn(pr[lane + HC] * sq, scale[1]), base[lane + HC])));
+        pre[(size_t)p * HC + lane] = 1.f / (1.f + expf(-__fadd_rn(__fmul_rn(v_pre * sq, scale[0]), base[lane]))) + hc_eps;
+        post[(size_t)p * HC + lane] = 2.f / (1.f + expf(-__fadd_rn(__fmul_rn(v_post * sq, scale[1]), base[lane + HC])));
     }
     const bool on = lane < HC * HC;
-    float c = on ? __fadd_rn(__fmul_rn(pr[2 * HC + lane] * sq, scale[2]), base[2 * HC + lane]) : 0.f;
+    float c = on ? __fadd_rn(__fmul_rn(v_comb * sq, scale[2]), base[2 * HC + lane]) : 0.f;
     float mx = -INFINITY;
 #pragma unroll
     for (int q = 0; q < HC; q++) mx = fmaxf(mx, __shfl_sync(0xffffffffu, c, j * HC + q));
@@ -2018,7 +2027,6 @@ int stbl_pf_sm121_hc_mixes_bf16(float *pre, float *post, float *comb, const void
                                 const float *scale, const float *base, int hc, int dim, int iters,
                                 float norm_eps, float hc_eps, int n_pos, float *part, cudaStream_t st) {
     if (!stbl_pf_sm121_dense() || hc != 4 || (hc * dim) % 256 != 0 || n_pos <= 0 || !part) return 0;
-    cudaMemsetAsync(part, 0, (size_t)n_pos * 65 * sizeof(float), st);
     dim3 grid((unsigned)((n_pos + 63) / 64), 8);
     k_sm121_hc_mixes_part_bf16<<<grid, 128, 0, st>>>(part, (const __nv_bfloat16 *)hb, fn, hc * dim, n_pos);
     k_sm121_hc_sinkhorn<<<(unsigned)((n_pos + 7) / 8), 256, 0, st>>>(

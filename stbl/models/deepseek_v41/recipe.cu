@@ -59,6 +59,8 @@ class DsRecipe final : public Recipe {
     void pf_split_xq(stbl_model *m, PfState &p, int il, int j0, int sn) override;
     void draft_engram_prefetch(stbl_model *m, int offset, int token) override { draft_engram_prefetch_ds(m, offset, token); }
     void draft_engram_invalidate(stbl_model *m) override { draft_engram_invalidate_ds(m); }
+    int engram_hot_keys(const stbl_model *m, uint64_t *keys, int cap) const override { return engram_hot_keys_ds(m, keys, cap); }
+    int engram_prewarm(stbl_model *m, const uint64_t *keys, int n) override { return engram_prewarm_ds(m, keys, n); }
     void quiesce(stbl_model *m) override {  // a thrown forward's Engram read (std::async) still running: wait, its error dropped
         draft_engram_invalidate_ds(m);
         if (!ds_of(m)->eng_read.valid()) return;
@@ -73,6 +75,15 @@ class DsRecipe final : public Recipe {
             ds_of(m)->nvme_ka.stop();
             ds_of(m)->dma_lat.disable();
             ds_of(m)->eng_cache.log_stats();
+            if (ds_of(m)->eng_dedup_total > 0)
+                fprintf(stderr, "stbl: engram prefill dedup: saved %llu / %llu rows (%.1f%%)\n",
+                        (unsigned long long)ds_of(m)->eng_dedup_saved, (unsigned long long)ds_of(m)->eng_dedup_total,
+                        100.0 * (double)ds_of(m)->eng_dedup_saved / (double)ds_of(m)->eng_dedup_total);
+            if (ds_of(m)->eng_dedup_ev) {
+                cudaEventDestroy(ds_of(m)->eng_dedup_ev);
+                ds_of(m)->eng_dedup_ev = nullptr;
+                ds_of(m)->eng_dedup_ev_armed = false;
+            }
             if (ds_of(m)->eng_ring.ur) ::close(ds_of(m)->eng_ring.ur->fd);  // STBL_ENGRAM_URING's ring
         }
         if (m->rs && ds_of(m)->vision) {

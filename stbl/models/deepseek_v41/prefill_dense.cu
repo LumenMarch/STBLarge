@@ -14,7 +14,7 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
     d.picks = a.devi(N * ds_of(c)->index_topk);
     d.h = a.dev(S * H), d.res = a.dev(S * H), d.t0 = a.dev(S * std::max<size_t>(qd, H));
     d.qr = a.dev(S * ds_of(c)->q_rank), d.q = a.dev(S * qd), d.o = a.dev(S * qd), d.low = a.dev(S * ds_of(c)->o_groups * ds_of(c)->o_rank);
-    d.idx_q = a.dev(S * ds_of(c)->ih * ds_of(c)->idim), d.idx_w = a.dev(S * ds_of(c)->ih), d.part = a.dev(S * 65);
+    d.idx_q = a.dev(S * ds_of(c)->ih * ds_of(c)->idim), d.idx_w = a.dev(S * ds_of(c)->ih), d.part = a.dev(S * 200);
     d.pre_attn = a.dev(S * c.hc), d.post = a.dev(S * c.hc), d.comb = a.dev(S * c.hc * c.hc);
     d.attn_sc = a.dev(S * stbl_pf_attn_scores_per_query());
     d.iscore = a.dev((size_t)64 * (m->ctx + 8));  // 64 queries at a time
@@ -25,6 +25,9 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
         d.eng_vals = a.dev(S * rows * 256), d.eng_kv = a.dev(S * (c.hc + 1) * c.dim);
         d.eng_raw = (uint8_t *)a.raw(S * rows * 264);
         a.host(d.eng_stage, (size_t)nl * N * rows * 264);
+        a.host(d.eng_dedup_stage, (size_t)S * rows * 264);
+        d.eng_kv_map = a.devi(S);
+        a.host(d.eng_kv_map_h, N * sizeof(int));
     }
     d.nq_dev = a.devi(N);  // per position of the pass: a pinned row is never rewritten while queued
     a.host(d.nq_h, N * sizeof(int));
@@ -174,19 +177,105 @@ void DsRecipe::pf_input(stbl_model *m, PfState &p, int il, int j0, int sn, int n
             while ((v = d.eng_done[(size_t)li * n + j].load()) == 0) std::this_thread::yield();
             if (v == 2) throw std::runtime_error("engram row read failed");
         }
-        CK(cudaMemcpyAsync(d.eng_raw, d.eng_stage + ((size_t)li * p.ncap + j0) * erows * 264, (size_t)sn * erows * 264,
-                           cudaMemcpyHostToDevice, m->st));
-        if (!(ds_of(l)->eng_kv.type == DT_F8_E4M3 &&
-              stbl_pf_sm121_engram_fp8(d.eng_kv, ds_of(l)->eng_kv.w, ds_of(l)->eng_kv.s, d.eng_raw,
-                                       ds_of(l)->eng_kv.rows, erows, sn, 1, m->st))) {
-            stbl_engram_rows(d.eng_vals, d.eng_raw, sn * erows, m->st);
-            pf_linear(m, p, ds_of(l)->eng_kv, d.eng_kv, d.eng_vals, sn, true);
+        const uint8_t *stage_base = d.eng_stage + ((size_t)li * p.ncap + j0) * erows * 264;
+        const size_t row_bytes = (size_t)erows * 264;
+        const int ng = ds_of(m)->eng_ngram;
+        // Exact N-gram Engram WKV dedup (0-ULP): positions with identical N-gram context produce bit-identical
+        // [erows][264] Engram inputs, hence identical engram.wkv outputs. Compute unique rows once, read via kv_map.
+        bool did_dedup = false;
+        if (ds_of(m)->eng_dedup && ng >= 2 && ng <= 8 && sn >= 32 && d.eng_dedup_stage && d.eng_kv_map && d.eng_kv_map_h) {
+            const int64_t hist_base = (int64_t)ds_of(m)->history.size() - n;
+            const int64_t *hist = ds_of(m)->history.data();
+            const int64_t pad = ds_of(m)->eng_pad;
+            const uint8_t *vlm = p.vl_mask.empty() ? nullptr : p.vl_mask.data() + j0;
+            struct Key { int64_t t[8]; };
+            constexpr int kHTCap = 4096, kHTMask = kHTCap - 1;
+            int ht_slot[kHTCap];
+            if (sn <= 2048) {
+                memset(ht_slot, -1, sizeof(ht_slot));
+                std::vector<Key> uniq_keys;
+                std::vector<int> uniq_src;
+                uniq_keys.reserve(sn);
+                uniq_src.reserve(sn);
+                int *kmap = d.eng_kv_map_h + j0;
+                for (int j = 0; j < sn; j++) {
+                    if (vlm && vlm[j]) { kmap[j] = 0; continue; }
+                    const int64_t pos = hist_base + j0 + j;
+                    Key k = {};
+                    bool blocked = false;
+                    uint64_t h = 0xcbf29ce484222325ULL;
+                    for (int sh = 0; sh < ng; sh++) {
+                        int64_t tok = pad;
+                        if (!blocked && pos >= sh) {
+                            const int64_t val = hist[pos - sh];
+                            if (val == kEngDead) blocked = true;
+                            else tok = val;
+                        }
+                        k.t[sh] = tok;
+                        h ^= (uint64_t)tok;
+                        h *= 0x100000001b3ULL;
+                    }
+                    int slot = (int)((h ^ (h >> 32)) & (uint64_t)kHTMask);
+                    int found = -1;
+                    while (ht_slot[slot] >= 0) {
+                        const int u = ht_slot[slot];
+                        bool eq = true;
+                        for (int sh = 0; sh < ng; sh++)
+                            if (uniq_keys[u].t[sh] != k.t[sh]) { eq = false; break; }
+                        if (eq) { found = u; break; }
+                        slot = (slot + 1) & kHTMask;
+                    }
+                    if (found >= 0) {
+                        kmap[j] = found;
+                    } else {
+                        const int u = (int)uniq_src.size();
+                        ht_slot[slot] = u;
+                        uniq_keys.push_back(k);
+                        uniq_src.push_back(j);
+                        kmap[j] = u;
+                    }
+                }
+                const int nu = (int)uniq_src.size();
+                ds_of(m)->eng_dedup_total += (uint64_t)sn;
+                // Require at least 16 saved rows and (when SM121 dense is active) nu >= 16 so the exact same kernel runs (0-ULP).
+                if (nu > 0 && (sn - nu) >= 16 && (!stbl_pf_sm121_dense() || nu >= 16)) {
+                    if (ds_of(m)->eng_dedup_ev && ds_of(m)->eng_dedup_ev_armed)
+                        CK(cudaEventSynchronize(ds_of(m)->eng_dedup_ev));
+                    for (int u = 0; u < nu; u++)
+                        memcpy(d.eng_dedup_stage + (size_t)u * row_bytes, stage_base + (size_t)uniq_src[u] * row_bytes, row_bytes);
+                    CK(cudaMemcpyAsync(d.eng_raw, d.eng_dedup_stage, (size_t)nu * row_bytes, cudaMemcpyHostToDevice, m->st));
+                    if (ds_of(m)->eng_dedup_ev) {
+                        CK(cudaEventRecord(ds_of(m)->eng_dedup_ev, m->st));
+                        ds_of(m)->eng_dedup_ev_armed = true;
+                    }
+                    CK(cudaMemcpyAsync(d.eng_kv_map, kmap, (size_t)sn * sizeof(int), cudaMemcpyHostToDevice, m->st));
+                    if (!(ds_of(l)->eng_kv.type == DT_F8_E4M3 &&
+                          stbl_pf_sm121_engram_fp8(d.eng_kv, ds_of(l)->eng_kv.w, ds_of(l)->eng_kv.s, d.eng_raw,
+                                                   ds_of(l)->eng_kv.rows, erows, nu, 1, m->st))) {
+                        stbl_engram_rows(d.eng_vals, d.eng_raw, nu * erows, m->st);
+                        pf_linear(m, p, ds_of(l)->eng_kv, d.eng_kv, d.eng_vals, nu, true);
+                    }
+                    stbl_pf_engram_gate_mapped(d.h, d.eng_kv, d.eng_kv_map, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps,
+                                               sn, p.vl_mask_d ? p.vl_mask_d + j0 : nullptr, m->st);
+                    ds_of(m)->eng_dedup_saved += (uint64_t)(sn - nu);
+                    did_dedup = true;
+                }
+            }
         }
-        if (p.vl_mask_d)
-            stbl_pf_engram_gate_masked(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn,
-                                       p.vl_mask_d + j0, m->st);
-        else
-            stbl_pf_engram_gate(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn, m->st);
+        if (!did_dedup) {
+            CK(cudaMemcpyAsync(d.eng_raw, stage_base, (size_t)sn * row_bytes, cudaMemcpyHostToDevice, m->st));
+            if (!(ds_of(l)->eng_kv.type == DT_F8_E4M3 &&
+                  stbl_pf_sm121_engram_fp8(d.eng_kv, ds_of(l)->eng_kv.w, ds_of(l)->eng_kv.s, d.eng_raw,
+                                           ds_of(l)->eng_kv.rows, erows, sn, 1, m->st))) {
+                stbl_engram_rows(d.eng_vals, d.eng_raw, sn * erows, m->st);
+                pf_linear(m, p, ds_of(l)->eng_kv, d.eng_kv, d.eng_vals, sn, true);
+            }
+            if (p.vl_mask_d)
+                stbl_pf_engram_gate_masked(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn,
+                                           p.vl_mask_d + j0, m->st);
+            else
+                stbl_pf_engram_gate(d.h, d.eng_kv, ds_of(l)->eng_q, ds_of(l)->eng_k, c.dim, c.hc, c.eps, sn, m->st);
+        }
         if (hb_fast) stbl_f32_to_bf16_async(d.hb + (size_t)j0 * H, d.h, (size_t)sn * H, m->st);
         pf_mark(m, p, 13);
     }

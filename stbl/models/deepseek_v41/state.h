@@ -60,6 +60,8 @@ struct DsPf {
     float *lat = nullptr, *keys = nullptr, *moe_mid_s = nullptr, *moe_g_s = nullptr, *moe_u_s = nullptr;
     float *eng_vals = nullptr, *eng_kv = nullptr;
     uint8_t *eng_raw = nullptr, *eng_stage = nullptr;  // device [sub][rows][264]; pinned [layer][cap][rows][264]
+    uint8_t *eng_dedup_stage = nullptr;                // pinned [sub][rows][264] for exact N-gram prefill dedup
+    int *eng_kv_map = nullptr, *eng_kv_map_h = nullptr;  // device [sub], pinned [cap]: pos -> unique row index
     int *nq_dev = nullptr, *nq_h = nullptr, *nm_dev = nullptr, *nm_h = nullptr;
     // candidate blocks (positions past cand_blocks * cand_block): kept blocks per position [cap][ldk]; scratch per query group
     uint8_t *ckeep = nullptr;
@@ -89,6 +91,10 @@ struct DsState : RecipeState {
     NvmeKeepalive nvme_ka;          // STBL_NVME_APST_MS: periodic 4 KiB O_DIRECT heartbeat against Samsung NVMe APST cliff
     CpuDmaLatency dma_lat;          // STBL_CPU_DMA_LATENCY: best-effort /dev/cpu_dma_latency=0 pin
     bool eng_draft_pf = false;      // STBL_ENGRAM_DRAFT_PF: start Engram io_uring reads during drafting
+    bool eng_dedup = true;          // STBL_ENGRAM_DEDUP (default 1; 0 off): exact N-gram prefill Engram WKV dedup
+    cudaEvent_t eng_dedup_ev = nullptr;
+    bool eng_dedup_ev_armed = false;
+    uint64_t eng_dedup_total = 0, eng_dedup_saved = 0;
     int eng_pf_pos = -1, eng_pf_n = 0, eng_pf_hlen = 0;
     int64_t eng_pf_toks[kMaxPos] = {};
     int64_t eng_pf_hist[4] = {};
