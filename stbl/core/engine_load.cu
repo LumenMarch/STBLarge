@@ -548,6 +548,11 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         }
     if (const char *cm = getenv("STBL_CONF_MARGIN"); cm && cm[0]) m->conf_margin = atoi(cm);
     if (const char *df = getenv("STBL_DRAFT_FORGET"); df && df[0]) m->draft_forget = atoi(df) != 0;
+    if (const char *gc = getenv("STBL_DRAFT_GCOUPLE"); gc && gc[0]) {
+        m->draft_gcouple_default = std::max(0.0, atof(gc));
+        if (m->draft_gcouple_default > 0.0)
+            fprintf(stderr, "stbl: STBL_DRAFT_GCOUPLE=%.3f (T>0 Gumbel-Max coupled drafting enabled)\n", m->draft_gcouple_default);
+    }
     if (const char *dc = getenv("STBL_DRAFT_CAL"); dc && dc[0] && atoi(dc)) {  // core/draft_cal.h
         if (m->drafter && m->conf_margin) {
             const DraftCalib &cl = m->drafter->cal;

@@ -17,8 +17,9 @@ struct CvSmem {
 };
 template <int NC>
 __device__ __forceinline__ void gemv_fp8_cv(CvSmem<NC> &sm, float *y, const uint8_t *w, const uint8_t *scale, const float *x,
-                                            int rows, int k, int round_out, int bx) {
+                                            int rows, int k, int round_out, int bx, int l2_on = 1) {
     constexpr int NB = 16, XQ = (NC * NB * 8 + 255) / 256;
+    const uint64_t pol = l2_pol_mat(l2_on, (size_t)rows * k);
     auto &ps = sm.ps;
     auto &xs = sm.xs;
     const int warp = threadIdx.x / 32, lane = threadIdx.x & 31, h = lane / NB, li = lane % NB;
@@ -29,7 +30,7 @@ __device__ __forceinline__ void gemv_fp8_cv(CvSmem<NC> &sm, float *y, const uint
     auto load = [&](int kb0) {
         if (li < nblk - kb0) {
             const uint4 *q = (const uint4 *)(wr + (size_t)kb0 * 32);
-            nx[0] = __ldcs(q), nx[1] = __ldcs(q + 1), ns = sr[kb0];
+            nx[0] = ld_u4_l2(q, pol), nx[1] = ld_u4_l2(q + 1, pol), ns = ld_u8_l2(sr + kb0, pol);
         }
     };
     float4 xn[XQ];

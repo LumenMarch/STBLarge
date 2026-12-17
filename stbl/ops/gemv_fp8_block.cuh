@@ -14,11 +14,12 @@ namespace {
 // warp per block (products summed by warp_sum, block sums added in order), bit for bit. Needs k % 32 == 0
 // and 16-byte aligned rows (k % 16 == 0, w 16-byte aligned).
 __device__ __forceinline__ void gemv_fp8(float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k,
-                                         int round_out, int bx) {
+                                         int round_out, int bx, int l2_on = 1) {
     const int r = bx * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (r < rows && lane < k / 32) pdl_prefetch(w + (size_t)r * k + (size_t)lane * 32);
     pdl_wait();
     if (r >= rows) return;
+    const uint64_t pol = l2_pol_mat(l2_on, (size_t)rows * k);
     const uint8_t *wr = w + (size_t)r * k;
     const uint8_t *sr = scale + (size_t)(r / 32) * (k / 32);
     const int nblk = k / 32;
@@ -28,7 +29,8 @@ __device__ __forceinline__ void gemv_fp8(float *y, const uint8_t *w, const uint8
         float bs = 0.f;
         if (lane < nb) {
             const int kb = kb0 + lane;
-            const uint4 w0 = ((const uint4 *)(wr + (size_t)kb * 32))[0], w1 = ((const uint4 *)(wr + (size_t)kb * 32))[1];
+            const uint4 *wp = (const uint4 *)(wr + (size_t)kb * 32);
+            const uint4 w0 = ld_u4_l2(wp, pol), w1 = ld_u4_l2(wp + 1, pol);
             const uint32_t wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
             const float4 *xv = (const float4 *)(x + (size_t)kb * 32);
             float p[32];
@@ -44,7 +46,7 @@ __device__ __forceinline__ void gemv_fp8(float *y, const uint8_t *w, const uint8
             for (int o = 16; o > 0; o >>= 1)
 #pragma unroll
                 for (int i = 0; i < o; i++) p[i] = __fadd_rn(p[i], p[i + o]);
-            bs = p[0] * e8m0(sr[kb]);  // exact: the scale is a power of two
+            bs = p[0] * e8m0(ld_u8_l2(sr + kb, pol));  // exact: the scale is a power of two
         }
         for (int b = 0; b < nb; b++) acc = __fadd_rn(acc, __shfl_sync(0xffffffffu, bs, b));
     }

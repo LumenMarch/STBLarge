@@ -5,8 +5,8 @@
 
 namespace {
 
-__global__ void k_gemv_fp8(float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k, int round_out) {
-    gemv_fp8(y, w, scale, x, rows, k, round_out, blockIdx.x);
+__global__ void k_gemv_fp8(float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k, int round_out, int l2_on) {
+    gemv_fp8(y, w, scale, x, rows, k, round_out, blockIdx.x, l2_on);
 }
 
 }  // namespace
@@ -15,7 +15,7 @@ extern "C" {
 
 void stbl_gemv_fp8(float *y, const void *w, const void *scale, const float *x, int rows, int k, int round_out,
                    cudaStream_t st) {
-    launch(k_gemv_fp8, GRID(rows, 8), 256, 0, st, y, (const uint8_t *)w, (const uint8_t *)scale, x, rows, k, round_out);
+    launch(k_gemv_fp8, GRID(rows, 8), 256, 0, st, y, (const uint8_t *)w, (const uint8_t *)scale, x, rows, k, round_out, l2_policy_on());
 }
 
 }  // extern "C"

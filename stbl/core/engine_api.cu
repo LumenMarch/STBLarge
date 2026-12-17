@@ -182,6 +182,18 @@ void stbl_reset(stbl_model *m) {
     rule_reset(m);  // a new request: the rule's prices and calibration from the load's priors
     m->round_open = false;
     m->ext_next = false, m->ext_nv = 0;
+    m->draft_T = 0.0, m->draft_gcouple = 0.0;
+    if (m->recipe) m->recipe->draft_engram_invalidate(m);
+}
+
+void stbl_draft_sample_ctx(stbl_model *m, uint64_t seed, uint64_t choice, double T, int64_t pos0, double gcouple) {
+    if (!m) return;
+    const double gc = gcouple < 0.0 ? m->draft_gcouple_default : gcouple;
+    if (T > 0.0 && gc > 0.0) {
+        m->draft_seed = seed, m->draft_choice = choice, m->draft_T = T, m->draft_pos0 = pos0, m->draft_gcouple = gc;
+    } else {
+        m->draft_T = 0.0, m->draft_gcouple = 0.0;
+    }
 }
 
 void stbl_draft_alt(const stbl_model *m, int *alt) {

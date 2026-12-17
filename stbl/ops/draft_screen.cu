@@ -4,6 +4,7 @@
 #include "ops/argmax.cuh"
 #include "ops/gemv_mx6.cuh"
 #include "ops/head_screen.cuh"
+#include "ops/gumbel.cuh"
 
 // ---- the drafts' output head screened by an MXFP4 copy of the FP8 copy (model.cu, STBL_DS_SCREEN) ----------------
 // The draft's score of row r is S_r = L_r + B_r: L_r the FP8 copy's computed value (k_gemv_fp8_n / _cv arithmetic on the
@@ -223,6 +224,126 @@ __global__ void k_ds_rows_6(float *val, const uint8_t *q6, int rows, const float
     }
 }
 
+// Gumbel-Max coupled draft screening (T > 0): exact same screening window scaled by invT + gcouple * Gumbel(Philox4x64).
+__global__ void k_ds_lo_gumbel(float *part, const float *a, const float *bias, const float *cb, const float *xn, float c, int rows,
+                               int64_t pos, uint64_t k0, uint64_t k1, float invT, float gcouple) {
+    pdl_wait();
+    const float X = c * *xn;
+    float v1 = -INFINITY, v2 = -INFINITY;
+    for (int gi = blockIdx.x * blockDim.x + threadIdx.x; gi * 4 < rows; gi += gridDim.x * blockDim.x) {
+        uint64_t w[4];
+        stbl_philox4x64((uint64_t)gi + 1, (uint64_t)pos, k0, k1, w);
+        for (int q = 0; q < 4 && gi * 4 + q < rows; q++) {
+            const int r = gi * 4 + q;
+            const float g = stbl_gumbel_f32(w[q]);
+            const float lo = g == -INFINITY ? -INFINITY : (a[r] + bias[r] - ds_err(cb[r], X)) * invT + gcouple * g;
+            top2_merge(v1, v2, lo, -INFINITY);
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) top2_merge(v1, v2, __shfl_xor_sync(0xffffffffu, v1, o), __shfl_xor_sync(0xffffffffu, v2, o));
+    __shared__ float s1[8], s2[8];
+    if ((threadIdx.x & 31) == 0) s1[threadIdx.x / 32] = v1, s2[threadIdx.x / 32] = v2;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < 8; i++) top2_merge(v1, v2, s1[i], s2[i]);
+        part[2 * blockIdx.x] = v1, part[2 * blockIdx.x + 1] = v2;
+    }
+}
+
+__global__ void k_ds_select_gumbel(int *cand, int *count, const float *part, int nparts, const float *a, const float *bias,
+                                   const float *cb, const float *xn, float c, int rows, int cap,
+                                   int64_t pos, uint64_t k0, uint64_t k1, float invT, float gcouple) {
+    pdl_wait();
+    __shared__ float T;
+    if (threadIdx.x == 0) {
+        float v1 = -INFINITY, v2 = -INFINITY;
+        for (int p = 0; p < nparts; p++) top2_merge(v1, v2, part[2 * p], part[2 * p + 1]);
+        T = v2;
+    }
+    __syncthreads();
+    const float X = c * *xn, t = T;
+    for (int gi = blockIdx.x * blockDim.x + threadIdx.x; gi * 4 < rows; gi += gridDim.x * blockDim.x) {
+        uint64_t w[4];
+        stbl_philox4x64((uint64_t)gi + 1, (uint64_t)pos, k0, k1, w);
+        for (int q = 0; q < 4 && gi * 4 + q < rows; q++) {
+            const int r = gi * 4 + q;
+            const float g = stbl_gumbel_f32(w[q]);
+            const float hi = g == -INFINITY ? -INFINITY : (a[r] + bias[r] + ds_err(cb[r], X)) * invT + gcouple * g;
+            if (hi >= t) {
+                const int i = atomicAdd(count, 1);
+                if (i < cap) cand[i] = r;
+            }
+        }
+    }
+}
+
+__global__ void k_ds_rows_gumbel(float *val, const uint8_t *w, const uint8_t *scale, const float *x, const float *bias, int k,
+                                 const int *cand, const int *count, int cap,
+                                 int64_t pos, uint64_t k0, uint64_t k1, float invT, float gcouple) {
+    pdl_wait();
+    const int lane = threadIdx.x & 31, cnt = min(*count, cap), nblk = k / 32;
+    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < cnt; i += gridDim.x * blockDim.x / 32) {
+        const int r = cand[i];
+        const uint8_t *wr = w + (size_t)r * k, *sr = scale + (size_t)(r / 32) * nblk;
+        float acc = 0.f;
+        for (int kb0 = 0; kb0 < nblk; kb0 += 32) {
+            const int nb = min(32, nblk - kb0);
+            float bs = 0.f;
+            if (lane < nb) {
+                const int kb = kb0 + lane;
+                const float *xb = x + (size_t)kb * 32;
+                float p[32];
+#pragma unroll
+                for (int e = 0; e < 32; e++) p[e] = __fmul_rn(xb[e], e4m3_value(wr[(size_t)kb * 32 + e]));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                    for (int e = 0; e < o; e++) p[e] = __fadd_rn(p[e], p[e + o]);
+                bs = p[0] * e8m0(sr[kb]);
+            }
+            for (int b = 0; b < nb; b++) acc = __fadd_rn(acc, __shfl_sync(0xffffffffu, bs, b));
+        }
+        if (lane == 0) {
+            const float g = stbl_gumbel_at(r, pos, k0, k1);
+            val[i] = g == -INFINITY ? -INFINITY : (acc + bias[r]) * invT + gcouple * g;
+        }
+    }
+}
+
+__global__ void k_ds_rows_6_gumbel(float *val, const uint8_t *q6, int rows, const float *x, const float *bias, int k, const int *cand,
+                                   const int *count, int cap, int64_t pos, uint64_t k0, uint64_t k1, float invT, float gcouple) {
+    pdl_wait();
+    const int lane = threadIdx.x & 31, cnt = min(*count, cap), T = k / 512;
+    const size_t rk = (size_t)rows * k;
+    const float *xl = x + 16 * lane;
+    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < cnt; i += gridDim.x * blockDim.x / 32) {
+        const size_t r = cand[i];
+        const uint2 *lo = (const uint2 *)(q6 + r * (k / 2)) + lane;
+        const uint32_t *hi = (const uint32_t *)(q6 + rk / 2 + r * (k / 4)) + lane;
+        const uint8_t *sc = q6 + rk / 2 + rk / 4 + r * (k / 32) + lane / 2;
+        float acc = 0.f;
+        for (int t = 0; t < T; t++) {
+            const uint2 L = lo[32 * t];
+            const uint32_t H = hi[32 * t], cl[2] = {L.x, L.y};
+            const float s = mx6_scale(sc[16 * t]);
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const float2 a = mx6_pair(cl[q / 2], (2 * q) & 3, H, 2 * q, s), b = mx6_pair(cl[q / 2], (2 * q + 1) & 3, H, 2 * q + 1, s);
+                const float4 xv = *(const float4 *)(xl + 512 * t + 4 * q);
+                acc = fmaf(xv.x, a.x, acc);
+                acc = fmaf(xv.y, a.y, acc);
+                acc = fmaf(xv.z, b.x, acc);
+                acc = fmaf(xv.w, b.y, acc);
+            }
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) {
+            const float g = stbl_gumbel_at((int)r, pos, k0, k1);
+            val[i] = g == -INFINITY ? -INFINITY : (acc + bias[r]) * invT + gcouple * g;
+        }
+    }
+}
+
 extern "C" {
 
 void stbl_quant_mx4(void *codes, void *s4, const void *q, const void *scale, int rows, int k, cudaStream_t st) {
@@ -264,6 +385,29 @@ void stbl_ds_screen_v(int *out, float *vals, int *count, const float *a, const f
     launch(k_ds_lo, kScreenParts, 256, 0, st, part, a, bias, cb, xnorm, c, int(rows));
     launch(k_ds_select, kScreenParts, 256, 0, st, cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, int(cap));
     launch(k_ds_rows_6, 32, 256, 0, st, val, (const uint8_t *)q6, all, x, bias, k, cand, count, int(cap));  // the planes: all rows'
+    launch(k_ds_reduce, 1, 256, 0, st, out, vals, val, cand, count, int(cap));
+}
+void stbl_ds_screen_gumbel(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *w,
+                           const void *scale, const float *x, const float *xnorm, float c, int rows, int k, int cap, void *scratch,
+                           int64_t pos, uint64_t k0, uint64_t k1, float invT, float gcouple, cudaStream_t st) {
+    float *part = (float *)scratch, *val = part + 2 * kScreenParts;
+    int *cand = (int *)(val + cap);
+    cudaMemsetAsync(count, 0, sizeof(int), st);
+    launch(k_ds_lo_gumbel, kScreenParts, 256, 0, st, part, a, bias, cb, xnorm, c, rows, pos, k0, k1, invT, gcouple);
+    launch(k_ds_select_gumbel, kScreenParts, 256, 0, st, cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, cap, pos, k0, k1, invT, gcouple);
+    if (!scale) launch(k_ds_rows_6_gumbel, 32, 256, 0, st, val, (const uint8_t *)w, rows, x, bias, k, cand, count, cap, pos, k0, k1, invT, gcouple);
+    else launch(k_ds_rows_gumbel, 32, 256, 0, st, val, (const uint8_t *)w, (const uint8_t *)scale, x, bias, k, cand, count, cap, pos, k0, k1, invT, gcouple);
+    launch(k_ds_reduce, 1, 256, 0, st, out, vals, val, cand, count, cap);
+}
+void stbl_ds_screen_v_gumbel(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *q6,
+                             const float *x, const float *xnorm, float c, int rows, int all, int k, int cap, void *scratch,
+                             int64_t pos, uint64_t k0, uint64_t k1, float invT, float gcouple, cudaStream_t st) {
+    float *part = (float *)scratch, *val = part + 2 * kScreenParts;
+    int *cand = (int *)(val + cap);
+    cudaMemsetAsync(count, 0, sizeof(int), st);
+    launch(k_ds_lo_gumbel, kScreenParts, 256, 0, st, part, a, bias, cb, xnorm, c, int(rows), pos, k0, k1, invT, gcouple);
+    launch(k_ds_select_gumbel, kScreenParts, 256, 0, st, cand, count, part, kScreenParts, a, bias, cb, xnorm, c, rows, int(cap), pos, k0, k1, invT, gcouple);
+    launch(k_ds_rows_6_gumbel, 32, 256, 0, st, val, (const uint8_t *)q6, all, x, bias, k, cand, count, int(cap), pos, k0, k1, invT, gcouple);
     launch(k_ds_reduce, 1, 256, 0, st, out, vals, val, cand, count, int(cap));
 }
 

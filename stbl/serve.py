@@ -823,6 +823,11 @@ class Engine:
             self.sgpu.argtypes, self.sgpu.restype = [V, I, V, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_double, I, V, V, V, V, V], I
         except AttributeError:
             self.sgpu = None
+        try:  # T>0 Gumbel-Max coupled drafting (STBL_DRAFT_GCOUPLE)
+            self.draft_sctx = lib.stbl_draft_sample_ctx
+            self.draft_sctx.argtypes, self.draft_sctx.restype = [V, U64, U64, ctypes.c_double, ctypes.c_int64, ctypes.c_double], None
+        except AttributeError:
+            self.draft_sctx = None
         self.ctx, self.state_dir = a.ctx, a.state_dir
         self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
         disk = int(getattr(a, "session_disk_gib", 0) * GiB)
@@ -1460,6 +1465,12 @@ class Engine:
                     break
                 d, conf = (ctypes.c_int * 8)(), (ctypes.c_float * 8)()  # 8: the most a round gives (STBL_DRAFT_EXT)
                 t1 = time.time()
+                if self.draft_sctx is not None:
+                    s = ch.s if ch is not None else None
+                    if s is not None and s.T > 0 and not s.miro:
+                        self.draft_sctx(self.m, s.seed, s.choice, s.T, self.pos() + 1, -1.0)
+                    else:
+                        self.draft_sctx(self.m, 0, 0, 0.0, 0, 0.0)
                 if self.lazy:
                     n_d = self.check(self.lib.stbl_draft_auto(self.m, out[-1], d, conf, *cost.fit(), draft_avg))
                     t2 = time.time()
@@ -2518,13 +2529,18 @@ class Streamer:
         return res
 
     def tool_deltas(self, out):
-        """Tool call deltas of a growing completion: a call's header once its name is complete, each parameter once its
-        value is ("{" or ", " then "key": value as JSON), the "}" once the call is closed."""
+        """Tool call deltas of a growing completion: a call's header once its name is complete, each completed parameter
+        ("{" or ", " then "key": value as JSON), any in-progress string="true" parameter incrementally (JSON-escaped prefix),
+        and the "}" once the call is closed."""
         sc = self.eng.E.stream_calls(self.eng.tok.decode(out), self.tools) if self.calls else None
         res = []
         for i, c in enumerate(sc or []):
-            items = ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"])
-            target = ("{" + items if c["params"] else "") + ("}" if c["closed"] and c["params"] else "{}" if c["closed"] else "")
+            parts = [f"{json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}" for k, v in c["params"]]
+            if c.get("partial") is not None:
+                pk, pv = c["partial"]
+                parts.append(f"{json.dumps(pk, ensure_ascii=False)}: {json.dumps(pv, ensure_ascii=False)[:-1]}")
+            items = ", ".join(parts)
+            target = ("{" + items if parts else "") + ("}" if c["closed"] and parts else "{}" if c["closed"] else "")
             res += self._call_delta(i, c["name"], target)
         return res
 
@@ -3186,6 +3202,21 @@ class Handler(BaseHTTPRequestHandler):
         if stream:
             stopper = Stopper.of(creq, eng.tok)
             sm = Streamer(eng, think, tools, calls_on, stopper.strings if stopper else (), edges=True)
+            allow_parallel = opts.get("parallel_tool_calls") is not False
+
+            def emit_tool_delta(tc):
+                if not allow_parallel and tc["index"] > 0:
+                    return
+                if "id" in tc:
+                    close()
+                    cur[0], cur[1] = "tool_use", cur[1] + 1
+                    self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
+                                                       "content_block": {"type": "tool_use", "id": tc["id"],
+                                                                         "name": tc["function"]["name"], "input": {}}})
+                args_delta = tc["function"].get("arguments")
+                if args_delta:
+                    self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1],
+                                                       "delta": {"type": "input_json_delta", "partial_json": args_delta}})
 
             def emit(out):
                 if sm.first:
@@ -3204,6 +3235,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
                                                            "content_block": {"type": block, field: "", **({"signature": ""} if block == "thinking" else {})}})
                     self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": delta, field: v}})
+                if not forced:
+                    for tc in sm.tool_deltas(out):
+                        emit_tool_delta(tc)
         out, st = eng.chat(creq, sid, emit, given, self.alive)
         msg = eng.parse(out, think, tools, calls_on, st["stop_reason"])
         if forced:
@@ -3235,14 +3269,20 @@ class Handler(BaseHTTPRequestHandler):
             cur[0], cur[1] = "text", cur[1] + 1
             self.event("content_block_start", {"type": "content_block_start", "index": cur[1], "content_block": {"type": "text", "text": ""}})
             self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1], "delta": {"type": "text_delta", "text": msg["content"]}})
-        close()
-        for c in calls:
-            cur[1] += 1
-            self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
-                                               "content_block": {"type": "tool_use", "id": c["id"], "name": c["name"], "input": {}}})
-            self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1],
-                                               "delta": {"type": "input_json_delta", "partial_json": json.dumps(c["input"], ensure_ascii=False)}})
-            self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
+        if not forced and calls:
+            fin_msg = {"tool_calls": (msg.get("tool_calls") or [])[:1 if not allow_parallel else None]}
+            for tc in sm.final_tool_deltas(fin_msg):
+                emit_tool_delta(tc)
+            close()
+        else:
+            close()
+            for c in calls:
+                cur[1] += 1
+                self.event("content_block_start", {"type": "content_block_start", "index": cur[1],
+                                                   "content_block": {"type": "tool_use", "id": c["id"], "name": c["name"], "input": {}}})
+                self.event("content_block_delta", {"type": "content_block_delta", "index": cur[1],
+                                                   "delta": {"type": "input_json_delta", "partial_json": json.dumps(c["input"], ensure_ascii=False)}})
+                self.event("content_block_stop", {"type": "content_block_stop", "index": cur[1]})
         self.event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": seq}, "usage": usage, "stbl": st})
         self.event("message_stop", {"type": "message_stop"})
 

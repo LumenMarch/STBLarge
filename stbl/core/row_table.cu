@@ -31,12 +31,30 @@ bool row_part_read(const RowTable &t, int r, uint64_t row, uint8_t *dst, uint8_t
     return true;
 }
 
+constexpr uint64_t kRowPadFlag = 1ull << 62;  // dummy mod-8 padding CQE (ignored on reap)
+
+// Registers rr.dio (and optional rr.pad_buf) with io_uring for IORING_OP_READ_FIXED (best-effort; falls back cleanly).
+void row_ring_register(RowRing &rr, size_t dio_bytes) {
+    if (!rr.ur || !rr.dio || dio_bytes == 0) return;
+    iovec iov[2] = {};
+    unsigned niov = 1;
+    iov[0] = {rr.dio, dio_bytes};
+    if (rr.pad_mod8) {
+        if (!rr.pad_buf) rr.pad_buf = (uint8_t *)aligned_alloc(4096, 4096);
+        if (rr.pad_buf) iov[niov++] = {rr.pad_buf, 4096};
+    }
+    rr.fixed_buf = syscall(__NR_io_uring_register, rr.ur->fd, IORING_REGISTER_BUFFERS, iov, niov) == 0;
+}
+
 // Queues the reads of row `row` of t into dst (its bytes, then its companion's) on ring rr, counted as group g's: a read
 // each, or with rr.dio and an O_DIRECT descriptor the A-aligned blocks around it into read slot k = 2 i + r of rr.dio
 // (i: the row's index in the batch), copied out when reaped. tail: the submission ring's tail, advanced; returns the reads.
-unsigned row_queue(RowRing &rr, const RowTable &t, uint64_t row, uint8_t *dst, uint32_t g, size_t i, uint64_t A, unsigned &tail) {
+unsigned row_queue(RowRing &rr, const RowTable &t, uint64_t row, uint8_t *dst, uint32_t g, size_t i, uint64_t A, unsigned &tail,
+                   int32_t cache_li = -1) {
     Uring &u = *rr.ur;
     unsigned q = 0;
+    const uint8_t nparts = t.bytes[1] ? 2 : 1;
+    if (cache_li >= 0 && i < rr.part_done.size()) rr.part_done[i] = 0;
     for (int r = 0; r < 2 && t.bytes[r]; r++) {
         io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
         memset(e, 0, sizeof *e);
@@ -45,14 +63,21 @@ unsigned row_queue(RowRing &rr, const RowTable &t, uint64_t row, uint8_t *dst, u
         e->off = t.at(r, row);
         e->addr = (uint64_t)(dst + (r ? t.bytes[0] : 0));
         e->len = t.bytes[r];
-        e->user_data = (uint64_t)e->len << 32 | g;
+        const size_t k = 2 * i + r;
         if (rr.dio && t.dfd[r] >= 0) {
-            const size_t k = 2 * i + r;
             const uint64_t a0 = e->off / A * A, a1 = (e->off + e->len + A - 1) / A * A;
             uint8_t *src = rr.dio + k * 2 * A;
-            rr.cp[k] = {(uint8_t *)e->addr, src + (e->off - a0), e->len, (uint32_t)(e->off + e->len - a0), e->fd, e->off};
+            rr.cp[k] = {(uint8_t *)e->addr, src + (e->off - a0), e->len, (uint32_t)(e->off + e->len - a0), e->fd, e->off,
+                        dst, row, cache_li, (uint32_t)i, nparts};
+            e->opcode = rr.fixed_buf ? IORING_OP_READ_FIXED : IORING_OP_READ;
+            if (rr.fixed_buf) e->buf_index = 0;
             e->fd = t.dfd[r], e->off = a0, e->addr = (uint64_t)src, e->len = (uint32_t)(a1 - a0);
             e->user_data = 1ull << 63 | (uint64_t)k << 32 | g;
+        } else if (cache_li >= 0 && k < rr.cp.size()) {
+            rr.cp[k] = {(uint8_t *)e->addr, nullptr, e->len, e->len, e->fd, e->off, dst, row, cache_li, (uint32_t)i, nparts};
+            e->user_data = 1ull << 63 | (uint64_t)k << 32 | g;
+        } else {
+            e->user_data = (uint64_t)e->len << 32 | g;
         }
         u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
         tail++, rr.left[g]++, rr.inflight++, q++;
@@ -62,7 +87,25 @@ unsigned row_queue(RowRing &rr, const RowTable &t, uint64_t row, uint8_t *dst, u
 
 // Publishes the queued reads up to tail and submits `count` of them.
 void row_submit(RowRing &rr, unsigned tail, unsigned count) {
+    if (count == 0) return;
     Uring &u = *rr.ur;
+    if (rr.pad_mod8 && rr.pad_fd >= 0 && rr.pad_buf && (count & 7u) != 0) {
+        const unsigned pad = 8u - (count & 7u);
+        for (unsigned p = 0; p < pad; p++) {
+            io_uring_sqe *e = &u.sqes[tail & *u.sq_mask];
+            memset(e, 0, sizeof *e);
+            e->opcode = rr.fixed_buf ? IORING_OP_READ_FIXED : IORING_OP_READ;
+            if (rr.fixed_buf) e->buf_index = 1;
+            e->fd = rr.pad_fd;
+            e->off = 0;
+            e->addr = (uint64_t)rr.pad_buf;
+            e->len = 4096;
+            e->user_data = kRowPadFlag;
+            u.sq_arr[tail & *u.sq_mask] = tail & *u.sq_mask;
+            tail++, rr.inflight++, count++;
+        }
+    }
+    if (rr.keepalive) rr.keepalive->touch();
     __atomic_store_n(u.sq_tail, tail, __ATOMIC_RELEASE);
     for (unsigned left = count; left;) {
         const int k = (int)syscall(__NR_io_uring_enter, u.fd, left, 0, 0, nullptr, 0);
@@ -74,16 +117,32 @@ void row_submit(RowRing &rr, unsigned tail, unsigned count) {
 // Reaps the ring's completions until group g's reads (g < 0: all) are in.
 void row_reap(RowRing &rr, int g) {
     Uring &u = *rr.ur;
+    if (g < 0 ? !rr.inflight : !rr.left[g]) {
+        if (rr.bad) throw std::runtime_error("engram row read failed");
+        return;
+    }
     for (;;) {
         unsigned head = *u.cq_head;
         while (head != __atomic_load_n(u.cq_tail, __ATOMIC_ACQUIRE)) {
-            const io_uring_cqe &c = u.cqes[head & *u.cq_mask];  // user_data: length << 32 | group
+            const io_uring_cqe &c = u.cqes[head & *u.cq_mask];
+            if (c.user_data & kRowPadFlag) {
+                rr.inflight--, head++;
+                continue;
+            }
             if (c.res > 0) g_io.read(kIoRows, (uint64_t)c.res);
-            if (c.user_data >> 63) {  // an O_DIRECT read: 1 << 63 | read slot << 32 | group
-                const RowCopy &x = rr.cp[(c.user_data >> 32) & 0x7fffffff];
-                if (c.res >= (int)x.need) memcpy(x.dst, x.src, x.len);
-                else if (pread(x.fd, x.dst, x.len, (off_t)x.off) != (ssize_t)x.len) rr.bad = true;  // again, buffered
-                else g_io.read(kIoRows, x.len);
+            if (c.user_data >> 63) {  // slot-backed read (O_DIRECT or cached plain read): 1 << 63 | slot << 32 | group
+                const RowCopy &x = rr.cp[(c.user_data >> 32) & 0x3fffffff];
+                bool part_ok = true;
+                if (x.src) {
+                    if (c.res >= (int)x.need) memcpy(x.dst, x.src, x.len);
+                    else if (pread(x.fd, x.dst, x.len, (off_t)x.off) != (ssize_t)x.len) rr.bad = true, part_ok = false;
+                    else g_io.read(kIoRows, x.len);
+                } else if (c.res != (int)x.len) {
+                    rr.bad = true, part_ok = false;
+                }
+                if (part_ok && rr.cache && x.cache_li >= 0 && x.row_dst && x.row_slot < rr.part_done.size()) {
+                    if (++rr.part_done[x.row_slot] == x.nparts) rr.cache->put(x.cache_li, x.row_id, x.row_dst);
+                }
             } else if (c.res != (int)(c.user_data >> 32)) rr.bad = true;
             rr.left[(uint32_t)c.user_data]--, rr.inflight--, head++;
         }
@@ -226,21 +285,31 @@ std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) 
 
             const size_t U = uniq_ids.size();
             uniq_buf.resize(U * stride);
-            order.resize(U);
-            for (size_t u = 0; u < U; u++) order[u] = (uint32_t)u;
+            order.clear();
+            if (b.cache && b.cache->enabled() && stride == b.cache->row_bytes) {
+                for (size_t u = 0; u < U; u++) {
+                    if (!b.cache->get(g, (uint64_t)uniq_ids[u], uniq_buf.data() + u * stride))
+                        order.push_back((uint32_t)u);
+                }
+            } else {
+                order.resize(U);
+                for (size_t u = 0; u < U; u++) order[u] = (uint32_t)u;
+            }
+            const size_t M = order.size();
             std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t c) { return uniq_ids[a] < uniq_ids[c]; });
 
-            // 3. Read all U unique rows into uniq_buf (multi-ring io_uring, or deduplicated pread fallback).
+            // 3. Read all M cache-miss unique rows into uniq_buf (multi-ring io_uring with fixed buffers, or pread fallback).
             std::atomic<bool> ok{true};
-            if (U > 0 && uring_ok) {
-                const int nthr = std::min(8, std::max(1, (int)((U + 255) / 256)));
+            if (M > 0 && b.keepalive) b.keepalive->touch();
+            if (M > 0 && uring_ok) {
+                const int nthr = std::min(8, std::max(1, (int)((M + 255) / 256)));
                 constexpr int kDepth = 128;
                 const uint64_t A = b.align ? b.align : 512;
                 const size_t slot_bytes = std::max<size_t>(4096, (size_t)(2 * A));
                 std::vector<std::thread> pool;
                 pool.reserve(nthr);
                 for (int t = 0; t < nthr; t++) {
-                    const size_t beg = (size_t)t * U / nthr, end = (size_t)(t + 1) * U / nthr;
+                    const size_t beg = (size_t)t * M / nthr, end = (size_t)(t + 1) * M / nthr;
                     pool.emplace_back([&, beg, end] {
                         BatchUring ur;
                         if (!ur.init(kDepth * 2)) {
@@ -264,7 +333,13 @@ std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) 
                             uint64_t boff;
                             bool is_dir;
                         };
-                        uint8_t *dio_buf = b.direct ? (uint8_t *)aligned_alloc(4096, (size_t)kDepth * slot_bytes) : nullptr;
+                        const size_t dio_sz = (size_t)kDepth * slot_bytes;
+                        uint8_t *dio_buf = b.direct ? (uint8_t *)aligned_alloc(4096, dio_sz) : nullptr;
+                        bool fixed = false;
+                        if (dio_buf) {
+                            iovec iov{dio_buf, dio_sz};
+                            fixed = syscall(__NR_io_uring_register, ur.fd, IORING_REGISTER_BUFFERS, &iov, 1) == 0;
+                        }
                         SlotMeta meta[kDepth];
                         int free_slots[kDepth];
                         int nfree = kDepth;
@@ -294,6 +369,8 @@ std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) 
                                     const uint64_t a1 = (off + len + A - 1) / A * A;
                                     if (a1 - a0 <= slot_bytes) {
                                         use_dir = true;
+                                        e->opcode = fixed ? IORING_OP_READ_FIXED : IORING_OP_READ;
+                                        if (fixed) e->buf_index = 0;
                                         e->fd = tb.dfd[part];
                                         e->off = a0;
                                         e->addr = (uint64_t)(dio_buf + (size_t)slot * slot_bytes);
@@ -356,16 +433,16 @@ std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) 
                     });
                 }
                 for (auto &th : pool) th.join();
-            } else if (U > 0) {
+            } else if (M > 0) {
                 std::atomic<size_t> next{0};
-                const int nthr = std::min(std::max(1, b.threads), (int)((U + 15) / 16));
+                const int nthr = std::min(std::max(1, b.threads), (int)((M + 15) / 16));
                 std::vector<std::thread> pool;
                 pool.reserve(nthr);
                 for (int t = 0; t < nthr; t++) {
                     pool.emplace_back([&] {
                         uint8_t *bounce = b.direct ? (uint8_t *)aligned_alloc(4096, 8192) : nullptr;
-                        for (size_t k; ok.load(std::memory_order_relaxed) && (k = next.fetch_add(16, std::memory_order_relaxed)) < U;) {
-                            const size_t kend = std::min(U, k + 16);
+                        for (size_t k; ok.load(std::memory_order_relaxed) && (k = next.fetch_add(16, std::memory_order_relaxed)) < M;) {
+                            const size_t kend = std::min(M, k + 16);
                             for (size_t i = k; i < kend; i++) {
                                 const uint32_t u = order[i];
                                 uint8_t *dst = uniq_buf.data() + (size_t)u * stride;
@@ -378,6 +455,12 @@ std::future<void> row_batch_read(const RowBatch &b, std::atomic<uint8_t> *done) 
                     });
                 }
                 for (auto &th : pool) th.join();
+            }
+            if (ok.load(std::memory_order_relaxed) && M > 0 && b.cache && b.cache->enabled() && b.cache_fill && stride == b.cache->row_bytes) {
+                for (size_t i = 0; i < M; i++) {
+                    const uint32_t u = order[i];
+                    b.cache->put(g, (uint64_t)uniq_ids[u], uniq_buf.data() + (size_t)u * stride);
+                }
             }
 
             // 4. Parallel scatter from uniq_buf into b.stage and publish done[g * N + j].

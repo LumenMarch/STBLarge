@@ -2,6 +2,7 @@
 // A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
 #include "ops/common.cuh"
 #include "ops/topk.cuh"
+#include "ops/fp4_kv.cuh"
 
 namespace {
 
@@ -81,10 +82,12 @@ __global__ void k_pf_engram_gate_masked(float *h, const float *kv, const float *
 
 // k_index_score for query blockIdx.y (q + y * heads * d, w + y * heads; its n[y] keys, scores at score + y * lds), one
 // thread per key: the 32 lane chains of the warp version (FMA over i = l, l + 32, ...) and its butterfly, in registers.
-// Needs d == 128.
-__global__ void __launch_bounds__(256) k_pf_index_score(float *score, size_t lds, const float *q, const float *k,
-                                                        const float *w, const int *n, int heads) {
+// Needs d == 128. Fp4=true reads 68 B/row packed MXFP4 keys (0-ULP identical).
+template <bool Fp4>
+__global__ void __launch_bounds__(256) k_pf_index_score(float *score, size_t lds, const float *q, const void *k,
+                                                        const float *w, const int *n, int heads, int l2_on) {
     constexpr int d = 128;
+    const uint64_t pol = l2_pol_el(l2_on);
     extern __shared__ __align__(16) float qs[];  // [heads][d]
     const int y = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x, nk = n[y];
     if ((int)blockIdx.x * (int)blockDim.x >= nk) return;
@@ -92,10 +95,15 @@ __global__ void __launch_bounds__(256) k_pf_index_score(float *score, size_t lds
     __syncthreads();
     if (t >= nk) return;
     float kr[d];
+    if constexpr (Fp4) {
+        fp4_idxk_load128((const uint8_t *)k + (size_t)t * kIdxKFp4Bytes, kr, pol);
+    } else {
+        const float *kf = (const float *)k;
 #pragma unroll
-    for (int i = 0; i < d; i += 4) {
-        const float4 v = *(const float4 *)(k + (size_t)t * d + i);
-        kr[i] = v.x, kr[i + 1] = v.y, kr[i + 2] = v.z, kr[i + 3] = v.w;
+        for (int i = 0; i < d; i += 4) {
+            const float4 v = *(const float4 *)(kf + (size_t)t * d + i);
+            kr[i] = v.x, kr[i + 1] = v.y, kr[i + 2] = v.z, kr[i + 3] = v.w;
+        }
     }
     float acc = 0.f;
     for (int h = 0; h < heads; h++) {
@@ -120,9 +128,11 @@ __global__ void __launch_bounds__(256) k_pf_index_score(float *score, size_t lds
 // k_pf_index_score for the nq queries of a decode forward in one launch: each thread reads its key once and scores it for every
 // query y whose n[y] keys include it, query after query, each with k_pf_index_score's arithmetic (so the same scores);
 // 128 threads per block for more blocks per SM (one key's registers per thread). STBL_IDX_SHARE.
-__global__ void __launch_bounds__(128) k_pf_index_score_q(float *score, size_t lds, const float *q, const float *k,
-                                                          const float *w, const int *n, int heads, int nq) {
+template <bool Fp4>
+__global__ void __launch_bounds__(128) k_pf_index_score_q(float *score, size_t lds, const float *q, const void *k,
+                                                          const float *w, const int *n, int heads, int nq, int l2_on) {
     constexpr int d = 128;
+    const uint64_t pol = l2_pol_el(l2_on);
     extern __shared__ __align__(16) float qs[];  // [heads][d] of the current query
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     int nk = 0;
@@ -130,10 +140,15 @@ __global__ void __launch_bounds__(128) k_pf_index_score_q(float *score, size_t l
     if ((int)blockIdx.x * (int)blockDim.x >= nk) return;
     float kr[d];
     if (t < nk) {
+        if constexpr (Fp4) {
+            fp4_idxk_load128((const uint8_t *)k + (size_t)t * kIdxKFp4Bytes, kr, pol);
+        } else {
+            const float *kf = (const float *)k;
 #pragma unroll
-        for (int i = 0; i < d; i += 4) {
-            const float4 v = *(const float4 *)(k + (size_t)t * d + i);
-            kr[i] = v.x, kr[i + 1] = v.y, kr[i + 2] = v.z, kr[i + 3] = v.w;
+            for (int i = 0; i < d; i += 4) {
+                const float4 v = *(const float4 *)(kf + (size_t)t * d + i);
+                kr[i] = v.x, kr[i + 1] = v.y, kr[i + 2] = v.z, kr[i + 3] = v.w;
+            }
         }
     }
     for (int y = 0; y < nq; y++) {
@@ -283,10 +298,12 @@ __device__ inline int cand_len(bool cand, const int *bl, int cnt, int n, int blo
 // k_pf_index_score over query blockIdx.y's candidate list (k_pf_cand_list; m[y] = 0: all its keys): score + y * lds holds
 // the scores of its listed keys in list order (key bl[t / block] * block + t % block), each with k_pf_index_score's code
 // for one key. d == 128.
-__global__ void __launch_bounds__(256) k_pf_index_score_list(float *score, size_t lds, const float *q, const float *k,
+template <bool Fp4>
+__global__ void __launch_bounds__(256) k_pf_index_score_list(float *score, size_t lds, const float *q, const void *k,
                                                              const float *w, const int *n, const int *m, const int *blist,
-                                                             const int *bcnt, int block, int blocks, int heads) {
+                                                             const int *bcnt, int block, int blocks, int heads, int l2_on) {
     constexpr int d = 128;
+    const uint64_t pol = l2_pol_el(l2_on);
     extern __shared__ __align__(16) float qs[];  // [heads][d]
     const int y = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x;
     const int *bl = blist + (size_t)y * blocks;
@@ -298,10 +315,15 @@ __global__ void __launch_bounds__(256) k_pf_index_score_list(float *score, size_
     if (t >= nk) return;
     const size_t key = cand ? (size_t)bl[t / block] * block + t % block : (size_t)t;
     float kr[d];
+    if constexpr (Fp4) {
+        fp4_idxk_load128((const uint8_t *)k + key * kIdxKFp4Bytes, kr, pol);
+    } else {
+        const float *kf = (const float *)k;
 #pragma unroll
-    for (int i = 0; i < d; i += 4) {
-        const float4 v = *(const float4 *)(k + key * d + i);
-        kr[i] = v.x, kr[i + 1] = v.y, kr[i + 2] = v.z, kr[i + 3] = v.w;
+        for (int i = 0; i < d; i += 4) {
+            const float4 v = *(const float4 *)(kf + key * d + i);
+            kr[i] = v.x, kr[i + 1] = v.y, kr[i + 2] = v.z, kr[i + 3] = v.w;
+        }
     }
     float acc = 0.f;
     for (int h = 0; h < heads; h++) {
@@ -508,12 +530,22 @@ void stbl_pf_engram_gate_masked(float *h, const float *kv, const float *qw, cons
 void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                          int heads, int nq, cudaStream_t st) {
     if (max_n <= 0) return;
-    k_pf_index_score<<<dim3(GRID(max_n, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads);
+    k_pf_index_score<false><<<dim3(GRID(max_n, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads, l2_policy_on());
+}
+void stbl_pf_index_score_fp4(float *score, size_t lds, const float *q, const void *k_fp4, const float *w, const int *n, int max_n,
+                             int heads, int nq, cudaStream_t st) {
+    if (max_n <= 0) return;
+    k_pf_index_score<true><<<dim3(GRID(max_n, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k_fp4, w, n, heads, l2_policy_on());
 }
 void stbl_pf_index_score_q(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                            int heads, int nq, cudaStream_t st) {
     if (max_n <= 0) return;
-    k_pf_index_score_q<<<GRID(max_n, 128), 128, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads, nq);
+    k_pf_index_score_q<false><<<GRID(max_n, 128), 128, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k, w, n, heads, nq, l2_policy_on());
+}
+void stbl_pf_index_score_q_fp4(float *score, size_t lds, const float *q, const void *k_fp4, const float *w, const int *n, int max_n,
+                               int heads, int nq, cudaStream_t st) {
+    if (max_n <= 0) return;
+    k_pf_index_score_q<true><<<GRID(max_n, 128), 128, (size_t)heads * 128 * sizeof(float), st>>>(score, lds, q, k_fp4, w, n, heads, nq, l2_policy_on());
 }
 // STBL_IDX_TOPK_MB (default 1; 0: off): with rows of more than kTopkMbMin scores possible (lds), the top-k of k_pf_index_topk
 // (and of stbl_pf_cand's blocks) runs as k_pf_topk_seg (each kTopkSeg-score segment's top k in its own block) and
@@ -572,8 +604,18 @@ void stbl_pf_index_cand(int *picks, int pstride, float *score, size_t lds, const
                         int block, int blocks, int heads, int topk, int offset, cudaStream_t st) {
     k_pf_cand_list<<<nq, 1024, 0, st>>>(blist, bcnt, keep, ldk, n, m, block, blocks);
     if (max_l > 0)
-        k_pf_index_score_list<<<dim3(GRID(max_l, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(
-            score, lds, q, k, w, n, m, blist, bcnt, block, blocks, heads);
+        k_pf_index_score_list<false><<<dim3(GRID(max_l, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(
+            score, lds, q, k, w, n, m, blist, bcnt, block, blocks, heads, l2_policy_on());
+    k_pf_index_topk_list<<<nq, 1024, 0, st>>>(picks, pstride, score, lds, n, m, blist, bcnt, keep, ldk, block, blocks, topk,
+                                              offset);
+}
+void stbl_pf_index_cand_fp4(int *picks, int pstride, float *score, size_t lds, const float *q, const void *k_fp4, const float *w,
+                            const int *n, const int *m, const uint8_t *keep, size_t ldk, int *blist, int *bcnt, int max_l, int nq,
+                            int block, int blocks, int heads, int topk, int offset, cudaStream_t st) {
+    k_pf_cand_list<<<nq, 1024, 0, st>>>(blist, bcnt, keep, ldk, n, m, block, blocks);
+    if (max_l > 0)
+        k_pf_index_score_list<true><<<dim3(GRID(max_l, 256), nq), 256, (size_t)heads * 128 * sizeof(float), st>>>(
+            score, lds, q, k_fp4, w, n, m, blist, bcnt, block, blocks, heads, l2_policy_on());
     k_pf_index_topk_list<<<nq, 1024, 0, st>>>(picks, pstride, score, lds, n, m, blist, bcnt, keep, ldk, block, blocks, topk,
                                               offset);
 }

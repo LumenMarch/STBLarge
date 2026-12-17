@@ -199,6 +199,16 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
     ds_of(m)->eng_ngram = (int)(ds_of(m)->mult.size() / ds_of(m)->eng_layers.size());
     ds_of(m)->eng_heads = (int)(ds_of(m)->primes.size() / ds_of(m)->eng_layers.size() / (ds_of(m)->eng_ngram - 1));
 
+    const char *kv4 = getenv("STBL_KV_FP4");
+    ds_of(m)->kv_fp4 = (ds_of(c)->head_dim == 512 && ds_of(c)->idim == 128) && (!kv4 || !kv4[0] || atoi(kv4) != 0);
+    if (ds_of(m)->kv_fp4) {
+        ds_of(m)->lat_tmp = dalloc((size_t)ds_of(c)->head_dim);
+        ds_of(m)->key_tmp = dalloc((size_t)ds_of(c)->idim);
+        fprintf(stderr, "stbl: STBL_KV_FP4=1 (native compact NVFP4 comp_kv 288 B/row + MXFP4 idx_k 68 B/row, 0-ULP)\n");
+    }
+    const size_t comp_row_floats = ds_of(m)->kv_fp4 ? kDsCompKvFp4Floats : (size_t)ds_of(c)->head_dim;
+    const size_t idx_row_floats = ds_of(m)->kv_fp4 ? kDsIdxKFp4Floats : (size_t)ds_of(c)->idim;
+
     embed_open(m, need(f, "embed.weight"));
     const StTensor &head = need(f, "head.weight");
     if (head.type != DT_BF16 || head.dims[0] != (uint64_t)c.dim || head.dims[1] != (uint64_t)c.vocab) throw std::runtime_error("unexpected head.weight: the core reads the output head as BF16 [vocab][dim]");
@@ -239,8 +249,8 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
                 std::vector<float> ninf((size_t)ratio * ds_of(c)->head_dim, -INFINITY);
                 CK(cudaMemcpy(ds_of(l)->comp_state_sc, ninf.data(), ninf.size() * 4, cudaMemcpyHostToDevice));
             }
-            ds_of(l)->comp_kv = dalloc((size_t)(ctx / ratio + 1) * ds_of(c)->head_dim);
-            ds_of(l)->idx_k = dalloc((size_t)(ctx / ratio + 1) * ds_of(c)->idim);
+            ds_of(l)->comp_kv = dalloc((size_t)(ctx / ratio + 1) * comp_row_floats);
+            ds_of(l)->idx_k = dalloc((size_t)(ctx / ratio + 1) * idx_row_floats);
         }
         if (ds_of(l)->index_source) {
             ds_of(l)->idx_wq_b = load_linear(f, b + "attn.indexer.wq_b");
@@ -329,16 +339,49 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         if ((ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads > 64) throw std::runtime_error("too many engram rows per layer");
         CK(cudaMallocHost(&ds_of(m)->eng_stage, (size_t)kMaxPos * std::max<size_t>(ds_of(m)->eng_layers.size(), 1) * 64 * 264));
         CK(cudaMalloc(&ds_of(m)->eng_raw, (size_t)kMaxPos * 64 * 264));
+        if (const char *cm = getenv("STBL_ENGRAM_CACHE_MIB"); cm && cm[0] && atoi(cm) > 0) {
+            const size_t mib = (size_t)atoi(cm);
+            ds_of(m)->eng_cache.init(mib, 264);
+            fprintf(stderr, "stbl: STBL_ENGRAM_CACHE_MIB=%zu (%zu sets x 4 ways = %zu rows)\n",
+                    mib, ds_of(m)->eng_cache.num_sets, ds_of(m)->eng_cache.num_sets * EngramCache::kWays);
+        }
+        if (const char *dp = getenv("STBL_ENGRAM_DRAFT_PF"); dp && dp[0]) ds_of(m)->eng_draft_pf = atoi(dp) != 0;
+        if (const char *dl = getenv("STBL_CPU_DMA_LATENCY"); dl && dl[0] && atoi(dl)) {
+            ds_of(m)->dma_lat.enable();
+            if (ds_of(m)->dma_lat.fd >= 0) fprintf(stderr, "stbl: STBL_CPU_DMA_LATENCY=1 (/dev/cpu_dma_latency=0 active)\n");
+        }
         const char *eu = getenv("STBL_ENGRAM_URING");
         if (!ds_of(m)->eng_layers.empty() && (!eu || !eu[0] || atoi(eu))) {
             RowRing &rr = ds_of(m)->eng_ring;
+            const size_t per_layer = std::max<size_t>(1, (size_t)(ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads);
+            const size_t mult = ds_of(m)->eng_draft_pf ? 2 : 1;
+            const size_t max_rows = (size_t)kMaxPos * ds_of(m)->eng_layers.size() * per_layer * mult;
+            const size_t max_ops = max_rows * 2 + 16;
             rr.ur = std::make_unique<Uring>();
-            ring_setup(*rr.ur, (unsigned)(kMaxPos * ds_of(m)->eng_layers.size() * 64 * 2));
+            ring_setup(*rr.ur, (unsigned)max_ops);
             rr.left.assign(ds_of(m)->eng_layers.size(), 0);
+            rr.cp.resize(max_rows * 2);
+            rr.part_done.assign(max_rows, 0);
+            if (const char *pm = getenv("STBL_ENGRAM_URING_PAD"); pm && pm[0]) rr.pad_mod8 = atoi(pm) != 0;
+            int first_dfd = -1;
+            for (int il : ds_of(m)->eng_layers)
+                if (ds_of(m->L[il])->eng_rows.dfd[0] >= 0) { first_dfd = ds_of(m->L[il])->eng_rows.dfd[0]; break; }
+            rr.pad_fd = first_dfd;
             if ((ds_of(m)->eng_direct & 2) && m->direct && m->dio_align >= 256) {  // a row or its scales span at most 2 blocks
-                rr.cp.resize(kMaxPos * ds_of(m)->eng_layers.size() * 64 * 2);
-                rr.dio = (uint8_t *)aligned_alloc(4096, (rr.cp.size() * 2 * m->dio_align + 4095) / 4096 * 4096);
+                const size_t dio_bytes = (rr.cp.size() * 2 * m->dio_align + 4095) / 4096 * 4096;
+                rr.dio = (uint8_t *)aligned_alloc(4096, dio_bytes);
+                row_ring_register(rr, dio_bytes);
+            } else if (rr.pad_mod8 && first_dfd >= 0) {
+                rr.pad_buf = (uint8_t *)aligned_alloc(4096, 4096);
             }
+            if (ds_of(m)->eng_cache.enabled()) rr.cache = &ds_of(m)->eng_cache;
+            if (const char *ka = getenv("STBL_NVME_APST_MS"); ka && ka[0] && atoi(ka) > 0 && first_dfd >= 0) {
+                ds_of(m)->nvme_ka.start(first_dfd, atoi(ka));
+                rr.keepalive = &ds_of(m)->nvme_ka;
+                fprintf(stderr, "stbl: STBL_NVME_APST_MS=%d (4 KiB O_DIRECT keepalive active)\n", atoi(ka));
+            }
+            fprintf(stderr, "stbl: engram io_uring: fixed_buf=%d pad_mod8=%d draft_pf=%d slots=%zu\n",
+                    rr.fixed_buf ? 1 : 0, rr.pad_mod8 ? 1 : 0, ds_of(m)->eng_draft_pf ? 1 : 0, max_rows);
         }
         break;
     }

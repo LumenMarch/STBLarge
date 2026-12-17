@@ -110,6 +110,7 @@ void state_load(stbl_model *m, const void *src, size_t len) {
     }
     const uint8_t *s = (const uint8_t *)src + kStateHdr * 8;
     CK(cudaStreamSynchronize(m->st));  // nothing of the previous sequence still in flight
+    if (m->recipe) m->recipe->draft_engram_invalidate(m);
     if (m->state.hist) {
         m->state.hist->assign((const int64_t *)s, (const int64_t *)s + pos);
         s += (size_t)pos * 8;

@@ -6,9 +6,12 @@
 namespace {
 
 // Sparse attention rows of query z0 + z of a prefill chunk (positions first, first + 1, ...): AttnBatch with the whole
-// chunk's window rows in kvs and the scores in sc [query][kAttnMax].
+// chunk's window rows in kvs and the scores in sc [query][kAttnMax]. When Kv2Fp4=true, kv2 is packed NVFP4 (tagged bit 0).
+template <bool Kv2Fp4 = false>
 struct AttnPf {
-    const float *win, *kv2, *kvs;
+    const float *win;
+    const void *kv2;
+    const float *kvs;
     const int *picks;
     float *sc;
     int w, first, z0, ktop, ratio, pstride, d, win_floor;
@@ -29,7 +32,12 @@ struct AttnPf {
     __device__ const float *row(int t) const {
         if (t < nwin) return slot(t);
         const int r = pk[t - nwin];
-        return r < 0 ? nullptr : r < w ? slot(r) : kv2 + (size_t)(r - w) * d;
+        if (r < 0) return nullptr;
+        if (r < w) return slot(r);
+        if constexpr (Kv2Fp4)
+            return kv_tag_fp4((const uint8_t *)kv2 + (size_t)(r - w) * ((size_t)(d >> 1) + (size_t)(d >> 4)));
+        else
+            return (const float *)kv2 + (size_t)(r - w) * d;
     }
     __device__ float *scores(int z) const { return sc + (size_t)z * kAttnMax; }
 };
@@ -65,8 +73,9 @@ __global__ void k_pf_from_bf16(float *out, const __nv_bfloat16 *in, size_t n) {
 // holds values 4t .. 4t + 3 of each 32 of the pick's row (one 16-byte load each), runs lanes 4t .. 4t + 3's FMA chains
 // over them in order for each head, then the warp butterfly's additions in its order (xor 16, 8, 4 across the group, xor
 // 2, 1 within the thread). The block's 32 groups take its picks in turn. Needs d % 128 == 0, d <= 512.
-template <class R, int PB>
-__global__ void __launch_bounds__(256) k_pf_scores2(R rows, const float *q, size_t qstride, int d, float scale) {
+template <class R, int PB, bool Kv2Fp4 = false>
+__global__ void __launch_bounds__(256) k_pf_scores2(R rows, const float *q, size_t qstride, int d, float scale, int l2_on) {
+    const uint64_t pol = l2_pol_el(l2_on);
     extern __shared__ __align__(16) float qs2[];  // [kScoreHeads][d]
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
@@ -81,7 +90,7 @@ __global__ void __launch_bounds__(256) k_pf_scores2(R rows, const float *q, size
         const float *row = rows.row(p);
         float4 v[16];
 #pragma unroll
-        for (int c = 0; c < 16; c++) v[c] = row && c < nc ? *(const float4 *)(row + c * 32 + 4 * t) : make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int c = 0; c < 16; c++) v[c] = row && c < nc ? kv_load4<Kv2Fp4>(row, c * 32 + 4 * t, d, pol) : make_float4(0.f, 0.f, 0.f, 0.f);
         for (int hh = 0; hh < kScoreHeads; hh++) {
             float a[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -101,8 +110,9 @@ __global__ void __launch_bounds__(256) k_pf_scores2(R rows, const float *q, size
     }
 }
 
-template <class R, int HB, int DPT = 1>  // DPT: output dims per thread (STBL_PF_ATTN2: 2, the same additions per dim)
-__global__ void __launch_bounds__(kAttnDims + 32) k_pf_attn_out(float *out, size_t ostride, R rows, const float *sink, int d) {
+template <class R, int HB, int DPT = 1, bool Kv2Fp4 = false>  // DPT: output dims per thread (STBL_PF_ATTN2: 2, the same additions per dim)
+__global__ void __launch_bounds__(kAttnDims + 32) k_pf_attn_out(float *out, size_t ostride, R rows, const float *sink, int d, int l2_on) {
+    const uint64_t pol = l2_pol_el(l2_on);
     extern __shared__ __align__(16) float sm[];
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
@@ -161,10 +171,10 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_pf_attn_out(float *out, size
     } else if (i < d) {
         auto ld = [&](int p, float *v) {
             if constexpr (DPT == 2) {
-                const float2 t2 = *(const float2 *)(row[p] + i);
+                const float2 t2 = kv_load2<Kv2Fp4>(row[p], i, d, pol);
                 v[0] = t2.x, v[1] = t2.y;
             } else {
-                v[0] = row[p][i];
+                v[0] = kv_load1<Kv2Fp4>(row[p], i, d, pol);
             }
         };
         int p = 0;
@@ -222,10 +232,6 @@ void pf_attn_grant(K k, size_t smem, size_t &granted) {
     granted = smem;
 }
 
-}  // namespace
-
-extern "C" {
-
 // STBL_PF_SCORES2 (default 2; 0: k_attn_scores and k_pf_attn_out as decode has them): 1 the prefill's sparse-attention
 // scores as k_pf_scores2, 2 also its output with 2 dims per thread (k_pf_attn_out<.., 2>), the same additions per value;
 // stbl_pf_scores_mode sets it (benchmarks).
@@ -233,37 +239,60 @@ static int g_pf_scores2 = [] {
     const char *e = getenv("STBL_PF_SCORES2");
     return e && e[0] ? atoi(e) : 2;
 }();
-void stbl_pf_scores_mode(int v) { g_pf_scores2 = v; }
-void stbl_pf_sparse_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
-                               const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
-                               const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st) {
-    if (stbl_pf_sm121_sparse_attn(out, q, win, w, kv2, kvs, picks, pstride, ktop, ratio, first, z0, nq, sink, heads, d, scale, win_floor, st))
-        return;
-    const AttnPf rows{win, kv2, kvs, picks, sc, w, first, z0, ktop, ratio, pstride, d, win_floor, 0, 0, 0, nullptr};
+
+template <bool Kv2Fp4>
+void pf_sparse_attn_impl(float *out, const float *q, const float *win, int w, const void *kv2, const float *kvs,
+                         const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                         const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st) {
+    if constexpr (Kv2Fp4) {
+        if (stbl_pf_sm121_sparse_attn_fp4(out, q, win, w, kv2, kvs, picks, pstride, ktop, ratio, first, z0, nq, sink, heads, d, scale, win_floor, st))
+            return;
+    } else {
+        if (stbl_pf_sm121_sparse_attn(out, q, win, w, (const float *)kv2, kvs, picks, pstride, ktop, ratio, first, z0, nq, sink, heads, d, scale, win_floor, st))
+            return;
+    }
+    const AttnPf<Kv2Fp4> rows{win, kv2, kvs, picks, sc, w, first, z0, ktop, ratio, pstride, d, win_floor, 0, 0, 0, nullptr};
     const size_t qd = (size_t)heads * d;
     constexpr int PB = 64;  // picks per score block
+    const int l2 = l2_policy_on();
     static const int hb = [] {  // STBL_PF_HB=16: 16 heads per output block (A/B only; default 8; pf9: its logits differ)
         const char *e = getenv("STBL_PF_HB");
         return e && e[0] && atoi(e) == 16 ? 16 : 8;
     }();
     if (g_pf_scores2 && d % 128 == 0 && d <= 512)  // STBL_PF_SCORES2
-        k_pf_scores2<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
-            rows, q + z0 * qd, qd, d, scale);
+        k_pf_scores2<AttnPf<Kv2Fp4>, PB, Kv2Fp4><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+            rows, q + z0 * qd, qd, d, scale, l2);
     else
-        k_attn_scores<AttnPf, PB><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
-            rows, q + z0 * qd, qd, d, scale);
+        k_attn_scores<AttnPf<Kv2Fp4>, PB, Kv2Fp4><<<dim3(heads / kScoreHeads, GRID(n_idx_max, PB), nq), 256, (size_t)kScoreHeads * d * sizeof(float), st>>>(
+            rows, q + z0 * qd, qd, d, scale, l2);
     const size_t smem = (size_t)n_idx_max * (hb * 4 * 2 + 8 + 4);
     static size_t granted[3] = {};  // k_pf_attn_out<AttnPf, 8, 2>, <AttnPf, 16>, <AttnPf, 8>
     if (g_pf_scores2 >= 2 && hb == 8 && d % (2 * kAttnDims) == 0) {  // STBL_PF_SCORES2=2: the output 2 dims per thread too
-        pf_attn_grant(k_pf_attn_out<AttnPf, 8, 2>, smem, granted[0]);
-        k_pf_attn_out<AttnPf, 8, 2><<<dim3(heads / 8, d / (2 * kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
+        pf_attn_grant(k_pf_attn_out<AttnPf<Kv2Fp4>, 8, 2, Kv2Fp4>, smem, granted[0]);
+        k_pf_attn_out<AttnPf<Kv2Fp4>, 8, 2, Kv2Fp4><<<dim3(heads / 8, d / (2 * kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d, l2);
     } else if (hb == 16) {
-        pf_attn_grant(k_pf_attn_out<AttnPf, 16>, smem, granted[1]);
-        k_pf_attn_out<AttnPf, 16><<<dim3(heads / 16, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
+        pf_attn_grant(k_pf_attn_out<AttnPf<Kv2Fp4>, 16, 1, Kv2Fp4>, smem, granted[1]);
+        k_pf_attn_out<AttnPf<Kv2Fp4>, 16, 1, Kv2Fp4><<<dim3(heads / 16, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d, l2);
     } else {
-        pf_attn_grant(k_pf_attn_out<AttnPf, 8>, smem, granted[2]);
-        k_pf_attn_out<AttnPf, 8><<<dim3(heads / 8, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d);
+        pf_attn_grant(k_pf_attn_out<AttnPf<Kv2Fp4>, 8, 1, Kv2Fp4>, smem, granted[2]);
+        k_pf_attn_out<AttnPf<Kv2Fp4>, 8, 1, Kv2Fp4><<<dim3(heads / 8, GRID(d, kAttnDims), nq), kAttnDims + 32, smem, st>>>(out + z0 * qd, qd, rows, sink, d, l2);
     }
+}
+
+}  // namespace
+
+extern "C" {
+
+void stbl_pf_scores_mode(int v) { g_pf_scores2 = v; }
+void stbl_pf_sparse_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                               const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                               const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st) {
+    pf_sparse_attn_impl<false>(out, q, win, w, kv2, kvs, picks, pstride, ktop, ratio, first, z0, nq, n_idx_max, sink, heads, d, scale, sc, win_floor, st);
+}
+void stbl_pf_sparse_attn_floor_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
+                                   const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                                   const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st) {
+    pf_sparse_attn_impl<true>(out, q, win, w, kv2_fp4, kvs, picks, pstride, ktop, ratio, first, z0, nq, n_idx_max, sink, heads, d, scale, sc, win_floor, st);
 }
 void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                          const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,

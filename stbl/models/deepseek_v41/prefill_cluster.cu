@@ -68,7 +68,8 @@ void DsRecipe::pf_split_ctx(stbl_model *m, PfState &p, int il, int j0, int sn, i
     if (ratio > 1) pf_linear(m, p, ds_of(l)->comp_gate, compg + (size_t)j0 * hd, p.xn, sn, false);
     const int gs = pos0 / ratio, ng = (pos0 + sn) / ratio - gs;
     if (ng <= 0) return;
-    float *lat = ds_of(l)->comp_kv + (size_t)gs * hd;
+    const bool fp4 = ds_of(m)->kv_fp4;
+    float *lat = fp4 ? d.lat : ds_of(l)->comp_kv + (size_t)gs * hd;
     if (ratio == 1) {
         stbl_rms_norm(lat, compk + (size_t)(gs - P0) * hd, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
     } else {
@@ -77,14 +78,16 @@ void DsRecipe::pf_split_ctx(stbl_model *m, PfState &p, int il, int j0, int sn, i
         stbl_rms_norm(lat, d.lat, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
     }
     if (ds_of(l)->index_source) {
-        float *key = ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
+        float *key = fp4 ? d.keys : ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
         pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, ng, true);
         stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, ng, ds_of(c)->idim, c.eps, m->st);
         stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
-        stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
+        if (fp4) stbl_pack_mxfp4_rows((uint8_t *)ds_of(l)->idx_k + (size_t)gs * kDsIdxKFp4Bytes, key, ng, ds_of(c)->idim, m->st);
+        else stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
     }
     stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, hd, ds_of(c)->rope, 0, m->st);
-    stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
+    if (fp4) stbl_pack_nvfp4_rows((uint8_t *)ds_of(l)->comp_kv + (size_t)gs * kDsCompKvFp4Bytes, lat, ng, hd, m->st);
+    else stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
 }
 
 // The recipe's rows [M, n) that the rest of the pass and the sequence's state read: the stream after the attention
@@ -112,8 +115,10 @@ size_t ds_pf_split_rows(stbl_model *m, PfState &p, int il, int M, int n, uint8_t
         if (ratio > 1) mv(d.compg + (size_t)(8 + M) * hd, W * hd * 4);
         const int gs = (P0 + M) / ratio, ng = (P0 + n) / ratio - gs;
         if (ng > 0) {
-            mv(ds_of(l)->comp_kv + (size_t)gs * hd, (size_t)ng * hd * 4);
-            if (ds_of(l)->index_source) mv(ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim, (size_t)ng * ds_of(c)->idim * 4);
+            const size_t comp_b = ds_of(m)->kv_fp4 ? kDsCompKvFp4Bytes : hd * 4;
+            const size_t idx_b = ds_of(m)->kv_fp4 ? kDsIdxKFp4Bytes : (size_t)ds_of(c)->idim * 4;
+            mv((uint8_t *)ds_of(l)->comp_kv + (size_t)gs * comp_b, (size_t)ng * comp_b);
+            if (ds_of(l)->index_source) mv((uint8_t *)ds_of(l)->idx_k + (size_t)gs * idx_b, (size_t)ng * idx_b);
         }
     }
     return (size_t)(at - buf);

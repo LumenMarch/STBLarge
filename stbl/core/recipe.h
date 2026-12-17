@@ -203,4 +203,8 @@ class Recipe {
     virtual int pf_ced_layer(const stbl_model *m) const { return -1; }
     virtual int pf_ced_window(const stbl_model *m) const { return 0; }
     virtual void pf_ced_kv(stbl_model *m, PfState &p, int il, int j_skip, int n) {}
+    // Optional draft-time Engram io_uring prefetch (DeepSeek-V4.1 STBL_ENGRAM_DRAFT_PF):
+    // draft_engram_prefetch(m, offset, token) starts NVMe reads for token at position m->pos + offset during drafting.
+    virtual void draft_engram_prefetch(stbl_model *m, int offset, int token) {}
+    virtual void draft_engram_invalidate(stbl_model *m) {}
 };

@@ -169,30 +169,30 @@ __device__ __forceinline__ void hc_ride_block(HcSmem<NP> &sm, const StblHcRide &
 }
 // one column: the residency of k_gemv_fp8 / k_gemv_fp8_m kept (the hc blocks' registers spill instead)
 __global__ void __launch_bounds__(256, 5) k_gemv_fp8_hc(StblHcRide r, float *y, const uint8_t *w, const uint8_t *scale, const float *x, int rows, int k,
-                              int round_out) {
+                              int round_out, int l2_on) {
     __shared__ HcSmem<1> sm;
     if (blockIdx.x < 25) return hc_ride_block<1>(sm, r);
-    gemv_fp8(y, w, scale, x, rows, k, round_out, blockIdx.x - 25);
+    gemv_fp8(y, w, scale, x, rows, k, round_out, blockIdx.x - 25, l2_on);
 }
-__global__ void __launch_bounds__(256, 6) k_gemv_fp8_m_hc(StblHcRide r, GemvM g, const float *x, int k) {
+__global__ void __launch_bounds__(256, 6) k_gemv_fp8_m_hc(StblHcRide r, GemvM g, const float *x, int k, int l2_on) {
     __shared__ HcSmem<1> sm;
     if (blockIdx.x < 25) return hc_ride_block<1>(sm, r);
     const GemvSel m = gm_pick(g, blockIdx.x - 25);
-    gemv_fp8(m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
+    gemv_fp8(m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx, l2_on);
 }
 template <int NC>
 __global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv_hc(StblHcRide r, float *y, const uint8_t *w, const uint8_t *scale,
-                                                           const float *x, int rows, int k, int round_out) {
+                                                           const float *x, int rows, int k, int round_out, int l2_on) {
     __shared__ RideSmem<NC> sm;
     if (blockIdx.x < 24 + NC) return hc_ride_block<NC>(sm.h, r);
-    gemv_fp8_cv<NC>(sm.g, y, w, scale, x, rows, k, round_out, blockIdx.x - (24 + NC));
+    gemv_fp8_cv<NC>(sm.g, y, w, scale, x, rows, k, round_out, blockIdx.x - (24 + NC), l2_on);
 }
 template <int NC>
-__global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv_m_hc(StblHcRide r, GemvM g, const float *x, int k) {
+__global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv_m_hc(StblHcRide r, GemvM g, const float *x, int k, int l2_on) {
     __shared__ RideSmem<NC> sm;
     if (blockIdx.x < 24 + NC) return hc_ride_block<NC>(sm.h, r);
     const GemvSel m = gm_pick(g, blockIdx.x - (24 + NC));
-    gemv_fp8_cv<NC>(sm.g, m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
+    gemv_fp8_cv<NC>(sm.g, m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx, l2_on);
 }
 
 // RMSNorm of row blockIdx.x (out), then: q != null: act_quant_fp8 of out into q; cs != null: RoPE of out's last `rope`
@@ -286,9 +286,10 @@ int stbl_gemv_fp8_n_hc(const StblHcRide *r, float *y, const void *w, const void 
                        int round_out, int n, cudaStream_t st) {
     if (!ride_ok(r, n)) return 0;
     const uint8_t *wb = (const uint8_t *)w, *sb = (const uint8_t *)scale;
+    const int l2 = l2_policy_on();
     switch (n) {
-        case 1: launch(k_gemv_fp8_hc, 25 + GRID(rows, 8), 256, 0, st, *r, y, wb, sb, x, rows, k, round_out); break;
-#define FP8C(c) case c: launch(k_gemv_fp8_cv_hc<c>, 24 + c + GRID(rows, 16), 256, 0, st, *r, y, wb, sb, x, rows, k, round_out); break;
+        case 1: launch(k_gemv_fp8_hc, 25 + GRID(rows, 8), 256, 0, st, *r, y, wb, sb, x, rows, k, round_out, l2); break;
+#define FP8C(c) case c: launch(k_gemv_fp8_cv_hc<c>, 24 + c + GRID(rows, 16), 256, 0, st, *r, y, wb, sb, x, rows, k, round_out, l2); break;
         FP8C(2) FP8C(3) FP8C(4) FP8C(5) FP8C(6) FP8C(7) FP8C(8)
 #undef FP8C
     }
@@ -304,10 +305,10 @@ int stbl_gemv_multi_hc(const StblHcRide *r, int nm, float *const *y, const void 
         g.rows[i] = rows[i], g.round_out[i] = round_out[i], g.b0[i + 1] = g.b0[i] + GRID(rows[i], per);
     }
     for (int i = nm + 1; i < 4; i++) g.b0[i] = g.b0[nm];
-    const int nb = g.b0[nm];
+    const int nb = g.b0[nm], l2 = l2_policy_on();
     switch (n) {
-        case 1: launch(k_gemv_fp8_m_hc, 25 + nb, 256, 0, st, *r, g, x, k); break;
-#define FP8M(c) case c: launch(k_gemv_fp8_cv_m_hc<c>, 24 + c + nb, 256, 0, st, *r, g, x, k); break;
+        case 1: launch(k_gemv_fp8_m_hc, 25 + nb, 256, 0, st, *r, g, x, k, l2); break;
+#define FP8M(c) case c: launch(k_gemv_fp8_cv_m_hc<c>, 24 + c + nb, 256, 0, st, *r, g, x, k, l2); break;
         FP8M(2) FP8M(3) FP8M(4) FP8M(5) FP8M(6) FP8M(7) FP8M(8)
 #undef FP8M
     }
@@ -316,8 +317,8 @@ int stbl_gemv_multi_hc(const StblHcRide *r, int nm, float *const *y, const void 
 int stbl_hc_ride_alone(const StblHcRide *r, int n, cudaStream_t st) {
     if (!ride_ok(r, n)) return 0;
     switch (n) {
-        case 1: launch(k_gemv_fp8_hc, 25, 256, 0, st, *r, nullptr, nullptr, nullptr, nullptr, 0, 0, 0); break;
-#define HA(c) case c: launch(k_gemv_fp8_cv_hc<c>, 24 + c, 256, 0, st, *r, nullptr, nullptr, nullptr, nullptr, 0, 0, 0); break;
+        case 1: launch(k_gemv_fp8_hc, 25, 256, 0, st, *r, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0); break;
+#define HA(c) case c: launch(k_gemv_fp8_cv_hc<c>, 24 + c, 256, 0, st, *r, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0); break;
         HA(2) HA(3) HA(4) HA(5) HA(6) HA(7) HA(8)
 #undef HA
     }

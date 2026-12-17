@@ -57,7 +57,10 @@ class DsRecipe final : public Recipe {
     size_t pf_split_pack(stbl_model *m, PfState &p, int il, int M, int n, uint8_t *dst) override;
     void pf_split_unpack(stbl_model *m, PfState &p, int il, int M, int n, const uint8_t *src) override;
     void pf_split_xq(stbl_model *m, PfState &p, int il, int j0, int sn) override;
+    void draft_engram_prefetch(stbl_model *m, int offset, int token) override { draft_engram_prefetch_ds(m, offset, token); }
+    void draft_engram_invalidate(stbl_model *m) override { draft_engram_invalidate_ds(m); }
     void quiesce(stbl_model *m) override {  // a thrown forward's Engram read (std::async) still running: wait, its error dropped
+        draft_engram_invalidate_ds(m);
         if (!ds_of(m)->eng_read.valid()) return;
         try {
             ds_of(m)->eng_read.get();
@@ -65,7 +68,13 @@ class DsRecipe final : public Recipe {
         }
     }
     void close(stbl_model *m) override {
-        if (m->rs && ds_of(m)->eng_ring.ur) ::close(ds_of(m)->eng_ring.ur->fd);  // STBL_ENGRAM_URING's ring
+        if (m->rs) {
+            draft_engram_invalidate_ds(m);
+            ds_of(m)->nvme_ka.stop();
+            ds_of(m)->dma_lat.disable();
+            ds_of(m)->eng_cache.log_stats();
+            if (ds_of(m)->eng_ring.ur) ::close(ds_of(m)->eng_ring.ur->fd);  // STBL_ENGRAM_URING's ring
+        }
         if (m->rs && ds_of(m)->vision) {
             ds_vision_free(ds_of(m)->vision);
             ds_of(m)->vision = nullptr;
@@ -250,8 +259,10 @@ void DsRecipe::state(stbl_model *m, StateList &s) const {
         s.e.push_back({StateKind::kRing, il, d.win_kv, hd, ds_of(c)->window, 1, true, &d.undo_win});  // stbl_win_write saves rows
         if (d.comp_kv) {
             const int r = ds_of(c)->ratio[il], rows = m->ctx / r + 1;
-            s.e.push_back({StateKind::kAppend, il, d.comp_kv, hd, rows, r});
-            s.e.push_back({StateKind::kAppend, il, d.idx_k, (size_t)ds_of(c)->idim, rows, r, d.index_source});
+            const size_t comp_w = ds_of(m)->kv_fp4 ? kDsCompKvFp4Floats : hd;
+            const size_t idx_w = ds_of(m)->kv_fp4 ? kDsIdxKFp4Floats : (size_t)ds_of(c)->idim;
+            s.e.push_back({StateKind::kAppend, il, d.comp_kv, comp_w, rows, r});
+            s.e.push_back({StateKind::kAppend, il, d.idx_k, idx_w, rows, r, d.index_source});
         }
         if (d.comp_state_kv) {
             s.e.push_back({StateKind::kSlot, il, d.comp_state_kv, hd, ds_of(c)->ratio[il]});

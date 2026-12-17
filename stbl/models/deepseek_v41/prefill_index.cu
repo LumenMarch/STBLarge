@@ -27,17 +27,30 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
             CK(cudaMemcpyAsync(md, mh, gn * sizeof(int), cudaMemcpyHostToDevice, m->st));
             int maxl = 0;
             for (int i = 0; i < gn; i++) maxl = std::max(maxl, mh[i] ? std::min(nh[i], ds_of(c)->cand_blocks * ds_of(c)->cand_block) : nh[i]);
-            stbl_pf_index_cand(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds,
-                               d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, md,
-                               d.ckeep + (size_t)jg * d.ldk, d.ldk, d.cpicks, d.cnb, maxl, gn, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih,
-                               ds_of(c)->index_topk, ds_of(c)->window, m->st);
+            if (ds_of(m)->kv_fp4)
+                stbl_pf_index_cand_fp4(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds,
+                                       d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, md,
+                                       d.ckeep + (size_t)jg * d.ldk, d.ldk, d.cpicks, d.cnb, maxl, gn, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih,
+                                       ds_of(c)->index_topk, ds_of(c)->window, m->st);
+            else
+                stbl_pf_index_cand(d.picks + (size_t)jg * ds_of(c)->index_topk, ds_of(c)->index_topk, d.iscore, lds,
+                                   d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, md,
+                                   d.ckeep + (size_t)jg * d.ldk, d.ldk, d.cpicks, d.cnb, maxl, gn, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih,
+                                   ds_of(c)->index_topk, ds_of(c)->window, m->st);
             continue;
         }
         if (maxn > ds_of(c)->index_topk) {
-            if (!(ds_of(c)->idim == 128 &&
-                  stbl_pf_sm121_index_score(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim,
-                                            ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn,
-                                            ds_of(c)->ih, gn, m->st)))
+            if (ds_of(m)->kv_fp4) {
+                if (!(ds_of(c)->idim == 128 &&
+                      stbl_pf_sm121_index_score_fp4(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim,
+                                                    ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn,
+                                                    ds_of(c)->ih, gn, m->st)))
+                    stbl_pf_index_score_fp4(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k,
+                                            d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn, ds_of(c)->ih, gn, m->st);
+            } else if (!(ds_of(c)->idim == 128 &&
+                         stbl_pf_sm121_index_score(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim,
+                                                   ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn,
+                                                   ds_of(c)->ih, gn, m->st)))
                 stbl_pf_index_score(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k,
                                     d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn, ds_of(c)->ih, gn, m->st);
         }

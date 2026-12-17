@@ -14,6 +14,7 @@
 //   3 = dense FP8 linears only
 #include "kernels.h"
 #include "ops/common.cuh"
+#include "ops/fp4_kv.cuh"
 #include "core/close_ledger.h"
 
 #include <cuda_bf16.h>
@@ -64,6 +65,7 @@ struct Sm121GuArgs {
     const float *weights;
     float limit;
     uint8_t *mid_c, *mid_s;
+    int l2_on;
 };
 
 struct Sm121MoeArgs {
@@ -72,6 +74,7 @@ struct Sm121MoeArgs {
     int rows, k, ldx, ldy;
     const float *xbase;
     const uint8_t *xcodes, *xscales;
+    int l2_on;
 };
 
 struct Sm121State {
@@ -311,6 +314,7 @@ __global__ void __launch_bounds__(NTH, 2) k_sm121_moe(Sm121MoeArgs a) {
 #pragma unroll
             for (int q = 0; q < 4; q++) acc[mt][nt][q] = 0.0f;
 
+    const uint64_t pol_ef = l2_pol_ef(a.l2_on);
     auto load = [&](int st, int buf) {
         const int kb0 = st * KB;
         uint8_t *base = sm + buf * STAGE_B;
@@ -318,7 +322,7 @@ __global__ void __launch_bounds__(NTH, 2) k_sm121_moe(Sm121MoeArgs a) {
         for (int i = tid; i < BM * W_C16; i += NTH) {
             const int r = i / W_C16, c = i & (W_C16 - 1);
             const int sw = (KB == 2) ? (c ^ ((r >> 1) & 1)) : (c ^ (r & 3) ^ ((r >> 2) & 1));
-            sm121_cp16(base + r * W_STRIDE + sw * 16, M.w + ((size_t)(r0 + r) * nblk + kb0) * 16 + c * 16);
+            cp16_l2_ef(base + r * W_STRIDE + sw * 16, M.w + ((size_t)(r0 + r) * nblk + kb0) * 16 + c * 16, pol_ef);
         }
         // X: BN rows x X_STRIDE = (BN * X_C16) x 16B
         for (int i = tid; i < BN * X_C16; i += NTH) {
@@ -456,6 +460,7 @@ __global__ void __launch_bounds__(NTH, 2) k_sm121_moe_gu_swiglu(Sm121GuArgs a) {
                 acc_u[mt][nt][q] = 0.0f;
             }
 
+    const uint64_t pol_ef = l2_pol_ef(a.l2_on);
     auto load = [&](int st, int buf) {
         const int kb0 = st * KB;
         uint8_t *base = sm + buf * STAGE_B;
@@ -466,7 +471,7 @@ __global__ void __launch_bounds__(NTH, 2) k_sm121_moe_gu_swiglu(Sm121GuArgs a) {
             const int r = ii / W_C16, c = ii & (W_C16 - 1);
             const int sw = (KB == 2) ? (c ^ ((r >> 1) & 1)) : (c ^ (r & 3) ^ ((r >> 2) & 1));
             const size_t woff = ((size_t)(r0 + r) * nblk + kb0) * 16 + c * 16;
-            sm121_cp16(base + (is_u ? OFF_WU : 0) + r * W_STRIDE + sw * 16, (is_u ? M.wu : M.wg) + woff);
+            cp16_l2_ef(base + (is_u ? OFF_WU : 0) + r * W_STRIDE + sw * 16, (is_u ? M.wu : M.wg) + woff, pol_ef);
         }
         // X: BN x X_STRIDE = (BN * X_C16) x 16B (loaded ONCE for both gate & up!)
         for (int i = tid; i < BN * X_C16; i += NTH) {
@@ -730,7 +735,7 @@ template <int OBF>
 static bool launch_moe(const void *mats, int nmats, int max_cols, int rows, int k,
                        const float *xbase, const uint8_t *xcodes, const uint8_t *xscales, cudaStream_t st) {
     if (max_cols <= 8 || rows % 128 != 0 || k % 64 != 0) return false;
-    Sm121MoeArgs a{(const Sm121Mat *)mats, nullptr, rows, k, k, rows, xbase, xcodes, xscales};
+    Sm121MoeArgs a{(const Sm121Mat *)mats, nullptr, rows, k, k, rows, xbase, xcodes, xscales, l2_policy_on()};
     if (max_cols > 64) {
         constexpr int BN = 128, ST = 3;
         constexpr int sm = ST * (((128 * 32 + BN * 64 + 128 * 2 + BN * 2) + 15) & ~15);
@@ -808,8 +813,11 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t &r0, uint32_t &r1, ui
 
 __device__ __forceinline__ int attn_sw_c(int row, int chunk) { return chunk ^ (row & 7); }
 
+template <bool Kv2Fp4 = false>
 struct Sm121AttnPf {
-    const float *win, *kv2, *kvs;
+    const float *win;
+    const void *kv2;
+    const float *kvs;
     const int *picks;
     int w, first, z0, ktop, ratio, pstride, d, win_floor;
     int pos, nwin, npick;
@@ -829,14 +837,21 @@ struct Sm121AttnPf {
     __device__ const float *row(int t) const {
         if (t < nwin) return slot(t);
         const int r = pk[t - nwin];
-        return r < 0 ? nullptr : r < w ? slot(r) : kv2 + (size_t)(r - w) * d;
+        if (r < 0) return nullptr;
+        if (r < w) return slot(r);
+        if constexpr (Kv2Fp4)
+            return kv_tag_fp4((const uint8_t *)kv2 + (size_t)(r - w) * ((size_t)(d >> 1) + (size_t)(d >> 4)));
+        else
+            return (const float *)kv2 + (size_t)(r - w) * d;
     }
 };
 
+template <bool Kv2Fp4 = false>
 __global__ void __launch_bounds__(512, 1)
-k_sm121_sparse_attn(float *__restrict__ Out, const float *__restrict__ Q, Sm121AttnPf rows,
-                    const float *__restrict__ Sink, float scale) {
+k_sm121_sparse_attn(float *__restrict__ Out, const float *__restrict__ Q, Sm121AttnPf<Kv2Fp4> rows,
+                    const float *__restrict__ Sink, float scale, int l2_on) {
     constexpr int H_CTA = 64, D = 512, WD = 4, D_PER_W = 128, BT = 32, NTH = 512;
+    const uint64_t pol = l2_pol_el(l2_on);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int wh = warp >> 2, wd = warp & 3;
     const int h0_w = wh * 16, d0_w = wd * D_PER_W;
@@ -889,12 +904,25 @@ k_sm121_sparse_attn(float *__restrict__ Out, const float *__restrict__ Q, Sm121A
             const float *base = s_ptr[r];
             __nv_bfloat162 *dst = (__nv_bfloat162 *)(sKV + r * D + attn_sw_c(r, c) * 8);
             if (base) {
-                const float4 a = *(const float4 *)(base + c * 8);
-                const float4 b = *(const float4 *)(base + c * 8 + 4);
-                dst[0] = __floats2bfloat162_rn(a.x, a.y);
-                dst[1] = __floats2bfloat162_rn(a.z, a.w);
-                dst[2] = __floats2bfloat162_rn(b.x, b.y);
-                dst[3] = __floats2bfloat162_rn(b.z, b.w);
+                if constexpr (Kv2Fp4) {
+                    if (kv_is_fp4(base)) {
+                        fp4_kv_load8_bf16(kv_untag_fp4(base), c, D, dst, pol);
+                    } else {
+                        const float4 a = *(const float4 *)(base + c * 8);
+                        const float4 b = *(const float4 *)(base + c * 8 + 4);
+                        dst[0] = __floats2bfloat162_rn(a.x, a.y);
+                        dst[1] = __floats2bfloat162_rn(a.z, a.w);
+                        dst[2] = __floats2bfloat162_rn(b.x, b.y);
+                        dst[3] = __floats2bfloat162_rn(b.z, b.w);
+                    }
+                } else {
+                    const float4 a = *(const float4 *)(base + c * 8);
+                    const float4 b = *(const float4 *)(base + c * 8 + 4);
+                    dst[0] = __floats2bfloat162_rn(a.x, a.y);
+                    dst[1] = __floats2bfloat162_rn(a.z, a.w);
+                    dst[2] = __floats2bfloat162_rn(b.x, b.y);
+                    dst[3] = __floats2bfloat162_rn(b.z, b.w);
+                }
             } else {
                 const __nv_bfloat162 z2 = __floats2bfloat162_rn(0.0f, 0.0f);
                 dst[0] = z2; dst[1] = z2; dst[2] = z2; dst[3] = z2;
@@ -1485,10 +1513,12 @@ k_sm121_bf16_gemm(float *__restrict__ y0, const __nv_bfloat16 *__restrict__ w0,
 // score[y, t] = bf16r( sum_{h=0..31} bf16r( max(bf16r(dot(q[y, h], k[t])), 0) * w[y, h] ) )
 // Processes BQ queries (up to 64) against a 64-key tile per CTA so K [nk, 128] is loaded ONCE per 64 queries (64x less K traffic!)
 // while Q [64, 32, 128] (1 MB) stays 100% L2-resident. 8 warps (2x4: 16 heads x 16 keys per warp), 8 acc regs/thread, 0 bank conflicts!
+template <bool Fp4 = false>
 __global__ void __launch_bounds__(256, 3)
-k_sm121_index_score(float *__restrict__ score, size_t lds, const float *__restrict__ q, const float *__restrict__ k,
-                    const float *__restrict__ w, const int *__restrict__ n, int gn, int bq) {
+k_sm121_index_score(float *__restrict__ score, size_t lds, const float *__restrict__ q, const void *__restrict__ k,
+                    const float *__restrict__ w, const int *__restrict__ n, int gn, int bq, int l2_on) {
     constexpr int H = 32, D = 128, BK = 64, STR = 136;  // 136 bf16 = 272B = 68 banks -> 68%32=4 -> bijection on 32 banks!
+    const uint64_t pol = l2_pol_el(l2_on);
     const int t0 = (int)blockIdx.x * BK;
     const int q0 = (int)blockIdx.y * bq;
     const int q1 = min(gn, q0 + bq);
@@ -1508,16 +1538,20 @@ k_sm121_index_score(float *__restrict__ score, size_t lds, const float *__restri
     __shared__ float sW[H];
     __shared__ float sPart[BK];
 
-    // Load K_tile [64, 128] ONCE for all queries in [q0, q1): 64*128 floats = 2048 float4s -> 8 per thread
+    // Load K_tile [64, 128] ONCE for all queries in [q0, q1): 64*128 elems -> 8 x 4-elem loads per thread (Fp4: 7.53x less bytes!)
 #pragma unroll
     for (int it = 0; it < 8; it++) {
         const int idx = tid + it * 256;
         const int r = idx >> 5, c = (idx & 31) * 4;
         __nv_bfloat162 *dst2 = (__nv_bfloat162 *)&sK[r][c];
         if (t0 + r < max_nk) {
-            const float4 v = *(const float4 *)(k + (size_t)(t0 + r) * D + c);
-            dst2[0] = __floats2bfloat162_rn(v.x, v.y);
-            dst2[1] = __floats2bfloat162_rn(v.z, v.w);
+            if constexpr (Fp4) {
+                fp4_idxk_load4_bf16((const uint8_t *)k + (size_t)(t0 + r) * kIdxKFp4Bytes, c, dst2, pol);
+            } else {
+                const float4 v = *(const float4 *)((const float *)k + (size_t)(t0 + r) * D + c);
+                dst2[0] = __floats2bfloat162_rn(v.x, v.y);
+                dst2[1] = __floats2bfloat162_rn(v.z, v.w);
+            }
         } else {
             const __nv_bfloat162 z = __floats2bfloat162_rn(0.f, 0.f);
             dst2[0] = z; dst2[1] = z;
@@ -1793,7 +1827,7 @@ int stbl_pf_sm121_moe_batch(int ne, const uint8_t *const *slot,
     const Sm121Tile  *d32  = (const Sm121Tile *)(base_d + off_t32);
     const Sm121Tile  *d16  = (const Sm121Tile *)(base_d + off_t16);
 
-    Sm121GuArgs ga{gu_d, nullptr, inter, dim, g_s121.in_c, g_s121.in_s, wts, limit, g_s121.mid_c, g_s121.mid_s};
+    Sm121GuArgs ga{gu_d, nullptr, inter, dim, g_s121.in_c, g_s121.in_s, wts, limit, g_s121.mid_c, g_s121.mid_s, l2_policy_on()};
     const bool k4 = (dim % 128 == 0 && inter % 128 == 0);
     if (n128 > 0) {
         if (k4) {
@@ -1832,7 +1866,7 @@ int stbl_pf_sm121_moe_batch(int ne, const uint8_t *const *slot,
     }
     g_s121.moe_gu++;
 
-    Sm121MoeArgs da{dn_d, nullptr, dim, inter, inter, dim, mid_base, g_s121.mid_c, g_s121.mid_s};
+    Sm121MoeArgs da{dn_d, nullptr, dim, inter, inter, dim, mid_base, g_s121.mid_c, g_s121.mid_s, l2_policy_on()};
     if (n128 > 0) {
         if (k4) {
             constexpr int BN = 128, ST = 2, KB = 4;
@@ -2015,7 +2049,17 @@ int stbl_pf_sm121_index_score(float *score, size_t lds, const float *q, const fl
     // Choose BQ so grid saturates all SMs while maximizing K reuse across queries (up to 64x less K traffic!)
     const int bq = (nkb >= 64) ? 64 : (nkb >= 32 ? 32 : 16);
     dim3 grid((unsigned)nkb, (unsigned)((gn + bq - 1) / bq));
-    k_sm121_index_score<<<grid, 256, 0, st>>>(score, lds, q, k, w, n, gn, bq);
+    k_sm121_index_score<false><<<grid, 256, 0, st>>>(score, lds, q, k, w, n, gn, bq, l2_policy_on());
+    return 1;
+}
+
+int stbl_pf_sm121_index_score_fp4(float *score, size_t lds, const float *q, const void *k_fp4, const float *w,
+                                  const int *n, int maxn, int heads, int gn, cudaStream_t st) {
+    if (!stbl_pf_sm121_dense() || heads != 32 || gn <= 0 || maxn <= 0) return 0;
+    const int nkb = (maxn + 63) / 64;
+    const int bq = (nkb >= 64) ? 64 : (nkb >= 32 ? 32 : 16);
+    dim3 grid((unsigned)nkb, (unsigned)((gn + bq - 1) / bq));
+    k_sm121_index_score<true><<<grid, 256, 0, st>>>(score, lds, q, k_fp4, w, n, gn, bq, l2_policy_on());
     return 1;
 }
 
@@ -2026,15 +2070,35 @@ int stbl_pf_sm121_sparse_attn(float *out, const float *q, const float *win, int 
     constexpr size_t kSm = (size_t)32 * 512 * 2 + (size_t)64 * 4 * 32 * 4 + (size_t)64 * 32 * 2;  // 69,632 B
     static bool granted = false;
     if (!granted) {
-        if (cudaFuncSetAttribute(k_sm121_sparse_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSm) != cudaSuccess) {
+        if (cudaFuncSetAttribute(k_sm121_sparse_attn<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSm) != cudaSuccess) {
             cudaGetLastError();
             return 0;
         }
         granted = true;
     }
-    const Sm121AttnPf rows{win, kv2, kvs, picks, w, first, z0, ktop, ratio, pstride, d, win_floor, 0, 0, 0, nullptr};
+    const Sm121AttnPf<false> rows{win, kv2, kvs, picks, w, first, z0, ktop, ratio, pstride, d, win_floor, 0, 0, 0, nullptr};
     const size_t qd = (size_t)heads * d;
-    k_sm121_sparse_attn<<<(unsigned)nq, 512, kSm, st>>>(out + (size_t)z0 * qd, q + (size_t)z0 * qd, rows, sink, scale);
+    k_sm121_sparse_attn<false><<<(unsigned)nq, 512, kSm, st>>>(out + (size_t)z0 * qd, q + (size_t)z0 * qd, rows, sink, scale, l2_policy_on());
+    g_s121.attn_ok++;
+    return 1;
+}
+
+int stbl_pf_sm121_sparse_attn_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
+                                  const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq,
+                                  const float *sink, int heads, int d, float scale, int win_floor, cudaStream_t st) {
+    if (!stbl_pf_sm121_attn() || heads != 64 || d != 512 || nq <= 0) return 0;
+    constexpr size_t kSm = (size_t)32 * 512 * 2 + (size_t)64 * 4 * 32 * 4 + (size_t)64 * 32 * 2;  // 69,632 B
+    static bool granted = false;
+    if (!granted) {
+        if (cudaFuncSetAttribute(k_sm121_sparse_attn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kSm) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        granted = true;
+    }
+    const Sm121AttnPf<true> rows{win, kv2_fp4, kvs, picks, w, first, z0, ktop, ratio, pstride, d, win_floor, 0, 0, 0, nullptr};
+    const size_t qd = (size_t)heads * d;
+    k_sm121_sparse_attn<true><<<(unsigned)nq, 512, kSm, st>>>(out + (size_t)z0 * qd, q + (size_t)z0 * qd, rows, sink, scale, l2_policy_on());
     g_s121.attn_ok++;
     return 1;
 }

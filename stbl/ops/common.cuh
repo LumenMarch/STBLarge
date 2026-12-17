@@ -135,3 +135,137 @@ static bool kernels_old(int round = 1) {
     }();
     return v >= 1 && v <= round;
 }
+
+// STBL_L2_POLICY (default 1 on SM >= 80; 0: off for A/B): hardware L2 cache eviction policies (PTX 7.4+):
+// streaming routed MoE experts and large vocab heads use L2::evict_first so they do not thrash L2; hot resident
+// matrices (shared experts, router gates, attention projections <= kL2HotMaxBytes) and KV rows use L2::evict_last.
+// 0-ULP bit-for-bit identical arithmetic; only L2 replacement priority changes.
+static constexpr size_t kL2HotMaxBytes = 16u << 20;
+static int l2_policy_on() {
+    static const int v = [] {
+        const char *e = getenv("STBL_L2_POLICY");
+        return !e || !e[0] || atoi(e) != 0 ? 1 : 0;
+    }();
+    return v;
+}
+
+__device__ __forceinline__ uint64_t l2_pol_ef(int on) {
+#if __CUDA_ARCH__ >= 800
+    uint64_t p;
+    if (on) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    else asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    (void)on;
+    return 0;
+#endif
+}
+__device__ __forceinline__ uint64_t l2_pol_el(int on) {
+#if __CUDA_ARCH__ >= 800
+    uint64_t p;
+    if (on) asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+    else asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    (void)on;
+    return 0;
+#endif
+}
+__device__ __forceinline__ uint64_t l2_pol_mat(int on, size_t bytes) {
+    return on ? (bytes <= kL2HotMaxBytes ? l2_pol_el(1) : l2_pol_ef(1)) : l2_pol_ef(0);
+}
+__device__ __forceinline__ uint4 ld_u4_ef(const uint4 *ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm("ld.global.cs.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldcs(ptr);
+#endif
+}
+__device__ __forceinline__ uint2 ld_u2_ef(const uint2 *ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm("ld.global.cs.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+        : "=r"(v.x), "=r"(v.y) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldcs(ptr);
+#endif
+}
+__device__ __forceinline__ uint8_t ld_u8_ef(const uint8_t *ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    unsigned v;
+    asm("ld.global.cs.L2::cache_hint.u8 %0, [%1], %2;" : "=r"(v) : "l"(ptr), "l"(pol));
+    return (uint8_t)v;
+#else
+    (void)pol;
+    return __ldcs(ptr);
+#endif
+}
+__device__ __forceinline__ uint4 ld_u4_l2(const uint4 *ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldcs(ptr);
+#endif
+}
+__device__ __forceinline__ uint8_t ld_u8_l2(const uint8_t *ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    unsigned v;
+    asm("ld.global.L2::cache_hint.u8 %0, [%1], %2;" : "=r"(v) : "l"(ptr), "l"(pol));
+    return (uint8_t)v;
+#else
+    (void)pol;
+    return *ptr;
+#endif
+}
+__device__ __forceinline__ uint16_t ld_u16_l2(const uint16_t *ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    uint16_t v;
+    asm("ld.global.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return *ptr;
+#endif
+}
+__device__ __forceinline__ float ld_f32_l2(const float *ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    float v;
+    asm("ld.global.L2::cache_hint.f32 %0, [%1], %2;" : "=f"(v) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return *ptr;
+#endif
+}
+__device__ __forceinline__ float4 ld_f4_l2(const float4 *ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    float4 v;
+    asm("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return *ptr;
+#endif
+}
+// Requires CUDA >= 13.4 (NVIDIA ptxas bug 6132797 fixed in 13.4).
+__device__ __forceinline__ void cp16_l2_ef(void *dst, const void *src, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src), "l"(pol));
+#else
+    (void)pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src));
+#endif
+}

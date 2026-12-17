@@ -8,8 +8,9 @@ namespace {
 // The block sums go through shared memory and lane c adds column c's in block order (the same additions
 // as the one-column kernel's shuffle loop, without every lane repeating them for every column). The
 // staged inputs take dynamic shared memory sized for the launch's widest matrix.
-__global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
+__global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k, int l2_on) {
     pdl_wait();
+    const uint64_t pol = l2_pol_ef(l2_on);
     __shared__ uint2 stage[8][68];
     __shared__ float fp4[16];
     __shared__ float ps[8][kCols][33];  // each warp's block sums by column, padded so lanes hit distinct banks
@@ -28,7 +29,7 @@ __global__ void k_gemv_mxfp4_c(MxCols b, int rows, int k) {
         const int words = min(32, nblk - kb0) * 17 / 8;
 #pragma unroll
         for (int t = 0; t < 3; t++)
-            if (lane + 32 * t < words) next[t] = __ldcs(src + lane + 32 * t);
+            if (lane + 32 * t < words) next[t] = ld_u2_ef(src + lane + 32 * t, pol);
     };
     load(0);
     for (int kb0 = 0; kb0 < nblk; kb0 += 32) {
@@ -118,8 +119,9 @@ __device__ __forceinline__ void mx_cut(const uint4 &a, const uint4 &b, int o, ui
 // using it makes the driver take about 1.1 GiB of memory, out of the expert cache's headroom (scalesm ssm5 / ssm6, 2026-11-16). (On host NUMA memory, which the GPU's L2 does not keep,
 // the byte loads cost 12-23%; on device memory this is 2-6% faster as well: hostnuma, 2026-11-16.)
 template <int G, int R, bool S = false, bool A8 = false, bool F = false, bool SM = false>
-__global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b, int rows, int k) {
+__global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b, int rows, int k, int l2_on) {
     constexpr int NB = 32 / G, NA = (G * R * kCols + 31) / 32, XQ = R == 1 ? kCols * NB * 8 / 256 : 0;
+    const uint64_t pol = l2_pol_ef(l2_on);
     __shared__ float fp4[16];
     __shared__ float ps[8][R * kCols][33];  // the block sums by row and column, lane-indexed, padded against bank conflicts
     extern __shared__ __align__(16) float xs[];  // [ncol][NB * 36]: the columns' current chunk, blocks padded to 36
@@ -154,7 +156,7 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
                     const uint2 t = __ldg((const uint2 *)(q + 1));
                     hx = t.x, hy = t.y;
                 }
-                if (on) nx[r][0] = make_uint4(a.z, a.w, hx, hy), ns[r] = __ldcs(srow[r] + kb0);
+                if (on) nx[r][0] = make_uint4(a.z, a.w, hx, hy), ns[r] = ld_u8_ef(srow[r] + kb0, pol);
             }
             return;
         }
@@ -162,13 +164,13 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
 #pragma unroll
             for (int r = 0; r < R; r++) {
                 if constexpr (S) {
-                    nx[r][0] = __ldcs((const uint4 *)(row[r] + (size_t)kb0 * 16));
-                    if constexpr (!SM) ns[r] = __ldcs(srow[r] + kb0);
+                    nx[r][0] = ld_u4_ef((const uint4 *)(row[r] + (size_t)kb0 * 16), pol);
+                    if constexpr (!SM) ns[r] = ld_u8_ef(srow[r] + kb0, pol);
                 } else {
                     const uintptr_t a = (uintptr_t)(row[r] + (size_t)kb0 * 17);
                     const uint4 *p = (const uint4 *)(a & ~(uintptr_t)15);
                     no[r] = (int)(a & 15);
-                    nx[r][0] = __ldcs(p), nx[r][1] = __ldcs(p + 1);
+                    nx[r][0] = ld_u4_ef(p, pol), nx[r][1] = ld_u4_ef(p + 1, pol);
                 }
             }
     };
@@ -185,7 +187,7 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     load(0);  // weights only: before the previous kernel completes (STBL_PDL)
     if constexpr (SM) {  // the block's scales (weights too), while the codes of chunk 0 are in flight
         const uint4 *sg = (const uint4 *)(b.s[e] + (size_t)blockIdx.x * 8 * G * R * nblk);
-        for (int i = threadIdx.x; i < 8 * G * R * nblk / 16; i += blockDim.x) ((uint4 *)sct)[i] = __ldcs(sg + i);
+        for (int i = threadIdx.x; i < 8 * G * R * nblk / 16; i += blockDim.x) ((uint4 *)sct)[i] = ld_u4_ef(sg + i, pol);
     }
     pdl_wait();
     xload(0);
@@ -323,7 +325,7 @@ static void mx_cv_f(const MxCols &b, int n, int rows, int k, int widest, cudaStr
         attr = true;
     }
     launch(k_gemv_mxfp4_cv<G, R, S, A8, F, SM>, dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float) + extra, st, b,
-           rows, k);
+           rows, k, l2_policy_on());
 }
 template <int G, int R, bool S = false, bool A8 = false>
 static void mx_cv(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
@@ -364,7 +366,7 @@ void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *co
         cudaFuncSetAttribute(k_gemv_mxfp4_c, cudaFuncAttributeMaxDynamicSharedMemorySize, kCols * 32 * 36 * (int)sizeof(float));
         attr = true;
     }
-    launch(k_gemv_mxfp4_c, dim3(GRID(rows, 8), n), 256, smem, st, b, rows, k);
+    launch(k_gemv_mxfp4_c, dim3(GRID(rows, 8), n), 256, smem, st, b, rows, k, l2_policy_on());
 }
 void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, const int *ncol, const float *const *x,
                                 float *const *y, int n, int rows, int k, cudaStream_t st) {

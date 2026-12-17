@@ -9,16 +9,23 @@ constexpr int kAttnHeads = 4;  // heads per k_attn_out block: each kv value load
 __device__ float g_attn_sc[8 * kAttnMax];  // [query (blockIdx.z)][head][pick]
 
 // The rows one query reads, in order (nullptr: none): the list idx into the window cache kv1 (idx < n1) or the
-// compressed cache kv2 (row idx - n1), -1 = none.
+// compressed cache kv2 (row idx - n1), -1 = none. When Kv2Fp4=true, kv2 rows are 288 B packed NVFP4 (tagged bit 0).
+template <bool Kv2Fp4 = false>
 struct AttnList {
     const int *idx;
     int n_idx, n1, d;
-    const float *kv1, *kv2;
+    const float *kv1;
+    const void *kv2;
     __device__ void at(int) {}
     __device__ int count() const { return n_idx; }
     __device__ const float *row(int t) const {
         const int r = idx[t];
-        return r < 0 ? nullptr : r < n1 ? kv1 + (size_t)r * d : kv2 + (size_t)(r - n1) * d;
+        if (r < 0) return nullptr;
+        if (r < n1) return kv1 + (size_t)r * d;
+        if constexpr (Kv2Fp4)
+            return kv_tag_fp4((const uint8_t *)kv2 + (size_t)(r - n1) * ((size_t)(d >> 1) + (size_t)(d >> 4)));
+        else
+            return (const float *)kv2 + (size_t)(r - n1) * d;
     }
     __device__ float *scores(int z) const { return g_attn_sc + (size_t)z * kAttnMax; }
 };
@@ -27,8 +34,11 @@ struct AttnList {
 // stbl_attn_idx builds for it: its nwin = min(w, pos + 1) window slots in slot order, then its npick = min(ktop,
 // (pos + 1) / ratio) picks (none when ratio is 0; codes as AttnList with n1 = w). The window cache still holds the rows
 // from before these positions: a slot that one of them at or before pos wrote last is read from its row of kvs.
+template <bool Kv2Fp4 = false>
 struct AttnBatch {
-    const float *win, *kv2, *kvs;
+    const float *win;
+    const void *kv2;
+    const float *kvs;
     const int *picks, *pos_dev;
     int w, pos0, ktop, ratio, pstride, d;
     int first, pos, nwin, npick;
@@ -48,7 +58,12 @@ struct AttnBatch {
     __device__ const float *row(int t) const {
         if (t < nwin) return slot(t);
         const int r = pk[t - nwin];
-        return r < 0 ? nullptr : r < w ? slot(r) : kv2 + (size_t)(r - w) * d;
+        if (r < 0) return nullptr;
+        if (r < w) return slot(r);
+        if constexpr (Kv2Fp4)
+            return kv_tag_fp4((const uint8_t *)kv2 + (size_t)(r - w) * ((size_t)(d >> 1) + (size_t)(d >> 4)));
+        else
+            return (const float *)kv2 + (size_t)(r - w) * d;
     }
     __device__ float *scores(int z) const { return g_attn_sc + (size_t)z * kAttnMax; }
 };
@@ -79,9 +94,10 @@ __device__ __forceinline__ void warp_sum8(float (&a)[8], int lane) {
 // memory (four 16-byte reads; rows padded to kScQ floats, no bank conflicts), two picks per warp at a time and the trees
 // of 8 heads by warp_sum8: every (head, pick) is the same chain of 16 products from 0 and the same tree as before.
 constexpr int kScQ = 20, kScHB = 16, kScPB = 32, kScSmem = kScHB * 32 * kScQ * 4;
-template <class R, int HB, int PB>
-__global__ void __launch_bounds__(256) k_attn_scores_t(R rows, const float *q, size_t qstride, float scale) {
+template <class R, int HB, int PB, bool Kv2Fp4 = false>
+__global__ void __launch_bounds__(256) k_attn_scores_t(R rows, const float *q, size_t qstride, float scale, int l2_on) {
     pdl_wait();
+    const uint64_t pol = l2_pol_el(l2_on);
     extern __shared__ __align__(16) float qt[];  // [HB][lane][kScQ]: q[h][lane + 32c] at c
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
@@ -101,7 +117,9 @@ __global__ void __launch_bounds__(256) k_attn_scores_t(R rows, const float *q, s
         const float *r0 = rows.row(t), *r1 = t + 1 < t_end ? rows.row(t + 1) : nullptr;
         float v0[16], v1[16];
 #pragma unroll
-        for (int c = 0; c < 16; c++) v0[c] = r0 ? r0[lane + 32 * c] : 0.f, v1[c] = r1 ? r1[lane + 32 * c] : 0.f;
+        for (int c = 0; c < 16; c++)
+            v0[c] = r0 ? kv_load1<Kv2Fp4>(r0, lane + 32 * c, 512, pol) : 0.f,
+            v1[c] = r1 ? kv_load1<Kv2Fp4>(r1, lane + 32 * c, 512, pol) : 0.f;
 #pragma unroll 1
         for (int hb = 0; hb < HB; hb += 8) {
             float a0[8], a1[8];
@@ -187,10 +205,11 @@ __global__ void k_attn_out(float *out, const float *kv1, int n1, const float *kv
 }
 
 // Query blockIdx.z: out + z * ostride, rows and scores as k_attn_scores.
-template <class R>
+template <class R, bool Kv2Fp4 = false>
 __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, size_t ostride, R rows, const float *sink,
-                                                               int d) {
+                                                               int d, int l2_on) {
     pdl_wait();
+    const uint64_t pol = l2_pol_el(l2_on);
     extern __shared__ __align__(16) float sm[];
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
@@ -249,7 +268,7 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, si
         for (; p + 32 <= nl; p += 32) {
             float v[32];
 #pragma unroll
-            for (int u = 0; u < 32; u++) v[u] = row[p + u][i];
+            for (int u = 0; u < 32; u++) v[u] = kv_load1<Kv2Fp4>(row[p + u], i, d, pol);
 #pragma unroll
             for (int u = 0; u < 32; u++) {
                 const float4 q = pr[p + u];
@@ -257,7 +276,7 @@ __global__ void __launch_bounds__(kAttnDims + 32) k_attn_out_list(float *out, si
             }
         }
         for (; p < nl; p++) {
-            const float v = row[p][i];
+            const float v = kv_load1<Kv2Fp4>(row[p], i, d, pol);
             const float4 q = pr[p];
             a[0] += q.x * v, a[1] += q.y * v, a[2] += q.z * v, a[3] += q.w * v;
         }
@@ -276,33 +295,62 @@ void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, cons
                       int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st) {
     // heads * n_idx <= kAttnMax (64 heads, at most window + index_topk + 8 picks)
     // heads % kScoreHeads == 0, d <= 512
-    const AttnList rows{idx, n_idx, n1, d, kv1, kv2};
+    const AttnList<false> rows{idx, n_idx, n1, d, kv1, kv2};
+    const int l2 = l2_policy_on();
     if (!kernels_old() && d == 512 && heads % kScHB == 0)
-        launch(k_attn_scores_t<AttnList, kScHB, kScPB>, dim3(heads / kScHB, GRID(n_idx, kScPB)), 256, kScSmem, st, rows, q, 0, scale);
+        launch(k_attn_scores_t<AttnList<false>, kScHB, kScPB, false>, dim3(heads / kScHB, GRID(n_idx, kScPB)), 256, kScSmem, st, rows, q, 0, scale, l2);
     else
-        launch(k_attn_scores<AttnList>, dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st,
-            rows, q, 0, d, scale);
+        launch(k_attn_scores<AttnList<false>, 16, false>, dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st,
+            rows, q, 0, d, scale, l2);
     // heads % kAttnHeads == 0
     if (kernels_old())
         launch(k_attn_out, dim3(heads / kAttnHeads, GRID(d, 256)), 256, (size_t)(2 * kAttnHeads + 1) * n_idx * sizeof(float), st,
             out, kv1, n1, kv2, idx, n_idx, sink, d);
     else  // smem: scores [4][n_idx], then per listed pick 4 bf16(exp), a row pointer and its index
-        launch(k_attn_out_list<AttnList>, dim3(heads / kAttnHeads, GRID(d, kAttnDims)), kAttnDims + 32,
-                      (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st, out, 0, rows, sink, d);
+        launch(k_attn_out_list<AttnList<false>, false>, dim3(heads / kAttnHeads, GRID(d, kAttnDims)), kAttnDims + 32,
+                      (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st, out, 0, rows, sink, d, l2);
+}
+void stbl_sparse_attn_fp4(float *out, const float *q, const float *kv1, int n1, const void *kv2_fp4, const int *idx,
+                          int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st) {
+    const AttnList<true> rows{idx, n_idx, n1, d, kv1, kv2_fp4};
+    const int l2 = l2_policy_on();
+    if (d == 512 && heads % kScHB == 0)
+        launch(k_attn_scores_t<AttnList<true>, kScHB, kScPB, true>, dim3(heads / kScHB, GRID(n_idx, kScPB)), 256, kScSmem, st, rows, q, 0, scale, l2);
+    else
+        launch(k_attn_scores<AttnList<true>, 16, true>, dim3(heads / kScoreHeads, GRID(n_idx, 16)), 256, (size_t)kScoreHeads * d * sizeof(float), st,
+            rows, q, 0, d, scale, l2);
+    launch(k_attn_out_list<AttnList<true>, true>, dim3(heads / kAttnHeads, GRID(d, kAttnDims)), kAttnDims + 32,
+                  (size_t)n_idx * (kAttnHeads * 4 + 16 + 8 + 4), st, out, 0, rows, sink, d, l2);
 }
 void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                         const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
                         int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
-    const AttnBatch rows{win, kv2, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
+    const AttnBatch<false> rows{win, kv2, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
     const size_t qd = (size_t)heads * d;
+    const int l2 = l2_policy_on();
     if (!kernels_old() && d == 512 && heads % kScHB == 0)
-        launch(k_attn_scores_t<AttnBatch, kScHB, kScPB>, dim3(heads / kScHB, GRID(n_idx_max, kScPB), n), 256, kScSmem, st,
-            rows, q, qd, scale);
+        launch(k_attn_scores_t<AttnBatch<false>, kScHB, kScPB, false>, dim3(heads / kScHB, GRID(n_idx_max, kScPB), n), 256, kScSmem, st,
+            rows, q, qd, scale, l2);
     else
-        launch(k_attn_scores<AttnBatch>, dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st,
-            rows, q, qd, d, scale);
-    launch(k_attn_out_list<AttnBatch>, dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
-                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st, out, qd, rows, sink, d);
+        launch(k_attn_scores<AttnBatch<false>, 16, false>, dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st,
+            rows, q, qd, d, scale, l2);
+    launch(k_attn_out_list<AttnBatch<false>, false>, dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
+                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st, out, qd, rows, sink, d, l2);
+}
+void stbl_sparse_attn_n_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
+                            const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
+                            int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
+    const AttnBatch<true> rows{win, kv2_fp4, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
+    const size_t qd = (size_t)heads * d;
+    const int l2 = l2_policy_on();
+    if (d == 512 && heads % kScHB == 0)
+        launch(k_attn_scores_t<AttnBatch<true>, kScHB, kScPB, true>, dim3(heads / kScHB, GRID(n_idx_max, kScPB), n), 256, kScSmem, st,
+            rows, q, qd, scale, l2);
+    else
+        launch(k_attn_scores<AttnBatch<true>, 16, true>, dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st,
+            rows, q, qd, d, scale, l2);
+    launch(k_attn_out_list<AttnBatch<true>, true>, dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
+                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st, out, qd, rows, sink, d, l2);
 }
 
 }  // extern "C"

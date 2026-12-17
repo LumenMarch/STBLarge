@@ -6,8 +6,8 @@
 namespace {
 
 __global__ void k_gemv_bf16(float *y, const __nv_bfloat16 *w, const float *x, int rows, int k, int round_out,
-                            int group_rows) {
-    gemv_bf16(y, w, x, rows, k, round_out, group_rows, blockIdx.x);
+                            int group_rows, int l2_on) {
+    gemv_bf16(y, w, x, rows, k, round_out, group_rows, blockIdx.x, l2_on);
 }
 
 }  // namespace
@@ -16,7 +16,7 @@ extern "C" {
 
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
                     cudaStream_t st) {
-    launch(k_gemv_bf16, GRID(rows, 8), 256, 0, st, y, (const __nv_bfloat16 *)w, x, rows, k, round_out, group_rows);
+    launch(k_gemv_bf16, GRID(rows, 8), 256, 0, st, y, (const __nv_bfloat16 *)w, x, rows, k, round_out, group_rows, l2_policy_on());
 }
 
 }  // extern "C"

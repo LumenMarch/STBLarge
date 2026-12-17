@@ -11,15 +11,15 @@ namespace {
 
 template <int NC>
 __global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv(float *y, const uint8_t *w, const uint8_t *scale, const float *x,
-                                                        int rows, int k, int round_out) {
+                                                        int rows, int k, int round_out, int l2_on) {
     __shared__ CvSmem<NC> sm;
-    gemv_fp8_cv<NC>(sm, y, w, scale, x, rows, k, round_out, blockIdx.x);
+    gemv_fp8_cv<NC>(sm, y, w, scale, x, rows, k, round_out, blockIdx.x, l2_on);
 }
 template <int NC>
-__global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv_m(GemvM g, const float *x, int k) {
+__global__ void __launch_bounds__(256, 2) k_gemv_fp8_cv_m(GemvM g, const float *x, int k, int l2_on) {
     __shared__ CvSmem<NC> sm;
     const GemvSel m = gm_pick(g);
-    gemv_fp8_cv<NC>(sm, m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
+    gemv_fp8_cv<NC>(sm, m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx, l2_on);
 }
 
 // The block's 8 rows share each 32-block chunk of the n inputs, staged in shared memory (each 32-value
@@ -213,10 +213,11 @@ constexpr int wv_smem(int threads) {  // dynamic shared memory of a launch: per 
 
 template <int NC, typename W>  // W: uint8_t (FP8 with scales) or __nv_bfloat16
 __device__ __forceinline__ void gemv_wv(float *y, const W *w, const uint8_t *scale, const float *x, size_t xs, int rows, int k,
-                                        int round_out, int group_rows, int bx) {
+                                        int round_out, int group_rows, int bx, int l2_on) {
     constexpr int WT = sizeof(W);              // words per thread per block
     constexpr int T = kWvT, P = T * WT + 4;     // words per thread column in shared memory (no bank conflicts)
     constexpr int NL = T * 32 * WT / 512;       // 16-byte loads per lane per row per stage
+    const uint64_t pol = l2_pol_mat(l2_on, (size_t)rows * k * WT);
     extern __shared__ __align__(16) uint32_t wv_sm[];
     const int lane = threadIdx.x & 31, g = lane / 8, j = lane & 7;
     const int rb = (bx * (blockDim.x / 32) + threadIdx.x / 32) * 4;
@@ -232,7 +233,7 @@ __device__ __forceinline__ void gemv_wv(float *y, const W *w, const uint8_t *sca
         for (int q = 0; q < 4; q++)
 #pragma unroll
             for (int i = 0; i < NL; i++)
-                nx[q][i] = __ldcs((const uint4 *)(w0 + ((size_t)q * k + t0 * 32) * WT) + lane + 32 * i);
+                nx[q][i] = ld_u4_l2((const uint4 *)(w0 + ((size_t)q * k + t0 * 32) * WT) + lane + 32 * i, pol);
     };
     float acc[NC][4] = {};
     load(0);  // weights only: before the previous kernel completes (STBL_PDL)
@@ -295,21 +296,21 @@ __device__ __forceinline__ void gemv_wv(float *y, const W *w, const uint8_t *sca
 }
 template <int NC, typename W>
 __global__ void __launch_bounds__(256, 2) k_gemv_wv(float *y, const W *w, const uint8_t *scale, const float *x,
-                                                         size_t xs, int rows, int k, int round_out, int group_rows) {
-    gemv_wv<NC, W>(y, w, scale, x, xs, rows, k, round_out, group_rows, blockIdx.x);
+                                                         size_t xs, int rows, int k, int round_out, int group_rows, int l2_on) {
+    gemv_wv<NC, W>(y, w, scale, x, xs, rows, k, round_out, group_rows, blockIdx.x, l2_on);
 }
 template <int NC, typename W>
-__global__ void __launch_bounds__(256, 2) k_gemv_wv_m(GemvM g, const float *x, size_t xs, int k) {
+__global__ void __launch_bounds__(256, 2) k_gemv_wv_m(GemvM g, const float *x, size_t xs, int k, int l2_on) {
     const GemvSel m = gm_pick(g);
-    gemv_wv<NC, W>(m.y, (const W *)m.w, m.s, x, xs, m.rows, k, m.round_out, 0, m.bx);
+    gemv_wv<NC, W>(m.y, (const W *)m.w, m.s, x, xs, m.rows, k, m.round_out, 0, m.bx, l2_on);
 }
-__global__ void k_gemv_fp8_m(GemvM g, const float *x, int k) {
+__global__ void k_gemv_fp8_m(GemvM g, const float *x, int k, int l2_on) {
     const GemvSel m = gm_pick(g);
-    gemv_fp8(m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx);
+    gemv_fp8(m.y, (const uint8_t *)m.w, m.s, x, m.rows, k, m.round_out, m.bx, l2_on);
 }
-__global__ void k_gemv_bf16_m(GemvM g, const float *x, int k) {
+__global__ void k_gemv_bf16_m(GemvM g, const float *x, int k, int l2_on) {
     const GemvSel m = gm_pick(g);
-    gemv_bf16(m.y, (const __nv_bfloat16 *)m.w, x, m.rows, k, m.round_out, 0, m.bx);
+    gemv_bf16(m.y, (const __nv_bfloat16 *)m.w, x, m.rows, k, m.round_out, 0, m.bx, l2_on);
 }
 
 }  // namespace
@@ -322,9 +323,9 @@ static bool wv_ok(const void *w, const void *s, const float *x, size_t xs, int r
 template <typename W>
 static void gemv_wv(float *y, const W *w, const uint8_t *s, const float *x, size_t xs, int rows, int k, int round_out,
                     int group_rows, int n, cudaStream_t st) {
-    const int threads = rows >= 4096 ? 256 : 64, smem = wv_smem<W>(threads);
+    const int threads = rows >= 4096 ? 256 : 64, smem = wv_smem<W>(threads), l2 = l2_policy_on();
     switch (n) {
-#define WV(c) case c: launch(k_gemv_wv<c, W>, GRID(rows, threads / 8), threads, smem, st, y, w, s, x, xs, rows, k, round_out, group_rows); break;
+#define WV(c) case c: launch(k_gemv_wv<c, W>, GRID(rows, threads / 8), threads, smem, st, y, w, s, x, xs, rows, k, round_out, group_rows, l2); break;
         WV(1) WV(2) WV(3) WV(4) WV(5) WV(6) WV(7) WV(8)
 #undef WV
     }
@@ -336,9 +337,10 @@ void stbl_gemv_fp8_n(float *y, const void *w, const void *scale, const float *x,
                      cudaStream_t st) {
     if (n == 1) return stbl_gemv_fp8(y, w, scale, x, rows, k, round_out, st);
     const uint8_t *wb = (const uint8_t *)w, *sb = (const uint8_t *)scale;
+    const int l2 = l2_policy_on();
     if (!kernels_old(2)) {
         switch (n) {
-#define FP8C(c) case c: launch(k_gemv_fp8_cv<c>, GRID(rows, 16), 256, 0, st, y, wb, sb, x, rows, k, round_out); break;
+#define FP8C(c) case c: launch(k_gemv_fp8_cv<c>, GRID(rows, 16), 256, 0, st, y, wb, sb, x, rows, k, round_out, l2); break;
             FP8C(2) FP8C(3) FP8C(4) FP8C(5) FP8C(6) FP8C(7) FP8C(8)
 #undef FP8C
         }
@@ -374,21 +376,21 @@ int stbl_gemv_multi(int fp8, int nm, float *const *y, const void *const *w, cons
         g.rows[i] = rows[i], g.round_out[i] = round_out[i], g.b0[i + 1] = g.b0[i] + GRID(rows[i], per);
     }
     for (int i = nm + 1; i < 4; i++) g.b0[i] = g.b0[nm];
-    const int nb = g.b0[nm];
+    const int nb = g.b0[nm], l2 = l2_policy_on();
     if (fp8 && n == 1) {
-        launch(k_gemv_fp8_m, nb, 256, 0, st, g, x, k);
+        launch(k_gemv_fp8_m, nb, 256, 0, st, g, x, k, l2);
     } else if (fp8) {
         switch (n) {
-#define FP8M(c) case c: launch(k_gemv_fp8_cv_m<c>, nb, 256, 0, st, g, x, k); break;
+#define FP8M(c) case c: launch(k_gemv_fp8_cv_m<c>, nb, 256, 0, st, g, x, k, l2); break;
             FP8M(2) FP8M(3) FP8M(4) FP8M(5) FP8M(6) FP8M(7) FP8M(8)
 #undef FP8M
         }
     } else if (n == 1) {
-        launch(k_gemv_bf16_m, nb, 256, 0, st, g, x, k);
+        launch(k_gemv_bf16_m, nb, 256, 0, st, g, x, k, l2);
     } else {
         const int smem = wv_smem<__nv_bfloat16>(threads);
         switch (n) {
-#define WVM(c) case c: launch(k_gemv_wv_m<c, __nv_bfloat16>, nb, threads, smem, st, g, x, xs, k); break;
+#define WVM(c) case c: launch(k_gemv_wv_m<c, __nv_bfloat16>, nb, threads, smem, st, g, x, xs, k, l2); break;
             WVM(2) WVM(3) WVM(4) WVM(5) WVM(6) WVM(7) WVM(8)
 #undef WVM
         }

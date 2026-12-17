@@ -72,9 +72,14 @@ void index_pick(stbl_model *m, int il, int j, int comp_len) {
     int *picks = ds_of(m)->picks + (size_t)j * ds_of(c)->index_topk;
     ds_of(m)->npick[j] = k;
     const bool host = ds_of(c)->cand_layer >= 0 && m->pos + j + 1 > (int64_t)ds_of(c)->cand_blocks * ds_of(c)->cand_block;
-    if (comp_len > k || host)
-        stbl_index_score(ds_of(m)->idx_score, ds_of(m)->idx_q + (size_t)j * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, ds_of(m)->idx_w + (size_t)j * ds_of(c)->ih,
-                         comp_len, ds_of(c)->ih, ds_of(c)->idim, m->st);
+    if (comp_len > k || host) {
+        if (ds_of(m)->kv_fp4)
+            stbl_index_score_fp4(ds_of(m)->idx_score, ds_of(m)->idx_q + (size_t)j * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, ds_of(m)->idx_w + (size_t)j * ds_of(c)->ih,
+                                 comp_len, ds_of(c)->ih, ds_of(c)->idim, m->st);
+        else
+            stbl_index_score(ds_of(m)->idx_score, ds_of(m)->idx_q + (size_t)j * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k, ds_of(m)->idx_w + (size_t)j * ds_of(c)->ih,
+                             comp_len, ds_of(c)->ih, ds_of(c)->idim, m->st);
+    }
     if (!host) {
         stbl_index_topk(picks, ds_of(m)->idx_score, comp_len, k, ds_of(c)->window, m->st);
         return;
@@ -121,15 +126,26 @@ void index_batch(stbl_model *m, int il, int n) {
         if (!ds_of(m)->ib_keep) throw std::runtime_error("no candidate buffers");
         int maxl = 0;
         for (int j = 0; j < n; j++) maxl = std::max(maxl, mh[j] ? std::min(nh[j], ds_of(c)->cand_blocks * ds_of(c)->cand_block) : nh[j]);
-        stbl_pf_index_cand(ds_of(m)->picks, ds_of(c)->index_topk, ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd, md, ds_of(m)->ib_keep,
-                           ds_of(m)->ib_ldk, ds_of(m)->ib_cpicks, ds_of(m)->ib_nb, maxl, n, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih, ds_of(c)->index_topk, ds_of(c)->window,
-                           m->st);
+        if (ds_of(m)->kv_fp4)
+            stbl_pf_index_cand_fp4(ds_of(m)->picks, ds_of(c)->index_topk, ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd, md, ds_of(m)->ib_keep,
+                                   ds_of(m)->ib_ldk, ds_of(m)->ib_cpicks, ds_of(m)->ib_nb, maxl, n, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih, ds_of(c)->index_topk, ds_of(c)->window,
+                                   m->st);
+        else
+            stbl_pf_index_cand(ds_of(m)->picks, ds_of(c)->index_topk, ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd, md, ds_of(m)->ib_keep,
+                               ds_of(m)->ib_ldk, ds_of(m)->ib_cpicks, ds_of(m)->ib_nb, maxl, n, ds_of(c)->cand_block, ds_of(c)->cand_blocks, ds_of(c)->ih, ds_of(c)->index_topk, ds_of(c)->window,
+                               m->st);
         return;
     }
     if (maxn > ds_of(c)->index_topk) {
-        if (!(!m->dump_attn && ds_of(c)->idim == 128 &&
-              stbl_pf_sm121_index_score(ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd,
-                                        maxn, ds_of(c)->ih, n, m->st)))
+        if (ds_of(m)->kv_fp4) {
+            if (!(!m->dump_attn && ds_of(c)->idim == 128 &&
+                  stbl_pf_sm121_index_score_fp4(ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd,
+                                                maxn, ds_of(c)->ih, n, m->st)))
+                (ds_of(m)->idx_share && n > 1 ? stbl_pf_index_score_q_fp4 : stbl_pf_index_score_fp4)(
+                    ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd, maxn, ds_of(c)->ih, n, m->st);
+        } else if (!(!m->dump_attn && ds_of(c)->idim == 128 &&
+                     stbl_pf_sm121_index_score(ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd,
+                                               maxn, ds_of(c)->ih, n, m->st)))
             (ds_of(m)->idx_share && n > 1 ? stbl_pf_index_score_q : stbl_pf_index_score)(ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd,
                                                                                   maxn, ds_of(c)->ih, n, m->st);
     }
@@ -230,9 +246,14 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
             const int rs = ratio ? pick_ratio(c, il) : 0, last = (int)m->pos + n - 1;
             const int nmax = m->graph_now ? ds_of(c)->window + (ratio ? ds_of(c)->index_topk : 0)
                                           : std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(ds_of(c)->index_topk, (last + 1) / rs) : 0);
-            stbl_sparse_attn_n(ds_of(m)->o, ds_of(m)->q, ds_of(l)->win_kv, ds_of(c)->window, ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv, ds_of(m)->kvs,
-                               ds_of(m)->picks, ds_of(c)->index_topk, ds_of(c)->index_topk, rs, pd, (int)m->pos, n, nmax, ds_of(l)->sinks, ds_of(c)->heads,
-                               ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)), m->st);
+            if (ratio && ds_of(m)->kv_fp4)
+                stbl_sparse_attn_n_fp4(ds_of(m)->o, ds_of(m)->q, ds_of(l)->win_kv, ds_of(c)->window, ds_of(m->L[owner_of(c, il)])->comp_kv, ds_of(m)->kvs,
+                                       ds_of(m)->picks, ds_of(c)->index_topk, ds_of(c)->index_topk, rs, pd, (int)m->pos, n, nmax, ds_of(l)->sinks, ds_of(c)->heads,
+                                       ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)), m->st);
+            else
+                stbl_sparse_attn_n(ds_of(m)->o, ds_of(m)->q, ds_of(l)->win_kv, ds_of(c)->window, ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv, ds_of(m)->kvs,
+                                   ds_of(m)->picks, ds_of(c)->index_topk, ds_of(c)->index_topk, rs, pd, (int)m->pos, n, nmax, ds_of(l)->sinks, ds_of(c)->heads,
+                                   ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)), m->st);
             stbl_win_write(ds_of(l)->win_kv, ds_of(c)->window, ds_of(m)->kvs, m->batch_n > 1 ? ds_of(l)->undo_win : nullptr,
                            pd, (int)m->pos, n, ds_of(c)->head_dim, m->st);
         }
@@ -259,8 +280,9 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
         if (ratio) {
             const int comp_len = (pos + 1) / ratio;
             bool have_latent = false;
-            // the latent and the index key are built in place in their cache rows
-            float *lat = ds_of(l)->kv_source ? ds_of(l)->comp_kv + (size_t)(pos / ratio) * ds_of(c)->head_dim : nullptr;
+            const bool fp4 = ds_of(m)->kv_fp4;
+            // the latent and the index key are built in place (FP32) or in lat_tmp/key_tmp then packed (STBL_KV_FP4)
+            float *lat = ds_of(l)->kv_source ? (fp4 ? ds_of(m)->lat_tmp : ds_of(l)->comp_kv + (size_t)(pos / ratio) * ds_of(c)->head_dim) : nullptr;
             if (ds_of(l)->kv_source) {  // Compressor
                 if (ratio == 1) {
                     stbl_rms_norm(lat, ds_of(m)->compk + (size_t)j * ds_of(c)->head_dim, ds_of(l)->comp_norm, 1, ds_of(c)->head_dim, c.eps, m->st);
@@ -281,11 +303,12 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
             const float *lat_cs = ds_of(m)->rope_comp + (size_t)(pos + 1 - ratio) * ds_of(c)->rope;
             if (ds_of(l)->index_source) {
                 if (have_latent) {  // index keys from the latent before its RoPE
-                    float *key = ds_of(l)->idx_k + (size_t)(pos / ratio) * ds_of(c)->idim;
+                    float *key = fp4 ? ds_of(m)->key_tmp : ds_of(l)->idx_k + (size_t)(pos / ratio) * ds_of(c)->idim;
                     gemv(m, ds_of(l)->idx_wk, m->t0, lat, true);
                     stbl_rms_norm(key, m->t0, ds_of(l)->idx_k_norm, 1, ds_of(c)->idim, c.eps, m->st);
                     stbl_rope(key, lat_cs, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
-                    stbl_act_quant_fp4(key, ds_of(c)->idim, 32, 0, m->st);
+                    if (fp4) stbl_pack_mxfp4_rows((uint8_t *)ds_of(l)->idx_k + (size_t)(pos / ratio) * kDsIdxKFp4Bytes, key, 1, ds_of(c)->idim, m->st);
+                    else stbl_act_quant_fp4(key, ds_of(c)->idim, 32, 0, m->st);
                 }
                 if (ib) ds_of(m)->npick[j] = std::min(ds_of(c)->index_topk, comp_len);  // the picks after the loop
                 else if (comp_len == 0) ds_of(m)->npick[j] = 0;
@@ -293,7 +316,8 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
             }
             if (have_latent) {
                 stbl_rope(lat, lat_cs, 1, ds_of(c)->head_dim, ds_of(c)->rope, 0, m->st);
-                stbl_act_quant_fp4(lat, ds_of(c)->head_dim, 16, 1, m->st);
+                if (fp4) stbl_pack_nvfp4_rows((uint8_t *)ds_of(l)->comp_kv + (size_t)(pos / ratio) * kDsCompKvFp4Bytes, lat, 1, ds_of(c)->head_dim, m->st);
+                else stbl_act_quant_fp4(lat, ds_of(c)->head_dim, 16, 1, m->st);
             }
         }
         const int npick = ratio ? ds_of(m)->npick[j] : 0;
@@ -303,9 +327,14 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
         }
         int *aidx = ds_of(m)->attn_idx + (size_t)j * (ds_of(c)->window + ds_of(c)->index_topk + 8);
         stbl_attn_idx(aidx, nwin, ds_of(m)->picks + (size_t)j * ds_of(c)->index_topk, npick, m->st);
-        stbl_sparse_attn(ds_of(m)->o + (size_t)j * qd, ds_of(m)->q + (size_t)j * qd, ds_of(l)->win_kv, ds_of(c)->window, comp_kv ? comp_kv : ds_of(l)->win_kv,
-                         aidx, nwin + npick, ds_of(l)->sinks, ds_of(c)->heads, ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)),
-                         m->st);
+        if (comp_kv && ds_of(m)->kv_fp4)
+            stbl_sparse_attn_fp4(ds_of(m)->o + (size_t)j * qd, ds_of(m)->q + (size_t)j * qd, ds_of(l)->win_kv, ds_of(c)->window, comp_kv,
+                                 aidx, nwin + npick, ds_of(l)->sinks, ds_of(c)->heads, ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)),
+                                 m->st);
+        else
+            stbl_sparse_attn(ds_of(m)->o + (size_t)j * qd, ds_of(m)->q + (size_t)j * qd, ds_of(l)->win_kv, ds_of(c)->window, comp_kv ? comp_kv : ds_of(l)->win_kv,
+                             aidx, nwin + npick, ds_of(l)->sinks, ds_of(c)->heads, ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)),
+                             m->st);
     }
     if (ib) index_batch(m, il, n);
 }

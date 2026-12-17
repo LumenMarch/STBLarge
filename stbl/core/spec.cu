@@ -35,6 +35,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             for (int e = 0; e < m->nw_stride; e++)
                 m->nw_have[(size_t)L * m->nw_stride + e] = resident(m, (uint64_t)(c.layers + L) << 32 | (uint32_t)e);
     }
+    if (shift == 0) m->recipe->draft_engram_prefetch(m, 0, token);
     dr->blocks(m, token, n, shift);
     m->nw_on = false;
     auto head = [&] {
@@ -121,6 +122,9 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         // STBL_DS_SCREEN: logits hold the MXFP4 copy's scores until a position has too many candidates (then the full head)
         bool exact = !(dh.q4 && (V == c.vocab || serial));
         const float *bias = nullptr;
+        const bool gcouple_on = m->draft_T > 0.0 && m->draft_gcouple > 0.0;
+        const float gc_invT = gcouple_on ? (float)(1.0 / m->draft_T) : 1.0f;
+        const float gc_scale = gcouple_on ? (float)m->draft_gcouple : 0.0f;
         auto step = [&](int k) {  // draft k: (with the first, the output head,) the bias, argmax and the next context
             const auto t0 = clk::now();
             steps++;
@@ -150,8 +154,22 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
                 stbl_gemv_fp8_n(m->logits, dh.head8, dh.head8_s, m->xq, V, c.dim, 0, n, m->st);
             }
             bias = dr->bias(m);
+            const int64_t gpos = m->draft_pos0 + shift + k;
             auto pick = [&] {
-                if (exact)
+                if (gcouple_on) {
+                    if (exact)
+                        stbl_argmax2_add_gumbel(dh.ids + k, dh.top2 + 2 * k, m->logits + (size_t)k * V, bias, V,
+                                                gpos, m->draft_seed, m->draft_choice, gc_invT, gc_scale, dh.pv, dh.pi, dh.pv2, m->st);
+                    else if (dh.head6 && V < c.vocab)
+                        stbl_ds_screen_v_gumbel(dh.ids + k, dh.top2 + 2 * k, dh.cnt + k, m->logits + (size_t)k * V, bias, dh.cb, dh.head6,
+                                                m->xq + (size_t)k * c.dim, dh.xnorm + k, dh.screen_c, V, c.vocab, c.dim, kScreenCap, dh.scr,
+                                                gpos, m->draft_seed, m->draft_choice, gc_invT, gc_scale, m->st);
+                    else
+                        stbl_ds_screen_gumbel(dh.ids + k, dh.top2 + 2 * k, dh.cnt + k, m->logits + (size_t)k * V, bias, dh.cb,
+                                              dh.head6 ? dh.head6 : dh.head8, dh.head6 ? nullptr : dh.head8_s, m->xq + (size_t)k * c.dim,
+                                              dh.xnorm + k, dh.screen_c, V, c.dim, kScreenCap, dh.scr,
+                                              gpos, m->draft_seed, m->draft_choice, gc_invT, gc_scale, m->st);
+                } else if (exact)
                     stbl_argmax2_add(dh.ids + k, dh.top2 + 2 * k, m->logits + (size_t)k * V, bias, V, dh.pv, dh.pi, dh.pv2, m->st);
                 else if (dh.head6 && V < c.vocab)
                     stbl_ds_screen_v(dh.ids + k, dh.top2 + 2 * k, dh.cnt + k, m->logits + (size_t)k * V, bias, dh.cb, dh.head6,
@@ -170,7 +188,11 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
             float cv[2];
             if (!exact) CK(cudaMemcpyAsync(&cnt, dh.cnt + k, 4, cudaMemcpyDeviceToHost, m->st));
             if (!exact && dh.chk) {
-                stbl_argmax2_add(dh.chk_id, (float *)(dh.chk_id + 2), dh.chk + (size_t)k * V, bias, V, dh.pv, dh.pi, dh.pv2, m->st);
+                if (gcouple_on)
+                    stbl_argmax2_add_gumbel(dh.chk_id, (float *)(dh.chk_id + 2), dh.chk + (size_t)k * V, bias, V,
+                                            gpos, m->draft_seed, m->draft_choice, gc_invT, gc_scale, dh.pv, dh.pi, dh.pv2, m->st);
+                else
+                    stbl_argmax2_add(dh.chk_id, (float *)(dh.chk_id + 2), dh.chk + (size_t)k * V, bias, V, dh.pv, dh.pi, dh.pv2, m->st);
                 CK(cudaMemcpyAsync(&cid, dh.chk_id, 4, cudaMemcpyDeviceToHost, m->st));
                 CK(cudaMemcpyAsync(cv, dh.chk_id + 2, 8, cudaMemcpyDeviceToHost, m->st));
             }
@@ -187,8 +209,9 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
                     CK(cudaStreamSynchronize(m->st));
                 }
             }
-            if (m->leaf)  // core/leaf.h: draft k's runner-up id, before the next step's screen reuses its scratch
+            if (m->leaf && !(gcouple_on && exact))  // core/leaf.h: draft k's runner-up id, before the next step's screen reuses its scratch
                 stbl_leaf_id2(m->leaf, k, exact, m->logits + (size_t)k * V, bias, V, dh.scr, kScreenCap, dh.cnt + k, dh.top2 + 2 * k, dh.ids + k, m->st);
+            if (shift == 0 && k + 1 < kMaxPos) m->recipe->draft_engram_prefetch(m, k + 1, id[k]);
             double &avg = k == 0 ? m->dc_hm : m->dc_m;
             avg = 0.9 * avg + 0.1 * since(t0);
         };
@@ -207,7 +230,7 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
                 break;
             }
             if (mg) step(k);
-            const double mgn = mg ? hv[R] - hv[R + 1] : 0.0, p = p_right(k, conf[k], mgn);
+            const double mgn = mg ? (hv[R] - hv[R + 1]) * (gcouple_on ? m->draft_T : 1.0) : 0.0, p = p_right(k, conf[k], mgn);
             if (m->leaf) stbl_leaf_note(m->leaf, k, p, mgn);
             acc *= p;
             tokens += acc;
@@ -239,13 +262,18 @@ int draft(stbl_model *m, int token, int *ids, float *conf, const DraftRule *rule
         return nv;
     }
     if (m->dsguess > 0 || m->costlog) dr->probe(m, n);  // (experimental: STBL_DSGUESS, STBL_COSTLOG)
+    const bool gcouple_on_eager = m->draft_T > 0.0 && m->draft_gcouple > 0.0;
     for (int k = 0; k < n; k++) {  // on the device: the bias of the previous token's context, then argmax
         if (k == 0) dr->ctx_token(m, token);
         else dr->ctx_draft(m, dh.ids + k - 1);
         if (serial) dr->head_input(m, k), head1(k, c.vocab);
         CK(cudaMemcpyAsync(dh.ctxs + (size_t)k * R, dr->ctx_dev(), R * 4, cudaMemcpyDeviceToDevice, m->st));
         const float *bias = dr->bias(m);
-        stbl_argmax_add(dh.ids + k, m->logits + (size_t)k * c.vocab, bias, c.vocab, dh.pv, dh.pi, m->st);
+        if (gcouple_on_eager)
+            stbl_argmax_add_gumbel(dh.ids + k, m->logits + (size_t)k * c.vocab, bias, c.vocab, m->draft_pos0 + shift + k,
+                                   m->draft_seed, m->draft_choice, (float)(1.0 / m->draft_T), (float)m->draft_gcouple, dh.pv, dh.pi, m->st);
+        else
+            stbl_argmax_add(dh.ids + k, m->logits + (size_t)k * c.vocab, bias, c.vocab, dh.pv, dh.pi, m->st);
         if (m->draft_alt) {  // the runner-up of row k + bias, on the host
             const std::vector<float> row = to_host(m, m->logits + (size_t)k * c.vocab, c.vocab), b = to_host(m, bias, c.vocab);
             int b1 = 0, b2 = -1;

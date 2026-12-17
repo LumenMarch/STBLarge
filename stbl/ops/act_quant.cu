@@ -1,6 +1,7 @@
 // split_engine.py: stbl/kernels.cu lines 67-108, moved verbatim (S1 of the generic-engine migration).
 // A compile unit (S10): its kernels and the C entry points that launch them (kernels.h).
 #include "ops/common.cuh"
+#include "ops/fp4_kv.cuh"
 
 namespace {
 
@@ -46,6 +47,50 @@ __global__ void k_round_bf16(float *x, int n) {
     if (i < n) x[i] = bf16r(x[i]);
 }
 
+// Packs `rows` rows of `d` floats into native compact NVFP4 (block=16, E4M3 scales -> d/2 + d/16 B/row = 288 B for d=512).
+// 0-ULP identical to k_act_quant_fp4(..., block=16, e4m3_scale=1). One block of 256 threads per row (d % 32 == 0).
+__global__ void k_pack_nvfp4_rows(uint8_t *__restrict__ dst, const float *__restrict__ src, int d) {
+    pdl_wait();
+    const int row = blockIdx.x;
+    const size_t row_bytes = (size_t)(d >> 1) + (size_t)(d >> 4);
+    uint8_t *out = dst + (size_t)row * row_bytes;
+    const float *in = src + (size_t)row * d;
+    const int lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        const float v = in[i];
+        float a = fabsf(v);
+        for (int o = 8; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        a = fmaxf(a, 6.f * exp2f(-9.f));
+        const __nv_fp8_e4m3 s8(a / 6.f);
+        const float s = (float)s8;
+        const uint8_t nib = fp4_encode_nibble(fminf(fmaxf(v / s, -6.f), 6.f));
+        const uint8_t hi = (uint8_t)__shfl_xor_sync(0xffffffffu, (int)nib, 1);
+        if ((lane & 1) == 0) out[i >> 1] = (uint8_t)(nib | (hi << 4));
+        if ((lane & 15) == 0) out[(d >> 1) + (i >> 4)] = s8.__x;
+    }
+}
+
+// Packs `rows` rows of `d` floats into native compact MXFP4 (block=32, UE8M0 scales -> d/2 + d/32 B/row = 68 B for d=128).
+// 0-ULP identical to k_act_quant_fp4(..., block=32, e4m3_scale=0). One warp per 32-element block.
+__global__ void k_pack_mxfp4_rows(uint8_t *__restrict__ dst, const float *__restrict__ src, int rows, int d) {
+    pdl_wait();
+    const int nblk = d >> 5;
+    const int gb = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (gb >= rows * nblk) return;
+    const int row = gb / nblk, blk = gb % nblk, lane = threadIdx.x & 31;
+    const size_t row_bytes = (size_t)(d >> 1) + (size_t)nblk;
+    uint8_t *out = dst + (size_t)row * row_bytes;
+    const float v = src[(size_t)row * d + blk * 32 + lane];
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    a = fmaxf(a, 6.f * exp2f(-126.f));
+    const float s = pow2_ceil(a * (1.0f / 6.0f));
+    const uint8_t nib = fp4_encode_nibble(fminf(fmaxf(v / s, -6.f), 6.f));
+    const uint8_t hi = (uint8_t)__shfl_xor_sync(0xffffffffu, (int)nib, 1);
+    if ((lane & 1) == 0) out[blk * 16 + (lane >> 1)] = (uint8_t)(nib | (hi << 4));
+    if (lane == 0) out[(d >> 1) + blk] = (uint8_t)((__float_as_uint(s) >> 23) & 0xffu);
+}
+
 }  // namespace
 
 extern "C" {
@@ -58,6 +103,14 @@ void stbl_act_quant_fp8_to(float *dst, const float *src, int n, cudaStream_t st)
 }
 void stbl_act_quant_fp4(float *x, int n, int block, int e4m3_scale, cudaStream_t st) {
     launch(k_act_quant_fp4, GRID(n, 256), 256, 0, st, x, n, block, e4m3_scale);
+}
+void stbl_pack_nvfp4_rows(void *dst, const float *src, int rows, int d, cudaStream_t st) {
+    if (rows <= 0) return;
+    launch(k_pack_nvfp4_rows, rows, 256, 0, st, (uint8_t *)dst, src, d);
+}
+void stbl_pack_mxfp4_rows(void *dst, const float *src, int rows, int d, cudaStream_t st) {
+    if (rows <= 0) return;
+    launch(k_pack_mxfp4_rows, GRID(rows * (d / 32), 8), 256, 0, st, (uint8_t *)dst, src, rows, d);
 }
 void stbl_round_bf16(float *x, int n, cudaStream_t st) { launch(k_round_bf16, GRID(n, 256), 256, 0, st, x, n); }
 

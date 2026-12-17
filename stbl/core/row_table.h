@@ -31,6 +31,9 @@ struct RowBatch {
     uint64_t align = 512;
     int threads = 64;
     const uint8_t *skip = nullptr;  // optional [n] mask: non-zero positions skip SSD row reads (vision tokens)
+    EngramCache *cache = nullptr;   // optional position-independent RAM hot cache (STBL_ENGRAM_CACHE_MIB)
+    bool cache_fill = true;         // populate cache on prefill misses
+    NvmeKeepalive *keepalive = nullptr;
 };
 
 // A ring read of whole O_DIRECT blocks, and where its bytes go once it has completed.
@@ -40,6 +43,11 @@ struct RowCopy {
     uint32_t len, need;  // need: the bytes the read must return to cover them
     int fd;              // the buffered descriptor, for reading them again
     uint64_t off;
+    uint8_t *row_dst = nullptr;  // base of the full row (264 B) for cache insert
+    uint64_t row_id = 0;
+    int32_t cache_li = -1;
+    uint32_t row_slot = 0;
+    uint8_t nparts = 2;
 };
 
 // An io_uring ring for row reads (only the ring fields of Uring are used); reads are counted per group (DeepSeek: per
@@ -50,6 +58,16 @@ struct RowRing {
     unsigned inflight = 0;
     bool bad = false;
     uint8_t *dio = nullptr;    // O_DIRECT reads: 2 * dio_align bytes per read, nullptr: plain reads (aligned_alloc: freed with the ring)
-    std::vector<RowCopy> cp;   // per read slot (dio)
-    ~RowRing() { free(dio); }
+    std::vector<RowCopy> cp;   // per read slot (dio or cached plain reads)
+    std::vector<uint8_t> part_done;  // per row slot: completed parts counter for cache insertion
+    bool fixed_buf = false;    // IORING_REGISTER_BUFFERS succeeded (IORING_OP_READ_FIXED)
+    bool pad_mod8 = false;     // STBL_ENGRAM_URING_PAD: pad SQE submit count to multiple of 8 (Samsung NVMe IRQ coalescing)
+    uint8_t *pad_buf = nullptr;  // 4 KiB page-aligned scratch for mod-8 dummy reads (fixed buf_index 1)
+    int pad_fd = -1;           // O_DIRECT fd used for dummy offset-0 mod-8 padding reads
+    EngramCache *cache = nullptr;
+    NvmeKeepalive *keepalive = nullptr;
+    ~RowRing() {
+        free(dio);
+        free(pad_buf);
+    }
 };

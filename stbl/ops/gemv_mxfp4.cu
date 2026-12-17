@@ -18,8 +18,9 @@ struct MxBatch {
     const float *x[kMxBatch];
 };
 
-__global__ void k_gemv_mxfp4(MxBatch b, int rows, int k) {
+__global__ void k_gemv_mxfp4(MxBatch b, int rows, int k, int l2_on) {
     pdl_wait();
+    const uint64_t pol = l2_pol_ef(l2_on);
     __shared__ uint2 stage[8][68];
     __shared__ float fp4[16];
     if (threadIdx.x < 16) fp4[threadIdx.x] = kFp4[threadIdx.x];
@@ -36,7 +37,7 @@ __global__ void k_gemv_mxfp4(MxBatch b, int rows, int k) {
     for (int kb0 = 0; kb0 < nblk; kb0 += 32) {
         const int nb = min(32, nblk - kb0), words = nb * 17 / 8;
         const uint2 *src = (const uint2 *)(wr + (size_t)kb0 * 17);
-        for (int i = lane; i < words; i += 32) stage[warp][i] = src[i];
+        for (int i = lane; i < words; i += 32) stage[warp][i] = ld_u2_ef(src + i, pol);
         __syncwarp();
         float bs = 0.f;
         if (lane < nb) {
@@ -75,7 +76,7 @@ void stbl_gemv_mxfp4_batch(float *const *y, const void *const *w, const float *c
                            cudaStream_t st) {
     MxBatch b;
     for (int j = 0; j < n; j++) b.y[j] = y[j], b.w[j] = (const uint8_t *)w[j], b.x[j] = x[j];
-    launch(k_gemv_mxfp4, dim3(GRID(rows, 8), n), 256, 0, st, b, rows, k);
+    launch(k_gemv_mxfp4, dim3(GRID(rows, 8), n), 256, 0, st, b, rows, k, l2_policy_on());
 }
 
 }  // extern "C"

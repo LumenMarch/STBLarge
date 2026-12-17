@@ -2,6 +2,7 @@
 // shapes (ops/prefill_attn.cu instantiates it on its rows).
 #pragma once
 #include "ops/common.cuh"
+#include "ops/fp4_kv.cuh"
 
 namespace {
 
@@ -19,9 +20,10 @@ constexpr int kAttnMax = 64 * 1024;  // heads x picks
 constexpr int kScoreHeads = 8;
 
 // Query blockIdx.z (q + z * qstride; scores at rows.scores(z)) reads the rows `rows` gives for it.
-template <class R, int PB = 16>  // PB picks per block
-__global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, float scale) {
+template <class R, int PB = 16, bool Kv2Fp4 = false>  // PB picks per block
+__global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, float scale, int l2_on = 1) {
     pdl_wait();
+    const uint64_t pol = l2_pol_el(l2_on);
     extern __shared__ float qs[];  // [kScoreHeads][d]
     rows.at(blockIdx.z);
     const int n_idx = rows.count();
@@ -37,7 +39,7 @@ __global__ void k_attn_scores(R rows, const float *q, size_t qstride, int d, flo
         float v[16];  // d <= 512
         if (row)
 #pragma unroll
-            for (int c = 0; c < 16; c++) v[c] = lane + c * 32 < d ? row[lane + c * 32] : 0.f;
+            for (int c = 0; c < 16; c++) v[c] = lane + c * 32 < d ? kv_load1<Kv2Fp4>(row, lane + c * 32, d, pol) : 0.f;
         for (int hh = 0; hh < kScoreHeads; hh++) {
             float a = 0.f;
             if (row)

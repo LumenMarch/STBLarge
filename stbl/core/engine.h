@@ -385,6 +385,13 @@ struct stbl_model {
     // (core/engine_api.cu seq_forward; a slot's own: core/conc.cu). STBL_SEQ_GUARD=0: not refused (a diagnostic).
     bool seq_bad = false, seq_guard = true;
     int test_throw_after = 0;  // STBL_TEST_THROW_AFTER=K: the K-th forward of an entry point runs whole, then fails as if it had thrown
+    // T>0 Gumbel-Max coupled drafting (STBL_DRAFT_GCOUPLE, stbl_draft_sample_ctx):
+    // When active (draft_T > 0 && draft_gcouple > 0), draft k couples argmax with Philox4x64-10 noise
+    // at counter (v/4 + 1, draft_pos0 + k, 0, 0), key (draft_seed, draft_choice), matching serve.py's Sampler.
+    double draft_gcouple_default = 0.0;
+    uint64_t draft_seed = 0, draft_choice = 0;
+    int64_t draft_pos0 = 0;
+    double draft_T = 0.0, draft_gcouple = 0.0;
 };
 
 // The contiguous copy of the LRU order the eviction scan reads (core/evict_scan.cu), and its counts; plain arrays.

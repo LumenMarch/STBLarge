@@ -13,6 +13,8 @@ double stbl_bw_read_us(const void *p, size_t bytes, const void *flush, size_t fl
 // dst = act_quant_fp8(src), out of place.
 void stbl_act_quant_fp8_to(float *dst, const float *src, int n, cudaStream_t st);
 void stbl_act_quant_fp4(float *x, int n, int block, int e4m3_scale, cudaStream_t st);
+void stbl_pack_nvfp4_rows(void *dst, const float *src, int rows, int d, cudaStream_t st);
+void stbl_pack_mxfp4_rows(void *dst, const float *src, int rows, int d, cudaStream_t st);
 void stbl_round_bf16(float *x, int n, cudaStream_t st);
 void stbl_scale_bf16(float *x, float a, int n, cudaStream_t st);
 
@@ -72,6 +74,8 @@ void stbl_hc_post_n(float *out, const float *x, const float *res, const float *p
                     int dim, int n_pos, cudaStream_t st);
 void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, const float *kv2, const int *idx,
                       int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st);
+void stbl_sparse_attn_fp4(float *out, const float *q, const float *kv1, int n1, const void *kv2_fp4, const int *idx,
+                          int n_idx, const float *sink, int heads, int d, float scale, cudaStream_t st);
 // n <= 8 consecutive positions pos0 .. pos0 + n - 1 (pos0 = *pos_dev when given), one launch for all: position j as
 // stbl_attn_idx + stbl_sparse_attn give it once the window slots of positions 0..j are written (q, out [n][heads][d];
 // picks + j * pstride; nwin = min(w, pos + 1), npick = ratio ? min(ktop, (pos + 1) / ratio) : 0), while the window cache
@@ -79,6 +83,9 @@ void stbl_sparse_attn(float *out, const float *q, const float *kv1, int n1, cons
 void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                         const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
                         int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
+void stbl_sparse_attn_n_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
+                            const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
+                            int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
 // kvs row j into window slot (pos0 + j) % w, j < n <= w (pos0 = *pos_dev when given), the slot's old row first to
 // undo + j * d (unless undo is null).
 void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int n, int d,
@@ -155,12 +162,18 @@ void stbl_argmax_add(int *out, const float *row, const float *bias, int n, float
 // 256-entry device scratch too.
 void stbl_argmax2_add(int *out, float *vals, const float *row, const float *bias, int n, float *pv, int *pi, float *pv2,
                       cudaStream_t st);
+void stbl_argmax_add_gumbel(int *out, const float *row, const float *bias, int n, int64_t pos, uint64_t k0, uint64_t k1,
+                            float invT, float gcouple, float *pv, int *pi, cudaStream_t st);
+void stbl_argmax2_add_gumbel(int *out, float *vals, const float *row, const float *bias, int n, int64_t pos, uint64_t k0, uint64_t k1,
+                             float invT, float gcouple, float *pv, int *pi, float *pv2, cudaStream_t st);
 void stbl_hc_mean(float *out, const float *h, int hc, int dim, cudaStream_t st);
 void stbl_engram_rows(float *out, const void *rows, int n_rows, cudaStream_t st);
 void stbl_engram_gate(float *h, const float *kv, const float *qw, const float *kw, int dim, int hc, float eps,
                       cudaStream_t st);
 void stbl_index_score(float *score, const float *q, const float *k, const float *w, int n, int heads, int d,
                       cudaStream_t st);
+void stbl_index_score_fp4(float *score, const float *q, const void *k_fp4, const float *w, int n, int heads, int d,
+                          cudaStream_t st);
 void stbl_compress_pool(float *out, const float *kv, const float *score, int ratio, int width, cudaStream_t st);
 // picks[0..min(n, k)) = offset + indices of the k largest s (lowest index among ties), ascending; s unread if n <= k.
 void stbl_index_topk(int *picks, const float *s, int n, int k, int offset, cudaStream_t st);
@@ -211,9 +224,13 @@ void stbl_pf_engram_gate_masked(float *h, const float *kv, const float *qw, cons
 // stbl_index_score for nq queries (d = 128): query y has n[y] (device) keys, scores at score + y * lds.
 void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                          int heads, int nq, cudaStream_t st);
+void stbl_pf_index_score_fp4(float *score, size_t lds, const float *q, const void *k_fp4, const float *w, const int *n, int max_n,
+                             int heads, int nq, cudaStream_t st);
 // The same scores, each key read once for all nq queries (decode forwards; STBL_IDX_SHARE).
 void stbl_pf_index_score_q(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                            int heads, int nq, cudaStream_t st);
+void stbl_pf_index_score_q_fp4(float *score, size_t lds, const float *q, const void *k_fp4, const float *w, const int *n, int max_n,
+                               int heads, int nq, cudaStream_t st);
 // stbl_index_topk for nq queries.
 void stbl_pf_index_topk(int *picks, int pstride, const float *s, size_t lds, const int *n, int nq, int k, int offset,
                         cudaStream_t st);
@@ -234,6 +251,9 @@ void stbl_pf_cand_mask(float *s, size_t lds, const uint8_t *keep, size_t ldk, co
 void stbl_pf_index_cand(int *picks, int pstride, float *score, size_t lds, const float *q, const float *k, const float *w,
                         const int *n, const int *m, const uint8_t *keep, size_t ldk, int *blist, int *bcnt, int max_l, int nq,
                         int block, int blocks, int heads, int topk, int offset, cudaStream_t st);
+void stbl_pf_index_cand_fp4(int *picks, int pstride, float *score, size_t lds, const float *q, const void *k_fp4, const float *w,
+                            const int *n, const int *m, const uint8_t *keep, size_t ldk, int *blist, int *bcnt, int max_l, int nq,
+                            int block, int blocks, int heads, int topk, int offset, cudaStream_t st);
 // stbl_sparse_attn_n for queries z0 .. z0 + nq - 1 of a chunk at positions first, ...: kvs holds the window rows of the
 // whole chunk, win the rows from before it; sc: nq * stbl_pf_attn_scores_per_query() floats of scratch.
 // _floor masks out sliding-window positions < win_floor (CED decoder tail; 0 = full window).
@@ -243,6 +263,9 @@ void stbl_pf_sparse_attn(float *out, const float *q, const float *win, int w, co
 void stbl_pf_sparse_attn_floor(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                                const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
                                const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st);
+void stbl_pf_sparse_attn_floor_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
+                                   const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq, int n_idx_max,
+                                   const float *sink, int heads, int d, float scale, float *sc, int win_floor, cudaStream_t st);
 size_t stbl_pf_attn_scores_per_query(void);
 // STBL_PF_FAST=4 (ops/pf_tc.cu): stbl_pf_sparse_attn on BF16 MMAs, the same arguments; 0 (nothing queued) for a shape it does not take.
 int stbl_pf_tc_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs, const int *picks, int pstride,
@@ -309,6 +332,12 @@ size_t stbl_ds_screen_scratch(int cap);
 void stbl_ds_screen_v(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *q6,
                       const float *x, const float *xnorm, float c, int rows, int all, int k, int cap, void *scratch,
                       cudaStream_t st);
+void stbl_ds_screen_gumbel(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *w,
+                           const void *scale, const float *x, const float *xnorm, float c, int rows, int k, int cap, void *scratch,
+                           int64_t pos, uint64_t k0, uint64_t k1, float invT, float gcouple, cudaStream_t st);
+void stbl_ds_screen_v_gumbel(int *out, float *vals, int *count, const float *a, const float *bias, const float *cb, const void *q6,
+                             const float *x, const float *xnorm, float c, int rows, int all, int k, int cap, void *scratch,
+                             int64_t pos, uint64_t k0, uint64_t k1, float invT, float gcouple, cudaStream_t st);
 // bf16 copies of fp32 values that are bf16 values, and back (exact).
 void stbl_f32_to_bf16_async(void *out, const float *in, size_t n, cudaStream_t st);
 void stbl_bf16_to_f32_async(float *out, const void *in, size_t n, cudaStream_t st);
@@ -521,9 +550,14 @@ int stbl_pf_sm121_bf16_gemm2(float *y0, const void *w0_bf16, float *y1, const vo
                              const float *x_f32, int rows, int k, int n, cudaStream_t st);
 int stbl_pf_sm121_index_score(float *score, size_t lds, const float *q, const float *k, const float *w,
                               const int *n, int maxn, int heads, int gn, cudaStream_t st);
+int stbl_pf_sm121_index_score_fp4(float *score, size_t lds, const float *q, const void *k_fp4, const float *w,
+                                  const int *n, int maxn, int heads, int gn, cudaStream_t st);
 int stbl_pf_sm121_sparse_attn(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                               const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq,
                               const float *sink, int heads, int d, float scale, int win_floor, cudaStream_t st);
+int stbl_pf_sm121_sparse_attn_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
+                                  const int *picks, int pstride, int ktop, int ratio, int first, int z0, int nq,
+                                  const float *sink, int heads, int d, float scale, int win_floor, cudaStream_t st);
 void stbl_pf_sm121_end(void);
 // STBL_PF_FP8GEMM (pf_fp8gemm.cu; default off): the layer-wise prefill's FP8 128-block linear layers (dot 1) on a tiled tensor-core
 // GEMM. The mode (read once; 0 off, 1 on, 2 check against the current kernel); y + c * ys = W x QA128 column xq + c * xs (floats), n

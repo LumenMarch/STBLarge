@@ -55,6 +55,16 @@ class Tools:
             while tag == par_o:
                 q = text.find(par_c, at)
                 if q < 0:
+                    m = re.match(r'^ name="([^"]*)" string="true">(.*)$', text[at:], flags=re.DOTALL)
+                    if m and m.group(1) not in dict(call["params"]):
+                        key, raw = m.group(1), m.group(2)
+                        close_tag = "<" + par_c
+                        cut = len(raw)
+                        for n in range(min(len(close_tag) - 1, len(raw)), 0, -1):
+                            if raw.endswith(close_tag[:n]):
+                                cut = len(raw) - n
+                                break
+                        call["partial"] = (key, raw[:cut].rstrip("\ufffd"))
                     return calls
                 kv = re.findall(r'^ name="(.*?)" string="(true|false)">(.*?)<$', text[at:q], flags=re.DOTALL)
                 if len(kv) != 1 or kv[0][0] in dict(call["params"]):

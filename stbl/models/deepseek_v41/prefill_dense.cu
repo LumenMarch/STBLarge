@@ -61,6 +61,7 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
     const int erows = (ds_of(m)->eng_ngram - 1) * ds_of(m)->eng_heads, nl = (int)ds_of(m)->eng_layers.size();
     d.eng_done.reset(new std::atomic<uint8_t>[std::max(1, nl * n)]());
     if (nl) {
+        draft_engram_invalidate_ds(m);
         if (ds_of(m)->eng_ring.ur) row_reap(ds_of(m)->eng_ring, -1);
         RowBatch rb;  // STBL_ENG_DIRECT & 1: O_DIRECT
         for (int li = 0; li < nl; li++) rb.tab.push_back(&ds_of(m->L[ds_of(m)->eng_layers[li]])->eng_rows);
@@ -69,6 +70,8 @@ void DsRecipe::pf_begin(stbl_model *m, PfState &p, const int *tokens, int n) {
         rb.rows_of = [](const void *ctx, int li, int64_t q) { return engram_rows((const stbl_model *)ctx, li, (int)q); };
         rb.ctx = m, rb.direct = (ds_of(m)->eng_direct & 1) != 0, rb.align = m->dio_align;
         rb.skip = p.vl_mask.empty() ? nullptr : p.vl_mask.data();
+        if (ds_of(m)->eng_cache.enabled()) rb.cache = &ds_of(m)->eng_cache;
+        if (ds_of(m)->nvme_ka.period_ms > 0) rb.keepalive = &ds_of(m)->nvme_ka;
         d.eng_read = row_batch_read(rb, d.eng_done.get());
     }
     // embedding and the one-hot pre_mix, sub-chunk by sub-chunk into hb (p.tok_dev holds the tokens)
@@ -215,17 +218,20 @@ void DsRecipe::pf_ced_kv(stbl_model *m, PfState &p, int il, int j_skip, int n) {
         }
         pf_linear(m, p, ds_of(l)->comp_wkv, compk + (size_t)j0 * hd, p.xn, sn, true);
         pf_mark(m, p, 1);
-        float *lat = ds_of(l)->comp_kv + (size_t)pos0 * hd;
+        const bool fp4 = ds_of(m)->kv_fp4;
+        float *lat = fp4 ? d.lat : ds_of(l)->comp_kv + (size_t)pos0 * hd;
         stbl_rms_norm(lat, compk + (size_t)j0 * hd, ds_of(l)->comp_norm, sn, hd, c.eps, m->st);
         if (ds_of(l)->index_source) {
-            float *key = ds_of(l)->idx_k + (size_t)pos0 * ds_of(c)->idim;
+            float *key = fp4 ? d.keys : ds_of(l)->idx_k + (size_t)pos0 * ds_of(c)->idim;
             pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, sn, true);
             stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, sn, ds_of(c)->idim, c.eps, m->st);
             stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, pos0, 1, sn, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
-            stbl_act_quant_fp4(key, sn * ds_of(c)->idim, 32, 0, m->st);
+            if (fp4) stbl_pack_mxfp4_rows((uint8_t *)ds_of(l)->idx_k + (size_t)pos0 * kDsIdxKFp4Bytes, key, sn, ds_of(c)->idim, m->st);
+            else stbl_act_quant_fp4(key, sn * ds_of(c)->idim, 32, 0, m->st);
         }
         stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, pos0, 1, sn, 1, hd, ds_of(c)->rope, 0, m->st);
-        stbl_act_quant_fp4(lat, sn * hd, 16, 1, m->st);
+        if (fp4) stbl_pack_nvfp4_rows((uint8_t *)ds_of(l)->comp_kv + (size_t)pos0 * kDsCompKvFp4Bytes, lat, sn, hd, m->st);
+        else stbl_act_quant_fp4(lat, sn * hd, 16, 1, m->st);
         pf_mark(m, p, 2);
     }
 }
@@ -288,7 +294,8 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
             // groups g (positions g * ratio .. g * ratio + ratio - 1) whose last position is in this sub-chunk
             const int gs = pos0 / ratio, ng = (pos0 + sn) / ratio - gs;
             if (ng > 0) {
-                float *lat = ds_of(l)->comp_kv + (size_t)gs * hd;
+                const bool fp4 = ds_of(m)->kv_fp4;
+                float *lat = fp4 ? d.lat : ds_of(l)->comp_kv + (size_t)gs * hd;
                 if (ratio == 1) {
                     stbl_rms_norm(lat, compk + (size_t)(gs - P0) * hd, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
                 } else {
@@ -297,14 +304,16 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
                     stbl_rms_norm(lat, d.lat, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
                 }
                 if (ds_of(l)->index_source) {  // index keys from the latents before their RoPE
-                    float *key = ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
+                    float *key = fp4 ? d.keys : ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
                     pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, ng, true);
                     stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, ng, ds_of(c)->idim, c.eps, m->st);
                     stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
-                    stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
+                    if (fp4) stbl_pack_mxfp4_rows((uint8_t *)ds_of(l)->idx_k + (size_t)gs * kDsIdxKFp4Bytes, key, ng, ds_of(c)->idim, m->st);
+                    else stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
                 }
                 stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, hd, ds_of(c)->rope, 0, m->st);
-                stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
+                if (fp4) stbl_pack_nvfp4_rows((uint8_t *)ds_of(l)->comp_kv + (size_t)gs * kDsCompKvFp4Bytes, lat, ng, hd, m->st);
+                else stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
             }
         }
         if (ds_of(l)->index_source) pf_index(m, p, il, P0, j0, sn);
@@ -315,7 +324,11 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     const int nmax = std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(ds_of(c)->index_topk, (last + 1) / rs) : 0);
     const float *kv2 = ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv;
     const float scale = (float)(1.0 / sqrt((double)hd));
-    if (!(!p.ced_win_floor && !stbl_pf_sm121_attn() && pff_tc() &&
+    if (ratio && ds_of(m)->kv_fp4) {
+        stbl_pf_sparse_attn_floor_fp4(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks,
+                                      ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale,
+                                      d.attn_sc, p.ced_win_floor, m->st);
+    } else if (!(!p.ced_win_floor && !stbl_pf_sm121_attn() && pff_tc() &&
           stbl_pf_tc_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks,
                           ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale,
                           d.attn_sc, m->st)))  // STBL_PF_FAST=4: BF16 MMAs (ops/pf_tc.cu)

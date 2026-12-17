@@ -4,6 +4,11 @@
 // gives each typed (models/deepseek_v41/access.h). Not a compile unit: stbl/model.cu includes it inside the anonymous
 // namespace, after core/recipe.h.
 
+constexpr size_t kDsCompKvFp4Floats = 72;  // 288 B = 256 B E2M1 + 32 B E4M3 scales (head_dim=512, block=16)
+constexpr size_t kDsCompKvFp4Bytes = 288;
+constexpr size_t kDsIdxKFp4Floats = 17;    // 68 B = 64 B E2M1 + 4 B UE8M0 scales (idim=128, block=32)
+constexpr size_t kDsIdxKFp4Bytes = 68;
+
 struct DsCfg {
     int heads, head_dim, rope, q_rank, o_rank, o_groups, window;
     int ih, idim, index_topk, cand_layer, cand_blocks, cand_block, sinkhorn;
@@ -80,8 +85,19 @@ struct DsState : RecipeState {
     // STBL_ENGRAM_URING: the Engram reads' ring (eng_ring.ur), a group per engram layer; STBL_ENG_DIRECT & 2: its O_DIRECT
     // read slots (eng_ring.dio)
     RowRing eng_ring;
+    EngramCache eng_cache;          // STBL_ENGRAM_CACHE_MIB: position-independent 264 B Engram RAM hot cache
+    NvmeKeepalive nvme_ka;          // STBL_NVME_APST_MS: periodic 4 KiB O_DIRECT heartbeat against Samsung NVMe APST cliff
+    CpuDmaLatency dma_lat;          // STBL_CPU_DMA_LATENCY: best-effort /dev/cpu_dma_latency=0 pin
+    bool eng_draft_pf = false;      // STBL_ENGRAM_DRAFT_PF: start Engram io_uring reads during drafting
+    int eng_pf_pos = -1, eng_pf_n = 0, eng_pf_hlen = 0;
+    int64_t eng_pf_toks[kMaxPos] = {};
+    int64_t eng_pf_hist[4] = {};
+    size_t eng_pf_slot = 0;         // next row slot in eng_ring.cp/dio for incremental draft prefetch + forward tail
     uint8_t *eng_raw = nullptr;  // [kMaxPos][64 rows][264 bytes] on the device
     float *eng_vals, *eng_kv;    // [kMaxPos][...] per position
+    // STBL_KV_FP4 (default 1 when head_dim==512 && idim==128; 0: FP32): native compact NVFP4 comp_kv (288 B/row) & MXFP4 idx_k (68 B/row)
+    bool kv_fp4 = false;
+    float *lat_tmp = nullptr, *key_tmp = nullptr;  // decode scratch [head_dim], [idim] for pack-on-write when kv_fp4=true
     // STBL_ENG_DIRECT (default 3; 0: off), bit 1: the layer-wise prefill reads the Engram rows (256 bytes) and their scales (8 bytes) through
     // the shards' O_DIRECT descriptors instead of the page cache (a 16k-position pass reads about 0.8 M of each, nearly all
     // on pages of their own: some GiB of page cache in a few seconds, which the kernel reclaims partly from this process);
