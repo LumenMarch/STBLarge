@@ -42,6 +42,8 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
         stbl_pf_sm121_bufs(a.raw(stbl_pf_sm121_bytes((int)N, p.pairs_cap, c.dim, c.inter)), (int)N, p.pairs_cap, c.dim, c.inter, p.xq);
     else if (stbl_pf_xsum_mode())  // STBL_PF_XSUM: its buffers (ops/prefill_xsum.cu) in the prefill's borrowed memory
         stbl_pf_xsum_bufs(a.raw(stbl_pf_xsum_bytes((int)N, (int)S, p.pairs_cap, c.dim, c.inter)), (int)N, (int)S, p.pairs_cap, c.dim, c.inter, p.g, p.u);
+    if (pff_tc())  // STBL_PF_FAST=4: the routed experts' codes (models/deepseek_v41/kernels_pftcx.cu)
+        stbl_pf_tcx_bufs(a.raw(stbl_pf_tcx_bytes((int)N, p.pairs_cap, c.dim, c.inter)), (int)N, p.pairs_cap, c.dim, c.inter);
 }
 
 // The pass's start: the tokens' Engram history and rows (read in the background, first engram layer first, positions in
@@ -311,10 +313,15 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     // sparse attention (part 2)
     const int rs = ratio ? pick_ratio(c, il) : 0, last = pos0 + sn - 1;
     const int nmax = std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(ds_of(c)->index_topk, (last + 1) / rs) : 0);
-    stbl_pf_sparse_attn_floor(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window,
-                              ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv, d.kvs, d.picks, ds_of(c)->index_topk, ds_of(c)->index_topk,
-                              rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, (float)(1.0 / sqrt((double)hd)), d.attn_sc,
-                              p.ced_win_floor, m->st);
+    const float *kv2 = ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv;
+    const float scale = (float)(1.0 / sqrt((double)hd));
+    if (!(!p.ced_win_floor && !stbl_pf_sm121_attn() && pff_tc() &&
+          stbl_pf_tc_attn(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks,
+                          ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale,
+                          d.attn_sc, m->st)))  // STBL_PF_FAST=4: BF16 MMAs (ops/pf_tc.cu)
+        stbl_pf_sparse_attn_floor(d.o - (size_t)j0 * qd, d.q - (size_t)j0 * qd, ds_of(l)->win_kv, ds_of(c)->window, kv2, d.kvs, d.picks,
+                                  ds_of(c)->index_topk, ds_of(c)->index_topk, rs, P0, j0, sn, nmax, ds_of(l)->sinks, ds_of(c)->heads, hd, scale,
+                                  d.attn_sc, p.ced_win_floor, m->st);
     pf_mark(m, p, 3);
     stbl_rope_n(d.o, qd, rope_t + (size_t)pos0 * ds_of(c)->rope, sn, ds_of(c)->heads, hd, ds_of(c)->rope, 1, m->st);
     const int wo_rows = ds_of(c)->o_groups * ds_of(c)->o_rank, wo_k = (int)qd / ds_of(c)->o_groups;
@@ -375,6 +382,7 @@ void DsRecipe::pf_shared(stbl_model *m, PfState &p, int il, int j0, int sn) {
         const int xm = stbl_pf_xsum_mode();  // STBL_PF_XSUM: =1 the same quantization, with the limbs; =2 both, compared
         if (xm != 1) stbl_act_quant_fp8_to(xq, p.xn, sn * c.dim, m->st);
         if (xm) stbl_pf_xsum_in(xq, p.xn, j0, sn, c.dim, m->st);
+        if (pff_tc()) stbl_pf_tcx_in(xq, j0, sn, c.dim, m->st);  // STBL_PF_FAST=4: their codes (models/deepseek_v41/kernels_pftcx.cu)
     }
     pf_linear(m, p, l.sh_w1, d.moe_g_s, xq, sn, true, true);
     pf_linear(m, p, l.sh_w3, d.moe_u_s, xq, sn, true, true);
@@ -466,6 +474,10 @@ void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
                                 xs.seg[2].at, xs.seg[2].scale_at,
                                 b.q0, b.cnt, p.xi, p.yi, p.wts, p.eo, p.mid, limit, c.dim, c.inter, st)) {
         return;
+    }
+    if (!stbl_pf_sm121_moe() && pff_tc()) {  // STBL_PF_FAST=4: block-scaled FP8 MMAs (models/deepseek_v41/kernels_pftcx.cu); a group it does not take: below
+        const uint64_t at[6] = {xs.seg[0].at, xs.seg[0].scale_at, xs.seg[1].at, xs.seg[1].scale_at, xs.seg[2].at, xs.seg[2].scale_at};
+        if (stbl_pf_tcx_experts(b.slot, b.q0, b.cnt, b.ne, b.widest, b.q, at, p.xi, p.yi, p.wts, p.eo, c.dim, c.inter, limit, st)) return;
     }
     std::vector<PfMatH> gu, dn;
     for (int g = 0; g < b.ne; g++) {
