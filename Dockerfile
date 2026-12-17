@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # STBLarge on a DGX Spark (GB10, arm64, CUDA 13). See docs/docker.md.
 # Build: docker build -t stblarge:spark .
-ARG CUDA_VERSION=13.0.3
+ARG CUDA_VERSION=13.5.1
 
 # ---- build: Python deps, engine library, converters, editable package
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS build
@@ -42,7 +42,7 @@ RUN echo "${GIT_SHA}" > stbl/REVISION \
 
 # ---- run: no compiler; the CUDA runtime is linked into libstbl.so, the driver comes from the host
 FROM nvidia/cuda:${CUDA_VERSION}-base-ubuntu24.04 AS runtime
-ARG CUDA_VERSION=13.0.3
+ARG CUDA_VERSION=13.5.1
 ARG ARCH=sm_121
 ARG HOST_UID=1000
 ARG HOST_GID=1000

@@ -91,6 +91,7 @@ print_plan() {
   listen          : ${STBL_BIND}:${STBL_PORT} (auth=$( [[ -n "$STBL_API_KEY" ]] && echo bearer-key || echo none ))
   ctx / cache     : --ctx $STBL_CTX --reported-max-output-tokens $STBL_MAX_OUTPUT_TOKENS --session-budget-gib $STBL_SESSION_BUDGET_GIB --max-prefixes $STBL_MAX_PREFIXES --prefix-min $STBL_PREFIX_MIN --prefill-chunk-s $STBL_PREFILL_CHUNK_S
   extra flags     : reserve=${STBL_RESERVE_GIB:-<auto>} cache_max=${STBL_CACHE_MAX_GIB:-<auto>} session_disk=${STBL_SESSION_DISK_GIB:-<auto>} parallel=$STBL_PARALLEL pf_fast=$STBL_PF_FAST pf_sm121=$STBL_PF_SM121 ds_ced=$STBL_DS_CED accept_heat=$STBL_ACCEPT_HEAT evict_phase=$STBL_EVICT_PHASE draft_res=$STBL_DRAFT_RESIDENT pf_protect=$STBL_PF_PROTECT msg_ckpt=$STBL_MESSAGE_CHECKPOINTS ctx_shift=$STBL_CONTEXT_SHIFT
+  tier1 flags     : kv_fp4=$STBL_KV_FP4 l2_policy=$STBL_L2_POLICY draft_gcouple=$STBL_DRAFT_GCOUPLE eng_cache_mib=$STBL_ENGRAM_CACHE_MIB eng_draft_pf=$STBL_ENGRAM_DRAFT_PF eng_pad8=$STBL_ENGRAM_URING_PAD nvme_apst_ms=$STBL_NVME_APST_MS cpu_dma_lat=$STBL_CPU_DMA_LATENCY
   UMA available   : ${avail_gib} GiB (parked ${parked_gib} GiB; min required ${MEM_NEED_GIB} GiB, check=${MEM_CHECK})
 EOF
 }
