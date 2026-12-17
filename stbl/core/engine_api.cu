@@ -95,7 +95,7 @@ int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *nex
         if (m->mg) mg_poll(m);
         seq_ready(m);
         seq_checks(m, tokens, n, kMaxPos);
-        seq_forward(m, [&] { forward(m, tokens, n, logits, next); });
+        seq_forward(m, [&] { forward(m, tokens, n, logits, next, n >= 2); });
         return 0;
     } catch (const std::exception &e) {
         m->err = e.what();
@@ -139,15 +139,20 @@ void draft_cal_learn(stbl_model *m, int nv, int acc) {
 
 int stbl_rollback(stbl_model *m, int keep) {
     try {
+        const bool was_pruned = m->l20_pruned;
+        const int eval_n = m->batch_n;
         if (m->round_open) {  // a stbl_draft_auto round ends here: its tokens and seconds (draft + verify) for the rate
-            if (m->dcal) draft_cal_learn(m, m->ext_nv, keep - 1);
+            if (m->dcal) {
+                if (was_pruned && keep == eval_n) draft_cal_learn(m, std::min(m->ext_nv, eval_n), std::min(m->ext_nv, eval_n));
+                else draft_cal_learn(m, std::min(m->ext_nv, eval_n), keep - 1);
+            }
             m->round_open = false, m->conf_rounds++;
             m->rt_tok = 0.97 * m->rt_tok + keep;
             m->rt_sec = 0.97 * m->rt_sec + std::chrono::duration<double>(std::chrono::steady_clock::now() - m->round_t0).count();
             if (m->conf_log)
                 fprintf(m->conf_log, "K %d %.6f\n", keep, std::chrono::duration<double>(std::chrono::steady_clock::now() - m->round_t0).count());
         }
-        m->ext_next = m->drafter && m->ext_nv >= m->drafter->block() && keep > m->ext_nv;  // the round's full block or more all kept
+        m->ext_next = !was_pruned && m->drafter && m->ext_nv >= m->drafter->block() && keep > m->ext_nv;
         m->ext_nv = 0;
         rollback(m, keep);
         return 0;
@@ -227,6 +232,10 @@ int stbl_engram_prewarm(stbl_model *m, const uint64_t *keys, int n) {
         m->err = e.what();
         return -1;
     }
+}
+
+int stbl_last_batch_n(const stbl_model *m) {
+    return m ? m->batch_n : 0;
 }
 
 void stbl_draft_alt(const stbl_model *m, int *alt) {

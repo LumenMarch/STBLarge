@@ -224,6 +224,15 @@ void stbl_pf_engram_gate_masked(float *h, const float *kv, const float *qw, cons
 // stbl_pf_engram_gate reading kv row kv_map[y] for position y (exact N-gram prefill dedup; skip_mask may be NULL).
 void stbl_pf_engram_gate_mapped(float *h, const float *kv, const int *kv_map, const float *qw, const float *kw, int dim, int hc,
                                 float eps, int n, const uint8_t *skip_mask, cudaStream_t st);
+// Decode-phase Layer-20 strictly causal CED suffix pruner kernels (ops/l20_probe.cu).
+void stbl_l20_probe_eval(float *out_logits, const float *h, const float *emb,
+                         const int8_t *A_i8, const float *A_sc,
+                         const int8_t *B_i8, const float *B_sc,
+                         const float *wh, const float *we,
+                         const float *margins, float w_m, float bias,
+                         int hc, int dim, int rank, int n_pairs, cudaStream_t st);
+void stbl_l20_extract_bf16(uint16_t *h_out, uint16_t *e_out, const float *h, const float *emb,
+                           int hc, int dim, int n_pairs, cudaStream_t st);
 // stbl_index_score for nq queries (d = 128): query y has n[y] (device) keys, scores at score + y * lds.
 void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                          int heads, int nq, cudaStream_t st);

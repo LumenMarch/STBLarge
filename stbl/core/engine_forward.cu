@@ -2,8 +2,10 @@
 // split_engine.py: not a compile unit: stbl/model.cu includes it in the original order, inside the anonymous namespace.
 
 // Positions pos .. pos + n - 1 with tokens[0..n): logits_out (if given) gets [n][vocab], next[j] the
-// greedy token after position j.
-void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *next) {
+// greedy token after position j. When allow_prune is true (speculative verify via stbl_step_n), a recipe
+// may drop low-probability draft suffix rows at the Layer-20 CED boundary (1 <= keep_n <= n), leaving
+// m->batch_n = keep_n and m->l20_pruned = (keep_n < orig_n).
+void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *next, bool allow_prune = false) {
     const Cfg &c = m->c;
     Recipe &r = *m->recipe;
     if (n < 1 || n > kMaxPos) throw std::runtime_error("bad position count");
@@ -13,7 +15,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     if (m->timing == 2) m->tev_n = 0, mark(m, T_HC);
     trace_ev(m, 'F', n, m->pos);
     if (m->drafter) m->drafter->flush(m);  // the previous forward's kept positions, before the drafter's inputs are overwritten
-    m->batch_pos0 = m->pos, m->batch_n = n;
+    const int orig_n = n;
+    m->batch_pos0 = m->pos, m->batch_n = n, m->l20_pruned = false, m->l20_orig_n = orig_n;
     m->undo.clear(), m->undo_used = 0;
     // a forward that threw left the recipe's host history (Engram) ahead of m->pos: cut it back before this one appends
     r.quiesce(m);
@@ -37,6 +40,22 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         if (m->dump && n == 1 && dump_first) {
             std::vector<float> h = to_host(m, m->h, (int)H);
             fwrite(h.data(), 4, h.size(), m->dump);
+        }
+        if (allow_prune && il == 19 && il + 1 < c.layers && n >= 2) {
+            int p0 = -1, dep = 0, tok = -1, col = -1;
+            const bool has_leaf = m->leaf && stbl_leaf_get(m->leaf, &p0, &dep, &tok, &col) && p0 == m->pos && col + 1 == n;
+            const int lin_n = has_leaf ? (n - 1) : n;
+            const int kn = r.l20_prune(m, tokens, n, lin_n);
+            if (kn >= 1 && kn < n) {
+                if (m->wave_layer >= 0) {
+                    CK(cudaEventSynchronize(m->wave_ev));
+                    m->wave_layer = -1;
+                    wave_unpin(m);
+                }
+                m->sp_layer = -1;
+                n = kn;
+                m->l20_pruned = true;
+            }
         }
         if (il + 1 < c.layers) run_front(il + 1);
         if (m->dump && n == 1 && !dump_first) {
@@ -93,6 +112,7 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         for (int j = 0; j < n; j++) fprintf(m->costlog, "%d %d %.3f %d\n", j, n, m->cost_pred[j], m->cost_act[j]);
         m->cost_ready = false;
     }
+    m->batch_n = n;
     m->pos += n;
     if (m->state.recurrent) m->rec_par ^= 1, m->rec_pend = n;  // kRecurrent: this forward's positions recorded, not yet folded
     if (logits_out) memcpy(logits_out, lg.data(), lg.size() * 4);
@@ -109,4 +129,5 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
         if (m->head_screen == 1) m->top1[j] = row[next[j]];
         else if (hs[j][1] >= 1 && hs[j][1] <= kScreenCap && (hs[j][0] != next[j] || memcmp(&row[next[j]], &hs[j][2], 4))) m->hs_bad++;
     }
+    if (allow_prune && !m->l20_pruned) r.l20_dump_finish(m, tokens, orig_n, next);
 }

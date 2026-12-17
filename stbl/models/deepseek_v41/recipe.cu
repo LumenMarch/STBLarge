@@ -61,6 +61,8 @@ class DsRecipe final : public Recipe {
     void draft_engram_invalidate(stbl_model *m) override { draft_engram_invalidate_ds(m); }
     int engram_hot_keys(const stbl_model *m, uint64_t *keys, int cap) const override { return engram_hot_keys_ds(m, keys, cap); }
     int engram_prewarm(stbl_model *m, const uint64_t *keys, int n) override { return engram_prewarm_ds(m, keys, n); }
+    int l20_prune(stbl_model *m, const int *tokens, int n, int lin_n) override;
+    void l20_dump_finish(stbl_model *m, const int *tokens, int orig_n, const int *next) override;
     void quiesce(stbl_model *m) override {  // a thrown forward's Engram read (std::async) still running: wait, its error dropped
         draft_engram_invalidate_ds(m);
         if (!ds_of(m)->eng_read.valid()) return;
@@ -84,6 +86,8 @@ class DsRecipe final : public Recipe {
                 ds_of(m)->eng_dedup_ev = nullptr;
                 ds_of(m)->eng_dedup_ev_armed = false;
             }
+            ds_of(m)->l20.close();
+            if (ds_of(m)->l20_emb) cudaFree(ds_of(m)->l20_emb), ds_of(m)->l20_emb = nullptr;
             if (ds_of(m)->eng_ring.ur) ::close(ds_of(m)->eng_ring.ur->fd);  // STBL_ENGRAM_URING's ring
         }
         if (m->rs && ds_of(m)->vision) {
@@ -113,10 +117,118 @@ void DsRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const size_t H = (size_t)c.hc * c.dim;
     static const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};  // static: the copies may still read it after this returns
     embed_rows(m, tokens, n);
+    const bool keep_emb = ds_of(m)->l20.active() && ds_of(m)->l20_emb != nullptr;
     for (int j = 0; j < n; j++) {
-        stbl_embed(m->h + j * H, m->embed, m->emb.fd[0] >= 0 ? j : tokens[j], c.dim, c.hc, m->st);
+        const int row_idx = m->emb.fd[0] >= 0 ? j : tokens[j];
+        stbl_embed(m->h + j * H, m->embed, row_idx, c.dim, c.hc, m->st);
+        if (keep_emb) stbl_embed(ds_of(m)->l20_emb + (size_t)j * c.dim, m->embed, row_idx, c.dim, 1, m->st);
         CK(cudaMemcpyAsync(ds_of(m)->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
+}
+
+int DsRecipe::l20_prune(stbl_model *m, const int *tokens, int n, int lin_n) {
+    DsState *ds = ds_of(m);
+    L20Pruner &pr = ds->l20;
+    if (!pr.active() || !ds->l20_emb || lin_n < 2) return n;
+    const Cfg &c = m->c;
+    const int n_pairs = std::min(lin_n - 1, kMaxPos - 1);
+
+    // Optional DSpark top1-top2 margin per draft j = 1..n_pairs (default 4.5 when SAM bypassed DSpark so SAM isn't penalized as margin=0)
+    float margins_h[kMaxPos];
+    uint8_t has_m[kMaxPos] = {};
+    for (int p = 0; p < kMaxPos; p++) margins_h[p] = 4.5f;
+    if ((pr.dump_fp || pr.w_m != 0.f) && m->round_open && m->dh.top2 && m->ext_nv > 0) {
+        const int nm = std::min(n_pairs, m->ext_nv);
+        float t2[2 * kMaxPos] = {};
+        CK(cudaMemcpyAsync(t2, m->dh.top2, (size_t)(2 * nm) * sizeof(float), cudaMemcpyDeviceToHost, m->st));
+        CK(cudaStreamSynchronize(m->st));
+        for (int p = 0; p < nm; p++) {
+            const float mg = t2[2 * p] - t2[2 * p + 1];
+            if (std::isfinite(mg)) {
+                margins_h[p] = mg;
+                has_m[p] = 1;
+            }
+        }
+    }
+
+    // Calibration data collector (STBL_L20_DUMP): record BF16 (h_20[j-1], e(x_j)) before L20..L39 runs
+    if (pr.dump_fp && pr.d_dump_h && pr.d_dump_e) {
+        stbl_l20_extract_bf16(pr.d_dump_h, pr.d_dump_e, m->h, ds->l20_emb, c.hc, c.dim, n_pairs, m->st);
+        CK(cudaMemcpyAsync(pr.h_dump_h.data(), pr.d_dump_h, (size_t)n_pairs * c.dim * sizeof(uint16_t), cudaMemcpyDeviceToHost, m->st));
+        CK(cudaMemcpyAsync(pr.h_dump_e.data(), pr.d_dump_e, (size_t)n_pairs * c.dim * sizeof(uint16_t), cudaMemcpyDeviceToHost, m->st));
+        CK(cudaStreamSynchronize(m->st));
+        for (int p = 0; p < n_pairs; p++) pr.dump_margins[p] = margins_h[p], pr.dump_has_m[p] = has_m[p];
+        pr.dump_n_pairs = n_pairs;
+    }
+
+    if (!pr.enabled) return n;
+    // Never prune SAM / SpecMemory bypass rounds (exact high-order n-gram matches have ~90% chain acceptance and no DSpark margin).
+    if (!m->round_open) return n;
+
+    // Upload per-draft margins if the probe uses them
+    const float *d_mptr = nullptr;
+    if (pr.w_m != 0.f) {
+        CK(cudaMemcpyAsync(pr.d_margins, margins_h, (size_t)n_pairs * sizeof(float), cudaMemcpyHostToDevice, m->st));
+        d_mptr = pr.d_margins;
+    }
+    stbl_l20_probe_eval(pr.d_scores, m->h, ds->l20_emb, pr.d_A_i8, pr.d_A_sc, pr.d_B_i8, pr.d_B_sc,
+                        pr.d_wh, pr.d_we, d_mptr, pr.w_m, pr.bias, c.hc, c.dim, pr.rank, n_pairs, m->st);
+    CK(cudaMemcpyAsync(pr.h_scores, pr.d_scores, (size_t)n_pairs * sizeof(float), cudaMemcpyDeviceToHost, m->st));
+    CK(cudaStreamSynchronize(m->st));
+
+    pr.rounds++;
+    pr.checked_rows += (uint64_t)n_pairs;
+    double cum_p = 1.0;
+    int keep = n;
+    for (int p = 0; p < n_pairs; p++) {
+        const float z = pr.h_scores[p];
+        if (!std::isfinite(z)) {
+            pr.safe_fallbacks++;
+            return n;  // fail-safe: keep all rows on non-finite score
+        }
+        const float ps = L20Pruner::safe_sigmoid((double)z);
+        cum_p *= (double)ps;
+        // Cost-aware cutoff: dropping r = n - (p + 1) suffix rows saves r * ~10 ms vs ~45 ms false-negative penalty.
+        const int r_drop = n - (p + 1);
+        const double eff_thresh = (r_drop == 1) ? std::min<double>(pr.thresh, 0.20) : (double)pr.thresh;
+        if (cum_p < eff_thresh) {
+            keep = p + 1;  // drop rows j = p+1 .. n-1; ALWAYS keep row p (= j-1) that evaluates x_{p+1} at L39
+            break;
+        }
+    }
+    if (keep < n) {
+        pr.pruned_rounds++;
+        pr.pruned_rows += (uint64_t)(n - keep);
+    }
+    return keep;
+}
+
+void DsRecipe::l20_dump_finish(stbl_model *m, const int *tokens, int orig_n, const int *next) {
+    DsState *ds = ds_of(m);
+    L20Pruner &pr = ds->l20;
+    if (!pr.dump_fp || pr.dump_n_pairs <= 0 || !next || !tokens) {
+        pr.dump_n_pairs = 0;
+        return;
+    }
+    const int n_pairs = std::min(pr.dump_n_pairs, orig_n - 1);
+    const int dim = m->c.dim;
+    bool pref = true;
+    for (int p = 0; p < n_pairs; p++) {
+        const uint8_t acc = (next[p] == tokens[p + 1]) ? 1u : 0u;
+        const uint8_t pok = pref ? 1u : 0u;
+        const uint8_t step_idx = (uint8_t)(p + 1);
+        const uint8_t flags = pr.dump_has_m[p];
+        const float mg = pr.dump_margins[p];
+        fwrite(pr.h_dump_h.data() + (size_t)p * dim, sizeof(uint16_t), (size_t)dim, pr.dump_fp);
+        fwrite(pr.h_dump_e.data() + (size_t)p * dim, sizeof(uint16_t), (size_t)dim, pr.dump_fp);
+        fwrite(&mg, sizeof(float), 1, pr.dump_fp);
+        uint8_t meta[4] = {acc, pok, step_idx, flags};
+        fwrite(meta, 1, 4, pr.dump_fp);
+        pr.dump_written++;
+        if (!acc) pref = false;
+    }
+    fflush(pr.dump_fp);
+    pr.dump_n_pairs = 0;
 }
 
 void DsRecipe::layer_input(stbl_model *m, int il, int n) {

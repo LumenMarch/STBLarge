@@ -95,6 +95,8 @@ struct DsState : RecipeState {
     cudaEvent_t eng_dedup_ev = nullptr;
     bool eng_dedup_ev_armed = false;
     uint64_t eng_dedup_total = 0, eng_dedup_saved = 0;
+    L20Pruner l20;                  // STBL_L20_PRUNE / STBL_L20_DUMP: Layer-20 strictly causal CED suffix pruner
+    float *l20_emb = nullptr;       // [kMaxPos][dim] raw embeddings saved in DsRecipe::begin() when l20.active()
     int eng_pf_pos = -1, eng_pf_n = 0, eng_pf_hlen = 0;
     int64_t eng_pf_toks[kMaxPos] = {};
     int64_t eng_pf_hist[4] = {};

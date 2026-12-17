@@ -842,6 +842,11 @@ class Engine:
             self.eng_prewarm.argtypes, self.eng_prewarm.restype = [V, V, I], I
         except AttributeError:
             self.eng_hot_keys = self.eng_prewarm = None
+        try:  # L20 CED suffix pruner: actual rows evaluated by the last forward
+            self.last_batch_n = lib.stbl_last_batch_n
+            self.last_batch_n.argtypes, self.last_batch_n.restype = [V], I
+        except AttributeError:
+            self.last_batch_n = None
         self.ctx, self.state_dir = a.ctx, a.state_dir
         self.budget, self.max_prefixes, self.prefix_min = int(a.session_budget_gib * GiB), a.max_prefixes, a.prefix_min
         disk = int(getattr(a, "session_disk_gib", 0) * GiB)
@@ -898,7 +903,8 @@ class Engine:
         self.counters = {"requests": 0, "resumed": 0, "fresh": 0, "prefix_hits": 0, "prefix_new": 0, "dropped": 0,
                          "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0, "not_saved": 0,
                          "prompt_tokens": 0, "cached_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0,
-                         "sam_skip_rounds": 0, "sam_skip_acc": 0, "sam_ext_tokens": 0, "sam_ext_acc": 0, "engram_prewarmed": 0}
+                         "sam_skip_rounds": 0, "sam_skip_acc": 0, "sam_ext_tokens": 0, "sam_ext_acc": 0, "engram_prewarmed": 0,
+                         "l20_prune_rounds": 0, "l20_pruned_rows": 0, "l20_false_neg": 0}
         self.spec_sam_on = os.environ.get("STBL_SPEC_SAM", "1") not in ("", "0") and self.draft_skip is not None
         self.spec_mem_on = os.environ.get("STBL_SPEC_MEM", "1") not in ("", "0") and self.draft_skip is not None
         self.eng_prewarm_on = os.environ.get("STBL_ENGRAM_PREWARM", "1") not in ("", "0") and self.eng_prewarm is not None
@@ -996,7 +1002,8 @@ class Engine:
         arr, nx = (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
         buf = None if self.screen else np.empty((len(toks), self.vocab), np.float32)
         self.check(self.lib.stbl_step_n(self.m, arr, len(toks), None if buf is None else buf.ctypes.data, nx))
-        return list(nx)
+        n_eval = self.last_batch_n(self.m) if self.last_batch_n is not None else len(toks)
+        return list(nx)[:n_eval]
 
     # the same with the full logits, the tokens picked by a Choice (not greedy)
     def prefill_pick(self, ids, ch):
@@ -1007,6 +1014,9 @@ class Engine:
         p, arr, nx = self.pos(), (ctypes.c_int * len(toks))(*toks), (ctypes.c_int * len(toks))()
         buf = np.empty((len(toks), self.vocab), np.float32)
         self.check(self.lib.stbl_step_n(self.m, arr, len(toks), buf.ctypes.data, nx))
+        n_eval = self.last_batch_n(self.m) if self.last_batch_n is not None else len(toks)
+        if n_eval < len(toks):
+            return ch.round(buf[:n_eval], toks[:n_eval + 1], n_eval - 1, False, 0, p, list(nx)[:n_eval])
         return ch.round(buf, toks, n_d, leaf, depth, p, list(nx))
 
     def light(self, ch):
@@ -1019,17 +1029,23 @@ class Engine:
         """step_pick for a light Choice: the screened forward's greedy tokens, rows that hold only the top logit and the
         logits of the draft at each row and of the leaf at its depth's row (each bit for bit the full head's)."""
         p, g = self.pos(), self.step_n(toks)
-        top = (ctypes.c_float * len(toks))()
-        if self.top1(self.m, top) != len(toks):
+        n_eval = len(g)
+        if n_eval < len(toks):
+            leaf = False
+        top = (ctypes.c_float * n_eval)()
+        if self.top1(self.m, top) != n_eval:
             raise RuntimeError("stbl: the verify forward was not screened")
-        pairs = [(q, toks[q + 1]) for q in range(n_d)] + ([(depth - 1, toks[n_d + 1])] if leaf else [])
-        rows = [TopRow(top[q]) for q in range(len(toks))]
+        n_d_e = min(n_d, n_eval) if n_eval < len(toks) else n_d
+        pairs = [(q, toks[q + 1]) for q in range(n_d_e)] + ([(depth - 1, toks[n_d + 1])] if leaf else [])
+        rows = [TopRow(top[q]) for q in range(n_eval)]
         if pairs:
             r, t, v = (ctypes.c_int * len(pairs))(*[a for a, _ in pairs]), (ctypes.c_int * len(pairs))(*[b for _, b in pairs]), \
                 (ctypes.c_float * len(pairs))()
             self.check(self.logit_at(self.m, len(pairs), r, t, v))
             for i, (q, tok) in enumerate(pairs):
                 rows[q].v[tok] = v[i]
+        if n_eval < len(toks):
+            return ch.round(rows, toks[:n_eval + 1], n_eval - 1, False, 0, p, g)
         return ch.round(rows, toks, n_d, leaf, depth, p, g)
 
     SG_TOPK = 128  # top_k above it: the host path (the GPU's bound of the k-th logit gets loose)
@@ -1045,9 +1061,12 @@ class Engine:
     def step_gpu(self, toks, ch, n_d, leaf, depth):
         """step_pick for a Choice on_gpu: a screened forward, then each row's candidates from stbl_sample_gpu (the row's token takes
         position p + q + 1, the leaf's p + depth + 1, as Choice.round) and Sampler.pick_from on them: the same tokens."""
-        p, s, n = self.pos(), ch.s, len(toks)
-        self.step_n(toks)
-        pos = np.array([p + q + 1 for q in range(n_d + 1)] + ([p + depth + 1] if leaf else []), np.int64)
+        p, s = self.pos(), ch.s
+        nx = self.step_n(toks)
+        n = len(nx)
+        if n < len(toks):
+            leaf = False
+        pos = np.array([p + q + 1 for q in range(n - int(leaf))] + ([p + depth + 1] if leaf else []), np.int64)
         cnt, tok, y, u, info = self.sg_buf
         self.check(self.sgpu(self.m, n, pos.ctypes.data, s.seed, s.choice, s.T, s.k, cnt.ctypes.data, tok.ctypes.data,
                              y.ctypes.data, u.ctypes.data, info.ctypes.data))
@@ -1569,9 +1588,16 @@ class Engine:
                             n_d += len(ext)
                 toks = [out[-1]] + list(d)[:n_d] + ([lt.value] if leaf else [])
                 g = self.step_n(toks) if ch is None else step_ch(toks, ch, n_d, leaf, ld.value)
-                cost.add(n_d + 1 + leaf, time.time() - t2)
+                n_eval = len(g)
+                pruned_l20 = n_eval < len(toks)
+                if pruned_l20:
+                    self.counters["l20_prune_rounds"] += 1
+                    self.counters["l20_pruned_rows"] += len(toks) - n_eval
+                    leaf = False
+                cost.add(n_eval, time.time() - t2)
+                k_lim = min(n_d, n_eval) if pruned_l20 else n_d
                 k = 0
-                while k < n_d and d[k] == g[k]:
+                while k < k_lim and d[k] == g[k]:
                     k += 1
                 if sam_used:
                     self.counters["sam_skip_rounds"] += 1
@@ -1579,11 +1605,15 @@ class Engine:
                     if k == 0:
                         sam_cool = 2
                 elif ext_base >= 0:
-                    self.counters["sam_ext_tokens"] += n_d - ext_base
+                    self.counters["sam_ext_tokens"] += max(0, k_lim - ext_base)
                     if k > ext_base:
                         self.counters["sam_ext_acc"] += k - ext_base
-                kept = leaf and k == ld.value - 1 and g[k] == lt.value  # the leaf kept: its depth's tokens, then its own next one
-                gk = g[:ld.value] + [g[n_d + 1]] if kept else g[:k + 1]
+                kept = (not pruned_l20) and leaf and k == ld.value - 1 and g[k] == lt.value
+                if pruned_l20 and k == n_eval:
+                    self.counters["l20_false_neg"] += 1
+                    gk = g[:n_eval]
+                else:
+                    gk = g[:ld.value] + [g[n_d + 1]] if kept else g[:k + 1]
                 keep = min(next((q + 1 for q in range(len(gk)) if gk[q] in self.eos_ids), len(gk)), cap - len(out))
                 q = stopper.cut(out, gk[:keep]) if stopper else None
                 if q:
@@ -1592,11 +1622,12 @@ class Engine:
                     q = next((i + 1 for i in range(keep) if gk[i] == budget[1]), None)
                     if q is None and len(out) + keep >= budget[0]:
                         keep, stopped = max(budget[0] - len(out), 1), "think_budget"
-                self.check(self.lib.stbl_rollback_path(self.m, keep, int(kept and keep == len(gk)), k, g[k] if k < n_d else -1))
+                miss_tok = g[k] if k < k_lim else -1
+                self.check(self.lib.stbl_rollback_path(self.m, keep, int(kept and keep == len(gk)), k, miss_tok))
                 if ch is not None:
-                    ch.took((list(range(ld.value)) + [n_d + 1] if kept else list(range(k + 1)))[:keep])
+                    ch.took((list(range(ld.value)) + [n_d + 1] if kept else list(range(len(gk))))[:keep])
                 passes += 1
-                self.mets.verify(n_d, k, keep)
+                self.mets.verify(k_lim, k, keep)
                 out += gk[:keep]
                 if sam is not None:
                     sam.feed(gk[:keep])

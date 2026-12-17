@@ -4,14 +4,19 @@
 // Keeps the first `keep` positions of the last forward and drops the rest.
 void rollback(stbl_model *m, int keep) {
     if (keep < 0 || keep > m->batch_n) throw std::runtime_error("bad rollback");
-    if (keep < m->batch_n && m->batch_n > 1) {
+    if (!m->undo.empty()) {
+        bool any = false;
         for (auto it = m->undo.rbegin(); it != m->undo.rend(); ++it)
-            if (it->j >= keep) CK(cudaMemcpyAsync(it->dst, it->saved, it->n * 4, cudaMemcpyDeviceToDevice, m->st));
-        CK(cudaStreamSynchronize(m->st));
+            if (it->j >= keep) {
+                CK(cudaMemcpyAsync(it->dst, it->saved, it->n * 4, cudaMemcpyDeviceToDevice, m->st));
+                any = true;
+            }
+        if (any) CK(cudaStreamSynchronize(m->st));
     }
     m->pos = m->batch_pos0 + keep;
     m->rec_pend = std::min(m->rec_pend, keep);  // kRecurrent: the dropped positions are never folded (no copy)
     if (m->state.hist) m->state.hist->resize(m->pos);
     m->batch_n = keep;
+    m->l20_pruned = false, m->l20_orig_n = 0;
     m->undo.clear(), m->undo_used = 0;
 }

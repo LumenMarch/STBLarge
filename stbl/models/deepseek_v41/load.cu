@@ -349,6 +349,9 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         if (const char *edp = getenv("STBL_ENGRAM_DEDUP"); edp && edp[0]) ds_of(m)->eng_dedup = atoi(edp) != 0;
         if (ds_of(m)->eng_dedup && !ds_of(m)->eng_layers.empty())
             CK(cudaEventCreateWithFlags(&ds_of(m)->eng_dedup_ev, cudaEventDisableTiming));
+        ds_of(m)->l20.open(c.dim, c.vocab, c.layers);
+        if (ds_of(m)->l20.active())
+            CK(cudaMalloc(&ds_of(m)->l20_emb, (size_t)kMaxPos * c.dim * sizeof(float)));
         if (const char *dl = getenv("STBL_CPU_DMA_LATENCY"); dl && dl[0] && atoi(dl)) {
             ds_of(m)->dma_lat.enable();
             if (ds_of(m)->dma_lat.fd >= 0) fprintf(stderr, "stbl: STBL_CPU_DMA_LATENCY=1 (/dev/cpu_dma_latency=0 active)\n");

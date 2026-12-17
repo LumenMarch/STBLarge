@@ -117,6 +117,8 @@ int stbl_draft_skip(stbl_model *m, const int *tokens, int n);
 // Engram RAM hot cache manifest export (hottest keys first; keys may be NULL to query count) and sorted-LBA sequential prewarm.
 int stbl_engram_hot_keys(const stbl_model *m, uint64_t *keys, int cap);
 int stbl_engram_prewarm(stbl_model *m, const uint64_t *keys, int n);
+// Number of positions actually evaluated by the last forward (may be < n when STBL_L20_PRUNE dropped draft suffix rows).
+int stbl_last_batch_n(const stbl_model *m);
 // The draft head's runner-up as a leaf (core/leaf.h; a recipe's switch, e.g. STBL_QW_LEAF): 1 when the last stbl_draft_auto hung one
 // for the forward at the current position, with its depth (1: the runner-up of the first draft) and token, and the caller verifies
 // [token, drafts, leaf]; 0: none. Then stbl_rollback_path in place of stbl_rollback: leaf 1 when the leaf is kept (the drafts before

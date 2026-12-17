@@ -228,6 +228,8 @@ struct stbl_model {
     size_t guess_cap = 0, guess_used = 0;
     std::vector<std::tuple<float *, float *, size_t>> guess_keep;
     int batch_pos0 = 0, batch_n = 0;
+    bool l20_pruned = false;
+    int l20_orig_n = 0;
     std::vector<UndoRec> undo;
     float *undo_mem = nullptr;
     size_t undo_cap = 0, undo_used = 0;

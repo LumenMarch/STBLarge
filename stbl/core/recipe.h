@@ -210,4 +210,7 @@ class Recipe {
     // Optional Engram hot-ID manifest export & sorted-LBA sequential prewarm (STBL_ENGRAM_CACHE_MIB > 0).
     virtual int engram_hot_keys(const stbl_model *m, uint64_t *keys, int cap) const { return 0; }
     virtual int engram_prewarm(stbl_model *m, const uint64_t *keys, int n) { return 0; }
+    // Optional strictly causal Layer-20 CED decode suffix pruner (STBL_L20_PRUNE) & calibration dumper (STBL_L20_DUMP).
+    virtual int l20_prune(stbl_model *m, const int *tokens, int n, int lin_n) { return n; }
+    virtual void l20_dump_finish(stbl_model *m, const int *tokens, int orig_n, const int *next) {}
 };

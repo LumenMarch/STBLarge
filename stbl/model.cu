@@ -268,6 +268,7 @@ namespace {
 #include "core/derived_decl.h"
 #include "core/gdec_decl.h"
 #include "core/engram_cache.h"
+#include "core/l20_pruner.h"
 #include "core/row_table.h"
 #include "core/moe_sched.h"
 #include "core/state_list.h"
