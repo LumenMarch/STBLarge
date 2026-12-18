@@ -305,6 +305,7 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
     auto work = [&](int w) {
+        if (w > 0) cpu_pin_io_worker(w);
         for (size_t j; ok && (j = next++) < ps.size();) {
             if (!land_piece(m, m->rstage[w], ps[j], m->rstream[w]) || cudaStreamSynchronize(m->rstream[w]) != cudaSuccess)
                 ok = false;
@@ -321,6 +322,8 @@ void read_pieces(stbl_model *m, const std::vector<Piece> &ps) {
 // Reads queued prefetch pieces with its own pinned stage and copy stream, waiting before each piece
 // while a demand read is in flight.
 void prefetch_worker(stbl_model *m) {
+    static std::atomic<int> pf_wid{0};
+    cpu_pin_prefetch(pf_wid.fetch_add(1, std::memory_order_relaxed));
     uint8_t *stage = nullptr;
     cudaStream_t st = nullptr;
     if ((cudaMallocHost)(&stage, kStage) != cudaSuccess ||  // (the thread's own: freed below; not the ledger's, core/close_ledger.h)
@@ -679,7 +682,7 @@ void uring_open(stbl_model *m, int depth, int pf_max, int extra) {
     u->with_demand = wd && wd[0] ? atoi(wd) : 8;
     const char *sp = getenv("STBL_IO_SPIN"), *ic = getenv("STBL_IO_CPU");
     u->spin = sp && sp[0] ? atoi(sp) : 1;
-    u->cpu = ic && ic[0] ? atoi(ic) : -1;
+    u->cpu = ic && ic[0] ? atoi(ic) : cpu_topo_uring_cpu();
     u->bg_max = bi && bi[0] ? atoi(bi) : 2;
     if (const char *v = getenv("STBL_PF_NOPRIO"); v && v[0]) u->noprio = atoi(v) != 0;
     m->ur = std::move(made);  // the model's from here: stbl_close closes what is made below when the load stops on the way

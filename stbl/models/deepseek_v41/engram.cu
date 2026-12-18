@@ -311,7 +311,7 @@ int engram_prewarm_ds(stbl_model *m, const uint64_t *keys, int n) {
     };
     std::vector<std::thread> pool;
     pool.reserve(nthreads);
-    for (int t = 0; t < nthreads; t++) pool.emplace_back(work);
+    for (int t = 0; t < nthreads; t++) pool.emplace_back([&, t] { cpu_pin_io_worker(t); work(); });
     for (auto &t : pool) t.join();
     return loaded.load(std::memory_order_relaxed);
 }

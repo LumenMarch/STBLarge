@@ -78,6 +78,7 @@ void seq_forward(stbl_model *m, F run) {
 
 int stbl_step(stbl_model *m, int token, float *logits) {
     try {
+        cpu_pin_main();
         if (m->mg) mg_poll(m);  // STBL_MEMGUARD: a safe point
         seq_ready(m);
         seq_checks(m, &token, 1, 1);
@@ -92,6 +93,7 @@ int stbl_step(stbl_model *m, int token, float *logits) {
 
 int stbl_step_n(stbl_model *m, const int *tokens, int n, float *logits, int *next) {
     try {
+        cpu_pin_main();
         if (m->mg) mg_poll(m);
         seq_ready(m);
         seq_checks(m, tokens, n, kMaxPos);
@@ -109,6 +111,7 @@ int stbl_prefill(stbl_model *m, const int *tokens, int n, float *logits) {
         ~InPrefill() { g_io.prefill = 0; }
     } in_prefill;
     try {
+        cpu_pin_main();
         if (m->mg) mg_poll(m);
         seq_ready(m);
         seq_checks(m, tokens, n, 1 << 30);
@@ -286,6 +289,7 @@ int stbl_draft_lazy(const stbl_model *m) { return m->drafter && m->draft_lazy; }
 
 int stbl_draft_auto(stbl_model *m, int token, int *ids, float *conf, double a, double s, double draft_s) {
     try {
+        cpu_pin_main();
         const DraftRule rule{a, s, draft_s};
         if (!m->drafter) throw std::runtime_error("no draft head loaded (STBL_DSPARK)");
         const int X = m->drafter->cal.ext;  // STBL_DRAFT_EXT's long block

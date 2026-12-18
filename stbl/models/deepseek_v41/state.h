@@ -40,6 +40,10 @@ struct DsLayer {
     bool kv_source = false, index_source = false;
     float *win_kv;                                          // [window][head_dim]
     float *comp_kv = nullptr, *idx_k = nullptr;             // kv sources: [ctx/ratio][head_dim], [ctx/ratio][idim]
+    uint16_t *idx_page_c = nullptr;                         // STBL_IDX_PRUNE: [max_pages][128] BF16 page centroids
+    void *idx_page_r = nullptr;                             // STBL_IDX_PRUNE: [max_pages] float2 (R_lo, R_hi) Higham radii
+    int idx_pages_cap = 0, idx_pages_built = 0, idx_page_last_pos = -1;
+    uint64_t idx_page_epoch = 0;
     float *comp_state_kv = nullptr, *comp_state_sc = nullptr;  // ratio > 1: [ratio][head_dim]
     float *undo_win = nullptr;  // STBL_ATTN_BATCH: the window ring's undo rows [kMaxPos][head_dim] (the core's: state_place_undo)
     std::vector<float> bias_vl_h;  // optional vision-token MoE routing bias (ffn.gate.bias_vl, host-side)
@@ -149,6 +153,11 @@ struct DsState : RecipeState {
     bool idx_batch = true;
     bool idx_cand = true;  // STBL_IDX_CAND
     bool idx_share = true;  // STBL_IDX_SHARE (0: off): index_batch's scores of several positions in one pass over the keys
+    bool idx_prune = true;  // STBL_IDX_PRUNE (default 1 when kv_fp4; 0: off): Higham-certified 0-ULP sub-page pruning
+    float *idx_prune_ub = nullptr;              // [64][idx_prune_ldp] certified page upper bounds
+    uint8_t *idx_prune_mask = nullptr;          // [64][idx_prune_ldp] page state (0=pruned, 1=seed, 2=surviving)
+    size_t idx_prune_ldp = 0;
+    unsigned long long *idx_prune_stats = nullptr;  // [2]: {pruned_pages, total_pages}
     float *ib_score = nullptr, *ib_bs = nullptr;
     int *ib_nh = nullptr, *ib_nd = nullptr, *ib_nb = nullptr, *ib_cpicks = nullptr;
     uint8_t *ib_keep = nullptr;

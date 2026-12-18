@@ -100,13 +100,52 @@ void index_pick(stbl_model *m, int il, int j, int comp_len) {
     CK(cudaStreamSynchronize(m->st));
 }
 
+// STBL_IDX_PRUNE: Higham-certified 0-ULP sub-page pruning wrapper shared by decode (index_batch) and prefill (pf_index).
+// Builds BF16 page centroids + FP64 Higham radii lazily ONLY for finalized pages (< safe_final_keys / 64), invalidating
+// cleanly on seq_epoch changes (reset / state_load) or position rewinds.
+bool ds_try_index_score_pruned(stbl_model *m, Layer &owner, int il, int safe_final_keys, int maxn, int maxm,
+                               const int *nd, const float *q, const float *w, float *score, size_t lds, int gn) {
+    DsState *ds = ds_of(m);
+    const DsCfg *dc = ds_of(m->c);
+    DsLayer *ol = ds_of(owner);
+    if (!ds->idx_prune || !ds->kv_fp4 || !ol->idx_page_c || !ds->idx_prune_ub || m->dump_attn || m->capturing ||
+        dc->idim != 128 || dc->ih != 32 || gn <= 0 || gn > 64 || !stbl_pf_sm121_dense())
+        return false;
+    int cand_blk = 0, cand_blks = 0;
+    if (maxm > 0) {
+        if (il != dc->cand_layer || dc->cand_block != 8 || maxn < 32768) return false;
+        cand_blk = dc->cand_block;
+        cand_blks = dc->cand_blocks;
+    } else {
+        if (maxn < 8192) return false;
+    }
+    if (ol->idx_page_epoch != m->seq_epoch) {
+        ol->idx_pages_built = 0;
+        ol->idx_page_last_pos = -1;
+        ol->idx_page_epoch = m->seq_epoch;
+    }
+    if (safe_final_keys < ol->idx_page_last_pos)
+        ol->idx_pages_built = std::min(ol->idx_pages_built, std::max(0, safe_final_keys / 64));
+    ol->idx_page_last_pos = safe_final_keys;
+    const int want_built = std::min(std::max(0, safe_final_keys / 64), ol->idx_pages_cap);
+    if (want_built > ol->idx_pages_built) {
+        stbl_idx_build_pages_fp4(ol->idx_page_c, ol->idx_page_r, ol->idx_k, ol->idx_pages_built, want_built, m->st);
+        ol->idx_pages_built = want_built;
+    }
+    stbl_idx_score_fp4_pruned(score, lds, q, ol->idx_k, w, nd, maxn, dc->ih, gn, dc->index_topk,
+                              cand_blk, cand_blks, ol->idx_page_c, ol->idx_page_r, ol->idx_pages_built,
+                              ds->idx_prune_ub, ds->idx_prune_mask, ds->idx_prune_ldp,
+                              ds->idx_prune_stats, ds->idx_prune_stats + 1, m->st);
+    return true;
+}
+
 // STBL_IDX_BATCH: index_pick for positions 0 .. n - 1 of the forward at index source layer il (its keys and every
 // position's idx_q / idx_w in place), as pf_index does it: position j's query reads its (pos + 1) / ratio keys, past
 // cand_blocks * cand_block positions with the candidate blocks (chosen at the candidate layer, applied after it).
 // The counts' pinned row is the layer's own; a forward ends with a sync before the next one rewrites it.
 void index_batch(stbl_model *m, int il, int n) {
     const Cfg &c = m->c;
-    const Layer &owner = m->L[owner_of(c, il)];
+    Layer &owner = m->L[owner_of(c, il)];
     const int ratio = ds_of(c)->ratio[il];
     int *nh = ds_of(m)->ib_nh + (size_t)il * 2 * kMaxPos, *mh = nh + kMaxPos;
     int *nd = ds_of(m)->ib_nd + (size_t)il * 2 * kMaxPos, *md = nd + kMaxPos;
@@ -138,7 +177,11 @@ void index_batch(stbl_model *m, int il, int n) {
     }
     if (maxn > ds_of(c)->index_topk) {
         if (ds_of(m)->kv_fp4) {
-            if (!(!m->dump_attn && ds_of(c)->idim == 128 &&
+            // Only pages strictly before m->pos are finalized (never include speculative draft rows in page summaries!)
+            const int safe_keys = (int)(m->pos / ratio);
+            if (!ds_try_index_score_pruned(m, owner, il, safe_keys, maxn, maxm, nd, ds_of(m)->idx_q, ds_of(m)->idx_w,
+                                           ds_of(m)->ib_score, lds, n) &&
+                !(!m->dump_attn && ds_of(c)->idim == 128 &&
                   stbl_pf_sm121_index_score_fp4(ds_of(m)->ib_score, lds, ds_of(m)->idx_q, ds_of(owner)->idx_k, ds_of(m)->idx_w, nd,
                                                 maxn, ds_of(c)->ih, n, m->st)))
                 (ds_of(m)->idx_share && n > 1 ? stbl_pf_index_score_q_fp4 : stbl_pf_index_score_fp4)(

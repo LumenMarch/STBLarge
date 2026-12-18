@@ -233,6 +233,13 @@ void stbl_l20_probe_eval(float *out_logits, const float *h, const float *emb,
                          int hc, int dim, int rank, int n_pairs, cudaStream_t st);
 void stbl_l20_extract_bf16(uint16_t *h_out, uint16_t *e_out, const float *h, const float *emb,
                            int hc, int dim, int n_pairs, cudaStream_t st);
+// Higham-certified 0-ULP sub-page indexer pruning for MXFP4 long-context DSA (ops/idx_prune.cu, STBL_IDX_PRUNE=1).
+void stbl_idx_build_pages_fp4(uint16_t *page_c, void *page_r, const void *idx_k, int p0, int p1, cudaStream_t st);
+void stbl_idx_score_fp4_pruned(float *score, size_t lds, const float *q, const void *k_fp4, const float *w,
+                               const int *n, int maxn, int heads, int gn, int topk, int cand_block, int cand_blocks,
+                               const uint16_t *page_c, const void *page_r, int n_built,
+                               float *ub_buf, uint8_t *mask_buf, size_t ld_pages,
+                               unsigned long long *stat_pruned, unsigned long long *stat_total, cudaStream_t st);
 // stbl_index_score for nq queries (d = 128): query y has n[y] (device) keys, scores at score + y * lds.
 void stbl_pf_index_score(float *score, size_t lds, const float *q, const float *k, const float *w, const int *n, int max_n,
                          int heads, int nq, cudaStream_t st);

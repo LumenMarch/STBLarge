@@ -112,6 +112,7 @@ CUdeviceptr mg_map_bands(stbl_model *m, size_t sz, size_t gran, int slots, uint6
     } while (0)
 
 void mg_thread(MemGuard *pmg) {
+    cpu_pin_housekeep();
     MemGuard &mg = *pmg;
     MgJudge j;
     MgVerdict last;

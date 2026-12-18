@@ -7,7 +7,7 @@
 void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
     const Cfg &c = m->c;
     DsPf &d = ds_of(m)->pf;
-    const Layer &owner = m->L[owner_of(c, il)];
+    Layer &owner = m->L[owner_of(c, il)];
     const int ratio = ds_of(c)->ratio[il];
     for (int g0 = 0; g0 < nq; g0 += 64) {
         const int gn = std::min(64, nq - g0), jg = j0 + g0;
@@ -41,12 +41,13 @@ void pf_index(stbl_model *m, PfState &p, int il, int P0, int j0, int nq) {
         }
         if (maxn > ds_of(c)->index_topk) {
             if (ds_of(m)->kv_fp4) {
-                if (!(ds_of(c)->idim == 128 &&
-                      stbl_pf_sm121_index_score_fp4(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim,
-                                                    ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn,
+                const float *q_ptr = d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim;
+                const float *w_ptr = d.idx_w + (size_t)g0 * ds_of(c)->ih;
+                if (!ds_try_index_score_pruned(m, owner, il, maxn, maxn, maxm, nd, q_ptr, w_ptr, d.iscore, lds, gn) &&
+                    !(ds_of(c)->idim == 128 &&
+                      stbl_pf_sm121_index_score_fp4(d.iscore, lds, q_ptr, ds_of(owner)->idx_k, w_ptr, nd, maxn,
                                                     ds_of(c)->ih, gn, m->st)))
-                    stbl_pf_index_score_fp4(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim, ds_of(owner)->idx_k,
-                                            d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn, ds_of(c)->ih, gn, m->st);
+                    stbl_pf_index_score_fp4(d.iscore, lds, q_ptr, ds_of(owner)->idx_k, w_ptr, nd, maxn, ds_of(c)->ih, gn, m->st);
             } else if (!(ds_of(c)->idim == 128 &&
                          stbl_pf_sm121_index_score(d.iscore, lds, d.idx_q + (size_t)g0 * ds_of(c)->ih * ds_of(c)->idim,
                                                    ds_of(owner)->idx_k, d.idx_w + (size_t)g0 * ds_of(c)->ih, nd, maxn,

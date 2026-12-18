@@ -88,6 +88,12 @@ class DsRecipe final : public Recipe {
             }
             ds_of(m)->l20.close();
             if (ds_of(m)->l20_emb) cudaFree(ds_of(m)->l20_emb), ds_of(m)->l20_emb = nullptr;
+            if (ds_of(m)->idx_prune_stats) {
+                unsigned long long st[2] = {};
+                if (cudaMemcpy(st, ds_of(m)->idx_prune_stats, sizeof(st), cudaMemcpyDeviceToHost) == cudaSuccess && st[1] > 0)
+                    fprintf(stderr, "stbl: idx prune (Higham 0-ULP): skipped %llu / %llu pages (%.1f%%)\n",
+                            st[0], st[1], 100.0 * (double)st[0] / (double)st[1]);
+            }
             if (ds_of(m)->eng_ring.ur) ::close(ds_of(m)->eng_ring.ur->fd);  // STBL_ENGRAM_URING's ring
         }
         if (m->rs && ds_of(m)->vision) {

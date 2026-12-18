@@ -216,6 +216,7 @@ struct NvmeKeepalive {
         stop_flag.store(false, std::memory_order_relaxed);
         touch();
         thr = std::thread([this] {
+            cpu_pin_housekeep();
             void *buf = nullptr;
             if (posix_memalign(&buf, 4096, 4096) != 0 || !buf) return;
             const uint64_t period_ns = (uint64_t)period_ms * 1000000ULL;

@@ -206,6 +206,12 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
         ds_of(m)->key_tmp = dalloc((size_t)ds_of(c)->idim);
         fprintf(stderr, "stbl: STBL_KV_FP4=1 (native compact NVFP4 comp_kv 288 B/row + MXFP4 idx_k 68 B/row, 0-ULP)\n");
     }
+    const char *ipr = getenv("STBL_IDX_PRUNE");
+    ds_of(m)->idx_prune = ds_of(m)->kv_fp4 && ds_of(c)->idim == 128 && ds_of(c)->ih == 32 &&
+                          (ipr && ipr[0] && atoi(ipr) != 0);
+    if (ds_of(m)->idx_prune) {
+        fprintf(stderr, "stbl: STBL_IDX_PRUNE=1 (Higham-certified 0-ULP MXFP4 sub-page indexer pruning, >=8K keys / >=32K cand_layer)\n");
+    }
     const size_t comp_row_floats = ds_of(m)->kv_fp4 ? kDsCompKvFp4Floats : (size_t)ds_of(c)->head_dim;
     const size_t idx_row_floats = ds_of(m)->kv_fp4 ? kDsIdxKFp4Floats : (size_t)ds_of(c)->idim;
 
@@ -251,6 +257,12 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
             }
             ds_of(l)->comp_kv = dalloc((size_t)(ctx / ratio + 1) * comp_row_floats);
             ds_of(l)->idx_k = dalloc((size_t)(ctx / ratio + 1) * idx_row_floats);
+            if (ds_of(m)->idx_prune) {
+                const int max_pg = (ctx / ratio + 64) / 64;
+                ds_of(l)->idx_pages_cap = max_pg;
+                ds_of(l)->idx_page_c = (uint16_t *)dalloc(((size_t)max_pg * 128 + 1) / 2);  // BF16 [max_pg][128]
+                ds_of(l)->idx_page_r = (void *)dalloc((size_t)max_pg * 2);                  // float2 [max_pg]
+            }
         }
         if (ds_of(l)->index_source) {
             ds_of(l)->idx_wq_b = load_linear(f, b + "attn.indexer.wq_b");
@@ -401,6 +413,14 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         ds_of(m)->kvs = dalloc(NP * ds_of(c)->head_dim); ds_of(m)->compk = dalloc(NP * ds_of(c)->head_dim); ds_of(m)->compg = dalloc(NP * ds_of(c)->head_dim);
         ds_of(m)->low = dalloc(NP * ds_of(c)->o_groups * ds_of(c)->o_rank);
         ds_of(m)->idx_q = dalloc(NP * ds_of(c)->ih * ds_of(c)->idim); ds_of(m)->idx_w = dalloc(NP * ds_of(c)->ih); ds_of(m)->idx_score = dalloc(m->ctx);
+        if (ds_of(m)->idx_prune) {
+            const size_t max_pg = (size_t)(m->ctx / 64 + 2);
+            ds_of(m)->idx_prune_ldp = (max_pg + 63) & ~size_t(63);
+            ds_of(m)->idx_prune_ub = dalloc((size_t)64 * ds_of(m)->idx_prune_ldp);
+            ds_of(m)->idx_prune_mask = (uint8_t *)dalloc(((size_t)64 * ds_of(m)->idx_prune_ldp + 3) / 4);
+            ds_of(m)->idx_prune_stats = (unsigned long long *)dalloc(4);
+            CK(cudaMemset(ds_of(m)->idx_prune_stats, 0, 16));
+        }
         break;
     case LoadStep::kSwitches:
         if (const char *ab = getenv("STBL_ATTN_BATCH"); ab && ab[0]) ds_of(m)->attn_batch = atoi(ab) != 0;
