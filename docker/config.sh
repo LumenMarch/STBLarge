@@ -84,6 +84,8 @@ load_env() {
   export STBL_L20_DUMP="${STBL_L20_DUMP:-}"
   export STBL_CPU_AFFINITY="${STBL_CPU_AFFINITY:-1}"
   export STBL_IDX_PRUNE="${STBL_IDX_PRUNE:-0}"
+  export STBL_SCALE_COMP="${STBL_SCALE_COMP:-1}"
+  export STBL_SCALE_COMP_PATH="${STBL_SCALE_COMP_PATH:-/home/stbl/.cache/stblarge/mxfp4-scales.bin}"
   export STBL_MESSAGE_CHECKPOINTS="${STBL_MESSAGE_CHECKPOINTS:-0}"
   export STBL_CONTEXT_SHIFT="${STBL_CONTEXT_SHIFT:-0}"
   export STBL_RESERVE_GIB="${STBL_RESERVE_GIB:-2}"
