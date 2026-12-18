@@ -303,34 +303,38 @@ void DsRecipe::pf_ced_kv(stbl_model *m, PfState &p, int il, int j_skip, int n) {
     float *compk = d.compk + (size_t)8 * hd;
     for (int j0 = 0; j0 < j_skip; j0 += S) {
         const int sn = std::min(S, j_skip - j0), pos0 = P0 + j0;
+        const int donor = ds_of(m)->cone_donor_to;
+        if (donor > 0 && pos0 + sn <= donor) continue;  // exact donor comp_kv/idx_k already loaded
+        const int skip = (donor > pos0) ? (donor - pos0) : 0;
+        const int sn_w = sn - skip, pos_w = pos0 + skip, j_w = j0 + skip;
         if (hb_fast) {
             pf_mark(m, p, 12);
-            stbl_pf_sm121_hc_pre_norm_bf16(p.xn, nullptr, d.hb + (size_t)j0 * H, d.pre_mix + (size_t)j0 * c.hc,
-                                           ds_of(l)->norm[0], c.hc, c.dim, c.eps, sn, m->st);
+            stbl_pf_sm121_hc_pre_norm_bf16(p.xn, nullptr, d.hb + (size_t)j_w * H, d.pre_mix + (size_t)j_w * c.hc,
+                                           ds_of(l)->norm[0], c.hc, c.dim, c.eps, sn_w, m->st);
             pf_mark(m, p, 0);
         } else {
-            stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j0 * H, (size_t)sn * H, m->st);
+            stbl_bf16_to_f32_async(d.h, d.hb + (size_t)j_w * H, (size_t)sn_w * H, m->st);
             pf_mark(m, p, 12);
-            stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j0 * c.hc, c.hc, c.dim, sn, m->st);
-            stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[0], sn, c.dim, c.eps, m->st);
+            stbl_hc_pre_n(d.t0, d.h, d.pre_mix + (size_t)j_w * c.hc, c.hc, c.dim, sn_w, m->st);
+            stbl_rms_norm(p.xn, d.t0, ds_of(l)->norm[0], sn_w, c.dim, c.eps, m->st);
             pf_mark(m, p, 0);
         }
-        pf_linear(m, p, ds_of(l)->comp_wkv, compk + (size_t)j0 * hd, p.xn, sn, true);
+        pf_linear(m, p, ds_of(l)->comp_wkv, compk + (size_t)j_w * hd, p.xn, sn_w, true);
         pf_mark(m, p, 1);
         const bool fp4 = ds_of(m)->kv_fp4;
-        float *lat = fp4 ? d.lat : ds_of(l)->comp_kv + (size_t)pos0 * hd;
-        stbl_rms_norm(lat, compk + (size_t)j0 * hd, ds_of(l)->comp_norm, sn, hd, c.eps, m->st);
+        float *lat = fp4 ? d.lat : ds_of(l)->comp_kv + (size_t)pos_w * hd;
+        stbl_rms_norm(lat, compk + (size_t)j_w * hd, ds_of(l)->comp_norm, sn_w, hd, c.eps, m->st);
         if (ds_of(l)->index_source) {
-            float *key = fp4 ? d.keys : ds_of(l)->idx_k + (size_t)pos0 * ds_of(c)->idim;
-            pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, sn, true);
-            stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, sn, ds_of(c)->idim, c.eps, m->st);
-            stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, pos0, 1, sn, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
-            if (fp4) stbl_pack_mxfp4_rows((uint8_t *)ds_of(l)->idx_k + (size_t)pos0 * kDsIdxKFp4Bytes, key, sn, ds_of(c)->idim, m->st);
-            else stbl_act_quant_fp4(key, sn * ds_of(c)->idim, 32, 0, m->st);
+            float *key = fp4 ? d.keys : ds_of(l)->idx_k + (size_t)pos_w * ds_of(c)->idim;
+            pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, sn_w, true);
+            stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, sn_w, ds_of(c)->idim, c.eps, m->st);
+            stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, pos_w, 1, sn_w, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+            if (fp4) stbl_pack_mxfp4_rows((uint8_t *)ds_of(l)->idx_k + (size_t)pos_w * kDsIdxKFp4Bytes, key, sn_w, ds_of(c)->idim, m->st);
+            else stbl_act_quant_fp4(key, sn_w * ds_of(c)->idim, 32, 0, m->st);
         }
-        stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, pos0, 1, sn, 1, hd, ds_of(c)->rope, 0, m->st);
-        if (fp4) stbl_pack_nvfp4_rows((uint8_t *)ds_of(l)->comp_kv + (size_t)pos0 * kDsCompKvFp4Bytes, lat, sn, hd, m->st);
-        else stbl_act_quant_fp4(lat, sn * hd, 16, 1, m->st);
+        stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, pos_w, 1, sn_w, 1, hd, ds_of(c)->rope, 0, m->st);
+        if (fp4) stbl_pack_nvfp4_rows((uint8_t *)ds_of(l)->comp_kv + (size_t)pos_w * kDsCompKvFp4Bytes, lat, sn_w, hd, m->st);
+        else stbl_act_quant_fp4(lat, sn_w * hd, 16, 1, m->st);
         pf_mark(m, p, 2);
     }
 }
@@ -391,28 +395,31 @@ void DsRecipe::pf_front(stbl_model *m, PfState &p, int il, int j0, int sn, int n
     if (ratio) {
         if (ds_of(l)->kv_source) {
             // groups g (positions g * ratio .. g * ratio + ratio - 1) whose last position is in this sub-chunk
-            const int gs = pos0 / ratio, ng = (pos0 + sn) / ratio - gs;
-            if (ng > 0) {
+            const int gs = pos0 / ratio;
+            const int donor_g = (ds_of(m)->cone_donor_to > 0) ? (ds_of(m)->cone_donor_to / ratio) : 0;
+            const int gs_w = std::max(gs, donor_g);
+            const int ng_w = (pos0 + sn) / ratio - gs_w;
+            if (ng_w > 0) {
                 const bool fp4 = ds_of(m)->kv_fp4;
-                float *lat = fp4 ? d.lat : ds_of(l)->comp_kv + (size_t)gs * hd;
+                float *lat = fp4 ? d.lat : ds_of(l)->comp_kv + (size_t)gs_w * hd;
                 if (ratio == 1) {
-                    stbl_rms_norm(lat, compk + (size_t)(gs - P0) * hd, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
+                    stbl_rms_norm(lat, compk + (size_t)(gs_w - P0) * hd, ds_of(l)->comp_norm, ng_w, hd, c.eps, m->st);
                 } else {
-                    const long r0 = (long)gs * ratio - P0;  // row of the group's first position (>= -lead)
-                    stbl_pf_compress_pool(d.lat, compk + r0 * hd, compg + r0 * hd, ratio, hd, ng, m->st);
-                    stbl_rms_norm(lat, d.lat, ds_of(l)->comp_norm, ng, hd, c.eps, m->st);
+                    const long r0 = (long)gs_w * ratio - P0;  // row of the group's first position (>= -lead)
+                    stbl_pf_compress_pool(d.lat, compk + r0 * hd, compg + r0 * hd, ratio, hd, ng_w, m->st);
+                    stbl_rms_norm(lat, d.lat, ds_of(l)->comp_norm, ng_w, hd, c.eps, m->st);
                 }
                 if (ds_of(l)->index_source) {  // index keys from the latents before their RoPE
-                    float *key = fp4 ? d.keys : ds_of(l)->idx_k + (size_t)gs * ds_of(c)->idim;
-                    pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, ng, true);
-                    stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, ng, ds_of(c)->idim, c.eps, m->st);
-                    stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
-                    if (fp4) stbl_pack_mxfp4_rows((uint8_t *)ds_of(l)->idx_k + (size_t)gs * kDsIdxKFp4Bytes, key, ng, ds_of(c)->idim, m->st);
-                    else stbl_act_quant_fp4(key, ng * ds_of(c)->idim, 32, 0, m->st);
+                    float *key = fp4 ? d.keys : ds_of(l)->idx_k + (size_t)gs_w * ds_of(c)->idim;
+                    pf_linear(m, p, ds_of(l)->idx_wk, d.keys, lat, ng_w, true);
+                    stbl_rms_norm(key, d.keys, ds_of(l)->idx_k_norm, ng_w, ds_of(c)->idim, c.eps, m->st);
+                    stbl_pf_rope(key, ds_of(c)->idim, ds_of(m)->rope_comp, gs_w * ratio, ratio, ng_w, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+                    if (fp4) stbl_pack_mxfp4_rows((uint8_t *)ds_of(l)->idx_k + (size_t)gs_w * kDsIdxKFp4Bytes, key, ng_w, ds_of(c)->idim, m->st);
+                    else stbl_act_quant_fp4(key, ng_w * ds_of(c)->idim, 32, 0, m->st);
                 }
-                stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, gs * ratio, ratio, ng, 1, hd, ds_of(c)->rope, 0, m->st);
-                if (fp4) stbl_pack_nvfp4_rows((uint8_t *)ds_of(l)->comp_kv + (size_t)gs * kDsCompKvFp4Bytes, lat, ng, hd, m->st);
-                else stbl_act_quant_fp4(lat, ng * hd, 16, 1, m->st);
+                stbl_pf_rope(lat, hd, ds_of(m)->rope_comp, gs_w * ratio, ratio, ng_w, 1, hd, ds_of(c)->rope, 0, m->st);
+                if (fp4) stbl_pack_nvfp4_rows((uint8_t *)ds_of(l)->comp_kv + (size_t)gs_w * kDsCompKvFp4Bytes, lat, ng_w, hd, m->st);
+                else stbl_act_quant_fp4(lat, ng_w * hd, 16, 1, m->st);
             }
         }
         if (ds_of(l)->index_source) pf_index(m, p, il, P0, j0, sn);
@@ -565,6 +572,7 @@ void DsRecipe::pf_final(stbl_model *m, PfState &p, int j) {
 // The Engram reads are over (ok: a failed one throws here).
 void DsRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
     DsPf &d = ds_of(m)->pf;
+    ds_of(m)->cone_donor_to = 0;
     if (stbl_pf_sm121_mode()) stbl_pf_sm121_end();
     if (!stbl_pf_sm121_moe() && stbl_pf_xsum_mode()) stbl_pf_xsum_report(m->st);  // STBL_PF_XSUM: the pass's line
     if (!d.eng_read.valid()) return;

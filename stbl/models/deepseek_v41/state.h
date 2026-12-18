@@ -191,6 +191,8 @@ struct DsState : RecipeState {
     DsVision *vision = nullptr;   // lazily created on first stbl_dsv_encode (or eager if STBL_VISION=1)
     bool scale_comp = false;      // STBL_SCALE_COMP (default 1; 0: off): resident lossless 1/2-bit row-delta UE8M0 scales
     Mxfp4CScaleStore cscale;      // resident compressed UE8M0 scales (~2.77 GiB GPU blob for all 15,744 experts)
+    // STBL_PREFIX_RESUME: exact donor comp_kv/idx_k rows valid up to cone_donor_to (0 = inactive).
+    int cone_donor_to = 0;
     // STBL_DS_LEAF (core/leaf.h): runner-up Y-tree leaf column of the verify forward (0-ULP exact on leaf's own path).
     int lf_col = -1, lf_dep = 0, lf_tok = -1;
     int lf_npick = 0;

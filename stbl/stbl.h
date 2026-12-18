@@ -80,6 +80,7 @@ size_t stbl_state_size(stbl_model *m);
 // Writes the state (flushing the draft windows first); returns its size, or -1 when cap is too small or on error.
 int64_t stbl_state_save(stbl_model *m, void *dst, size_t cap);
 int stbl_state_load(stbl_model *m, const void *src, size_t len);
+int stbl_cone_rewind(stbl_model *m, int replay_pos, int donor_valid_to);
 // The next position (the sequence length).
 int stbl_pos(const stbl_model *m);
 // Live in-flight prefill progress (tokens completed across layers/passes) and reset (lock-free, relaxed atomic).

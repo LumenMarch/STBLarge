@@ -41,6 +41,30 @@ class DsRecipe final : public Recipe {
     }
     void guess_front(stbl_model *m, int t, int n) override { ds_guess_front(m, t, n); }
     void state(stbl_model *m, StateList &s) const override;
+    void cone_rewind(stbl_model *m, int replay_pos, int donor_valid_to) override {
+        const Cfg &c = m->c;
+        DsState *ds = ds_of(m);
+        const size_t hd = ds_of(c)->head_dim;
+        for (int il = 0; il < c.layers; il++) {
+            DsLayer *dl = ds_of(m->L[il]);
+            CK(cudaMemsetAsync(dl->win_kv, 0, (size_t)ds_of(c)->window * hd * 4, m->st));
+            const int ratio = ds_of(c)->ratio[il];
+            if (dl->kv_source && ratio > 1) {
+                CK(cudaMemsetAsync(dl->comp_state_kv, 0, (size_t)ratio * hd * 4, m->st));
+                CK(cudaMemsetAsync(dl->comp_state_sc, 0, (size_t)ratio * hd * 4, m->st));
+            }
+        }
+        if ((int)ds->history.size() > replay_pos) ds->history.resize(replay_pos);
+        ds->ds_pos = replay_pos;
+        ds->cone_donor_to = donor_valid_to;
+        ds->lf_col = -1, ds->lf_dep = 0, ds->lf_tok = -1;
+        m->pos = replay_pos;
+        m->batch_pos0 = replay_pos;
+        m->batch_n = 0;
+        m->seq_epoch++;
+        draft_engram_invalidate_ds(m);
+        CK(cudaStreamSynchronize(m->st));
+    }
     const ExpertOp &expert_op(int il) const override { return kDsExpertOp; }
     void back(stbl_model *m, int il, int n) override;
     void final_hidden(stbl_model *m, int n) override;

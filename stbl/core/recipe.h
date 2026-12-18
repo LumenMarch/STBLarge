@@ -115,6 +115,11 @@ class Recipe {
     virtual void state_fold(stbl_model *m) {
         throw std::runtime_error(std::string(name()) + ": recurrent state without state_fold");
     }
+    // Prefix Cone Resume (0-ULP): rewind position to replay_pos while preserving exact donor comp_kv/idx_k
+    // up to donor_valid_to and Engram history up to replay_pos, zeroing SWA rings for exact cone warm-up.
+    virtual void cone_rewind(stbl_model *m, int replay_pos, int donor_valid_to) {
+        throw std::runtime_error(std::string(name()) + ": cone_rewind not supported");
+    }
     // The routed experts' arithmetic of layer il (core/expert_store.h), taken once at load into Layer::xop.
     virtual const ExpertOp &expert_op(int il) const = 0;
     virtual void back(stbl_model *m, int il, int n) = 0;

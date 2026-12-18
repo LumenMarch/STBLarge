@@ -26,6 +26,21 @@ int stbl_state_load(stbl_model *m, const void *src, size_t len) {
     }
 }
 
+int stbl_cone_rewind(stbl_model *m, int replay_pos, int donor_valid_to) {
+    try {
+        if (replay_pos < 0 || (replay_pos & 1) || replay_pos >= donor_valid_to || donor_valid_to > m->pos)
+            throw std::runtime_error("cone_rewind: invalid replay_pos/donor_valid_to");
+        ev_long_set(m, false);
+        m->recipe->cone_rewind(m, replay_pos, donor_valid_to);
+        m->seq_bad = false;
+        m->ev_long_from = m->pos;
+        return 0;
+    } catch (const std::exception &e) {
+        m->err = e.what();
+        return -1;
+    }
+}
+
 int stbl_pos(const stbl_model *m) { return m->pos; }
 
 int64_t stbl_prefill_progress(const stbl_model *m) { return m->pf_prog.load(std::memory_order_relaxed); }
