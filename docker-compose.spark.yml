@@ -63,6 +63,7 @@ services:
       STBL_IDX_PRUNE: ${STBL_IDX_PRUNE:-0}
       STBL_SCALE_COMP: ${STBL_SCALE_COMP:-1}
       STBL_SCALE_COMP_PATH: ${STBL_SCALE_COMP_PATH:-/home/stbl/.cache/stblarge/mxfp4-scales.bin}
+      STBL_DS_LEAF: ${STBL_DS_LEAF:-1}
       STBL_SLOT_SAVE_PATH: ${STBL_SLOT_SAVE_PATH:-/home/stbl/.cache/stblarge/slots}
       STBL_RESERVE_GIB: ${STBL_RESERVE_GIB:-}
       STBL_CACHE_MAX_GIB: ${STBL_CACHE_MAX_GIB:-}
