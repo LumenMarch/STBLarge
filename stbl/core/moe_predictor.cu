@@ -29,6 +29,7 @@ void load_predictor(stbl_model *m, const std::string &path) {
     fclose(f);
     if (!ok) throw std::runtime_error("short STBL_PREDICTOR " + path);
     p.V = dalloc(V.size()), p.U = dalloc(U.size()), p.d = dalloc((size_t)kMaxPos * c.experts);
+    CK(cudaMallocHost(&p.d_h, (size_t)kMaxPos * c.experts * sizeof(float)));
     CK(cudaMemcpy(p.V, V.data(), V.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(p.U, U.data(), U.size() * 4, cudaMemcpyHostToDevice));
 }

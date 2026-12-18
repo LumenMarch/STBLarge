@@ -6,5 +6,5 @@
 struct Predictor {
     int ahead = 0, rank = 0;
     std::vector<float> alpha;
-    float *V = nullptr, *U = nullptr, *d = nullptr;
+    float *V = nullptr, *U = nullptr, *d = nullptr, *d_h = nullptr;
 };
