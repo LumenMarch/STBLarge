@@ -1773,10 +1773,11 @@ void stbl_pf_sm121_dn(const void *mats, int nmats, int max_cols, int rows, int k
 
 // Fused routed MoE batch: whole-expert bucketed Gate+Up+SwiGLU+MXFP8-quant (BM=64, BN=128/64/32/16 -> 1x weight reads!)
 // followed by whole-expert bucketed Down (BM=128, BN=128/64/32/16). Single H2D metadata upload per batch, 0 wasted CTAs!
-int stbl_pf_sm121_moe_batch(int ne, const uint8_t *const *slot,
-                            size_t w0_at, size_t s0_at, size_t w1_at, size_t s1_at, size_t w2_at, size_t s2_at,
-                            const int *q0, const int *cnt, const int *xi, const int *yi, const float *wts,
-                            void *eo, const float *mid_base, float limit, int dim, int inter, cudaStream_t st) {
+static int pf_sm121_moe_batch_impl(int ne, const uint8_t *const *slot,
+                                   size_t w0_at, size_t s0_at, size_t w1_at, size_t s1_at, size_t w2_at, size_t s2_at,
+                                   const uint8_t *const *s0_ptr, const uint8_t *const *s1_ptr, const uint8_t *const *s2_ptr,
+                                   const int *q0, const int *cnt, const int *xi, const int *yi, const float *wts,
+                                   void *eo, const float *mid_base, float limit, int dim, int inter, cudaStream_t st) {
     if (!stbl_pf_sm121_moe() || ne <= 0 || ne > 512 || inter % 128 != 0 || dim % 128 != 0 || inter % 64 != 0 || dim % 64 != 0)
         return 0;
 
@@ -1790,8 +1791,8 @@ int stbl_pf_sm121_moe_batch(int ne, const uint8_t *const *slot,
     for (int g = 0; g < ne; g++) {
         const uint8_t *w = slot[g];
         const int n = cnt[g], q = q0[g];
-        gu_h[g] = {w + w0_at, w + s0_at, w + w1_at, w + s1_at, xi + q, q, n};
-        dn_h[g] = {w + w2_at, w + s2_at, mid_base + (size_t)q * inter, nullptr, eo, yi + q, n};
+        gu_h[g] = {w + w0_at, s0_ptr ? s0_ptr[g] : w + s0_at, w + w1_at, s1_ptr ? s1_ptr[g] : w + s1_at, xi + q, q, n};
+        dn_h[g] = {w + w2_at, s2_ptr ? s2_ptr[g] : w + s2_at, mid_base + (size_t)q * inter, nullptr, eo, yi + q, n};
         if (n <= 0) continue;
         if (n > 64) {
             for (int c = 0; c < n; c += 128) {
@@ -1911,6 +1912,23 @@ int stbl_pf_sm121_moe_batch(int ne, const uint8_t *const *slot,
     }
     g_s121.moe_dn++;
     return 1;
+}
+
+int stbl_pf_sm121_moe_batch(int ne, const uint8_t *const *slot,
+                            size_t w0_at, size_t s0_at, size_t w1_at, size_t s1_at, size_t w2_at, size_t s2_at,
+                            const int *q0, const int *cnt, const int *xi, const int *yi, const float *wts,
+                            void *eo, const float *mid_base, float limit, int dim, int inter, cudaStream_t st) {
+    return pf_sm121_moe_batch_impl(ne, slot, w0_at, s0_at, w1_at, s1_at, w2_at, s2_at,
+                                   nullptr, nullptr, nullptr, q0, cnt, xi, yi, wts, eo, mid_base, limit, dim, inter, st);
+}
+
+int stbl_pf_sm121_moe_batch_s(int ne, const uint8_t *const *slot,
+                              size_t w0_at, size_t w1_at, size_t w2_at,
+                              const uint8_t *const *s0, const uint8_t *const *s1, const uint8_t *const *s2,
+                              const int *q0, const int *cnt, const int *xi, const int *yi, const float *wts,
+                              void *eo, const float *mid_base, float limit, int dim, int inter, cudaStream_t st) {
+    return pf_sm121_moe_batch_impl(ne, slot, w0_at, 0, w1_at, 0, w2_at, 0,
+                                   s0, s1, s2, q0, cnt, xi, yi, wts, eo, mid_base, limit, dim, inter, st);
 }
 
 int stbl_pf_sm121_fp8_linear(float *y, const void *w, const void *s, const float *x, float *p_xqs,

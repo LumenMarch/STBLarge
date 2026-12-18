@@ -126,6 +126,7 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         const DraftCalib &k = m->drafter->cal;  // the conf auto rule's priors
         m->dc_b = k.dc_b, m->dc_hm = k.dc_hm, m->dc_m = k.dc_m, m->rt_tok = k.rt_tok, m->rt_sec = k.rt_sec;
     }
+    m->recipe->load_post_drafter(m);
     for (Layer &l : m->L) m->xg.push_back({&l.xs, c.experts, false});  // the expert groups: the layers, the drafter's
     if (m->drafter)
         for (const ExpertGroup &x : m->drafter->groups(m)) m->xg.push_back(x);
@@ -221,6 +222,8 @@ void load(stbl_model *m, const char *path, int ctx, int slots) {
         slots = kc13::budget(slots, fixed_slots, c.topk, expert_bytes, kc11_index_bytes(m));
     m->ec.slots = slots;
     m->ec.slot_bytes = expert_bytes;
+    m->slot_key.reset(new std::atomic<uint64_t>[slots]);
+    for (int s = 0; s < slots; s++) m->slot_key[s].store(~0ULL, std::memory_order_relaxed);
     // The load read the resident weights through the shards' mappings (about 10 GiB of mapped page cache, which reclaim can only
     // take by unmapping). Dropped here (STBL_LOAD_DROPCACHE=0: kept): unmapped from the process, then out of the page cache, so the
     // cache allocation right below finds free memory instead of making the kernel reclaim in a hurry, which swaps out anonymous

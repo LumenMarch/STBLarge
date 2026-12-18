@@ -65,6 +65,11 @@ void check_layout(const ExpertLayout &xs, const std::string &what) {
 // STBL_NURSERY (ns; generic: experimental, core/nursery.cu): dst is ns->base, the scales go to ns->scale.
 void expert_pieces(const stbl_model *m, int layer, int e, uint8_t *dst, std::vector<Piece> &ps, uint64_t piece = kPiece,
                    const NurSlot *ns = nullptr) {
+    if (m->slot_key && !ns && m->ec.mem && m->ec.slot_bytes &&
+        dst >= m->ec.mem && dst < m->ec.mem + (uint64_t)m->ec.slots * m->ec.slot_bytes) {
+        const size_t slot = (size_t)((dst - m->ec.mem) / m->ec.slot_bytes);
+        m->slot_key[slot].store(((uint64_t)(uint32_t)layer << 32) | (uint32_t)e, std::memory_order_release);
+    }
     const ExpertLayout &xs = *m->xg[layer].xs;  // the draft head's groups follow the layers
     const bool dir = m->dslot && !ns && dst >= m->ec.mem && dst < m->ec.mem + (uint64_t)m->ec.slots * m->ec.slot_bytes;
     for (int p = 0; p < xs.nseg; p++) {

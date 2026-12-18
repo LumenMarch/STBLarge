@@ -73,6 +73,8 @@ struct DsPf {
     float *cbs = nullptr;
     int *cnb = nullptr, *cpicks = nullptr;
     float *mh = nullptr;  // DSpark: [128][targets][dim], the last positions' target-layer inputs
+    uint8_t *pf_raw_s = nullptr;  // STBL_SCALE_COMP=1: unpacked UE8M0 scratch [64][3 mats] for prefill MMA
+    size_t pf_raw_s_cap = 0;
     // the pass's Engram rows, read in the background (pf_begin .. pf_end): eng_done[layer * n + j] 1 once in, 2 failed
     std::unique_ptr<std::atomic<uint8_t>[]> eng_done;
     std::future<void> eng_read;
@@ -187,4 +189,6 @@ struct DsState : RecipeState {
     int ced_layer = -1; // first full-resolution KV source layer after compressed encoder (20 for V4.1-Flash)
     DsVisionCfg vis_cfg;          // vision_config from config.json (enabled when present and STBL_VISION != 0)
     DsVision *vision = nullptr;   // lazily created on first stbl_dsv_encode (or eager if STBL_VISION=1)
+    bool scale_comp = false;      // STBL_SCALE_COMP (default 1; 0: off): resident lossless 1/2-bit row-delta UE8M0 scales
+    Mxfp4CScaleStore cscale;      // resident compressed UE8M0 scales (~2.77 GiB GPU blob for all 15,744 experts)
 };

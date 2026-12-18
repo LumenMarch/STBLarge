@@ -212,6 +212,12 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
     if (ds_of(m)->idx_prune) {
         fprintf(stderr, "stbl: STBL_IDX_PRUNE=1 (Higham-certified 0-ULP MXFP4 sub-page indexer pruning, >=8K keys / >=32K cand_layer)\n");
     }
+    const char *sc_env = getenv("STBL_SCALE_COMP");
+    const char *nur_env = getenv("STBL_NURSERY");
+    const bool nur_on = nur_env && nur_env[0] && atoi(nur_env) > 0;
+    ds_of(m)->scale_comp = (!sc_env || !sc_env[0] || strcmp(sc_env, "0") != 0) && !nur_on;
+    if (nur_on && (!sc_env || !sc_env[0] || strcmp(sc_env, "0") != 0))
+        fprintf(stderr, "stbl: STBL_SCALE_COMP disabled automatically because STBL_NURSERY is active\n");
     const size_t comp_row_floats = ds_of(m)->kv_fp4 ? kDsCompKvFp4Floats : (size_t)ds_of(c)->head_dim;
     const size_t idx_row_floats = ds_of(m)->kv_fp4 ? kDsIdxKFp4Floats : (size_t)ds_of(c)->idim;
 
@@ -292,7 +298,7 @@ void ds_weights(stbl_model *m, const CkptMeta &g) {
         l.sh_w1 = load_linear(f, b + "ffn.shared_experts.w1");
         l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
         l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
-        expert_srcs(f, l, "layers." + std::to_string(il) + ".", c.experts);
+        expert_srcs(m, f, l, "layers." + std::to_string(il) + ".", c.experts, il);
         auto eit = std::find(ds_of(m)->eng_layers.begin(), ds_of(m)->eng_layers.end(), il);
         if (eit != ds_of(m)->eng_layers.end()) {
             ds_of(l)->engram = (int)(eit - ds_of(m)->eng_layers.begin());

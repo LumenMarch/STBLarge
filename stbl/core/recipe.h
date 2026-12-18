@@ -50,6 +50,8 @@ class Recipe {
     virtual void meta(CkptMeta &g, const std::string &dir) const {}
     // The load (core/engine_load.cu) calls load(m, g, step) at each step of LoadStep, in its order; g: config.json's records.
     virtual void load(stbl_model *m, const CkptMeta &g, LoadStep step) = 0;
+    // Optional post-drafter hook run BEFORE MemAvailable expert-cache sizing (e.g., STBL_SCALE_COMP GPU blob).
+    virtual void load_post_drafter(stbl_model *m) {}
     // Layer il's FFN (core/engine_types.h): kMoE (the core's routers, experts and shared FFN) or kDense (dense_ffn). The core
     // runs dense layers only before the first MoE layer (the look-ahead and the guesses target the next MoE layer; load
     // refuses other layouts); in the layer-wise prefill through pf_dense.

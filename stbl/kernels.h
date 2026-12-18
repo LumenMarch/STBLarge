@@ -34,6 +34,11 @@ void stbl_gemv_mxfp4_cols(const void *const *w, const int *ncol, const float *co
 // 17-byte blocks.
 void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, const int *ncol, const float *const *x,
                                 float *const *y, int n, int rows, int k, cudaStream_t st);
+// Same as stbl_gemv_mxfp4_cols_split with lossless 1/2-bit row-delta compressed UE8M0 scales cs[j] (STBL_SCALE_COMP=1, 0-ULP).
+void stbl_gemv_mxfp4_cols_cscale(const void *const *w, const void *const *cs, const int *ncol, const float *const *x,
+                                 float *const *y, int n, int rows, int k, cudaStream_t st);
+void stbl_cscale_unpack_batch(const uint8_t *const *src3, uint8_t *const *dst3, int ne, int dim, int inter,
+                              cudaStream_t st);
 void stbl_gemv_bf16(float *y, const void *w, const float *x, int rows, int k, int round_out, int group_rows,
                     cudaStream_t st);
 void stbl_gemv_f32(float *y, const float *w, const float *x, int rows, int k, int round_out, cudaStream_t st);
@@ -547,6 +552,11 @@ int stbl_pf_sm121_moe_batch(int ne, const uint8_t *const *slot,
                             size_t w0_at, size_t s0_at, size_t w1_at, size_t s1_at, size_t w2_at, size_t s2_at,
                             const int *q0, const int *cnt, const int *xi, const int *yi, const float *wts,
                             void *eo, const float *mid_base, float limit, int dim, int inter, cudaStream_t st);
+int stbl_pf_sm121_moe_batch_s(int ne, const uint8_t *const *slot,
+                              size_t w0_at, size_t w1_at, size_t w2_at,
+                              const uint8_t *const *s0, const uint8_t *const *s1, const uint8_t *const *s2,
+                              const int *q0, const int *cnt, const int *xi, const int *yi, const float *wts,
+                              void *eo, const float *mid_base, float limit, int dim, int inter, cudaStream_t st);
 int stbl_pf_sm121_fp8_linear(float *y, const void *w, const void *s, const float *x, float *p_xqs,
                              int rows, int k, int n, int round_out, int xq_ready, cudaStream_t st);
 int stbl_pf_sm121_fp8_grouped(float *y, const void *w, const void *s, const float *x,

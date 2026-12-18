@@ -41,6 +41,16 @@ void DsRecipe::pf_alloc(stbl_model *m, PfState &p, PfAlloc &a) {
         d.cpicks = a.devi((size_t)64 * ds_of(c)->cand_blocks);
     }
     d.mh = a.dev((size_t)128 * std::max<size_t>(ds_of(m)->dc.targets.size(), 1) * c.dim);
+    if (ds_of(m)->cscale.active) {
+        d.pf_raw_s_cap = 64;
+        const size_t s01 = (size_t)c.inter * (size_t)(c.dim / 32);
+        const size_t s2 = (size_t)c.dim * (size_t)(c.inter / 32);
+        const size_t per_exp = ((s01 + 15) & ~size_t(15)) * 2 + ((s2 + 15) & ~size_t(15));
+        d.pf_raw_s = (uint8_t *)a.raw(d.pf_raw_s_cap * per_exp);
+    } else {
+        d.pf_raw_s = nullptr;
+        d.pf_raw_s_cap = 0;
+    }
     if (stbl_pf_sm121_moe())  // STBL_PF_SM121: native sm_121a block-scaled MMA buffers (~1/3 the size of xsum)
         stbl_pf_sm121_bufs(a.raw(stbl_pf_sm121_bytes((int)N, p.pairs_cap, c.dim, c.inter)), (int)N, p.pairs_cap, c.dim, c.inter, p.xq);
     else if (stbl_pf_xsum_mode())  // STBL_PF_XSUM: its buffers (ops/prefill_xsum.cu) in the prefill's borrowed memory
@@ -569,7 +579,37 @@ void DsRecipe::pf_end(stbl_model *m, PfState &p, bool ok) {
 // (MXFP4 codes with their E8M0 scales, as in the slot), SwiGLU times the routing weights, FP8 quantization, down into p.eo.
 void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const ExpertBatch &b, float limit, cudaStream_t st) {
     const Cfg &c = m->c;
-    if (stbl_pf_sm121_moe() &&
+    const bool use_cs = ds_of(m)->cscale.active;
+    std::vector<const uint8_t *> s0_v, s1_v, s2_v;
+    if (use_cs) {
+        DsPf &d = ds_of(m)->pf;
+        if ((size_t)b.ne > d.pf_raw_s_cap)
+            throw std::runtime_error("STBL_SCALE_COMP: prefill batch exceeds pf_raw_s_cap (64)");
+        const size_t s01 = ((size_t)c.inter * (size_t)(c.dim / 32) + 15) & ~size_t(15);
+        const size_t s2 = ((size_t)c.dim * (size_t)(c.inter / 32) + 15) & ~size_t(15);
+        const size_t per_exp = 2 * s01 + s2;
+        std::vector<const uint8_t *> src3((size_t)b.ne * 3);
+        std::vector<uint8_t *> dst3((size_t)b.ne * 3);
+        s0_v.resize(b.ne); s1_v.resize(b.ne); s2_v.resize(b.ne);
+        for (int g = 0; g < b.ne; g++) {
+            uint8_t *base = d.pf_raw_s + (size_t)g * per_exp;
+            for (int k = 0; k < 3; k++) src3[(size_t)g * 3 + k] = ds_cscale_for_slot(m, b.slot[g], k);
+            dst3[(size_t)g * 3 + 0] = base;
+            dst3[(size_t)g * 3 + 1] = base + s01;
+            dst3[(size_t)g * 3 + 2] = base + 2 * s01;
+            s0_v[g] = dst3[(size_t)g * 3 + 0];
+            s1_v[g] = dst3[(size_t)g * 3 + 1];
+            s2_v[g] = dst3[(size_t)g * 3 + 2];
+        }
+        stbl_cscale_unpack_batch(src3.data(), dst3.data(), b.ne, c.dim, c.inter, st);
+        if (stbl_pf_sm121_moe() &&
+            stbl_pf_sm121_moe_batch_s(b.ne, b.slot,
+                                      xs.seg[0].at, xs.seg[1].at, xs.seg[2].at,
+                                      s0_v.data(), s1_v.data(), s2_v.data(),
+                                      b.q0, b.cnt, p.xi, p.yi, p.wts, p.eo, p.mid, limit, c.dim, c.inter, st)) {
+            return;
+        }
+    } else if (stbl_pf_sm121_moe() &&
         stbl_pf_sm121_moe_batch(b.ne, b.slot,
                                 xs.seg[0].at, xs.seg[0].scale_at,
                                 xs.seg[1].at, xs.seg[1].scale_at,
@@ -577,7 +617,7 @@ void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
                                 b.q0, b.cnt, p.xi, p.yi, p.wts, p.eo, p.mid, limit, c.dim, c.inter, st)) {
         return;
     }
-    if (!stbl_pf_sm121_moe() && pff_tc()) {  // STBL_PF_FAST=4: block-scaled FP8 MMAs (models/deepseek_v41/kernels_pftcx.cu); a group it does not take: below
+    if (!use_cs && !stbl_pf_sm121_moe() && pff_tc()) {  // STBL_PF_FAST=4: block-scaled FP8 MMAs (models/deepseek_v41/kernels_pftcx.cu); a group it does not take: below
         const uint64_t at[6] = {xs.seg[0].at, xs.seg[0].scale_at, xs.seg[1].at, xs.seg[1].scale_at, xs.seg[2].at, xs.seg[2].scale_at};
         if (stbl_pf_tcx_experts(b.slot, b.q0, b.cnt, b.ne, b.widest, b.q, at, p.xi, p.yi, p.wts, p.eo, c.dim, c.inter, limit, st)) return;
     }
@@ -585,12 +625,12 @@ void ds_expert_batch(stbl_model *m, PfState &p, const ExpertLayout &xs, const Ex
     for (int g = 0; g < b.ne; g++) {
         const uint8_t *w = b.slot[g];
         const int q0 = b.q0[g];
-        gu.push_back({w + xs.seg[0].at, w + xs.seg[0].scale_at, p.xq, p.xi + q0, p.g + (size_t)q0 * c.inter, nullptr, b.cnt[g]});
-        dn.push_back({w + xs.seg[2].at, w + xs.seg[2].scale_at, p.mid + (size_t)q0 * c.inter, nullptr, p.eo, p.yi + q0, b.cnt[g]});
+        gu.push_back({w + xs.seg[0].at, use_cs ? s0_v[g] : w + xs.seg[0].scale_at, p.xq, p.xi + q0, p.g + (size_t)q0 * c.inter, nullptr, b.cnt[g]});
+        dn.push_back({w + xs.seg[2].at, use_cs ? s2_v[g] : w + xs.seg[2].scale_at, p.mid + (size_t)q0 * c.inter, nullptr, p.eo, p.yi + q0, b.cnt[g]});
     }
     for (int g = 0; g < b.ne; g++) {
         PfMatH x = gu[g];
-        x.w = b.slot[g] + xs.seg[1].at, x.s = b.slot[g] + xs.seg[1].scale_at, x.y = p.u + ((float *)gu[g].y - p.g);
+        x.w = b.slot[g] + xs.seg[1].at, x.s = use_cs ? s1_v[g] : b.slot[g] + xs.seg[1].scale_at, x.y = p.u + ((float *)gu[g].y - p.g);
         gu.push_back(x);
     }
     const void *mg = pf_mats(m, p, gu);

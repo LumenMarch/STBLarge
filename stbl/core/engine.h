@@ -27,6 +27,8 @@ struct stbl_model {
     float *router, *moe_xq, *moe_g, *moe_u, *moe_mid, *moe_out, *moe_eo, *logits;
     float *moe_lat = nullptr;  // LatentMoE (Cfg::xw != dim): the routed experts' sum at their width [kMaxPos][xw] (moe_sum)
     ExpertCache ec;
+    // O(1) slot -> ((uint64_t)layer << 32) | expert mapping for resident compressed scale lookup (STBL_SCALE_COMP=1).
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_key;
     // expert readers: one pinned stage and copy stream each; rfd: the shards' O_DIRECT descriptors when direct,
     // else f.fd (buffered)
     std::vector<int> rfd;

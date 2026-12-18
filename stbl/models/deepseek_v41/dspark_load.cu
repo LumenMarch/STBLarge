@@ -56,7 +56,7 @@ std::unique_ptr<Drafter> load_dspark(stbl_model *m, const CkptMeta &g, uint64_t 
         l.sh_w1 = load_linear(f, b + "ffn.shared_experts.w1");
         l.sh_w3 = load_linear(f, b + "ffn.shared_experts.w3");
         l.sh_w2 = load_linear(f, b + "ffn.shared_experts.w2");
-        expert_srcs(f, l, b, dc.experts);
+        expert_srcs(m, f, l, b, dc.experts, c.layers + s);
         if (!same_layout(l.xs, m->L[0].xs)) throw std::runtime_error("draft experts differ in size");
         l.xop = &kDsExpertOp;
         ds_of(l)->win_kv = dalloc((size_t)ds_of(c)->window * ds_of(c)->head_dim);
@@ -68,7 +68,7 @@ std::unique_ptr<Drafter> load_dspark(stbl_model *m, const CkptMeta &g, uint64_t 
                 uint8_t *dst = ds_of(m)->ds_exp + ((size_t)s * dc.experts + x) * slot;  // as read
                 const std::string what = b + "expert " + std::to_string(x) + " segment " + std::to_string(p);
                 stbl_upload_range(dst + g.at, f, src.shard, src.w, g.bytes, what.c_str());
-                stbl_upload_range(dst + g.scale_at, f, src.shard, src.s, g.bytes / g.sdiv, (what + " scales").c_str());
+                if (g.sdiv) stbl_upload_range(dst + g.scale_at, f, src.shard, src.s, g.bytes / g.sdiv, (what + " scales").c_str());
             }
         }
         CK(cudaDeviceSynchronize());

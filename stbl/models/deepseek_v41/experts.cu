@@ -9,11 +9,49 @@ void ds_expert_act(float *mid, const float *g, const float *u, const float *w, i
     else stbl_swiglu_batch(mid, g, u, w, cnt, limit, inter, st);
 }
 
+// O(1) lookup of resident compressed UE8M0 scale pointer for an expert slot pointer `w_ptr` (cache slot or ds_exp).
+static inline const uint8_t *ds_cscale_for_slot(const stbl_model *m, const void *w_ptr, int mat) {
+    const uint8_t *p = (const uint8_t *)w_ptr;
+    if (m->slot_key && m->ec.mem && m->ec.slot_bytes &&
+        p >= m->ec.mem && p < m->ec.mem + (uint64_t)m->ec.slots * m->ec.slot_bytes) {
+        const size_t slot = (size_t)((p - m->ec.mem) / m->ec.slot_bytes);
+        const uint64_t key = m->slot_key[slot].load(std::memory_order_acquire);
+        return ds_of(m)->cscale.mat_ptr((int)(key >> 32), (int)(uint32_t)key, mat);
+    }
+    const DsState *ds = ds_of(m);
+    const uint64_t slot_sz = m->L[0].xs.slot;
+    if (ds->ds_exp && slot_sz && ds->dc.blocks > 0 && ds->dc.experts > 0) {
+        const uint64_t total = (uint64_t)ds->dc.blocks * ds->dc.experts * slot_sz;
+        if (p >= ds->ds_exp && p < ds->ds_exp + total) {
+            const size_t idx = (size_t)((p - ds->ds_exp) / slot_sz);
+            const int blk = (int)(idx / ds->dc.experts), ex = (int)(idx % ds->dc.experts);
+            return ds->cscale.mat_ptr(m->c.layers + blk, ex, mat);
+        }
+    }
+    return nullptr;
+}
+
 // The routed experts' products of a launch: n matrices w[j] of rows x k (each its region of a cache slot), as
 // stbl_gemv_mxfp4_cols takes them, in the cache's layout. STBL_NURSERY: a nursery expert's scales are elsewhere, and matrices
 // whose codes are not 16-byte aligned (the slower loads) get their own launch.
 void ds_expert_gemv(const stbl_model *m, const std::vector<const void *> &w, const int *nc, const float *const *x,
                     float *const *y, int n, int rows, int k) {
+    if (ds_of(m)->cscale.active) {
+        const ExpertLayout &xs = m->L[0].xs;
+        const uint64_t slot_sz = xs.slot;
+        std::vector<const void *> cs(n);
+        for (int j = 0; j < n; j++) {
+            const uint8_t *p = (const uint8_t *)w[j];
+            uint64_t in_slot = 0;
+            if (m->ec.mem && p >= m->ec.mem && p < m->ec.mem + (uint64_t)m->ec.slots * m->ec.slot_bytes)
+                in_slot = (uint64_t)(p - m->ec.mem) % m->ec.slot_bytes;
+            else if (ds_of(m)->ds_exp && slot_sz)
+                in_slot = (uint64_t)(p - ds_of(m)->ds_exp) % slot_sz;
+            const int mat = (in_slot == xs.mat_at[0]) ? 0 : (in_slot == xs.mat_at[1]) ? 1 : 2;
+            cs[j] = ds_cscale_for_slot(m, w[j], mat);
+        }
+        return stbl_gemv_mxfp4_cols_cscale(w.data(), cs.data(), nc, x, y, n, rows, k, m->st);
+    }
     std::vector<const void *> s(n);
     int odd = 0;
     for (int j = 0; j < n; j++) {
@@ -61,10 +99,13 @@ const ExpertOp kDsExpertOp = {3, WeightAt::kInAct, true, false, ds_expert_in, ds
 // up w3, down w2, each FP4 codes (I8 [rows][cols / 2], value 2i in the low nibble) and E8M0 scales ([rows][cols / 32]) in
 // one shard: three segments with scales (16 code bytes per scale byte). A cache slot holds each matrix as its codes, then
 // its scales; returns the slot bytes.
-uint64_t expert_srcs(const StDir &f, Layer &l, const std::string &pre, int experts) {
+uint64_t expert_srcs(stbl_model *m, const StDir &f, Layer &l, const std::string &pre, int experts, int group_idx) {
     const char *w[3] = {"w1", "w3", "w2"};
+    const bool sc_comp = ds_of(m)->scale_comp;
     ExpertLayout &xs = l.xs;
     xs.nseg = xs.matrices = 3;
+    std::vector<Mxfp4CScaleStore::Src> gsrcs;
+    if (sc_comp) gsrcs.resize((size_t)experts * 3);
     uint64_t at = 0;
     for (int p = 0; p < 3; p++) {
         ExpSeg &g = xs.seg[p];
@@ -73,16 +114,27 @@ uint64_t expert_srcs(const StDir &f, Layer &l, const std::string &pre, int exper
             const std::string n = pre + "ffn.experts." + std::to_string(e) + "." + w[p];
             const StTensor *t = f.tensor(n + ".weight"), *s = f.tensor(n + ".scale");
             if (!t || !s || t->type != DT_I8 || s->type != DT_F8_E8M0 || t->nbytes != s->nbytes * 16 ||
-                t->shard != s->shard || (e && t->nbytes != g.bytes))
+                t->shard != s->shard || (e && t->nbytes != g.bytes) || s->dims.size() != 2)
                 throw std::runtime_error("unexpected expert tensor " + n);
-            xs.src[p][e] = {t->shard, t->offset, s->offset};
+            xs.src[p][e] = {t->shard, t->offset, sc_comp ? 0ULL : s->offset};
+            if (sc_comp) {
+                const int s_nblk = (int)s->dims[0], s_rows = (int)s->dims[1];  // StTensor::dims is innermost first
+                gsrcs[(size_t)e * 3 + p] = {s->shard, s->offset, s_rows, s_nblk};
+            }
             g.bytes = t->nbytes;
         }
-        g.at = at, g.scale_at = at + g.bytes, g.sdiv = 16, g.mat = (int8_t)p;
-        xs.mat_at[p] = at;
-        at += g.bytes + g.bytes / 16;
+        if (sc_comp) {
+            g.at = at, g.scale_at = 0, g.sdiv = 0, g.mat = (int8_t)p;
+            xs.mat_at[p] = at;
+            at += g.bytes;
+        } else {
+            g.at = at, g.scale_at = at + g.bytes, g.sdiv = 16, g.mat = (int8_t)p;
+            xs.mat_at[p] = at;
+            at += g.bytes + g.bytes / 16;
+        }
     }
+    if (sc_comp) ds_of(m)->cscale.add_group(group_idx, experts, gsrcs);
     xs.slot = at;
-    xs.piece_read = kPiece + kPiece / 16;
+    xs.piece_read = sc_comp ? kPiece : (kPiece + kPiece / 16);
     return xs.slot;
 }

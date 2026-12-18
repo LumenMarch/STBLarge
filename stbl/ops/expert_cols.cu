@@ -118,7 +118,7 @@ __device__ __forceinline__ void mx_cut(const uint4 &a, const uint4 &b, int o, ui
 // Dynamic shared memory: [the scales, rounded up to 16][the input chunks]. Not cp.async.bulk: the first launch of a kernel
 // using it makes the driver take about 1.1 GiB of memory, out of the expert cache's headroom (scalesm ssm5 / ssm6, 2026-11-16). (On host NUMA memory, which the GPU's L2 does not keep,
 // the byte loads cost 12-23%; on device memory this is 2-6% faster as well: hostnuma, 2026-11-16.)
-template <int G, int R, bool S = false, bool A8 = false, bool F = false, bool SM = false>
+template <int G, int R, bool S = false, bool A8 = false, bool F = false, bool SM = false, bool CS = false>
 __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b, int rows, int k, int l2_on) {
     constexpr int NB = 32 / G, NA = (G * R * kCols + 31) / 32, XQ = R == 1 ? kCols * NB * 8 / 256 : 0;
     const uint64_t pol = l2_pol_ef(l2_on);
@@ -131,6 +131,7 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     const int rb = (blockIdx.x * 8 + warp) * G * R;
     const int nblk = k / 32;
     static_assert(!SM || (S && !A8), "SM: the checkpoint layout, aligned codes");
+    static_assert(!CS || SM, "CS: compressed row-delta scales decode into sct (requires SM)");
     uint8_t *const sct = (uint8_t *)xs;  // SM: the block's scales [8 G R][nblk]
     float *const xsb = SM ? (float *)(sct + (8 * G * R * nblk + 15) / 16 * 16) : xs;
     const uint8_t *row[R], *srow[R];
@@ -185,7 +186,37 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     };
     float acc[NA] = {};  // lane l + 32 a = (g R + r) ncol + c < G R ncol: row rb + g R + r, column c
     load(0);  // weights only: before the previous kernel completes (STBL_PDL)
-    if constexpr (SM) {  // the block's scales (weights too), while the codes of chunk 0 are in flight
+    if constexpr (CS) {  // STBL_SCALE_COMP: warp-uniform 1/2-bit row-delta decode straight into sct (0-ULP)
+        const uint32_t *desc = (const uint32_t *)b.s[e];
+        const uint8_t *pay = b.s[e] + (size_t)rows * 4;
+        const int r_blk = blockIdx.x * (8 * G * R);
+#pragma unroll
+        for (int ri = 0; ri < G * R; ri++) {
+            const int rl = warp * (G * R) + ri;
+            const int r = r_blk + rl;
+            if (r < rows) {
+                const uint32_t d = __ldg(desc + r);
+                const uint32_t mode = d >> 30;
+                const uint8_t base = (uint8_t)((d >> 22) & 0xffu);
+                const uint32_t off = d & 0x3fffffu;
+                uint8_t *dst = sct + rl * nblk;
+                if (mode == 0u) {
+                    const uint8_t *pr = pay + off;
+                    for (int bl = lane; bl < nblk; bl += 32)
+                        dst[bl] = (uint8_t)(base + ((__ldg(pr + (bl >> 3)) >> (bl & 7)) & 1u));
+                } else if (mode == 1u) {
+                    const uint8_t *pr = pay + off;
+                    for (int bl = lane; bl < nblk; bl += 32)
+                        dst[bl] = (uint8_t)(base + ((__ldg(pr + (bl >> 2)) >> ((bl & 3) * 2)) & 3u));
+                } else if (mode == 2u) {
+                    const uint8_t *pr = pay + off;
+                    for (int bl = lane; bl < nblk; bl += 32) dst[bl] = __ldg(pr + bl);
+                } else {
+                    for (int bl = lane; bl < nblk; bl += 32) dst[bl] = base;
+                }
+            }
+        }
+    } else if constexpr (SM) {  // the block's scales (weights too), while the codes of chunk 0 are in flight
         const uint4 *sg = (const uint4 *)(b.s[e] + (size_t)blockIdx.x * 8 * G * R * nblk);
         for (int i = threadIdx.x; i < 8 * G * R * nblk / 16; i += blockDim.x) ((uint4 *)sct)[i] = ld_u4_ef(sg + i, pol);
     }
@@ -292,6 +323,44 @@ __global__ void __launch_bounds__(256, R == 1 ? 3 : 2) k_gemv_mxfp4_cv(MxCols b,
     }
 }
 
+// Batch unpack of up to 64 experts x 3 matrices of compressed row-delta UE8M0 scales for prefill (0-ULP exact).
+struct CScaleUnpackBatch {
+    const uint8_t *src[192];
+    uint8_t *dst[192];
+    int rows[3];
+    int nblk[3];
+};
+
+__global__ void k_cscale_unpack_batch(CScaleUnpackBatch b) {
+    const int mid = (int)blockIdx.y;
+    const int kind = mid % 3;
+    const int rows = b.rows[kind], nblk = b.nblk[kind];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = (int)blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+    const uint8_t *base_ptr = b.src[mid];
+    const uint32_t d = __ldg((const uint32_t *)base_ptr + r);
+    const uint32_t mode = d >> 30;
+    const uint8_t base = (uint8_t)((d >> 22) & 0xffu);
+    const uint32_t off = d & 0x3fffffu;
+    const uint8_t *pay = base_ptr + (size_t)rows * 4;
+    uint8_t *out = b.dst[mid] + (size_t)r * nblk;
+    if (mode == 0u) {
+        const uint8_t *pr = pay + off;
+        for (int bl = lane; bl < nblk; bl += 32)
+            out[bl] = (uint8_t)(base + ((__ldg(pr + (bl >> 3)) >> (bl & 7)) & 1u));
+    } else if (mode == 1u) {
+        const uint8_t *pr = pay + off;
+        for (int bl = lane; bl < nblk; bl += 32)
+            out[bl] = (uint8_t)(base + ((__ldg(pr + (bl >> 2)) >> ((bl & 3) * 2)) & 3u));
+    } else if (mode == 2u) {
+        const uint8_t *pr = pay + off;
+        for (int bl = lane; bl < nblk; bl += 32) out[bl] = __ldg(pr + bl);
+    } else {
+        for (int bl = lane; bl < nblk; bl += 32) out[bl] = base;
+    }
+}
+
 }  // namespace
 
 // STBL_MX_FMA (default 1; 0: off): k_gemv_mxfp4_cv<..., F = true> (the same outputs for inputs of at most 22 significant bits).
@@ -315,20 +384,24 @@ constexpr int kSsmMax = 16384;  // SM: the largest scale tile (8 G R x k / 32 by
 
 // k_gemv_mxfp4_cv with G groups of R rows per warp (dynamic shared memory: the widest matrix's input chunks; SM: the
 // block's scales before them).
-template <int G, int R, bool S = false, bool A8 = false, bool F = false, bool SM = false>
+template <int G, int R, bool S = false, bool A8 = false, bool F = false, bool SM = false, bool CS = false>
 static void mx_cv_f(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
     static bool attr = false;
     const int extra = SM ? (8 * G * R * (k / 32) + 15) / 16 * 16 : 0;
     if (!attr) {
-        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S, A8, F, SM>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        cudaFuncSetAttribute(k_gemv_mxfp4_cv<G, R, S, A8, F, SM, CS>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              kCols * 32 / G * 36 * (int)sizeof(float) + (SM ? kSsmMax : 0));
         attr = true;
     }
-    launch(k_gemv_mxfp4_cv<G, R, S, A8, F, SM>, dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float) + extra, st, b,
+    launch(k_gemv_mxfp4_cv<G, R, S, A8, F, SM, CS>, dim3(GRID(rows, 8 * G * R), n), 256, widest * 32 / G * 36 * (int)sizeof(float) + extra, st, b,
            rows, k, l2_policy_on());
 }
-template <int G, int R, bool S = false, bool A8 = false>
+template <int G, int R, bool S = false, bool A8 = false, bool CS = false>
 static void mx_cv(const MxCols &b, int n, int rows, int k, int widest, cudaStream_t st) {
+    if constexpr (CS) {
+        if (mx_fma()) return mx_cv_f<G, R, true, false, true, true, true>(b, n, rows, k, widest, st);
+        return mx_cv_f<G, R, true, false, false, true, true>(b, n, rows, k, widest, st);
+    }
     if constexpr (S && !A8) {
         const int tile = 8 * G * R * (k / 32);
         bool ok = mx_ssm() && rows % (8 * G * R) == 0 && tile % 16 == 0 && tile <= kSsmMax;
@@ -413,6 +486,57 @@ void stbl_gemv_mxfp4_cols_split(const void *const *w, const void *const *s, cons
     }
     if (sum > n) return mx_cv<4, 1, true>(b, n, rows, k, widest, st);
     return mx_cv<2, 1, true>(b, n, rows, k, widest, st);
+}
+
+void stbl_gemv_mxfp4_cols_cscale(const void *const *w, const void *const *cs, const int *ncol, const float *const *x,
+                                 float *const *y, int n, int rows, int k, cudaStream_t st) {
+    MxCols b;
+    for (int j = 0; j < n; j++) {
+        b.w[j] = (const uint8_t *)w[j], b.s[j] = (const uint8_t *)cs[j], b.n[j] = ncol[j];
+        for (int c = 0; c < ncol[j]; c++) b.x[j][c] = x[j * kCols + c], b.y[j][c] = y[j * kCols + c];
+    }
+    int widest = 1, sum = 0;
+    for (int j = 0; j < n; j++) widest = std::max(widest, ncol[j]), sum += ncol[j];
+    static const int force = [] {
+        const char *e = getenv("STBL_MX_G");
+        return e && e[0] ? atoi(e) : 2;
+    }();
+    if (force == 41) return mx_cv<4, 1, true, false, true>(b, n, rows, k, widest, st);
+    if (force == 21) return mx_cv<2, 1, true, false, true>(b, n, rows, k, widest, st);
+    if (force == 12) return mx_cv<1, 2, true, false, true>(b, n, rows, k, widest, st);
+    if (force == 2 && (n > 1 || k / 32 % 32)) {
+        if (sum >= 6 * n) return mx_cv<2, 2, true, false, true>(b, n, rows, k, widest, st);
+        if (k / 32 % 32 == 0) {
+            if (sum > 2 * n || (n <= 2 && sum == 2 * n)) return mx_cv<4, 1, true, false, true>(b, n, rows, k, widest, st);
+            return mx_cv<1, 2, true, false, true>(b, n, rows, k, widest, st);
+        }
+        if (2 * sum <= 3 * n || (sum <= 2 * n && n <= 4)) return mx_cv<2, 1, true, false, true>(b, n, rows, k, widest, st);
+        return mx_cv<4, 1, true, false, true>(b, n, rows, k, widest, st);
+    }
+    if (k / 32 % 32 == 0) {
+        if (sum <= 2 * n) return mx_cv<1, 2, true, false, true>(b, n, rows, k, widest, st);
+        return mx_cv<4, 1, true, false, true>(b, n, rows, k, widest, st);
+    }
+    if (sum > n) return mx_cv<4, 1, true, false, true>(b, n, rows, k, widest, st);
+    return mx_cv<2, 1, true, false, true>(b, n, rows, k, widest, st);
+}
+
+void stbl_cscale_unpack_batch(const uint8_t *const *src3, uint8_t *const *dst3, int ne, int dim, int inter,
+                              cudaStream_t st) {
+    if (ne <= 0) return;
+    const int max_rows = std::max(dim, inter);
+    for (int e0 = 0; e0 < ne; e0 += 64) {
+        const int cnt = std::min(64, ne - e0);
+        CScaleUnpackBatch b{};
+        b.rows[0] = inter; b.nblk[0] = dim / 32;
+        b.rows[1] = inter; b.nblk[1] = dim / 32;
+        b.rows[2] = dim;   b.nblk[2] = inter / 32;
+        for (int i = 0; i < cnt * 3; i++) {
+            b.src[i] = src3[e0 * 3 + i];
+            b.dst[i] = dst3[e0 * 3 + i];
+        }
+        k_cscale_unpack_batch<<<dim3(GRID(max_rows, 8), (unsigned)(cnt * 3)), 256, 0, st>>>(b);
+    }
 }
 
 }  // extern "C"

@@ -8,6 +8,22 @@ class DsRecipe final : public Recipe {
     const char *name() const override { return "deepseek_v41"; }
     void meta(CkptMeta &g, const std::string &dir) const override;  // models/deepseek_v41/load.cu
     void load(stbl_model *m, const CkptMeta &g, LoadStep step) override;  // models/deepseek_v41/load.cu
+    void load_post_drafter(stbl_model *m) override {
+        if (!ds_of(m)->scale_comp) return;
+        std::string path;
+        if (const char *e = getenv("STBL_SCALE_COMP_PATH"); e && e[0]) {
+            path = e;
+        } else if (const char *cd = getenv("STBL_CACHE_DIR"); cd && cd[0]) {
+            path = std::string(cd) + "/mxfp4-scales.bin";
+        } else {
+            struct stat st{};
+            if (stat("/home/stbl/.cache/stblarge", &st) == 0 && S_ISDIR(st.st_mode))
+                path = "/home/stbl/.cache/stblarge/mxfp4-scales.bin";
+            else if (const char *hm = getenv("HOME"); hm && hm[0])
+                path = std::string(hm) + "/.cache/stblarge/mxfp4-scales.bin";
+        }
+        ds_of(m)->cscale.build_and_load(m->f, path);
+    }
     RouterSpec router(const CkptMeta &g) const override;
     void begin(stbl_model *m, const int *tokens, int n) override;
     void layer_input(stbl_model *m, int il, int n) override;
@@ -87,6 +103,7 @@ class DsRecipe final : public Recipe {
                 ds_of(m)->eng_dedup_ev_armed = false;
             }
             ds_of(m)->l20.close();
+            ds_of(m)->cscale.close();
             if (ds_of(m)->l20_emb) cudaFree(ds_of(m)->l20_emb), ds_of(m)->l20_emb = nullptr;
             if (ds_of(m)->idx_prune_stats) {
                 unsigned long long st[2] = {};
