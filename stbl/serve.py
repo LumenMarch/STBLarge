@@ -797,8 +797,11 @@ class Engine:
                "stbl_head_screen_mode": ([V], I), "stbl_prefill": ([V, V, I, V], I), "stbl_reset": ([V], None),
                "stbl_close": ([V], None), "stbl_state_size": ([V], ctypes.c_size_t),
                "stbl_state_save": ([V, V, ctypes.c_size_t], ctypes.c_int64), "stbl_state_load": ([V, V, ctypes.c_size_t], I),
+               "stbl_cone_rewind": ([V, I, I], I),
                "stbl_pos": ([V], I), "stbl_cache_keys": ([V, V, I], I), "stbl_cache_warm": ([V, V, I], I),
                "stbl_cache_free_slots": ([V], I), "stbl_draft_leaf": ([V, P(I), P(I)], I), "stbl_rollback_path": ([V, I, I, I, I], I)}
+        if not hasattr(lib, "stbl_cone_rewind"):
+            sig = {k: v for k, v in sig.items() if k != "stbl_cone_rewind"}
         if not hasattr(lib, "stbl_draft_leaf"):  # a library without the leaf (core/leaf.h): no leaf hung, a round kept by its count
             sig = {k: v for k, v in sig.items() if k not in ("stbl_draft_leaf", "stbl_rollback_path")}
             lib.stbl_draft_leaf = lambda m, ld, lt: 0
@@ -1270,11 +1273,60 @@ class Engine:
             return self.store.put(Session(sid))
         return self.store.put(old)
 
+    def _try_cone_resume(self, sess, ids, min_skip=512):
+        """STBL_PREFIX_RESUME (0-ULP): reuse a parked session's donor comp_kv/idx_k on a long shared prefix
+        by rewinding to s_pos = (min(lcp - 2560, len(ids) - 5120)) & ~1 (exact 20-layer SWA cone warm-up)."""
+        if os.environ.get("STBL_PREFIX_RESUME", "1") in ("", "0") or not hasattr(self.lib, "stbl_cone_rewind"):
+            return None
+        n_id = len(ids)
+        if n_id < 5120 + min_skip:
+            return None
+        b = np.asarray(ids, dtype=np.int32)
+        best = None  # (s_pos, lcp, buf)
+        for cand in self.sessions.values():
+            if cand is sess or cand.imgs:
+                continue
+            cands = []
+            if cand.state is not None and len(cand.hist) >= 2560 + min_skip:
+                cands.append((cand.hist, cand.state))
+            if cand.ckpt is not None and len(cand.ckpt_ids) >= 2560 + min_skip and not cand.ckpt_imgs:
+                cands.append((cand.ckpt_ids, cand.ckpt))
+            for chist, cbuf in cands:
+                a = np.frombuffer(chist, dtype=np.int32)
+                m = min(len(a), n_id)
+                diff = np.nonzero(a[:m] != b[:m])[0]
+                d = int(diff[0]) if len(diff) else m
+                s_pos = min(d - 2560, n_id - 5120) & ~1
+                if s_pos >= min_skip and (best is None or s_pos > best[0]):
+                    best = (s_pos, d, cbuf)
+        if best is None:
+            return None
+        s_pos, d, cbuf = best
+        try:
+            self.load_state(cbuf)
+            loaded_pos = self.pos()
+            d_eff = min(d, loaded_pos)
+            s_eff = min(d_eff - 2560, n_id - 5120) & ~1
+            if s_eff < min_skip or s_eff >= d_eff:
+                self.lib.stbl_reset(self.m)
+                return None
+            self.check(self.lib.stbl_cone_rewind(self.m, s_eff, d_eff))
+            sess.hist = array("i", ids[:s_eff])
+            self.counters["cone_resumes"] = self.counters.get("cone_resumes", 0) + 1
+            log(f"{sess.sid}: cone resume skipped {s_eff}/{n_id} tokens (donor lcp={d_eff})")
+            return ids[s_eff:], "cone"
+        except RuntimeError as e:
+            log(f"{sess.sid}: cone resume fallback ({e})")
+            self.lib.stbl_reset(self.m)
+            sess.hist = array("i")
+            return None
+
     def start(self, sess, ids, prefix):
         """sess (new) becomes the engine's, at a saved prefix state when ids start with the prefix; returns the ids to feed."""
         self.switch_to(sess)
         if not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
-            return ids, None
+            cr = self._try_cone_resume(sess, ids)
+            return cr if cr is not None else (ids, None)
         key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()  # a state belongs to its build,
                              + os.path.abspath(self.ckpt_path).encode()  # checkpoint (one of a model's several),
                              + self.fp.encode()).hexdigest()[:32]  # its weights and the engine switches
@@ -1289,6 +1341,9 @@ class Engine:
                 log(f"prefix snapshot {key} dropped: {e}")
                 del self.prefixes[key]
                 self.lib.stbl_reset(self.m)
+        cr = self._try_cone_resume(sess, ids, min_skip=len(prefix) + 512)
+        if cr is not None:
+            return cr
         self.prefill(prefix)
         self.prefixes[key] = self.save_state()
         self.counters["prefix_new"] += 1
@@ -1505,6 +1560,7 @@ class Engine:
             sam.feed(feed)
             sam.feed(out)
         sam_cool = 0
+        sam_ewma = 0.85  # adaptive Stochastic SAM acceptance EWMA (100% bit-exact under position-keyed Gumbel-Max)
         with self.mets.lock:
             self.gen_running = len(out)
         committed = False
@@ -1521,20 +1577,28 @@ class Engine:
                 sam_used = False
                 ext_base = -1
                 # Mode A (zero-cost DSpark skip): high-confidence exact context SAM or cross-session SpecMemory match.
+                # At T>0, STBLarge's deterministic position-keyed Gumbel-Max makes SAM/SpecMemory 100% bit-exact at same seed;
+                # sam_ewma adaptively gates T>0 Mode A so creative high-entropy prose seamlessly falls back to DSpark.
                 if (sam is not None or self.spec_mem is not None) and rem_d >= 2 and sam_cool == 0 and (ch is None or ch.cons is None):
                     cands = []
                     if sam is not None:
-                        min_l = 5 if T_cur == 0.0 else (6 if T_cur <= 0.8 else 8)
-                        min_c = 2 if T_cur == 0.0 else 3
-                        sc, ml = sam.query(max_k=rem_d, min_len=min_l)
-                        if len(sc) >= min_c and ml >= min_l:
-                            cands = sc
-                    if not cands and self.spec_mem is not None and T_cur <= 0.8:
+                        if T_cur == 0.0:
+                            min_l, min_c, allow_a = 5, 2, True
+                        elif T_cur <= 0.8:
+                            min_l = 4 if sam_ewma >= 0.65 else 5
+                            min_c, allow_a = 2, (sam_ewma >= 0.45)
+                        else:
+                            min_l, min_c, allow_a = 6, 2, (sam_ewma >= 0.50)
+                        if allow_a:
+                            sc, ml = sam.query(max_k=rem_d, min_len=min_l)
+                            if len(sc) >= min_c and ml >= min_l:
+                                cands = sc
+                    if not cands and self.spec_mem is not None and (T_cur == 0.0 or (T_cur <= 1.0 and sam_ewma >= 0.45)):
                         tail_m = sam.toks[-8:] if sam is not None else (list(sess.hist[max(0, pos0 - 8):pos0]) + feed[-8:] + out[-8:])[-8:]
-                        mh = 3 if T_cur == 0.0 else 4
-                        mp = 0.85 if T_cur == 0.0 else 0.90
+                        mh = 3 if T_cur <= 0.8 else 4
+                        mp = 0.85 if T_cur <= 0.8 else 0.90
                         mc, mo, _ = self.spec_mem.propose(tail_m, max_k=rem_d, min_order=5, min_hits=mh, min_prob=mp)
-                        if len(mc) >= 3 and mo >= 5:
+                        if len(mc) >= 2 and mo >= 5:
                             cands = mc
                     if cands and self.draft_skip is not None:
                         n_d = len(cands)
@@ -1567,8 +1631,8 @@ class Engine:
                         n_d = drafts_to_verify(list(conf)[:nb], cost, draft_avg)
                     ld, lt = ctypes.c_int(0), ctypes.c_int(-1)  # the leaf the round hung (core/leaf.h): verify [token, drafts, leaf]
                     leaf = self.lazy and self.lib.stbl_draft_leaf(self.m, ctypes.byref(ld), ctypes.byref(lt)) == 1
-                    # Mode B (free tail extension): extend confident neural draft chains up to kMaxPos - 1 using SAM / SpecMemory.
-                    if not leaf and n_d >= 3 and n_d < rem_d and T_cur <= 0.8 and (ch is None or ch.cons is None):
+                    # Mode B (free tail extension): extend confident neural draft chains up to kMaxPos - 1 at ANY T.
+                    if not leaf and n_d >= 2 and n_d < rem_d and (T_cur == 0.0 or sam_ewma >= 0.35) and (ch is None or ch.cons is None):
                         ext = []
                         extra_cap = rem_d - n_d
                         cur_d = list(d)[:n_d]
@@ -1602,12 +1666,17 @@ class Engine:
                 if sam_used:
                     self.counters["sam_skip_rounds"] += 1
                     self.counters["sam_skip_acc"] += k
-                    if k == 0:
-                        sam_cool = 2
+                    sam_ewma = 0.70 * sam_ewma + 0.30 * (k / max(1, n_d))
+                    if k == 0 and sam_ewma < 0.45:
+                        sam_cool = 1
                 elif ext_base >= 0:
+                    ext_n = max(1, k_lim - ext_base)
                     self.counters["sam_ext_tokens"] += max(0, k_lim - ext_base)
-                    if k > ext_base:
-                        self.counters["sam_ext_acc"] += k - ext_base
+                    ext_k = max(0, k - ext_base)
+                    if ext_k > 0:
+                        self.counters["sam_ext_acc"] += ext_k
+                    if k >= ext_base:
+                        sam_ewma = 0.70 * sam_ewma + 0.30 * (ext_k / ext_n)
                 kept = (not pruned_l20) and leaf and k == ld.value - 1 and g[k] == lt.value
                 if pruned_l20 and k == n_eval:
                     self.counters["l20_false_neg"] += 1
