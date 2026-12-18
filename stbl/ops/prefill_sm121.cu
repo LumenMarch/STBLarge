@@ -96,6 +96,10 @@ struct Sm121State {
     const float *xqs_ptr = nullptr;
     int xqs_n = 0, xqs_k = 0;
 
+    // Packed MXFP4 indexer query scratch [gn * 32 * 68 B] for k_sm121_index_score_mxf4 (0-ULP)
+    uint8_t *iq_fp4 = nullptr;
+    size_t iq_cap = 0;
+
     // Per-pass counters
     long moe_gu = 0, moe_gu_fb = 0, moe_dn = 0, moe_dn_fb = 0, dense_ok = 0, dense_grp = 0, attn_ok = 0;
     int pass = 0;
@@ -120,6 +124,11 @@ static void sm121_idle() {
         (cudaFreeHost)(g_s121.meta_h);
         g_s121.meta_h = nullptr;
     }
+    if (g_s121.iq_fp4) {
+        (cudaFree)(g_s121.iq_fp4);
+        g_s121.iq_fp4 = nullptr;
+    }
+    g_s121.iq_cap = 0;
     g_s121.xc_cap = 0;
     g_s121.meta_cap = 0;
     g_s121.meta_off = 0;
@@ -187,6 +196,18 @@ __device__ __forceinline__ void mma_e4_e4(float *c, uint32_t a0, uint32_t a1, ui
 #if STBL_SM121_MX_HW
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {%11, %12}, {%13}, {%11, %12};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)0), "r"(sfb));
+#endif
+}
+
+__device__ __forceinline__ void mma_mxf4_k64(float *c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+#if STBL_SM121_MX_HW
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {%11, %12}, {%13}, {%11, %12};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
@@ -1640,6 +1661,122 @@ k_sm121_index_score(float *__restrict__ score, size_t lds, const float *__restri
     }
 }
 
+// Native SM121 Blackwell MXFP4xMXFP4 Tensor Core DSA indexer (mma.m16n8k64.kind::mxf4.scale_vec::2X).
+// 0-ULP bit-for-bit identical to k_sm121_index_score<true>: BK=128 keys/CTA (8 warps = 2 head halves x 4 key strips
+// of 32 keys), zero FP4->BF16 key unpacking, 7.5x smaller Q traffic, 12.4 KiB smem -> max SM occupancy!
+__global__ void __launch_bounds__(256)
+k_sm121_index_score_mxf4(float *__restrict__ score, size_t lds, const uint8_t *__restrict__ pq,
+                         const uint8_t *__restrict__ pk, const float *__restrict__ w,
+                         const int *__restrict__ n_arr, int gn, int bq, int l2_pol) {
+    constexpr int BK = 128;
+    constexpr int STRIDE = 72;  // 68 B packed MXFP4 padded to 72 B (18 words -> bank-conflict-free)
+    const int t0 = (int)blockIdx.x * BK;
+    const int q0 = (int)blockIdx.y * bq;
+    const int q1 = min(q0 + bq, gn);
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int wh = warp & 1, wk = warp >> 1;  // wh in {0,1} (16 heads each), wk in {0..3} (32 keys each)
+
+    int nmax = 0;
+    for (int y = q0; y < q1; y++) {
+        const int ny = n_arr[y];
+        if (ny > nmax) nmax = ny;
+    }
+    if (t0 >= nmax) return;
+    const int valid_k = min(BK, nmax - t0);
+
+    __shared__ __align__(16) uint8_t sK[BK * STRIDE];     // 9,216 B
+    __shared__ __align__(16) uint8_t sQ[32 * STRIDE];     // 2,304 B
+    __shared__ float sW[32];                              //   128 B
+    __shared__ float sPart[BK];                           //   512 B
+
+    const uint64_t pol_k = l2_pol_el(l2_pol);
+    // Load BK packed MXFP4 keys (17 uint32 words = 68 B each) directly into sK — zero dequant!
+    for (int i = tid; i < BK * 17; i += 256) {
+        const int r = i / 17, c = i - r * 17;
+        uint32_t v = 0u;
+        if (r < valid_k) {
+            const uint32_t *src = (const uint32_t *)(pk + (size_t)(t0 + r) * 68) + c;
+            v = ld_u32_l2(src, pol_k);
+        }
+        *(uint32_t *)(sK + r * STRIDE + c * 4) = v;
+    }
+    __syncthreads();
+
+    for (int y = q0; y < q1; y++) {
+        const int ny = n_arr[y];
+        if (t0 >= ny) continue;
+        // Load 32 packed MXFP4 query heads (32 * 17 = 544 words -> ~2.1 loads/thread) + 32 weights
+        const uint8_t *qy = pq + (size_t)y * 32 * 68;
+        for (int i = tid; i < 32 * 17; i += 256) {
+            const int h = i / 17, c = i - h * 17;
+            *(uint32_t *)(sQ + h * STRIDE + c * 4) = *(const uint32_t *)(qy + (size_t)h * 68 + c * 4);
+        }
+        if (tid < 32) sW[tid] = w[(size_t)y * 32 + tid];
+        __syncthreads();
+
+        // Preload A fragments for heads (wh*16+g, wh*16+g+8) across both ks=0,1 ONCE -> reused across 4 key tiles!
+        const uint8_t *ar0 = sQ + (wh * 16 + g) * STRIDE;
+        const uint8_t *ar1 = sQ + (wh * 16 + g + 8) * STRIDE;
+        const uint8_t *ar_sf = (t & 1) ? ar1 : ar0;
+        uint32_t a0[2], a1[2], a2[2], a3[2], sfa[2];
+#pragma unroll
+        for (int ks = 0; ks < 2; ks++) {
+            a0[ks]  = *(const uint32_t *)(ar0 + ks * 32 + t * 4);
+            a1[ks]  = *(const uint32_t *)(ar1 + ks * 32 + t * 4);
+            a2[ks]  = *(const uint32_t *)(ar0 + ks * 32 + 16 + t * 4);
+            a3[ks]  = *(const uint32_t *)(ar1 + ks * 32 + 16 + t * 4);
+            sfa[ks] = (uint32_t)ar_sf[64 + ks * 2] | ((uint32_t)ar_sf[64 + ks * 2 + 1] << 8);
+        }
+        const float w0 = sW[wh * 16 + g];
+        const float w1 = sW[wh * 16 + g + 8];
+
+        float sum8[8];
+#pragma unroll
+        for (int ni = 0; ni < 4; ni++) {
+            const uint8_t *br = sK + (wk * 32 + ni * 8 + g) * STRIDE;
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int ks = 0; ks < 2; ks++) {
+                const uint32_t b0 = *(const uint32_t *)(br + ks * 32 + t * 4);
+                const uint32_t b1 = *(const uint32_t *)(br + ks * 32 + 16 + t * 4);
+                const uint32_t sfb = (uint32_t)br[64 + ks * 2] | ((uint32_t)br[64 + ks * 2 + 1] << 8);
+                mma_mxf4_k64(acc, a0[ks], a1[ks], a2[ks], a3[ks], b0, b1, sfa[ks], sfb);
+            }
+#pragma unroll
+            for (int ci = 0; ci < 2; ci++) {
+                float v = bf16r(fmaxf(bf16r(acc[ci]), 0.f) * w0)
+                        + bf16r(fmaxf(bf16r(acc[2 + ci]), 0.f) * w1);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                v += __shfl_xor_sync(0xffffffffu, v, 16);
+                sum8[ni * 2 + ci] = v;
+            }
+        }
+        if (wh == 0 && g == 0) {
+#pragma unroll
+            for (int ni = 0; ni < 4; ni++)
+#pragma unroll
+                for (int ci = 0; ci < 2; ci++)
+                    sPart[wk * 32 + ni * 8 + 2 * t + ci] = sum8[ni * 2 + ci];
+        }
+        __syncthreads();
+        if (wh == 1 && g == 0) {
+            float *sy = score + (size_t)y * lds;
+#pragma unroll
+            for (int ni = 0; ni < 4; ni++) {
+#pragma unroll
+                for (int ci = 0; ci < 2; ci++) {
+                    const int kl = wk * 32 + ni * 8 + 2 * t + ci;
+                    if (t0 + kl < ny) sy[t0 + kl] = bf16r(sPart[kl] + sum8[ni * 2 + ci]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void k_sm121_hw_probe(int *out) { *out = STBL_SM121_MX_HW; }
 
 static bool sm121_hw_ok() {
@@ -2079,9 +2216,42 @@ int stbl_pf_sm121_index_score(float *score, size_t lds, const float *q, const fl
     return 1;
 }
 
+static bool idx_mxf4_on() {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("STBL_IDX_MXF4");
+        v = (!e || !e[0]) ? 1 : (atoi(e) != 0 ? 1 : 0);
+    }
+    return v != 0 && sm121_hw_ok();
+}
+
 int stbl_pf_sm121_index_score_fp4(float *score, size_t lds, const float *q, const void *k_fp4, const float *w,
                                   const int *n, int maxn, int heads, int gn, cudaStream_t st) {
     if (!stbl_pf_sm121_dense() || heads != 32 || gn <= 0 || maxn <= 0) return 0;
+    if (idx_mxf4_on()) {
+        const size_t q_bytes = (size_t)gn * 32 * 68;
+        if (q_bytes > g_s121.iq_cap) {
+            if (g_s121.iq_fp4) (cudaFree)(g_s121.iq_fp4), g_s121.iq_fp4 = nullptr;
+            const size_t min_cap = (size_t)256 * 32 * 68;
+            const size_t cap = q_bytes > min_cap ? q_bytes : min_cap;
+            if ((cudaMalloc)(&g_s121.iq_fp4, cap) != cudaSuccess) {
+                g_s121.iq_cap = 0;
+                goto bf16_fallback;
+            }
+            g_s121.iq_cap = cap;
+            if (!g_s121.idle_reg) {
+                stbl_ledger_on_idle(sm121_idle);
+                g_s121.idle_reg = true;
+            }
+        }
+        stbl_pack_mxfp4_rows(g_s121.iq_fp4, q, gn * 32, 128, st);
+        const int nkb = (maxn + 127) / 128;
+        const int bq = (nkb >= 64) ? 64 : (nkb >= 32 ? 32 : 16);
+        dim3 grid((unsigned)nkb, (unsigned)((gn + bq - 1) / bq));
+        k_sm121_index_score_mxf4<<<grid, 256, 0, st>>>(score, lds, g_s121.iq_fp4, (const uint8_t *)k_fp4, w, n, gn, bq, l2_policy_on());
+        return 1;
+    }
+bf16_fallback:;
     const int nkb = (maxn + 63) / 64;
     const int bq = (nkb >= 64) ? 64 : (nkb >= 32 ? 32 : 16);
     dim3 grid((unsigned)nkb, (unsigned)((gn + bq - 1) / bq));
