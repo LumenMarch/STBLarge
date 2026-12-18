@@ -93,6 +93,7 @@ void stbl_entx_decode_units(const uint8_t *piece, const void *hdr, const void *t
 int stbl_entx_decode(const uint8_t *p, uint64_t bytes, uint32_t S, uint32_t nr, const void *tables, int ntables, uint8_t *out, uint8_t *tmp);
 int stbl_entx_build_table(const uint8_t *len16, void *table);  // ent::build_table into an ent::Table: 1 when a code
 uint32_t stbl_entx_crc32c(const void *p, uint64_t n);
+uint32_t stbl_crc32c_update(uint32_t crc, const void *p, uint64_t n);
 uint32_t stbl_p7c_tail_escapes(const uint8_t *piece, uint64_t bytes, uint32_t S, uint32_t lgk, const void *tables, int ntables, uint8_t *out,
                                uint8_t *tmp);  // STBL_GDEC_P7: a matrix's escapes from its last piece (~0u: not one)
 uint32_t stbl_p7c_encode_piece(const uint8_t *fp8, int k, int nr, uint32_t esc0, uint8_t *codes, uint8_t *base, uint32_t *rowoff,

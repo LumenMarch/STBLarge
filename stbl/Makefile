@@ -96,7 +96,7 @@ img_resize.o: img_resize.cpp
 
 # STBL_GDEC's x64 layout on the CPU (its decode threads' inner loop): built as ent_decode.o is
 gdec_cpu.o: gdec_cpu.cpp core/entx_format.h core/entx_fast.h core/gdec_api.h core/ent_format.h core/p7_format.h core/crc32c.h
-	$(CXX) -O3 -std=c++17 -fPIC -I. -c gdec_cpu.cpp -o $@
+	$(CXX) -O3 -std=c++17 -fPIC $(if $(filter aarch64 arm64,$(shell uname -m)),-march=armv8-a+crc) -I. -c gdec_cpu.cpp -o $@
 
 # the STBL_ENT converter (host only): `stblarge ent-convert` runs it
 entconv: entconv.cpp safetensors.cpp safetensors.h convert_common.h ordered_writer.h core/ent_format.h core/crc32c.h

@@ -20,7 +20,7 @@
 
 struct Mxfp4CScaleStore {
     static constexpr uint32_t kMagic   = 0x43535453u;  // "STSC"
-    static constexpr uint32_t kVersion = 1u;
+    static constexpr uint32_t kVersion = 2u;           // v2: hardware CRC32C data checksum
 
     struct Src {
         int shard = -1;
@@ -250,9 +250,9 @@ struct Mxfp4CScaleStore {
                 return false;
             }
         }
-        uint64_t h = 14695981039346656037ULL;
-        h = fnv1a_update(h, f_groups.data(), meta_bytes);
-        h = fnv1a_update(h, f_moff.data(), moff_bytes);
+        uint32_t crc = 0;
+        crc = stbl_crc32c_update(crc, f_groups.data(), meta_bytes);
+        crc = stbl_crc32c_update(crc, f_moff.data(), moff_bytes);
 
         // Allocate GPU blob and stream in 16 MiB chunks (peak host staging = 16 MiB!)
         uint8_t *dev = nullptr;
@@ -271,14 +271,15 @@ struct Mxfp4CScaleStore {
         for (uint64_t off = 0; off < hdr.blob_bytes; off += kChunk) {
             const size_t len = (size_t)std::min<uint64_t>(kChunk, hdr.blob_bytes - off);
             if (!pread_exact(fd, stage, len, blob_off + off)) { ok = false; break; }
-            h = fnv1a_update(h, stage, len);
+            crc = stbl_crc32c_update(crc, stage, len);
             if (cudaMemcpy(dev + off, stage, len, cudaMemcpyHostToDevice) != cudaSuccess) { ok = false; break; }
         }
         cudaFreeHost(stage);
+        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
         ::close(fd);
-        if (!ok || h != hdr.data_hash) {
+        if (!ok || (uint64_t)crc != hdr.data_hash) {
             cudaFree(dev);
-            if (ok) fprintf(stderr, "stbl: STBL_SCALE_COMP: checksum mismatch on %s, rebuilding...\n", path.c_str());
+            if (ok) fprintf(stderr, "stbl: STBL_SCALE_COMP: CRC32C mismatch on %s, rebuilding...\n", path.c_str());
             return false;
         }
         gpu_blob = dev;
@@ -403,11 +404,11 @@ struct Mxfp4CScaleStore {
         hdr.blob_bytes = cur_off;
 
         if (out_fd >= 0) {
-            // Compute exact data_hash matching try_load_file (groups + offsets + blob)
-            uint64_t h = 14695981039346656037ULL;
-            h = fnv1a_update(h, groups.data(), meta_bytes);
-            h = fnv1a_update(h, offsets.data(), moff_bytes);
-            // Stream written blob back into GPU AND finish hash in one single pass (zero double read!)
+            // Compute exact CRC32C matching try_load_file (groups + offsets + blob)
+            uint32_t crc = 0;
+            crc = stbl_crc32c_update(crc, groups.data(), meta_bytes);
+            crc = stbl_crc32c_update(crc, offsets.data(), moff_bytes);
+            // Stream written blob back into GPU AND finish CRC32C in one single pass
             uint8_t *dev = nullptr;
             if (cudaMalloc(&dev, hdr.blob_bytes) != cudaSuccess) {
                 ::close(out_fd); unlink(tmp_path.c_str());
@@ -426,10 +427,10 @@ struct Mxfp4CScaleStore {
                     cudaFreeHost(stage); cudaFree(dev); ::close(out_fd); unlink(tmp_path.c_str());
                     throw std::runtime_error("mxfp4_cscale: upload failed");
                 }
-                h = fnv1a_update(h, stage, len);
+                crc = stbl_crc32c_update(crc, stage, len);
             }
             cudaFreeHost(stage);
-            hdr.data_hash = h;
+            hdr.data_hash = (uint64_t)crc;
             if (!pwrite_exact(out_fd, &hdr, sizeof(hdr), 0) ||
                 !pwrite_exact(out_fd, groups.data(), meta_bytes, meta_off) ||
                 !pwrite_exact(out_fd, offsets.data(), moff_bytes, moff_off) ||
@@ -437,6 +438,7 @@ struct Mxfp4CScaleStore {
                 cudaFree(dev); ::close(out_fd); unlink(tmp_path.c_str());
                 throw std::runtime_error("mxfp4_cscale: header write/fsync failed");
             }
+            posix_fadvise(out_fd, 0, 0, POSIX_FADV_DONTNEED);
             ::close(out_fd);
             if (rename(tmp_path.c_str(), path.c_str()) != 0) {
                 unlink(tmp_path.c_str());

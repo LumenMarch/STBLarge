@@ -197,6 +197,7 @@ int stbl_entx_decode(const uint8_t *p, uint64_t bytes, uint32_t S, uint32_t nr, 
 int stbl_entx_build_table(const uint8_t *len16, void *table) { return ent::build_table(len16, *(ent::Table *)table) ? 1 : 0; }
 
 uint32_t stbl_entx_crc32c(const void *p, uint64_t n) { return stblcrc::crc32c(0, p, n); }
+uint32_t stbl_crc32c_update(uint32_t crc, const void *p, uint64_t n) { return stblcrc::crc32c(crc, p, n); }
 
 // STBL_GDEC_P7: a matrix's escapes (the 7-bit form, its rows' x64 bases) from its last piece: the last sub-block's esc0 + the escapes
 // that sub-block's decode holds. piece: the piece's header (its first 144 bytes) and its last sub-block in place (the bytes between

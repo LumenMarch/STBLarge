@@ -258,6 +258,8 @@ struct PfAlloc;
 
 #define CU(x) do { CUresult e_ = (x); if (e_ != CUDA_SUCCESS) throw std::runtime_error(std::string(#x) + ": driver error " + std::to_string(e_)); } while (0)
 
+extern "C" uint32_t stbl_crc32c_update(uint32_t crc, const void *p, uint64_t n);
+
 namespace {
 #include "core/router.h"
 #include "core/expert_store.h"
