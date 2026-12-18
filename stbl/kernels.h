@@ -91,6 +91,12 @@ void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, con
 void stbl_sparse_attn_n_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
                             const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
                             int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
+void stbl_sparse_attn_one(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                          const int *picks, int ktop, int ratio, int pos0, int z0,
+                          int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
+void stbl_sparse_attn_one_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
+                              const int *picks, int ktop, int ratio, int pos0, int z0,
+                              int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st);
 // kvs row j into window slot (pos0 + j) % w, j < n <= w (pos0 = *pos_dev when given), the slot's old row first to
 // undo + j * d (unless undo is null).
 void stbl_win_write(float *win, int w, const float *kvs, float *undo, const int *pos_dev, int pos0, int n, int d,

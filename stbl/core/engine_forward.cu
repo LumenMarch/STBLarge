@@ -24,7 +24,8 @@ void forward(stbl_model *m, const int *tokens, int n, float *logits_out, int *ne
     r.begin(m, tokens, n);
     if (m->test_throw > 0 && --m->test_throw == 0) throw std::runtime_error("STBL_TEST_THROW: injected failure after the recipe's begin");
     const size_t H = (size_t)c.hc * c.dim;
-    m->graph_now = m->graphs && !m->timing && !m->dump_attn;
+    const bool leaf_fwd = m->leaf && stbl_leaf_armed(m->leaf, m->pos, n, tokens) > 0;
+    m->graph_now = m->graphs && !m->timing && !m->dump_attn && !leaf_fwd;
     m->fuse_xq = (m->fuse & 2) && c.dim % 256 == 0;
     if (m->graph_now) CU(cuStreamWriteValue32((CUstream)m->st, m->d_pos, (uint32_t)m->pos, CU_STREAM_WRITE_VALUE_DEFAULT));
     auto run_front = [&](int il) {

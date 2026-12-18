@@ -135,7 +135,9 @@ void read_engram(stbl_model *m, int n) {
     };
     DsState *ds = ds_of(m);
     const int nl = (int)ds->eng_layers.size();
-    const int base_pos = (int)ds->history.size() - n;
+    const bool leaf = ds->lf_col == n - 1 && ds->lf_dep >= 1 && ds->lf_dep < n - 1;
+    const int n_lin = leaf ? (n - 1) : n;
+    const int base_pos = (int)ds->history.size() - n_lin;
     const bool cache_on = ds->eng_cache.enabled();
 
     // Reuse any exact prefix already prefetched during drafting (verified on base_pos, 3-token lookback, and exact mapped tokens).
@@ -145,7 +147,7 @@ void read_engram(stbl_model *m, int n) {
         for (int h = 0; hist_ok && h < ds->eng_pf_hlen; h++)
             hist_ok = (ds->history[base_pos - ds->eng_pf_hlen + h] == ds->eng_pf_hist[h]);
         if (hist_ok) {
-            const int lim = std::min(n, ds->eng_pf_n);
+            const int lim = std::min(n_lin, ds->eng_pf_n);
             while (matched < lim && ds->history[base_pos + matched] == ds->eng_pf_toks[matched]) matched++;
         }
     }
@@ -164,10 +166,19 @@ void read_engram(stbl_model *m, int n) {
     std::vector<Row> todo;
     for (int li = 0; li < nl; li++) {
         const Layer *l = &m->L[ds->eng_layers[li]];
-        for (int j = matched; j < n; j++) {
+        for (int j = matched; j < n_lin; j++) {
             const std::vector<int64_t> rows = engram_rows(m, li, base_pos + j);
             for (size_t r = 0; r < rows.size(); r++) {
                 uint8_t *dst = ds->eng_stage + (((size_t)j * nl + li) * 64 + r) * 264;
+                if (cache_on && ds->eng_cache.get(li, (uint64_t)rows[r], dst)) continue;
+                todo.push_back({dst, l, (uint64_t)rows[r], li});
+            }
+        }
+        if (leaf) {  // leaf column L = n - 1 sits at logical position base_pos + lf_dep on path [0..lf_dep-1, lf_tok]
+            const int64_t ltok = (int64_t)ds->token_map[ds->lf_tok];
+            const std::vector<int64_t> rows = engram_rows_virt(m, li, base_pos + ds->lf_dep, &ltok, 1, 0);
+            for (size_t r = 0; r < rows.size(); r++) {
+                uint8_t *dst = ds->eng_stage + (((size_t)(n - 1) * nl + li) * 64 + r) * 264;
                 if (cache_on && ds->eng_cache.get(li, (uint64_t)rows[r], dst)) continue;
                 todo.push_back({dst, l, (uint64_t)rows[r], li});
             }

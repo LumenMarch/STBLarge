@@ -335,6 +335,86 @@ void ds_evict_switches(stbl_model *m) {
         fprintf(stderr, "stbl: evict long: after %d positions, tail %d, time constant %g\n", m->ev_long, m->ev_long_tail, m->ev_long_half);
 }
 
+// STBL_DS_LEAF (core/leaf.h): adopt the kept runner-up leaf column (at logical position q = pos0 + dep)
+// into all per-layer rings, compressor state, compressed KV/index rows, DSpark target hidden states, and Engram history.
+void ds_leaf_adopt(void *mv, int pos0, int dep, int col, int tok) {
+    stbl_model *m = (stbl_model *)mv;
+    const Cfg &c = m->c;
+    DsState *ds = ds_of(m);
+    const int q = pos0 + dep;
+    const size_t hd = ds_of(c)->head_dim;
+    const size_t comp_row_b = ds->kv_fp4 ? kDsCompKvFp4Bytes : hd * 4;
+    const size_t idx_row_b = ds->kv_fp4 ? kDsIdxKFp4Bytes : (size_t)ds_of(c)->idim * 4;
+    for (int il = 0; il < c.layers; il++) {
+        DsLayer *dl = ds_of(m->L[il]);
+        CK(cudaMemcpyAsync(dl->win_kv + (size_t)(q % ds_of(c)->window) * hd, ds->lf_win + (size_t)il * hd, hd * 4,
+                           cudaMemcpyDeviceToDevice, m->st));
+    }
+    const auto &kvs = ds_of(c)->kv_source;
+    for (size_t k = 0; k < kvs.size(); k++) {
+        const int il = kvs[k], ratio = ds_of(c)->ratio[il];
+        DsLayer *dl = ds_of(m->L[il]);
+        if (ratio > 1) {
+            const int sl = q % ratio;
+            CK(cudaMemcpyAsync(dl->comp_state_kv + (size_t)sl * hd, ds->lf_cstate_kv + k * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+            CK(cudaMemcpyAsync(dl->comp_state_sc + (size_t)sl * hd, ds->lf_cstate_sc + k * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+        }
+        if (ds->lf_has_kv[k]) {
+            const size_t row = (size_t)ds->lf_kv_row[k];
+            CK(cudaMemcpyAsync((uint8_t *)dl->comp_kv + row * comp_row_b, ds->lf_comp_kv + k * comp_row_b, comp_row_b,
+                               cudaMemcpyDeviceToDevice, m->st));
+            if (dl->index_source)
+                CK(cudaMemcpyAsync((uint8_t *)dl->idx_k + row * idx_row_b, ds->lf_idx_k + k * idx_row_b, idx_row_b,
+                                   cudaMemcpyDeviceToDevice, m->st));
+        }
+    }
+    if (ds->dspark && ds->mh && !ds->dc.targets.empty()) {
+        const size_t row_f = ds->dc.targets.size() * (size_t)c.dim;
+        CK(cudaMemcpyAsync(ds->mh + (size_t)dep * row_f, ds->mh + (size_t)col * row_f, row_f * 4, cudaMemcpyDeviceToDevice, m->st));
+    }
+    if ((int)ds->history.size() > q) ds->history[q] = (int64_t)ds->token_map[tok];
+    ds->lf_col = -1, ds->lf_dep = 0, ds->lf_tok = -1;
+    CK(cudaStreamSynchronize(m->st));
+}
+
+void ds_leaf_open(stbl_model *m) {
+    const char *e = getenv("STBL_DS_LEAF");
+    if (!e || !e[0] || !atoi(e)) return;
+    DsState *ds = ds_of(m);
+    const Cfg &c = m->c;
+    if (!m->drafter || !ds->attn_batch || ds_of(c)->kv_source.size() > 8) {
+        fprintf(stderr, "stbl: STBL_DS_LEAF=1 skipped (needs DSpark drafter and attn_batch)\n");
+        return;
+    }
+    double t0 = 1.0;
+    if (const char *t = getenv("STBL_LEAF_T"); t && t[0]) {
+        char *end = nullptr;
+        t0 = strtod(t, &end);
+        if (*end || !(t0 > 0) || !std::isfinite(t0))
+            throw std::runtime_error(std::string("deepseek_v41: STBL_LEAF_T=") + t + " is not a number > 0");
+    }
+    const size_t hd = ds_of(c)->head_dim;
+    const size_t comp_row_b = ds->kv_fp4 ? kDsCompKvFp4Bytes : hd * 4;
+    const size_t idx_row_b = ds->kv_fp4 ? kDsIdxKFp4Bytes : (size_t)ds_of(c)->idim * 4;
+    ds->lf_win = dalloc((size_t)c.layers * hd);
+    ds->lf_cstate_kv = dalloc(8 * hd);
+    ds->lf_cstate_sc = dalloc(8 * hd);
+    ds->lf_c2_kv = dalloc(2 * hd);
+    ds->lf_c2_sc = dalloc(2 * hd);
+    ds->lf_kvs = dalloc((size_t)kMaxPos * hd);
+    CK(cudaMalloc(&ds->lf_comp_kv, 8 * comp_row_b));
+    CK(cudaMalloc(&ds->lf_idx_k, 8 * idx_row_b));
+    CK(cudaMalloc(&ds->lf_save_kv, comp_row_b));
+    CK(cudaMalloc(&ds->lf_save_ik, idx_row_b));
+    CK(cudaMalloc(&ds->lf_picks, (size_t)ds_of(c)->index_topk * sizeof(int)));
+    CK(cudaMalloc(&ds->lf_nd, 2 * sizeof(int)));
+    CK(cudaMallocHost(&ds->lf_nh, 2 * sizeof(int)));
+    if (ds->ib_ldk > 0) CK(cudaMalloc(&ds->lf_ib_keep, ds->ib_ldk));
+    // ratio=0, dense=0: DeepSeek-V4.1 leaf handles both even and odd positions (ratio 1 & 2) exactly.
+    m->leaf = stbl_leaf_new(t0, 0, 0, kMaxPos, ds_leaf_adopt);
+    fprintf(stderr, "stbl: STBL_DS_LEAF=1 active (Y-tree runner-up leaf verification, 0-ULP, temperature prior %g)\n", t0);
+}
+
 void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
     const Cfg &c = m->c;
     const size_t n = (size_t)c.hc * c.dim, qd = (size_t)c.scratch, NP = kMaxPos;
@@ -520,6 +600,7 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
                 ds_of(m)->vision = ds_vision_create(m->f, ds_of(m)->vis_cfg, m->st);
             }
         }
+        ds_leaf_open(m);
         break;
     case LoadStep::kGuess0:  // the guess's stream and its experts' sum
         ds_of(m)->sp_res = dalloc(NP * n);

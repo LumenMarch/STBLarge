@@ -104,6 +104,14 @@ class DsRecipe final : public Recipe {
             }
             ds_of(m)->l20.close();
             ds_of(m)->cscale.close();
+            if (ds_of(m)->lf_nh) cudaFreeHost(ds_of(m)->lf_nh), ds_of(m)->lf_nh = nullptr;
+            if (ds_of(m)->lf_nd) cudaFree(ds_of(m)->lf_nd), ds_of(m)->lf_nd = nullptr;
+            if (ds_of(m)->lf_picks) cudaFree(ds_of(m)->lf_picks), ds_of(m)->lf_picks = nullptr;
+            if (ds_of(m)->lf_ib_keep) cudaFree(ds_of(m)->lf_ib_keep), ds_of(m)->lf_ib_keep = nullptr;
+            if (ds_of(m)->lf_comp_kv) cudaFree(ds_of(m)->lf_comp_kv), ds_of(m)->lf_comp_kv = nullptr;
+            if (ds_of(m)->lf_idx_k) cudaFree(ds_of(m)->lf_idx_k), ds_of(m)->lf_idx_k = nullptr;
+            if (ds_of(m)->lf_save_kv) cudaFree(ds_of(m)->lf_save_kv), ds_of(m)->lf_save_kv = nullptr;
+            if (ds_of(m)->lf_save_ik) cudaFree(ds_of(m)->lf_save_ik), ds_of(m)->lf_save_ik = nullptr;
             if (ds_of(m)->l20_emb) cudaFree(ds_of(m)->l20_emb), ds_of(m)->l20_emb = nullptr;
             if (ds_of(m)->idx_prune_stats) {
                 unsigned long long st[2] = {};
@@ -134,25 +142,31 @@ RouterSpec DsRecipe::router(const CkptMeta &g) const {
 // into every copy of the stream, pre_mix one-hot (the first copy).
 void DsRecipe::begin(stbl_model *m, const int *tokens, int n) {
     const Cfg &c = m->c;
-    for (int j = 0; j < n; j++) ds_of(m)->history.push_back((int64_t)ds_of(m)->token_map[tokens[j]]);
-    if (!ds_of(m)->eng_ring.ur && !ds_of(m)->eng_layers.empty()) ds_of(m)->eng_read = std::async(std::launch::async, read_engram, m, n);
-    else if (ds_of(m)->eng_ring.ur && ds_of(m->L[0])->engram >= 0) read_engram(m, n);
+    DsState *ds = ds_of(m);
+    ds->lf_col = -1, ds->lf_dep = 0, ds->lf_tok = -1;
+    if (m->leaf)
+        if (const int d = stbl_leaf_armed(m->leaf, m->pos, n, tokens))
+            ds->lf_col = n - 1, ds->lf_dep = d, ds->lf_tok = tokens[n - 1];
+    const int n_lin = (ds->lf_col == n - 1) ? (n - 1) : n;
+    for (int j = 0; j < n_lin; j++) ds->history.push_back((int64_t)ds->token_map[tokens[j]]);
+    if (!ds->eng_ring.ur && !ds->eng_layers.empty()) ds->eng_read = std::async(std::launch::async, read_engram, m, n);
+    else if (ds->eng_ring.ur && ds_of(m->L[0])->engram >= 0) read_engram(m, n);
     const size_t H = (size_t)c.hc * c.dim;
     static const float one_hot[4] = {1.f, 0.f, 0.f, 0.f};  // static: the copies may still read it after this returns
     embed_rows(m, tokens, n);
-    const bool keep_emb = ds_of(m)->l20.active() && ds_of(m)->l20_emb != nullptr;
+    const bool keep_emb = ds->l20.active() && ds->l20_emb != nullptr;
     for (int j = 0; j < n; j++) {
         const int row_idx = m->emb.fd[0] >= 0 ? j : tokens[j];
         stbl_embed(m->h + j * H, m->embed, row_idx, c.dim, c.hc, m->st);
-        if (keep_emb) stbl_embed(ds_of(m)->l20_emb + (size_t)j * c.dim, m->embed, row_idx, c.dim, 1, m->st);
-        CK(cudaMemcpyAsync(ds_of(m)->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
+        if (keep_emb) stbl_embed(ds->l20_emb + (size_t)j * c.dim, m->embed, row_idx, c.dim, 1, m->st);
+        CK(cudaMemcpyAsync(ds->pre_mix + (size_t)j * c.hc, one_hot, sizeof(one_hot), cudaMemcpyHostToDevice, m->st));
     }
 }
 
 int DsRecipe::l20_prune(stbl_model *m, const int *tokens, int n, int lin_n) {
     DsState *ds = ds_of(m);
     L20Pruner &pr = ds->l20;
-    if (!pr.active() || !ds->l20_emb || lin_n < 2) return n;
+    if (!pr.active() || !ds->l20_emb || lin_n < 2 || lin_n < n) return n;
     const Cfg &c = m->c;
     const int n_pairs = std::min(lin_n - 1, kMaxPos - 1);
 

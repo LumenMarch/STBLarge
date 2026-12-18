@@ -191,4 +191,20 @@ struct DsState : RecipeState {
     DsVision *vision = nullptr;   // lazily created on first stbl_dsv_encode (or eager if STBL_VISION=1)
     bool scale_comp = false;      // STBL_SCALE_COMP (default 1; 0: off): resident lossless 1/2-bit row-delta UE8M0 scales
     Mxfp4CScaleStore cscale;      // resident compressed UE8M0 scales (~2.77 GiB GPU blob for all 15,744 experts)
+    // STBL_DS_LEAF (core/leaf.h): runner-up Y-tree leaf column of the verify forward (0-ULP exact on leaf's own path).
+    int lf_col = -1, lf_dep = 0, lf_tok = -1;
+    int lf_npick = 0;
+    bool lf_has_kv[8] = {};       // per kv_source index k: leaf completed a comp_kv/idx_k row at lf_kv_row[k]
+    int lf_kv_row[8] = {};
+    float *lf_win = nullptr;      // [c.layers][head_dim] leaf's exact kvs row per layer
+    uint8_t *lf_comp_kv = nullptr;// [8][comp_row_bytes] leaf's exact comp_kv row per kv_source layer
+    uint8_t *lf_idx_k = nullptr;  // [8][idx_row_bytes] leaf's exact idx_k row per kv_source layer
+    float *lf_cstate_kv = nullptr, *lf_cstate_sc = nullptr; // [8][head_dim] leaf's compk/compg per kv_source layer
+    uint8_t *lf_save_kv = nullptr, *lf_save_ik = nullptr;   // 1-row temp backup during leaf attention
+    float *lf_c2_kv = nullptr, *lf_c2_sc = nullptr;         // [2][head_dim] temp pair (d-1, L) for ratio>1 pool
+    float *lf_kvs = nullptr;      // [kMaxPos][head_dim] temp [0..d-1, L] window kvs for stbl_sparse_attn_one
+    int *lf_picks = nullptr;      // [index_topk] leaf's shared picks
+    int *lf_nd = nullptr, *lf_nh = nullptr; // [2] device/pinned {n, m} counts for 1-row leaf index_batch
+    uint8_t *lf_ib_keep = nullptr;// [ib_ldk] leaf's candidate mask past 32K
+    std::vector<char> lf_cand;    // host fallback candidate mask
 };

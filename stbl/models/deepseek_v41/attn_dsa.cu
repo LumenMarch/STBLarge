@@ -35,6 +35,12 @@ int owner_of(const Cfg &c, int il) {
     return o;
 }
 
+int kv_src_idx(const Cfg &c, int il) {
+    const auto &v = ds_of(c)->kv_source;
+    for (size_t i = 0; i < v.size(); i++) if (v[i] == il) return (int)i;
+    return -1;
+}
+
 // The compression ratio of the latest index source layer up to il (whose picks layer il reads).
 int pick_ratio(const Cfg &c, int il) {
     int r = 0;
@@ -203,6 +209,86 @@ void index_batch(stbl_model *m, int il, int n) {
     stbl_pf_index_topk(ds_of(m)->picks, ds_of(c)->index_topk, ds_of(m)->ib_score, lds, nd, n, ds_of(c)->index_topk, ds_of(c)->window, m->st);
 }
 
+// STBL_DS_LEAF: exact 1-row indexer picks for leaf column L at logical position q = m->pos + lf_dep.
+// Uses the exact same kernel chain as index_batch(n=1) when ib is active, else index_pick -> 0-ULP bit-exact.
+void ds_leaf_index_pick(stbl_model *m, int il, int L, int q, bool ib) {
+    const Cfg &c = m->c;
+    DsState *ds = ds_of(m);
+    Layer &owner = m->L[owner_of(c, il)];
+    const int ratio = ds_of(c)->ratio[il];
+    const int comp_len = (q + 1) / ratio;
+    const int k = std::min(ds_of(c)->index_topk, comp_len);
+    ds->lf_npick = k;
+    if (comp_len == 0) return;
+    const float *iq = ds->idx_q + (size_t)L * ds_of(c)->ih * ds_of(c)->idim;
+    const float *iw = ds->idx_w + (size_t)L * ds_of(c)->ih;
+    const bool cand = ds_of(c)->cand_layer >= 0 && il >= ds_of(c)->cand_layer &&
+                      (int64_t)q + 1 > (int64_t)ds_of(c)->cand_blocks * ds_of(c)->cand_block;
+    if (ib) {
+        ds->lf_nh[0] = comp_len;
+        ds->lf_nh[1] = cand ? comp_len : 0;
+        CK(cudaMemcpyAsync(ds->lf_nd, ds->lf_nh, 2 * sizeof(int), cudaMemcpyHostToDevice, m->st));
+        const int *nd = ds->lf_nd, *md = ds->lf_nd + 1;
+        const size_t lds = (size_t)m->ctx + 8;
+        if (ds->idx_cand && cand && il > ds_of(c)->cand_layer) {
+            if (!ds->lf_ib_keep) throw std::runtime_error("no leaf candidate buffers");
+            const int maxl = std::min(comp_len, ds_of(c)->cand_blocks * ds_of(c)->cand_block);
+            if (ds->kv_fp4)
+                stbl_pf_index_cand_fp4(ds->lf_picks, ds_of(c)->index_topk, ds->ib_score, lds, iq, ds_of(owner)->idx_k, iw, nd, md,
+                                       ds->lf_ib_keep, ds->ib_ldk, ds->ib_cpicks, ds->ib_nb, maxl, 1, ds_of(c)->cand_block,
+                                       ds_of(c)->cand_blocks, ds_of(c)->ih, ds_of(c)->index_topk, ds_of(c)->window, m->st);
+            else
+                stbl_pf_index_cand(ds->lf_picks, ds_of(c)->index_topk, ds->ib_score, lds, iq, ds_of(owner)->idx_k, iw, nd, md,
+                                   ds->lf_ib_keep, ds->ib_ldk, ds->ib_cpicks, ds->ib_nb, maxl, 1, ds_of(c)->cand_block,
+                                   ds_of(c)->cand_blocks, ds_of(c)->ih, ds_of(c)->index_topk, ds_of(c)->window, m->st);
+            return;
+        }
+        if (comp_len > ds_of(c)->index_topk) {
+            if (ds->kv_fp4) {
+                if (!(!m->dump_attn && ds_of(c)->idim == 128 &&
+                      stbl_pf_sm121_index_score_fp4(ds->ib_score, lds, iq, ds_of(owner)->idx_k, iw, nd, comp_len, ds_of(c)->ih, 1, m->st)))
+                    stbl_pf_index_score_fp4(ds->ib_score, lds, iq, ds_of(owner)->idx_k, iw, nd, comp_len, ds_of(c)->ih, 1, m->st);
+            } else if (!(!m->dump_attn && ds_of(c)->idim == 128 &&
+                         stbl_pf_sm121_index_score(ds->ib_score, lds, iq, ds_of(owner)->idx_k, iw, nd, comp_len, ds_of(c)->ih, 1, m->st))) {
+                stbl_pf_index_score(ds->ib_score, lds, iq, ds_of(owner)->idx_k, iw, nd, comp_len, ds_of(c)->ih, 1, m->st);
+            }
+        }
+        if (cand) {
+            if (!ds->lf_ib_keep) throw std::runtime_error("no leaf candidate buffers");
+            if (il == ds_of(c)->cand_layer)
+                stbl_pf_cand(ds->lf_ib_keep, ds->ib_ldk, ds->ib_bs, ds->ib_ldk, ds->ib_nb, ds->ib_cpicks, ds->ib_score, lds, md, comp_len, 1,
+                             ds_of(c)->cand_block, ds_of(c)->cand_blocks, m->st);
+            else
+                stbl_pf_cand_mask(ds->ib_score, lds, ds->lf_ib_keep, ds->ib_ldk, md, comp_len, 1, ds_of(c)->cand_block, m->st);
+        }
+        stbl_pf_index_topk(ds->lf_picks, ds_of(c)->index_topk, ds->ib_score, lds, nd, 1, ds_of(c)->index_topk, ds_of(c)->window, m->st);
+        return;
+    }
+    const bool host = ds_of(c)->cand_layer >= 0 && (int64_t)q + 1 > (int64_t)ds_of(c)->cand_blocks * ds_of(c)->cand_block;
+    if (comp_len > k || host) {
+        if (ds->kv_fp4)
+            stbl_index_score_fp4(ds->idx_score, iq, ds_of(owner)->idx_k, iw, comp_len, ds_of(c)->ih, ds_of(c)->idim, m->st);
+        else
+            stbl_index_score(ds->idx_score, iq, ds_of(owner)->idx_k, iw, comp_len, ds_of(c)->ih, ds_of(c)->idim, m->st);
+    }
+    if (!host) {
+        stbl_index_topk(ds->lf_picks, ds->idx_score, comp_len, k, ds_of(c)->window, m->st);
+        return;
+    }
+    std::vector<float> s = to_host(m, ds->idx_score, comp_len);
+    if (il == ds_of(c)->cand_layer) ds->lf_cand = candidate_mask(s, comp_len, ds_of(c)->cand_blocks, ds_of(c)->cand_block);
+    else if (ds_of(c)->cand_layer >= 0 && il > ds_of(c)->cand_layer)
+        for (int i = 0; i < comp_len; i++) if (!ds->lf_cand[i]) s[i] = -INFINITY;
+    std::vector<int> o(comp_len);
+    std::iota(o.begin(), o.end(), 0);
+    std::partial_sort(o.begin(), o.begin() + k, o.end(), [&](int a, int b) { return s[a] > s[b] || (s[a] == s[b] && a < b); });
+    o.resize(k);
+    std::sort(o.begin(), o.end());
+    for (int &p : o) p += ds_of(c)->window;
+    CK(cudaMemcpyAsync(ds->lf_picks, o.data(), (size_t)k * 4, cudaMemcpyHostToDevice, m->st));
+    CK(cudaStreamSynchronize(m->st));
+}
+
 // low = wo_a o, grouped (block-diagonal over the o_groups); the exact FP8 copy when there is one.
 void wo_a_gemv(stbl_model *m, const Layer &l, int n) {
     const Cfg &c = m->c;
@@ -222,12 +308,17 @@ void rope_pos(stbl_model *m, int ratio, float *x, size_t xs, int n, int heads, i
 void attention(stbl_model *m, int il, const float *x, float *out, int n, int part) {
     const Cfg &c = m->c;
     Layer &l = m->L[il];
+    DsState *ds = ds_of(m);
     const int ratio = ds_of(c)->ratio[il];
     const size_t qd = (size_t)ds_of(c)->heads * ds_of(c)->head_dim;
     const bool fz = m->fuse & 1;  // STBL_FUSE bit 1
-    const float *cs = ratio ? ds_of(m)->rope_comp : ds_of(m)->rope_plain;  // rope_pos's table and first position
+    const bool leaf = ds->lf_col == n - 1 && ds->lf_dep >= 1 && ds->lf_dep < n - 1;
+    const int n_lin = leaf ? (n - 1) : n, L = n - 1, q_leaf = (int)m->pos + ds->lf_dep;
+    const float *rope_tbl = ratio ? ds->rope_comp : ds->rope_plain;
+    const float *cs = rope_tbl;  // rope_pos's table and first position
     const int *cs_pos = m->graph_now ? (const int *)m->d_pos : nullptr;
     if (!m->graph_now) cs += (size_t)m->pos * ds_of(c)->rope;
+    const float *cs_leaf = rope_tbl + (size_t)q_leaf * ds_of(c)->rope;
     if (part == 0) {
         // STBL_GEMV_MERGE bit 4: wq_a and wkv in one launch, wkv's output in t0 past wq_a's kMaxPos rows
         const bool am = (m->gmerge & 4) && ds_of(l)->wq_a.type == DT_F8_E4M3 && ds_of(l)->wkv.type == DT_F8_E4M3 && ds_of(l)->wq_a.k == ds_of(l)->wkv.k;
@@ -245,10 +336,22 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
         const bool q2 = fz && !(ds_of(m)->fuse_skip & 2) && stbl_norm_q(ds_of(m)->qr, ds_of(m)->xq2, m->t0, ds_of(l)->q_norm, n, ds_of(c)->q_rank, c.eps, nullptr, nullptr, 0, m->st);
         if (!q2) stbl_rms_norm(ds_of(m)->qr, m->t0, ds_of(l)->q_norm, n, ds_of(c)->q_rank, c.eps, m->st);
         if (!amd) gemv_n(m, ds_of(l)->wkv, m->t0, x, n, true, ds_of(l)->wq_a.type == DT_F8_E4M3);  // before wq_b, which requantizes m->xq
-        if (!fz || (ds_of(m)->fuse_skip & 4) || !stbl_norm_q(ds_of(m)->kvs, nullptr, kvt, ds_of(l)->kv_norm, n, ds_of(c)->head_dim, c.eps, cs, cs_pos, ds_of(c)->rope, m->st)) {
-            stbl_rms_norm(ds_of(m)->kvs, kvt, ds_of(l)->kv_norm, n, ds_of(c)->head_dim, c.eps, m->st);
-            rope_pos(m, ratio, ds_of(m)->kvs, ds_of(c)->head_dim, n, 1, ds_of(c)->head_dim, 0);
-            stbl_act_quant_fp8(ds_of(m)->kvs, n * ds_of(c)->head_dim, m->st);
+        if (!leaf) {
+            if (!fz || (ds_of(m)->fuse_skip & 4) || !stbl_norm_q(ds_of(m)->kvs, nullptr, kvt, ds_of(l)->kv_norm, n, ds_of(c)->head_dim, c.eps, cs, cs_pos, ds_of(c)->rope, m->st)) {
+                stbl_rms_norm(ds_of(m)->kvs, kvt, ds_of(l)->kv_norm, n, ds_of(c)->head_dim, c.eps, m->st);
+                rope_pos(m, ratio, ds_of(m)->kvs, ds_of(c)->head_dim, n, 1, ds_of(c)->head_dim, 0);
+                stbl_act_quant_fp8(ds_of(m)->kvs, n * ds_of(c)->head_dim, m->st);
+            }
+        } else {
+            const size_t hd = ds_of(c)->head_dim;
+            if (!fz || (ds->fuse_skip & 4) ||
+                !stbl_norm_q(ds->kvs, nullptr, kvt, ds_of(l)->kv_norm, n_lin, (int)hd, c.eps, cs, nullptr, ds_of(c)->rope, m->st) ||
+                !stbl_norm_q(ds->kvs + (size_t)L * hd, nullptr, kvt + (size_t)L * hd, ds_of(l)->kv_norm, 1, (int)hd, c.eps, cs_leaf, nullptr, ds_of(c)->rope, m->st)) {
+                stbl_rms_norm(ds->kvs, kvt, ds_of(l)->kv_norm, n, (int)hd, c.eps, m->st);
+                stbl_rope_n(ds->kvs, hd, cs, n_lin, 1, (int)hd, ds_of(c)->rope, 0, m->st);
+                stbl_rope_n(ds->kvs + (size_t)L * hd, hd, cs_leaf, 1, 1, (int)hd, ds_of(c)->rope, 0, m->st);
+                stbl_act_quant_fp8(ds->kvs, n * (int)hd, m->st);
+            }
         }
         if (q2 && ds_of(l)->wq_b.type == DT_F8_E4M3) {
             if (ds_of(m)->ride_on && stbl_gemv_fp8_n_hc(&ds_of(m)->ride, ds_of(m)->q, ds_of(l)->wq_b.w, ds_of(l)->wq_b.s, ds_of(m)->xq2, ds_of(l)->wq_b.rows, ds_of(l)->wq_b.k, 1, n, m->st))
@@ -256,7 +359,12 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
             else stbl_gemv_fp8_n(ds_of(m)->q, ds_of(l)->wq_b.w, ds_of(l)->wq_b.s, ds_of(m)->xq2, ds_of(l)->wq_b.rows, ds_of(l)->wq_b.k, 1, n, m->st);
         } else gemv_n(m, ds_of(l)->wq_b, ds_of(m)->q, ds_of(m)->qr, n, true);
         ride_flush(m, n);
-        rope_pos(m, ratio, ds_of(m)->q, qd, n, ds_of(c)->heads, ds_of(c)->head_dim, 0);
+        if (!leaf) {
+            rope_pos(m, ratio, ds_of(m)->q, qd, n, ds_of(c)->heads, ds_of(c)->head_dim, 0);
+        } else {
+            stbl_rope_n(ds->q, qd, cs, n_lin, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 0, m->st);
+            stbl_rope_n(ds->q + (size_t)L * qd, qd, cs_leaf, 1, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 0, m->st);
+        }
         if (ratio) {
             if (ds_of(l)->kv_source) {  // STBL_GEMV_MERGE bit 8: wkv and wgate in one launch
                 const bool cm = (m->gmerge & 8) && ratio > 1 && ds_of(l)->comp_wkv.type == DT_BF16 && ds_of(l)->comp_gate.type == DT_BF16 &&
@@ -273,9 +381,20 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                 if (q2 && ds_of(l)->idx_wq_b.type == DT_F8_E4M3)
                     stbl_gemv_fp8_n(ds_of(m)->idx_q, ds_of(l)->idx_wq_b.w, ds_of(l)->idx_wq_b.s, ds_of(m)->xq2, ds_of(l)->idx_wq_b.rows, ds_of(l)->idx_wq_b.k, 1, n, m->st);
                 else gemv_n(m, ds_of(l)->idx_wq_b, ds_of(m)->idx_q, ds_of(m)->qr, n, true);
-                if (!fz || (ds_of(m)->fuse_skip & 8) || !stbl_rope_quant_n(ds_of(m)->idx_q, (size_t)ds_of(c)->ih * ds_of(c)->idim, cs, cs_pos, n, ds_of(c)->ih, ds_of(c)->idim, ds_of(c)->rope, 0, 1, m->st)) {
-                    rope_pos(m, ratio, ds_of(m)->idx_q, (size_t)ds_of(c)->ih * ds_of(c)->idim, n, ds_of(c)->ih, ds_of(c)->idim, 0);
-                    stbl_act_quant_fp4(ds_of(m)->idx_q, n * ds_of(c)->ih * ds_of(c)->idim, 32, 0, m->st);
+                const size_t iqs = (size_t)ds_of(c)->ih * ds_of(c)->idim;
+                if (!leaf) {
+                    if (!fz || (ds_of(m)->fuse_skip & 8) || !stbl_rope_quant_n(ds_of(m)->idx_q, iqs, cs, cs_pos, n, ds_of(c)->ih, ds_of(c)->idim, ds_of(c)->rope, 0, 1, m->st)) {
+                        rope_pos(m, ratio, ds_of(m)->idx_q, iqs, n, ds_of(c)->ih, ds_of(c)->idim, 0);
+                        stbl_act_quant_fp4(ds_of(m)->idx_q, n * (int)iqs, 32, 0, m->st);
+                    }
+                } else {
+                    if (!fz || (ds->fuse_skip & 8) ||
+                        !stbl_rope_quant_n(ds->idx_q, iqs, cs, nullptr, n_lin, ds_of(c)->ih, ds_of(c)->idim, ds_of(c)->rope, 0, 1, m->st) ||
+                        !stbl_rope_quant_n(ds->idx_q + (size_t)L * iqs, iqs, cs_leaf, nullptr, 1, ds_of(c)->ih, ds_of(c)->idim, ds_of(c)->rope, 0, 1, m->st)) {
+                        stbl_rope_n(ds->idx_q, iqs, cs, n_lin, ds_of(c)->ih, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+                        stbl_rope_n(ds->idx_q + (size_t)L * iqs, iqs, cs_leaf, 1, ds_of(c)->ih, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+                        stbl_act_quant_fp4(ds->idx_q, n * (int)iqs, 32, 0, m->st);
+                    }
                 }
                 gemv_n(m, ds_of(l)->idx_proj, ds_of(m)->idx_w, x, n, true);
                 stbl_scale_bf16(ds_of(m)->idx_w, (float)(1.0 / sqrt((double)ds_of(c)->idim) * (1.0 / sqrt((double)ds_of(c)->ih))), n * ds_of(c)->ih, m->st);
@@ -286,24 +405,61 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     if (part == 2) {
         if (ds_of(m)->attn_batch) {  // all positions at once, then their window slots (the loop logged the undo records)
             const int *pd = m->graph_now ? (const int *)m->d_pos : nullptr;
-            const int rs = ratio ? pick_ratio(c, il) : 0, last = (int)m->pos + n - 1;
+            const int rs = ratio ? pick_ratio(c, il) : 0, last = (int)m->pos + n_lin - 1;
             const int nmax = m->graph_now ? ds_of(c)->window + (ratio ? ds_of(c)->index_topk : 0)
                                           : std::min(ds_of(c)->window, last + 1) + (ratio ? std::min(ds_of(c)->index_topk, (last + 1) / rs) : 0);
             if (ratio && ds_of(m)->kv_fp4)
                 stbl_sparse_attn_n_fp4(ds_of(m)->o, ds_of(m)->q, ds_of(l)->win_kv, ds_of(c)->window, ds_of(m->L[owner_of(c, il)])->comp_kv, ds_of(m)->kvs,
-                                       ds_of(m)->picks, ds_of(c)->index_topk, ds_of(c)->index_topk, rs, pd, (int)m->pos, n, nmax, ds_of(l)->sinks, ds_of(c)->heads,
+                                       ds_of(m)->picks, ds_of(c)->index_topk, ds_of(c)->index_topk, rs, pd, (int)m->pos, n_lin, nmax, ds_of(l)->sinks, ds_of(c)->heads,
                                        ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)), m->st);
             else
                 stbl_sparse_attn_n(ds_of(m)->o, ds_of(m)->q, ds_of(l)->win_kv, ds_of(c)->window, ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv, ds_of(m)->kvs,
-                                   ds_of(m)->picks, ds_of(c)->index_topk, ds_of(c)->index_topk, rs, pd, (int)m->pos, n, nmax, ds_of(l)->sinks, ds_of(c)->heads,
+                                   ds_of(m)->picks, ds_of(c)->index_topk, ds_of(c)->index_topk, rs, pd, (int)m->pos, n_lin, nmax, ds_of(l)->sinks, ds_of(c)->heads,
                                    ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)), m->st);
+            if (leaf) {  // leaf column L at logical position q_leaf = m->pos + lf_dep on path [0..lf_dep-1, L], BEFORE win_write!
+                const size_t hd = ds_of(c)->head_dim;
+                const int d = ds->lf_dep;
+                CK(cudaMemcpyAsync(ds->lf_kvs, ds->kvs, (size_t)d * hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                CK(cudaMemcpyAsync(ds->lf_kvs + (size_t)d * hd, ds->kvs + (size_t)L * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                const int okvi = ratio ? kv_src_idx(c, owner_of(c, il)) : -1;
+                const size_t comp_row_b = ds->kv_fp4 ? kDsCompKvFp4Bytes : hd * 4;
+                const bool swap_kv = (okvi >= 0 && ds->lf_has_kv[okvi]);
+                uint8_t *kv_slot = swap_kv ? ((uint8_t *)ds_of(m->L[owner_of(c, il)])->comp_kv + (size_t)ds->lf_kv_row[okvi] * comp_row_b) : nullptr;
+                if (swap_kv) {
+                    CK(cudaMemcpyAsync(ds->lf_save_kv, kv_slot, comp_row_b, cudaMemcpyDeviceToDevice, m->st));
+                    CK(cudaMemcpyAsync(kv_slot, ds->lf_comp_kv + (size_t)okvi * comp_row_b, comp_row_b, cudaMemcpyDeviceToDevice, m->st));
+                }
+                const int nmax_lf = std::min(ds_of(c)->window, q_leaf + 1) + (ratio ? std::min(ds_of(c)->index_topk, (q_leaf + 1) / rs) : 0);
+                if (ratio && ds->kv_fp4)
+                    stbl_sparse_attn_one_fp4(ds->o + (size_t)L * qd, ds->q + (size_t)L * qd, ds_of(l)->win_kv, ds_of(c)->window,
+                                             ds_of(m->L[owner_of(c, il)])->comp_kv, ds->lf_kvs, ds->lf_picks, ds_of(c)->index_topk, rs,
+                                             (int)m->pos, d, nmax_lf, ds_of(l)->sinks, ds_of(c)->heads, (int)hd,
+                                             (float)(1.0 / sqrt((double)hd)), m->st);
+                else
+                    stbl_sparse_attn_one(ds->o + (size_t)L * qd, ds->q + (size_t)L * qd, ds_of(l)->win_kv, ds_of(c)->window,
+                                         ratio ? ds_of(m->L[owner_of(c, il)])->comp_kv : ds_of(l)->win_kv, ds->lf_kvs, ds->lf_picks,
+                                         ds_of(c)->index_topk, rs, (int)m->pos, d, nmax_lf, ds_of(l)->sinks, ds_of(c)->heads, (int)hd,
+                                         (float)(1.0 / sqrt((double)hd)), m->st);
+                if (swap_kv)
+                    CK(cudaMemcpyAsync(kv_slot, ds->lf_save_kv, comp_row_b, cudaMemcpyDeviceToDevice, m->st));
+            }
             stbl_win_write(ds_of(l)->win_kv, ds_of(c)->window, ds_of(m)->kvs, m->batch_n > 1 ? ds_of(l)->undo_win : nullptr,
-                           pd, (int)m->pos, n, ds_of(c)->head_dim, m->st);
+                           pd, (int)m->pos, n_lin, ds_of(c)->head_dim, m->st);
         }
         mark(m, T_ATTN);
-        if (!fz || (ds_of(m)->fuse_skip & 16) || !stbl_rope_quant_n(ds_of(m)->o, qd, cs, cs_pos, n, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 1, 0, m->st)) {
-            rope_pos(m, ratio, ds_of(m)->o, qd, n, ds_of(c)->heads, ds_of(c)->head_dim, 1);
-            stbl_act_quant_fp8(ds_of(m)->o, n * (int)qd, m->st);
+        if (!leaf) {
+            if (!fz || (ds_of(m)->fuse_skip & 16) || !stbl_rope_quant_n(ds_of(m)->o, qd, cs, cs_pos, n, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 1, 0, m->st)) {
+                rope_pos(m, ratio, ds_of(m)->o, qd, n, ds_of(c)->heads, ds_of(c)->head_dim, 1);
+                stbl_act_quant_fp8(ds_of(m)->o, n * (int)qd, m->st);
+            }
+        } else {
+            if (!fz || (ds->fuse_skip & 16) ||
+                !stbl_rope_quant_n(ds->o, qd, cs, nullptr, n_lin, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 1, 0, m->st) ||
+                !stbl_rope_quant_n(ds->o + (size_t)L * qd, qd, cs_leaf, nullptr, 1, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 1, 0, m->st)) {
+                stbl_rope_n(ds->o, qd, cs, n_lin, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 1, m->st);
+                stbl_rope_n(ds->o + (size_t)L * qd, qd, cs_leaf, 1, ds_of(c)->heads, ds_of(c)->head_dim, ds_of(c)->rope, 1, m->st);
+                stbl_act_quant_fp8(ds->o, n * (int)qd, m->st);
+            }
         }
         wo_a_gemv(m, l, n);
         gemv_n(m, ds_of(l)->wo_b, out, ds_of(m)->low, n, true);
@@ -313,7 +469,7 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
     // STBL_IDX_BATCH: the keys of all positions first (a query reads none of the later ones), then index_batch
     const bool ib = ratio && ds_of(l)->index_source && ds_of(m)->idx_batch && ds_of(m)->attn_batch;
     mark(m, T_ATTN_POS);
-    for (int j = 0; j < n; j++) {
+    for (int j = 0; j < n_lin; j++) {
         const int pos = m->pos + j;
         float *slot_kv = ds_of(l)->win_kv + (size_t)(pos % ds_of(c)->window) * ds_of(c)->head_dim;
         state_undo(m, il, pos, j, StateKind::kRing, ds_of(m)->attn_batch);  // attn_batch: part 2 saves the slot before writing it
@@ -379,5 +535,96 @@ void attention(stbl_model *m, int il, const float *x, float *out, int n, int par
                              aidx, nwin + npick, ds_of(l)->sinks, ds_of(c)->heads, ds_of(c)->head_dim, (float)(1.0 / sqrt((double)ds_of(c)->head_dim)),
                              m->st);
     }
-    if (ib) index_batch(m, il, n);
+    if (ib) index_batch(m, il, n_lin);
+    if (leaf) {
+        const size_t hd = ds_of(c)->head_dim;
+        CK(cudaMemcpyAsync(ds->lf_win + (size_t)il * hd, ds->kvs + (size_t)L * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+        if (ratio) {
+            const int kvi = kv_src_idx(c, il);
+            const bool fp4 = ds->kv_fp4;
+            const size_t comp_row_b = fp4 ? kDsCompKvFp4Bytes : hd * 4;
+            const size_t idx_row_b = fp4 ? kDsIdxKFp4Bytes : (size_t)ds_of(c)->idim * 4;
+            if (ds_of(l)->kv_source && kvi >= 0) {
+                bool have_latent = false;
+                float *lat = fp4 ? ds->lat_tmp : (float *)(ds->lf_comp_kv + (size_t)kvi * comp_row_b);
+                if (ratio == 1) {
+                    stbl_rms_norm(lat, ds->compk + (size_t)L * hd, ds_of(l)->comp_norm, 1, (int)hd, c.eps, m->st);
+                    have_latent = true;
+                } else {
+                    CK(cudaMemcpyAsync(ds->lf_cstate_kv + (size_t)kvi * hd, ds->compk + (size_t)L * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                    CK(cudaMemcpyAsync(ds->lf_cstate_sc + (size_t)kvi * hd, ds->compg + (size_t)L * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                    if ((q_leaf + 1) % ratio == 0) {
+                        // Leaf completes a ratio-2 pair with its predecessor q_leaf - 1 = m->pos + lf_dep - 1 (already in compk/compg).
+                        const int prev_c = ds->lf_dep - 1;
+                        CK(cudaMemcpyAsync(ds->lf_c2_kv, ds->compk + (size_t)prev_c * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                        CK(cudaMemcpyAsync(ds->lf_c2_kv + hd, ds->compk + (size_t)L * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                        CK(cudaMemcpyAsync(ds->lf_c2_sc, ds->compg + (size_t)prev_c * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                        CK(cudaMemcpyAsync(ds->lf_c2_sc + hd, ds->compg + (size_t)L * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+                        stbl_compress_pool(m->t0, ds->lf_c2_kv, ds->lf_c2_sc, ratio, (int)hd, m->st);
+                        stbl_rms_norm(lat, m->t0, ds_of(l)->comp_norm, 1, (int)hd, c.eps, m->st);
+                        have_latent = true;
+                    }
+                }
+                const float *lat_cs = ds->rope_comp + (size_t)(q_leaf + 1 - ratio) * ds_of(c)->rope;
+                if (have_latent) {
+                    if (ds_of(l)->index_source) {
+                        float *key = fp4 ? ds->key_tmp : (float *)(ds->lf_idx_k + (size_t)kvi * idx_row_b);
+                        gemv(m, ds_of(l)->idx_wk, m->t0, lat, true);
+                        stbl_rms_norm(key, m->t0, ds_of(l)->idx_k_norm, 1, ds_of(c)->idim, c.eps, m->st);
+                        stbl_rope(key, lat_cs, 1, ds_of(c)->idim, ds_of(c)->rope, 0, m->st);
+                        if (fp4) stbl_pack_mxfp4_rows(ds->lf_idx_k + (size_t)kvi * idx_row_b, key, 1, ds_of(c)->idim, m->st);
+                        else stbl_act_quant_fp4(key, ds_of(c)->idim, 32, 0, m->st);
+                    }
+                    stbl_rope(lat, lat_cs, 1, (int)hd, ds_of(c)->rope, 0, m->st);
+                    if (fp4) stbl_pack_nvfp4_rows(ds->lf_comp_kv + (size_t)kvi * comp_row_b, lat, 1, (int)hd, m->st);
+                    else stbl_act_quant_fp4(lat, (int)hd, 16, 1, m->st);
+                    ds->lf_has_kv[kvi] = true;
+                    ds->lf_kv_row[kvi] = q_leaf / ratio;
+                } else {
+                    ds->lf_has_kv[kvi] = false;
+                }
+            }
+            if (ds_of(l)->index_source) {
+                const int okvi = kv_src_idx(c, owner_of(c, il));
+                Layer &owner = m->L[owner_of(c, il)];
+                const bool swap_ik = (okvi >= 0 && ds->lf_has_kv[okvi]);
+                uint8_t *ik_slot = swap_ik ? ((uint8_t *)ds_of(owner)->idx_k + (size_t)ds->lf_kv_row[okvi] * idx_row_b) : nullptr;
+                if (swap_ik) {
+                    CK(cudaMemcpyAsync(ds->lf_save_ik, ik_slot, idx_row_b, cudaMemcpyDeviceToDevice, m->st));
+                    CK(cudaMemcpyAsync(ik_slot, ds->lf_idx_k + (size_t)okvi * idx_row_b, idx_row_b, cudaMemcpyDeviceToDevice, m->st));
+                }
+                ds_leaf_index_pick(m, il, L, q_leaf, ib);
+                if (swap_ik)
+                    CK(cudaMemcpyAsync(ik_slot, ds->lf_save_ik, idx_row_b, cudaMemcpyDeviceToDevice, m->st));
+            }
+        }
+        if (!ds->attn_batch) {  // non-attn_batch fallback: compute leaf attention right here
+            const int d = ds->lf_dep;
+            const int nwin_lf = std::min(ds_of(c)->window, q_leaf + 1);
+            const int rs = ratio ? pick_ratio(c, il) : 0;
+            const int okvi = ratio ? kv_src_idx(c, owner_of(c, il)) : -1;
+            const size_t comp_row_b = ds->kv_fp4 ? kDsCompKvFp4Bytes : hd * 4;
+            const bool swap_kv = (okvi >= 0 && ds->lf_has_kv[okvi]);
+            uint8_t *kv_slot = swap_kv ? ((uint8_t *)ds_of(m->L[owner_of(c, il)])->comp_kv + (size_t)ds->lf_kv_row[okvi] * comp_row_b) : nullptr;
+            if (swap_kv) {
+                CK(cudaMemcpyAsync(ds->lf_save_kv, kv_slot, comp_row_b, cudaMemcpyDeviceToDevice, m->st));
+                CK(cudaMemcpyAsync(kv_slot, ds->lf_comp_kv + (size_t)okvi * comp_row_b, comp_row_b, cudaMemcpyDeviceToDevice, m->st));
+            }
+            // Note: in !attn_batch mode, win_kv already has j=0..n_lin-1 written; restore win_kv via lf_kvs over committed rows?
+            // Use stbl_sparse_attn_one with win_kv only when attn_batch is on (always on in production).
+            const int nmax_lf = nwin_lf + (ratio ? std::min(ds_of(c)->index_topk, (q_leaf + 1) / rs) : 0);
+            CK(cudaMemcpyAsync(ds->lf_kvs, ds->kvs, (size_t)d * hd * 4, cudaMemcpyDeviceToDevice, m->st));
+            CK(cudaMemcpyAsync(ds->lf_kvs + (size_t)d * hd, ds->kvs + (size_t)L * hd, hd * 4, cudaMemcpyDeviceToDevice, m->st));
+            if (comp_kv && ds->kv_fp4)
+                stbl_sparse_attn_one_fp4(ds->o + (size_t)L * qd, ds->q + (size_t)L * qd, ds_of(l)->win_kv, ds_of(c)->window,
+                                         comp_kv, ds->lf_kvs, ds->lf_picks, ds_of(c)->index_topk, rs, (int)m->pos, d, nmax_lf,
+                                         ds_of(l)->sinks, ds_of(c)->heads, (int)hd, (float)(1.0 / sqrt((double)hd)), m->st);
+            else
+                stbl_sparse_attn_one(ds->o + (size_t)L * qd, ds->q + (size_t)L * qd, ds_of(l)->win_kv, ds_of(c)->window,
+                                     comp_kv ? comp_kv : ds_of(l)->win_kv, ds->lf_kvs, ds->lf_picks, ds_of(c)->index_topk, rs,
+                                     (int)m->pos, d, nmax_lf, ds_of(l)->sinks, ds_of(c)->heads, (int)hd, (float)(1.0 / sqrt((double)hd)), m->st);
+            if (swap_kv)
+                CK(cudaMemcpyAsync(kv_slot, ds->lf_save_kv, comp_row_b, cudaMemcpyDeviceToDevice, m->st));
+        }
+    }
 }

@@ -26,7 +26,15 @@ void ds_guess_front(stbl_model *m, int t, int n) {
     memcpy(npick, ds_of(m)->npick, sizeof npick);
     const std::vector<std::vector<char>> cand = ds_of(m)->cand;
     const size_t undo_n = m->undo.size(), undo_used = m->undo_used;
+    const int saved_lf = ds_of(m)->lf_col;
+    ds_of(m)->lf_col = -1;
+    if (saved_lf == n - 1 && ds_of(c)->ratio[t]) {
+        CK(cudaMemcpyAsync(ds_of(m)->picks + (size_t)(n - 1) * ds_of(c)->index_topk, ds_of(m)->lf_picks,
+                           (size_t)ds_of(c)->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
+        ds_of(m)->npick[n - 1] = std::min(ds_of(c)->index_topk, ((int)m->pos + n) / pick_ratio(c, t));
+    }
     for (int part = 0; part < 3; part++) attention(m, t, m->sp_xn, ds_of(m)->sp_sub, n, part);
+    ds_of(m)->lf_col = saved_lf;
     guess_restore(m);
     CK(cudaMemcpyAsync(ds_of(m)->picks, ds_of(m)->sp_picks, (size_t)kMaxPos * ds_of(c)->index_topk * 4, cudaMemcpyDeviceToDevice, m->st));
     memcpy(ds_of(m)->npick, npick, sizeof npick);

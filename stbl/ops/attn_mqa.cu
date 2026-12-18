@@ -41,11 +41,12 @@ struct AttnBatch {
     const float *kvs;
     const int *picks, *pos_dev;
     int w, pos0, ktop, ratio, pstride, d;
+    int z0;  // column offset from first (0 for normal batch; leaf depth d for stbl_sparse_attn_one)
     int first, pos, nwin, npick;
     const int *pk;
     __device__ void at(int z) {
         first = pos_dev ? *pos_dev : pos0;
-        pos = first + z;
+        pos = first + z0 + z;
         nwin = min(w, pos + 1);
         npick = ratio ? min(ktop, (pos + 1) / ratio) : 0;
         pk = picks + (size_t)z * pstride;
@@ -325,7 +326,7 @@ void stbl_sparse_attn_fp4(float *out, const float *q, const float *kv1, int n1, 
 void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
                         const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
                         int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
-    const AttnBatch<false> rows{win, kv2, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
+    const AttnBatch<false> rows{win, kv2, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d, 0};
     const size_t qd = (size_t)heads * d;
     const int l2 = l2_policy_on();
     if (!kernels_old() && d == 512 && heads % kScHB == 0)
@@ -340,7 +341,7 @@ void stbl_sparse_attn_n(float *out, const float *q, const float *win, int w, con
 void stbl_sparse_attn_n_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
                             const int *picks, int pstride, int ktop, int ratio, const int *pos_dev, int pos0, int n,
                             int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
-    const AttnBatch<true> rows{win, kv2_fp4, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d};
+    const AttnBatch<true> rows{win, kv2_fp4, kvs, picks, pos_dev, w, pos0, ktop, ratio, pstride, d, 0};
     const size_t qd = (size_t)heads * d;
     const int l2 = l2_policy_on();
     if (d == 512 && heads % kScHB == 0)
@@ -350,6 +351,36 @@ void stbl_sparse_attn_n_fp4(float *out, const float *q, const float *win, int w,
         launch(k_attn_scores<AttnBatch<true>, 16, true>, dim3(heads / kScoreHeads, GRID(n_idx_max, 16), n), 256, (size_t)kScoreHeads * d * sizeof(float), st,
             rows, q, qd, d, scale, l2);
     launch(k_attn_out_list<AttnBatch<true>, true>, dim3(heads / kAttnHeads, GRID(d, kAttnDims), n), kAttnDims + 32,
+                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st, out, qd, rows, sink, d, l2);
+}
+void stbl_sparse_attn_one(float *out, const float *q, const float *win, int w, const float *kv2, const float *kvs,
+                          const int *picks, int ktop, int ratio, int pos0, int z0,
+                          int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
+    const AttnBatch<false> rows{win, kv2, kvs, picks, nullptr, w, pos0, ktop, ratio, ktop, d, z0};
+    const size_t qd = (size_t)heads * d;
+    const int l2 = l2_policy_on();
+    if (!kernels_old() && d == 512 && heads % kScHB == 0)
+        launch(k_attn_scores_t<AttnBatch<false>, kScHB, kScPB, false>, dim3(heads / kScHB, GRID(n_idx_max, kScPB), 1), 256, kScSmem, st,
+            rows, q, qd, scale, l2);
+    else
+        launch(k_attn_scores<AttnBatch<false>, 16, false>, dim3(heads / kScoreHeads, GRID(n_idx_max, 16), 1), 256, (size_t)kScoreHeads * d * sizeof(float), st,
+            rows, q, qd, d, scale, l2);
+    launch(k_attn_out_list<AttnBatch<false>, false>, dim3(heads / kAttnHeads, GRID(d, kAttnDims), 1), kAttnDims + 32,
+                      (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st, out, qd, rows, sink, d, l2);
+}
+void stbl_sparse_attn_one_fp4(float *out, const float *q, const float *win, int w, const void *kv2_fp4, const float *kvs,
+                              const int *picks, int ktop, int ratio, int pos0, int z0,
+                              int n_idx_max, const float *sink, int heads, int d, float scale, cudaStream_t st) {
+    const AttnBatch<true> rows{win, kv2_fp4, kvs, picks, nullptr, w, pos0, ktop, ratio, ktop, d, z0};
+    const size_t qd = (size_t)heads * d;
+    const int l2 = l2_policy_on();
+    if (d == 512 && heads % kScHB == 0)
+        launch(k_attn_scores_t<AttnBatch<true>, kScHB, kScPB, true>, dim3(heads / kScHB, GRID(n_idx_max, kScPB), 1), 256, kScSmem, st,
+            rows, q, qd, scale, l2);
+    else
+        launch(k_attn_scores<AttnBatch<true>, 16, true>, dim3(heads / kScoreHeads, GRID(n_idx_max, 16), 1), 256, (size_t)kScoreHeads * d * sizeof(float), st,
+            rows, q, qd, d, scale, l2);
+    launch(k_attn_out_list<AttnBatch<true>, true>, dim3(heads / kAttnHeads, GRID(d, kAttnDims), 1), kAttnDims + 32,
                       (size_t)n_idx_max * (kAttnHeads * 4 + 16 + 8 + 4), st, out, qd, rows, sink, d, l2);
 }
 
