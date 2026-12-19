@@ -272,9 +272,12 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 ## 进行中
 
+- Bug：内存紧张时解码速度保持稳定（引擎自己的内存不进交换区）
+- 更快的预填与 `STBL_PF_FAST` 模式
+- 多轮 agent 会话更快
+- 随对话增长的上下文内存
 - Inkling 2 Small，官方权重，单台 DGX Spark
 - GLM-5.3-Flash，NVFP4 权重
-- 更多模型上的快速预填
 - AMD 与 macOS 端的适配，社区在做
 - Kimi K3.1 Pro，四台 DGX Spark，社区在做
 

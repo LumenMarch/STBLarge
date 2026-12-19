@@ -272,9 +272,12 @@ The internal SSD of my DGX Spark has read more than **8.8 PB**, over 2,000 times
 
 ## In Progress
 
+- Bug fix: steady decode speed under memory pressure (the engine's own memory stays out of swap)
+- Faster prefill and `STBL_PF_FAST` mode
+- Faster multi-turn agent sessions
+- Context memory that grows with the conversation
 - Inkling 2 Small with its official weights, on a single DGX Spark
 - GLM-5.3-Flash with NVFP4 weights
-- Faster prefill on more models
 - AMD and macOS ports, by the community
 - Kimi K3.1 Pro on four DGX Sparks, by the community
 
