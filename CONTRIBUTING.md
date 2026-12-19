@@ -113,6 +113,7 @@ python3 stbl/test_qwen_chat.py
 python3 stbl/test_constraints.py
 python3 stbl/test_serve.py
 python3 stbl/test_serve_conc.py
+python3 stbl/test_serve_security.py
 python3 stbl/test_cli_run.py
 python3 stbl/test_vision.py
 python3 stbl/test_vision_serve.py

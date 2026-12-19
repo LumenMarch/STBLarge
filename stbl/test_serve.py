@@ -1153,6 +1153,12 @@ def check_limits(ckpt):
         c2, r2 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 1000})
         c3, r3 = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 0})
         e1, e2 = (r1.get("error") or {}).get("message", ""), (r2.get("error") or {}).get("message", "")
+        cn, rn = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 2, "n": serve.Handler.max_n + 1})
+        cs, rs = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 2, "stop": ["q"] * (serve.LIST_MAX + 1)})
+        cb, rb = h.post("/v1/chat/completions", {"messages": m, "max_tokens": 2, "bad_words": ["q"] * (serve.LIST_MAX + 1)})
+        say("limits.per_request_bounds_400", cn == cs == cb == 400 and "--max-n" in rn["error"]["message"]
+            and "at most" in rs["error"]["message"] and "at most" in rb["error"]["message"],
+            f"n {cn}, stop {cs}, bad_words {cb}: {rn.get('error', {}).get('message', '')[:50]!r}")
         say("limits.overflow_400", c1 == c2 == c3 == 400 and "maximum context length" in e1 and "input tokens" in e1
             and e2.startswith("'max_tokens' or 'max_completion_tokens' is too large: 1000."),
             f"long prompt {c1} {e1[:70]!r}; max_tokens 1000: {c2} {e2[:60]!r}; max_tokens 0: {c3}")
@@ -1511,6 +1517,35 @@ def check_shift(ckpt):
             f"re-read {r2['stbl']['prefill_tokens']} tokens ({r2['stbl']['how']})")
         c3, r3 = h.post("/v1/chat/completions", {"messages": [SYS, {"role": "user", "content": "z" * 2000}], "context_shift": True})
         say("shift.cannot_fit_400", c3 == 400, f"one turn too long: {c3}")
+        # the turns kept are found by halving: the same as the first candidate that fits (one per turn, the earlier way),
+        # in log2(turns) encodings
+        def linear(e, msgs, tools, think, cap, n0):
+            head = 1 if msgs and msgs[0].get("role") == "system" else 0
+            target, n = e.max_len() * (1 - e.shift_ratio), e.max_len()
+            for j in [i for i in range(head, len(msgs)) if msgs[i].get("role") == "user"][1:]:
+                k = len(e.tok.encode(e.enc(e.with_tools(msgs[:head] + msgs[j:], tools)[0], think)))
+                if k <= target and (cap is None or k + cap <= n):
+                    return msgs[:head] + msgs[j:], {"dropped_messages": j - head, "dropped_tokens": n0 - k}
+            return msgs, None
+        import random
+        rng, same, calls, encode = random.Random(3), [], [0], eng.tok.encode
+        eng.tok.encode = lambda *a, **k: (calls.__setitem__(0, calls[0] + 1), encode(*a, **k))[1]
+        try:
+            for t in range(40):
+                turns = rng.randint(1, 60)
+                c = ([SYS] if t % 3 else []) + [m for i in range(turns) for m in (
+                    {"role": "user", "content": f"q{i} " + "w" * rng.randint(0, 120)}, {"role": "assistant", "content": f"a{i} " + "v" * rng.randint(0, 120)})]
+                c.append({"role": "user", "content": "last " + "z" * rng.randint(0, 200)})
+                cap = rng.choice([None, 10, 50, 200])
+                calls[0] = 0
+                got = eng.shift_turns(c, None, "chat", cap, 10 ** 6)
+                n_new = calls[0]
+                same.append((got == linear(eng, c, None, "chat", cap, 10 ** 6), n_new, turns))
+        finally:
+            eng.tok.encode = encode
+        say("shift.halving_same_turns", all(s_ for s_, _, _ in same) and all(k <= (t).bit_length() + 1 for _, k, t in same),
+            f"{sum(s_ for s_, _, _ in same)} of {len(same)} conversations the same; encodings {max(k for _, k, _ in same)} at most "
+            f"(up to {max(t for _, _, t in same)} turns)")
         keep = serve.Engine.shift_turns
         serve.Engine.shift_turns = lambda self, msgs, tools, think, cap, n0, whole=None: (msgs, None)
         try:
