@@ -95,11 +95,12 @@ void pf_borrow(stbl_model *m, PfState &p, int N) {
     std::vector<uint64_t> key_of(ec.slots, ~0ull);
     for (int s = m->next_slot; s < ec.slots; s++) cost[s] = 0;
     for (int s : m->free_slots) cost[s] = 0;
+    const double ev_scale = m->ev_tail > 0 ? exp(std::max((ev_clock(m) - m->ev_pos0) / m->ev_half, -700.0)) : 1.0;
     for (auto &kv : ec.where) {
         const uint64_t key = kv.first;
         key_of[kv.second.first] = key;
-        cost[kv.second.first] = 1 + (m->ev_tail > 0 ? m->ev_freq[(size_t)(key >> 32) * m->c.experts + (uint32_t)key] /
-                                                      exp((ev_clock(m) - m->ev_pos0) / m->ev_half) : 0.0);
+        const double c_val = 1.0 + (m->ev_tail > 0 ? m->ev_freq[(size_t)(key >> 32) * m->c.experts + (uint32_t)key] / ev_scale : 0.0);
+        cost[kv.second.first] = std::isfinite(c_val) ? c_val : 1e300;
     }
     double run = 0, best = INFINITY;
     int a = -1, barred = 0;  // barred: slots of the window that cannot be taken

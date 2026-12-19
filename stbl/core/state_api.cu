@@ -30,8 +30,14 @@ int stbl_cone_rewind(stbl_model *m, int replay_pos, int donor_valid_to) {
     try {
         if (replay_pos < 0 || (replay_pos & 1) || replay_pos >= donor_valid_to || donor_valid_to > m->pos)
             throw std::runtime_error("cone_rewind: invalid replay_pos/donor_valid_to");
+        const int old_pos = m->pos;
         ev_long_set(m, false);
         m->recipe->cone_rewind(m, replay_pos, donor_valid_to);
+        m->ev_off += (int64_t)old_pos - (int64_t)m->pos;  // carry eviction clock forward (matches state_load)
+        m->undo.clear(), m->undo_used = 0;
+        m->rec_pend = 0;
+        if (m->drafter) m->drafter->sync(m);
+        m->top1_n = -1;
         m->seq_bad = false;
         m->ev_long_from = m->pos;
         return 0;
