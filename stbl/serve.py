@@ -907,7 +907,8 @@ class Engine:
                          "state_save_s": 0.0, "state_load_s": 0.0, "saves": 0, "loads": 0, "warmed": 0, "not_saved": 0,
                          "prompt_tokens": 0, "cached_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0, "decode_s": 0.0,
                          "sam_skip_rounds": 0, "sam_skip_acc": 0, "sam_ext_tokens": 0, "sam_ext_acc": 0, "engram_prewarmed": 0,
-                         "l20_prune_rounds": 0, "l20_pruned_rows": 0, "l20_false_neg": 0}
+                         "l20_prune_rounds": 0, "l20_pruned_rows": 0, "l20_false_neg": 0,
+                         "cone_resumes": 0, "cone_skipped_tokens": 0}
         self.spec_sam_on = os.environ.get("STBL_SPEC_SAM", "1") not in ("", "0") and self.draft_skip is not None
         self.spec_mem_on = os.environ.get("STBL_SPEC_MEM", "1") not in ("", "0") and self.draft_skip is not None
         self.eng_prewarm_on = os.environ.get("STBL_ENGRAM_PREWARM", "1") not in ("", "0") and self.eng_prewarm is not None
@@ -1273,60 +1274,134 @@ class Engine:
             return self.store.put(Session(sid))
         return self.store.put(old)
 
-    def _try_cone_resume(self, sess, ids, min_skip=512):
-        """STBL_PREFIX_RESUME (0-ULP): reuse a parked session's donor comp_kv/idx_k on a long shared prefix
-        by rewinding to s_pos = (min(lcp - 2560, len(ids) - 5120)) & ~1 (exact 20-layer SWA cone warm-up)."""
+    @staticmethod
+    def _cone_plan(a_hist, b_ids, c_imgs, req_spans, min_skip, max_pos=None):
+        """Pure 0-ULP cone-resume geometry for a candidate donor (a_hist, c_imgs) vs request (b_ids, req_spans).
+        Returns (s_pos, d_valid) or None if the candidate cannot safely skip >= min_skip tokens.
+        Guarantees:
+          1. Every token AND every image span (slot, n, key, grid) in [0, d_valid) is bit-identical.
+          2. s_pos is even, >= min_skip, <= min(d_valid - 2560, len(b_ids) - 5120), and NEVER straddles an image span."""
+        n_id = len(b_ids)
+        if n_id < 5120 + min_skip:
+            return None
+        a = np.frombuffer(a_hist, dtype=np.int32)
+        m = min(len(a), n_id)
+        if max_pos is not None:
+            m = min(m, int(max_pos))
+        if m < 2560 + min_skip:
+            return None
+        diff = np.nonzero(a[:m] != b_ids[:m])[0]
+        d = int(diff[0]) if len(diff) else m
+        # Image placeholder token IDs are identical across different images of the same patch count:
+        # clamp d to the first span mismatch (slot, n, key, grid) or any span extending past d.
+        if c_imgs or req_spans:
+            req_b = [x for x in req_spans if x[0] < d]
+            don_b = [x for x in c_imgs if x[0] < d]
+            i = 0
+            while i < len(req_b) and i < len(don_b):
+                if req_b[i] != don_b[i]:
+                    d = min(d, req_b[i][0], don_b[i][0])
+                    break
+                if req_b[i][0] + req_b[i][1] > d:
+                    d = min(d, req_b[i][0])
+                    break
+                i += 1
+            else:
+                if i < len(req_b):
+                    d = min(d, req_b[i][0])
+                elif i < len(don_b):
+                    d = min(d, don_b[i][0])
+        s_pos = min(d - 2560, n_id - 5120) & ~1
+        if s_pos < min_skip:
+            return None
+        # Never split an image span across s_pos: back up to the span's even start so turn() feeds it whole.
+        if req_spans:
+            while True:
+                backed = False
+                for x in req_spans:
+                    if x[0] < s_pos < x[0] + x[1]:
+                        s_pos = x[0] & ~1
+                        backed = True
+                        break
+                if not backed:
+                    break
+        if s_pos < min_skip or s_pos >= d:
+            return None
+        return s_pos, d
+
+    def _try_cone_resume(self, sess, ids, spans=(), min_skip=512):
+        """STBL_PREFIX_RESUME (0-ULP): reuse a parked/spilled session's donor comp_kv/idx_k on a long shared prefix
+        (text or multimodal) by rewinding to an even s_pos <= min(lcp - 2560, len(ids) - 5120)."""
         if os.environ.get("STBL_PREFIX_RESUME", "1") in ("", "0") or not hasattr(self.lib, "stbl_cone_rewind"):
             return None
         n_id = len(ids)
         if n_id < 5120 + min_skip:
             return None
         b = np.asarray(ids, dtype=np.int32)
-        best = None  # (s_pos, lcp, buf)
+        best = None  # (s_pos, d, buf_or_None, disk_path_or_None, chist, cimgs)
         for cand in self.sessions.values():
-            if cand is sess or cand.imgs:
+            if cand is sess:
                 continue
             cands = []
             if cand.state is not None and len(cand.hist) >= 2560 + min_skip:
-                cands.append((cand.hist, cand.state))
-            if cand.ckpt is not None and len(cand.ckpt_ids) >= 2560 + min_skip and not cand.ckpt_imgs:
-                cands.append((cand.ckpt_ids, cand.ckpt))
-            for chist, cbuf in cands:
-                a = np.frombuffer(chist, dtype=np.int32)
-                m = min(len(a), n_id)
-                diff = np.nonzero(a[:m] != b[:m])[0]
-                d = int(diff[0]) if len(diff) else m
-                s_pos = min(d - 2560, n_id - 5120) & ~1
-                if s_pos >= min_skip and (best is None or s_pos > best[0]):
-                    best = (s_pos, d, cbuf)
+                cands.append((cand.hist, cand.state, None, cand.imgs))
+            elif cand.disk is not None and len(cand.hist) >= 2560 + min_skip:
+                cands.append((cand.hist, None, cand.disk[0], cand.imgs))
+            if cand.ckpt is not None and len(cand.ckpt_ids) >= 2560 + min_skip:
+                cands.append((cand.ckpt_ids, cand.ckpt, None, cand.ckpt_imgs))
+            if cand.prev_ckpt is not None and len(cand.prev_ckpt_ids) >= 2560 + min_skip:
+                cands.append((cand.prev_ckpt_ids, cand.prev_ckpt, None, cand.prev_ckpt_imgs))
+            for mk_ids, mk_buf, mk_imgs in cand.marks:
+                if len(mk_ids) >= 2560 + min_skip:
+                    cands.append((mk_ids, mk_buf, None, mk_imgs))
+            for chist, cbuf, cdisk, cimgs in cands:
+                plan = self._cone_plan(chist, b, cimgs, spans, min_skip)
+                if plan is not None and (best is None or plan[0] > best[0]):
+                    best = (plan[0], plan[1], cbuf, cdisk, chist, cimgs)
         if best is None:
             return None
-        s_pos, d, cbuf = best
+        _, _, cbuf, cdisk, chist, cimgs = best
         try:
+            if cbuf is None:
+                if not cdisk or not os.path.isfile(cdisk):
+                    return None
+                cbuf = np.fromfile(cdisk, dtype=np.uint8)
             self.load_state(cbuf)
             loaded_pos = self.pos()
-            d_eff = min(d, loaded_pos)
-            s_eff = min(d_eff - 2560, n_id - 5120) & ~1
-            if s_eff < min_skip or s_eff >= d_eff:
+            plan = self._cone_plan(chist, b, cimgs, spans, min_skip, max_pos=loaded_pos)
+            if plan is None:
                 self.lib.stbl_reset(self.m)
                 return None
+            s_eff, d_eff = plan
             self.check(self.lib.stbl_cone_rewind(self.m, s_eff, d_eff))
             sess.hist = array("i", ids[:s_eff])
+            sess.imgs = [x for x in spans if x[0] + x[1] <= s_eff]
+            if self.vis is not None:
+                self.vis.sync(sess.imgs)
             self.counters["cone_resumes"] = self.counters.get("cone_resumes", 0) + 1
-            log(f"{sess.sid}: cone resume skipped {s_eff}/{n_id} tokens (donor lcp={d_eff})")
+            self.counters["cone_skipped_tokens"] = self.counters.get("cone_skipped_tokens", 0) + s_eff
+            src_tag = "disk" if cdisk else "ram"
+            log(f"{sess.sid}: cone resume ({src_tag}) skipped {s_eff}/{n_id} tokens "
+                f"(donor lcp={d_eff}, kept_imgs={len(sess.imgs)}/{len(spans)})")
             return ids[s_eff:], "cone"
-        except RuntimeError as e:
+        except (OSError, RuntimeError) as e:
             log(f"{sess.sid}: cone resume fallback ({e})")
             self.lib.stbl_reset(self.m)
             sess.hist = array("i")
+            sess.imgs = []
             return None
 
-    def start(self, sess, ids, prefix):
-        """sess (new) becomes the engine's, at a saved prefix state when ids start with the prefix; returns the ids to feed."""
+    def start(self, sess, ids, prefix, spans=()):
+        """sess (new) becomes the engine's, at a saved prefix state or longer cone donor; returns the ids to feed."""
         self.switch_to(sess)
-        if not prefix or len(prefix) < self.prefix_min or len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
-            cr = self._try_cone_resume(sess, ids)
+        has_prefix = bool(prefix and len(prefix) >= self.prefix_min and len(ids) > len(prefix) and ids[:len(prefix)] == prefix)
+        if not has_prefix:
+            cr = self._try_cone_resume(sess, ids, spans=spans)
             return cr if cr is not None else (ids, None)
+        # Prefer a longer cone-resume donor (e.g. 300K shared history) over a much shorter system prefix (e.g. 22K).
+        cr = self._try_cone_resume(sess, ids, spans=spans, min_skip=len(prefix) + 512)
+        if cr is not None:
+            return cr
         key = hashlib.sha256(np.asarray(prefix, np.int64).tobytes() + self.lib_md5.encode()  # a state belongs to its build,
                              + os.path.abspath(self.ckpt_path).encode()  # checkpoint (one of a model's several),
                              + self.fp.encode()).hexdigest()[:32]  # its weights and the engine switches
@@ -1341,9 +1416,6 @@ class Engine:
                 log(f"prefix snapshot {key} dropped: {e}")
                 del self.prefixes[key]
                 self.lib.stbl_reset(self.m)
-        cr = self._try_cone_resume(sess, ids, min_skip=len(prefix) + 512)
-        if cr is not None:
-            return cr
         self.prefill(prefix)
         self.prefixes[key] = self.save_state()
         self.counters["prefix_new"] += 1
@@ -2005,7 +2077,7 @@ class Engine:
                 else:
                     pt = self.E.prefix(M, think)
                     pids = self.tok.encode(pt) if pt else None
-                ids, pre = self.start(sess, full, pids)
+                ids, pre = self.start(sess, full, pids, spans=spans)
                 how = "fresh" + (f", prefix {pre}" if pre else "")
             if nat:  # the model's own history ids (none without its history_ids: no checkpoint, not from the text)
                 try:
