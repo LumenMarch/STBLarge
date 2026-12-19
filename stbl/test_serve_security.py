@@ -4,7 +4,9 @@
   another host name on a loopback --host (Host: DNS rebinding) is a 403; clients that send no Origin are not affected;
 - with --api-key, a request without it is a 401 before its body is read;
 - JSON nested past Python's recursion limit is a 400 (not a dead handler thread);
-- a body above --max-body-mib is a 413 before it is read; a stalled or idle connection is closed after --socket-timeout-s.
+- a body above --max-body-mib is a 413 before it is read; a stalled or idle connection is closed after --socket-timeout-s;
+- a Content-Length that is not a number is a 400; on a loopback --host an IP address as the Host passes (a forwarder's
+  address), and --allow-host takes a name (any port) or NAME:PORT, while other names and a DNS rebinding stay a 403.
 
 No GPU, no weights, no download.
 usage: test_serve_security.py
@@ -126,6 +128,31 @@ except OSError:
 dt = time.time() - t0
 s_.close()
 say("serve: an idle connection is closed after --socket-timeout-s", gone and dt < 5, f"closed after {dt:.1f} s")
+H.api_key, H.loopback, H.timeout, H.max_body = None, True, 30, 256 << 20
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+c.putrequest("POST", "/v1/chat/completions")
+c.putheader("Content-Length", "abc")
+c.endheaders()
+try:
+    st = c.getresponse().status
+except (ConnectionError, OSError, http.client.HTTPException) as e:
+    st = type(e).__name__
+c.close()
+say("serve: a Content-Length that is not a number is a 400", st == 400, f"{st}")
+st, rb = ask(port, "GET", "/v1/models", headers={"Host": f"proxy.example:{port}"})
+say("serve: a refused Host's reply names --allow-host and --api-key", st == 403 and b"--allow-host" in rb and b"--api-key" in rb, f"{st}")
+say("serve: an IP address as the Host passes (a forwarder's address and port)", ask(port, "GET", "/v1/models", headers={"Host": "172.17.0.1:43210"})[0] == 503
+    and ask(port, "GET", "/v1/models", headers={"Host": "[fd00::5]:43210"})[0] == 503)
+rebind = {**J, "Host": f"attacker.example:{port}", "Origin": f"http://attacker.example:{port}"}  # a rebound name: the page is same-origin
+say("serve: DNS rebinding (same-origin page under another name) is a 403", ask(port, "POST", "/v1/chat/completions", body, rebind)[0] == 403)
+H.allow_hosts = frozenset({"proxy.example", "pinned.example:9000"})  # --allow-host proxy.example --allow-host pinned.example:9000
+say("serve: --allow-host NAME takes that name on any port",
+    ask(port, "GET", "/v1/models", headers={"Host": f"proxy.example:{port}"})[0] == 503 and ask(port, "GET", "/v1/models", headers={"Host": "PROXY.example"})[0] == 503)
+say("serve: --allow-host NAME:PORT takes that port only", ask(port, "GET", "/v1/models", headers={"Host": "pinned.example:9000"})[0] == 503
+    and ask(port, "GET", "/v1/models", headers={"Host": f"pinned.example:{port}"})[0] == 403)
+say("serve: with --allow-host, other names and DNS rebinding are still a 403",
+    ask(port, "GET", "/v1/models", headers={"Host": f"other.example:{port}"})[0] == 403 and ask(port, "POST", "/v1/chat/completions", body, rebind)[0] == 403)
+H.allow_hosts = frozenset()
 httpd.shutdown()
 
 print("errors:", bad)

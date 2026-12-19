@@ -145,6 +145,16 @@ def is_loopback(host):
         return False
 
 
+def is_ip(host):
+    """Whether host is an IP address. A Host that names an address cannot be a DNS rebinding: the browser that sends it
+    connects to that address."""
+    import ipaddress
+    try:
+        return bool(ipaddress.ip_address(host.strip("[]")))
+    except ValueError:
+        return False
+
+
 MEDIA_TYPES = ("image", "image_url", "input_image", "video", "video_url", "audio", "audio_url", "input_audio")
 
 
@@ -2449,6 +2459,7 @@ class Handler(BaseHTTPRequestHandler):
     slot_dir = None  # --slot-save-path: where POST /slots/{id}?action=save / restore keep conversations
     slow = None  # stblarge serve's line when the model's copies are not read (on /health)
     loopback = False  # --host is a loopback address (cross_site: the Host a request names is checked)
+    allow_hosts = frozenset()  # --allow-host: Host values taken on a loopback --host besides localhost and IP addresses
     max_body = 256 << 20  # --max-body-mib: a larger request body is a 413, not read
     max_n = 32  # --max-n: the most choices (n) a chat request asks for
     timeout = 300  # --socket-timeout-s (socketserver's): a client that sends or reads nothing for this long is let go
@@ -2508,7 +2519,8 @@ class Handler(BaseHTTPRequestHandler):
     def cross_site(self):
         """Without --api-key, why a web page's request is refused (None: it is not one): an Origin other than the Host it is
         sent to (another site's page: no CORS header lets it read a reply, but a form's POST would still run), or, on a loopback
-        --host, a Host that is not a loopback name (DNS rebinding: another site's name pointed at this machine)."""
+        --host, a Host that is not localhost, an IP address, or one --allow-host names (with or without its port) (DNS rebinding:
+        another site's name pointed at this machine)."""
         from urllib.parse import urlsplit
         host = (self.headers.get("Host") or "").strip().lower()
         origin = self.headers.get("Origin")
@@ -2518,8 +2530,8 @@ class Handler(BaseHTTPRequestHandler):
             name = urlsplit("//" + host).hostname or ""
         except ValueError:  # (a bracket that does not close)
             return f"Host {host[:100]!r} or Origin {(origin or '')[:100]!r} not read"
-        if self.loopback and host and not (name == "localhost" or name.endswith(".localhost") or is_loopback(name)):
-            return f"Host {host[:100]!r} is not this loopback address (no --api-key)"
+        if self.loopback and host and not (name == "localhost" or name.endswith(".localhost") or is_ip(name) or {host, name} & self.allow_hosts):
+            return f"Host {host[:100]!r} is not this loopback address: name it with --allow-host, or set --api-key"
         return None
 
     def do_GET(self):
@@ -2574,7 +2586,11 @@ class Handler(BaseHTTPRequestHandler):
                        for n, t, h, v in rows) + e.mets.text(MODEL)
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:  # (the body's end is not known: the connection closes after the reply)
+            self.close_connection = True
+            return self.fail(400, f"Content-Length {self.headers.get('Content-Length', '')[:40]!r} is not a number")
         if self.refused(n):  # before the body is read: a client without the key sends no body into memory
             return
         if n > self.max_body:
@@ -3201,6 +3217,9 @@ def main(prepare=None):
     ap.add_argument("--socket-timeout-s", type=float, default=300, metavar="S",
                     help="a connection that sends or takes nothing for S seconds is closed (a slow or stalled client; "
                          "default 300, 0: never)")
+    ap.add_argument("--allow-host", action="append", default=[], metavar="HOST",
+                    help="on a loopback --host without --api-key, also take requests whose Host is HOST (a name as a reverse proxy "
+                         "passes it on; HOST:PORT for that port only; repeatable). localhost and IP addresses are always taken")
     ap.add_argument("--max-queue", type=int, default=0, metavar="N",
                     help="with --parallel: a request that finds N others waiting gets a 503 (default 0: no bound, they wait)")
     a = ap.parse_args()
@@ -3229,6 +3248,7 @@ def main(prepare=None):
     os.environ.setdefault("STBL_CACHE_RESERVE_GIB", str(a.session_budget_gib))  # the saved sessions live in host memory
     Handler.api_key, Handler.heartbeat_s = a.api_key, a.heartbeat_s
     Handler.loopback = a.host == "localhost" or is_loopback(a.host)
+    Handler.allow_hosts = frozenset(h.strip().lower() for h in a.allow_host)
     Handler.max_body, Handler.max_n, Handler.timeout = int(a.max_body_mib * (1 << 20)), a.max_n, a.socket_timeout_s or None
     Handler.resp_store, Handler.strict_tools = responses_api.Store(a.responses_store), a.responses_strict_tools
     Handler.slot_dir = a.slot_save_path
