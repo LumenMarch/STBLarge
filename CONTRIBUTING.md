@@ -64,6 +64,14 @@ We check ourselves that the existing models stay unchanged, and the README credi
 
 We'd love to see STBLarge run on more hardware! But we cannot test every machine ourselves before each release. For changes that only other hardware can test, such as several machines or another GPU, attach the raw data from `main` and from your branch, which are each sample's `SAMPLE.ids.json` and `SAMPLE.json` from the output directories. If `main` does not run on that hardware yet, attach the data from your branch alone.
 
+A port to another machine works there the way the engine works on a DGX Spark: after the install steps in the README, one `stblarge run MODEL` or `stblarge serve MODEL` downloads the model and runs it.
+
+- The packages that the machine needs come with the install. Packages that only that machine needs go in an optional extra, with the version bounds that **New dependencies** describes.
+- Any file that the engine needs besides the download, such as a converted or packed copy of the weights, is made by `stblarge run` and `stblarge serve` the first time, in the place where they look for it. Later runs start from it.
+- `stblarge doctor` and `stblarge list` work on that machine too.
+
+If one of these cannot work on your machine, please say which and why in the pull request.
+
 A feature that can only work inside the decoding path, such as handing experts to another machine, can change it, as long as, with the feature off, the output is bit-identical to that of `main` and the full check shows no slowdown.
 
 ### A bug fix
