@@ -612,7 +612,8 @@ def main():
     ap.add_argument("--model", default=CKPT, help="官方检查点目录")
     a = ap.parse_args()
     CKPT = os.path.expanduser(a.model)
-    if a.cmd in ("build", "run") and not os.path.isfile(os.path.join(CKPT, "config.json")):
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    if a.cmd in ("build", "run") and not os.path.isfile(os.path.join(CKPT, "config.json")) and not model_registry.ckpt_native.is_native(CKPT):
         sys.exit(f"{CKPT} 里没有官方检查点（缺 config.json）：按 README「快速开始」下载，或用 --model DIR / STBL_OFFICIAL=DIR 指定")
     if a.cmd == "fetch":
         fetch(a.bench)

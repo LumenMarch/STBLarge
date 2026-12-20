@@ -1748,6 +1748,8 @@ class Engine:
         if self.E.thinks(think) and self.E.thinking_end not in text:  # the thinking never closed (cut by max_tokens or a
             # stop): all of it is reasoning, as the stream (Streamer.deltas) and vLLM's reasoning parsers give it
             body = text[:-len(eos)] if text.endswith(eos) else text
+            # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+            body = body.removeprefix(getattr(getattr(self.E, "chat", None), "thinking_start_token", ""))  # a model that opens it
             msg = {"role": "assistant", "content": "", "reasoning_content": body, "tool_calls": []}
         if not calls and msg.get("tool_calls"):  # the text after the thinking (and the template's white space after it)
             body, end = text[:-len(eos)] if text.endswith(eos) else text, self.E.thinking_end
@@ -2167,7 +2169,8 @@ ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")  # output_config.e
 TEMPLATE_EFFORTS = {"qwen4_exp": (("low", "medium", "xhigh"), "thinking:{}"), "glm5_next": (("low", "high", "max"), "thinking:{}"),
                     "hy_v4_flash": (("high", "max"), "thinking:{}"), "deepseek_v41": (("low", "high", "max"), "thinking:{}"),
                     "qwen4_moe": (("low", "high", "xhigh"), "thinking:{}"),
-                    "inkling2": (("low", "medium", "high", "xhigh", "max"), "thinking:{}")}
+                    "inkling2": (("low", "medium", "high", "xhigh", "max"), "thinking:{}"),
+                    "mistral_large5": (("low", "high", "max"), "thinking:{}")}  # NemoChonk-Nano: its tekken.json's levels
 
 
 def template_effort(model_type, effort):
