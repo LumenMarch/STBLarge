@@ -393,7 +393,8 @@ class Doctor:
             path, lack = found[0], found[3]
             if lack:
                 return self.add("FAIL", "model", f"{path} lacks {', '.join(lack)}", f"stblarge run {model} (fetches them alone)"), None
-        if not os.path.isfile(os.path.join(path, "config.json")):
+        # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        if not os.path.isfile(os.path.join(path, "config.json")) and not model_registry.ckpt_native.is_native(path):
             return self.add("FAIL", "model", f"no config.json in {path}", "give the directory that holds the checkpoint"), None
         try:
             t = model_registry.model_type(path)
@@ -499,6 +500,10 @@ def _ver(s):
 
 
 def _shards(path):
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    import ckpt_native
+    if ckpt_native.is_native(path):
+        return ckpt_native.shards(path)
     idx = os.path.join(path, "model.safetensors.index.json")
     if os.path.isfile(idx):
         with open(idx) as f:

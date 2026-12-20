@@ -98,6 +98,11 @@ python3 stbl/test_vision_serve.py
 python3 stbl/test_cli_images.py
 python3 stbl/test_doctor.py
 python3 stbl/test_cluster_key.py
+python3 stbl/test_mistral_chat.py
+python3 stbl/test_mistral_native.py
+python3 stbl/test_mistral_security.py
+python3 stbl/test_mistral_serve.py
+python3 stbl/test_mistral_images.py
 ```
 
 A test passes when it exits with status 0. A new feature comes with tests for it, and a fix with the test that [A bug fix](#a-bug-fix) describes. Please don't add a test that depends on the wording of `README.md`, because we edit that file by hand.

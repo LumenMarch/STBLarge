@@ -46,7 +46,8 @@ def use_model(path):
     name = os.path.basename(os.path.abspath(CKPT))  # a model's own directory name names its repo
     each = [x for v in model_registry.MODELS.values() for x in v.get("variants", [v])]  # a model.json's checkpoints
     repos = [x["repo"] for x in each if os.path.basename(os.path.expanduser(x["dir"])) == name] or [x["repo"] for x in each]
-    if not os.path.isfile(os.path.join(CKPT, "config.json")):
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    if not os.path.isfile(os.path.join(CKPT, "config.json")) and not model_registry.ckpt_native.is_native(CKPT):
         sys.exit(f"stblarge: no model in {CKPT} (config.json missing): give the directory that holds it, or its Hugging Face repo "
                  f"id ({' or '.join(repos)}), which is downloaded if needed (README, \"Use it\")")
     miss = model_registry.missing_files(CKPT)
@@ -100,6 +101,9 @@ class Tok:
     generation_config eos_token_id, any of which ends a generation (GLM-5.3-Flash lists three)."""
 
     def __init__(self, ckpt):
+        # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        if model_registry.ckpt_native.tekken_tok(self, ckpt):  # a Mistral tekken.json, no tokenizer.json
+            return
         from tokenizers import Tokenizer
         path = os.path.join(ckpt, "tokenizer.json")
         compat = os.path.join(ckpt, "tokenizer-compat", "tokenizer.json")  # Qwen4: its tokenizers-format file (ids: chat.py encode_ids)
