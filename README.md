@@ -26,12 +26,12 @@
 </p>
 
 <details>
-<summary>GLM-5.3-Flash</summary>
+<summary>NemoChonk-Nano-95B-A7B-Preview (by <a href="https://github.com/yhayato">yhayato</a>), GLM-5.3-Flash</summary>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-glm-dark.png">
-    <img src=".github/assets/speed-glm.png" alt="Speed of each sample and the average, for GLM-5.3-Flash on one DGX Spark" width="880">
+    <img src=".github/assets/speed-glm.png" alt="Speed of each sample and the average, for NemoChonk-Nano-95B-A7B-Preview and GLM-5.3-Flash on one DGX Spark" width="880">
   </picture>
 </p>
 </details>
@@ -161,6 +161,12 @@ stblarge run huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated
 stblarge run Qwen/Qwen4-35B-A3B
 ```
 
+**[NemoChonk-Nano-95B-A7B-Preview, MXFP4 weights](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** (63 GB download)
+
+```bash
+stblarge run mistralai/NemoChonk-Nano-95B-A7B-Preview
+```
+
 `stblarge run` checks the free space before it starts. `stblarge list` shows the models on this machine and the path of that intermediate copy. For a model that needs conversion, `stblarge convert MODEL` downloads and converts it without opening a chat.
 
 <details>
@@ -216,6 +222,10 @@ In the chat, `/?` lists every command.
 - `--host ADDR`: address to listen on (default 127.0.0.1; 0.0.0.0 for all interfaces).
 - `--port N`: port (default 8008).
 - `--api-key KEY`: require this key on every endpoint except `/health`.
+- `--allow-host HOST`: without `--api-key` on a loopback `--host`, also take requests whose `Host` is this name; other names except `localhost` and IP addresses are a 403. Give it once per name; `HOST:PORT` takes that port only (default: none).
+- `--max-n N`: the most answers one request can ask for with `n` (default 32).
+- `--max-body-mib MIB`: a request body above this is a 413 (default 256).
+- `--socket-timeout-s S`: close a connection when one send or receive on it stalls this long; time spent on prefill or generation does not count (default 300; 0: never).
 - `--ctx N`: context length in tokens (default 65536).
 - `--parallel N`: requests served at once, each in its own slot of `--ctx` tokens (default 1, from 1 to 64). Each request's output is the same as when it runs alone (greedy, or sampled with a `seed`). Prefills are not batched; they take turns with the other requests' generation. N above 1 works only on Qwen3.8-Flash-Next with NVFP4 weights, and only when every expert is held in memory and the N − 1 extra slots fit in the memory left free after the model loads, with 1 GiB to spare. When the model does not support it or a condition is not met, the server exits and says why. An engine library built before this release must be built again (`make -C stbl`).
 - `--max-queue N`: with `--parallel`, a request that finds every slot busy waits its turn; one that finds N requests already waiting gets a 503 (default 0, no limit). A waiting stream still gets its heartbeat lines.
@@ -272,9 +282,12 @@ The internal SSD of my DGX Spark has read more than **8.8 PB**, over 2,000 times
 
 ## In Progress
 
+- Bug fix: steady decode speed under memory pressure (the engine's own memory stays out of swap)
+- Faster prefill and `STBL_PF_FAST` mode
+- Faster multi-turn agent sessions
+- Context memory that grows with the conversation
 - Inkling 2 Small with its official weights, on a single DGX Spark
 - GLM-5.3-Flash with NVFP4 weights
-- Faster prefill on more models
 - AMD and macOS ports, by the community
 - Kimi K3.1 Pro on four DGX Sparks, by the community
 

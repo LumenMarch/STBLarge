@@ -26,12 +26,12 @@
 </p>
 
 <details>
-<summary>GLM-5.3-Flash</summary>
+<summary>NemoChonk-Nano-95B-A7B-Preview（由 <a href="https://github.com/yhayato">yhayato</a> 贡献）、GLM-5.3-Flash</summary>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-glm-dark.zh-CN.png">
-    <img src=".github/assets/speed-glm.zh-CN.png" alt="GLM-5.3-Flash 在一台 DGX Spark 上每个样本的速度与平均" width="880">
+    <img src=".github/assets/speed-glm.zh-CN.png" alt="NemoChonk-Nano-95B-A7B-Preview 与 GLM-5.3-Flash 在一台 DGX Spark 上每个样本的速度与平均" width="880">
   </picture>
 </p>
 </details>
@@ -161,6 +161,12 @@ stblarge run huginnfork/Qwen3.8-Flash-Next-NVFP4-Abliterated
 stblarge run Qwen/Qwen4-35B-A3B
 ```
 
+**[NemoChonk-Nano-95B-A7B-Preview，MXFP4 权重](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**（下载 63 GB）
+
+```bash
+stblarge run mistralai/NemoChonk-Nano-95B-A7B-Preview
+```
+
 `stblarge run` 开始前会先检查盘上的空闲空间。`stblarge list` 列出本机已有的模型，以及那份中间副本的路径。对需要转换的模型，`stblarge convert 模型` 只下载和转换，不进入对话。
 
 <details>
@@ -216,6 +222,10 @@ stblarge run Qwen/Qwen4-35B-A3B
 - `--host ADDR`: 监听地址（默认 127.0.0.1；0.0.0.0 表示所有网卡）。
 - `--port N`: 端口（默认 8008）。
 - `--api-key KEY`: 除 `/health` 外的接口都要带这个密钥。
+- `--allow-host HOST`: 没设 `--api-key` 且 `--host` 为回环地址时，`Host` 为这个名字的请求也照收；除 `localhost` 与 IP 地址外，别的名字返回 403。一个名字写一次；`HOST:PORT` 只收那个端口（默认：无）。
+- `--max-n N`: 一个请求用 `n` 最多能要几个回答（默认 32）。
+- `--max-body-mib MIB`: 请求体超过这个大小返回 413（默认 256）。
+- `--socket-timeout-s S`: 连接上一次收或发卡住这么久就关闭；预填与生成花的时间不算（默认 300；0 为不限）。
 - `--ctx N`: 上下文长度，单位 token（默认 65536）。
 - `--parallel N`: 同时处理几个请求，每个请求占一个 `--ctx` 个 token 的槽（默认 1，取值 1 到 64）。每个请求的输出与它单独跑时相同（贪心，或带 `seed` 的采样）。预填不合批，与别的请求的生成轮流进行。N 大于 1 只有 NVFP4 权重的 Qwen3.8-Flash-Next 支持，并且要所有专家都在内存里、多出的 N − 1 个槽在模型载入后的空闲内存里放得下（另留 1 GiB）。模型不支持或条件不满足时，服务退出并说明原因。这一版之前编译的引擎库要重新编译（`make -C stbl`）。
 - `--max-queue N`: 配合 `--parallel`：所有槽都忙时，新请求排队等候；排队的已有 N 个时，新请求返回 503（默认 0，不限）。排队中的流式请求照常收到心跳行。
@@ -272,9 +282,12 @@ docker run --rm --gpus all --init --hostname stblarge --user "$(id -u):$(id -g)"
 
 ## 进行中
 
+- Bug：内存紧张时解码速度保持稳定（引擎自己的内存不进交换区）
+- 更快的预填与 `STBL_PF_FAST` 模式
+- 多轮 agent 会话更快
+- 随对话增长的上下文内存
 - Inkling 2 Small，官方权重，单台 DGX Spark
 - GLM-5.3-Flash，NVFP4 权重
-- 更多模型上的快速预填
 - AMD 与 macOS 端的适配，社区在做
 - Kimi K3.1 Pro，四台 DGX Spark，社区在做
 

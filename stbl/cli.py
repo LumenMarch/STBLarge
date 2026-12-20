@@ -84,6 +84,10 @@ def snapshots(repo, revision=None):
 def missing_files(d):
     """What a checkpoint directory lacks to be loaded ([]: nothing): config.json, a tokenizer, and the weights (every shard the
     safetensors index names, or model.safetensors). In the Hugging Face cache a file appears only once its download is whole."""
+    # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    import ckpt_native
+    if ckpt_native.is_native(d):
+        return ckpt_native.missing_files(d)
     need = ["config.json", "tokenizer.json" if not os.path.isfile(os.path.join(d, "tokenizer-compat", "tokenizer.json")) else None]
     idx = os.path.join(d, "model.safetensors.index.json")
     if os.path.isfile(idx):
@@ -282,7 +286,8 @@ def resolve(model, revision=None, copies=True, sub="run"):
         d = None
         if model not in repos:  # another repo: its config.json says whether it runs here, before its weights are fetched
             from huggingface_hub import hf_hub_download
-            d = os.path.dirname(hf_hub_download(model, "config.json", revision=rev))
+            # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+            d = model_registry.ckpt_native.hub_dir(hf_hub_download, errors, model, rev)  # else its params.json (Mistral native)
             v = model_registry.entry(model_registry.model_type(d), d)
         known = pin(model)[0]  # one of the models here (its model.json gives the download size when the Hub does not)
         total = remote_bytes(model, rev)
@@ -761,7 +766,8 @@ def list_models(argv):
                 found.setdefault(s, repo)
     rows = []
     for d, repo in found.items():
-        if not os.path.isfile(os.path.join(d, "config.json")):
+        # NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        if not os.path.isfile(os.path.join(d, "config.json")) and not model_registry.ckpt_native.is_native(d):
             continue
         try:
             t = model_registry.model_type(d)
