@@ -108,7 +108,7 @@ and are slower.
   end-user products with the model's capabilities embedded only within specific features and the mere relaying of
   requests to models hosted by others; section 3, temporary internal testing that makes the model available to no third
   party. The license text decides; this is a summary.
-- Sources this port follows (Apache License 2.0, text in `LICENSES/Apache-2.0.txt`; neither has a NOTICE file):
+- Sources this port follows (Apache License 2.0, text in `stbl/models/mistral_large5/LICENSE-Apache-2.0.txt`; neither has a NOTICE file):
   mistral_common (github.com/mistralai/mistral-common, Mistral AI), from which `stbl/tekken.py` and
   `stbl/models/mistral_large5/chat.py` are rewritten; Mistral's vLLM fork (github.com/mistral/Mistral5-NemoChonk-Preview @
   16916ca, Copyright contributors to the vLLM project), whose `MistralLarge5ForCausalLM` arithmetic `ref/run_ref_nemochonk.py`
