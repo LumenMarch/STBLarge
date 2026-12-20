@@ -76,8 +76,7 @@ The checkpoints `deepseek-ai/DeepSeek-V4.1-Flash-1214` and `deepseek-ai/DeepSeek
 ## NemoChonk-Nano
 
 <!-- NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com> -->
-The checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` takes images once its `model.json` sets `images_checked` (that mark goes
-in a commit of its own, after the comparison with the official implementation). Its image libraries are the dependency group
+The checkpoint `mistralai/NemoChonk-Nano-95B-A7B-Preview` takes images. Its image libraries are the dependency group
 `mistral-images` (Pillow and OpenCV, `opencv-python-headless`).
 
 - An image goes in a user's or a tool's message. One in a system or an assistant message is a 400, as the official encoder

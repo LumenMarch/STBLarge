@@ -76,7 +76,7 @@ STBL_IMAGE_BACKEND=pil stblarge serve "$M"
 ## NemoChonk-Nano
 
 <!-- NemoChonk-Nano (mistral_large5) hook; Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com> -->
-检查点 `mistralai/NemoChonk-Nano-95B-A7B-Preview` 在其 `model.json` 设了 `images_checked` 之后收图（这个标记在与官方实现比对之后单独提交）。它的图片库是依赖组 `mistral-images`（Pillow 与 OpenCV，`opencv-python-headless`）。
+检查点 `mistralai/NemoChonk-Nano-95B-A7B-Preview` 收图。它的图片库是依赖组 `mistral-images`（Pillow 与 OpenCV，`opencv-python-headless`）。
 
 - 图片放在 user 或 tool 消息里。放在 system 或 assistant 消息里返回 400，与官方编码器（mistral_common）的拒绝一致。一条消息是文字后跟一张图时，图放到文字前面，与官方编码器的位置一致。
 - 像素值与官方处理器一致：vLLM 的 Pillow 载入（应用 EXIF 方向，透明部分叠在白底上），再用 mistral_common 的做法以 OpenCV 的 `INTER_AREA` 缩放到 28 像素的整格，每边最多 1540 像素。在 665 张生成的图上（`stbl/test_mistral_images.py` 的夹具 65 张，`--official` 用两个种子另加 600 张），从 1 x 1 到 3000 x 1 和 3080 x 3080，PNG、JPEG、GIF、WebP，与官方分支的 BF16 像素值逐位相同。`STBL_IMAGE_BACKEND` 不改变它们：这里官方处理器只有一条路径。
