@@ -439,9 +439,13 @@ void DsRecipe::load(stbl_model *m, const CkptMeta &g, LoadStep step) {
         CK(cudaMalloc(&ds_of(m)->eng_raw, (size_t)kMaxPos * 64 * 264));
         if (const char *cm = getenv("STBL_ENGRAM_CACHE_MIB"); cm && cm[0] && atoi(cm) > 0) {
             const size_t mib = (size_t)atoi(cm);
-            ds_of(m)->eng_cache.init(mib, 264);
-            fprintf(stderr, "stbl: STBL_ENGRAM_CACHE_MIB=%zu (%zu sets x 4 ways = %zu rows)\n",
-                    mib, ds_of(m)->eng_cache.num_sets, ds_of(m)->eng_cache.num_sets * EngramCache::kWays);
+            const char *tl = getenv("STBL_ENGRAM_TINYLFU");
+            const bool tinylfu_on = tl && tl[0] && atoi(tl) != 0;
+            ds_of(m)->eng_cache.init(mib, 264, tinylfu_on);
+            fprintf(stderr, "stbl: STBL_ENGRAM_CACHE_MIB=%zu (%zu sets x 4 ways = %zu rows, tinylfu=%d sketch=%.2f MiB)\n",
+                    mib, ds_of(m)->eng_cache.num_sets, ds_of(m)->eng_cache.num_sets * EngramCache::kWays,
+                    ds_of(m)->eng_cache.tinylfu ? 1 : 0,
+                    (double)ds_of(m)->eng_cache.sketch_bytes() / (1024.0 * 1024.0));
         }
         if (const char *dp = getenv("STBL_ENGRAM_DRAFT_PF"); dp && dp[0]) ds_of(m)->eng_draft_pf = atoi(dp) != 0;
         if (const char *edp = getenv("STBL_ENGRAM_DEDUP"); edp && edp[0]) ds_of(m)->eng_dedup = atoi(edp) != 0;

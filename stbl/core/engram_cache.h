@@ -9,20 +9,101 @@ struct EngramCache {
     static constexpr size_t kStripes = 64;
     static constexpr uint64_t kEmpty = ~0ULL;
 
+    // 4-hash Count-Min Sketch TinyLFU admission filter (one independent sketch per lock stripe: zero extra locks).
+    // Saturating uint8_t counters halve every 10 * counters.size() observations so workload shifts adapt smoothly.
+    struct TinyLfuSketch {
+        std::vector<uint8_t> counters;
+        size_t width = 0;  // power of 2 per hash row; counters.size() == 4 * width
+        size_t samples = 0;
+
+        bool active() const { return width >= 16; }
+        size_t bytes() const { return counters.size(); }
+
+        void reset() {
+            counters.clear();
+            counters.shrink_to_fit();
+            width = 0;
+            samples = 0;
+        }
+
+        void init(size_t row_width) {
+            size_t w = 16;
+            while (w < row_width && w < 65536) w <<= 1;
+            width = w;
+            counters.assign(w * 4, 0);
+            samples = 0;
+        }
+
+        static inline uint64_t hash_key(uint64_t key) {
+            uint64_t h = key ^ 0x9e3779b97f4a7c15ULL;
+            h ^= h >> 30;
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 27;
+            h *= 0x94d049bb133111ebULL;
+            h ^= h >> 31;
+            return h;
+        }
+
+        inline uint8_t estimate(uint64_t key) const {
+            if (!active()) return 0;
+            const uint64_t h = hash_key(key);
+            const uint32_t h1 = (uint32_t)h;
+            const uint32_t h2 = (uint32_t)(h >> 32) | 1u;
+            const size_t mask = width - 1;
+            uint8_t mn = 255;
+            for (size_t i = 0; i < 4; i++) {
+                const uint8_t v = counters[i * width + ((size_t)(h1 + (uint32_t)i * h2) & mask)];
+                if (v < mn) mn = v;
+            }
+            return mn;
+        }
+
+        inline void observe(uint64_t key) {
+            if (!active()) return;
+            if (++samples >= counters.size() * 10) {
+                for (uint8_t &c : counters) c >>= 1;
+                samples = 0;
+            }
+            const uint64_t h = hash_key(key);
+            const uint32_t h1 = (uint32_t)h;
+            const uint32_t h2 = (uint32_t)(h >> 32) | 1u;
+            const size_t mask = width - 1;
+            for (size_t i = 0; i < 4; i++) {
+                uint8_t &c = counters[i * width + ((size_t)(h1 + (uint32_t)i * h2) & mask)];
+                if (c < 255) c++;
+            }
+        }
+    };
+
     size_t num_sets = 0;
     size_t row_bytes = kRowBytes;
+    bool tinylfu = false;
     std::vector<uint64_t> tags;   // [num_sets * 4]
     std::vector<uint8_t> lru;     // [num_sets]: packed 4 x 2-bit way order (bits 0..1 = MRU, bits 6..7 = LRU)
     std::vector<uint16_t> freq;   // [num_sets * 4]: saturating hit count per slot for hot-ID manifest export
     std::vector<uint8_t> data;    // [num_sets * 4 * row_bytes]
+    TinyLfuSketch sketches[kStripes];
     std::mutex stripes[kStripes];
-    std::atomic<uint64_t> hits{0}, misses{0}, inserts{0}, prewarmed{0};
+    std::atomic<uint64_t> hits{0}, misses{0}, inserts{0}, rejected{0}, prewarmed{0};
 
     bool enabled() const { return num_sets > 0; }
 
-    void init(size_t budget_mib, size_t rb = kRowBytes) {
+    size_t sketch_bytes() const {
+        size_t b = 0;
+        for (size_t i = 0; i < kStripes; i++) b += sketches[i].bytes();
+        return b;
+    }
+
+    size_t total_bytes() const {
+        return tags.size() * sizeof(uint64_t) + lru.size() * sizeof(uint8_t) +
+               freq.size() * sizeof(uint16_t) + data.size() + sketch_bytes();
+    }
+
+    void init_sets(size_t sets, size_t rb, bool enable_tinylfu, size_t sketch_row_width = 0) {
         row_bytes = rb;
-        if (budget_mib == 0 || rb == 0) {
+        tinylfu = false;
+        for (size_t i = 0; i < kStripes; i++) sketches[i].reset();
+        if (sets == 0 || rb == 0) {
             num_sets = 0;
             tags.clear();
             lru.clear();
@@ -30,17 +111,47 @@ struct EngramCache {
             data.clear();
             return;
         }
-        const size_t set_bytes = kWays * (rb + sizeof(uint64_t) + sizeof(uint16_t)) + 1;
-        const size_t budget_bytes = budget_mib * (1024ULL * 1024ULL);
-        num_sets = std::max<size_t>(1, budget_bytes / set_bytes);
+        num_sets = sets;
         tags.assign(num_sets * kWays, kEmpty);
         lru.assign(num_sets, 0xE4u);  // [3, 2, 1, 0]: way 0 MRU .. way 3 LRU
         freq.assign(num_sets * kWays, 0);
         data.resize(num_sets * kWays * rb);
+        if (enable_tinylfu) {
+            const size_t rows_per_stripe = std::max<size_t>(16, (num_sets * kWays + kStripes - 1) / kStripes);
+            const size_t w = sketch_row_width ? sketch_row_width : rows_per_stripe;
+            for (size_t i = 0; i < kStripes; i++) sketches[i].init(w);
+            tinylfu = true;
+        }
         hits.store(0, std::memory_order_relaxed);
         misses.store(0, std::memory_order_relaxed);
         inserts.store(0, std::memory_order_relaxed);
+        rejected.store(0, std::memory_order_relaxed);
         prewarmed.store(0, std::memory_order_relaxed);
+    }
+
+    void init(size_t budget_mib, size_t rb = kRowBytes, bool enable_tinylfu = false) {
+        if (budget_mib == 0 || rb == 0) {
+            init_sets(0, rb, false);
+            return;
+        }
+        const size_t set_bytes = kWays * (rb + sizeof(uint64_t) + sizeof(uint16_t)) + 1;
+        size_t budget_bytes = budget_mib * (1024ULL * 1024ULL);
+        size_t sketch_w = 0;
+        bool use_lfu = false;
+        if (enable_tinylfu) {
+            const size_t est_sets = std::max<size_t>(1, budget_bytes / set_bytes);
+            const size_t rows_per_stripe = std::max<size_t>(16, (est_sets * kWays + kStripes - 1) / kStripes);
+            size_t w = 16;
+            while (w < rows_per_stripe && w < 65536) w <<= 1;
+            const size_t sk_bytes = kStripes * 4 * w;
+            if (budget_bytes > sk_bytes + set_bytes) {
+                budget_bytes -= sk_bytes;
+                sketch_w = w;
+                use_lfu = true;
+            }
+        }
+        const size_t sets = std::max<size_t>(1, budget_bytes / set_bytes);
+        init_sets(sets, rb, use_lfu, sketch_w);
     }
 
     static inline uint64_t make_key(int li, uint64_t row_id) {
@@ -77,7 +188,8 @@ struct EngramCache {
         if (!num_sets) return false;
         const uint64_t key = make_key(li, row_id);
         const size_t s = set_of(key);
-        std::lock_guard<std::mutex> lk(stripes[s & (kStripes - 1)]);
+        const size_t st_idx = s & (kStripes - 1);
+        std::lock_guard<std::mutex> lk(stripes[st_idx]);
         uint64_t *st = &tags[s * kWays];
         for (unsigned w = 0; w < kWays; w++) {
             if (st[w] == key) {
@@ -85,6 +197,7 @@ struct EngramCache {
                 lru[s] = lru_touch(lru[s], w);
                 uint16_t &f = freq[s * kWays + w];
                 if (f < 65535u) f++;
+                if (tinylfu) sketches[st_idx].observe(key);
                 hits.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
@@ -97,7 +210,9 @@ struct EngramCache {
         if (!num_sets) return;
         const uint64_t key = make_key(li, row_id);
         const size_t s = set_of(key);
-        std::lock_guard<std::mutex> lk(stripes[s & (kStripes - 1)]);
+        const size_t st_idx = s & (kStripes - 1);
+        std::lock_guard<std::mutex> lk(stripes[st_idx]);
+        if (tinylfu) sketches[st_idx].observe(key);
         uint64_t *st = &tags[s * kWays];
         for (unsigned w = 0; w < kWays; w++) {
             if (st[w] == key) {
@@ -108,10 +223,22 @@ struct EngramCache {
             }
         }
         unsigned victim = (lru[s] >> 6) & 3u;
+        bool has_empty = false;
         for (unsigned w = 0; w < kWays; w++) {
             if (st[w] == kEmpty) {
                 victim = w;
+                has_empty = true;
                 break;
+            }
+        }
+        if (!has_empty && tinylfu) {
+            const uint8_t cand_f = sketches[st_idx].estimate(key);
+            const uint8_t vic_f = sketches[st_idx].estimate(st[victim]);
+            if (cand_f < vic_f) {
+                // Reject colder one-shot scan row; give surviving hot victim a second-chance MRU touch.
+                lru[s] = lru_touch(lru[s], victim);
+                rejected.fetch_add(1, std::memory_order_relaxed);
+                return;
             }
         }
         st[victim] = key;
@@ -122,11 +249,14 @@ struct EngramCache {
     }
 
     // Prewarm insertion: fills empty slots (or LRU slot if none empty) without overwriting already-present live rows.
+    // Under TinyLFU, seeds frequency=4 so manifest hot rows resist hash-collision noise during immediate 1-shot cold scans
+    // while still aging out cleanly if unused across subsequent halving windows.
     bool put_prewarm(int li, uint64_t row_id, const uint8_t *src) {
         if (!num_sets) return false;
         const uint64_t key = make_key(li, row_id);
         const size_t s = set_of(key);
-        std::lock_guard<std::mutex> lk(stripes[s & (kStripes - 1)]);
+        const size_t st_idx = s & (kStripes - 1);
+        std::lock_guard<std::mutex> lk(stripes[st_idx]);
         uint64_t *st = &tags[s * kWays];
         for (unsigned w = 0; w < kWays; w++) {
             if (st[w] == key) return false;
@@ -142,6 +272,9 @@ struct EngramCache {
         freq[s * kWays + victim] = 1;
         memcpy(&data[(s * kWays + victim) * row_bytes], src, row_bytes);
         lru[s] = lru_touch(lru[s], victim);
+        if (tinylfu) {
+            for (int r = 0; r < 4; r++) sketches[st_idx].observe(key);
+        }
         prewarmed.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -182,11 +315,13 @@ struct EngramCache {
         const uint64_t h = hits.load(std::memory_order_relaxed);
         const uint64_t m = misses.load(std::memory_order_relaxed);
         const uint64_t ins = inserts.load(std::memory_order_relaxed);
+        const uint64_t rej = rejected.load(std::memory_order_relaxed);
         const uint64_t pw = prewarmed.load(std::memory_order_relaxed);
         if (h + m > 0 || pw > 0) {
-            fprintf(stderr, "stbl: engram RAM cache (%zu sets x 4 ways = %zu rows): hits=%llu misses=%llu (%.2f%% hit) inserts=%llu prewarmed=%llu\n",
-                    num_sets, num_sets * kWays, (unsigned long long)h, (unsigned long long)m,
-                    (h + m) ? 100.0 * (double)h / (double)(h + m) : 0.0, (unsigned long long)ins, (unsigned long long)pw);
+            fprintf(stderr, "stbl: engram RAM cache (%zu sets x 4 ways = %zu rows, tinylfu=%d): hits=%llu misses=%llu (%.2f%% hit) inserts=%llu rejected=%llu prewarmed=%llu\n",
+                    num_sets, num_sets * kWays, tinylfu ? 1 : 0, (unsigned long long)h, (unsigned long long)m,
+                    (h + m) ? 100.0 * (double)h / (double)(h + m) : 0.0,
+                    (unsigned long long)ins, (unsigned long long)rej, (unsigned long long)pw);
         }
     }
 };
